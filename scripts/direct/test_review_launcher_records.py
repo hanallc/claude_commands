@@ -4,6 +4,7 @@ from __future__ import annotations
 
 
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.lib.process_supervisor import ManagedProcess, launch
 
 import unittest
 from scripts.direct import review_launcher_test_support as support
@@ -65,26 +66,26 @@ class ReviewLauncherPassTests(support.ReviewLauncherFixture):
                     if event["event_type"] == verb and event["pass_kind"] == "review"]
 
         with ExitStack() as processes:
-            def launch(phase: str, name: str) -> tuple[subprocess.Popen[str], Path]:
+            def start_review(phase: str, name: str) -> tuple[ManagedProcess[str], Path]:
                 entered = self.root / f"{name}-entered"
                 release = self.root / f"{name}-release"
                 environment = {**self.environment(), "TEST_WORKER_STARTED": str(entered),
                                "STUB_REVIEW_FINISH_FILE": str(release)}
                 command = self.review_command(session)
                 command[2:2] = ["--phase", phase]
-                process = processes.enter_context(subprocess.Popen(
+                process = processes.enter_context(launch(
                     command, env=environment, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True))
                 _ = processes.callback(release.touch)
                 wait_until(entered.exists, self.root, processes=[process])
                 return process, release
 
-            first, release_first = launch("3", "first")
-            second, release_second = launch("4", "second")
+            first, release_first = start_review("3", "first")
+            second, release_second = start_review("4", "second")
             original, other = reviews("pass_started")
             self.assertNotEqual(original["team_slot"], other["team_slot"])
             self.assertEqual(reviews("pass_finished"), [])
 
-            retry, release_retry = launch("3", "retry")
+            retry, release_retry = start_review("3", "retry")
             _, _, replacement = reviews("pass_started")
             release_first.touch()
             _, error = first.communicate(timeout=TEST_HANG_GUARD_SECS)

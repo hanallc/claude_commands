@@ -2,6 +2,8 @@
 """Exercise doc verification against real Git trees and fake Cargo."""
 from __future__ import annotations
 
+from scripts.lib.process_supervisor import ManagedProcess, launch as launch_process
+
 from collections.abc import Generator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
@@ -34,16 +36,15 @@ DOC_COMMAND = ("bash", str(VERIFY), "doc")
 
 
 class VerifyDocCheckoutTests(VerifyDocFixture):
-    def start_doc(self, *, command: tuple[str, ...] = DOC_COMMAND) -> tuple[subprocess.Popen[bytes], Path, str]:
+    def start_doc(self, *, command: tuple[str, ...] = DOC_COMMAND) -> tuple[ManagedProcess[bytes], Path, str]:
         log = self.root / "verify.log"
         marker = f"TEST_DOC_CHECKOUT={self.root}"
-        with log.open("wb") as output:
-            process = subprocess.Popen(
-                command, cwd=self.repo, stdout=output, stderr=output,
-                env={**self.environment, "TEST_DOC_CHECKOUT": str(self.root)}, start_new_session=True,
-            )
-        self.addCleanup(process.wait, timeout=TEST_HANG_GUARD_SECS)
         self.addCleanup(reap, marker)
+        with log.open("wb") as output:
+            process = self.enterContext(launch_process(
+                command, cwd=self.repo, stdout=output, stderr=output,
+                env={**self.environment, "TEST_DOC_CHECKOUT": str(self.root)},
+            ))
         return process, log, marker
 
     @contextmanager
@@ -373,7 +374,7 @@ else:
         verify = self.root / "home/.claude/scripts/direct/verify.sh"
         source = verify.read_text(encoding="utf-8")
         current = r'''set -- "$PY" "$STEP_COPIES_SCRIPT" hold --repo "$VERIFY_COPY_SOURCE" --tree "$VERIFY_COPY_TREE" \
-            --step "$CMD" -- "$@"'''
+            --step "$CMD" ${copy_words[@]+"${copy_words[@]}"} -- "$@"'''
         legacy = 'set -- "$PY" "$STEP_COPIES_SCRIPT" hold --repo "$VERIFY_COPY_SOURCE"'
         self.assertEqual(source.count(current), 1)
         _ = verify.write_text(source.replace(current, legacy), encoding="utf-8")

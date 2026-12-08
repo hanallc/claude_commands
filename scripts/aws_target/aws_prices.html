@@ -20,11 +20,10 @@
 __PAGE_FRAME_STYLE__
 body { container-type: inline-size; }
 h2 .unit { font-size: 0.82rem; font-weight: 400; color: var(--ink-3); }
-#launch-state { padding: 10px 18px; }
+#launch-state { padding: 10px 18px; border-inline-start: 3px solid var(--error); }
+#launch-state[hidden] { display: none; }
 #launch-state p { margin: 0; color: var(--ink-2); font-size: 0.9rem; }
-#launch-state strong { color: var(--ink); }
-#launch-state[data-kind="refused"] { border-inline-start: 3px solid var(--error); }
-#launch-state[data-kind="refused"] strong { color: var(--error); }
+#launch-state strong { color: var(--error); }
 .card-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px 16px; }
 .answer { font-size: 1.05rem; font-weight: 600; margin: 12px 0 0; }
 table { border-collapse: collapse; font-size: 0.86rem; margin-top: 6px; min-width: 100%; }
@@ -48,6 +47,15 @@ td.cheapest, tbody tr:hover td.cheapest { background: var(--cheapest); color: va
   box-shadow: inset 0 0 0 2px var(--mark-edge); }
 td.dearest, tbody tr:hover td.dearest { background: var(--dearest); color: var(--dearest-ink); font-weight: 700;
   box-shadow: inset 0 0 0 2px var(--mark-edge); }
+#price-table .amount-edit { display: inline-flex; gap: 4px; margin-left: 6px; vertical-align: middle; }
+#price-table .amount-edit button { font: inherit; font-size: 0.8rem; line-height: 1.2; color: var(--ink); cursor: pointer;
+  background: var(--card); border: 1px solid var(--line); border-radius: 6px; padding: 1px 6px; }
+#price-table .amount-edit button[aria-pressed="true"] { background: var(--accent); border-color: var(--accent); color: #fff; }
+#price-table .amount-edit button:focus-visible, #price-table td.wanted input:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+#price-table .amount-edit svg { width: 13px; height: 13px; vertical-align: -2px; fill: none; stroke: currentColor; stroke-width: 2;
+  stroke-linecap: round; stroke-linejoin: round; }
+#price-table td.wanted input { width: 6ch; font: inherit; text-align: right; color: var(--ink); background: var(--card);
+  border: 1px solid var(--line); border-radius: 4px; padding: 1px 4px; }
 .ban { width: 14px; height: 14px; vertical-align: -2px; fill: none; stroke: var(--ink-3); stroke-width: 2;
   stroke-linecap: round; stroke-linejoin: round; }
 #price-table .edge { border-left: 1px solid var(--line); }
@@ -57,6 +65,17 @@ td.dearest, tbody tr:hover td.dearest { background: var(--dearest); color: var(-
 #price-table .region-quota { width: 1%; color: var(--ink); font-weight: 600;
   background: color-mix(in srgb, var(--accent) 12%, var(--card)); }
 #price-table .spot-status { margin-left: 6px; color: var(--ink-3); }
+#price-table .region-name { margin-left: 8px; color: var(--ink-2); white-space: nowrap; }
+/* A click on a column header sorts the rows; a second click reverses them. */
+#price-table th[aria-sort] { cursor: pointer; }
+#price-table th[aria-sort]:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+#price-table th[aria-sort="ascending"]::before, #price-table th[aria-sort="descending"]::before {
+  content: "▲"; margin-inline-end: 3px; font-size: 0.7rem; }
+#price-table th[aria-sort="descending"]::before { content: "▼"; }
+#price-table .scroll:has([data-empty-result]) { container-type: inline-size; }
+#price-table .empty-result-content {
+  position: sticky; inset-inline-start: 16px; max-width: calc(100cqw - 32px);
+}
 .legend { display: flex; flex-wrap: wrap; gap: 4px 18px; margin: 10px 0 0; font-size: 0.82rem; color: var(--ink-2); }
 .swatch { display: inline-block; width: 30px; height: 12px; border-radius: 3px; margin-right: 6px; vertical-align: -1px; }
 .swatch.scale { background: linear-gradient(to right, var(--scale-low), var(--scale-mid), var(--scale-high));
@@ -79,7 +98,7 @@ td.dearest, tbody tr:hover td.dearest { background: var(--dearest); color: var(-
 .regions ~ section[id], .regions ~ section [id] { scroll-margin-top: var(--region-filter-height, 0px); }
 .regions, #prices-quotas { margin-inline: min(0px, calc((1124px - 100cqw) / 2)); }
 .regions-label { color: var(--ink-2); font-size: 0.86rem; font-weight: 600; }
-/* All, the 19 regions and None fit one row at a 1920 px window. */
+/* The Regions row fits All, the 11 regions and None at a 1920 px window. */
 .chips { display: flex; flex-wrap: wrap; gap: 4px; }
 .chips button { font: inherit; font-size: 0.84rem; color: var(--ink-2); background: var(--card); border: 1px solid var(--line);
   border-radius: 999px; padding: 3px 5px; cursor: pointer; }
@@ -95,10 +114,32 @@ td.dearest, tbody tr:hover td.dearest { background: var(--dearest); color: var(-
 .tile-label { color: var(--ink-2); font-size: 0.86rem; font-weight: 600; }
 .tile-usd { font-size: 1.6rem; font-weight: 700; font-variant-numeric: tabular-nums; }
 .tile-note { color: var(--ink-3); font-size: 0.82rem; }
+.tile-parts { display: flex; flex-wrap: wrap; gap: 4px 28px; margin-bottom: 4px; }
+.tile-part { color: var(--ink-2); font-size: 0.82rem; font-weight: 600; }
+.tile-outside .tile-usd, .tile-outside .tile-part { color: var(--warning); }
+/* The breakdown of a card: Used, Fixed with its Hana storage part, Booked and Total (nate, List 1023). */
+.tile-breakdown { display: grid; gap: 2px; margin: 6px 0; font-size: 0.86rem; }
+.tile-row { display: flex; justify-content: space-between; gap: 16px; color: var(--ink-2); }
+.tile-row .n { font-variant-numeric: tabular-nums; text-align: right; }
+.tile-row.sub { padding-left: 16px; color: var(--ink-3); }
+.tile-row.total { border-top: 1px solid var(--line); padding-top: 3px; margin-top: 2px; font-weight: 700; color: var(--ink); }
 #spend .note { margin-top: 12px; }
 #quota-help, #hours details { margin-top: 10px; font-size: 0.86rem; }
 #quota-help summary, #hours summary { font-weight: 600; cursor: pointer; }
+#late-bill summary { cursor: pointer; margin-top: 6px; }
 #quota-help li + li { margin-top: 4px; }
+#accounts td { vertical-align: top; white-space: normal; }
+#accounts td:first-child { white-space: nowrap; }
+/* nate, List 951: a limit that is not in AWS yet says so until the List 950 deploy. */
+#accounts .later, #image-storage .replaced { margin-left: 6px; padding: 1px 6px; border: 1px solid var(--warning); border-radius: 4px;
+  color: var(--warning); font-size: 0.78rem; white-space: nowrap; }
+#image-storage[hidden] { display: none; }
+#image-storage .image-read { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
+#image-storage .image-period { display: flex; align-items: center; gap: 8px; margin-top: 10px; }
+#image-storage .image-older { margin-top: 8px; }
+#image-storage .image-read-label { color: var(--ink-2); font-size: 0.86rem; }
+#image-storage .region-name { color: var(--ink-2); }
+#image-storage tfoot :is(th, td) { padding-top: 8px; color: var(--ink); font-weight: 700; border-bottom: 0; }
 #quota-help a, #quota-requests a { color: var(--ink); overflow-wrap: anywhere; }
 #quota-help p, .quota-requests p { margin: 0; color: var(--ink-2); }
 #quota-help p + p { margin-top: 4px; }
@@ -116,9 +157,34 @@ __PAGE_TITLE__
   <h2>Spend <span class="unit">(USD)</span></h2>
   <div class="tiles" id="spend-tiles"></div>
   <p class="note" id="spend-note"></p>
-  <div id="settled-notes"></div>
+  <div id="limit-notes"></div>
 </section>
-<nav class="regions" aria-label="AWS table filters">
+<section class="card" id="image-storage" aria-labelledby="image-storage-heading" hidden>
+  <div class="card-head">
+    <h2 id="image-storage-heading">Image storage</h2>
+    <div class="image-read">
+      <span class="image-read-label">Last read <time></time></span>
+      <span class="filter"><button type="button" id="image-read-now">Read now</button></span>
+    </div>
+  </div>
+  <p class="note" id="image-read-status" role="status" hidden></p>
+  <div class="image-period">
+    <span class="regions-label" id="image-period-label">Period</span>
+    <div class="filter" role="group" aria-labelledby="image-period-label" id="image-periods"></div>
+  </div>
+  <p class="note">Estimated costs by UTC day. The total includes copies with a recorded price.</p>
+  <div class="scroll">
+    <table>
+      <thead><tr></tr></thead>
+      <tbody></tbody>
+      <tfoot><tr></tr></tfoot>
+    </table>
+  </div>
+  <div class="image-older" hidden>
+    <span class="filter"><button type="button" id="image-older">Show older days</button></span>
+  </div>
+</section>
+<nav class="regions" data-page-top-offset aria-label="AWS table filters">
   <span class="regions-label" id="geographies-label">Geography</span>
   <div class="chips" role="group" aria-labelledby="geographies-label" id="geographies"></div>
   <span class="regions-label" id="regions-label">Regions</span>
@@ -127,6 +193,8 @@ __PAGE_TITLE__
   <div class="chips" role="group" aria-labelledby="show-label" id="show"></div>
   <span class="regions-label" id="types-label">Types</span>
   <div class="chips" role="group" aria-labelledby="types-label" id="types"></div>
+  <span class="regions-label" id="offers-label">Rows</span>
+  <div class="chips" role="group" aria-labelledby="offers-label" id="offers"></div>
   <span class="regions-label" id="runs-label">Runs</span>
   <div class="chips" role="group" aria-labelledby="runs-label" id="runs-chips"></div>
 </nav>
@@ -143,6 +211,7 @@ __PAGE_TITLE__
   <h2>Prices and quotas</h2>
   <p class="note" id="gpu-quota-summary" hidden></p>
   <div id="price-table"></div>
+  <p class="note" id="amount-status" role="status" hidden></p>
   <p class="note" id="quota-request-note" hidden></p>
   <p class="note" id="gpu-gate-note" hidden>GPU types have no gate runs.</p>
   <p class="legend">
@@ -172,6 +241,29 @@ __PAGE_TITLE__
 <section class="card" id="refused"></section>
 <section class="card" id="launched"></section>
 <section class="card" id="hours"></section>
+<section class="card" id="accounts">
+  <h2>Accounts</h2>
+  <p class="note">AWS refuses each action that an account does not list here.</p>
+  <table>
+    <thead><tr><th>Account</th><th>Used by</th><th>Can do</th></tr></thead>
+    <tbody>
+      <tr><td><code>build-scaler</code></td><td>The gate and the hourly jobs on natedev and the Mac</td><td>Start and stop gate boxes. Read prices, quotas, box state and image storage. Read and write gate files. Only the listed types in the listed regions. <span class="later">not in AWS yet</span></td></tr>
+      <tr><td><code>build-cost-reader</code> <span class="later">not in AWS yet</span></td><td>The hourly bill refresh</td><td>Read the AWS bill, at most 24 times a day. Nothing else.</td></tr>
+      <tr><td><code>build-admin</code></td><td>nate, by hand, with his passphrase</td><td>Make, change and remove the AWS setup. Ask AWS for a quota change.</td></tr>
+      <tr><td><code>aws-build-plan</code></td><td>The preview of a setup change</td><td>Show what a setup change will do. It changes nothing.</td></tr>
+      <tr><td><code>GateRole</code></td><td>Each gate box</td><td>Nothing. The box gets one signed link for each file that it reads or writes.</td></tr>
+      <tr><td><code>GateExpiryRole</code></td><td>The AWS timer for the box time limit</td><td>Find gate boxes and stop each box that is past its time limit.</td></tr>
+    </tbody>
+  </table>
+</section>
+<section class="card" id="late-bill" hidden>
+  <h2>Late bill changes <span class="unit">(USD)</span></h2>
+  <details id="late-bill-days">
+    <summary id="late-bill-summary"></summary>
+    <p class="note">AWS changed these days after they settled. Month to date already uses the newest amounts.</p>
+    <div id="late-bill-table"></div>
+  </details>
+</section>
 </main>
 <script id="aws-prices-data" type="application/json">__AWS_PRICES_DATA__</script>
 <script id="aws-gate-time-data" type="application/json">__AWS_GATE_TIME_DATA__</script>
@@ -185,6 +277,7 @@ function readAwsPage(page) {
 }
 let data = readAwsPage(document);
 const REGIONS_KEY = "aws-prices-regions";
+const SORT_KEY = "aws-prices-sort";
 const NOTHING_SHOWN = "Nothing to show in the chosen regions.";
 const NO_REGION = "No region chosen.";
 const NOT_SOLD = "Not sold here";
@@ -192,13 +285,17 @@ const SVG = "http://www.w3.org/2000/svg";
 const SHOW = [["spot", "Spot price", "Spot", "USD/h"], ["cost", costViewLabel(), "Gate", "USD"],
               ["quota", "Quota", "Fit", "boxes"]];
 const TYPES = [["standard", "Standard"], ["gpu", "GPU"]];
-const RUN_SCOPE_ALIASES = new Map([["merge-gate", "gate"], ["targeted-test", "test-affected"]]);
 const query = new URLSearchParams(location.search);
 let shown = new Set(data.regions);
 const measures = new Set(query.has("show") ? query.get("show").split(",") : SHOW.map(([key]) => key));
 let types = query.get("types") === "gpu" ? "gpu" : "standard";
-const savedScope = query.get("runs");
-let scope = RUN_SCOPE_ALIASES.get(savedScope) ?? savedScope;
+// The saved request amounts of the user; nothing goes to AWS. While the wanted column is open for edits,
+// amountDrafts maps each region of the selected types to the text in its field.
+const QUOTA_AMOUNTS_PATH = "/console/aws/quota-amounts";
+let amountDrafts = null;
+// By default the price table hides a region with no Spot offer for any type.
+let offeredOnly = query.get("offers") !== "all";
+let scope = query.get("runs");
 
 function element(tag, text, className) {
   const node = document.createElement(tag);
@@ -207,19 +304,31 @@ function element(tag, text, className) {
   return node;
 }
 
-// The lucide "ban" icon marks a type that the region does not sell.
-function banIcon() {
-  const icon = document.createElementNS(SVG, "svg");
-  icon.setAttribute("viewBox", "0 0 24 24");
-  icon.setAttribute("class", "ban");
-  icon.setAttribute("role", "img");
-  icon.setAttribute("aria-label", NOT_SOLD);
-  for (const [tag, attributes] of [["circle", { cx: 12, cy: 12, r: 10 }], ["path", { d: "M4.929 4.929 19.07 19.071" }]]) {
+function icon(shapes, className, label) {
+  const node = document.createElementNS(SVG, "svg");
+  node.setAttribute("viewBox", "0 0 24 24");
+  if (className) node.setAttribute("class", className);
+  if (label) {
+    node.setAttribute("role", "img");
+    node.setAttribute("aria-label", label);
+  } else node.setAttribute("aria-hidden", "true");
+  for (const [tag, attributes] of shapes) {
     const shape = document.createElementNS(SVG, tag);
     for (const [name, value] of Object.entries(attributes)) shape.setAttribute(name, String(value));
-    icon.appendChild(shape);
+    node.appendChild(shape);
   }
-  return icon;
+  return node;
+}
+
+// The lucide "ban" icon marks a type that the region does not sell.
+function banIcon() {
+  return icon([["circle", { cx: 12, cy: 12, r: 10 }], ["path", { d: "M4.929 4.929 19.07 19.071" }]], "ban", NOT_SOLD);
+}
+
+// The lucide "pencil" icon opens the wanted column for edits.
+function pencilIcon() {
+  return icon([["path", { d: "M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497z" }],
+               ["path", { d: "m15 5 4 4" }]]);
 }
 
 function remembered(key) {
@@ -351,43 +460,75 @@ function drawLaunchState() {
   const section = document.getElementById("launch-state");
   const state = data.launch_state;
   section.dataset.kind = state.kind;
+  // The card is an alert: it shows only when AWS does not run the gates (user, 2026-11-30, List 928).
+  section.hidden = state.kind === "working" || state.kind === "no-evidence";
+  if (section.hidden) return;
   if (state.kind === "off") {
     section.querySelector("p").replaceChildren(
-      element("strong", "Cloud gates are off"), " (cloud_gate.conf enabled=off). Gates run on natedev.");
+      element("strong", "Cloud gates are off"), ` (${state.reason}). Gates run on natedev.`);
     return;
   }
   if (state.kind === "invalid") {
     section.querySelector("p").replaceChildren(
-      element("strong", "cloud_gate.conf enabled is not valid."), " Gates run on natedev.");
+      element("strong", "The cloud gate switch in build_targets.conf is invalid."), " Gates run on natedev.");
     return;
   }
   const last = state.last_good_at === undefined ? "" : launchTime.format(state.last_good_at * 1000);
-  const label = state.kind === "refused" ? `AWS refuses launches (${state.code}).`
-    : state.kind === "working" ? "AWS launches work." : "AWS launch state is unknown.";
-  let details = last ? `Last good launch: ${last}.` : "No good launch recorded.";
-  if (state.kind === "refused") {
-    const count = `${state.count} ${state.count === 1 ? "refusal" : "refusals"}`;
-    const since = last ? `since the last good launch (${last}).` : "recorded. No good launch recorded.";
-    details = `${state.reason} First refusal: ${launchTime.format(state.first_at * 1000)}. ${count} ${since}`;
-  }
-  if (state.latest_attempt_at !== undefined) {
-    const latest = `Latest attempt: ${launchTime.format(state.latest_attempt_at * 1000)}.`;
-    details = state.kind === "working" && state.latest_attempt_at === state.last_good_at ? latest : `${details} ${latest}`;
-  }
-  section.querySelector("p").replaceChildren(element("strong", label), " ", details);
+  const count = `${state.count} ${state.count === 1 ? "refusal" : "refusals"}`;
+  const since = last ? `since the last good launch (${last}).` : "recorded. No good launch recorded.";
+  const latest = `Latest attempt: ${launchTime.format(state.latest_attempt_at * 1000)}.`;
+  section.querySelector("p").replaceChildren(element("strong", `AWS refuses launches (${state.code}).`), " ",
+    `${state.reason} First refusal: ${launchTime.format(state.first_at * 1000)}. ${count} ${since} ${latest}`);
 }
 drawLaunchState();
 
 function drawSpend() {
   const tiles = data.spend.tiles.map(tile => {
     const box = element("div", undefined, "tile");
-    box.append(element("div", tile.label, "tile-label"), element("div", tile.usd, "tile-usd"), element("div", tile.note, "tile-note"));
+    const part = (usd, label, kind) => {
+      const node = element("div", undefined, kind);
+      node.append(element("div", usd, "tile-usd"));
+      if (label) node.append(element("div", label, "tile-part"));
+      return node;
+    };
+    const parts = element("div", undefined, "tile-parts");
+    parts.append(part(tile.usd, tile.inside ?? "", "tile-inside"));
+    if (tile.outside) parts.append(part(tile.outside.usd, tile.outside.label, "tile-outside"));
+    box.append(element("div", tile.label, "tile-label"), parts);
+    if (tile.breakdown) {
+      const list = element("div", undefined, "tile-breakdown");
+      for (const row of tile.breakdown) {
+        const line = element("div", undefined, row.kind ? `tile-row ${row.kind}` : "tile-row");
+        line.append(element("span", row.label), element("span", row.usd, "n"));
+        list.append(line);
+      }
+      box.append(list);
+    }
+    box.append(element("div", tile.note, "tile-note"));
+    if (tile.title) box.title = tile.title;
     return box;
   });
   document.getElementById("spend-tiles").replaceChildren(...tiles);
   document.getElementById("spend-note").textContent = data.spend.unavailable || data.spend.forecast;
-  const settled = (data.settled_notes ?? []).map(note => element("p", note, "note"));
-  document.getElementById("settled-notes").replaceChildren(...settled);
+  const limits = (data.limit_notes ?? []).map(note => element("p", note, "note"));
+  document.getElementById("limit-notes").replaceChildren(...limits);
+  drawLateBill();
+}
+
+function drawLateBill() {
+  const late = data.late_bill ?? {summary: "", rows: []};
+  document.getElementById("late-bill").hidden = !late.summary;
+  document.getElementById("late-bill-summary").textContent = late.summary;
+  const grid = element("table");
+  const head = grid.createTHead().insertRow();
+  ["Day (UTC)", "First amount", "Newest amount", "Change"].forEach((title, index) =>
+    head.append(element("th", title, index ? "n" : "")));
+  const body = grid.createTBody();
+  for (const row of late.rows) {
+    const line = body.insertRow();
+    row.forEach((cell, index) => line.append(element("td", cell, index ? "n" : "")));
+  }
+  document.getElementById("late-bill-table").replaceChildren(grid);
 }
 drawSpend();
 
@@ -401,12 +542,154 @@ function scopeCosts() {
   return data.runs.find(entry => entry.scope === scope) || data.runs[0];
 }
 
-function priceHeader(row, name, unit, className) {
+const imagePeriods = [["day", "Day"], ["week", "Week"], ["month", "Month"], ["year", "Year"]];
+const imageShortDay = new Intl.DateTimeFormat("en-US", {timeZone: "UTC", month: "short", day: "numeric"});
+const imageMonth = new Intl.DateTimeFormat("en-US", {timeZone: "UTC", month: "short", year: "numeric"});
+const imageMoney = new Intl.NumberFormat("en-US", {style: "currency", currency: "USD"});
+let imagePeriod = "month";
+let imageShowAllDays = false;
+const imageControls = document.getElementById("image-periods");
+const imageOlder = document.getElementById("image-older");
+
+for (const [period, label] of imagePeriods) {
+  imageControls.appendChild(button(label, "period", period, next => {
+    imagePeriod = next;
+    drawImageStorage();
+    markOverflow();
+  }));
+}
+imageOlder.addEventListener("click", () => {
+  imageShowAllDays = !imageShowAllDays;
+  drawImageStorage();
+  markOverflow();
+});
+
+function imageCostHeading(day) {
+  const start = new Date(day + "T00:00:00Z");
+  if (imagePeriod === "year") return "Cost " + day.slice(0, 4);
+  if (imagePeriod === "month") return "Cost " + imageMonth.format(start);
+  return (imagePeriod === "week" ? "Cost week of " : "Cost ") + imageShortDay.format(start);
+}
+
+function drawImageStorage() {
+  const section = document.getElementById("image-storage");
+  const storage = data.image_storage;
+  section.hidden = !storage;
+  if (!storage) return;
+  for (const control of imageControls.children) {
+    control.setAttribute("aria-pressed", String(control.dataset.period === imagePeriod));
+  }
+  const stamp = section.querySelector("time");
+  stamp.dateTime = storage.last_read_at;
+  stamp.textContent = storage.last_read_label;
+  const dates = storage.periods[imagePeriod];
+  const olderDays = imagePeriod === "day" ? Math.max(0, dates.length - 14) : 0;
+  imageOlder.closest(".image-older").hidden = !olderDays;
+  imageOlder.textContent = imageShowAllDays ? "Show fewer days" :
+    `Show ${olderDays} older ${olderDays === 1 ? "day" : "days"}`;
+  const offset = imageShowAllDays ? 0 : olderDays;
+  const columns = ["Region", "Name", "Image", "Size", "Age"];
+  const headers = [...columns, ...dates.slice(offset).map(imageCostHeading)].map((label, index) => {
+    const cell = element("th", label, index >= 3 ? "n" : "");
+    cell.scope = "col";
+    return cell;
+  });
+  section.querySelector("thead tr").replaceChildren(...headers);
+  const totals = dates.slice(offset).map(() => 0);
+  const rows = storage.rows.map(image => {
+    const row = element("tr");
+    const name = element("td", image.name);
+    if (image.replaced) name.append(" ", element("span", "Replaced", "replaced"));
+    row.append(element("td", image.region), element("td", data.region_names[image.region] ?? "", "region-name"),
+      name, element("td", `${image.size_gib} GiB`, "n"), element("td", `${image.age_days} d`, "n"));
+    const costs = image.costs[imagePeriod];
+    totals.forEach((_, index) => {
+      const cents = costs?.[index + offset];
+      if (cents !== undefined) totals[index] += cents;
+      row.appendChild(element("td", cents === undefined ? "no price" : imageMoney.format(cents / 100), "n"));
+    });
+    return row;
+  });
+  for (const error of storage.errors) {
+    const row = element("tr");
+    const message = element("td", error.text);
+    message.colSpan = headers.length - 2;
+    row.append(element("td", error.region), element("td", data.region_names[error.region] ?? "", "region-name"), message);
+    rows.push(row);
+  }
+  if (!rows.length) {
+    const row = element("tr");
+    const message = element("td", "No images found.");
+    message.colSpan = headers.length;
+    row.appendChild(message);
+    rows.push(row);
+  }
+  section.querySelector("tbody").replaceChildren(...rows);
+  const total = element("th", "Total");
+  total.scope = "row";
+  total.colSpan = columns.length;
+  section.querySelector("tfoot tr").replaceChildren(total,
+    ...totals.map(cents => element("td", imageMoney.format(cents / 100), "n")));
+}
+
+function priceHeader(row, name, unit, className, sortColumn) {
   const cell = element("th", name, className);
+  if (sortColumn) {
+    cell.tabIndex = 0;
+    cell.setAttribute("aria-sort", priceSort.column !== sortColumn ? "none" : priceSort.reverse ? "descending" : "ascending");
+    const choose = () => {
+      priceSort = {column: sortColumn, reverse: priceSort.column === sortColumn && !priceSort.reverse};
+      remember(SORT_KEY, JSON.stringify(priceSort));
+      updatePriceFilters();
+    };
+    cell.addEventListener("click", choose);
+    cell.addEventListener("keydown", event => {
+      if (event.key !== "Enter" && event.key !== " ") return;
+      event.preventDefault();
+      choose();
+    });
+  }
   if (unit) cell.append(" ", element("small", unit));
   cell.scope = "col";
   row.appendChild(cell);
   return cell;
+}
+
+// The sorted column; with no column, the rows keep the configured region order.
+function savedSort() {
+  try {
+    const saved = JSON.parse(remembered(SORT_KEY) || "null");
+    if (saved && typeof saved.column === "string" && typeof saved.reverse === "boolean") return saved;
+  } catch (error) { /* The rows keep the region order. */ }
+  return {column: "", reverse: false};
+}
+let priceSort = savedSort();
+
+// The number at the start of a cell, or null for a cell with no number, such as "—" or "not sold".
+function leadingNumber(text) {
+  const number = String(text ?? "").match(/^[0-9]+(?:\.[0-9]+)?(?= |$)/)?.[0];
+  return number === undefined ? null : Number(number);
+}
+
+// "3 days", "5 hours" and "less than 1 hour" sort as hours.
+function ageHours(text) {
+  if (text === "less than 1 hour") return 0;
+  const [, count, unit] = String(text ?? "").match(/^([0-9]+) (day|hour)s?$/) ?? [];
+  return count === undefined ? null : Number(count) * (unit === "day" ? 24 : 1);
+}
+
+// Sort the region rows by one column. Rows with no value stay last in both directions.
+function sortedRows(rows, value) {
+  const keyed = rows.map((row, position) => ({row, position, key: value(row)}));
+  const direction = priceSort.reverse ? -1 : 1;
+  keyed.sort((left, right) => {
+    if (left.key === null || right.key === null) {
+      return left.key === right.key ? left.position - right.position : left.key === null ? 1 : -1;
+    }
+    const order = typeof left.key === "number" ? left.key - right.key : left.key.localeCompare(right.key);
+    return order * direction || left.position - right.position;
+  });
+  return keyed.map(({row}) => row);
 }
 
 function costViewLabel() {
@@ -437,6 +720,107 @@ function priceCell(row, source, rowIndex, column, className, marks) {
   return row.appendChild(cell);
 }
 
+function savedAmount(region) {
+  return data.quota_amounts?.[types]?.[region];
+}
+
+// The saved amount wins; an open AWS request with another amount shows beside it.
+function wantedText(region, request) {
+  const saved = savedAmount(region);
+  if (saved === undefined) return request?.wanted ?? "—";
+  const aws = leadingNumber(request?.wanted);
+  return aws !== null && aws !== saved ? `${saved} (AWS ${aws})` : String(saved);
+}
+
+function wantedCell(region, request) {
+  const cell = element("td", undefined, "n wanted");
+  if (!amountDrafts) {
+    cell.textContent = wantedText(region, request);
+    return cell;
+  }
+  const field = cell.appendChild(element("input"));
+  field.type = "text";
+  field.inputMode = "numeric";
+  field.autocomplete = "off";
+  field.placeholder = leadingNumber(request?.wanted) ?? "";
+  field.setAttribute("aria-label", `wanted vCPUs, ${region}`);
+  field.value = amountDrafts.get(region) ?? "";
+  field.addEventListener("input", () => {
+    field.value = field.value.replace(/[^0-9]/g, "");
+    amountDrafts.set(region, field.value);
+  });
+  field.addEventListener("keydown", event => { if (event.key === "Enter") void saveAmounts(); });
+  return cell;
+}
+
+function showAmountStatus(text) {
+  const status = document.getElementById("amount-status");
+  status.textContent = text;
+  status.hidden = !text;
+}
+
+function editAmounts() {
+  const quota = data.quotas[types === "gpu" ? 1 : 0];
+  amountDrafts = amountDrafts ? null
+    : new Map(quota.rows.map(([region]) => [region, String(savedAmount(region) ?? "")]));
+  showAmountStatus("");
+  updatePriceFilters();
+}
+
+async function saveAmounts() {
+  const group = {...data.quota_amounts?.[types]};
+  for (const [region, text] of amountDrafts) {
+    if (!text) {
+      delete group[region];
+      continue;
+    }
+    const vcpus = Number(text);
+    if (!Number.isInteger(vcpus) || vcpus < 1) {
+      showAmountStatus(`Use a whole number of 1 or more for ${region}.`);
+      return;
+    }
+    group[region] = vcpus;
+  }
+  const amounts = {standard: {}, gpu: {}, ...data.quota_amounts, [types]: group};
+  try {
+    const access = await fetch(QUOTA_AMOUNTS_PATH, {cache: "no-store"});
+    const {token, reason} = await access.json();
+    if (!access.ok) throw new Error(reason);
+    const response = await fetch(QUOTA_AMOUNTS_PATH, {method: "POST",
+      headers: {"Content-Type": "application/x-www-form-urlencoded"},
+      body: new URLSearchParams({token, amounts: JSON.stringify({version: 1, amounts})})});
+    const result = await response.json();
+    if (!response.ok) throw new Error(result.reason);
+    data.quota_amounts = result.amounts;
+    amountDrafts = null;
+    showAmountStatus("");
+  } catch (error) {
+    showAmountStatus(error?.message || "The amounts were not saved.");
+    return;
+  }
+  updatePriceFilters();
+}
+
+// One pencil opens every wanted cell for edits; Save keeps all of them at once.
+function amountControls() {
+  const box = element("span", undefined, "amount-edit");
+  const stop = event => event.stopPropagation();
+  const pencil = box.appendChild(element("button"));
+  pencil.type = "button";
+  pencil.title = amountDrafts ? "Close without saving" : "Edit wanted";
+  pencil.setAttribute("aria-label", pencil.title);
+  pencil.setAttribute("aria-pressed", String(Boolean(amountDrafts)));
+  pencil.appendChild(pencilIcon());
+  pencil.addEventListener("click", event => { stop(event); editAmounts(); });
+  if (amountDrafts) {
+    const save = box.appendChild(element("button", "Save"));
+    save.type = "button";
+    save.addEventListener("click", event => { stop(event); void saveAmounts(); });
+  }
+  for (const control of box.children) control.addEventListener("keydown", stop);
+  return box;
+}
+
 function pricesAndQuotas(quota, spot, sources, rows, requests) {
   const wrap = element("div", undefined, "scroll");
   const grid = element("table");
@@ -448,25 +832,41 @@ function pricesAndQuotas(quota, spot, sources, rows, requests) {
   const grouped = sources.length > 1;
   const detail = grouped ? head.insertRow() : top;
   if (grouped) detail.className = "measures";
-  priceHeader(top, "region", "", "").rowSpan = grouped ? 2 : 1;
-  priceHeader(top, quota.headers[1], "vCPUs", "n edge region-quota").rowSpan = grouped ? 2 : 1;
-  priceHeader(top, "wanted", "", "n").rowSpan = grouped ? 2 : 1;
-  priceHeader(top, "request", "", "").rowSpan = grouped ? 2 : 1;
-  priceHeader(top, "request age", "", "n").rowSpan = grouped ? 2 : 1;
-  for (const header of typeHeaders) {
+  // Each sortable column: its key and the value of a region row.
+  const regionOf = index => quota.rows[index][0];
+  const values = new Map([
+    ["region", regionOf],
+    ["quota", index => leadingNumber(quota.rows[index][1])],
+    ["wanted", index => savedAmount(regionOf(index)) ?? leadingNumber(requests[regionOf(index)]?.wanted)],
+    ["request", index => requests[regionOf(index)]?.request ?? null],
+    ["request age", index => ageHours(requests[regionOf(index)]?.age)],
+  ]);
+  for (const [key] of values) {
+    const className = {region: "", quota: "n edge region-quota", request: ""}[key] ?? "n";
+    const name = key === "quota" ? quota.headers[1] : key;
+    const header = priceHeader(top, name, key === "quota" ? "vCPUs" : "", className, key);
+    header.rowSpan = grouped ? 2 : 1;
+    if (key === "wanted") header.appendChild(amountControls());
+  }
+  typeHeaders.forEach((header, offset) => {
+    const type = offset + 2;
+    sources.forEach(({key, table}) => values.set(`${key} ${header}`,
+      index => leadingNumber(table.rows[index][table === quota ? type : type - 1])));
     const [name, vcpus] = header.split(" (");
     if (grouped) {
-      const type = priceHeader(top, name, "(" + vcpus, "edge type-group");
-      type.colSpan = sources.length;
-      type.scope = "colgroup";
-      sources.forEach(({label, unit}, index) => priceHeader(detail, label, unit, index ? "n" : "n edge"));
-    } else priceHeader(top, header, sources[0].unit, "n edge");
-  }
+      const group = priceHeader(top, name, "(" + vcpus, "edge type-group");
+      group.colSpan = sources.length;
+      group.scope = "colgroup";
+      sources.forEach(({key, label, unit}, index) => priceHeader(detail, label, unit, index ? "n" : "n edge", `${key} ${header}`));
+    } else priceHeader(top, header, sources[0].unit, "n edge", `${sources[0].key} ${header}`);
+  });
+  const value = values.get(priceSort.column);
   const body = grid.createTBody();
-  for (const index of rows) {
+  for (const index of value ? sortedRows(rows, value) : rows) {
     const row = body.insertRow();
     const region = quota.rows[index][0];
     const name = row.appendChild(element("td", region));
+    if (data.region_names?.[region]) name.appendChild(element("span", data.region_names[region], "region-name"));
     const status = data.cached_spot_status?.[region];
     if (status && measures.has("spot") && spot.values[index].some(value => typeof value === "number")) {
       name.appendChild(element("small", status, "spot-status"));
@@ -475,7 +875,7 @@ function pricesAndQuotas(quota, spot, sources, rows, requests) {
     const request = requests[region];
     const state = element("td", request?.request ?? "not measured", "quota-request");
     if (request?.detail) state.title = request.detail;
-    row.append(element("td", request?.wanted ?? "—", "n"), state, element("td", request?.age ?? "—", "n"));
+    row.append(wantedCell(region, request), state, element("td", request?.age ?? "—", "n"));
     for (let type = 2; type < quota.headers.length; type++) {
       sources.forEach(({table, marks}, position) => {
         priceCell(row, table, index, table === quota ? type : type - 1, position ? "n" : "n edge", marks);
@@ -488,6 +888,7 @@ function pricesAndQuotas(quota, spot, sources, rows, requests) {
 
 const showChips = document.getElementById("show");
 const typesChips = document.getElementById("types");
+const offersChip = document.getElementById("offers");
 const runsChips = document.getElementById("runs-chips");
 const scopeFilters = [runsChips, document.getElementById("filter")];
 
@@ -497,6 +898,7 @@ function drawPrices() {
     if (chip.dataset.measure === "cost") chip.textContent = costViewLabel();
   }
   for (const chip of typesChips.children) chip.setAttribute("aria-pressed", String(chip.dataset.types === types));
+  for (const chip of offersChip.children) chip.setAttribute("aria-pressed", String(offeredOnly));
   runsChips.hidden = document.getElementById("runs-label").hidden = !measures.has("cost");
   const group = types === "gpu" ? 1 : 0;
   const quota = data.quotas[group];
@@ -509,10 +911,12 @@ function drawPrices() {
       const marks = key === "quota" ? undefined : {
         ...scaleCells(table, {columns: columns.slice(1), rows}), notSold: new Set(table.not_sold.map(String))
       };
-      return {table, label, unit, marks};
+      return {key, table, label, unit, marks};
     });
   const regionRows = new Map(quota.rows.map(([region], index) => [region, index]));
-  const visibleRegions = new Set(data.regions.filter(region => shown.has(region) && regionRows.has(region)));
+  const offered = region => tables.spot.values[regionRows.get(region)].some(value => typeof value === "number");
+  const visibleRegions = new Set(data.regions.filter(region => shown.has(region) && regionRows.has(region)
+    && (!offeredOnly || offered(region))));
   const rows = [...visibleRegions].map(region => regionRows.get(region));
   const holder = document.getElementById("price-table");
   const scrollLeft = holder.querySelector(".scroll")?.scrollLeft || 0;
@@ -521,14 +925,10 @@ function drawPrices() {
   const progress = data.quota_history?.gpu_summary;
   const gpuRequests = Object.values(data.quota_history?.gpu || {});
   const missingHistory = gpuRequests.length > 0 && gpuRequests.every(request => request.history_missing);
-  const outcomes = [];
-  for (const [outcome, regions] of Object.entries(progress?.regions_by_outcome || {})) {
-    const count = regions.filter(region => visibleRegions.has(region)).length;
-    if (!missingHistory || (outcome === "granted" && count)) outcomes.push(`${count} ${outcome}`);
-  }
-  if (missingHistory) outcomes.push("request history not measured yet");
-  summary.textContent = progress && outcomes.length
-    ? `G and VT quota (${progress.target_vcpus} vCPUs): ${outcomes.join(" · ")}` : "";
+  // The line counts every open request AWS shows, also in rows the filters hide.
+  const openCount = progress?.open_regions.length || 0;
+  const openText = missingHistory ? "request history not measured yet" : openCount ? `${openCount} open` : "";
+  summary.textContent = progress && openText ? `G and VT quota (${progress.target_vcpus} vCPUs): ${openText}` : "";
   summary.hidden = !summary.textContent;
   const note = document.getElementById("quota-request-note");
   const visibleRequests = [...visibleRegions].map(region => requests[region]);
@@ -538,8 +938,36 @@ function drawPrices() {
   }
   note.textContent = [...causes].join(" ");
   note.hidden = !note.textContent;
-  const content = rows.length ? pricesAndQuotas(quota, tables.spot, sources, rows, requests)
-    : element("p", shown.size ? NOTHING_SHOWN : NO_REGION, "note");
+  let content = pricesAndQuotas(quota, tables.spot, sources, rows, requests);
+  if (!rows.length) {
+    const labels = [];
+    if (shown.size !== data.regions.length) {
+      const geography = [...document.querySelectorAll("#geographies button[aria-pressed='true']")]
+        .map(chip => chip.textContent);
+      const regions = data.regions.filter(region => shown.has(region) && !geography.includes(geographyOf(region)));
+      if (geography.length) labels.push("Geography: " + geography.join(", "));
+      if (regions.length || !shown.size) labels.push("Regions: " + (regions.join(", ") || "none"));
+    }
+    const selectedMeasures = SHOW.filter(([key]) => measures.has(key));
+    if (selectedMeasures.length !== SHOW.length) {
+      labels.push("Show: " + (selectedMeasures.map(([, label]) => label).join(", ") || "none"));
+    }
+    if (types === "gpu") labels.push("Types: GPU");
+    const hasRunCosts = quota.headers.length > 2 && sources.some(source => source.table === tables.cost);
+    if (hasRunCosts && scopeCosts() !== data.runs[0]) labels.push("Runs: " + scopeCosts().label);
+    const filtered = updateEmptyResult(content.firstElementChild, {
+      empty: quota.rows.length > 0 || data.quotas[0].rows.length > 0, labels,
+      resetFilters: () => {
+        for (const [key] of SHOW) measures.add(key);
+        types = "standard";
+        scope = null;
+        showRegions(new Set(data.regions));
+        keepInUrl();
+        document.querySelector("#geographies button")?.focus({preventScroll: true});
+      },
+    });
+    if (!filtered) content = element("p", shown.size ? NOTHING_SHOWN : NO_REGION, "note");
+  }
   holder.replaceChildren(content);
   content.scrollLeft = scrollLeft;
   document.getElementById("gpu-gate-note").hidden = group === 0 || sources.length > 0 || !measures.has("cost");
@@ -574,17 +1002,10 @@ function drawScope() {
 
 function hoursTable(rows) {
   const headers = ["type", "region", "AWS billed", "our records", "difference"];
-  const hasReserved = rows.some(row => row.cells[5] !== "—");
-  if (hasReserved) headers.push("Hana reserved");
-  const table = tableElement([{
+  return tableElement([{
     headers, right: headers.map((_header, index) => index).slice(2),
     rows: rows.map(row => row.cells), region_axis: "type-region-rows",
   }], false);
-  if (hasReserved) {
-    table.querySelector("thead th:last-child").title =
-      "The check adds these hours reserved for Hana in this region to our recorded hours when it checks for a higher bill.";
-  }
-  return table;
 }
 
 function hoursAnswer(compared, higherBills, limitPercent) {
@@ -604,7 +1025,7 @@ function hoursAnswer(compared, higherBills, limitPercent) {
     ? `No. AWS billed ${difference(lowerBills)} less than our records, in ${rowCount(lowerBills)}.`
     : `No. AWS billed ${billed} hours and our records show ${recorded} hours.`;
   if (Number(billed) > Number(recorded)) {
-    return answer + ` No row is more than ${limitPercent} above the sum of its recorded hours and the hours reserved for Hana.`;
+    return answer + ` No row is more than ${limitPercent} above its recorded hours.`;
   }
   return answer;
 }
@@ -636,6 +1057,7 @@ function drawHours() {
 }
 
 function draw() {
+  drawImageStorage();
   drawPrices();
   drawPlacementScores();
   fill(document.getElementById("gate-time-price"), data.gateTimePrice,
@@ -649,6 +1071,7 @@ function keepInUrl() {
   const next = new URLSearchParams(location.search);
   next.set("show", SHOW.map(([key]) => key).filter(key => measures.has(key)).join(","));
   next.set("types", types);
+  if (offeredOnly) next.delete("offers"); else next.set("offers", "all");
   next.set("runs", scopeCosts().scope);
   try { history.replaceState(null, "", `?${next}${location.hash}`); } catch (error) { /* The URL keeps no choice. */ }
 }
@@ -680,6 +1103,11 @@ for (const [key, label] of SHOW) showChips.appendChild(button(label, "measure", 
 }));
 for (const [key, label] of TYPES) typesChips.appendChild(button(label, "types", key, value => {
   types = value;
+  amountDrafts = null;
+  updatePriceFilters();
+}));
+offersChip.appendChild(button("only with offers", "offers", "only", () => {
+  offeredOnly = !offeredOnly;
   updatePriceFilters();
 }));
 for (const group of scopeFilters) {
@@ -689,18 +1117,13 @@ for (const group of scopeFilters) {
 // The region filter: all regions by default, any combination. "none" clears every region, so one click then shows only that one.
 // The geography row above it groups the regions by the first word of their names, in the order of the region list.
 function chipRow(id, labels) {
-  const row = document.getElementById(id);
-  row.replaceChildren();
-  const chip = (label, className) => {
-    const button = element("button", label, className);
+  const chips = labels.map(label => {
+    const button = element("button", label);
     button.type = "button";
-    row.appendChild(button);
     return button;
-  };
-  const all = chip("all", "all");
-  const each = labels.map(label => chip(label));
-  const none = chip("none", "all");
-  return {all, each, none};
+  });
+  document.getElementById(id).replaceChildren(...chips);
+  return chips;
 }
 const geographyOf = region => region.split("-", 1)[0];
 // A geography is pressed when all its regions are chosen, and mixed when some are.
@@ -713,24 +1136,28 @@ function showRegions(next) {
   shown = next;
   markRegions();
   draw();
-  remember(REGIONS_KEY, JSON.stringify([...shown]));
+  try {
+    if (shown.size === data.regions.length) localStorage.removeItem(REGIONS_KEY);
+    else localStorage.setItem(REGIONS_KEY, JSON.stringify([...shown]));
+  } catch (error) { /* Keep the choice for this view only. */ }
 }
 function configureRegionFilter() {
   const geographies = [...new Set(data.regions.map(geographyOf))];
-  const geographyRow = chipRow("geographies", geographies);
-  const regionRow = chipRow("regions", data.regions);
-  for (const row of [geographyRow, regionRow]) {
-    row.all.addEventListener("click", () => showRegions(new Set(data.regions)));
-    row.none.addEventListener("click", () => showRegions(new Set()));
-  }
-  geographyRow.each.forEach((chip, index) => chip.addEventListener("click", () => {
+  const geographyChips = chipRow("geographies", geographies);
+  const [all, ...regionChips] = chipRow("regions", ["all", ...data.regions, "none"]);
+  const none = regionChips.pop();
+  all.classList.add("all");
+  none.classList.add("all");
+  all.addEventListener("click", () => showRegions(new Set(data.regions)));
+  none.addEventListener("click", () => showRegions(new Set()));
+  geographyChips.forEach((chip, index) => chip.addEventListener("click", () => {
     const geography = geographies[index];
     const next = new Set(shown);
     const choose = geographyState(geography) !== "true";
     for (const region of data.regions) if (geographyOf(region) === geography) { if (choose) next.add(region); else next.delete(region); }
     showRegions(next);
   }));
-  regionRow.each.forEach((chip, index) => {
+  regionChips.forEach((chip, index) => {
     const region = data.regions[index];
     chip.dataset.region = region;
     chip.addEventListener("click", () => {
@@ -740,12 +1167,10 @@ function configureRegionFilter() {
     });
   });
   return () => {
-    for (const row of [geographyRow, regionRow]) {
-      row.all.setAttribute("aria-pressed", String(shown.size === data.regions.length));
-      row.none.setAttribute("aria-pressed", String(shown.size === 0));
-    }
-    geographyRow.each.forEach((chip, index) => chip.setAttribute("aria-pressed", geographyState(geographies[index])));
-    for (const chip of regionRow.each) chip.setAttribute("aria-pressed", String(shown.has(chip.dataset.region)));
+    all.setAttribute("aria-pressed", String(shown.size === data.regions.length));
+    none.setAttribute("aria-pressed", String(shown.size === 0));
+    geographyChips.forEach((chip, index) => chip.setAttribute("aria-pressed", geographyState(geographies[index])));
+    for (const chip of regionChips) chip.setAttribute("aria-pressed", String(shown.has(chip.dataset.region)));
   };
 }
 
@@ -764,6 +1189,12 @@ async function loadAws(supersede = false, current = () => true) {
   const regionsChanged = next.regions.join() !== data.regions.join();
   data = next;
   if (regionsChanged) {
+    for (const region of amountDrafts?.keys() ?? []) {
+      if (!data.regions.includes(region)) {
+        amountDrafts.delete(region);
+        showAmountStatus("");
+      }
+    }
     shown = new Set(allShown ? data.regions : data.regions.filter(region => shown.has(region)));
     markRegions = configureRegionFilter();
     markRegions();
@@ -776,7 +1207,37 @@ async function loadAws(supersede = false, current = () => true) {
   draw();
   return {readAt: data.read_at, renderSeconds: data.render_seconds};
 }
-createPageRefresh(loadAws,()=>0,()=>'',{readAt:data.read_at,renderSeconds:data.render_seconds});
+const updates = createPageRefresh(loadAws,()=>0,()=>'',{readAt:data.read_at,renderSeconds:data.render_seconds});
+const imageReadButton = document.getElementById("image-read-now");
+const imageReadStatus = document.getElementById("image-read-status");
+
+function showImageReadStatus(text) {
+  imageReadStatus.textContent = text;
+  imageReadStatus.hidden = !text;
+}
+
+imageReadButton.addEventListener("click", async () => {
+  const focused = imageReadButton === document.activeElement;
+  imageReadButton.disabled = true;
+  showImageReadStatus("Reading images…");
+  updates.abandon();
+  try {
+    const response = await fetch("/console/aws/image-read", {method: "POST",
+      headers: {"Content-Type": "application/x-www-form-urlencoded"},
+      body: new URLSearchParams({read_images: "now"})});
+    if (!response.ok) {
+      const result = await response.json().catch(() => ({}));
+      throw new Error(result.reason || "Image storage could not be read. Try again.");
+    }
+    await updates.refresh(true);
+    showImageReadStatus("");
+  } catch (error) {
+    showImageReadStatus(error.message || "Image storage could not be read. Try again.");
+  } finally {
+    imageReadButton.disabled = false;
+    if (focused && document.activeElement === document.body) imageReadButton.focus({preventScroll: true});
+  }
+});
 </script>
 </body>
 </html>

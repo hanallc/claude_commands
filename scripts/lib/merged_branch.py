@@ -62,6 +62,34 @@ def local_tip(run: git_merge_tree.GitRunner, ref: str) -> str:
     return tip
 
 
+class AdvertisedHeads:
+    """The heads that each origin URL advertises, read once for a scan of many branches.
+
+    A later push can make a read tip old. An origin deletion still checks its tip with a lease.
+    """
+
+    def __init__(self) -> None:
+        self._heads: dict[str, dict[str, str]] = {}
+
+    def tip(self, run: git_merge_tree.GitRunner, ref: str, origin: str) -> str:
+        if origin not in self._heads:
+            result = run("ls-remote", "--heads", "--", origin)
+            if result.returncode:
+                raise OSError(git_failure(result))
+            heads: dict[str, str] = {}
+            for line in result.stdout.splitlines():
+                commit, _, name = line.partition("\t")
+                if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", commit) or name in heads:
+                    raise ValueError(f"origin advertised an invalid commit for {name}")
+                heads[name] = commit
+            self._heads[origin] = heads
+        return self._heads[origin].get(ref, "")
+
+
+def advertised_tip(run: git_merge_tree.GitRunner, ref: str, origin: str, heads: AdvertisedHeads | None) -> str:
+    return heads.tip(run, ref, origin) if heads else origin_tip(run, ref, origin)
+
+
 def origin_tip(run: git_merge_tree.GitRunner, ref: str, origin: str = "origin") -> str:
     result = run("ls-remote", "--exit-code", "--heads", "--", origin, ref)
     if result.returncode == 2:
@@ -91,7 +119,8 @@ def require_commit(run: git_merge_tree.GitRunner, tip: str, origin: str = "origi
         raise OSError(f"{tip} is not a readable commit")
 
 
-def read_tips(run: git_merge_tree.GitRunner, branch: str, origin: str = "origin") -> BranchTips:
+def read_tips(run: git_merge_tree.GitRunner, branch: str, origin: str = "origin",
+              heads: AdvertisedHeads | None = None) -> BranchTips:
     """Read exact local and origin tips without updating Git refs."""
     ref = f"refs/heads/{branch}"
     if run("check-ref-format", ref).returncode:
@@ -102,7 +131,7 @@ def read_tips(run: git_merge_tree.GitRunner, branch: str, origin: str = "origin"
     except (OSError, subprocess.SubprocessError) as error:
         local_state = UnreadableTip(str(error))
     try:
-        if tip := origin_tip(run, ref, origin):
+        if tip := advertised_tip(run, ref, origin, heads):
             require_commit(run, tip, origin)
             origin_state: TipState = PresentTip(tip)
         else:
@@ -133,7 +162,7 @@ class CleanupTips:
         return commits
 
 
-def read_cleanup_tips(run: git_merge_tree.GitRunner, branch: str) -> CleanupTips:
+def read_cleanup_tips(run: git_merge_tree.GitRunner, branch: str, heads: AdvertisedHeads | None = None) -> CleanupTips:
     """Read the exact tips at the local, fetch, and push refs."""
     result = run("remote", "get-url", "origin")
     if result.returncode:
@@ -152,13 +181,13 @@ def read_cleanup_tips(run: git_merge_tree.GitRunner, branch: str) -> CleanupTips
         resolved = run("ls-remote", "--get-url", "--", url)
         if resolved.returncode or resolved.stdout.removesuffix("\n") != url:
             raise OSError("Git rewrites a resolved origin URL")
-    branches = read_tips(run, branch, origin)
+    branches = read_tips(run, branch, origin, heads)
     if failures := branches.failures():
         raise OSError(", ".join(f"cannot read {source} tip: {reason}" for source, reason in failures))
     push_tip = branches.origin
     if push_url != origin:
         try:
-            if tip := origin_tip(run, f"refs/heads/{branch}", push_url):
+            if tip := advertised_tip(run, f"refs/heads/{branch}", push_url, heads):
                 require_commit(run, tip, push_url)
                 push_tip = PresentTip(tip)
             else:
@@ -168,18 +197,23 @@ def read_cleanup_tips(run: git_merge_tree.GitRunner, branch: str) -> CleanupTips
     return CleanupTips(origin, branches, push_url, push_tip)
 
 
+class NotReached(ValueError):
+    """A branch tip that the target branch does not contain."""
+
+
 def require_ancestors(run: git_merge_tree.GitRunner, tips: CleanupTips, target: str, label: str) -> None:
     unmerged = [(source, tip) for source, tip in tips.commits() if not is_ancestor(run, tip, target)]
     if unmerged:
         sides = ", ".join(source for source, _ in unmerged)
         commits = ", ".join(dict.fromkeys(tip for _, tip in unmerged))
-        raise ValueError(f"work has not reached {label} ({sides}): {commits}")
+        raise NotReached(f"work has not reached {label} ({sides}): {commits}")
 
 
-def require_on_main(run: git_merge_tree.GitRunner, tips: CleanupTips, *, publication: str = "") -> None:
+def require_on_main(run: git_merge_tree.GitRunner, tips: CleanupTips, *, publication: str = "",
+                    heads: AdvertisedHeads | None = None) -> None:
     if not tips.commits():
         return
-    main = origin_tip(run, "refs/heads/main", tips.fetch_url)
+    main = advertised_tip(run, "refs/heads/main", tips.fetch_url, heads)
     if not main:
         raise OSError("origin has no main branch")
     require_commit(run, main, tips.fetch_url)

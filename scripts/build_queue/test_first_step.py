@@ -26,7 +26,10 @@ from scripts.build_queue.placement_test_support import (
 from scripts.copies import copies
 from scripts.lib import build_folders, conf
 from scripts.lib.build_copies import CopyQueuePosition
-from scripts.lib.build_steps import CLAIM_FAILURE_SUFFIX, GATE_PRELAUNCH_REFUSED_STATUS, GATE_UNSETTLED_LAUNCH_STATUS, command_job
+from scripts.lib.build_steps import (
+    CLAIM_FAILURE_SUFFIX, GATE_MACHINE_FAILURE_STATUS, GATE_PRELAUNCH_REFUSED_STATUS, GATE_UNSETTLED_LAUNCH_STATUS,
+    command_job,
+)
 from scripts.mac_test import claim_state
 from scripts.message.session_send_test_support import forbid_real_sender
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -54,7 +57,7 @@ def gate_source(fixture: PlacementFixture, repository: str, *, enabled: str = "o
         + f"enabled.mac-linux={enabled}\n")
     _ = write_config_fixture(fixture.root / "mac_linux.conf",
         "ssh.hops=fixture-mac fixture-guest\nguest.user=fixture\n")
-    _ = write_config_fixture(fixture.root / "hana_aws.conf", "enabled=on\n")
+    _ = write_config_fixture(fixture.root / "hana_aws.conf")
     source = fixture.root / (".claude" if repository == "claude_commands" else repository)
     source.mkdir()
     for command in (("init", "-q"), ("remote", "add", "origin", f"https://example.invalid/{repository}.git"),
@@ -205,6 +208,7 @@ class FirstStepTests(unittest.TestCase):
                 nightly = (*GATE_COMMAND[:2], "--nightly", "--merge-branch", "main", "--unit", "fixture")
                 candidates = (cloud, mac_linux_candidate(), local)
                 names = tuple(candidate.destination.target for candidate in candidates)
+                # The default request offers AWS alone while AWS is on; named targets keep all three (List 2521).
                 for command in (named, nightly):
                     with self.subTest(command=command):
                         submit.reset_mock()
@@ -212,7 +216,7 @@ class FirstStepTests(unittest.TestCase):
                             grant_for_gate = admitted.grant
                             assert isinstance(grant_for_gate, first_step.OwnedGatePlacement)
                             self.assertEqual(grant_for_gate.grant.assignment.destination, local.destination)
-                            self.assertEqual(grant_for_gate.request.constraints.candidates, candidates)
+                            self.assertEqual(grant_for_gate.request.constraints.candidates, (cloud,))
                         submit.assert_called_once()
                         with first_step.admitted_run(command, source, targets=names) as admitted:
                             mixed_grant = admitted.grant
@@ -227,8 +231,9 @@ class FirstStepTests(unittest.TestCase):
     def check_gate_mode_candidates(self, *, register_aws: bool) -> None:
         with PlacementFixture() as fixture:
             source = gate_source(fixture, "claude_commands")
-            cloud = (register_scaler(fixture),) if register_aws else ()
-            expected = (*cloud, mac_linux_candidate(), local_candidate(fixture))
+            local = local_candidate(fixture)
+            # While AWS can start the gate, AWS is the only default target (List 2521).
+            expected = (register_scaler(fixture),) if register_aws else (mac_linux_candidate(), local)
             requests: list[wire.PlacementRequest] = []
             wait_for_grant = cast(Callable[[wire.PlacementRequest], wire.Assignment | wire.LocalPlacementGranted],
                                   getattr(first_step, "_placement_grant"))
@@ -289,12 +294,13 @@ class FirstStepTests(unittest.TestCase):
                 self.assertEqual(len(requests), 6)
                 if register_aws:
                     registry = fixture.root / "build_targets.conf"
-                    cloud_settings = fixture.root / "cloud_gate.conf"
-                    for switch_file, key in ((registry, f"enabled.{SCALER_TARGET_NAME}"), (cloud_settings, "enabled")):
-                        _ = write_config_fixture(switch_file, f"{key}=off\n")
+                    for key, disabled in ((f"enabled.{SCALER_TARGET_NAME}", "off"),
+                                          (f"lanes.{SCALER_TARGET_NAME}.claude_commands", "0")):
+                        original_value = conf.read(registry).text(key)
+                        _ = write_config_fixture(registry, f"{key}={disabled}\n")
                         self.assertEqual(first_step.gate_targets(GATE_COMMAND, source).names, ("mac-linux", "natedev"))
-                        _ = write_config_fixture(switch_file, f"{key}=on\n")
-                    for exit_code in (GATE_PRELAUNCH_REFUSED_STATUS, GATE_UNSETTLED_LAUNCH_STATUS):
+                        _ = write_config_fixture(registry, f"{key}={original_value}\n")
+                    for exit_code in (GATE_PRELAUNCH_REFUSED_STATUS, GATE_UNSETTLED_LAUNCH_STATUS, GATE_MACHINE_FAILURE_STATUS):
                         with self.subTest(exit_code=exit_code), first_step.admitted_run(GATE_COMMAND, source) as admitted:
                             admitted.handoff(source)
                             original = client.read_assignment(admitted.assignment_file).assignment
@@ -320,19 +326,19 @@ class FirstStepTests(unittest.TestCase):
                             self.assertEqual(local.sidecar, sidecar)
                             self.assertEqual(run.call_count, 2)
                             self.assertEqual(decline.call_count, int(exit_code == GATE_PRELAUNCH_REFUSED_STATUS))
-                            if exit_code == GATE_UNSETTLED_LAUNCH_STATUS:
+                            if exit_code != GATE_PRELAUNCH_REFUSED_STATUS:
                                 settle.assert_called_once()
                                 sent = cast(object, settle.call_args.args[0])
                                 assert isinstance(sent, wire.SettlementRequest)
                                 self.assertEqual(sent.assignment, original)
                             else:
                                 settle.assert_not_called()
-                            if exit_code == GATE_UNSETTLED_LAUNCH_STATUS:
+                            if exit_code != GATE_PRELAUNCH_REFUSED_STATUS:
                                 could_not_settle = wire.AdmissionUnavailable("the queue is unavailable")
                                 run = mock.Mock(return_value=subprocess.CompletedProcess(GATE_COMMAND, exit_code))
                                 with mock.patch.object(client, "request_settlement", side_effect=could_not_settle):
                                     blocked = admitted.run_gate(run)
-                                self.assertEqual(blocked.returncode, GATE_UNSETTLED_LAUNCH_STATUS)
+                                self.assertEqual(blocked.returncode, exit_code)
                                 self.assertIn("launch settlement", blocked.stderr)
                                 run.assert_called_once()
 
@@ -353,7 +359,30 @@ class FirstStepTests(unittest.TestCase):
                               mock.patch.object(queue_place, "wait_for_placement", return_value=exhausted)):
                             result = admitted.run_gate(run)
                         self.assertEqual(result.returncode, GATE_PRELAUNCH_REFUSED_STATUS)
-                        self.assertEqual(result.stderr, "Gate placement blocked\n")
+                        self.assertEqual(result.stderr, "Gate placement blocked. no capacity\n")
+                        run.assert_called_once()
+
+                    with first_step.admitted_run(GATE_COMMAND, source) as admitted:
+                        admitted.handoff(source)
+                        original = client.read_assignment(admitted.assignment_file).assignment
+                        reason = "AWS gate took no run. image or stack is absent"
+                        refusal = wire.ClaimFailure("aws-closed", original, reason)
+                        report = admitted.assignment_file.with_name(admitted.assignment_file.name + CLAIM_FAILURE_SUFFIX)
+                        _ = report.write_text(admission_wire.encode_request(refusal))
+                        # A final AWS decline closes only AWS, so the wrapper places again instead of stopping.
+                        closed = wire.DispatchStatus(original, placement.ClosedAssignment(reason),
+                            placement.PermissionAvailable(), retry=placement.DoNotRetry(reason))
+                        exhausted = wire.DispatchStatus(placement.UnknownAssignment(original.episode, ""),
+                            placement.ClosedAssignment(reason), placement.NoLaunchPermission(reason),
+                            "no machine is left", placement.DoNotRetry(reason))
+                        run = mock.Mock(return_value=subprocess.CompletedProcess(GATE_COMMAND, GATE_PRELAUNCH_REFUSED_STATUS))
+                        with (mock.patch.object(client, "claim_failure", return_value=closed),
+                              mock.patch.object(first_step, "_placement_grant", side_effect=wait_for_grant),
+                              mock.patch.object(queue_place, "wait_for_placement", return_value=exhausted) as place):
+                            result = admitted.run_gate(run)
+                        place.assert_called_once()
+                        self.assertEqual(result.returncode, GATE_PRELAUNCH_REFUSED_STATUS)
+                        self.assertEqual(result.stderr, "Gate placement blocked. no machine is left\n")
                         run.assert_called_once()
 
     def test_explicit_gate_targets_override_the_claude_default(self) -> None:
@@ -368,6 +397,24 @@ class FirstStepTests(unittest.TestCase):
             self.assertTrue(inherited.caller_supplied)
             self.assertEqual(dict(inherited.exclusions), {
                 "aws": placement.GATE_CALLER_EXCLUSION, "natedev": placement.GATE_CALLER_EXCLUSION})
+
+    def test_pinned_gate_keeps_only_aws_and_refuses_a_pin_that_aws_cannot_take(self) -> None:
+        # List 931: a pinned run never runs on another machine.
+        command = (*GATE_COMMAND, "--box-type", "c7a.8xlarge")
+        with PlacementFixture() as fixture:
+            source = gate_source(fixture, "claude_commands")
+            with mock.patch("scripts.aws_target.gate_pin.read_pin_refusal", return_value=None):
+                with mock.patch.dict(os.environ, {"BUILDLOG_GATE_TARGETS": "natedev,claude-aws"}):
+                    pinned = first_step.gate_targets(command, source=source)
+                with (mock.patch.dict(os.environ, {"BUILDLOG_GATE_TARGETS": "natedev"}),
+                      self.assertRaisesRegex(first_step.FirstStepRefused, "^gate.py --box-type c7a.8xlarge runs only on AWS: ")):
+                    _ = first_step.gate_targets(command, source=source)
+            self.assertEqual(pinned.names, ("claude-aws",))
+            self.assertEqual(dict(pinned.exclusions)["natedev"], "gate.py --box-type c7a.8xlarge runs only on AWS")
+            with (mock.patch("scripts.aws_target.gate_pin.read_pin_refusal", return_value="--box-type c7a.8xlarge is not a deployed gate type"),
+                  mock.patch.dict(os.environ, {"BUILDLOG_GATE_TARGETS": "claude-aws"}),
+                  self.assertRaisesRegex(first_step.FirstStepRefused, "not a deployed gate type")):
+                _ = first_step.gate_targets(command, source=source)
 
     def test_copies_run_nested_named_gate_reuses_the_parent_with_target_overrides(self) -> None:
         with PlacementFixture() as fixture:
@@ -455,7 +502,7 @@ class FirstStepTests(unittest.TestCase):
         with PlacementFixture() as fixture:
             source = gate_source(fixture, "claude_commands")
             command = (*GATE_COMMAND[:2], "--nightly")
-            _ = write_config_fixture(fixture.root / "cloud_gate.conf", "enabled=on\n")
+            _ = write_config_fixture(fixture.root / "build_targets.conf", "enabled.claude-aws=on\n")
             with mock.patch.dict(os.environ, {"BUILDLOG_GATE_TARGETS": ""}):
                 selected = first_step.gate_targets(command, source)
             self.assertEqual(selected.names, ("mac-linux", "natedev"))
@@ -466,12 +513,18 @@ class FirstStepTests(unittest.TestCase):
             source = gate_source(fixture, "claude_commands")
             _ = register_scaler(fixture)
             with mock.patch.dict(os.environ, {"BUILDLOG_GATE_TARGETS": ""}):
+                # While AWS is on, a gate goes only to AWS (List 2521).
                 enabled = first_step.gate_targets(GATE_COMMAND, source)
-                self.assertEqual(enabled.names, ("claude-aws", "mac-linux", "natedev"))
-                self.assertEqual(enabled.exclusions, ())
+                self.assertEqual(enabled.names, ("claude-aws",))
+                self.assertEqual(enabled.exclusions, (("natedev", gate_targets.AWS_FIRST_REASON),
+                                                      ("mac-linux", gate_targets.AWS_FIRST_REASON)))
+                # A direct gate cannot take AWS, so it keeps the local targets.
+                direct = first_step.gate_targets(GATE_COMMAND, source, aws_first=False)
+                self.assertEqual(direct.names, ("claude-aws", "mac-linux", "natedev"))
+                self.assertEqual(direct.exclusions, ())
                 selected = first_step.gate_targets(GATE_COMMAND, source, requested="natedev,claude-aws")
                 self.assertEqual(selected.exclusions, (("mac-linux", placement.GATE_CALLER_EXCLUSION),))
-                _ = write_config_fixture(fixture.root / "cloud_gate.conf", "enabled=off\n")
+                _ = write_config_fixture(fixture.root / "build_targets.conf", "enabled.claude-aws=off\n")
                 disabled = first_step.gate_targets(GATE_COMMAND, source)
                 self.assertEqual(disabled.names, ("mac-linux", "natedev"))
                 self.assertEqual(disabled.exclusions, (("aws", cloud_gate_off_reason(AwsOff())),))
@@ -480,10 +533,10 @@ class FirstStepTests(unittest.TestCase):
         with PlacementFixture() as fixture:
             source = gate_source(fixture, "claude_commands")
             _ = register_scaler(fixture)
-            _ = write_config_fixture(fixture.root / "cloud_gate.conf", "enabled=off\n")
+            _ = write_config_fixture(fixture.root / "build_targets.conf", "enabled.claude-aws=off\n")
             targets = first_step.gate_targets(GATE_COMMAND, source, requested="natedev,claude-aws")
             owner = fixture.fixture_owner(os.getpid(), "123")
-            def check_request(request: wire.PlacementRequest, _reason: str) -> wire.Assignment:
+            def check_request(request: wire.PlacementRequest, _reason: str, **_options: object) -> wire.Assignment:
                 scaler = next(candidate for candidate in request.constraints.candidates
                               if candidate.destination.provider == "scaler")
                 affected = (placement.CandidateEligibility(scaler.destination, scaler.eligibility),)
@@ -505,10 +558,10 @@ class FirstStepTests(unittest.TestCase):
             _ = write_config_fixture(fixture.root / "build_targets.conf",
                 "targets=mac-linux,natedev,claude-aws\nkind.claude-aws=scaler\n"
                 + "settings.claude-aws=cloud_gate.conf\nenabled.claude-aws=on\n")
-            _ = write_config_fixture(fixture.root / "cloud_gate.conf", "enabled=on\n")
+            _ = write_config_fixture(fixture.root / "build_targets.conf", "enabled.claude-aws=on\n")
             owner = fixture.fixture_owner(os.getpid(), "123")
 
-            def grant(request: wire.PlacementRequest, _reason: str) -> wire.Assignment:
+            def grant(request: wire.PlacementRequest, _reason: str, **_options: object) -> wire.Assignment:
                 candidate, = request.constraints.candidates
                 self.assertEqual(candidate.destination.target, "claude-aws")
                 self.assertEqual(candidate.destination.provider, "scaler")
@@ -636,6 +689,23 @@ class FirstStepTests(unittest.TestCase):
             admitted.close()
             cancel.assert_called_once()
             self.assertIsInstance(admitted.grant, first_step.HandedOff)
+
+    def test_a_source_mismatch_gives_both_keys_and_the_read_result(self) -> None:
+        def assignment(source_key: execution_identity.SourceIdentity) -> placement.PlacementAssignment:
+            return placement.PlacementAssignment("episode", "attempt",
+                placement.PlacementDestination("local", "natedev", "fixture-host", claim_state.WHOLE_MAC),
+                source_key, placement.SubmittingOwner("fixture-host", 1, "2"), NoOwningSession(), 0)
+
+        placed = assignment(execution_identity.SourceKeyKnown("placed"))
+        for read, expected in (("placed", None),
+                               ("changed", "placement key placed, checkout key changed"),
+                               (None, "placement key placed, checkout key read failed")):
+            with self.subTest(read=read), mock.patch.object(treekey, "tree_key", return_value=read):
+                self.assertEqual(first_step.source_mismatch(placed, Path("/fixture")), expected)
+        with mock.patch.object(treekey, "tree_key", return_value="placed"):
+            self.assertEqual(first_step.source_mismatch(
+                assignment(execution_identity.SourceKeyUnavailable("git failed")), Path("/fixture")),
+                "placement key unavailable (git failed), checkout key placed")
 
     def test_named_gate_places_one_request_and_exports_the_assignment(self) -> None:
         self.check_gate_placement((*GATE_COMMAND[:2], "--affected"),

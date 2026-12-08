@@ -17,11 +17,10 @@ from types import SimpleNamespace
 from typing import cast
 from unittest import mock
 
-from scripts.notify import gpu_xid
-from scripts.notify import push_texts
-from scripts.message import session_send
+from scripts.message import send, session_send
+from scripts.notify import gpu_xid, push_texts, pushover
 from scripts.notify.push_texts import ActionTemplate, PushExample, PushText, SessionTemplate
-from scripts.notify.user_action import ActionRequired, NO_SESSION_LINE, SessionLine
+from scripts.notify.user_action import ActionRequired, NO_SESSION_LINE, NoActionRequired, SessionLine
 from scripts.production import nightly_schedule
 
 
@@ -187,21 +186,133 @@ class PushTextTests(unittest.TestCase):
         self.assertEqual(example.name, "typical")
         push = push_texts.render_entry(entry, example.values)
         self.assertEqual(push.need, "blocked")
-        self.assertEqual(push.title, "Hana screenshot waits for the Mac")
-        self.assertEqual(push.action, ActionRequired("Unlock the Mac."))
-        self.assertEqual(push.body, "The screenshot starts when the Mac is ready. This alert stops on its own.")
+        self.assertEqual(push.title, "Mac lock blocks a Hana app screenshot")
+        self.assertEqual(push.action, ActionRequired("Unlock the Mac or log in. This clears the alert."))
+        self.assertEqual(push.session, SessionLine("phases"))
+        self.assertEqual(push.body, "This session needs a screenshot of the Hana app to continue its work.")
+        self.assertLessEqual(len(push.phone_message), 150)
+
+    def test_mac_lock_alert_passes_send_validation_with_or_without_an_owner(self) -> None:
+        for owner, expected in (("search-type", "search-type"), (" ", "unknown")):
+            with self.subTest(owner=owner):
+                push = push_texts.render("hana_shot.mac_locked", owner=owner)
+                argv = push_texts.user_send_argv(push, key="mac-lock-test")
+                options = send.parse([*argv[2:], "--clears-when", "true", "--recipient-key", "user"])
+                self.assertEqual(push.values, {"owner": expected})
+                self.assertEqual(options.text, f"Session: {expected}\n{push.body}")
+                self.assertEqual(options.action, push.action)
+                self.assertEqual(options.need, "blocked")
 
     def test_every_catalog_example_has_current_approval(self) -> None:
         entries = push_texts.catalog()
         self.assertTrue(entries, "push_catalog.ENTRIES must include script and nixos pushes")
         self.assertEqual(missing_approvals(entries, push_texts.REVIEWED_FILE), [])
 
+    def test_manual_quota_examples_report_the_observed_work_state(self) -> None:
+        entries = {entry.id: entry for entry in push_texts.catalog()}
+        forecast = entries["quota.codex_credits_forecast"]
+        example = next(row for row in forecast.examples if row.name == "manual_wait")
+        push = push_texts.render_entry(forecast, example.values)
+        self.assertEqual(push.title, "codex2 is running on paid credits")
+        self.assertEqual(push.body, "2,114 credits left; the run-out time is unknown.")
+        self.assertEqual(push.action, NoActionRequired())
+        self.assertEqual(push.values["destination"], "When credits run out, workers wait for Codex capacity.")
+
+        refusal = entries["quota.codex_refused"]
+        for case, account, outcome in (("manual_wait", "codex1", "The affected work is waiting."),
+                                       ("manual_no_workers", "codex2", "Codex workers are paused.")):
+            with self.subTest(case=case):
+                values = next(row.values for row in refusal.examples if row.name == case)
+                push = push_texts.render_entry(refusal, values)
+                self.assertEqual(push.title, "Codex work stopped for lack of usage")
+                self.assertEqual(push.action, ActionRequired(
+                    f"At chatgpt.com/codex/settings/usage, add credits for account {account}."))
+                self.assertEqual(push.body,
+                    f"Codex hit its usage limit on account {account} and stopped accepting coding jobs. "
+                    + f"{outcome} Adding credits lets Codex accept jobs again.")
+        self.assertEqual(push_texts.render_entry(refusal, {"account": "codex1"}).body,
+            "Codex hit its usage limit on account codex1 and stopped accepting coding jobs. "
+            + "Moving those jobs to Claude, the other coding assistant, also failed, so the work is paused. "
+            + "Adding credits lets Codex accept jobs again.")
+
+        stay = entries["quota.codex_workers_stay"]
+        for case, outcome in (("manual_wait", "workers wait for Codex capacity"),
+                              ("manual_no_workers", "Codex workers are paused.")):
+            with self.subTest(case=case):
+                values = next(row.values for row in stay.examples if row.name == case)
+                push = push_texts.render_entry(stay, values)
+                self.assertEqual(push.title, f"codex1 is empty; {outcome}")
+                self.assertEqual(push.body, "")
+                self.assertEqual(push.action, NoActionRequired())
+
+    def test_aws_snapshot_examples_show_the_approved_title_action_and_body(self) -> None:
+        entry = next(entry for entry in push_texts.catalog() if entry.id == "aws.snapshot_failed")
+        action = "Action: Do the step under For you on the console."
+        cases = {
+            "permission": (
+                "AWS refused a price read",
+                "AWS refused the us-east-2 price read, because our AWS setup does not allow it yet. "
+                + "The step adds the permission. After 2 hours without the read, "
+                + "test runs on AWS can pick a region that costs more.",
+            ),
+            "regional_permissions": (
+                "AWS refused 2 reads",
+                "AWS refused the price read in us-east-2, because our AWS setup does not allow it yet. "
+                + "AWS refused the Standard quota read in us-west-2, because our AWS setup does not allow it yet. "
+                + "The step adds the permission. After 2 hours without the reads, "
+                + "test runs on AWS can pick a region that costs more.",
+            ),
+        }
+        self.assertEqual({example.name for example in entry.examples}, set(cases))
+        for example in entry.examples:
+            with self.subTest(example=example.name):
+                title, body = cases[example.name]
+                body += "\nFor you: http://console.example:8765/console/?page=for-you"
+                push = push_texts.render_entry(entry, example.values)
+                self.assertEqual(push.posted_title, title)
+                self.assertEqual(push.message, f"{action}\n{body}")
+                self.assertEqual(push.phone_message, f"{action}\n\n{body}")
+
+    def test_aws_snapshot_refuses_a_read_without_a_region(self) -> None:
+        for failures in ("[]", json.dumps([{"read": "price"}]), json.dumps(["price"])):
+            with self.subTest(failures=failures), self.assertRaisesRegex(ValueError, "refused read"):
+                _ = push_texts.render("aws.snapshot_failed", failures=failures,
+                                      for_you_url="http://console.test:8769/console/?page=for-you")
+
+    def test_aws_snapshot_requires_failures_and_accepts_an_optional_url(self) -> None:
+        failures = '[{"region": "us-east-2", "read": "price"}]'
+        for values in ({}, {"for_you_url": ""}):
+            with self.subTest(values=values):
+                push = push_texts.render("aws.snapshot_failed", failures=failures, **values)
+                self.assertNotIn("For you:", push.phone_message)
+                self.assertIn("us-east-2", push.phone_message)
+        with self.assertRaisesRegex(ValueError, "supply failures"):
+            _ = push_texts.render("aws.snapshot_failed", for_you_url="http://console.test:8769/console/?page=for-you")
+
+    def test_aws_snapshot_push_uses_the_supplied_for_you_url(self) -> None:
+        url = "http://console.test:8769/console/?page=for-you"
+        for link in (url, ""):
+            with self.subTest(link=link):
+                command = [
+                    "--text-id", "aws.snapshot_failed",
+                    "--value", 'failures=[{"region": "us-east-2", "read": "price"}]',
+                ]
+                if link:
+                    command.extend(("--value", f"for_you_url={link}"))
+                push = pushover.parse(command)
+                assert push is not None
+                if link:
+                    self.assertEqual(push["message"].splitlines()[-1], f"For you: {link}")
+                else:
+                    self.assertNotIn("For you:", push["message"])
+                    self.assertTrue(push["message"].endswith("test runs on AWS can pick a region that costs more."))
+
     def test_every_catalog_example_fits_the_phone_title_and_body_limits(self) -> None:
         for entry in push_texts.catalog():
             for example in entry.examples:
                 with self.subTest(id=entry.id, example=example.name):
                     push = push_texts.render_entry(entry, example.values)
-                    text = push.message
+                    text = push.phone_message
                     if entry.id == "decision.choices":
                         self.assertLess(len(text), 1024)
                     else:
@@ -409,8 +520,8 @@ class PushTextTests(unittest.TestCase):
         entry = replace(self.entry(), session=SessionTemplate("{version}"))
         push = push_texts.render_entry(entry, {"version": "1.2"})
         self.assertEqual(push_texts.shown(entry),
-                         "test  Test.\n\nTemplate:\nTitle: Choose {version}\nSession: {version}\nAction: Reply upgrade or wait.\n"
-                         + "The check passed on {version}.\n\nExample (typical):\nTitle: Choose 1.2\n" + push.message)
+                         "test  Test.\n\nTemplate:\nTitle: Choose {version}\nSession: {version}\nAction: Reply upgrade or wait.\n\n"
+                         + "The check passed on {version}.\n\nExample (typical):\nTitle: Choose 1.2\n" + push.phone_message)
 
     def test_session_template_renders_before_action_and_body(self) -> None:
         entry = replace(self.entry(), session=SessionTemplate("{version}"))

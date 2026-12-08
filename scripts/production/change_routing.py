@@ -222,6 +222,20 @@ def _remote_document_route(document: staff.LiveDoc | staff.WrappedDoc, *,
             else ReviewDocumentRoute.REMOTE_LEGACY)
 
 
+class UnroutedAlertPolicy(Enum):
+    SEND_WHEN_UNTRACKED = "send alerts when routing does not track sources"
+    LOG_ONLY = "log without sending alerts"
+
+
+unrouted_alert_policy: UnroutedAlertPolicy = UnroutedAlertPolicy.SEND_WHEN_UNTRACKED
+
+
+def set_unrouted_alert_policy(policy: UnroutedAlertPolicy) -> None:
+    """Set the alert policy for this process."""
+    global unrouted_alert_policy
+    unrouted_alert_policy = policy
+
+
 class StaffRouting:
     """Read fixed producer identities and staff parent edges."""
 
@@ -383,7 +397,9 @@ class StaffRouting:
     def unrouted(self, review_list: Path, row: dict[str, str], note: str, producer: str) -> UnroutedChange:
         list_owner = self.list_owner(review_list)
         print(f"staff: {note[0].lower() + note[1:]} (change {list_owner}/{row['#']})", file=sys.stderr)
-        if self.sources is None and not row.get("Verdict") and _is_real_list(review_list, self._configured_folder) and self.record.production:
+        if (unrouted_alert_policy is UnroutedAlertPolicy.SEND_WHEN_UNTRACKED and self.sources is None
+                and not row.get("Verdict") and _is_real_list(review_list, self._configured_folder)
+                and self.record.production):
             root = self._review_root
             if not waits_for_user(review_list, row, root):
                 return UnroutedChange(note + "; no message goes out")

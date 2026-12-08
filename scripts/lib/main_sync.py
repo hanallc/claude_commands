@@ -35,7 +35,8 @@ from pathlib import Path
 from typing import cast
 from uuid import uuid4
 
-from scripts.lib import conf, waiting_rows
+from scripts.alerts import switch
+from scripts.lib import conf, main_publish, waiting_rows
 from scripts.lib.file_lock import exclusive
 from scripts.message import session_send
 from scripts.lib.process_failure import failure_detail
@@ -240,7 +241,8 @@ def sync(checkout: Path) -> Outcome:
             tracked = _git(checkout, "update-ref", TRACKING_REF, tip, old_tip or "0" * len(tip))
             if tracked.returncode:
                 return Outcome("fetch-failed", _first_line(tracked))
-            return _advance(checkout, move, pending)
+            outcome = _advance(checkout, move, pending)
+        return outcome
     except waiting_rows.Diverged:
         return Outcome("diverged", f"{checkout} main holds commits not on origin/main, so it cannot fast-forward")
     except (OSError, UnicodeError, ValueError, ProductionPathsError) as error:
@@ -251,13 +253,14 @@ def sync(checkout: Path) -> Outcome:
 
 def _advance(checkout: Path, move: waiting_rows.CheckoutMove, pending: waiting_rows.LockedJournal) -> Outcome:
     if move.head == move.tip:
+        main_publish.retry_live_readers(checkout)
         return Outcome(CURRENT, move.head[:8])
     blocking_details: list[str] = []
     waiting = set(waiting_rows.waiting_files(checkout)) | waiting_rows.pending_files(checkout, pending).keys()
     interrupted = _finish_interrupted_update(checkout, move, blocking_details, waiting)
     if blocking_details:
         return Outcome("dirty", f"{checkout} has local changes that block the update ({', '.join(blocking_details)})")
-    waiting_rows.apply_move(checkout, waiting_rows.check_move(checkout, move, pending), pending)
+    main_publish.apply_live_move(checkout, move, pending)
     suffix = "; finished an interrupted update" if interrupted else ""
     return Outcome(ADVANCED, f"{move.head[:8]}..{move.tip[:8]}{suffix}")
 
@@ -275,7 +278,13 @@ def record(outcome: Outcome, checkout: Path, now: float) -> None:
                                   "detail": outcome.detail}) + "\n")
 
 
+# The main sync failed row on the Alerts page (scripts/alerts/registry.py).
+SYNC_ALERT = 20
+
+
 def notify(name: str, outcome: Outcome) -> None:
+    if not switch.allowed(SYNC_ALERT):
+        return
     minutes = conf.read("send").number("main_sync_repeat_minutes")
     host = socket.gethostname()
     text = (f"main sync on {host}: {outcome.detail}. Commands there stay old until this is "

@@ -7,7 +7,7 @@ import json
 import sys
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -28,7 +28,7 @@ from scripts.review_links import (
     image_store, new_item_dialog, question_path, question_record,
     review_events, review_items, review_submissions,
 )
-from scripts.review_links.review_events import ReviewLog
+from scripts.review_links.review_events import ReviewLog, is_staff_reply as _answer_event
 
 
 @dataclass(frozen=True)
@@ -79,6 +79,7 @@ class UnfinishedQuestionReservation:
 class Exchange(list_exchange.Exchange):
     list_links: tuple[ListLink, ...]
     question_route: ResolvedQuestionDestination | QuestionRoute = field(default=QuestionRoute.ORDINARY, kw_only=True)
+    source_title: str = field(default="", kw_only=True, compare=False)
 
     @property
     def question_origin(self) -> the_list.NativeQuestionItem | the_list.NoQuestionItem:
@@ -151,10 +152,6 @@ def _reply_origin(position: int, event: ReviewLog) -> TaggedReply | LoggedReply:
     return TaggedReply(event.feedback_request_id) if event.feedback_request_id else LoggedReply(position, event_digest(event))
 
 
-def _answer_event(event: ReviewLog) -> bool:
-    return event.who != Nate.USER and event.words.startswith("Answer: ") and bool(event.words[8:].strip())
-
-
 def _event_position(reply: ReplyOrigin, log: tuple[ReviewLog, ...]) -> int | None:
     if isinstance(reply, LoggedReply):
         if 0 <= reply.position < len(log) and event_digest(log[reply.position]) == reply.digest:
@@ -210,7 +207,7 @@ def _terminal_boundary(event: ReviewLog) -> bool:
     return (words.partition(": ")[0] in ("approve", "decline", "answer", "superseded followup")
             or words.startswith("approved, assigned to ")
             or (words.startswith("user chose ") and words.endswith("; superseded the previous wait."))
-            or (words.startswith("review ") and " superseded the " in words
+            or (words.startswith(("review ", "change review")) and " superseded the " in words
                 and words.endswith(" before the answer arrived.")))
 
 
@@ -832,14 +829,41 @@ class ExchangeVerifier:
         filed = review_items.moment(fields["since"], zone)
         closed = record.status == "closed"
         if source is Source.STAFF_QUESTION:
-            answered = next((event for event in reversed(log)
-                             if event.who == Nate.USER and event.words.startswith("answer: ")), None)
-            answer = (ExchangeAnswer(answered.words.removeprefix("answer: "), answered.time, AnswerRead.NOT_TRACKED)
-                      if answered is not None else QuestionWithoutAnswer.CLOSED if closed else QuestionWithoutAnswer.OPEN)
-            self.verified_handoff_ids.add("initial")
-            yield Exchange(source, key, "initial", Direction.QUESTION_TO_NATE, initial, filed, record.asker,
-                           Nate.USER, answer, links, binding=ExchangeBinding(QuestionRecord("initial"),
+            episode = fields.get("permission_refusal_reopened_by", "")
+            identity = update_registration.staff_question_exchange_id(fields)
+            refusal = "permission_refusals" in fields
+            answers = {
+                update_registration.staff_question_episode_id(event.feedback_request_id) if refusal else "initial":
+                    ExchangeAnswer(event.words.removeprefix("answer: "), event.time, AnswerRead.NOT_TRACKED)
+                for event in log if event.who == Nate.USER and event.words.startswith("answer: ")
+            }
+            if episode and not self.filed:
+                for previous_id, previous_answer in answers.items():
+                    if previous_id == identity:
+                        continue
+                    question = initial.partition("\n\nThe work stopped again.")[0] if previous_id == "initial" else initial
+                    self.verified_handoff_ids.add(previous_id)
+                    yield Exchange(source, key, previous_id, Direction.QUESTION_TO_NATE, question, filed,
+                                   record.asker, Nate.USER, previous_answer, links,
+                                   binding=ExchangeBinding(QuestionRecord(previous_id), ReplyWithoutEvent.NATIVE_RECORD))
+            answer = answers.get(identity, QuestionWithoutAnswer.CLOSED if closed else QuestionWithoutAnswer.OPEN)
+            self.verified_handoff_ids.add(identity)
+            yield Exchange(source, key, identity, Direction.QUESTION_TO_NATE, initial, filed, record.asker,
+                           Nate.USER, answer, links, binding=ExchangeBinding(QuestionRecord(identity),
                                ReplyWithoutEvent.NATIVE_RECORD if isinstance(answer, ExchangeAnswer) else ReplyWithoutEvent.NO_ANSWER))
+            if episode:
+                for saved in self.filed.values():
+                    if (saved.exchange_id != identity and saved.direction is Direction.QUESTION_TO_NATE
+                            and isinstance(saved.answer, QuestionWithoutAnswer)):
+                        previous = answers.get(saved.exchange_id, QuestionWithoutAnswer.CLOSED)
+                        if previous is saved.answer:
+                            continue
+                        self.verified_handoff_ids.add(saved.exchange_id)
+                        yield Exchange(saved.source, key, saved.exchange_id, saved.direction, saved.question,
+                                       saved.asked_at, saved.asker, saved.answerer, previous, links,
+                                       binding=ExchangeBinding(QuestionRecord(saved.exchange_id),
+                                           ReplyWithoutEvent.NATIVE_RECORD if isinstance(previous, ExchangeAnswer)
+                                           else ReplyWithoutEvent.NO_ANSWER))
         replies = fields.get("followups", [])
         positions = self._native_positions()
         derived = (self._staff_log_reply()
@@ -882,13 +906,16 @@ class ExchangeVerifier:
             self.verified_handoff_ids.add(identity)
             yield Exchange(source, key, identity, Direction.ANSWER_TO_NATE, reply["followup"],
                            asked_at, Nate.USER, author, answer, links, binding=binding)
-        if source is Source.SCOPED_REPLY and not closed and (pending := fields.get("followup")) is not None:
-            identity = f"followup:{len(replies) + 1}"
+        identity = f"followup:{len(replies) + 1}"
+        if not closed and (pending := fields.get("followup")) is not None:
             self.verified_handoff_ids.add(identity)
             yield Exchange(source, key, identity, Direction.ANSWER_TO_NATE, pending["text"],
-                           review_items.moment(pending["sent"], zone), Nate.USER, record.owner,
+                           review_items.moment(pending["sent"], zone), Nate.USER, pending.get("recipient", record.owner),
                            QuestionWithoutAnswer.OPEN, links,
                            binding=ExchangeBinding(QuestionRecord(identity), ReplyWithoutEvent.NO_ANSWER))
+        elif (closed and source is Source.STAFF_QUESTION and (saved := self.filed.get(identity)) is not None
+              and saved.direction is Direction.ANSWER_TO_NATE and saved.answer is QuestionWithoutAnswer.OPEN):
+            yield replace(_saved_scoped_exchange(saved, links, read_times, closed), answer=QuestionWithoutAnswer.CLOSED)
 
     def _native_positions(self) -> dict[int, VerifiedReply]:
         record = self.source
@@ -1279,7 +1306,8 @@ class ExchangeVerifier:
             if ("review_submission" not in record.item and
                     (record.status != "closed" or any(event.who == Nate.USER and event.words.startswith("answer: ")
                                                       for event in self.log))
-                    and not any(row.exchange_id == "initial" for row in saved)):
+                    and not any(row.exchange_id == update_registration.staff_question_exchange_id(record.item)
+                                for row in saved)):
                 return False
             words = {value.exchange_id: (value.question, value.answer.text)
                      for value in saved if isinstance(value.answer, ExchangeAnswer)}
@@ -1287,7 +1315,7 @@ class ExchangeVerifier:
             pending = record.item.get("followup")
             return (all(words.get(f"followup:{index}") == (pair["followup"], pair["reply"])
                         for index, pair in enumerate(replies, 1))
-                    and ("review_submission" not in record.item or pending is None or any(
+                    and (record.status == "closed" or pending is None or any(
                         row.exchange_id == f"followup:{len(replies) + 1}" and row.question == pending["text"]
                         and row.answer is QuestionWithoutAnswer.OPEN for row in saved)))
         return False
@@ -1458,7 +1486,9 @@ def _native_question_exchanges(record: update_registration.QuestionRecord, key: 
     route = resolve_legacy_question_destination(origin, links, record=record, filing=filing, studio=studio)
     destinations = (route.destination,) if isinstance(route, ResolvedQuestionDestination) else ()
     accepted = ExchangeVerifier(record, zone, members, history).resolve(key, destinations, unresolved)
-    return replace(accepted, exchanges=tuple(replace(exchange, question_route=route) for exchange in accepted))
+    title = record.item["text"] if "permission_refusals" in record.item else ""
+    return replace(accepted, exchanges=tuple(replace(exchange, question_route=route, source_title=title)
+                                             for exchange in accepted))
 
 
 def _studio_question_route(folder: Path, origin: the_list.NativeQuestionItem,
@@ -1938,7 +1968,7 @@ def file_source(plan: FilingPlan, members: staff.StaffSnapshot, reload: ReloadEx
             owner = staff.StaffId(actor) if not isinstance(actor, RecordedAnswerer) else staff.StaffId("")
         if not first.question.strip():
             raise the_list.ListError("The source question has no text.")
-        title = review_submissions.submission_title(first.question)
+        title = first.source_title or review_submissions.submission_title(first.question)
         if submission_question is the_list.NoQuestionItem.ORDINARY:
             submission_question = first.question_origin
         try:
@@ -1950,22 +1980,37 @@ def file_source(plan: FilingPlan, members: staff.StaffSnapshot, reload: ReloadEx
             return NoExchangeFiling.SOURCE_NO_LONGER_ELIGIBLE
 
 
-def _file_live(reload: ReloadExchanges, members: staff.StaffSnapshot, key: str) -> None:
+class _LiveFiling(StrEnum):
+    BEST_EFFORT = "report filing errors after a source write"
+    REQUIRED = "require a Studio item"
+    EXISTING = "require the update when a Studio item exists"
+
+
+def _file_live(reload: ReloadExchanges, members: staff.StaffSnapshot, key: str, *,
+               filing: _LiveFiling = _LiveFiling.BEST_EFFORT) -> None:
     try:
         entries = _strict_list_entries()
         filed = ((investigation.ListDestination(entry.keeper, entry.item.number), exchange)
                  for entry in entries for exchange in entry.item.filed_exchanges if exchange.source_key == key)
         plans = tuple(_plans(reload(), filed))
     except (OSError, ValueError) as error:
+        if filing is not _LiveFiling.BEST_EFFORT:
+            raise
         print(f"List exchange {key}: {error}", file=sys.stderr)
         return
+    if not plans and filing is _LiveFiling.REQUIRED:
+        raise the_list.ListError("The refusal question has no Studio item.")
     for plan in plans:
         key = plan.exchanges[0].source_key
         try:
             result = file_source(plan, members, reload)
         except (OSError, ValueError) as error:
+            if filing is not _LiveFiling.BEST_EFFORT:
+                raise
             print(f"List exchange {key}: {error}", file=sys.stderr)
         else:
+            if isinstance(result, NoExchangeFiling) and filing is not _LiveFiling.BEST_EFFORT:
+                raise the_list.ListError(str(result))
             if result is NoExchangeFiling.UNRESOLVED_QUESTION:
                 print(f"List exchange {key}: {result}", file=sys.stderr)
 
@@ -2085,10 +2130,14 @@ def _saved_question_reload(record: update_registration.QuestionRecord, members: 
     return reload
 
 
-def file_saved_question(record: update_registration.QuestionRecord, members: staff.StaffSnapshot) -> None:
-    physical = review_items.question_record_key(record)
-    with review_items.after_store_write(physical):
-        _file_live(_saved_question_reload(record, members, user_zone()), members, _native_question_origin(record).source_key)
+def file_saved_question(record: update_registration.QuestionRecord, members: staff.StaffSnapshot, *,
+                        required: bool = False) -> None:
+    filing = _LiveFiling.BEST_EFFORT
+    if required:
+        filing = _LiveFiling.REQUIRED if record.status == "open" else _LiveFiling.EXISTING
+    with nullcontext() if required else review_items.after_store_write(review_items.question_record_key(record)):
+        key = _native_question_origin(record).source_key
+        _file_live(_saved_question_reload(record, members, user_zone()), members, key, filing=filing)
 
 
 def file_saved_submission(scoped: new_item_dialog.ScopedSubmissionKey, members: staff.StaffSnapshot) -> None:
@@ -2193,7 +2242,8 @@ def file_saved_picture(root: Path, identity: str) -> None:
 
 def _moved_report(item: review_items.ReviewItem, candidates: Iterable[the_list.ScannedListRow],
                   handoff: review_items.FiledReviewExchange | review_items.NoFiledReviewExchange,
-                  sources: list[Path] | None) -> investigation.ListDestination | investigation.NoListDestination:
+                  sources: list[Path] | None, *,
+                  strict: bool = False) -> investigation.ListDestination | investigation.NoListDestination:
     absent = investigation.NoListDestination.ABSENT
     source = item.source
     if isinstance(source, review_items.InvestigationSource):
@@ -2204,11 +2254,15 @@ def _moved_report(item: review_items.ReviewItem, candidates: Iterable[the_list.S
         kind = the_list.investigation_report_kind(record)
         if not isinstance(kind, the_list.ReportKind):
             kind = the_list.ReportKind.BUG if record.kind is investigation.InvestigationKind.BUG else the_list.ReportKind.INVESTIGATION
+        identity = f"L{destination.number}"
         try:
+            folder = the_list.folder(destination.keeper)
             if sources is not None:
-                sources.append(the_list.folder(destination.keeper))
-            row = the_list.load(destination.keeper, f"L{destination.number}", sources=sources)
+                sources.append(folder)
+            row = the_list.load(destination.keeper, identity, sources=sources)
         except (OSError, ValueError):
+            if strict and record_store.saved_path_exists(the_list.folder(destination.keeper) / f"{identity}.md"):
+                raise
             return absent
         report = row.report
         if not (isinstance(report, the_list.ListReport) and report.kind is kind
@@ -2249,68 +2303,115 @@ def _moved_report(item: review_items.ReviewItem, candidates: Iterable[the_list.S
     return matches[0] if len(matches) == 1 else absent
 
 
+@dataclass(frozen=True)
+class ReviewHandoffRows:
+    """The List rows that can hold exchanges or reports for one Review card."""
+    exchanges: tuple[the_list.ScannedListRow, ...] = ()
+    reports: tuple[the_list.ScannedListRow, ...] = ()
+
+
+@dataclass(frozen=True)
+class ReviewHandoffKeys:
+    """The saved keys that can link each Review card to a List row."""
+    exchanges: dict[str, str]
+    reports: dict[str, tuple[str, ...]]
+
+    @classmethod
+    def from_items(cls, items: list[review_items.ReviewItem], sources: list[Path] | None) -> ReviewHandoffKeys:
+        exchanges = {item.key: _review_source_key(item, sources)
+                     for item in items if item.type in _REVIEW_SOURCE_KINDS}
+        reports = {item.key: ((item.key, source.record.submission_scope)
+                             if isinstance(source := item.source, review_items.InvestigationSource)
+                             and source.record.submission_scope else (item.key,))
+                   for item in items}
+        return cls(exchanges, reports)
+
+    def read(self, sources: list[Path] | None) -> dict[str, ReviewHandoffRows]:
+        """Use the handoff index to read the List rows that match these keys."""
+        if not self.exchanges:
+            return {}
+        exchange_keys = set(self.exchanges.values())
+        wanted = exchange_keys.union(*(keys for keys in self.reports.values()))
+        exchanges: dict[str, list[the_list.ScannedListRow]] = defaultdict(list)
+        reports: dict[str, list[the_list.ScannedListRow]] = defaultdict(list)
+        failures = sources if isinstance(sources, review_items.ReviewSourceStamps) else None
+
+        def report_read_error(path: Path, error: Exception, match: the_list.SavedHandoffMatch) -> None:
+            if failures is not None:
+                report = (review_items.SourceFailureReport.FILE_BUG if match is the_list.SavedHandoffMatch.KNOWN
+                          else review_items.SourceFailureReport.NOTICE_ONLY)
+                failures.skipped(path, '', error, report=report)
+
+        rows = the_list.handoff_list_records(wanted, sources=sources, on_read_error=report_read_error)
+        for row in sorted(rows, key=lambda entry: the_list.order(entry.item)):
+            for key in {exchange.source_key for exchange in row.item.filed_exchanges} & exchange_keys:
+                exchanges[key].append(row)
+            if isinstance(report := row.item.report, the_list.ListReport):
+                reports[report.evidence_key].append(row)
+                if report.submission_scope:
+                    reports[report.submission_scope].append(row)
+        matched: dict[str, ReviewHandoffRows] = {}
+        for key, report_keys in self.reports.items():
+            filed = tuple(exchanges.get(self.exchanges.get(key, ""), ()))
+            candidates = tuple(row for report_key in report_keys for row in reports.get(report_key, ()))
+            if filed or candidates:
+                matched[key] = ReviewHandoffRows(filed, candidates)
+        return matched
+
+
+def apply_review_handoff(item: review_items.ReviewItem, key: str, rows: ReviewHandoffRows,
+                         zone: ZoneInfo, members: staff.StaffSnapshot, sources: list[Path] | None,
+                         *, strict: bool = False) -> review_items.ReviewItem:
+    """Verify the List exchanges and reports that can change one Review card."""
+    handoff = review_items.NoFiledReviewExchange.ABSENT
+    if rows.exchanges:
+        with (nullcontext() if strict else review_items.after_store_write(item.key)):
+            saved_history: list[list_exchange.FiledExchange] = []
+            destinations: list[tuple[investigation.ListDestination, tuple[list_exchange.FiledExchange, ...]]] = []
+            for entry in rows.exchanges:
+                destination = entry.destination
+                saved = tuple(exchange for exchange in entry.item.filed_exchanges if exchange.source_key == key)
+                saved_history.extend(saved)
+                with review_items.guard_source(review_items.source_path(item), sources, entry=item.key,
+                                               skip=(OSError, ValueError)):
+                    confirmed = the_list.confirmed_exchanges(key, destination, saved, sources=sources)
+                    if confirmed:
+                        destinations.append((destination, tuple(exchange for exchange in saved if exchange in confirmed)))
+            if len(destinations) == 1:
+                destination, confirmed_rows = destinations[0]
+                with review_items.guard_source(review_items.source_path(item), sources, entry=item.key,
+                                               skip=(OSError, ValueError)):
+                    pending = the_list.pending_exchanges(key, sources=sources)
+                    history = the_list.combine_exchange_history(tuple(saved_history), pending)
+                    verifier = ExchangeVerifier(item, zone, members, history)
+                    handoff = verifier.review_handoff(item, key, destination, confirmed_rows)
+    if review_items.pending_list_move(item) is investigation.NoListMove.ABSENT:
+        moved = _moved_report(item, rows.reports, handoff, sources, strict=strict)
+    else:
+        moved = investigation.NoListDestination.ABSENT
+        if isinstance(handoff, review_items.FiledReviewExchange):
+            handoff = replace(handoff, hides_card=False)
+    if handoff == item.exchange_handoff and moved == item.moved_report:
+        return item
+    return replace(item, exchange_handoff=handoff, moved_report=moved)
+
+
 def apply_review_handoffs(items: list[review_items.ReviewItem], zone: ZoneInfo, *,
                           sources: list[Path] | None = None,
                           members: staff.StaffSnapshot | None = None) -> list[review_items.ReviewItem]:
     """Verify moved reports and exchange receipts before hiding Review cards."""
-    keys = {item.key: _review_source_key(item, sources) for item in items if item.type in _REVIEW_SOURCE_KINDS}
-    if not keys:
+    keys = ReviewHandoffKeys.from_items(items, sources)
+    if not keys.exchanges:
         return items
-    members = staff.snapshot() if members is None else members
-    by_key = set(keys.values())
-    index: dict[str, list[the_list.ScannedListRow]] = defaultdict(list)
-    reports: dict[str, list[the_list.ScannedListRow]] = defaultdict(list)
-    failures = sources if isinstance(sources, review_items.ReviewSourceStamps) else None
-    wanted = {*by_key, *(item.key for item in items),
-              *(source.record.submission_scope for item in items
-                if isinstance(source := item.source, review_items.InvestigationSource) and source.record.submission_scope)}
-    entries = the_list.handoff_list_records(wanted, sources=sources, on_read_error=(
-        (lambda path, error: failures.skipped(path, '', error)) if failures is not None else None))
-    for entry in sorted(entries, key=lambda row: the_list.order(row.item)):
-        for key in {exchange.source_key for exchange in entry.item.filed_exchanges} & by_key:
-            index[key].append(entry)
-        if isinstance(report := entry.item.report, the_list.ListReport):
-            reports[report.evidence_key].append(entry)
-            if report.submission_scope:
-                reports[report.submission_scope].append(entry)
-    projected: list[review_items.ReviewItem] = []
-    for item in items:
-        handoff = review_items.NoFiledReviewExchange.ABSENT
-        key = keys.get(item.key, "")
-        filed = index.get(key, ())
-        if filed:
-            with review_items.after_store_write(item.key):
-                saved_history: list[list_exchange.FiledExchange] = []
-                destinations: list[tuple[investigation.ListDestination, tuple[list_exchange.FiledExchange, ...]]] = []
-                for entry in filed:
-                    destination = investigation.ListDestination(entry.keeper, entry.item.number)
-                    saved = tuple(exchange for exchange in entry.item.filed_exchanges if exchange.source_key == key)
-                    saved_history.extend(saved)
-                    with review_items.guard_source(review_items.source_path(item), sources, entry=item.key,
-                                                   skip=(OSError, ValueError)):
-                        confirmed = the_list.confirmed_exchanges(key, destination, saved, sources=sources)
-                        if confirmed:
-                            destinations.append((destination, tuple(exchange for exchange in saved if exchange in confirmed)))
-                if len(destinations) == 1:
-                    destination, confirmed_rows = destinations[0]
-                    with review_items.guard_source(review_items.source_path(item), sources, entry=item.key,
-                                                   skip=(OSError, ValueError)):
-                        pending = the_list.pending_exchanges(key, sources=sources)
-                        history = the_list.combine_exchange_history(tuple(saved_history), pending)
-                        verifier = ExchangeVerifier(item, zone, members, history)
-                        handoff = verifier.review_handoff(item, key, destination, confirmed_rows)
-        if review_items.pending_list_move(item) is investigation.NoListMove.ABSENT:
-            candidates = reports.get(item.key, ())
-            if isinstance(source := item.source, review_items.InvestigationSource) and source.record.submission_scope:
-                candidates = (*candidates, *reports.get(source.record.submission_scope, ()))
-            moved = _moved_report(item, candidates, handoff, sources)
-        else:
-            moved = investigation.NoListDestination.ABSENT
-            if isinstance(handoff, review_items.FiledReviewExchange):
-                handoff = replace(handoff, hides_card=False)
-        projected.append(replace(item, exchange_handoff=handoff, moved_report=moved)
-                         if handoff != item.exchange_handoff or moved != item.moved_report else item)
-    return projected
+    return project_review_handoffs(items, keys, keys.read(sources), zone,
+                                   staff.snapshot() if members is None else members, sources)
+
+
+def project_review_handoffs(items: list[review_items.ReviewItem], keys: ReviewHandoffKeys,
+                            rows: dict[str, ReviewHandoffRows], zone: ZoneInfo, members: staff.StaffSnapshot,
+                            sources: list[Path] | None) -> list[review_items.ReviewItem]:
+    return [apply_review_handoff(item, keys.exchanges.get(item.key, ''), rows.get(item.key, ReviewHandoffRows()),
+                                 zone, members, sources) for item in items]
 
 
 def _unresolved_lines(inventory: ExchangeInventory) -> Iterator[str]:

@@ -21,6 +21,9 @@ A held target admits only work that its hold rules permit.
   `config/mac_test.conf` retains the Mac settings.
   The user removed the permanent AWS builder.
   Cloud gates remain separate from this target registry.
+- The `needs` key beside an AWS lane names its machine kind.
+- The `cap` key gives its maximum Spot price in USD per hour.
+- A Hana GPU test counts in the Hana lane and the GPU test lane.
 - `target_config.py` reads configuration through `scripts.lib.conf` without importing coordination state readers.
   `LocalTarget(name, platform)` and `SshTarget(name, platform, settings)` form the `Target` union.
   `Platform` is `linux` or `macos`. `ConfigError` aliases `conf.Unusable`.
@@ -28,7 +31,7 @@ A held target admits only work that its hold rules permit.
   Names must be distinct and nonempty.
   Missing or unsupported kind, platform, or settings values raise `ConfigError` with the key.
   A missing settings file also raises `ConfigError`.
-  `BUILD_TARGETS_CONFIG` selects private test configuration.
+  `CONF_DIR` selects private test configuration.
 
 - `targets.py` re-exports those names, so callers import them from one place. `build_hold.py` imports `read_targets` from `target_config` directly; going through `targets` would form the import cycle `build_hold` → `targets` → `build_hold`.
 - A new `ssh` target needs a registry entry and its own settings file.
@@ -49,7 +52,8 @@ Standalone named module tests use the same default targets as full gates.
 Direct gates can use natedev or `mac-linux`.
 The prepared gate wrappers can also use AWS when the queue grants an AWS assignment.
 Named module tests on `mac-linux` use `run.time_limit_seconds` for each module and the full run.
-The controller writes a gate record for a full-suite guest request in the `mac-linux` folder of Buildlog.
+The controller writes a gate record for a full or `--affected` guest run in the `mac-linux` folder of Buildlog.
+The record selection is `full` or `affected`, as on natedev. A named run writes no record.
 The record includes module times and Mac load at the start and end.
 A nested named gate reuses its live parent reservation on natedev.
 Copy wrappers apply this rule before target overrides.
@@ -60,8 +64,10 @@ A named-machine request is a `--targets` list, `BUILDLOG_GATE_TARGETS`, or a `ve
 The admission service reads the peer process from the socket and walks its parent chain to the first Claude session.
 The staff record of that session must have the kind `showrunner`.
 A detached run has no session on its chain. Its run record (`UNIT_DETACHED_RECORD`) names the staff row, and its supervisor must be on the chain.
-A Codex process on the chain, a unit or producer session, no session, or an unreadable staff record gets one refusal line.
+A Codex process on the chain, a unit or producer session, no session, or an unreadable staff record or session registry gets one refusal line.
+A failed read refuses only that request; the service keeps serving.
 The configured default needs no proof. `--mac` and `--local` are not named machines.
+`mac_queue_run.py` sends each Mac command as the Mac queue route (`--mac-queue`), also from a timer. The route pins the command to the Mac target. List 845 lets it pass with no showrunner only when the caller's cgroup is `claude-nightly.service` and the service finds the installed `mac_queue_run.py` on the caller's process chain. A session process is never in that cgroup, so a unit's Mac queue run still needs a showrunner. The flag alone proves nothing, and a `verify.sh --target mac` pin is still a named machine.
 Checkpoint gates and batch probes pass no target names; `copies.py gate-step` selects the configured default.
 A gate that does not request placement uses natedev.
 The gate uses `ANY_ELIGIBLE_TARGET` with the candidates in its requested list.
@@ -73,7 +79,7 @@ The registry holds the AWS scaler `claude-aws`. It supplies `claude-aws`, mac-li
 The admission service requires a synced [Mac Linux state root](mac-test-offload.md#mac-linux-guest-folders) before guest placement.
 If setup fails, the next guest placement request retries it. Other targets remain available.
 To register a scaler, include its name in `targets` and set `kind.<name>=scaler`.
-Set `settings.<name>=cloud_gate.conf`. The scaler also requires `enabled=on` in that settings file.
+Set `settings.<name>=cloud_gate.conf` for a scaler. Enable the target and its lane in `build_targets.conf`.
 The queue checks the scaler on each placement pass.
 It counts unbooked AWS grants against the spending limit.
 A scaler assignment uses a cloud slot until the queue confirms settlement.
@@ -83,7 +89,7 @@ A scaler assignment uses a cloud slot until the queue confirms settlement.
 - `target_state(target) -> TargetState` writes nothing and opens no connection. `TargetState = Free(kept_claims) | Running(jobs: tuple[RunningJob, ...], kept_claims) | Held(holder, reason, since, end: HoldEnd, holder_session, kept_claims) | Unreachable(reason) | StateUnreadable(reason)`, with `RunningJob(what, since, idle: IdleSince(when) | NotSeenIdle, holder_session)`, `KeptClaim(what, repository, since, holder_session)` (`kept_claims: tuple[KeptClaim, ...]`, default empty), `holder_session: HolderSession(session_id) | NoHolderSession` (default `NO_HOLDER_SESSION`) and `HoldEnd = ExpiresAt(when) | ReleaseEstimated(when) | UntilReleased | AwaitingBlockRemoval`. All are frozen dataclasses.
 - A `RunningJob`'s or `KeptClaim`'s `holder_session` is the claim record's `holder_session`. A `KeptClaim`'s `repository` is the claim's repository scope name, else the name of its worktree folder. natedev's `Held` carries the local hold key (the holder's Claude session id, or its given name when it is no live session); the Mac block's `Held` carries its `RecordedSession` name, else `NO_HOLDER_SESSION`.
 - natedev is `Held` while `build_hold.home_holds` finds a hold in force: `ReleaseEstimated` with an ETA, else `UntilReleased`. The last release removes its file at once and natedev becomes free. Old cycle records still identify files left by a completed hold.
-- The Mac is `Held` whenever a block record exists (`read_claim_block`, the same reader `claim` uses): `ExpiresAt` before its expiry, `AwaitingBlockRemoval` after it. It is `Running` when `mac_test.read_claims` finds a claim that holds work (`mac_test.run_holds_work`), with one `RunningJob` per such claim, oldest first, otherwise `Free`. Each kept claim (`mac_test.run_is_kept`) gives one `KeptClaim` in the `Held`, `Running` or `Free` state. `Unreachable` and `StateUnreadable` carry no kept claims. The state does not change or remove a kept claim. `status_claims` splits the Mac claim folder by `mac_test.claim_kind`: a `GUEST` claim belongs to `mac-linux`, and the `mac` state reads only the other claims. `TargetSnapshot.claims` keeps every claim, because the guest run shares the Mac repository limit. A claim file it cannot read, `claims/<repo>.json` or `run.json`, is `StateUnreadable`.
+- The Mac is `Held` whenever a block record exists (`read_claim_block`, the same reader `claim` uses): `ExpiresAt` before its expiry, `AwaitingBlockRemoval` after it. It is `Running` when `mac_test.read_claims` finds a claim that holds work (`mac_test.run_holds_work`), with one `RunningJob` per such claim, oldest first, otherwise `Free`. Each kept claim (`mac_test.run_is_kept`) gives one `KeptClaim` in the `Held`, `Running` or `Free` state. `Unreachable` and `StateUnreadable` carry no kept claims. The state does not change or remove a kept claim. `status_claims` splits the Mac claim folder by `mac_test.claim_kind`: a `GUEST` claim belongs to `mac-linux`, and the `mac` state reads only the other claims. `TargetSnapshot.claims` keeps every claim. Build limits counts each claim only in its own lane. A claim file it cannot read, `claims/<repo>.json` or `run.json`, is `StateUnreadable`.
 - `StateUnreadable` carries the `OSError`, `UnicodeError` or `mac_test.StateReadError` text. A failed-probe record also makes a target `Unreachable`, before any AWS state lookup.
 - `target_eligibility(repo_root, package, routing: Routing) -> tuple[EligibleTarget | ExcludedTarget, ...]` gives one result per configured target in config order. `Routing = AnyEligibleTarget | LocalRequired(reason)`, with `ANY_ELIGIBLE_TARGET` as the shared value. A `linux` target is always eligible. A `macos` target is excluded with the `LocalRequired` reason under `--local`, with `repo` when the repository is unknown, its settings have no `linux_only.<repo>` key, or its workspace cannot be read. It is excluded with `linux_only` under the one rule in `eligibility.linux_only_policy`: a named package is checked alone, and no package checks every workspace member. A `check`, `lint` or `doc` step ignores `linux_only` (`eligibility.linux_only_applies`). Each `ssh` target is judged by its own settings file.
 
@@ -93,12 +99,16 @@ Every command checks holds through `target_state`. The sole holder may run its o
 
 | Command | Role |
 | --- | --- |
-| `status [--probe]` | One line per target through `format_state`, in the user's zone: `natedev: free`, `mac: held by <holder> since <HH:MM> until <HH:MM> — <why>`, `release expected <HH:MM>` for an eta, `mac: running <what> since <HH:MM>` (with `, idle since <HH:MM>` while the claim watcher has seen the Mac idle, from the claim's `idle_since`), one `running ...` part per job joined by `; `; each kept claim adds ` · kept for cleanup: <owner> <what> since <HH:MM>` (`since <Mon DD, YYYY, HH:MM TZ>` from `user_zone.shown_time(..., zone, labeled=True)` for a start before today, `kept_since_text`) to a held, free or running line, after the hold reason on a held line, where the owner is the holder session name when known, else the repository (`kept_claim_text`), and there is no timer and no automatic removal; a guest claim (claim id prefix `mac-linux-`) shows on the `mac-linux` line, which reads `mac-linux: running mac-linux <step> since <HH:MM>` while the guest claim is live; a held or running part whose holder session resolves adds ` (showrunner <name>, unit <name>)` after `since <HH:MM>`, `<name>: unreachable — <reason>`, `<name>: state unreadable — <error>`. `--probe` adds a read-only `ssh true` per `ssh` target (`offload.probe_reachability`). `/build:status` runs it. |
+| `status [--probe]` | Shows one line per target in the user's zone. See the status details below. `/build:status` runs it. |
 | `eligible --repo-root <p> --package <n> [--local <why>] [--kind <kind>] [--target <name>]` | Each target row has five tab-separated fields: name, eligibility, reason, settings path and platform. Eligibility is `eligible` or `excluded`. An eligible target has reason `-`. An SSH target has its settings path and platform (`macos` or `linux`). A local target has `-` for settings and platform. Errors print `build targets: <error>` and exit 2. |
 | `register-local --call-id <id> --pid <pid>` | A nonblocking hold check for routing. Stores no call record. |
 | `wait-local --call-id <id> [--pid <pid>] [--leave-hook <command>] [--caller <name>]` | Waits while a hold is in force. Release events wake it at once; polling checks every 15 s as a fallback. Prints the holder once and the 2 h notice once. An unmatched run adds `<speaker>: build has no run pointer (<run>); waits on <holder> hold for <purpose>.` Without a session, it adds `<speaker>: build has no session; waits on <holder> hold for <purpose>.` It prints this line once and sends the same line to the holder once. `hold_sender_timeout_seconds` limits the send to 30 seconds by default. A failed send prints `<speaker>: could not tell <holder>: <reason>` and the wait continues. A timeout reason names the limit in seconds. Invalid sender bytes use replacement characters. SIGINT and SIGTERM exit 130 and 143. From the second poll, a successful leave hook exits 75 for the free Mac. Records wait seconds and its PID for interruption, with no hold-cycle call record. |
 | `check-local [--caller <name>]` | A nonblocking hold check. Without a caller, records a refused launch session for its release notice. |
 | `interrupt-local --call-id <id> [--signal INT\|TERM]` | Signals a running `wait-local` for that call, checked by pid and process-start identity. |
+
+An active Mac mirror busy backoff shows `mac: busy for <repository> until <HH:MM>` when the Mac is otherwise free.
+Other Mac states show `busy for <repository> until <HH:MM>` after the state.
+If several records apply, status shows the latest end time.
 
 `eligible` uses the same five fields for plain, `--kind` and `--target` answers.
 `verify.sh` reads platforms from this table in Bash.
@@ -107,10 +117,25 @@ Each loop uses its row's platform directly.
 Without a matching row, `target_platform` returns no answer and status 1.
 `eligible` supplies platform data; there is no separate platform command.
 
+- `status` shows `free`, `held by <holder> since <time>`, or `running <what> since <time>`.
+  A held line adds `until <time>` or `release expected <time>` when the record has a release time.
+  A running line adds `idle since <time>` when the watcher records idle time.
+  Status also reports `unreachable` or `state unreadable` with the reason.
+- A kept claim adds ` · kept for cleanup: <owner> <what> since <time>` to the target line.
+  Status uses the holder session name or the repository name.
+  For a claim from an earlier day, status includes the date and zone.
+- A guest claim shows on the `mac-linux` line.
+  A consumed guest slot shows `mac-linux: busy · <row> [<row-id>] since <time>` from the saved queue state.
+  The row ID contains the first eight hex characters of the SHA-256 hash of the full attempt key.
+  This line also applies when the claim file is missing.
+  The start time is when the queue records that the gate consumed its launch permission.
 - `command_status` collects holder sessions and calls `roster.unit_labels_for` once.
   `format_state` and `running_job_text` add the showrunner and unit through `unit_label_suffix`.
-  Missing relationships use `—`; an unknown session or failed lookup leaves the suffix absent.
-  The recorded session identifies the holder; job text and timestamps do not.
+  Missing relationships use `—`.
+  An unknown session or failed lookup leaves the suffix absent.
+  The recorded session identifies the holder.
+- `--probe` adds a read-only `ssh true` check for each SSH target.
+  It uses `offload.probe_reachability`.
 
 - `BUILD_TARGETS_POLL_S` and `BUILD_TARGETS_ESCALATE_S` replace the 15 s re-check interval and the 2 h escalation; `BUILD_TARGETS_NOW` replaces the clock. All three are test overrides.
 
@@ -128,14 +153,17 @@ The retained remote helpers remain unreachable from these three commands.
 `clear` stops existing queued gates and running builds outside the hold's allow rules.
 `drain` keeps existing runs that work until they finish, also between their steps; a run that only waits waits for the release.
 Both accept `--keep PID` and require `--release-eta HH:MM --zone IANA`.
+Both also require `--quote "<Nate's exact typed words>" --source <natedev session record>`.
 The dated form `YYYY-MM-DDTHH:MM` permits a later date in that zone.
 The release time must be in the future.
-Both keep the target held until explicit release.
+Both keep the target held until the release time or an earlier release.
 A holder file uses its holder's fixed staff ID.
 Its `release_eta` stores the release instant; old `"unknown"` values remain readable.
-At that instant, status shows `release overdue since HH:MM <zone>`.
-The enforcer sends the holder one overdue message and keeps the hold in force.
-The holder releases the hold or repeats clear or drain with a later ETA.
+At that instant, the enforcer releases the hold and sends the holder one message (List 288).
+The user gets no message for a hold that ends.
+The holder can release the hold earlier, or repeat clear or drain with a later ETA to extend it.
+Under the release lock, the enforcer reads the holder file again, so an extended hold stays.
+If the enforcer does not run, status shows `release overdue since HH:MM <zone>`.
 `HolderIdentity.name` supplies the current display name.
 An explicit holder outside staff keeps its given key.
 Without `--holder`, the caller's native session must resolve to a staff member.
@@ -230,14 +258,15 @@ It saves no pass because a saved pass describes this machine.
 - `verify.sh` and `invoke.sh` create a missing, nonempty `$TMPDIR` before they make temp files. The lint CLI sources `invoke.sh` before it runs a command, so it uses the same setup.
 - `buildlog-sample.timer` checks once per minute on natedev. `/build:page` and `/build:status` show the saved Mac idle alert. Three minutes without a natedev build or test on the Mac gives `MAC IDLE` when eligible steps wait. A block and an idle claim count as idle. A parked app does not count as build or test work. An active backoff or a failed probe mark shows `MAC UNREACHABLE` while eligible steps wait. Unreadable or stale state shows `MAC IDLE WATCH`.
 - Every pass atomically saves `~/.local/state/mac-idle/alert.json`. The views read that file and shared timing config without subprocesses or locks. Before a view shows a Mac condition line, it checks the local block, claim, backoff and failed probe files. The line shows only when the saved condition agrees with the live state. The watch message uses the reading from the current pass. After three minutes by default, the watch sends one message to the builds showrunner. It uses `scripts/production/showrunners.py address builds` to find the recipient. The machine watch sends the phone push. The idle interval and its send keys reset after an active job. The idle line requires waiting steps.
-- The machine watch, `scripts/buildlog/machine_watch.py`, is the one watch for every registered and pinned target: natedev, mac, mac-linux, hana-aws and hana-gpu. `buildlog sample` runs it each pass on natedev. It runs the Mac idle watch first, then one rule for each machine. A machine that is not off on purpose sends one notice when, for longer than its notice time, it is unusable or steps wait for it and it runs none.
+- The machine watch, `scripts/buildlog/machine_watch.py`, is the one watch for every registered and pinned target: natedev, mac, mac-linux and hana-gpu. `buildlog sample` runs it each pass on natedev. It runs the Mac idle watch first, then one rule for each machine. A machine whose switch `enabled.<machine>` is on sends one notice when, for longer than its notice time, it is unusable or steps wait for it and it runs none.
 - The notice time is `excluded_notice_seconds.<machine>` in `config/build_targets.conf`, else `excluded_notice_seconds`. The Mac uses 600 seconds; every other machine uses 3600 seconds.
-- `mac_test.machine_off_on_purpose` decides off on purpose for every target. Each target reads `enabled.<target>=off`. The local target also reads the `/build:hold` holds in force through `build_hold.home_holds`; an unreadable hold state counts as in use. An SSH target also reads the block in its own state folder (the Mac in `MAC_TEST_STATE_DIR`, another target under `BUILD_TARGETS_STATE_DIR/<target>`), except when the block holder asks. A macOS target reads `offload=off` in its settings file; another SSH target reads `enabled=off` there (`hana_aws.conf`, and `cloud_gate.conf` for hana-gpu). A Hana GPU target also reads `hana_gpu_route_enabled=off` in its settings file. An unreadable record or a bad value counts as in use.
+- `mac_test.machine_switched_off` reads the machine switch `enabled.<target>=off` for every target (List 2531). It is the one switch for machine messages. A block or a `/build:hold` hold stops work, not messages, so a machine that does not answer while its switch is on is reported. An unreadable record or a bad value counts as on.
+  If both the live and committed settings lack the switch, the settings check counts the target as on without a warning.
 - The unusable test follows the target kind. The Mac uses the saved Mac idle reading: unreachable while steps wait. A Hana control target is unusable when its image is stale. A Hana GPU target is unusable when GPU setup is refused, or when the AWS page shows a credential refusal. The watch uses `aws_page.launch_evidence`, the same read as the AWS page. That read takes the refusals after the newest good launch as the current run, and a capacity or price refusal stays in the run. The outage starts at the first refusal of the run, with no time window. Only a credential code or `BLOCKED` as the newest refusal makes the target unusable. A plain SSH target is unusable when its target state is `Unreachable` (failed probe or retry backoff). A busy, starting or unprovisioned Hana box does not count. The work test counts live step records that wait for the target while no step runs on it. A `waiting_hold` step waits for the local target, a `waiting_mac` step for an eligible macOS target, and a `waiting_ssh` step for the target that its state names; `verify.sh` writes that target with each `waiting_ssh` state. The Mac takes this count from its saved reading: a free Mac, an idle claim or a disk exclusion while steps wait.
 - A phone push goes to nate only when natedev, the Mac or mac-linux is unusable: only nate can repair a machine that does not answer. The Mac push keeps `mac_idle.unreachable` and its `mac-idle-<since>` key. Another machine uses `machine_watch.unreachable`, with the key `machine-watch-<machine>-<since>` and the clear check `machine_watch.py cleared --machine <machine> --since <since>`.
 - Every other notice is a session message to bob and to the builds showrunner, with the key `machine-watch-<machine>-<since>`: a machine that steps wait for and that runs none, and an unusable Hana target. A machine that takes no work is ours to repair, so it sends no phone push. The notice counts as sent only when both messages are confirmed; a retry sends both again, and the key stops a second delivery.
-- One outage sends one notice. The saved file `~/.local/state/machine-watch/<machine>.json` records `since`, `sent` and the notice kind, `push` or `message`. The `sent` mark clears only when the outage ends, the notice kind changes, or the machine is off on purpose. A change of kind starts a new outage, so its receivers get their own notice. The clear check `machine_watch.py cleared` exits 0 when the saved kind is no longer `push`. A lost or unreadable state file can send one more notice.
-- A unit block that holds the Mac with no Mac work for longer than the Mac notice time sends one session message to bob and one to the holder's showrunner (the block's showrunner, else the holder's unit labels). A block whose reason names nate, or a Mac with `offload=off` or `enabled.mac=off`, sends none.
+- One outage sends one notice. The saved file `~/.local/state/machine-watch/<machine>.json` records `since`, `sent` and the notice kind, `push` or `message`. The `sent` mark clears only when the outage ends, the notice kind changes, or the machine switch is off. A change of kind starts a new outage, so its receivers get their own notice. The clear check `machine_watch.py cleared` exits 0 when the saved kind is no longer `push`. A lost or unreadable state file can send one more notice.
+- A unit block that holds the Mac with no Mac work for longer than the Mac notice time sends one session message to bob and one to the holder's showrunner (the block's showrunner, else the holder's unit labels). A block whose reason names nate, or a Mac with `enabled.mac=off`, sends none.
 - Repairs still run only when no block or live claim exists. Buildlog schema 21 includes `mac_idle`, one row per cause per call; `message_showrunner` names its message action and failed sends stay pending without more rows. State lives under `~/.local/state/mac-idle/`. See the idle Mac watch in [mac-test-offload.md](mac-test-offload.md).
 - Exports for the build log: `BUILDLOG_TARGET` is `mac` from the start of a Mac attempt and for a call that ends there, empty after a decline or a lost run, `natedev` once tests start locally (a Mac pass confirmed on natedev is `natedev` with `BUILDLOG_MAC=passed`). `BUILDLOG_HOLD_WAIT_S` sums every wait a hold caused: routing sleeps, each declined Mac retry's seconds, and `wait-local`'s; memory waits are not counted. `BUILDLOG_MAC_HOLDER` carries a `busy` decline's `holder=` value and is passed on the `record.py call` line, never exported.
 
@@ -264,7 +293,7 @@ It saves no pass because a saved pass describes this machine.
 
 - An installed script writes one line to stderr and exits 2 when a guarded override is set, including an empty value.
   The guard checks `ADMISSION_SOCKET`, `CONF_DIR`, `BUILD_HOLD_DIR`, `BUILD_HOLD_RELEASE_DIR`, `MAC_TEST_STATE_DIR`, and `MAC_TEST_CONFIG`.
-  It also checks `BUILD_TARGETS_SCRIPT`, `BUILD_TARGETS_CONFIG`, and `BUILD_TARGETS_NOW`.
+  It also checks `BUILD_TARGETS_SCRIPT` and `BUILD_TARGETS_NOW`.
   It refuses a `HOME` value that differs from the account home.
   A checkout's script accepts the overrides for tests.
   Run ownership comes from the staff row's `run` field.
@@ -285,7 +314,7 @@ The runner, the claim and the block are covered in [mac-test-offload.md](mac-tes
   The report still decodes legacy `battery` and `mac_busy` decline reasons.
 
 - `offload.py run --settings <path>` reads that target's settings; `--last-decline busy|blocked` silences a decline line (and the claim's holder output) that repeats the last reason. A failed probe prints `mac_test: could not reach the Mac: <reason>`.
-- Each SSH target admits one claim per repository. Mac and mac-linux share one claim.
+- Native Mac and mac-linux each admit one claim per repository.
 - Linux cleanup checks the saved mirror for each old numbered claim before release.
 - A lost run keeps the Mac busy until its leftovers are gone. The runner claims with `--remote <host>`; the claim (`RemoteJobClaim`) outlives its process until the printed `mac_exit=<n>` line with a confirmed cleanup marker, or a leftover check that counted no process (`check_leftovers` → `LeftoversEnded | LeftoversRemain(count) | LeftoverCheckFailed(reason)`). A later `claim --remote` for the same repository takes a kept claim over (exit 13). Leftovers decline `busy`; a failed check declines `unreachable`.
 - Every claim, remote or process-bound, starts a claim watcher (`mac_test.py watch-claim`, one at a time under `claim_watch.lock`). Every `claim_poll_seconds` (60) it checks the claim's host over ssh for the user's mirror work, `cargo`, `rustc`, `cargo-nextest` or binaries under a `/target/` path, sending no signal. After `claim_idle_minutes` (15) with none it deletes the unchanged claim and messages the holder's session (`holder_session`) how to claim again. A failed check changes nothing. Details are in [mac-test-offload.md](mac-test-offload.md) ("The idle claim").
@@ -297,8 +326,8 @@ The runner, the claim and the block are covered in [mac-test-offload.md](mac-tes
 
 | Command | Script | Role |
 | --- | --- | --- |
-| `/build:hold` | `build_hold.py` | Clear, drain, or release natedev; check quiet and show holds. Use `/build:mac block` for the Mac. |
-| `/build:mac` | `mac_test.py` | Block, unblock, settle and show the Mac; audit which packages belong on it; claim it for a job of one's own (released after 15 idle minutes). |
+| `/build:hold` | `build_hold.py` | Clear or drain natedev with Nate's verified words. Release, check for quiet, or show holds. Use `/build:mac block` for the Mac. |
+| `/build:mac` | `mac_test.py` | Block a target with Nate's verified words. Unblock the target, settle and show its state, or audit Mac packages. |
 | `/build:status` | `build_targets.py status [--probe]` | Reads each target's state and kept claims. Shows the holder's showrunner and unit when its session is known. |
 | `/build:bump <selector>`, `/build:bump clear [unit]` | `build_queue.py` | Saves a unit priority change with the user's words. A bare command prints usage and the Builds page link. |
 | `/build:page` | `memory_feed.py link` | Prints the shared build page link. Use the `buildlog` CLI for detailed records. |
@@ -502,7 +531,8 @@ clones, mktemp folders, scratchpad clones, scratch.py folders, other `/tmp`,
 Real budget and floor takes write one `sweep_trim` build-log row per affected
 target through `record.sweep_trim`. It records the host, absolute `folder`, UTC
 `at`, confirmed `bytes_freed`, `extent` (`whole` or `partial`) and `cause`
-(`budget take` or `floor take`). `whole` means none of the scanned build units
+(`budget take` or `floor take`). Mac session removals, mirror removals and numbered copy releases also write the causes
+`abandoned session`, `mirror removal` and `copy release`; the natedev readers skip them. `whole` means none of the scanned build units
 or incremental directories remain. Only successful last-link unlinks count as
 freed bytes; artifacts still linked from a clone free nothing. The floor writes
 the row before releasing the target's locks. Orphan cleanup alone writes no
@@ -533,7 +563,9 @@ the log does not record that connection. Journal retention also limits the evide
 - Hold checks store no build call records. A Mac attempt needs no local registration.
 - A hold nobody releases still escalates after 2 h: the waiter prints the holder and asks the agent to ask them.
 - Defaults are "go": no load threshold and no check for others' processes on any target. The claim watcher's activity check counts processes only to release an idle claim, never to turn a test away.
-- The scripts keep their arguments and exit codes: `build_hold.py clear|drain|wait|release|quiet|status|audit`, `mac_test.py claim|release|block|unblock|status`, and `build_targets.py`'s 0/10/12/2. `claim` takes no required argument beyond `--pid` and `--what`; `watch-claim` is the claim watcher's own entry point.
+- `build_hold.py clear|drain` and `mac_test.py block` require `--quote "<Nate's exact typed words>" --source <natedev session record>`.
+- `build_targets.py` uses exit codes 0, 10, 12, and 2.
+- `mac_test.py claim` requires `--pid` and `--what`. `watch-claim` starts the claim watcher.
 - Guard lines precede every read of `HOME` or a listed variable in `verify.sh` and `memory_gate.sh`.
   The guard runs at an entry point, never inside a directory reader.
 - The installed callers require `override_guard.sh`. Both machines need compatible installed helpers.
@@ -674,7 +706,7 @@ On Linux, the parent initializes `BUILDLOG_RUN` once. Each step inherits it and 
 Both list forms keep the queue place during checkout, including for `doc`.
 The `doc` step acquires its own checkout and uses ordinary memory admission.
 It releases its grant without a memory handoff.
-The repository's Verify run limit exempts the `doc` step.
+The `doc` step counts in the repository's Verify run limit like each other step.
 A busy Mac leaves a mend step at its existing queue rank for the next placement.
 The Cargo token report uses the existing `wait_s` field to locate the end of the token wait.
 The `admission_wait_s` field totals the waits for memory, routing, holds, and the Cargo token.

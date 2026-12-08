@@ -24,7 +24,6 @@ from scripts.build_targets import target_config
 if TYPE_CHECKING:
     from scripts.build_queue import admission_records as records
     from scripts.build_queue import placement
-    from scripts.build_targets.execution_transport import ExecutionTransport
 else:
     class _DeferredAdmissionRecords:
         """Load domain types when an annotation or a default needs them."""
@@ -200,6 +199,8 @@ class Identity:
     job: StepJob | GateJobNotRecorded = GATE_JOB_NOT_RECORDED
     what: str = field(default="", kw_only=True)
     gate_targets: placement.GateTargets | None = field(default=None, kw_only=True)
+    # The waiting runs of the unit that this new run replaces; it takes the earliest of their places (List 590).
+    replaces: tuple[RunIdentity, ...] = field(default=(), kw_only=True)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -250,6 +251,9 @@ class AdmitRequest(CallerCode):
     # The session that owns the run; a natedev hold of this session does not hold the step.
     session: OwningSession | NoOwningSession | SessionNotSent = field(default=SessionNotSent(), kw_only=True)
     trace_sampling: TraceSampling = field(default=ScopeTraceSampling(), kw_only=True)
+    # A memory stop killed the first attempt of this step: the retry takes no slot loan (List 888).
+    memory_kill_retry: bool = field(default=False, kw_only=True)
+    plan: records.StepPlan | records.NoStepPlan = field(default_factory=lambda: records.NoStepPlan(), kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -403,6 +407,37 @@ class QueueUndoRequest(CallerCode):
 
 
 @dataclass(frozen=True)
+class KeptPlaceEndRequest(CallerCode):
+    """End one kept place from the Builds page and record who ended it, with the words (List 1010)."""
+    request_id: str
+    kept_id: str
+    actor: str
+    words: str
+
+
+@dataclass(frozen=True)
+class ServiceReloadRequest(CallerCode):
+    """A producer or a showrunner reloads the service in place; the service records who and why (List 1066)."""
+    request_id: str
+    session: str
+    words: str
+
+
+@dataclass(frozen=True)
+class RunWithdrawRequest(CallerCode):
+    """A unit removes one of its own waiting runs from the line (List 590)."""
+    request_id: str
+    run: RunIdentity
+    unit: str
+
+
+@dataclass(frozen=True)
+class EndStepPlanRequest(CallerCode):
+    """End the caller's plan before its last step."""
+    run: RunIdentity
+
+
+@dataclass(frozen=True)
 class QueueMoved:
     row_id: str
     line: records.QueueMoveLine
@@ -524,6 +559,8 @@ class Refused:
 
 PLACEMENT_REQUEST_MISSING_REASON = "placement request is missing"
 REPLACED_REASON = "a newer run of this unit took its place"
+# A withdrawn run records itself as the run that took its place, so this reason needs no saved field (List 590).
+WITHDRAWN_REASON = "its unit withdrew this waiting run"
 # A refusal under the List 845 rule starts with this text; the client prints it as a rule, not an outage.
 NAMED_MACHINES_RULE = "List 845: a named machine needs a showrunner."
 
@@ -550,6 +587,7 @@ class LocalAdmissionContext:
     fresh_test: bool
     token_back_at: float = 0.0
     trace_sampling: TraceSampling = field(default=ScopeTraceSampling(), kw_only=True)
+    memory_kill_retry: bool = field(default=False, kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -573,6 +611,7 @@ class PlacementRequest(CallerCode):
     purpose: placement.PlacementPurpose = field(default_factory=lambda: placement.NormalStep())
     # Where the caller lets the step run. The queue stores it on the waiter for the Builds page.
     route: target_config.StepRoute = target_config.ANY_ELIGIBLE_TARGET
+    plan: records.StepPlan | records.NoStepPlan = field(default_factory=lambda: records.NoStepPlan(), kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -637,10 +676,8 @@ class CancelPlacement(CallerCode):
 
 def placement_configuration_digest(target_name: str, settings: placement.ProviderSettings, *,
                                    targets: Iterable[target_config.Target],
-                                   transport_for: Callable[[target_config.SshTarget], ExecutionTransport],
                                    read_bytes: Callable[[Path], bytes]) -> str:
     """Hash the configuration for placement or an adapter refusal."""
-    from scripts.build_targets.execution_transport import HanaControlTransport
     from scripts.lib import conf
 
     paths = {conf.path("build_targets"), conf.path("build_admission"), conf.path("mac_test")}
@@ -649,14 +686,6 @@ def placement_configuration_digest(target_name: str, settings: placement.Provide
     for target in targets:
         if isinstance(target, target_config.SshTarget) and target.name == target_name:
             paths.add(target.settings)
-            if target.platform != "linux":
-                continue
-            try:
-                transport = transport_for(records.ssh_target_settings(target, settings))
-            except conf.Unusable:
-                continue
-            if isinstance(transport, HanaControlTransport):
-                paths.add(conf.path("aws_target"))
     digest = hashlib.sha256()
     for path in sorted(paths):
         digest.update(str(path).encode())
@@ -704,6 +733,8 @@ class ExecutionReport(CallerCode):
     evidence: execution_identity.ExecutionEvidence
     outcome: placement.AttemptOutcome = field(default_factory=lambda: placement.AttemptOutcomeUnavailable("not supplied"))
     path: placement.DispatchPathState = field(default_factory=lambda: placement.DispatchPathPending("not confirmed"))
+    # True when the request or the tested tree is at fault, so the run ends. The name is kept for old trees.
+    aws_run_word_refused: bool = False
 
 
 @dataclass(frozen=True)
@@ -723,6 +754,10 @@ class PlacementResourceWait:
     resource: str
     reason: str
     holder: placement.ResourceHolder = field(default_factory=lambda: placement.ResourceHolderUnknown())
+    aws_gate_refusal: records.AwsGateRefusal = field(default_factory=lambda: records.NoAwsGateRefusal(), kw_only=True)
+
+
+MAC_ASSIGNMENT_HOLD_PREFIX = "held by "
 
 
 @dataclass(frozen=True)
@@ -759,9 +794,10 @@ class LocalPlacementGranted:
 
 @dataclass(frozen=True)
 class FirstAuthorization:
-    """The first launch authorization pairs an assignment with its provider claim."""
+    """Authorize the claim and give Hana GPU its saved sidecar, if supplied."""
     assignment: placement.PlacementAssignment
     claim: placement.ProviderClaimReference
+    sidecar: str = ""
 
 
 @dataclass(frozen=True)
@@ -777,7 +813,8 @@ class DispatchStatus:
 Request = (VerifyRunSlotRequest | ServiceEstimateRequest | AdmitRequest | LaunchRequest
            | ReleaseRequest | WidthRequest | ParentGateTargets | ViewRequest
            | BuildHistoryRequest | ExplainRequest | MineRequest | PrioritySetRequest | PriorityClearRequest
-           | QueueMoveRequest | QueueUndoRequest | TokenWaitRequest
+           | QueueMoveRequest | QueueUndoRequest | KeptPlaceEndRequest | ServiceReloadRequest | RunWithdrawRequest
+           | TokenWaitRequest | EndStepPlanRequest
            | PlacementRequest | PlacementStatusRequest | ClaimFailure | ConsumePermission | ExecutionReport
            | SettlementRequest | PrerequisiteReport | CancelPlacement)
 
@@ -793,7 +830,9 @@ _REQUESTS: dict[str, type] = {
     "service_estimate": ServiceEstimateRequest, "admit": AdmitRequest, "launch": LaunchRequest, "release": ReleaseRequest,
     "width": WidthRequest, "parent_gate_targets": ParentGateTargets, "view": ViewRequest, "explain": ExplainRequest,
     "build_history": BuildHistoryRequest, "mine": MineRequest,
-    "queue_move": QueueMoveRequest, "queue_undo": QueueUndoRequest,
+    "queue_move": QueueMoveRequest, "queue_undo": QueueUndoRequest, "kept_place_end": KeptPlaceEndRequest,
+    "service_reload": ServiceReloadRequest, "run_withdraw": RunWithdrawRequest,
+    "end_step_plan": EndStepPlanRequest,
     "priority_set": PrioritySetRequest, "priority_clear": PriorityClearRequest, "token_wait": TokenWaitRequest,
     "placement": PlacementRequest, "placement_status": PlacementStatusRequest, "claim_failure": ClaimFailure,
     "consume_permission": ConsumePermission, "execution_report": ExecutionReport, "settlement": SettlementRequest,
@@ -852,7 +891,7 @@ def _placement_wire_defaults(record: dict[str, object]) -> dict[str, object]:
 
 
 # Only these record kinds have a field that the wire form leaves out or renames.
-_WIRE_SHAPED_KINDS = frozenset({"AdmitRequest", "ServiceEstimateRequest", "LocalAdmissionContext",
+_WIRE_SHAPED_KINDS = frozenset({"AdmitRequest", "PlacementRequest", "ServiceEstimateRequest", "LocalAdmissionContext",
                                 "ConsumePermission", "CloudPlace", "CloudSlotWait", "ShapeRankedPeak"})
 
 
@@ -869,6 +908,8 @@ def _write_wire_record(value: object) -> object:
         del record["gate_targets"]
     if record.get("kind") not in _WIRE_SHAPED_KINDS:
         return record
+    if record.get("plan") == {"kind": "NoStepPlan"}:
+        del record["plan"]
     if (record.get("kind") in ("AdmitRequest", "ServiceEstimateRequest")
             and record.get("route") == codec.snapshot_value(records.DIRECT_CARGO)):
         del record["route"]
@@ -878,6 +919,9 @@ def _write_wire_record(value: object) -> object:
     if (record.get("kind") in ("AdmitRequest", "LocalAdmissionContext")
             and record.get("trace_sampling") == {"kind": "ScopeTraceSampling"}):
         del record["trace_sampling"]
+    # An older reader has no retry mark; a first attempt leaves it out (List 888).
+    if record.get("kind") in ("AdmitRequest", "LocalAdmissionContext") and record.get("memory_kill_retry") is False:
+        del record["memory_kill_retry"]
     if record.get("kind") == "ConsumePermission" and record.get("guest_proof_required") is False:
         del record["guest_proof_required"]
     if record.get("kind") == "CloudPlace" and record.get("group") == codec.snapshot_value(NO_CLOUD_GROUP):

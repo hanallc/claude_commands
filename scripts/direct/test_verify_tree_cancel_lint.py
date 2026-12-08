@@ -22,6 +22,7 @@ from scripts.direct.wait_for_test_state import wait_until
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib import process_start
 from scripts.lib.process_group import open_descendant_pidfd, send_process_group
+from scripts.lib.process_supervisor import ManagedProcess
 from scripts.production import staff
 
 
@@ -73,13 +74,13 @@ class VerifyTreeCancelTests(VerifyTreeCancelFixture):
                                 f"A recorded member of group {group} did not stop")
 
     @override
-    def _start_verify(self, command: str, supervised: bool, extra: dict[str, str]) -> subprocess.Popen[str]:
+    def _start_verify(self, command: str, supervised: bool, extra: dict[str, str]) -> ManagedProcess[str]:
         process = super()._start_verify(command, supervised, extra)
         self.remember_group(process.pid)
         return process
 
     @override
-    def finish_process(self, process: subprocess.Popen[str]) -> None:
+    def finish_process(self, process: ManagedProcess[str]) -> None:
         if process.poll() is None:
             process.kill()
         _ = process.communicate(timeout=TEST_HANG_GUARD_SECS)
@@ -231,7 +232,7 @@ class VerifyTreeCancelTests(VerifyTreeCancelFixture):
             + '    esac\n'
             + 'fi\nexec ' + shlex.quote(real_move) + ' "$@"\n')
 
-    def wait_for_cleanup(self, *processes: subprocess.Popen[str]) -> None:
+    def wait_for_cleanup(self, *processes: ManagedProcess[str]) -> None:
         try:
             wait_until((self.control / "cleanup-started").exists, self.control, processes=processes)
         except TimeoutError:

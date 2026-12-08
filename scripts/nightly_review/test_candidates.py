@@ -16,9 +16,11 @@ from typing import cast, final, override
 from unittest import mock
 from zoneinfo import ZoneInfo
 
+from scripts.console_text.test_support import accepting_console_text
+from scripts.notify import review
 from scripts.nightly_review import candidates
 from scripts.nightly_review.candidates import Candidate, TimeGain, TokenGain, Unmeasured
-from scripts.production import staff
+from scripts.production import staff, the_list
 from scripts.production.staff_test_support import fixture_member, fixture_runtime_id, isolated_staff_file
 
 # Importable once candidates has put scripts/lib on the path.
@@ -72,6 +74,7 @@ class CandidatesTests(unittest.TestCase):
 
     @override
     def setUp(self) -> None:
+        self.enterContext(accepting_console_text())
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.root = Path(folder.name)
@@ -81,8 +84,7 @@ class CandidatesTests(unittest.TestCase):
         configuration = self.root / "config"
         configuration.mkdir()
         _ = write_config_fixture(configuration / "nightly_review.conf",
-                                 "review_modes=config rust messages\ncommand_path=~/.claude/commands/nightly_review.md\n"
-                                 + "title_characters=90\nmessage_sample_rows=20\nstate_folder=nightly-review\n")
+                                 "title_characters=90\nstate_folder=nightly-review\n")
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"CONF_DIR": str(configuration)})))
         self.note = self.root / "nightly improvement list.md"
         with contextlib.ExitStack() as environment:
@@ -116,6 +118,23 @@ class CandidatesTests(unittest.TestCase):
         self.assertEqual(code, 0, errors)
         self.assertIn("Check the display sooner", ledger.read_text())
         self.assertIn("Keep the display visible", ledger.read_text())
+
+    def test_record_saves_an_edited_candidate_after_one_model_refusal(self) -> None:
+        report = self.root / "2026-10-12" / "report.md"
+        report.parent.mkdir()
+        ledger = self.root / "ledger.md"
+        _ = report.write_text("# Check sooner\n**Target:** Display\n")
+        with mock.patch.object(review, "review_question",
+                               return_value=review.QuestionReviewFailed("", ("Name the check.",))) as reader:
+            code, _, errors = self.run_main(["record", str(report)])
+            self.assertEqual(code, 1)
+            self.assertIn("Name the check.", errors)
+            self.assertFalse(ledger.exists())
+            _ = report.write_text("# Check the display sooner\n**Target:** Display\n")
+            code, _, errors = self.run_main(["record", str(report)])
+            self.assertEqual(code, 0, errors)
+            reader.assert_called_once()
+        self.assertIn("Check the display sooner", ledger.read_text())
 
     def test_record_repairs_an_interrupted_last_heading_before_queueing_it(self) -> None:
         report = self.root / "2026-10-12/report.md"
@@ -227,6 +246,7 @@ class CandidatesTests(unittest.TestCase):
         self.assertEqual((code, out.splitlines()[2].split(" | ")[0]), (0, "| recommended"))
 
     def test_outcome_writes_each_state_on_its_own_line_and_a_rerun_changes_nothing(self) -> None:
+        self.enterContext(mock.patch.dict(os.environ, {"SHOWRUNNER_STATE_DIR": str(self.root / "list-state")}))
         ledger = self.root / "ledger.md"
         head = "- 2026-10-12 rust/hana: Run the GPU tests 8 at a time [gain/week: 38 min waiting] [by: unit-1]"
         other = "- 2026-10-05 config: Other [gain/week: 2 min waiting] — proposed"
@@ -258,6 +278,26 @@ class CandidatesTests(unittest.TestCase):
                               ["outcome", "P2", "declined"], ["outcome", "E0", "declined"], ["outcome", "E2", "kept"]):
                 with self.subTest(arguments=arguments):
                     self.assertEqual(self.run_main(arguments)[0], 2)
+
+        with self.subTest(state="declined", operation="ledger only"):
+            keeper = fixture_member("producer", name="morty")
+            _ = write_config_fixture(self.root / "config/console.conf", f"page.list.owner={keeper.id}\n")
+            _ = ledger.write_text(f"{head} — proposed\n")
+            title = "Run the GPU tests 8 at a time"
+            report = the_list.ListReport(the_list.ReportKind.EFFICIENCY, f"efficiency/{ledger}/0", title)
+            destination = the_list.file_report(keeper.id, report, title, owner=keeper.id, producer=keeper.id,
+                                               unit="", source="efficiency ledger")
+            identity = f"L{destination.number}"
+            before = the_list.load(keeper.id, identity)
+            self.assertIs(before.state, the_list.ItemState.NEW)
+            declined = f"{head} — declined"
+            self.assertEqual(candidates.record_ledger_outcome("E1", "declined", "", ledger), (True, declined))
+            self.assertEqual(ledger.read_text(), declined + "\n")
+            self.assertEqual(the_list.load(keeper.id, identity), before)
+            self.assertEqual(self.run_main(["outcome", "E1", "declined"]), (0, f"E1 unchanged: {declined}\n", ""))
+            after = the_list.load(keeper.id, identity)
+            self.assertEqual((after.state, after.closing_words),
+                             (the_list.ItemState.CLOSED, "The efficiency ledger records: declined."))
 
     def test_cli_ledger_writes_exclude_a_review_writer_from_the_read_through_the_write(self) -> None:
         ledger = self.root / "ledger.md"
@@ -709,22 +749,17 @@ class NightlyReviewConfigTests(unittest.TestCase):
                 _ = settings.write_text("# whole: 1..\ntitle_characters=5\n")
                 self.assertEqual(candidates.escaped("A longer title", conf.read("nightly_review").whole("title_characters")), "A lo…")
 
-    def test_shipped_config_supplies_the_settings_used_by_nightly_review(self) -> None:
+    def test_shipped_config_supplies_the_settings_used_by_the_candidate_list(self) -> None:
         folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
         path = folder / "nightly_review.conf"
         _ = write_config_fixture(path)
         settings = conf.read(path)
         values = settings.values()
-        for key in ("state_directory", "state_folder", "sessions_directory", "review_modes", "note_path",
-                    "primary_showrunner_name", "command_path"):
+        for key in ("state_directory", "state_folder", "note_path"):
             with self.subTest(key=key):
                 self.assertEqual(settings.text(key), values[key])
-        for key in ("message_sample_rows", "title_characters"):
-            with self.subTest(key=key):
-                self.assertEqual(settings.whole(key), int(values[key]))
-        for key in ("sample_timeout_overhead_seconds", "message_history_hours"):
-            with self.subTest(key=key):
-                self.assertEqual(settings.number(key), float(values[key]))
+        self.assertEqual(settings.whole("title_characters"), int(values["title_characters"]))
+        self.assertEqual(sorted(values), ["note_path", "state_directory", "state_folder", "title_characters"])
 
 if __name__ == "__main__":
     _ = unittest.main()

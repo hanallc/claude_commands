@@ -4,7 +4,7 @@ from __future__ import annotations
 from scripts.build_queue import execution_identity
 from scripts.build_queue import admission_records
 
-from scripts.lint.memory_test_support import write_pressure_reading
+from scripts.lint.memory_test_support import write_config_fixture, write_pressure_reading
 
 from dataclasses import replace
 import json
@@ -24,6 +24,7 @@ from scripts.build_queue import admission_protocol as wire, cloud_progress, prog
 from scripts.build_queue.admission_wire import CloudGroup
 from scripts.build_queue.admission_test_support import AdmissionFixture
 from scripts.build_queue.queue_fixture import NOW, QueueFixture, head_reading
+from scripts.build_queue.remote_use import BoxCpu, CpuNotReported
 from scripts.lint import memory_admit as gate
 from scripts.lib.build_steps import StepNames
 from scripts.message.unit_labels import UnitLabels
@@ -182,6 +183,43 @@ class MacQueueViewTests(unittest.TestCase):
             build = queue_view.mac_build_from_record(row)
             self.assertEqual(queue_view.mac_build_from_record(queue_view.mac_build_record(build)), build)
             return build
+
+    def test_mac_cpu_sums_each_process_and_its_recorded_compiles(self) -> None:
+        """List 661: own and reaped child time of each member, plus the sccache compiles that each cargo asked for."""
+        with QueueFixture(captured=False) as fixture:
+            folder = str(fixture.root)
+            records = fixture.root / "rustc-cpu"
+            records.mkdir()
+            _ = (records / "cargo-100.cpu").write_text("2.5\n1.5\n")
+            _ = (records / "cargo-777.cpu").write_text("9.0\n")
+            processes = {
+                100: {"parent": 1, "command": "/bin/cargo build", "executable": "/bin/cargo",
+                      "resident_bytes": 1234, "started_at": NOW},
+                101: {"parent": 100, "command": "rustc", "executable": "/bin/rustc",
+                      "resident_bytes": 1234, "started_at": NOW},
+            }
+            for seconds, expected in (({100: 10.0, 101: 3.0}, 17.0), ({100: 10.0, 101: None}, -1.0)):
+                with self.subTest(seconds=seconds):
+                    script = queue_view.mac_build_script().replace("print(json.dumps(read_reading()))",
+                        f"read_processes = lambda: {processes!r}\n"
+                        + "read_captures = lambda processes: {}\n"
+                        + "read_gate_records = lambda: {}\n"
+                        + f"output = lambda arguments: 'p100\\nn{folder}\\n'\n"
+                        + "repository_name = lambda folder: 'hana'\n"
+                        + "project_record = lambda folder: dict(recorded_unit='', session='', repository='')\n"
+                        + "process_environment = lambda pid: {}\n"
+                        + f"process_cpu_seconds = {seconds!r}.get\n"
+                        + f"drop_ended_records(Path({str(records)!r}), read_processes())\n"
+                        + f"print(json.dumps(read_builds(cpu_records=Path({str(records)!r}))))")
+                    result = subprocess.run(["sh", "-c", script], text=True, capture_output=True, timeout=5)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    row, = cast(list[dict[str, object]], json.loads(result.stdout.removesuffix("rc=0\n")))
+                    self.assertEqual(row["cpu_seconds"], expected)
+                    self.assertEqual(sorted(record.name for record in records.iterdir()), ["cargo-100.cpu"])
+                    row["counter"] = {}
+                    build = queue_view.mac_build_from_record(row)
+                    self.assertEqual(build.cpu_seconds,
+                                     expected if expected >= 0 else queue_view.MacCpuUnavailable())
 
     def test_mac_agent_id_takes_priority_over_the_app(self) -> None:
         build = self.mac_source_build(("/Applications/Zed.app/Contents/MacOS/zed",), agent="agent-id")
@@ -477,16 +515,34 @@ class MacQueueViewTests(unittest.TestCase):
                 "host=fixture-mac\n# range: 5e-324..\nconnect_timeout_s=2\nmirror_root=~/.local/state/mac-test/mirror\n")
             path = fixture.root / "mac-builds.json"
             now = NOW
-            for elapsed, seconds in (("03:04", 184), ("02:03:04", 7384), ("1-02:03:04", 93784)):
+            for elapsed, seconds, samples in (
+                ("03:04", 184, (("", CpuNotReported()),)),
+                ("02:03:04", 7384, (("", CpuNotReported()),)),
+                ("1-02:03:04", 93784, (("", CpuNotReported()),)),
+                ("03:05", 185, (
+                    ("mac host cpu 30 10 60 0 -\n", CpuNotReported()),
+                    ("mac host cpu 60 20 120 0 40\n", BoxCpu(40, 40)),
+                    ("mac host cpu 120 40 140 0 80\n", BoxCpu(80, 60)))),
+                ("03:06", 186, (
+                    ("mac host cpu 30 10 60 0 -\n", CpuNotReported()),
+                    ("mac host cpu 30 10 160 0 0\n", BoxCpu(0, 0)),
+                    ("", CpuNotReported()),
+                    ("", CpuNotReported()),
+                    ("mac host cpu 60 20 220 0 -\n", CpuNotReported()),
+                    ("mac host cpu 100 40 260 0 60\n", BoxCpu(60, 30)))),
+            ):
                 with self.subTest(elapsed=elapsed):
-                    result = subprocess.CompletedProcess(["ssh"], 0,
-                        stdout=json.dumps({"builds": [{"pid": 710001, "folder": "/Users/nate/mac clone", "started_at": now - seconds,
-                            "resident_bytes": 1048576, "test_pid": 710002, "command": "cargo nextest run --jobs=4",
-                            "repository": "hana", "progress_tail": "", "recorded_unit": "", "session": ""}]}) + "\nrc=0\n", stderr="")
+                    stdout = json.dumps({"builds": [{"pid": 710001, "folder": "/Users/nate/mac clone",
+                        "started_at": now - seconds, "resident_bytes": 1048576, "test_pid": 710002,
+                        "command": "cargo nextest run --jobs=4", "repository": "hana", "progress_tail": "",
+                        "recorded_unit": "", "session": ""}]}) + "\nrc=0\n"
                     with (mock.patch.object(queue_view, "mac_reading_path", return_value=path),
-                          mock.patch.object(subprocess, "run", return_value=result),
                           mock.patch.object(time, "time", return_value=now)):
-                        queue_view.refresh_mac_builds()
+                        for stderr, expected in samples:
+                            result = subprocess.CompletedProcess(["ssh"], 0, stdout=stdout, stderr=stderr)
+                            with mock.patch.object(subprocess, "run", return_value=result):
+                                queue_view.refresh_mac_builds()
+                            self.assertEqual(queue_view.read_mac_builds().cpu.share_for(710001, now - seconds), expected)
                         reading = queue_view.read_mac_builds()
                     self.assertEqual(reading.error, "")
                     self.assertEqual(reading.read_at, now)
@@ -691,8 +747,8 @@ class CloudQueueViewTests(unittest.TestCase):
     def cloud_model(self) -> tuple[queue_view.QueueModel, QueueFixture]:
         fixture = self.enterContext(QueueFixture(captured=False))
         empty_mac_reading(fixture)
-        write_memory_config(fixture.root / "build_admission.conf",
-            cloud_gate_slots="1", cloud_gate_stale_pushes="3")
+        write_memory_config(fixture.root / "build_admission.conf", cloud_gate_stale_pushes="3")
+        _ = write_config_fixture(fixture.root / "build_targets.conf", "lanes.claude-aws.claude_commands=1\n")
         _ = (fixture.root / "cloud_gate.conf").write_text(
             "[cloud_gate]\n# range: 5e-324..\nlog_push_s=5\n")
         model = queue_model(fixture)
@@ -712,6 +768,8 @@ class QueueViewTests(QueueViewFixtureTests):
     def test_service_queries_keep_repository_and_step_separate_after_admission(self) -> None:
         for repository in ("hana", "repository nextest"):
             with self.subTest(repository=repository), AdmissionFixture() as fixture:
+                _ = write_config_fixture(fixture.root / "build_targets.conf",
+                                         f"lanes.natedev.{repository}=99\n")
                 fixture.free(0)
                 fixture.hold_starts()
                 original = fixture.request(step="nextest")

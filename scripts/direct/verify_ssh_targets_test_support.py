@@ -212,9 +212,13 @@ def copy_source(*arguments):
                                   else offload.UNAVAILABLE_TREE_KEY)
     return offload.CopiedTree(offload.KnownTreeKey("sent-tree"))
 
-def fetch(*arguments):
+def fetch(*arguments, fence_setup=""):
     if mode != "post-fetch-cleanup-timeout":
-        return real_fetch(*arguments)
+        return real_fetch(*arguments, fence_setup=fence_setup)
+    assert fence_setup
+    assert isinstance(controller.claim_identity, claim_state.ClaimIdentity)
+    journal = offload.pending_start_path(request.target, controller.claim_identity, scope_key=controller.claim_scope_key)
+    assert journal.is_file(), "The run settled the start fence before fetch"
     actions.append("fetch")
     return offload.Fetched(root / "fetched", 1)
 
@@ -260,10 +264,11 @@ def stream(arguments, *limits):
         if isinstance(controller.claim_identity, claim_state.ClaimIdentity):
             command = offload.start_fence_command(controller.claim_identity, request.target,
                 settle=True, scope_key=controller.claim_scope_key)
-            settled = real_run(["bash", "-c", command], capture_output=True,
-                               text=True, check=False, timeout=5)
-            assert settled.returncode == 0, settled.stderr
-            wire += settled.stdout
+            if arguments[-1].endswith(command + '\nexit "$dispatch_status"'):
+                settled = real_run(["bash", "-c", command], capture_output=True,
+                                   text=True, check=False, timeout=5)
+                assert settled.returncode == 0, settled.stderr
+                wire += settled.stdout
 
     remote_output, remote_status = wire, status
 
@@ -476,15 +481,15 @@ source() {
         self.addCleanup(lambda: self.assertEqual(late, []))
 
     def configure(self, order: str) -> None:
-        _ = (self.root / "build_targets.conf").write_text(
-            f"targets={order}\nkind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac_test.conf\n"
+        _ = write_config_fixture(self.root / "build_targets.conf",
+            "enabled.mac=off\nenabled.linux=on\nenabled.spare=on\n"
+            + f"targets={order}\nkind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac_test.conf\n"
             + "kind.natedev=local\nplatform.natedev=linux\n"
             + "kind.linux=ssh\nplatform.linux=linux\nsettings.linux=linux_target.conf\n"
             + "kind.spare=ssh\nplatform.spare=linux\nsettings.spare=spare.conf\n" + UNREACHABLE_WAIT_FIXTURE)
-        _ = write_config_fixture(self.root / "mac_test.conf", "offload=off\n")
         for name in ("linux_target", "spare"):
             _ = write_config_fixture(self.root / f"{name}.conf",
-                "offload=on\nhost=fake-linux\nci_repo=\nkinds=test,check,doc\n"
+                "host=fake-linux\nci_repo=\nkinds=test,check,doc\n"
                 + "devshell=default\nshell_cache=fixture-shells\nshell_timeout_s=2\n"
                 + "build_budget_gib=32\ntarget_budget_gib=24\nversion_pin_file=nixos hosts/linux-build.nix\n"
                 + "parity.rustc=rustc fixture\nparity.nextest=nextest fixture\n"
@@ -504,7 +509,8 @@ source() {
         return sorted(rows, key=lambda row: cast(str, row["at"]))
 
     def enable_mac(self) -> None:
-        _ = write_config_fixture(self.root / "mac_test.conf", "offload=on\nlinux_only.hana=\nlinux_only.case=\n")
+        _ = write_config_fixture(self.root / "build_targets.conf", "enabled.mac=on\n")
+        _ = write_config_fixture(self.root / "mac_test.conf", "linux_only.hana=\nlinux_only.case=\n")
 
     def release_memory_after_hook(self, observe: Callable[[CompletedMemoryHook], bool] | ReleaseMemoryAtWait = RELEASE_MEMORY_AT_WAIT,
                                   *, after_attempts: int = 0) -> None:

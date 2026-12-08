@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from scripts.lint.memory_test_support import copy_config_file_fixture
-from scripts.production import checkpoint_gate
+from scripts.production import checkpoint_gate, gate
 
 from scripts.agents import remote
 from scripts.agents.remote import local_machine
@@ -13,26 +13,32 @@ from scripts.production import staff
 
 import json
 import os
+import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
 import unittest
+from collections.abc import Callable
 from contextlib import nullcontext
 from unittest import mock
 from pathlib import Path, PurePosixPath
 from typing import cast, final, override
 from zoneinfo import ZoneInfo
 
+from scripts.aws_target.daily_limit import (COUNTED_IN_DAILY_LIMIT, OUTSIDE_DAILY_LIMIT_FLAG, OutsideDailyLimit,
+                                           command_daily_limit)
+from scripts.build_queue.admission_test_support import caller_admission
 from scripts.production import merge_checkpoint
 from scripts.direct import phase_reservation
 from scripts.worktree import worktrees
 from scripts.production import showrunners
 from scripts.production import production_doc
 
-from scripts.lib import build_folders, main_publish, scratch
-from scripts.lib.git_test_support import fixture_git_environment
+from scripts.lib import build_folders, conf_fixture, main_publish, output_sweep_request, scratch
+from scripts.lib.git_test_support import commit_repository, fixture_git_environment
 from scripts.lint.memory_test_support import write_config_fixture
 
 from scripts.production.merge_checkpoint_test_support import (
@@ -67,6 +73,82 @@ class ParentProductionTests(unittest.TestCase):
         with (mock.patch.object(production_doc, "current_production", side_effect=refusal),
               self.assertRaisesRegex(OSError, "gone")):
             _ = request.parent_production
+
+
+class PromotionEditConflictTests(unittest.TestCase):
+    def test_promotion_compares_cleaned_worktree_and_index_to_target(self) -> None:
+        with tempfile.TemporaryDirectory(dir=os.environ["ZONE_STATE"]) as temporary:
+            root = Path(temporary)
+            repo = root / "repo"
+            repo.mkdir()
+            environment = {**fixture_git_environment(root), "XDG_STATE_HOME": str(root / "state"),
+                           "CONF_DIR": str(repo / "config")}
+
+            def git(*arguments: str) -> str:
+                return subprocess.check_output(["git", *arguments], cwd=repo, env=environment, text=True).strip()
+
+            _ = git("init", "-q")
+            _ = git("config", "filter.fixture.clean", "sed '/^local:/d'")
+            _ = git("config", "filter.fixture.smudge", "cat")
+            _ = git("config", "filter.fixture.required", "true")
+            _ = (repo / ".gitattributes").write_text("*.txt filter=fixture\n")
+            files = (repo / "settings.txt", repo / "quote\" and\nnewline.txt")
+            removed = repo / "removed.txt"
+            link = repo / "link"
+            for file in (*files, removed):
+                _ = file.write_text("base\n")
+            link.symlink_to(removed.name)
+            base = commit_repository(repo, "Fixture base", env=environment)
+            for file in files:
+                _ = file.write_text("target\n")
+            files[1].chmod(0o755)
+            removed.unlink()
+            link.unlink()
+            link.symlink_to(files[0].name)
+            target = commit_repository(repo, "Fixture target", env=environment)
+            _ = git("reset", "--hard", base)
+
+            for file in files:
+                _ = file.write_text("target\nlocal: kept by the worktree\n")
+            files[1].chmod(0o755)
+            removed.unlink()
+            link.unlink()
+            link.symlink_to(files[0].name)
+            with mock.patch.dict(os.environ, environment, clear=True):
+                self.assertEqual(gate.promotion_edit_conflict(repo, target), "")
+                _ = git("add", "-u")
+                index = (repo / ".git/index").read_bytes()
+                self.assertEqual(gate.promotion_edit_conflict(repo, target), "")
+                self.assertEqual((repo / ".git/index").read_bytes(), index)
+
+                _ = files[0].write_text("different\nlocal: kept by the worktree\n")
+                refusal = 'promotion refused: tracked edits overlap promotion: "settings.txt"'
+                self.assertEqual(gate.promotion_edit_conflict(repo, target), refusal)
+                _ = git("add", "settings.txt")
+                _ = files[0].write_text("target\nlocal: kept by the worktree\n")
+                self.assertEqual(gate.promotion_edit_conflict(repo, target), refusal)
+
+                _ = git("reset", "--mixed", base)
+                files[0].chmod(0o755)
+                self.assertEqual(gate.promotion_edit_conflict(repo, target), refusal)
+                files[0].chmod(0o644)
+                _ = files[0].write_text("different\nlocal: kept by the worktree\n")
+                with self.assertRaisesRegex(OSError, "settings.txt.*not uptodate"):
+                    main_publish.install_live_checkout(repo, target, fast_forward=True, expected_head=base)
+                self.assertEqual(git("rev-parse", "HEAD"), base)
+                self.assertEqual(git("diff", "--cached", "--name-only"), "")
+                self.assertEqual(files[0].read_text(), "different\nlocal: kept by the worktree\n")
+
+                _ = files[0].write_text("target\nlocal: kept by the worktree\n")
+                _ = git("update-index", "--assume-unchanged", "--", files[1].name)
+                _ = git("update-index", "--skip-worktree", "--", link.name)
+                versions = [file.stat().st_ctime_ns for file in files]
+                main_publish.install_live_checkout(repo, target, fast_forward=True, expected_head=base)
+                self.assertEqual(git("rev-parse", "HEAD"), target)
+                self.assertEqual(git("status", "--porcelain"), "")
+                self.assertEqual([file.read_text() for file in files],
+                                 ["target\nlocal: kept by the worktree\n"] * len(files))
+                self.assertEqual([file.stat().st_ctime_ns for file in files], versions)
 
 
 class CheckpointTestFolderTests(unittest.TestCase):
@@ -154,6 +236,44 @@ class MergeCheckpointTests(MergeCheckpointFixture):
                          if key.startswith("GIT_")})
         self.env["GIT_CONFIG_SYSTEM"] = os.devnull
 
+    def test_bump_places_a_gate_while_the_parent_keeps_the_copy_lease(self) -> None:
+        self.prepare_bump_gate(blocked=False)
+        self.env["BUILDLOG_DIR"] = str(self.root / "buildlog")
+        self.env["BUILDLOG_GATE_TARGETS"] = "natedev"
+        queue = self.root / "queue"
+        queue.mkdir()
+        registry = "targets=natedev\nlanes.natedev.origin=99\n"
+        for folder in (self.root, queue):
+            _ = write_config_fixture(folder / "build_targets.conf", registry)
+        _ = caller_admission(self, queue, self.env)
+        self.production_doc(merge_tests_line="- **Merge tests:** `python3 scripts/production/gate.py --tests-only`")
+        launched = self.state / "gate-started"
+        checkpoint = self.checkpoint("scripts/production/gate.py", "\n".join((
+            "import os, subprocess",
+            "from pathlib import Path",
+            "os.fstat(int(os.environ['NUMBERED_COPY_LOCK_FD']))",
+            "assert Path(os.environ['BUILDLOG_PLACEMENT_FILE']).is_file()",
+            f"Path({str(launched)!r}).write_bytes(subprocess.check_output(['git', 'rev-parse', 'HEAD']))",
+        )))
+        result = self.run_checkpoint(checkpoint, "--bump")
+        self.assertEqual(result.process.returncode, 0, result.process.stdout + result.process.stderr)
+        tip = self.git("rev-parse", "production", cwd=self.origin)
+        record = self.wait_bump_result(tip)
+        self.assertEqual(record["result"], "green", record)
+        self.assertEqual(launched.read_text().strip(), tip)
+
+    def test_legacy_git_push_to_main_submits_one_sweep(self) -> None:
+        _ = self.git("commit", "--allow-empty", "-m", "Publish the tested checkpoint",
+                     "-m", "Change-Review: none — fixture publication", cwd=self.promote)
+        tip = self.git("rev-parse", "HEAD", cwd=self.promote)
+        production = production_doc.ProductionDocument(
+            self.doc, "example", "main", self.promote, self.doc, ZoneInfo("UTC"))
+        with (mock.patch.dict(os.environ, self.env, clear=True),
+              mock.patch.object(output_sweep_request, "submit_unused_folder_sweep") as submit):
+            self.assertEqual(merge_checkpoint.push_git(production, tip), tip)
+        self.assertEqual(self.git("rev-parse", "main", cwd=self.origin), tip)
+        submit.assert_called_once_with(self.promote)
+
     def test_checkpoint_protects_enrolled_live_files_before_publication(self) -> None:
         for path, content, allowed, merge_on_main in (
             ("live/ledger", "live bytes\n", False, False),
@@ -208,6 +328,141 @@ class MergeCheckpointTests(MergeCheckpointFixture):
                     if merge_on_main:
                         self.assertEqual(self.git("rev-parse", "main", cwd=self.origin), main)
 
+    def test_checkpoint_recovers_a_gate_interrupted_after_worktree_creation(self) -> None:
+        for boundary in ("before allocation", "after allocation", "after registration"):
+            with self.subTest(boundary=boundary):
+                if boundary != "before allocation":
+                    shutil.rmtree(self.root)
+                    _ = shutil.copytree(self.fixture_snapshot, self.root)
+                    self.bind_fixture(self.root)
+                start = self.showrunner_state()
+                checkpoint = self.checkpoint()
+                create_build_folder = build_folders.create_build_folder
+
+                def interrupt(request: build_folders.BuildFolderRequest | build_folders.BuildFolderSpec,
+                              *, on_create: build_folders.FolderCreationNotice = "untracked") -> Path:
+                    if not isinstance(request, build_folders.LinkedEditableRepository) or request.path != self.gate_checkout:
+                        return create_build_folder(request, on_create=on_create)
+                    intent = self.gate_checkout.with_name(self.gate_checkout.name + ".checkpoint-gate-intent")
+                    self.assertIn(str(self.checkout), intent.read_text())
+                    if boundary == "after allocation":
+                        run = cast(Callable[..., subprocess.CompletedProcess[str]], subprocess.run)
+
+                        def stop_before_git_add(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+                            if command[3:5] == ["worktree", "add"] and str(self.gate_checkout) in command:
+                                self.assertEqual(list(self.gate_checkout.iterdir()), [])
+                                raise KeyboardInterrupt
+                            return run(command, **kwargs)
+
+                        with mock.patch.object(subprocess, "run", side_effect=stop_before_git_add):
+                            self.fail(f"The gate service returned {create_build_folder(request, on_create=on_create)}")
+                    if boundary == "after registration":
+                        self.assertEqual(create_build_folder(request, on_create=on_create), self.gate_checkout)
+                    raise KeyboardInterrupt
+
+                with (mock.patch.object(build_folders, "create_build_folder", side_effect=interrupt),
+                      self.assertRaises(KeyboardInterrupt)):
+                    _ = self.run_checkpoint(checkpoint)
+                self.assertEqual(self.showrunner_state(), start)
+                self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), start.head)
+                self.assertEqual(self.events("checkpoint-test"), [])
+
+                result = self.run_checkpoint(checkpoint).process
+
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(self.git("rev-parse", "HEAD^2"), checkpoint)
+                self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), self.git("rev-parse", "HEAD"))
+                self.assertEqual(self.events("checkpoint-test"), [[]])
+
+    def record_serving_merge_unit(self, production: production_doc.Production) -> staff.StaffRow:
+        return staff.ensure("unit", name="example-merges", parent=staff.ReportsTo(production.owner.id),
+                            unit_type="merge", runtime_id=fixture_runtime_id("example-merges"))
+
+    def test_productions_share_the_serving_merge_unit_gate(self) -> None:
+        with mock.patch.dict(os.environ):
+            _ = os.environ.pop("MERGE_CHECKPOINT_GATE_ROOT", None)
+            production = production_doc.read_production("example")
+            merge_unit = self.record_serving_merge_unit(production)
+            child_doc = self.promote / "child-production.md"
+            _ = child_doc.write_text("# Child production\n")
+            child = production_doc.read_production(recorded_showrunner("child", child_doc, "example"))
+            self.assertNotEqual(child.checkout, production.checkout)
+
+            gate = merge_checkpoint.open_gate_checkout(production)
+            child_gate = merge_checkpoint.open_gate_checkout(child)
+
+            expected = self.root / "workspaces" / build_folders.repo_word(self.checkout) / merge_unit.name / "gate"
+            self.assertEqual(gate.checkout, expected)
+            self.assertEqual(child_gate.checkout, expected)
+            self.assertNotEqual(merge_checkpoint.single_green_path(gate), merge_checkpoint.single_green_path(child_gate))
+
+    def test_gate_root_uses_the_serving_merge_unit_name(self) -> None:
+        with mock.patch.dict(os.environ, {"MERGE_CHECKPOINT_GATE_ROOT": self.env["MERGE_CHECKPOINT_GATE_ROOT"]}):
+            production = production_doc.read_production("example")
+            merge_unit = self.record_serving_merge_unit(production)
+
+            gate = merge_checkpoint.open_gate_checkout(production)
+
+        self.assertEqual(gate.checkout, self.root / "gates" / merge_unit.name)
+        git_dir = Path(self.git("rev-parse", "--absolute-git-dir", cwd=gate.checkout))
+        common = self.git("rev-parse", "--path-format=absolute", "--git-common-dir")
+        self.assertEqual((git_dir / "checkpoint-gate-owner").read_text(), f"{common}\n{merge_unit.name}\n")
+
+    def test_open_gate_checkout_reuses_the_merge_unit_gate(self) -> None:
+        with mock.patch.dict(os.environ, {"MERGE_CHECKPOINT_GATE_ROOT": self.env["MERGE_CHECKPOINT_GATE_ROOT"]}):
+            production = production_doc.read_production("example")
+            _ = self.record_serving_merge_unit(production)
+            gate = merge_checkpoint.open_gate_checkout(production)
+            self.write(gate.checkout, "gate-note.txt", "Retained gate\n")
+
+            with mock.patch.object(build_folders, "create_build_folder") as create:
+                reopened = merge_checkpoint.open_gate_checkout(production)
+
+        create.assert_not_called()
+        self.assertEqual(reopened.checkout, gate.checkout)
+        self.assertEqual((reopened.checkout / "gate-note.txt").read_text(), "Retained gate\n")
+
+    def test_checkpoint_refuses_an_unowned_registered_gate_and_keeps_its_edits(self) -> None:
+        checkpoint = self.checkpoint()
+        showrunner = self.showrunner_state()
+        _ = self.git("worktree", "add", "--detach", str(self.gate_checkout), showrunner.head)
+        tracked = "src/alpha.txt"
+        self.write(self.gate_checkout, tracked, "Operator edit\n")
+        self.write(self.gate_checkout, "operator-notes.txt", "Operator notes\n")
+
+        result = self.run_checkpoint(checkpoint).process
+
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("expected the private gate checkout for example", result.stdout)
+        self.assertEqual((self.gate_checkout / tracked).read_text(), "Operator edit\n")
+        self.assertEqual((self.gate_checkout / "operator-notes.txt").read_text(), "Operator notes\n")
+        self.assertEqual(self.showrunner_state(), showrunner)
+        self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), showrunner.head)
+        self.assertEqual(self.events("checkpoint-test"), [])
+
+    def test_checkpoint_resolves_a_reflog_revision_in_the_invocation_checkout(self) -> None:
+        start = self.git("rev-parse", "HEAD")
+        checkpoint = self.checkpoint()
+        _ = self.git("reset", "--hard", checkpoint)
+        _ = self.git("reset", "--hard", start)
+        self.assertEqual(self.git("rev-parse", "HEAD@{1}"), checkpoint)
+
+        result = self.run_checkpoint("HEAD@{1}").process
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.git("rev-parse", "HEAD^2"), checkpoint)
+        self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), self.git("rev-parse", "HEAD"))
+
+    def test_checkpoint_resolves_the_fetched_production_revision(self) -> None:
+        checkpoint, published = self.advance_origin_past_tracking_ref()
+
+        result = self.run_checkpoint("origin/production^2").process
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(f"send alpha: phase 2 merged and pushed as {published};", result.stdout)
+        self.assertEqual(self.git("rev-parse", "origin/production^2"), checkpoint)
+        self.assertEqual(self.git("rev-parse", "HEAD"), published)
+
     def test_successful_push_ends_landed_worktrees_and_keeps_dirty_worktrees(self) -> None:
         for case in ("promote", "promotion fails", "removed during promotion"):
             with self.subTest(case=case):
@@ -230,6 +485,7 @@ class MergeCheckpointTests(MergeCheckpointFixture):
                 build = self.root / "build"
                 _ = write_config_fixture(self.root / "build_folders.conf",
                                          f"roots.workspace={workspace}\nroots.build={build}\nroots.build.natedev={build}\n"
+                                         + conf_fixture.main_checkout_setting("origin", self.checkout)
                                          + "locks.probe_wait_seconds=0.05\nlocks.probe_retry_seconds=0.005\n")
                 trees = {f"{unit}-work": workspace / "origin" / unit / "work" for unit in ("landed", "dirty", "absent")}
                 for unit in ("landed", "dirty", "absent"):
@@ -395,7 +651,9 @@ done
                                   result.process.stdout)
                 else:
                     self.assertEqual(result.process.returncode, 0, result.process.stderr + result.process.stdout)
-                    self.assertIn("test: ok — as-built has no package tests", result.process.stdout)
+                    test_line = ("test: ok — as-built has no package tests" if missing_main else
+                                 "test: skipped — docs-only")
+                    self.assertIn(test_line, result.process.stdout)
                     tree = self.git("ls-tree", "-r", "--name-only", "HEAD")
                     self.assertIn("docs/as-built/alpha.md", tree)
                     self.assertNotIn("docs/plans/alpha.md", tree)
@@ -686,7 +944,8 @@ if "-E" not in args:
                 if outcome == "batch":
                     self.write(self.other, "src/beta.txt", "local batch item\n")
                     _ = self.git("add", "src/beta.txt", cwd=self.other)
-                    _ = self.git("commit", "-m", "beta work", cwd=self.other)
+                    _ = self.git("commit", "-m", "beta work",
+                                 "-m", "Change-Review: none — batch fixture", cwd=self.other)
                     _ = self.git("push", "origin", "beta-branch", cwd=self.other)
                     beta_tip = self.git("rev-parse", "HEAD", cwd=self.other)
                     flags = ("--started", STARTED, "--review-trial", TRIAL, "--delivers", DELIVERS)
@@ -743,13 +1002,14 @@ if "-E" not in args:
             "validation rollback": ("rustfmt", f"error: formatter failed\n --> {rust_file}:2:5"),
             "long diagnostic": ("rustfmt", "error: " + "unexpected closing delimiter in this block; " * 12
                                 + f"\n --> {rust_file}:2:5"),
+            # rustfmt names the absolute path in the validation copy.
             "rustfmt missing module": ("rustfmt", "Error writing files: failed to resolve mod `alpha`: "
-                                       + f"{self.checkout / rust_file} does not exist"),
+                                       + f"@CWD@/{rust_file} does not exist"),
             "cargo-mend warning": ("cargo-mend", f"warning: unused variable\n --> {rust_file}:2:5"),
             "git fatal": ("direct push to production", "fatal: the remote end hung up unexpectedly"),
             "branch moved": ("direct push to production", "merge branch moved during validation"),
         }
-        for failure in ("push", "final-fetch", "rollback-fetch", "rollback-ref", *validation_failures):
+        for failure in ("push", "final-fetch", "gate-base-fetch", "gate-base-ref", *validation_failures):
             with self.subTest(failure=failure):
                 shutil.rmtree(self.root)
                 _ = shutil.copytree(self.fixture_snapshot, self.root)
@@ -757,7 +1017,8 @@ if "-E" not in args:
                 if failure == "rustfmt missing module":
                     self.write(self.checkout, rust_file, "fn work() {}\n")
                     _ = self.git("add", rust_file)
-                    _ = self.git("commit", "-m", "Add alpha module")
+                    _ = self.git("commit", "-m", "Add alpha module",
+                                 "-m", "Change-Review: none — Rust module fixture")
                     _ = self.git("merge", "--ff-only", self.git("rev-parse", "HEAD"), cwd=self.unit)
                 self.write(self.checkout, "local-only.txt", "local commit must survive\n")
                 _ = self.git("add", "local-only.txt")
@@ -771,34 +1032,31 @@ if "-E" not in args:
                 progress = "still waiting for memory (47 min): place 8 in line"
                 if failure == "rustfmt missing module":
                     _ = self.git("rm", rust_file, cwd=self.unit)
-                    _ = self.git("commit", "-m", "Remove alpha module", cwd=self.unit)
+                    _ = self.git("commit", "-m", "Remove alpha module",
+                                 "-m", "Change-Review: none — Rust module fixture", cwd=self.unit)
                     checkpoint = self.git("rev-parse", "HEAD", cwd=self.unit)
                     _ = self.git("push", "origin", "alpha-branch", cwd=self.unit)
                 else:
                     checkpoint = self.checkpoint(rust_file if step else "src/alpha.txt")
-                if failure in ("rollback-fetch", "rollback-ref"):
-                    _ = self.git("merge", "--no-ff", "-m", "Merge checkpoint", checkpoint)
-                    self.assertNotEqual(self.git("rev-parse", "HEAD"), before)
-                    production = production_doc.ProductionDocument(
-                        self.doc, "example", "production", self.checkout, self.log, ZoneInfo("UTC"))
-                    arguments = (("fetch", "origin", "+refs/heads/production:refs/remotes/origin/production")
-                                 if failure == "rollback-fetch" else ("rev-parse", "refs/remotes/origin/production"))
+                showrunner = self.showrunner_state()
+                if failure in ("gate-base-fetch", "gate-base-ref"):
+                    arguments = (("fetch", "--no-prune", "--no-write-fetch-head", "origin",
+                                  "+refs/heads/production:refs/remotes/origin/production")
+                                 if failure == "gate-base-fetch" else ("rev-parse", "refs/remotes/origin/production"))
                     original_git = merge_checkpoint.git
 
                     def fail_preparation(checkout: Path, *args: str) -> subprocess.CompletedProcess[str]:
-                        if args == arguments:
-                            return subprocess.CompletedProcess(["git", *args], 1, "", "fixture rollback preparation failed")
+                        if checkout == self.checkout and args == arguments:
+                            return subprocess.CompletedProcess(["git", *args], 1, "", "fixture gate preparation failed")
                         return original_git(checkout, *args)
 
-                    with mock.patch.dict(os.environ, self.env), mock.patch.object(
-                            merge_checkpoint, "git", side_effect=fail_preparation) as commands:
-                        with self.assertRaises(checkpoint_gate.Stop) as stopped:
-                            with merge_checkpoint.push_rollback(production, before):
-                                self.fail("push preparation must stop before yield")
-                    self.assertEqual((stopped.exception.step, stopped.exception.state), ("push", "failed"))
-                    self.assertIn("fixture rollback preparation failed", stopped.exception.detail)
+                    with mock.patch.object(merge_checkpoint, "git", side_effect=fail_preparation) as commands:
+                        stopped = self.run_checkpoint(checkpoint).process
+                    self.assertEqual(stopped.returncode, 1, stopped.stdout + stopped.stderr)
+                    self.assertIn("gate checkout: failed — stderr: fixture gate preparation failed", stopped.stdout)
                     self.assertFalse(any(call.args[1] in ("push", "ls-remote") for call in commands.call_args_list))
-                    self.assertEqual(self.git("rev-parse", "HEAD"), before)
+                    self.assertEqual(self.events("checkpoint-test"), [])
+                    self.assertEqual(self.showrunner_state(), showrunner)
                     self.assertEqual(self.git("status", "--porcelain"), "")
                     self.assertEqual((self.checkout / "local-only.txt").read_text(), "local commit must survive\n")
                     self.assertEqual(self.git("rev-parse", "refs/heads/production", cwd=self.origin), remote)
@@ -815,7 +1073,7 @@ if "-E" not in args:
                                       if failure == "validation rollback" else "")
                     self.executable(self.bin / "validate_and_push.sh", STUB + f"""
 print("=== STEP: {step} ===", flush=True)
-{formatter_edit}print({diagnostic!r}, flush=True)
+{formatter_edit}print({diagnostic!r}.replace("@CWD@", os.getcwd()), flush=True)
 print({validation!r}, flush=True)
 print({progress!r}, file=sys.stderr, flush=True)
 raise SystemExit(1)
@@ -857,26 +1115,23 @@ exec {shlex.quote(real_git)} "$@"
                                       result.process.stdout)
                     self.assertNotIn(progress, result.process.stdout)
                     notices = [line for line in result.process.stdout.splitlines() if line.startswith("send ")]
-                    if failure in ("validation rollback", "git fatal", "branch moved"):
+                    if failure in ("git fatal", "branch moved"):
                         self.assertEqual(notices, ["send alpha: the showrunner will inspect the failed command"])
                     else:
                         self.assertEqual(notices, [f"send alpha: repair the push failure in {rust_file} "
                                                    + "and send a new checkpoint"])
-                    self.assertIn(f"=== STEP: {step} ===\n{diagnostic}\n{validation}\n{progress}\n",
-                                  push_log.read_text())
+                    logged = f"=== STEP: {step} ===\n{diagnostic}\n{validation}\n{progress}\n"
+                    self.assertRegex(push_log.read_text(), "[^\n]+".join(map(re.escape, logged.split("@CWD@"))))
                     if failure == "validation rollback":
-                        self.assertIn("rollback failed", result.process.stdout)
-                        self.assertIn("not uptodate", result.process.stdout)
-                        self.assertEqual((self.checkout / rust_file).read_text(), "partial formatter edit\n")
-                        self.assertEqual(self.git("merge-base", "--is-ancestor", checkpoint, "HEAD"), "")
+                        # The partial formatter edit stays in the validation copy.
+                        self.assertFalse((self.checkout / rust_file).exists())
                 if failure == "final-fetch":
                     self.assertIn("test: ok", result.process.stdout)
                     self.assertIn("fixture final fetch failed", result.process.stdout)
                     tested_tip = (self.state / "tested-tip").read_text()
                     self.assertEqual(self.git("merge-base", "--is-ancestor", checkpoint, tested_tip), "")
                     self.assertEqual(self.git("merge-base", "--is-ancestor", main, tested_tip), "")
-                if failure != "validation rollback":
-                    self.assertEqual(self.git("rev-parse", "HEAD"), before)
+                self.assertEqual(self.showrunner_state(), showrunner)
                 self.assertEqual((self.checkout / "local-only.txt").read_text(), "local commit must survive\n")
                 self.assertEqual(self.git("rev-parse", "refs/heads/production", cwd=self.origin), remote)
                 self.assertEqual(self.git("rev-parse", "refs/heads/main", cwd=self.origin), main)
@@ -957,12 +1212,15 @@ raise SystemExit(1)
         _ = self.git("add", "outside/own-production.txt", cwd=self.other)
         _ = self.git("commit", "-m", "checkpoint(beta): own production work", cwd=self.other)
         _ = self.git("push", "origin", "HEAD:refs/heads/production", cwd=self.other)
+        upstream = self.git("rev-parse", "production", cwd=self.origin)
         _ = self.git("merge", "--no-ff", "-m", "merge production", "origin/production", cwd=self.unit)
         sha = self.checkpoint()
         with mock.patch.object(showrunners, "timer_docs", return_value={}):
             accepted = self.run_checkpoint(sha)
         self.assertEqual(accepted.process.returncode, 0, accepted.process.stdout + accepted.process.stderr)
-        self.assertIn("scope: ok — 1 changed paths; 1 came from origin merge branches", accepted.process.stdout)
+        self.assertIn("scope: ok — 1 changed paths", accepted.process.stdout)
+        self.assertEqual(self.git("rev-parse", "HEAD^1"), upstream)
+        self.assertEqual(self.git("diff", "--name-only", "HEAD^1", "HEAD"), "src/alpha.txt")
         self.assertEqual((self.checkout / "outside/own-production.txt").read_text(), "already on own origin branch\n")
 
     def test_scope_leaves_out_paths_after_production_review_rows_are_added(self) -> None:
@@ -979,7 +1237,8 @@ raise SystemExit(1)
 
         self.write(self.other, "crates/alpha/imported.txt", "other production\n")
         _ = self.git("add", "crates/alpha/imported.txt", cwd=self.other)
-        _ = self.git("commit", "-m", "checkpoint(other): already on another production", cwd=self.other)
+        _ = self.git("commit", "-m", "checkpoint(other): already on another production", cwd=self.other,
+                     fixture_trailer=False)
         foreign = self.git("rev-parse", "HEAD", cwd=self.other)
         _ = self.git("push", "origin", "HEAD:refs/heads/other-production", cwd=self.other)
         _ = self.git("fetch", "origin", cwd=self.unit)
@@ -1320,7 +1579,7 @@ raise SystemExit(1)
             self.assertEqual(self.git("rev-parse", "refs/remotes/origin/sdlc", cwd=checkout), retained)
         self.assertEqual(self.git("rev-parse", "refs/heads/sdlc", cwd=self.origin), retained)
         self.assertEqual(self.git("rev-parse", "refs/remotes/origin/alpha-phase"), sha)
-        commands.assert_any_call(self.checkout, "fetch", "--no-prune", "--porcelain", "--verbose", "origin",
+        commands.assert_any_call(self.gate_checkout, "fetch", "--no-prune", "--porcelain", "--verbose", "origin",
                                  "+refs/heads/*:refs/remotes/origin/*")
 
     def test_second_origin_branch_is_accepted_when_the_unit_branch_was_deleted(self) -> None:
@@ -1350,11 +1609,14 @@ raise SystemExit(1)
         self.assertIn("is on origin/alpha-branch", result.process.stdout)
         self.assertFalse(any(call.args[1:3] == ("fetch", "--prune") for call in commands.call_args_list))
 
-    def test_unreachable_origin_still_fails_at_ancestry(self) -> None:
+    def test_unreachable_origin_fails_before_the_gate_merges(self) -> None:
         sha = self.checkpoint()
         _ = self.git("remote", "set-url", "origin", str(self.root / "absent.git"))
+        showrunner = self.showrunner_state()
         result = self.run_checkpoint(sha)
-        self.assert_stopped_before_merge(result, "failed", "ancestry: failed")
+        self.assert_stopped_before_merge(result, "failed", "gate checkout: failed")
+        self.assertIn("absent.git", result.process.stdout)
+        self.assertEqual(self.showrunner_state(), showrunner)
         self.assertIn("send alpha: the showrunner will inspect the failed command", result.process.stdout)
     def test_a_code_checkpoint_keeps_its_phases_scratch_folders(self) -> None:
         plan = self.root / "scratch-plan.md"
@@ -1401,25 +1663,68 @@ raise SystemExit(1)
         self.assertFalse(any(".venv" in arg for arg in all_args))
         self.assertIn("test: ok", result.process.stdout)
 
-    def test_red_merge_gate_uses_the_unpushed_tip_and_checks_the_base_after_rollback(self) -> None:
+    def test_docs_only_checkpoint_pushes_and_promotes_without_tests(self) -> None:
+        self.promotions = str(self.promote)
+        self.production_doc()
+        _ = self.checkpoint("docs/plans/alpha.md", "# Plan\n")
+        checkpoint = self.checkpoint("docs/as-built/alpha.md", "# As built\n")
+        main = self.push_main_change("scripts/main.py", "VALUE = 1\n")
+
+        result = self.run_checkpoint(checkpoint)
+
+        output = result.process.stdout
+        self.assertEqual(result.process.returncode, 0, output + result.process.stderr)
+        self.assertEqual(output.count("test: skipped — docs-only (2 paths under docs/plans, docs/as-built)"), 1)
+        self.assertEqual(self.events("checkpoint-test"), [])
+        self.assertEqual(self.events("verify.sh"), [])
+        self.assertIn("tests skipped for docs-only checkpoint", self.log.read_text())
+        tip = self.git("rev-parse", "production", cwd=self.origin)
+        self.assertEqual(self.git("rev-parse", "HEAD", cwd=self.promote), tip)
+        self.assertEqual(self.git("merge-base", checkpoint, tip), checkpoint)
+        self.assertEqual(self.git("merge-base", main, tip), main)
+
+    def test_markdown_outside_plan_and_as_built_folders_runs_merge_tests(self) -> None:
+        _ = self.checkpoint("docs/plans/alpha.md", "# Plan\n")
+        checkpoint = self.checkpoint("CLAUDE.md", "# Instructions\n")
+
+        result = self.run_checkpoint(checkpoint)
+
+        self.assertEqual(result.process.returncode, 0, result.process.stdout + result.process.stderr)
+        self.assertEqual(self.events("checkpoint-test"), [[]])
+        self.assertNotIn("test: skipped", result.process.stdout)
+
+    def test_python_path_in_plan_folder_runs_merge_tests(self) -> None:
+        _ = self.checkpoint("docs/as-built/alpha.md", "# As built\n")
+        checkpoint = self.checkpoint("docs/plans/alpha.py", "VALUE = 1\n")
+
+        result = self.run_checkpoint(checkpoint)
+
+        self.assertEqual(result.process.returncode, 0, result.process.stdout + result.process.stderr)
+        self.assertEqual(self.events("checkpoint-test"), [[]])
+        self.assertNotIn("test: skipped", result.process.stdout)
+
+    def test_red_gate_uses_the_unpushed_tip_and_checks_the_base_after_rollback(self) -> None:
         self.production_doc(merge_tests_line="- **Merge tests:** `env HERDR_BIN=/nonexistent/herdr "
                             + "python3 scripts/production/gate.py --checkout . --tests-only`")
         self.env["BUILDLOG_UNIT"] = "fixture-merge-unit"
         original_tip = self.git("rev-parse", "HEAD")
+        showrunner = self.showrunner_state()
         main = self.push_main_change("src/main.txt", "new on main\n")
         checkpoint = self.checkpoint()
         tested: list[str] = []
 
         def run(command: list[str], **options: object) -> subprocess.CompletedProcess[str]:
-            self.assertEqual(options["cwd"], self.checkout)
+            self.assertEqual(options["cwd"], self.gate_checkout)
+            self.assertEqual(self.showrunner_state(), showrunner)
             self.assertNotIn("env", options)
             self.assertEqual(os.environ["BUILDLOG_UNIT"], "fixture-merge-unit")
             self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), original_tip)
-            self.assertEqual(command[:2], ["env", "HERDR_BIN=/nonexistent/herdr"])
-            self.assertEqual(command[4:8], ["run", "--repo", str(self.checkout), "--commit"])
-            tip = self.git("rev-parse", "HEAD")
-            self.assertEqual(command[8:15], [tip, "--", "python3", "scripts/production/gate.py",
-                                            "--checkout", "{tree}", "--tests-only"])
+            tip = self.git("rev-parse", "HEAD", cwd=self.gate_checkout)
+            self.assertEqual(command[2:15], [
+                "run", "--repo", str(self.gate_checkout), "--commit", tip,
+                "env", "HERDR_BIN=/nonexistent/herdr", "--",
+                "python3", "scripts/production/gate.py", "--checkout", "{tree}", "--tests-only",
+            ])
             _ = self.git("merge-base", "--is-ancestor", main, tip)
             tested.append(tip)
             if len(tested) < 3:
@@ -1435,7 +1740,7 @@ raise SystemExit(1)
         self.assertEqual(len(tested), 3)
         self.assertEqual(tested[0], tested[1])
         self.assertNotEqual(tested[0], tested[2])
-        self.assertEqual(self.git("rev-parse", "HEAD"), original_tip)
+        self.assertEqual(self.showrunner_state(), showrunner)
         self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), original_tip)
         self.assertIn("red: failed", result.stdout)
 
@@ -1444,6 +1749,7 @@ raise SystemExit(1)
                             + "--checkout . --tests-only`")
         checkpoint = self.checkpoint()
         tested: list[str] = []
+        untested: list[str] = []
         original_git = merge_checkpoint.git
 
         def run(command: list[str], **_options: object) -> subprocess.CompletedProcess[str]:
@@ -1451,8 +1757,10 @@ raise SystemExit(1)
             return subprocess.CompletedProcess(command, 0, "", "")
 
         def git(checkout: Path, *args: str) -> subprocess.CompletedProcess[str]:
-            if checkout == self.checkout and args[:2] == ("push", "origin"):
-                _ = self.git("commit", "--allow-empty", "-m", "Operator commit before push")
+            if args[:2] == ("push", "origin") and args[-1].endswith(":refs/heads/production"):
+                self.assertEqual(checkout, self.gate_checkout)
+                _ = self.git("commit", "--allow-empty", "-m", "Commit after testing", cwd=checkout)
+                untested.append(self.git("rev-parse", "HEAD", cwd=checkout))
             return original_git(checkout, *args)
 
         with (mock.patch.object(checkpoint_gate, "subprocess", mock.Mock(run=run)),
@@ -1460,9 +1768,11 @@ raise SystemExit(1)
             result = self.run_checkpoint(checkpoint).process
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         tip, = tested
+        later, = untested
+        self.assertNotEqual(tip, later)
         self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), tip)
-        self.assertEqual(self.git("rev-parse", "HEAD^"), tip)
-        self.assertEqual(self.git("log", "-1", "--format=%s"), "Operator commit before push")
+        self.assertEqual(self.git("rev-parse", "HEAD"), tip)
+        self.assertEqual(self.git("rev-parse", f"{later}^"), tip)
 
     def test_base_check_keeps_an_operator_commit_when_the_gate_finishes(self) -> None:
         self.production_doc(merge_tests_line="- **Merge tests:** `python3 scripts/production/gate.py "
@@ -1470,6 +1780,7 @@ raise SystemExit(1)
         main = self.push_main_change("src/main.txt", "new on main\n")
         checkpoint = self.checkpoint()
         tested: list[str] = []
+        operator: list[str] = []
 
         def run(command: list[str], **_options: object) -> subprocess.CompletedProcess[str]:
             tip = command[command.index("--commit") + 1]
@@ -1477,18 +1788,22 @@ raise SystemExit(1)
             if "--module" in command:
                 _ = self.git("merge-base", "--is-ancestor", main, tip)
                 _ = self.git("commit", "--allow-empty", "-m", "Operator commit during base check")
+                operator.append(self.git("rev-parse", "HEAD"))
                 return subprocess.CompletedProcess(command, 0, "", "")
             return subprocess.CompletedProcess(command, 1, "--- lib/test_fixture.py exit=1 ---\n", "")
 
         with mock.patch.object(checkpoint_gate, "subprocess", mock.Mock(run=run)):
             result = self.run_checkpoint(checkpoint)
-        self.assertEqual(result.process.returncode, 77, result.process.stdout + result.process.stderr)
+        self.assertEqual(result.process.returncode, 1, result.process.stdout + result.process.stderr)
         self.assertEqual(len(tested), 3)
-        self.assertEqual(self.git("rev-parse", "HEAD^"), tested[-1])
+        self.assertEqual(self.git("rev-parse", "HEAD"), operator[0])
+        self.assertEqual(self.git("rev-parse", "HEAD^"), result.before)
         self.assertEqual(self.git("log", "-1", "--format=%s"), "Operator commit during base check")
         self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), result.before)
 
-    def assert_moved_merge_tip_cancels_publication(self, *, move_during_retest: bool, retest_status: int = 0) -> None:
+    def assert_moved_merge_tip_cancels_publication(self, *, move_during_retest: bool, retest_status: int = 0,
+                                                    push: str = "git") -> None:
+        self.push = push
         self.production_doc(merge_tests_line="- **Merge tests:** `python3 scripts/production/gate.py "
                             + "--checkout . --tests-only`")
         checkpoint = self.checkpoint()
@@ -1498,14 +1813,15 @@ raise SystemExit(1)
         tested: list[str] = []
 
         def run(command: list[str], **options: object) -> subprocess.CompletedProcess[str]:
-            self.assertEqual(options["cwd"], self.checkout)
-            tip = self.git("rev-parse", "HEAD")
+            self.assertEqual(options["cwd"], self.gate_checkout)
+            tip = self.git("rev-parse", "HEAD", cwd=self.gate_checkout)
             self.assertIn(tip, command)
             tested.append(tip)
             if move_during_retest and len(tested) == 1:
                 _ = self.git("update-ref", "refs/heads/main", new_main, cwd=self.origin)
             else:
-                _ = self.git("commit", "--allow-empty", "-m", "Operator commit during tests")
+                _ = self.git("commit", "--allow-empty", "-m", "Operator commit during tests",
+                             cwd=self.gate_checkout)
                 return subprocess.CompletedProcess(command, retest_status, "", "")
             return subprocess.CompletedProcess(command, 0, "", "")
 
@@ -1514,12 +1830,18 @@ raise SystemExit(1)
         self.assertEqual(result.process.returncode, 77, result.process.stdout + result.process.stderr)
         self.assertIn("publication cancelled because the tree changed", result.process.stdout)
         self.assertEqual(len(tested), 2 if move_during_retest else 1)
-        self.assertEqual(self.git("rev-parse", "HEAD^"), tested[-1])
-        self.assertEqual(self.git("log", "-1", "--format=%s"), "Operator commit during tests")
+        self.assertEqual(self.git("rev-parse", "HEAD^", cwd=self.gate_checkout), tested[-1])
+        self.assertEqual(self.git("log", "-1", "--format=%s", cwd=self.gate_checkout),
+                         "Operator commit during tests")
+        self.assertEqual(self.git("rev-parse", "HEAD"), result.before)
         self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), result.before)
+        self.assertEqual(self.events("validate_and_push.sh") + self.events("push_direct.sh"), [])
 
     def test_copied_gate_cancels_publication_when_the_merge_tip_moves(self) -> None:
         self.assert_moved_merge_tip_cancels_publication(move_during_retest=False)
+
+    def test_validated_push_cancels_publication_when_the_merge_tip_moves(self) -> None:
+        self.assert_moved_merge_tip_cancels_publication(move_during_retest=False, push="validate_and_push")
 
     def test_copied_gate_cancels_publication_when_the_retested_tip_moves(self) -> None:
         self.assert_moved_merge_tip_cancels_publication(move_during_retest=True)
@@ -1527,6 +1849,81 @@ raise SystemExit(1)
     def test_blocked_retest_keeps_an_operator_commit(self) -> None:
         self.assert_moved_merge_tip_cancels_publication(move_during_retest=True,
                                                        retest_status=os.EX_TEMPFAIL)
+
+    def test_sigterm_interrupts_the_main_retest_before_publication(self) -> None:
+        self.production_doc(merge_tests_line="- **Merge tests:** `python3 scripts/production/gate.py "
+                            + "--checkout . --tests-only`")
+        checkpoint = self.checkpoint()
+        original_main = self.git("rev-parse", "main", cwd=self.origin)
+        new_main = self.push_main_change("main-retest.txt", "new main\n")
+        _ = self.git("update-ref", "refs/heads/main", original_main, cwd=self.origin)
+        showrunner = self.showrunner_state()
+        published = self.git("rev-parse", "production", cwd=self.origin)
+        tested: list[str] = []
+
+        def run(command: list[str], **_options: object) -> subprocess.CompletedProcess[str]:
+            tested.append(command[command.index("--commit") + 1])
+            if len(tested) == 1:
+                _ = self.git("update-ref", "refs/heads/main", new_main, cwd=self.origin)
+                return subprocess.CompletedProcess(command, 0, "", "")
+            handler = signal.getsignal(signal.SIGTERM)
+            if not callable(handler):
+                self.fail("the checkpoint has no stop handler")
+            handler(signal.SIGTERM, None)
+            self.fail("the retest continued after SIGTERM")
+
+        with mock.patch.object(checkpoint_gate, "subprocess", mock.Mock(run=run)):
+            result = self.run_checkpoint(checkpoint).process
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("merge: stopped", result.stdout)
+        self.assertEqual(len(tested), 2)
+        self.assertNotEqual(tested[0], tested[1])
+        self.assertEqual(self.showrunner_state(), showrunner)
+        self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), published)
+
+    def gate_words(self, checkpoint: str, *arguments: str,
+                   red: bool = False) -> tuple[subprocess.CompletedProcess[str], list[list[str]]]:
+        """Run the checkpoint with a gate.py merge test, and return the gate words of each submitted gate."""
+        self.production_doc(merge_tests_line="- **Merge tests:** `python3 scripts/production/gate.py "
+                            + "--checkout . --tests-only`")
+        gates: list[list[str]] = []
+
+        def run(command: list[str], **_options: object) -> subprocess.CompletedProcess[str]:
+            gates.append(command[command.index("--") + 1:])
+            if red and "--module" not in command:
+                return subprocess.CompletedProcess(command, 1, "--- lib/test_fixture.py exit=1 ---\n", "")
+            return subprocess.CompletedProcess(command, 0, "", "")
+
+        with mock.patch.object(checkpoint_gate, "subprocess", mock.Mock(run=run)):
+            return self.run_checkpoint(checkpoint, *arguments).process, gates
+
+    def test_outside_daily_limit_words_reach_each_gate_command(self) -> None:
+        """The first gate, its rerun and the base check take nate's words (List 1095)."""
+        words = "nate: linus merge runs may break the cap"
+        result, gates = self.gate_words(self.checkpoint(), OUTSIDE_DAILY_LIMIT_FLAG, words, red=True)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        gate = ["python3", "scripts/production/gate.py", "--checkout", "{tree}", "--tests-only",
+                OUTSIDE_DAILY_LIMIT_FLAG, words]
+        self.assertEqual(gates, [gate, gate, [*gate, "--module", "lib/test_fixture.py"]])
+        for command in gates:
+            self.assertEqual(command_daily_limit(command), OutsideDailyLimit(words))
+
+    def test_a_run_without_outside_daily_limit_keeps_its_gate_words(self) -> None:
+        result, gates = self.gate_words(self.checkpoint())
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(gates, [["python3", "scripts/production/gate.py", "--checkout", "{tree}", "--tests-only"]])
+        self.assertEqual(command_daily_limit(gates[0]), COUNTED_IN_DAILY_LIMIT)
+
+    def test_outside_daily_limit_refuses_merge_tests_without_gate_before_the_merge(self) -> None:
+        sha = self.checkpoint()
+        for line, detail in (("- **Merge tests:** `checkpoint-test`", "Merge tests entry `checkpoint-test` is not gate.py"),
+                             ("- **Merge tests:** —", "this production has none")):
+            with self.subTest(line=line):
+                self.production_doc(merge_tests_line=line)
+                result = self.run_checkpoint(sha, OUTSIDE_DAILY_LIMIT_FLAG, "nate: linus merge runs may break the cap")
+                self.assertEqual(result.process.returncode, 1)
+                self.assert_stopped_before_merge(result, "failed", detail)
+
     def test_merge_tests_that_are_not_commands_are_refused_by_name_before_the_merge(self) -> None:
         """cargo-liner wrote packages and a crate directory where the line wants commands."""
         (self.checkout / "crates/tui_pane").mkdir(parents=True)
@@ -1599,8 +1996,6 @@ raise SystemExit(1)
                             ("--review-minutes", "14"), ("--ux-check-minutes", "4"),
                             ("--ux-repair-minutes", "1")):
             self.assertEqual(review[0][review[0].index(flag) + 1], value)
-        self.assertNotIn("--simplify-findings", review[0])
-        self.assertNotIn("--simplify-minutes", review[0])
         self.assertNotIn("--note", review[0])
 
     def test_a_checkpoint_merge_adds_a_review_row_beside_an_older_row(self) -> None:
@@ -1626,7 +2021,8 @@ raise SystemExit(1)
         first = self.run_checkpoint(self.checkpoint())
         self.assertEqual(first.process.returncode, 0, first.process.stderr + first.process.stdout)
         first_log = self.log.read_bytes()
-        sha = self.checkpoint(content="alpha repair\n", subject="repair alpha")
+        sha = self.checkpoint(content="alpha repair\n",
+                              subject="repair alpha\n\nChange-Review: none — repair fixture")
         failure = self.state / "fail-review_regime.py"
         failure.touch()
 
@@ -1695,8 +2091,21 @@ class MacPromotionPathTests(unittest.TestCase):
         remote = self.remote_command("/home/natepiano/.claude, mac /Users/someone/my repo")
         self.assertTrue(remote.startswith(f"cd '/Users/someone/my repo' && {MAC_RECOVERY} && tip=$(git ls-remote"), remote)
 
+    def test_queued_mac_pull_requires_a_complete_receipt(self) -> None:
+        for output, expected in (("rc=0junk\n", main_publish.MacPullFailed),
+                                 ("rc=0", main_publish.MacPullFailed),
+                                 ("rc=0\nmore output\n", main_publish.MacPullFailed),
+                                 ("rc=0\n", main_publish.MacPulled)):
+            with self.subTest(output=output), mock.patch.object(
+                    main_publish, "ssh", return_value=subprocess.CompletedProcess(["ssh"], 0, output, "")):
+                self.assertIsInstance(main_publish.run_mac_pull("fixture pull", ssh_program="ssh"), expected)
+
     def test_mac_pull_queues_only_connection_failures_and_preserves_zone_notices(self) -> None:
         cases = (("offline", 255, "", "", main_publish.MacPullPending),
+                 ("partial offline receipt", 255, "rc=\n", "", main_publish.MacPullPending),
+                 ("receipt before output", 0, "rc=0\nunexpected output\n", "", checkpoint_gate.Stop),
+                 ("bare carriage return", 0, "diagnostic\rrc=0\n", "", checkpoint_gate.Stop),
+                 ("transport failed after success", 255, "rc=0\n", "", checkpoint_gate.Stop),
                  ("remote failure", 0, "rc=1\n", "", checkpoint_gate.Stop),
                  ("remote exit 255", 255, "rc=1\n", "", checkpoint_gate.Stop),
                  ("pulled", 0, "rc=0\n", "", main_publish.MacPulled),

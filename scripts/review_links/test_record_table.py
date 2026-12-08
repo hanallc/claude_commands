@@ -72,7 +72,7 @@ window.fetch=(path,options={})=>{
    for(const animation of animations) animation.finish();
    await Promise.allSettled(animations.map(animation=>animation.finished));
    row=open(row);
-   const form=action==='works' ? await readyReviewCard(row) : recordDetails(row).querySelector('form');
+   const form=action==='works' ? await readyReviewCard(row) : recordDetails(row).querySelector('[data-feedback-form]');
    const settled=new Promise(resolve=>{
     const observe=new MutationObserver(()=>{
      if(!form.dataset.sending){observe.disconnect();resolve();}
@@ -263,7 +263,7 @@ const loadBodies=()=>{},rememberItem=()=>{};
 const createTable=createRecordTable;
 {
 const createRecordTable=options=>createTable({...options,entries:undefined,mount:undefined});
-''' + review_page.REVIEW_QUEUE_SCRIPT + table_script + r'''
+''' + review_page.REVIEW_CARD_BODY_SCRIPT + review_page.REVIEW_QUEUE_SCRIPT + table_script + r'''
 view.place();view.apply(false);
 if(parkOpenCard){
  view.opened.add('sdlc/C1830');view.apply(false);

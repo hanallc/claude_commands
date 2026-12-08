@@ -4,7 +4,7 @@ from dataclasses import dataclass
 import shlex
 from pathlib import Path
 
-from scripts.lib.checkout_test_support import fixture_shim_source, python_tool_source
+from scripts.lib.checkout_test_support import SOURCE, fixture_shim_source, python_tool_source
 from scripts.lib.python_startup.sitecustomize import startup_pythonpath
 
 
@@ -18,23 +18,33 @@ json_string() {
     value=${value//$'\t'/\\t}
     value=${value//$'\b'/\\b}
     value=${value//$'\f'/\\f}
-    printf '"%s"' "$value"
+    printf -v "$2" '"%s"' "$value"
 }
-json_args() {
-    local separator='' argument
-    printf '['
+format_json_args() {
+    local separator='' argument quoted
+    arguments_json='['
     for argument in "$@"; do
-        printf '%s' "$separator"
-        json_string "$argument"
+        json_string "$argument" quoted
+        arguments_json+=$separator$quoted
         separator=,
     done
-    printf ']'
+    arguments_json+=']'
+}
+json_args() {
+    local arguments_json
+    format_json_args "$@"
+    printf '%s' "$arguments_json"
+}
+format_command() {
+    local command_json arguments_json
+    json_string "${0##*/}" command_json
+    format_json_args "$@"
+    printf -v event '{"command":%s,"args":%s' "$command_json" "$arguments_json"
 }
 record_command() {
-    printf '{"command":'
-    json_string "${0##*/}"
-    printf ',"args":'
-    json_args "$@"
+    local event
+    format_command "$@"
+    printf '%s' "$event"
 }
 '''
 
@@ -124,6 +134,15 @@ def install_nextest_log_writer(home: Path) -> Path:
     return shim
 
 
+def install_saved_folder_recovery(home: Path) -> None:
+    """Give the SSH fixture access to the saved folder recovery code."""
+    shim = home / ".claude/scripts/lib/py"
+    shim.parent.mkdir(parents=True, exist_ok=True)
+    runtime = shlex.quote(str(SOURCE / "scripts/lib/py"))
+    _ = shim.write_text(f'#!/bin/sh\nexec {runtime} "$@"\n')
+    shim.chmod(0o755)
+
+
 COMMAND_STUB = r'''
 root=$MAC_TEST_STUB_DIR
 source "$root/fixture.sh"
@@ -142,26 +161,29 @@ for saved in "$MAC_TEST_STATE_DIR/run.json" "$MAC_TEST_STATE_DIR"/claims/*.json;
     fi
     claim_file=$saved
 done
+if [[ -n $claim_file ]]; then
+    IFS= read -r -d '' claim_json < "$claim_file" || :
+fi
 {
-    record_command "$@"
+    flock -x 1 || exit $?
+    format_command "$@"
     if [[ -n $claim_file ]]; then
-        IFS= read -r -d '' claim < "$claim_file" || :
-        printf ',"claimed":true,"claim":%s' "${claim//$'\n'/}"
+        event+=',"claimed":true,"claim":'${claim_json//$'\n'/}
     else
-        printf ',"claimed":false'
+        event+=',"claimed":false'
     fi
     if [[ $command == rsync ]]; then
         for argument in "$@"; do
             if [[ $argument == --exclude-from=* ]]; then
-                IFS= read -r -d '' exclude < "${argument#*=}" || :
-                printf ',"exclude":'
-                json_string "$exclude"
+                IFS= read -r -d '' exclude_contents < "${argument#*=}" || :
+                json_string "$exclude_contents" exclude_json
+                event+=',"exclude":'$exclude_json
                 break
             fi
         done
     fi
-    printf '}\n'
-} >> "$root/events.jsonl"
+    printf '%s}\n' "$event"
+} >> "$root/events.jsonl" || exit $?
 
 await_release() {
     # Open both ends so timeout covers the read, including a missing writer.
@@ -204,14 +226,16 @@ if [[ $remote == *sweep.sweep_workspace* && $remote != *'~/.claude/scripts/lint/
     printf '%s\n' "$run_cleanup_line"
     exit 0
 fi
-if [[ $remote == *'sweep.py --floor-only --host mac' ]]; then
+if [[ $remote == *'sweep.py --floor-only --host mac'* ]]; then
     printf 'called\n' >> "$root/sweeps"
     if [[ -p $root/continue-sweep ]]; then await_release continue-sweep; fi
     if [[ -f $root/sweep-failure ]]; then
         cat "$root/sweep-failure" >&2
-        exit 7
+        printf 'rc=7\n'
+        exit 0
     fi
     printf 'done\n' > "$root/sweep-finished"
+    printf 'rc=0\n'
     exit 0
 fi
 if [[ $remote == *fetch_kib=* ]]; then
@@ -245,7 +269,7 @@ if [[ $remote == *'select_leftovers()'* && $remote == *lsof* ]]; then
     for line in "${cleanup_lines[@]}"; do printf '%s\n' "$line"; done
     exit "$cleanup_status"
 fi
-if [[ $remote == *'lint nextest'* || $remote == *'lint check'* || $remote == *'lint clippy'* ||
+if [[ $remote == *'lint nextest'* || $remote == *'lint check'* || $remote == *'lint clippy'* || $remote == *'lint build'* ||
       $remote == *'lint mend-check'* || $remote == *'lint doc'* ]]; then
     exec 3>&2
     if [[ $remote == $'(\n'* && $remote == *$'\n) 2>&1' ]]; then
@@ -279,6 +303,8 @@ if [[ $remote == *'lint nextest'* || $remote == *'lint check'* || $remote == *'l
         if [[ $run_status_line == *$'\n'* ]]; then printf '%s\n' "${run_status_line%$'\n'*}"; fi
         report_verdict "$verdict" "$key"
         if [[ -n $run_cleanup_line ]]; then printf '%s\n' "$run_cleanup_line"; fi
+        # The fixed folder holder retires its fence.
+        if [[ $remote == *$'\ntest -f "$HOME"/'*'.folder || exit 75'* ]]; then exit "$run_ssh_status"; fi
         # The startup hook gives the settle start the dataclass code cache, as scripts/lib/py does.
         PYTHONPATH=''' + shlex.quote(startup_pythonpath("")) + r''' python3 - "$claim_file" <<'SETTLE_FENCE'
 ''' + python_tool_source(r'''
@@ -301,6 +327,10 @@ SETTLE_FENCE
     exit "$run_ssh_status"
 fi
 printf 'started\n' > "$root/probe-started"
+if [[ $remote == printf*'.build-target-script-commit'* ]]; then
+    /bin/bash -c "$remote"
+    exit 0
+fi
 if (( hold_probe )); then await_release continue-probe; fi
 if [[ -n $probe_error ]]; then printf '%s\n' "$probe_error" >&2; fi
 if [[ -f $root/sweep-finished && -f $root/free-after-sweep ]]; then

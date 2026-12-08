@@ -1,12 +1,9 @@
 """Keep one ledger record for each Go that nate presses in the Studio."""
 from __future__ import annotations
 
-import errno
-import ipaddress
 import json
 import re
 import secrets
-import socket
 import threading
 from collections.abc import Generator, Iterable
 from contextlib import AbstractContextManager, contextmanager
@@ -16,7 +13,7 @@ from typing import Literal, NotRequired, TypedDict, cast
 
 from scripts.lib import atomic_file, file_lock
 from scripts.production import staff, the_list
-from scripts.review_links import change_page, new_item_dialog, review_link
+from scripts.review_links import change_page, new_item_dialog
 
 GO_PATH = f"/{change_page.CONSOLE_FOLDER}/list-go"
 GO_CHECK_PATH = f"/{change_page.CONSOLE_FOLDER}/go-check"
@@ -56,41 +53,6 @@ class GoCheckAnswer(TypedDict):
 def token_prefix(ask_id: str) -> str:
     """Sign the Go form of one ask apart from the other List forms."""
     return "go:" + ask_id
-
-
-def _address(text: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
-    address = ipaddress.ip_address(text)
-    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
-        return address.ipv4_mapped
-    return address
-
-
-def host_owns(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
-    """Check if this host can bind the address. Raise when ownership is unknown."""
-    family = socket.AF_INET6 if isinstance(address, ipaddress.IPv6Address) else socket.AF_INET
-    with socket.socket(family, socket.SOCK_STREAM) as probe:
-        try:
-            probe.bind((str(address), 0))
-        except OSError as error:
-            if error.errno == errno.EADDRNOTAVAIL:
-                return False
-            raise
-    return True
-
-
-def natedev_address(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
-    """Find natedev's own address: each loopback address and each address that this host owns."""
-    return address.is_loopback or host_owns(address)
-
-
-def refused_address(client: str) -> bool:
-    """Read both local Tailscale addresses and refuse a click from natedev."""
-    try:
-        address = _address(client)
-    except ValueError:
-        return True
-    tailscale = (_address(review_link.tailscale_ip(4)), _address(review_link.tailscale_ip(6)))
-    return address in tailscale or natedev_address(address)
 
 
 def _path(root: Path, go_id: str) -> Path:

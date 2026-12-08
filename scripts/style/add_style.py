@@ -200,8 +200,6 @@ class UnfinishedStyleCheckout:
 
 
 def _enrolled_style_checkout(standing: NoStyleProduction, log: staff.ShowrunnerLog) -> UnfinishedStyleCheckout:
-    from scripts.production.production_admission import require_guard_ready
-
     _require_bootstrap_destination(standing.doc, standing.repository)
     try:
         document = read_new_production(standing.doc, standing.name, log=log)
@@ -214,7 +212,6 @@ def _enrolled_style_checkout(standing: NoStyleProduction, log: staff.ShowrunnerL
     except ValueError as error:
         raise Refusal(f"{standing.doc}: {error}") from error
     _require_bootstrap_destination(document.log, standing.repository)
-    require_guard_ready()
     return UnfinishedStyleCheckout(document.checkout, document.doc, document.merge_branch)
 
 
@@ -255,19 +252,13 @@ def _request(name: str, log: staff.ShowrunnerLog | staff.ShowrunnerLogUnfilled =
     else:
         default = staff.ShowrunnerLog(Path("docs") / f"{name}-log.md")
         if standing.doc.exists() or standing.doc.is_symlink():
-            log = (session_staff.showrunner_log_binding(standing.doc, log, default=default)
-                   if standing.doc.is_file() else default)
+            log = session_staff.showrunner_log_binding(standing.doc, log, default=default)
             route = _enrolled_style_checkout(standing, log)
         else:
             route = _unfinished_style_checkout(standing)
         if route is not None:
             checkout, doc, branch = route.checkout, route.doc, route.branch
-            if doc != standing.doc and doc.is_file():
-                log = session_staff.showrunner_log_binding(doc, log, default=default)
         else:
-            from scripts.production.production_lifecycle import require_guard_ready
-
-            require_guard_ready()
             merge_unit = staff.serving_merge_unit(parent.owner.id)
             if merge_unit is None:
                 raise Refusal(f"{parent.name}: add a serving merge unit before creating the style production")
@@ -359,14 +350,11 @@ def _require_bootstrap_destination(path: Path, repository: Path) -> None:
 
 def _enroll_legacy_bootstrap(style: StyleProduction, standing: NoStyleProduction) -> StyleProduction:
     """Plan publication of the unregistered bootstrap in the main checkout."""
-    from scripts.production.production_admission import require_guard_ready
-
     if any(row.name == style.name
            or isinstance(row.doc, (staff.LiveDoc, staff.WrappedDoc))
            and row.doc.path.resolve() in (style.doc, standing.doc)
            for row in staff.snapshot().find(kind="showrunner")):
         raise Refusal(f"{style.name}: the legacy style bootstrap already has a staff row")
-    require_guard_ready()
     legacy = read_new_production(style.doc, style.name, log=style.log)
     if (not isinstance(legacy.enrolled_main, LegacyProduction) or legacy.checkout != style.checkout
             or legacy.doc != style.doc or not worktree_records.registered_checkout(style.checkout, style.repository, style.merge_branch)):
@@ -629,6 +617,9 @@ def main(argv: list[str]) -> int:
                       worktrees.output_record(repo_word, style.checkout.parent.name, style.checkout.name))
         else:
             layout = worktrees.unit_checkout_output(style.checkout, repo_word, style.name)
+        if isinstance(layout, worktree_records.RecordedWorktreeOutput):
+            if repo_word not in build_folders.verified_main_checkouts():
+                raise Refusal(f"repo name is not approved: {repo_word}")
         if (not style.doc.is_file() and not isinstance(style.enrollment, LegacyStyleEnrollment)
                 and not style.merge_branch.startswith(LEGACY_STYLE_BRANCH_PREFIX)):
             _record_branch_point(style)

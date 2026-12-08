@@ -13,15 +13,27 @@ import tempfile
 import unittest
 from pathlib import Path
 from collections.abc import Callable
-from typing import TypedDict, cast, override
+from typing import Protocol, TypedDict, cast, override
 from unittest import mock
+from scripts.lib.in_process_test_support import call_main
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.production.cli_fixture import process_boundary, process_boundary_for_case
+
+
+class RootCache(Protocol):
+    def cache_clear(self) -> None: ...
 
 
 HOOK = Path(__file__).with_name("pre-tool-use-scratch-guard.py")
-remake_session_temp = cast(Callable[[str], None],
-                           importlib.import_module(f"scripts.hooks.{HOOK.stem}").remake_session_temp)
+# One bytecode folder serves every hook start in this module. A fresh copy has no
+# bytecode, so without it each start compiles every imported module again.
+BYTECODE = tempfile.TemporaryDirectory(prefix="scratch-guard-bytecode-")
+scratch_guard = importlib.import_module(f"scripts.hooks.{HOOK.stem}")
+hook_main = cast(Callable[[], None], scratch_guard.main)
+remake_session_temp = cast(Callable[[str], None], scratch_guard.remake_session_temp)
+session_root_cache = cast(RootCache, scratch_guard.session_root)
+configured_roots_cache = cast(RootCache, scratch_guard.configured_roots)
 
 
 class HookDecision(TypedDict):
@@ -65,13 +77,29 @@ class ScratchGuardTests(unittest.TestCase):
         # A name no real folder in /tmp holds, so the real /tmp root judges it as new.
         self.name = f"scratch-guard-{secrets.token_hex(6)}"
 
+    def hook_environment(self, temp: Path | None = None) -> dict[str, str]:
+        environment = {key: value for key, value in os.environ.items() if key != "PYTHONDONTWRITEBYTECODE"}
+        return {**environment, "HOME": str(self.home), "TMPDIR": str(temp or self.temp), "PYTHONPYCACHEPREFIX": BYTECODE.name}
+
+    def call_hook(self, payload: str, temp: Path | None = None) -> subprocess.CompletedProcess[str]:
+        environment = self.hook_environment(temp)
+        if process_boundary_for_case(self):
+            return subprocess.run([str(HOOK)], input=payload, capture_output=True, text=True, check=False,
+                                  timeout=TEST_HANG_GUARD_SECS, env=environment)
+        # Each native start reads both roots from its own environment.
+        session_root_cache.cache_clear()
+        configured_roots_cache.cache_clear()
+        try:
+            return call_main(hook_main, [HOOK], env=environment, input=payload)
+        finally:
+            session_root_cache.cache_clear()
+            configured_roots_cache.cache_clear()
+
     def run_hook(self, command: str | list[str], cwd: Path | None = None, tool: str = "Bash",
                  temp: Path | None = None) -> str:
         payload = json.dumps({"session_id": "scratch-session", "tool_name": tool, "tool_input": {"command": command},
                               "cwd": str(cwd or self.home)})
-        environment = {**os.environ, "HOME": str(self.home), "TMPDIR": str(temp or self.temp)}
-        result = subprocess.run([str(HOOK)], input=payload, capture_output=True, text=True, check=False,
-                                timeout=TEST_HANG_GUARD_SECS, env=environment)
+        result = self.call_hook(payload, temp)
         self.assertEqual(result.returncode, 0, result.stderr)
         return result.stdout
 
@@ -89,10 +117,11 @@ class ScratchGuardTests(unittest.TestCase):
     def write_hook(self, tool: str, key: str, path: Path) -> str:
         payload = json.dumps({"session_id": "scratch-session", "tool_name": tool,
                               "tool_input": {key: str(path)}, "cwd": str(self.home)})
-        environment = {**os.environ, "HOME": str(self.home), "TMPDIR": str(self.temp)}
-        return subprocess.run([str(HOOK)], input=payload, capture_output=True, text=True, check=True, timeout=TEST_HANG_GUARD_SECS,
-                              env=environment).stdout
+        result = self.call_hook(payload)
+        result.check_returncode()
+        return result.stdout
 
+    @process_boundary
     def test_a_write_into_a_new_folder_of_a_root_is_refused_and_rust_scratch_is_a_root(self) -> None:
         rust = self.home / "rust"
         (rust / "scratch" / "old").mkdir(parents=True)
@@ -131,6 +160,7 @@ class ScratchGuardTests(unittest.TestCase):
         self.assertEqual(self.write_hook("Write", "file_path", alias / "src/new.rs"), "")
         self.assert_refused(f"git clone origin {alias}/nested", str(workspace / "nested"))
 
+    @process_boundary
     def test_deleted_session_temp_folder_is_restored_for_each_tool(self) -> None:
         own = self.session_root / "scratch-session"
         own.mkdir(parents=True, mode=0o700)
@@ -169,6 +199,10 @@ class ScratchGuardTests(unittest.TestCase):
         self.assert_allowed("mkdir ~/rust/hana/notes")
         self.assert_allowed(f"mkdir -p {self.new_root}/verify/fast-track")
         self.assertEqual(self.run_hook("mktemp -d", temp=self.new_root / "verify"), "")
+        other = self.new_root.with_name("other-session")
+        with mock.patch.dict(os.environ, {"SESSION_TEMP_ROOT": str(other)}):
+            self.assert_refused(f"mkdir {other}/loose", str(other / "loose"))
+            self.assert_allowed(f"mkdir {self.new_root}/loose")
 
     def test_missing_or_bad_session_id_does_not_read_or_create_a_folder(self) -> None:
         bad_ids: tuple[object, ...] = ("", "../other", "/absolute", "a/b", ".", "..", "id\n", None, 1, [])
@@ -356,6 +390,10 @@ class ScratchGuardTests(unittest.TestCase):
         sandbox = self.temp / "claude-1000"
         sandbox.mkdir()
         self.assertEqual(self.run_hook("mktemp -d", temp=sandbox), "")
+
+
+def tearDownModule() -> None:
+    BYTECODE.cleanup()
 
 
 if __name__ == "__main__":

@@ -369,8 +369,7 @@ find_bevy_compatible_version(crate_name: str, all_versions: list[str], target_be
 - `CLAUDE_CODE_SESSION_ID`: the session whose production is used when `--production` is absent. The default is `""`, which matches no production.
 - `NOTIFIER_STATE_DIR`, `NOTIFIER_SESSIONS_DIR`, `SHOWRUNNER_STATE_DIR`, and `SHOWRUNNERS_SESSIONS` select sources for showrunners and their productions.
   Their defaults are `~/.local/state/notifier`, `~/.claude/sessions`, `~/.local/state/showrunner`, and `scripts/message/sessions.py`.
-  `SHOWRUNNERS_CONFIG` selects the settings file when `showrunners.py` loads.
-  The default is `~/.claude/config/showrunners.conf`, or `showrunners.conf` in `CONF_DIR` when set.
+  `showrunners.py` reads `showrunners.conf` at use, from `CONF_DIR` when set, else from `~/.claude/config`.
 - The migration plan's dependency check reads no environment variable: the Bevy checkout is `rust/bevy-<version>` under `Path.home()`.
 
 ## Invariants

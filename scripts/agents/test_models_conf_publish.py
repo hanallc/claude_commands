@@ -5,24 +5,32 @@ from __future__ import annotations
 import configparser
 import fcntl
 import io
+import json
 import os
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
-from typing import ClassVar, Literal, final, override
+from collections.abc import Callable
+from typing import ClassVar, Literal, cast, final, override
 from unittest import mock
 
+from scripts.lib.in_process_test_support import call_main
 from scripts.lib.py_floor_test_support import interpreter_cache_environment
-from scripts.lib import main_push_lock, models_registry, atomic_file, registry_rows  # noqa: E402
+from scripts.lib import live_settings, main_push_lock, models_registry, atomic_file, registry_rows  # noqa: E402
 from scripts.lib.test_models_registry import ExactRows, registry_text, write_registry  # noqa: E402
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS  # noqa: E402
 from scripts.lib.main_push_lock_test_support import publish_after_contender
+from scripts.lib.nix_env_test_support import NixFixture
 from scripts.lint.memory_test_support import write_config_fixture
+from scripts.accounts.worker_names import migrated_accounts_state
+from scripts.production import staff
+from scripts.whoami.account_test_support import write_codex_auth
 
 AGENTS = Path(__file__).resolve().parent
 REPO = AGENTS.parents[1]
@@ -33,6 +41,22 @@ sys.path.insert(0, sys.argv[1])
 from scripts.lib import live_settings
 live_settings.publish(Path.cwd(), wait=True)
 """
+
+
+def publish_waiting_rows() -> None:
+    """The work of PUBLISH_WAITING_ROWS in the test process."""
+    _ = live_settings.publish(Path.cwd(), wait=True)
+
+
+def print_publish_pending() -> None:
+    """The work of the publish_pending program in the test process.
+
+    A new interpreter reads DEFAULT_PATH from the HOME of its environment, so the call reads it the same way.
+    """
+    with mock.patch.object(models_registry, "DEFAULT_PATH", Path("~/.claude/config/models.conf").expanduser()):
+        print(models_registry.publish_pending(models_registry.registry_path()))
+
+
 LIVE_REGISTRY = Path.home() / ".claude/config/models.conf"
 DEFAULTS = registry_text({
     "assignments": ExactRows({"direct": "codex", "production": "claude"}),
@@ -94,7 +118,7 @@ class RegistryFixture(unittest.TestCase):
         self.registry.parent.mkdir(parents=True, exist_ok=True)
         _ = write_registry(self.registry, base_text=DEFAULTS)
         self.environment = {**os.environ, **interpreter_cache_environment(self.root / "cache"), "HOME": str(self.home),
-                            "CONF_DIR": str(self.registry.parent),
+                            "CLAUDE_CONFIG_DIR": str(self.home / ".claude"), "CONF_DIR": str(self.registry.parent),
                             "MODELS_CONFIG_PUBLISH": "1" if publishing else "0",
                             "MODELS_CONFIG_TIER_ONLY": "1", "CODEX_CONFIG_FILE": str(self.root / "codex.toml"),
                             "CODEX_MODELS_CACHE_FILE": str(self.root / "models.json"),
@@ -108,11 +132,19 @@ class RegistryFixture(unittest.TestCase):
 
     def command(self, *arguments: str, cwd: Path | None = None,
                 input_text: str | None = None) -> subprocess.CompletedProcess[str]:
+        self.assert_isolated_registry()
+        return subprocess.run(arguments, cwd=cwd or self.command_directory, env=self.environment, text=True,
+                              input=input_text, capture_output=True, check=False, timeout=TEST_HANG_GUARD_SECS)
+
+    def in_process(self, main: Callable[[], object]) -> subprocess.CompletedProcess[str]:
+        """Run the work of a `python -c` program in the test process, with the folder and environment of command."""
+        self.assert_isolated_registry()
+        return call_main(main, ["-c", str(REPO)], env=self.environment, cwd=self.command_directory)
+
+    def assert_isolated_registry(self) -> None:
         require_isolated_registry(self.environment)
         configured = models_registry.registry_path(self.environment).resolve()
         self.assertTrue(configured.is_relative_to(self.root), "registry fixture escaped its temporary folder")
-        return subprocess.run(arguments, cwd=cwd or self.command_directory, env=self.environment, text=True,
-                              input=input_text, capture_output=True, check=False, timeout=TEST_HANG_GUARD_SECS)
 
     def bash(self, operation: str, *arguments: str) -> subprocess.CompletedProcess[str]:
         return self.command("bash", "-c", 'source "$1"; shift; ' + operation,
@@ -158,9 +190,13 @@ class CliPublicationTests(RegistryFixture):
     def default_models(self, *arguments: str) -> subprocess.CompletedProcess[str]:
         return self.command("bash", str(AGENTS / "default_models.sh"), *arguments)
 
-    def committed(self, path: str) -> str:
-        """Return the file on origin/main after the next merge or the notes timer publishes the waiting rows."""
-        published = self.command(sys.executable, "-c", PUBLISH_WAITING_ROWS, str(REPO))
+    def committed(self, path: str, *, started: bool = False) -> str:
+        """Return the file on origin/main after the next merge or the notes timer publishes the waiting rows.
+
+        With started, a new interpreter runs PUBLISH_WAITING_ROWS; otherwise the test process publishes.
+        """
+        published = (self.command(sys.executable, "-c", PUBLISH_WAITING_ROWS, str(REPO)) if started
+                     else self.in_process(publish_waiting_rows))
         self.assert_ok(published)
         result = self.command(GIT, "show", f"origin/main:{path}")
         self.assert_ok(result)
@@ -172,7 +208,7 @@ class CliPublicationTests(RegistryFixture):
         self.assert_ok(result)
         self.assertIn("cli.merge_branch.claude.model — dormant", result.stdout)
         self.assertIn("task=cli.merge_branch family=claude agent=sonnet effort= active=no", result.stdout)
-        cli = self.committed("config/cli.conf")
+        cli = self.committed("config/cli.conf", started=True)
         self.assertIn("merge_branch.claude.model=sonnet\n", cli)
         self.assertEqual(self.registry.read_bytes(), registry)
         self.assert_ok(self.default_models("cli", "claude"))
@@ -262,6 +298,328 @@ done
         self.assert_ok(self.default_models("inherit"))
         self.assertEqual(self.committed("config/cli.conf"), original)
         self.assertNotIn("[cli.options]", self.committed("config/models.conf"))
+
+    def migrate_default_models_fixture(self, *, cli_family: str | None = "codex",
+                                       interactive_family: str | None = None,
+                                       merge_family: str | None = None) -> models_registry.ConfigurationPair:
+        _ = write_registry(self.registry, {
+            "assignments": {"design_roles": "codex", "cli": cli_family,
+                            "cli.interactive": interactive_family, "cli.merge_branch": merge_family},
+            "producer_defaults": {"model": "claude:opus:high"},
+            "design_roles.codex": {"designer": "gpt-a:high", "reviewer": "gpt-a:high"},
+            "direct.codex": {"test": "gpt-a:high", "fix": "gpt-a:high"},
+        }, replace_sections=("cli.claude", "cli.codex"), update=True)
+        before = models_registry.ConfigurationPair(self.registry.read_text(), self.cli.read_text())
+        candidate = models_registry._role_migration_candidate(before)  # pyright: ignore[reportPrivateUsage]
+        self.assertNotIn("[assignments]", candidate.models)
+        _ = self.registry.write_text(candidate.models)
+        _ = self.cli.write_text(candidate.cli)
+        self.assert_ok(self.command(GIT, "commit", "-qam", "Migrate the fixture"))
+        self.assert_ok(self.command(GIT, "push", "-q"))
+        return candidate
+
+    def test_default_models_edits_the_migrated_cli_without_assignments(self) -> None:
+        candidate = self.migrate_default_models_fixture()
+        result = self.default_models("cli.interactive", "fast")
+        self.assert_ok(result)
+        self.assertIn("task=cli.interactive family=codex agent=gpt-a effort=high active=yes tier=fast", result.stdout)
+        cli_with_tier = self.committed("config/cli.conf")
+        self.assertIn("interactive.codex.service_tier=fast\n", cli_with_tier)
+
+        result = self.default_models("cli", "claude")
+        self.assert_ok(result)
+        self.assertIn("task=cli.interactive family=claude agent=opus effort=high active=yes tier=-", result.stdout)
+        self.assertEqual(self.committed("config/cli.conf"), cli_with_tier.replace("\nfamily=codex\n", "\nfamily=claude\n"))
+        self.assertEqual(self.committed("config/models.conf"), candidate.models)
+        self.assertEqual(self.registry.read_text(), candidate.models)
+
+        result = self.default_models("cli", "gpt-b")
+        self.assert_ok(result)
+        self.assertIn("task=cli.interactive family=codex agent=gpt-b effort=high active=yes tier=fast", result.stdout)
+        self.assert_ok(self.default_models("claude"))
+        self.assertIn("\nfamily=claude\n", self.committed("config/cli.conf"))
+        self.assert_ok(self.default_models("flex"))
+        cli = self.committed("config/cli.conf")
+        self.assertIn("interactive.codex.service_tier=flex\n", cli)
+        self.assertIn("merge_branch.codex.service_tier=flex\n", cli)
+        self.assertIn("worker.service_tier=flex\n", self.committed("config/models.conf"))
+
+    def test_default_models_cli_sweeps_switch_exact_task_families(self) -> None:
+        candidate = self.migrate_default_models_fixture(merge_family="claude")
+        self.assertIn("\nmerge_branch.family=claude\n", candidate.cli)
+        for arguments in (("cli", "gpt-b"), ("codex",)):
+            with self.subTest(arguments=arguments):
+                self.assert_ok(self.default_models("claude"))
+                self.assert_ok(self.default_models(*arguments))
+                cli = self.committed("config/cli.conf")
+                self.assertIn("\nmerge_branch.family=codex\n", cli)
+                result = self.default_models("cli")
+                self.assert_ok(result)
+                self.assertIn("task=cli.merge_branch family=codex agent=gpt-b effort=high active=yes", result.stdout)
+
+    def test_default_models_model_sweep_keeps_migrated_director_profiles(self) -> None:
+        _ = self.migrate_default_models_fixture()
+        result = self.default_models("gpt-b")
+        self.assert_ok(result)
+        self.assertIn("task=production.director family=claude agent=opus effort=high", result.stdout)
+        self.assertIn("task=production.showrunner family=claude agent=opus effort=high", result.stdout)
+        self.assertIn("task=direct.impl family=codex agent=gpt-b effort=high", result.stdout)
+        self.assertEqual(self.value("roles", "unit.model"), "claude:opus:high")
+        self.assertEqual(self.value("roles", "showrunner.model"), "claude:opus:high")
+        self.assertEqual(self.value("roles", "designer.model"), "codex:gpt-a:high")
+        self.assertEqual(self.value("roles", "reviewer.model"), "codex:gpt-a:high")
+
+    def test_default_models_cli_family_edit_keeps_the_mac_override(self) -> None:
+        _ = self.cli.write_text(self.cli.read_text() + "\n# one of: claude, codex\nfamily.mac=codex\n")
+        candidate = self.migrate_default_models_fixture()
+        receipt = "main: waiting; the next merge or the notes timer adds this row"
+        changed = self.default_models("cli", "claude")
+        self.assert_ok(changed)
+        self.assertIn(receipt, changed.stdout)
+        unchanged = self.default_models("cli", "claude")
+        self.assert_ok(unchanged)
+        self.assertNotIn(receipt, unchanged.stdout)
+        cli = self.committed("config/cli.conf")
+        self.assertEqual(cli, candidate.cli.replace("\nfamily=codex\n", "\nfamily=claude\n"))
+        configuration = models_registry.LaunchModelConfiguration(
+            self.registry, candidate.models, registry_rows.configuration_rows(candidate.models),
+            models_registry.CliConfiguration(self.cli, cli))
+        self.assertEqual(models_registry.cli_family("interactive", configuration, host_name="mac"), "codex")
+        self.assertEqual(models_registry.cli_family("interactive", configuration, host_name="natedev"), "claude")
+
+    def test_default_models_skills_lists_the_migrated_cli(self) -> None:
+        _ = self.migrate_default_models_fixture()
+        result = self.default_models("skills")
+        self.assert_ok(result)
+        self.assertEqual(result.stdout.splitlines().count("cli"), 1)
+
+    def test_default_models_keeps_the_ordinary_unit_profile_on_claude(self) -> None:
+        candidate = self.migrate_default_models_fixture()
+        for arguments in (("production", "gpt-b"), ("production.director", "gpt-b:high")):
+            with self.subTest(arguments=arguments):
+                result = self.default_models(*arguments)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertEqual(result.stderr, "ERROR: units and showrunners start only on Claude until the pilot ends\n")
+                self.assertEqual(self.registry.read_text(), candidate.models)
+
+    def test_default_models_sweeps_use_task_only_cli_families(self) -> None:
+        candidate = self.migrate_default_models_fixture(
+            cli_family=None, interactive_family="claude", merge_family="claude")
+        self.assertNotIn("\nfamily=", candidate.cli)
+
+        self.assert_ok(self.default_models("fast"))
+        cli = self.committed("config/cli.conf")
+        self.assertIn("\ninteractive.codex.service_tier=fast\n", cli)
+        self.assertIn("\nmerge_branch.codex.service_tier=fast\n", cli)
+
+        for arguments in (("codex",), ("cli", "gpt-b")):
+            with self.subTest(arguments=arguments):
+                self.assert_ok(self.default_models("claude"))
+                result = self.default_models(*arguments)
+                self.assert_ok(result)
+                cli = self.committed("config/cli.conf")
+                self.assertIn("\ninteractive.family=codex\n", cli)
+                self.assertIn("\nmerge_branch.family=codex\n", cli)
+                self.assertNotIn("\nfamily=", cli)
+        self.assertIn("\nmerge_branch.codex.model=gpt-b:high\n", cli)
+
+    def test_default_models_preserves_an_explicit_cli_override_equal_to_the_default(self) -> None:
+        _ = self.migrate_default_models_fixture(merge_family="codex")
+        result = self.default_models("cli", "claude")
+        self.assert_ok(result)
+        self.assertIn("task=cli.interactive family=claude agent=opus effort=high active=yes", result.stdout)
+        self.assertIn("task=cli.merge_branch family=codex agent=gpt-a effort=high active=yes", result.stdout)
+        self.assertIn("\nmerge_branch.family=codex\n", self.committed("config/cli.conf"))
+
+    def test_default_models_family_sweep_reports_retained_directors(self) -> None:
+        _ = self.migrate_default_models_fixture()
+        result = self.default_models("codex")
+        self.assert_ok(result)
+        for key in ("unit.model", "showrunner.model"):
+            self.assertIn(f"# kept [roles] {key} on claude:", result.stdout)
+            self.assertEqual(self.value("roles", key), "claude:opus:high")
+
+
+@final
+class RoleMigrationPublicationTests(NixFixture):
+    def run_fixture(self, cwd: Path, environment: dict[str, str], *command: str,
+                    exit_code: int = 0) -> str:
+        result = subprocess.run(command, cwd=cwd, env=environment, capture_output=True, text=True,
+                                check=False, timeout=TEST_HANG_GUARD_SECS)
+        self.assertEqual(result.returncode, exit_code, result.stdout + result.stderr)
+        return result.stdout
+
+    def observe_cli(self, environment: dict[str, str]) -> tuple[list[str], list[str]]:
+        launches: list[list[str]] = []
+        for arguments in ((), ("merge_branch", "fixture")):
+            captured = self.run_fixture(self.work, environment, "bash", str(REPO / "scripts/cli_agent/cli_agent.sh"), *arguments)
+            command = cast(list[str], json.loads(captured.splitlines()[-1]))
+            if command[0] == "claude":
+                index = command.index("--session-id")
+                del command[index:index + 2]
+            launches.append(command)
+        return launches[0], launches[1]
+
+    def test_role_migration_retries_keep_both_cli_tasks_on_a_complete_pair(self) -> None:
+        login = "migration-fixture@example.invalid"
+        claude_login = "migration-claude-fixture@example.invalid"
+        notes = self.root / "notes"
+        notes.mkdir()
+        _ = (notes / "codex1.md").write_text(f"---\nlogin: {login}\n---\n")
+        _ = (notes / "claude1.md").write_text(f"---\nlogin: {claude_login}\n---\n")
+        workers = self.home / ".codex1"
+        workers.mkdir()
+        write_codex_auth(workers, login)
+        selection = migrated_accounts_state(self.home).file
+        selection.parent.mkdir(parents=True, exist_ok=True)
+        _ = selection.write_text('{"workers":"codex1"}')
+        _ = selection.with_name("groups.json").write_text('{"showrunners":"claude1","units":"claude1"}')
+        claude = self.home / ".claude1"
+        claude.mkdir()
+        _ = (claude / ".claude.json").write_text(json.dumps({"oauthAccount": {"emailAddress": claude_login}}))
+        _ = (self.home / ".claude.json").write_text(json.dumps({"oauthAccount": {"emailAddress": claude_login}}))
+        for family in ("claude", "codex"):
+            self.script(self.bin / family, f"import json, sys\nprint(json.dumps([{family!r}, *sys.argv[1:]]))\n")
+        start = '''
+import os, signal, sys
+from pathlib import Path
+from unittest.mock import patch
+sys.path.insert(0, sys.argv[1])
+from scripts.lib import land_main, models_registry, waiting_rows
+from scripts.production import staff
+repo = Path.cwd()
+proof_file = sys.argv[2]
+stage = sys.argv[3]
+original_push = land_main.push_to_origin
+original_write = waiting_rows.write_text_atomic
+
+def stop():
+    os.kill(os.getpid(), signal.SIGKILL)
+
+def push(repo, refspec, run_push):
+    if stage == 'before-push':
+        stop()
+    result = original_push(repo, refspec, run_push)
+    if stage == 'after-push':
+        stop()
+    return result
+
+def write(path, text, **options):
+    original_write(path, text, **options)
+    if stage == 'between-files' and path in (repo / models_registry.REGISTRY_PATH, repo / models_registry.CLI_PATH):
+        stop()
+
+def local_staff():
+    if stage == 'refuse-preview':
+        raise ValueError('fixture cannot verify the current staff')
+    return staff.StaffSnapshot(())
+
+with (patch.object(land_main, 'push_to_origin', push), patch.object(waiting_rows, 'write_text_atomic', write),
+      patch.object(staff, 'local_snapshot', local_staff)):
+    sys.argv[1:] = ['migration-publish', '--migration-id', 'fixture-migration', '--migration-proof', proof_file]
+    raise SystemExit(models_registry.main())
+'''
+        read_pair = '''
+import json, sys
+sys.path.insert(0, sys.argv[1])
+from scripts.lib import models_registry
+config = models_registry.launch_snapshot()
+print(json.dumps(models_registry.ConfigurationPair(config.text, config.cli.text).hashes))
+'''
+        for stage in ("before-push", "after-push", "between-files"):
+            with self.subTest(stage=stage):
+                checkout = self.root / stage
+                config = checkout / "config"
+                _ = shutil.copytree(Path(self.env["CONF_DIR"]), config)
+                registry = config / "models.conf"
+                _ = write_registry(registry, {"assignments": {"cli": "codex", "cli.interactive": "claude",
+                    "direct.review": "claude"},
+                    "direct.claude": {"impl": "opus:high", "test": "opus:high", "fix": "opus:high", "review": "opus:high"},
+                    "cli.options": {"codex_service_tier.merge_branch": "fast"},
+                    "direct.options": {"codex_service_tier": "flex", "codex_service_tier.impl": "fast"},
+                    "codex.agents": {"gpt-fixture": "high"}}, update=True)
+                catalog = models_registry.parse_registry(registry.read_text())
+                cache = checkout / "models_cache.json"
+                _ = cache.write_text(json.dumps({"models": [
+                    {"slug": slug, "visibility": "list"} for slug in catalog["codex.families"].values()]}))
+                _ = write_config_fixture(config / "cli.conf", """\
+interactive.claude.model=opus:high
+merge_branch.codex.model=gpt-fixture:high
+# one of: default, flex, fast
+merge_branch.codex.service_tier=fast
+""")
+                environment = {**self.env, "CONF_DIR": str(config), "MODELS_CONFIG_FILE": str(registry),
+                    "CODEX_MODELS_CACHE_FILE": str(cache),
+                    "AGENT_NOTES_DIR": str(notes), "MODELS_CONFIG_TIER_ONLY": "1", "MODELS_CONFIG_PUBLISH": "0",
+                    "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
+                    "GIT_AUTHOR_NAME": "Fixture", "GIT_AUTHOR_EMAIL": login,
+                    "GIT_COMMITTER_NAME": "Fixture", "GIT_COMMITTER_EMAIL": login}
+                remote = self.root / f"{stage}.git"
+                _ = self.run_fixture(checkout, environment, GIT, "init", "-q", "--bare", "--initial-branch=main", str(remote))
+                _ = self.run_fixture(checkout, environment, GIT, "init", "-q", "--initial-branch=main")
+                unrelated = checkout / "unrelated"
+                _ = unrelated.write_text("base\n")
+                _ = self.run_fixture(checkout, environment, GIT, "add", "config/models.conf", "config/cli.conf", "unrelated")
+                _ = self.run_fixture(checkout, environment, GIT, "commit", "-qm", "fixture")
+                _ = self.run_fixture(checkout, environment, GIT, "remote", "add", "origin", str(remote))
+                _ = self.run_fixture(checkout, environment, GIT, "push", "-qu", "origin", "main")
+                _ = unrelated.write_text("staged draft\n")
+                _ = self.run_fixture(checkout, environment, GIT, "add", "unrelated")
+                _ = unrelated.write_text("working draft\n")
+                with (mock.patch.dict(os.environ, environment, clear=True),
+                      mock.patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot(()))):
+                    preview = models_registry.preview_role_migration(checkout)
+                self.assertIn("+[roles]", preview.diffs[models_registry.REGISTRY_PATH])
+                self.assertIn("+worker.implement.service_tier=fast", preview.diffs[models_registry.REGISTRY_PATH])
+                self.assertIn("+interactive.family=claude", preview.diffs[models_registry.CLI_PATH])
+                self.assertEqual(preview.selections["worker.implement"].tier, "fast")
+                self.assertEqual(preview.selections["worker.test"].tier, "flex")
+                proof_file = checkout / "migration-proof.json"
+                models_hash, cli_hash = preview.after.hashes
+                _ = proof_file.write_text(json.dumps([{
+                    "host": host, "reader_revision": preview.parent, "models_hash": models_hash, "cli_hash": cli_hash,
+                    "checks": sorted(models_registry.MIGRATION_HOST_CHECKS),
+                } for host in ("fixture-east", "fixture-west")]))
+                invoke = (sys.executable, "-c", start, str(REPO), str(proof_file))
+                baseline = self.observe_cli(environment)
+                self.assertEqual(baseline[0][0], "claude")
+                self.assertIn("opus", baseline[0])
+                self.assertIn("high", baseline[0])
+                self.assertEqual(baseline[1][0], "codex")
+                self.assertIn("gpt-fixture", baseline[1])
+                self.assertIn('model_reasoning_effort="high"', baseline[1])
+                self.assertIn('service_tier="fast"', baseline[1])
+                _ = self.run_fixture(checkout, environment, *invoke, stage, exit_code=-signal.SIGKILL)
+                if stage == "after-push":
+                    # A journal with a published commit must still run the preview.
+                    result = subprocess.run((*invoke, "refuse-preview"), cwd=checkout, env=environment,
+                                            capture_output=True, text=True, check=False, timeout=TEST_HANG_GUARD_SECS)
+                    self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                    self.assertIn("fixture cannot verify the current staff", result.stderr)
+                hashes = cast(list[str], json.loads(self.run_fixture(
+                    checkout, environment, sys.executable, "-c", read_pair, str(REPO))))
+                self.assertIn(hashes, [list(preview.before.hashes), list(preview.after.hashes)])
+                self.assertEqual(self.observe_cli(environment), baseline)
+                commit = self.run_fixture(checkout, environment, *invoke, "retry").strip()
+                self.assertEqual(self.run_fixture(checkout, environment, GIT, "rev-parse", "HEAD").strip(), commit)
+                self.assertEqual(self.run_fixture(checkout, environment, *invoke, "retry").strip(), commit)
+                for path, text in ((models_registry.REGISTRY_PATH, preview.after.models),
+                                   (models_registry.CLI_PATH, preview.after.cli)):
+                    self.assertEqual((checkout / path).read_text(), text)
+                    self.assertEqual(self.run_fixture(checkout, environment, GIT, "show", f"origin/main:{path}"), text)
+                self.assertEqual(self.run_fixture(checkout, environment, GIT, "rev-list", "--count",
+                                                  f"{preview.parent}..origin/main").strip(), "1")
+                self.assertEqual(self.run_fixture(checkout, environment, GIT, "show", ":unrelated"), "staged draft\n")
+                self.assertEqual(unrelated.read_text(), "working draft\n")
+                self.assertEqual(self.observe_cli(environment), baseline)
+                if stage == "between-files":
+                    stale = preview.before.models.replace("cli.interactive=claude", "cli.interactive=codex", 1)
+                    self.assertNotEqual(stale, preview.before.models)
+                    with (mock.patch.dict(os.environ, environment, clear=True),
+                          self.assertRaisesRegex(ValueError, "role configuration changed during this edit")):
+                        _ = models_registry.store_registry(registry, preview.before.models, stale, "Fixture stale editor")
+                    self.assertEqual(registry.read_text(), preview.after.models)
+                    self.assertEqual((config / "cli.conf").read_text(), preview.after.cli)
 
 
 @final
@@ -614,10 +972,11 @@ models_registry.store_registry(p, text, text.replace('impl=gpt-a:high', 'impl=gp
         self.assert_ok(self.edit())
         self.assert_published(before)
 
-    def publish_pending(self) -> str:
+    def publish_pending(self, *, started: bool = False) -> str:
         program = ("from scripts.lib import models_registry; "
                    + "print(models_registry.publish_pending(models_registry.registry_path()))")
-        result = self.command(sys.executable, "-c", program)
+        result = (self.command(sys.executable, "-c", program) if started
+                  else self.in_process(print_publish_pending))
         self.assert_ok(result)
         return result.stdout.strip()
 
@@ -633,7 +992,7 @@ models_registry.store_registry(p, text, text.replace('impl=gpt-a:high', 'impl=gp
             self.assertEqual(self.git("--git-dir", str(self.remote), "rev-parse", "main").strip(), self.initial)
             self.assertEqual(self.publish_pending(), "False")
             self.assertEqual(self.git("rev-parse", "HEAD").strip(), self.initial)
-        self.assertEqual(self.publish_pending(), "True")
+        self.assertEqual(self.publish_pending(started=True), "True")
         self.assert_published(before, expected="direct=claude")
         self.assertEqual(self.publish_pending(), "False")
 

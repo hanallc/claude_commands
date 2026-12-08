@@ -7,9 +7,9 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from statistics import median
-from typing import Literal
+from typing import Literal, cast
 
-from scripts.aws_target import ledger, run_cost
+from scripts.aws_target import ledger, machines, run_cost
 from scripts.aws_target.aws_target import SnapshotFailure, gpu_price_sizes, hours_check_scope, largest_gate_vcpus, read_snapshot, snapshot_failures
 from scripts.aws_target.quota_requests import RegionalQuotaRequests, snapshot_quota_requests
 from scripts.lib import conf
@@ -154,15 +154,15 @@ class SpotTables:
         return tuple((read.region, f'{read.region}: {read.detail}') for read in self.regions)
 
 
-def spot_tables(directory: Path, now: int, *, settings_path: Path | None = None,
-                gate_pricing: run_cost.GatePricingInputs | None = None) -> SpotTables:
+def spot_tables(directory: Path, now: int, gate_configuration: conf.ConfigRead, *,
+                configured_regions: tuple[str, ...] | conf.UseConfiguredValue = conf.UseConfiguredValue.CURRENT,
+                settings_path: Path | None = None, gate_pricing: run_cost.GatePricingInputs | None = None) -> SpotTables:
     """Read prices, quotas, run costs, billed hours, and the reason for each unavailable value."""
-    values = conf.read_or_repository('cloud_gate')
     configuration = conf.read(settings_path) if settings_path else conf.read_or_repository('aws_target')
-    regions = tuple(dict.fromkeys(values.words('spot_candidate_regions')))
-    gate_types = values.words('instance_types')
-    standard = tuple(dict.fromkeys((*gate_types, *values.words('price_compare_instance_types'))))
-    gpu = tuple(size for size in gpu_price_sizes(values) if size not in standard)
+    regions = (tuple(dict.fromkeys(gate_configuration.words('spot_candidate_regions')))
+               if isinstance(configured_regions, conf.UseConfiguredValue) else configured_regions)
+    standard = machines.listed('cpu', gate_configuration)
+    gpu = tuple(size for size in gpu_price_sizes(gate_configuration) if size not in standard)
     document = read_snapshot(directory)
     readings = {ledger.text(row, 'region'): row for row in ledger.rows(document, 'regions')} if 'regions' in document else {}
     failures = {row.region: row for row in snapshot_failures(document)}
@@ -180,14 +180,14 @@ def spot_tables(directory: Path, now: int, *, settings_path: Path | None = None,
         stale = age is not None and (age < 0 or age > max_age)
         reads.append(RegionRead(region, age, stale, failure, now - failure.at if failure else 0))
     notes = {read.region: read.note for read in reads}
-    not_sold = frozenset((region, size) for region in regions for size in (*standard, *gpu)
-                         if (region, size) not in minimum and not notes[region])
+    not_sold = frozenset((region, size) for region in regions if region in readings and not notes[region]
+                         for size in requested_price_types(readings[region]) if (region, size) not in minimum)
     days = configuration.whole('run_cost_days')
     home = configuration.text('region')
     settlement = run_cost.read_bill_settlement_policy(configuration)
     inputs = gate_pricing if gate_pricing is not None else run_cost.read_gate_pricing_inputs(
-        directory, now, values, configuration)
-    hours = billed_hours(directory, now, hours_check_scope(values), days, home,
+        directory, now, gate_configuration, configuration)
+    hours = billed_hours(directory, now, hours_check_scope(gate_configuration), days, home,
                          configuration.text('instance_type'), conf.decimal(configuration.text('billed_hours_gap_max_ratio')),
                          settlement=settlement)
     return SpotTables(
@@ -195,8 +195,16 @@ def spot_tables(directory: Path, now: int, *, settings_path: Path | None = None,
         (price_table(standard, regions, minimum, notes, not_sold), price_table(gpu, regions, minimum, notes, not_sold)),
         (quota_table('Standard quota', 'standard_vcpus', standard, regions, readings, notes),
          quota_table('G and VT quota', 'gpu_vcpus', gpu, regions, readings, notes)),
-        run_costs(directory, now, standard, regions, minimum, values, configuration, inputs, settlement=settlement),
-        hours, values.whole('gpu_spot_quota_request_vcpus'), snapshot_quota_requests(document, regions))
+        run_costs(directory, now, standard, regions, minimum, gate_configuration, configuration, inputs, settlement=settlement),
+        hours, gate_configuration.whole('gpu_spot_quota_request_vcpus'), snapshot_quota_requests(document, regions))
+
+
+def requested_price_types(reading: Mapping[str, object]) -> tuple[str, ...]:
+    """Return the types recorded in this region's price request."""
+    types = reading.get('requested_types')
+    if not isinstance(types, list):
+        return ()
+    return tuple(size for size in cast(list[object], types) if isinstance(size, str))
 
 
 def price_table(sizes: tuple[str, ...], regions: tuple[str, ...], minimum: Mapping[tuple[str, str], Decimal],
@@ -205,7 +213,9 @@ def price_table(sizes: tuple[str, ...], regions: tuple[str, ...], minimum: Mappi
     def cell(region: str, size: str) -> str:
         price = minimum.get((region, size))
         note = notes[region]
-        return f'{price:.4f}' + (f' [{note}]' if note else '') if price is not None else note or NOT_SOLD
+        if price is not None:
+            return f'{price:.4f}' + (f' [{note}]' if note else '')
+        return NOT_SOLD if (region, size) in not_sold else note or 'price not read yet'
 
     return region_type_table(sizes, regions, minimum, cell, not_sold)
 

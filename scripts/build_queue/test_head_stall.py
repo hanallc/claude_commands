@@ -19,7 +19,7 @@ from scripts.build_queue import admission_records as records, head_stall
 from scripts.build_queue.queue_fixture import fixture_reservation
 from scripts.build_queue.queue_snapshot import QueueSnapshot, write_queue_snapshot
 from scripts.build_targets.target_config import MAC_ONLY
-from scripts.buildlog import cli, machine_facts, machine_watch, sample
+from scripts.buildlog import ci, cli, machine_facts, machine_watch, sample
 from scripts.lib import conf
 from scripts.lint.memory_test_support import admission_policy_fixture, config_environment, write_config_fixture
 
@@ -61,6 +61,11 @@ def compiler_service(*jobs: records.CompilerJob,
 
 STALLED = snapshot([waiter(NOW - 3 * 3600)], (holder(NOW - 3 * 3600),
     compiler_service(source=COMPILER_SCOPE)))
+
+
+def low_disk(waiters: list[records.Waiter], free_gib: int = 140) -> QueueSnapshot:
+    queue = snapshot(waiters, ())
+    return replace(queue, inputs=replace(queue.inputs, build_space=records.BuildSpaceLow(free_gib, 150)))
 
 
 def write_tail_limit(folder: Path, bytes_to_scan: int) -> None:
@@ -273,6 +278,7 @@ class WatchTests(unittest.TestCase):
         config = Path(folder) / "config"
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, config_environment(config))))
         write_tail_limit(config, 1024)
+        _ = self.enterContext(mock.patch.object(ci, "check_runner_losses"))
         self.sent = []
 
     def run_send(self, result: bool) -> Callable[[list[str], str], bool]:
@@ -412,6 +418,94 @@ class WatchTests(unittest.TestCase):
         self.assertEqual(json.loads(self.paths.state.read_text())["alerted"], {"builds": last_start, "bob": last_start})
         self.assertIsInstance(self.observe(STALLED, NOW + 60), head_stall.HeadStall)
         self.assertEqual(self.sent_recipients(), ["bob"])
+
+    def space_sends(self) -> list[tuple[str, str, str]]:
+        return [(command[command.index("--to") + 1], command[command.index("--key") + 1], text)
+                for command, text in self.sent]
+
+    def space_alert(self) -> object:
+        return cast(dict[str, object], json.loads(self.paths.state.read_text())).get("space_alert")
+
+    def test_a_low_build_disk_with_a_waiting_step_alerts_builds_and_bob_once(self) -> None:
+        queue = low_disk([waiter(NOW)])
+        hold = head_stall.find_space_hold(queue)
+        assert isinstance(hold, head_stall.SpaceHold)
+        self.assertEqual((hold.free_gib, hold.floor_gib, hold.waiting), (140, 150, 1))
+        text = head_stall.space_alert_text(hold)
+        self.assertEqual(text, "/build has 140 GiB free, below the 150 GiB floor. 1 local step waits; "
+                         + "no local step starts until /build is at the floor. "
+                         + "Head: nextest in lfo-trigger-fires-bc6b76 needs 15.0 GiB.")
+        self.assertIsInstance(self.observe(queue, NOW), head_stall.NoStall)
+        _ = self.observe(low_disk([waiter(NOW)], 120), NOW + 60)
+        key = f"build-space-low-{NOW}"
+        self.assertEqual(self.space_sends(), [("builds", key, text), ("bob", key, text)])
+        self.assertEqual(self.space_alert(),
+                         {"since": NOW, "floor_gib": 150, "alerted": {"builds": NOW, "bob": NOW}, "cleared": {}})
+
+    def test_a_low_build_disk_without_a_local_waiter_does_not_alert(self) -> None:
+        _ = self.observe(low_disk([]), NOW)
+        self.assertEqual(self.sent, [])
+        self.assertFalse(self.paths.state.exists())
+
+    def test_a_stale_snapshot_neither_alerts_nor_clears(self) -> None:
+        silence = conf.read("build_admission").number("silence_seconds")
+        write_queue_snapshot(self.paths.admission, low_disk([waiter(NOW)]).inputs, STALLED.policy)
+        _ = head_stall.watch_once(self.paths, NOW + silence + 1, self.run_send(True))
+        self.assertEqual(self.sent, [])
+        _ = self.observe(low_disk([waiter(NOW)]), NOW)
+        fine = snapshot([waiter(NOW)], ())
+        write_queue_snapshot(self.paths.admission, fine.inputs, fine.policy)
+        _ = head_stall.watch_once(self.paths, NOW + silence + 1, self.run_send(True))
+        self.assertEqual(len(self.sent), 2)
+        self.assertIsInstance(self.space_alert(), dict)
+
+    def test_the_clear_line_goes_once_to_each_alerted_recipient(self) -> None:
+        _ = self.observe(low_disk([waiter(NOW)]), NOW)
+        self.sent.clear()
+        fine = snapshot([waiter(NOW)], ())
+        _ = self.observe(fine, NOW + 60)
+        _ = self.observe(fine, NOW + 120)
+        text = head_stall.space_clear_text(150)
+        self.assertEqual(text, "/build is at or above the 150 GiB floor again; local steps can start.")
+        key = f"build-space-clear-{NOW}"
+        self.assertEqual(self.space_sends(), [("builds", key, text), ("bob", key, text)])
+        self.assertIsNone(self.space_alert())
+
+    def test_a_failed_send_retries_only_that_recipient_in_the_same_period(self) -> None:
+        def fail_bob_once(command: list[str], text: str) -> bool:
+            self.sent.append((command, text))
+            return command[command.index("--to") + 1] != "bob" or len(self.sent) > 2
+        for now in (NOW, NOW + 60, NOW + 120):
+            write_queue_snapshot(self.paths.admission, replace(low_disk([waiter(NOW)]).inputs, now=now),
+                                 STALLED.policy)
+            _ = head_stall.watch_once(self.paths, now, fail_bob_once)
+        key = f"build-space-low-{NOW}"
+        self.assertEqual([(recipient, sent_key) for recipient, sent_key, _ in self.space_sends()],
+                         [("builds", key), ("bob", key), ("bob", key)])
+
+    def test_a_period_with_no_delivered_alert_ends_without_a_clear_line(self) -> None:
+        _ = self.observe(low_disk([waiter(NOW)]), NOW, accept=False)
+        self.assertEqual(len(self.sent), 2)
+        _ = self.observe(snapshot([waiter(NOW)], ()), NOW + 60)
+        self.assertEqual(len(self.sent), 2)
+        self.assertIsNone(self.space_alert())
+
+    def test_a_new_low_period_after_a_clear_alerts_again(self) -> None:
+        _ = self.observe(low_disk([waiter(NOW)]), NOW)
+        _ = self.observe(snapshot([waiter(NOW)], ()), NOW + 60)
+        self.sent.clear()
+        _ = self.observe(low_disk([waiter(NOW)]), NOW + 120)
+        key = f"build-space-low-{NOW + 120}"
+        self.assertEqual([(recipient, sent_key) for recipient, sent_key, _ in self.space_sends()],
+                         [("builds", key), ("bob", key)])
+
+    def test_a_space_alert_keeps_the_stall_alert_record(self) -> None:
+        _ = self.observe(STALLED, NOW)
+        alerted = cast(dict[str, object], json.loads(self.paths.state.read_text()))["alerted"]
+        _ = self.observe(low_disk([waiter(NOW)]), NOW + 60)
+        record = cast(dict[str, object], json.loads(self.paths.state.read_text()))
+        self.assertEqual(record["alerted"], alerted)
+        self.assertIsInstance(record["space_alert"], dict)
 
     def test_state_write_failures_do_not_stop_sends_and_report_once(self) -> None:
         diagnostics = StringIO()

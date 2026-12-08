@@ -342,8 +342,11 @@ class SampleTests(unittest.TestCase):
                 self.assertEqual(reads.get(scope / name), 1, str(scope / name))
 
     def test_cpu_ticks_uses_aggregate_and_excludes_guest_fields(self) -> None:
-        ticks = sample.parse_cpu_ticks("cpu0 9 9 9 9 9 9 9 9\ncpu 100 20 30 400 50 6 7 8 900 100\n")
-        self.assertEqual((ticks.idle, ticks.iowait, ticks.total), (400, 50, 621))
+        for guest_fields in ("", " 900 100"):
+            with self.subTest(guest_fields=guest_fields):
+                ticks = sample.parse_cpu_ticks("cpu0 9 9 9 9 9 9 9 9\ncpu 100 20 30 400 50 6 7 8" + guest_fields + "\n")
+                self.assertEqual((ticks.idle, ticks.iowait, ticks.total), (400, 50, 621))
+                self.assertEqual(tuple(ticks), (100, 20, 30, 400, 50, 6, 7, 8))
 
     def test_cpu_ticks_rejects_missing_short_and_malformed_aggregate(self) -> None:
         for text in ("cpu0 1 2 3 4 5 6 7 8\n", "cpu 1 2 3 4 5 6 7\n", "cpu 1 2 bad 4 5 6 7 8\n"):
@@ -620,7 +623,8 @@ class SampleTests(unittest.TestCase):
             "stack.enter_context(patch.object(sample, 'IO_PRESSURE', proc / 'io_pressure')); "
             "stack.enter_context(patch.object(sample, 'STAT', proc / 'stat')); "
             "stack.enter_context(patch.object(sample, 'POWER_PROFILE_STATE', proc / 'absent-profile')); "
-            "from scripts.buildlog import machine_facts; "
+            "from scripts.buildlog import ci, machine_facts; "
+            "stack.enter_context(patch.object(ci, 'check_runner_losses')); "
             "stack.enter_context(patch.object(machine_facts, 'sample_once')); "
             "sys.exit(cli.main(['sample']))"
         )

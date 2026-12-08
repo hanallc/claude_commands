@@ -17,7 +17,7 @@ import time
 from typing import cast
 
 from scripts.build_queue.scope_activity import ScopeProcesses, LiveBuildRun, NotServiceSlice
-from scripts.build_queue import admission_protocol as wire, cloud_progress, progress_profile
+from scripts.build_queue import admission_protocol as wire, cloud_progress, progress_profile, rustc_cpu
 from scripts.build_queue.admission_wire import WaitingForCloudSlot, cloud_queue_time
 from scripts.build_queue.admission_records import (reason_phrase as reason_phrase, behind_place as behind_place,
     eligible_head_position as eligible_head_position)
@@ -27,6 +27,7 @@ from scripts.buildlog.parse import cargo_subcommand
 from scripts.lib import cargo_target_config, conf
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.build_steps import StepNames, command_script, read_step_names
+from scripts.mac_test import mac_cpu
 from scripts.build_queue import admission_records
 from scripts.message.unit_labels import UnitLabels
 from scripts.message import unit_labels
@@ -58,6 +59,11 @@ MacBuildStage = MacBuilding | MacTesting | MacTestingCounter | MacStageUnavailab
 @dataclass(frozen=True)
 class MacMemoryUnavailable:
     """No resident memory reading exists for this process tree."""
+
+
+@dataclass(frozen=True)
+class MacCpuUnavailable:
+    """No exact CPU reading exists: cargo does not use sccache_cpu, or a process could not be read."""
 
 
 @dataclass(frozen=True)
@@ -113,6 +119,7 @@ class MacBuild:
     verify_call_id: str = ""
     terminal: bool = False
     script_source: MacScriptSource | None = None
+    cpu_seconds: float | MacCpuUnavailable = MacCpuUnavailable()
 
     @property
     def source_name(self) -> str:
@@ -145,6 +152,7 @@ class MacBuildReading:
     error: str = ""
     unplaced_runs: tuple[UnplacedMacRun, ...] = ()
     home: str = ""
+    cpu: mac_cpu.MacCpuReading = dataclass_field(default_factory=mac_cpu.MacCpuReading)
 
 
 def mac_reading_path() -> Path:
@@ -210,6 +218,7 @@ def mac_build_record(build: MacBuild) -> dict[str, object]:
             "test_pid": build.stage.test_pid if isinstance(build.stage, MacTesting) else
                 0 if isinstance(build.stage, MacBuilding) else -1,
             "resident_bytes": build.resident_bytes if isinstance(build.resident_bytes, int) else -1,
+            "cpu_seconds": build.cpu_seconds if isinstance(build.cpu_seconds, float) else -1.0,
             "counter": {"phase": build.counter.phase, "done": build.counter.done, "total": build.counter.total}
                 if isinstance(build.counter, progress_profile.ProgressCounter) else {},
             "recorded_unit": build.recorded_unit, "session": build.session, "origin": build.origin.value,
@@ -222,6 +231,7 @@ def mac_build_record(build: MacBuild) -> dict[str, object]:
 def mac_build_from_record(row: dict[str, object]) -> MacBuild:
     test_pid = int(cast(int, row["test_pid"]))
     resident = int(cast(int, row["resident_bytes"]))
+    cpu = float(cast(float, row.get("cpu_seconds", -1.0)))
     command = str(row["command"])
     session = str(row.get("session") or row.get("launcher_session") or "")
     counter_data = cast(dict[str, object], row["counter"])
@@ -242,7 +252,8 @@ def mac_build_from_record(row: dict[str, object]) -> MacBuild:
                     parse_gate_label(str(row.get("gate_label", ""))),
                     str(row.get("gate_label", "")).removeprefix("placement ")
                     if str(row.get("gate_label", "")).startswith("placement ") else "",
-                    str(row.get("verify_call_id", "")), row.get("terminal") is True, script_source)
+                    str(row.get("verify_call_id", "")), row.get("terminal") is True, script_source,
+                    cpu if cpu >= 0 else MacCpuUnavailable())
 
 
 def read_mac_builds() -> MacBuildReading:
@@ -253,7 +264,7 @@ def read_mac_builds() -> MacBuildReading:
         return MacBuildReading(float(cast(float, data["read_at"])), tuple(mac_build_from_record(row) for row in rows),
                                str(data.get("error", "")), tuple(unplaced_run_from_record(row)
                                    for row in cast(list[dict[str, object]], data.get("unplaced_runs", []))),
-                               str(data.get("home", "")))
+                               str(data.get("home", "")), mac_cpu.reading_from_record(data.get("cpu")))
     except (OSError, ValueError, TypeError, KeyError) as error:
         logging.getLogger(__name__).warning("Mac reading unavailable: %s", error)
         return MacBuildReading(0, (), "Mac reading unavailable")
@@ -264,13 +275,22 @@ def mac_reading_status(reading: MacBuildReading, now: float) -> str:
     elapsed = max(0, now - reading.read_at)
     if not reading.error and elapsed <= 2 * mac_activity_refresh_seconds():
         return ""
+    # bob, 11-30 (List 913): the Mac reading row keeps this text; no approved image shows another one.
     age_text = duration_text(elapsed) if reading.read_at else "unavailable"
     return f"Mac reading is old · age {age_text}"
 
 
-def mac_build_script() -> str:
+def rustc_cpu_source() -> str:
+    """The parts of rustc_cpu that the Mac reading runs: its records and the cargo config check."""
+    constants = f"RECORDS_FOLDER = {rustc_cpu.RECORDS_FOLDER!r}\nWRAPPER = {rustc_cpu.WRAPPER!r}\n"
+    return constants + "".join(inspect.getsource(function) for function in (
+        rustc_cpu.cargo_record_name, rustc_cpu.records_folder, rustc_cpu.recorded_seconds, rustc_cpu.wrapper_active))
+
+
+def mac_build_script(previous_ticks: mac_cpu.HostCpuTicks | mac_cpu.HostCpuNotReported =
+                     mac_cpu.HOST_CPU_NOT_REPORTED) -> str:
     """Read cargo tile registrations and process trees in one SSH call."""
-    return "python3 - <<'MAC_READING'\n" + inspect.getsource(cargo_target_config) + r'''
+    return ("python3 - <<'MAC_READING'\n" + inspect.getsource(cargo_target_config) + rustc_cpu_source()) + r'''
 import ctypes
 from functools import cache
 import json
@@ -285,6 +305,56 @@ import time
 import tomllib
 
 CAPTURE_ROOT = Path("/tmp/cargo-tile")
+
+
+class RusageInfo(ctypes.Structure):
+    # rusage_info_v2 from <sys/resource.h>. The times are in mach absolute time units.
+    _fields_ = [("uuid", ctypes.c_uint8 * 16)] + [(name, ctypes.c_uint64) for name in (
+        "user", "system", "pkg_idle_wakeups", "interrupt_wakeups", "pageins", "wired_size", "resident_size",
+        "phys_footprint", "start", "exit", "child_user", "child_system", "child_pkg_idle_wakeups",
+        "child_interrupt_wakeups", "child_pageins", "child_elapsed", "disk_read", "disk_written")]
+
+
+@cache
+def rusage_reader():
+    library = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
+    library.proc_pid_rusage.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
+    library.proc_pid_rusage.restype = ctypes.c_int
+    timebase = (ctypes.c_uint32 * 2)()
+    ctypes.CDLL("/usr/lib/libSystem.dylib").mach_timebase_info(timebase)
+    return library, timebase[0] / timebase[1] / 1e9
+
+
+def process_cpu_seconds(pid):
+    """Own CPU time plus the time of reaped children. None when the process cannot be read."""
+    library, scale = rusage_reader()
+    info = RusageInfo()
+    if library.proc_pid_rusage(pid, 2, ctypes.byref(info)):
+        # A process that ended after ps adds its time to its parent when the parent reaps it.
+        return 0.0 if ctypes.get_errno() == errno.ESRCH else None
+    return (info.user + info.system + info.child_user + info.child_system) * scale
+
+
+def build_cpu_seconds(members, cpu_records):
+    """The CPU seconds of the build's processes and of the compiles sccache ran for them; -1 when not exact."""
+    total = 0.0
+    for member in members:
+        seconds = process_cpu_seconds(member)
+        if seconds is None:
+            return -1.0
+        total += seconds + recorded_seconds(cpu_records, cargo_record_name(member))
+    return total
+
+
+def drop_ended_records(cpu_records, processes):
+    """A record of a cargo that ended must not count for a later cargo with the same pid."""
+    for record in cpu_records.glob("cargo-*.cpu"):
+        pid = record.stem.removeprefix("cargo-")
+        if pid.isdecimal() and int(pid) not in processes:
+            try:
+                record.unlink()
+            except OSError:
+                pass
 
 def output(arguments):
     return subprocess.check_output(arguments, text=True, stderr=subprocess.DEVNULL,
@@ -612,7 +682,7 @@ def unplaced_runs(processes, records, captures):
     return sorted(runs, key=lambda run: (run["started_at"], run["pid"]))
 
 
-def read_builds(processes=None, records=None, captures=None):
+def read_builds(processes=None, records=None, captures=None, cpu_records=None):
     processes = read_processes() if processes is None else processes
     captures = read_captures(processes) if captures is None else captures
     records = read_gate_records() if records is None else records
@@ -690,12 +760,17 @@ def read_builds(processes=None, records=None, captures=None):
             folder = str(Path(folder).resolve())
         except OSError:
             pass
+        try:
+            cpu_seconds = build_cpu_seconds(members, cpu_records) if cpu_records is not None else -1.0
+        except Exception:
+            cpu_seconds = -1.0
         tail = capture.get("progress_tail", "")
         if not tail and capture_ids:
             tail = captures[min(capture_ids, key=lambda value: processes[value]["started_at"])]["progress_tail"]
         builds.append(dict(pid=pid, folder=folder, started_at=processes[pid]["started_at"],
                            command=command, test_pid=test_pid,
                            resident_bytes=sum(processes[member]["resident_bytes"] for member in members),
+                           cpu_seconds=cpu_seconds,
                            progress_tail=tail, repository=repository,
                            recorded_unit=record["recorded_unit"], session=session,
                            origin=origin, ci_runner=ci_environment.get("RUNNER_NAME", ""),
@@ -708,13 +783,20 @@ def read_reading():
     processes = read_processes()
     records = read_gate_records()
     captures = read_captures(processes)
-    return dict(home=str(Path.home()), builds=read_builds(processes, records, captures),
+    cpu_records = None
+    if wrapper_active(Path.home()):
+        cpu_records = records_folder(Path.home())
+        try:
+            drop_ended_records(cpu_records, processes)
+        except OSError:
+            pass
+    return dict(home=str(Path.home()), builds=read_builds(processes, records, captures, cpu_records),
                 unplaced_runs=unplaced_runs(processes, records, captures))
 
 
 print(json.dumps(read_reading()))
 print("rc=0")
-''' + "MAC_READING\n"
+''' + mac_cpu.host_sample_source(previous_ticks) + "MAC_READING\n"
 
 
 def refresh_mac_builds() -> None:
@@ -726,10 +808,12 @@ def refresh_mac_builds() -> None:
     try:
         settings = conf.read("mac_test")
         result = subprocess.run(["ssh", "-o", "BatchMode=yes", "-o",
-            f"ConnectTimeout={settings.number('connect_timeout_s'):g}", settings.text("host"), mac_build_script()],
+            f"ConnectTimeout={settings.number('connect_timeout_s'):g}", settings.text("host"),
+            mac_build_script(previous.cpu.ticks)],
             stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False, timeout=10)
-        if result.returncode or result.stderr or not result.stdout.endswith("rc=0\n"):
-            raise ValueError(" ".join(result.stderr.split()) or "Mac activity check failed")
+        sample, diagnostics = mac_cpu.split_host_sample(result.stderr)
+        if result.returncode or diagnostics or not result.stdout.endswith("rc=0\n"):
+            raise ValueError(" ".join(diagnostics.split()) or "Mac activity check failed")
         data = cast(dict[str, object], json.loads(result.stdout.removesuffix("rc=0\n")))
         records = cast(list[dict[str, object]], data["builds"])
         unplaced = tuple(unplaced_run_from_record(row) for row in
@@ -743,16 +827,18 @@ def refresh_mac_builds() -> None:
                 evidence = cast(dict[str, object], source)
                 evidence["parent_command"] = source_observed_program(str(evidence.get("parent_command", "")))
             builds.append(mac_build_from_record(row))
+        cpu = previous.cpu.update(sample, ((build.pid, build.started_at) for build in previous.builds),
+                                  ((build.pid, build.started_at) for build in builds))
         reading = MacBuildReading(now, tuple(sorted(builds, key=lambda build: build.started_at)),
-                                  unplaced_runs=unplaced, home=str(data.get("home", "")))
+                                  unplaced_runs=unplaced, home=str(data.get("home", "")), cpu=cpu)
     except (OSError, ValueError, UnicodeError, subprocess.TimeoutExpired) as error:
         logging.getLogger(__name__).warning("Mac reading unavailable: %s", error)
         reading = MacBuildReading(previous.read_at, previous.builds, "Mac reading unavailable",
-                                  previous.unplaced_runs, previous.home)
+                                  previous.unplaced_runs, previous.home, previous.cpu)
     write_text_atomic(mac_reading_path(), json.dumps({"read_at": reading.read_at, "error": reading.error,
         "builds": [mac_build_record(build) for build in reading.builds],
         "unplaced_runs": [unplaced_run_record(run) for run in reading.unplaced_runs],
-        "home": reading.home}), new_file_mode=0o644)
+        "home": reading.home, "cpu": mac_cpu.reading_record(reading.cpu)}), new_file_mode=0o644)
 
 def step_counter(step: admission_records.RunningStep) -> progress_profile.ProgressCounter | progress_profile.NoCounter:
     """Read the counter from the local memory reading."""

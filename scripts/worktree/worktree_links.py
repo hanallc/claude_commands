@@ -12,8 +12,8 @@ from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
 
-from scripts.lib import session_folder
-from scripts.lib.transcripts import config_dirs
+from scripts.lib import build_folders, session_folder
+from scripts.lib.transcripts import config_dirs, transcript_paths
 
 
 _LEGACY_TEMP_PARENT = Path("/tmp")
@@ -84,10 +84,136 @@ class ProjectFolderRename:
             self.destination.symlink_to(self.link, target_is_directory=True)
 
 
+@dataclass(frozen=True)
+class CreatedFolder:
+    path: Path
+
+    def apply(self) -> None:
+        self.path.mkdir()
+
+    def restore(self) -> None:
+        self.path.rmdir()
+
+
+@dataclass(frozen=True)
+class MovedEntry:
+    source: Path
+    destination: Path
+
+    def apply(self) -> None:
+        if os.path.lexists(self.destination):
+            raise FileExistsError(f"{self.destination}: a conversation entry is already there")
+        os.rename(self.source, self.destination)
+
+    def restore(self) -> None:
+        if os.path.lexists(self.source):
+            raise FileExistsError(f"{self.source}: the conversation source is occupied during rollback")
+        os.rename(self.destination, self.source)
+
+
+@dataclass(frozen=True)
+class EmptiedFolder:
+    path: Path
+
+    def apply(self) -> None:
+        self.path.rmdir()
+
+    def restore(self) -> None:
+        self.path.mkdir()
+
+
+ConversationStep = CreatedFolder | MovedEntry | EmptiedFolder
+
+
+def _real_folder(path: Path) -> bool:
+    return path.is_dir() and not path.is_symlink()
+
+
+def _entry_steps(source: Path, destination: Path) -> list[ConversationStep]:
+    if not os.path.lexists(destination):
+        return [MovedEntry(source, destination)]
+    if _real_folder(source) and _real_folder(destination):
+        steps = [step for child in sorted(source.iterdir()) for step in _entry_steps(child, destination / child.name)]
+        return [*steps, EmptiedFolder(source)]
+    raise FileExistsError(f"{destination}: a different conversation entry is already there")
+
+
+@dataclass
+class ConversationMove:
+    """Put a session's conversation entries in the project folder of its launch folder."""
+
+    steps: tuple[ConversationStep, ...]
+    applied: list[ConversationStep] = field(default_factory=list, init=False)
+
+    def apply(self) -> None:
+        try:
+            for step in self.steps:
+                step.apply()
+                self.applied.append(step)
+        except BaseException:
+            self.restore()
+            raise
+
+    def restore(self) -> None:
+        while self.applied:
+            self.applied.pop().restore()
+
+
+def conversation_move(session: str, launch: Path) -> ConversationMove:
+    """Plan the move of a stopped session's conversation file and side folder to its launch folder's project.
+
+    Claude resumes a conversation from any project folder, but it writes new side entries in the
+    launch folder's project; the move keeps both in one place.
+    """
+    if not session:
+        return ConversationMove(())
+    target = project_folder(launch)
+    steps: list[ConversationStep] = []
+    for projects in sorted({(folder / "projects").resolve() for folder in config_dirs()}):
+        destination = projects / target
+        planned = False
+        for project in sorted({path.parent for path in transcript_paths(projects, f"*/{session}.jsonl")}):
+            if project == destination:
+                continue
+            if not planned and not os.path.lexists(destination):
+                steps.append(CreatedFolder(destination))
+            planned = True
+            for name in (f"{session}.jsonl", f"{session}.jsonl.zst", session):
+                if os.path.lexists(entry := project / name):
+                    steps.extend(_entry_steps(entry, destination / name))
+    return ConversationMove(tuple(steps))
+
+
+@dataclass(frozen=True)
+class ConversationPlaced:
+    moved: bool
+
+
+@dataclass(frozen=True)
+class ConversationKept:
+    reason: str
+
+
+def place_conversation(session: str, launch: Path) -> ConversationPlaced | ConversationKept:
+    """Move a stopped Claude conversation into its launch folder's project before its resume.
+
+    Every Claude resume path calls this. A failure keeps the file in place, because Claude
+    resumes a conversation from any project folder.
+    """
+    try:
+        move = conversation_move(session, launch)
+        move.apply()
+    except (OSError, ValueError) as error:
+        return ConversationKept(next(iter(str(error).splitlines()), type(error).__name__))
+    return ConversationPlaced(bool(move.steps))
+
+
 @dataclass
 class TranscriptMoves:
     folders: tuple[ProjectFolderRename, ...]
-    applied: list[ProjectFolderRename] = field(default_factory=list, init=False)
+    session: str = ""
+    launch: Path = Path()
+    applied: list[ProjectFolderRename | ConversationMove] = field(default_factory=list, init=False)
 
     def require_idle(self) -> None:
         if not self.folders:
@@ -105,7 +231,16 @@ class TranscriptMoves:
         if temp_sources:
             _require_idle_temp_folders(temp_sources)
 
+    def publication_names(self) -> tuple[build_folders.PublicationName, ...]:
+        return build_folders.path_change_names(
+            path for folder in self.folders if folder.kind is _ProjectKind.TEMP
+            for path in (folder.source, folder.destination))
+
     def apply(self) -> None:
+        with build_folders.hold_publication_names(self.publication_names(), extend=True):
+            self._apply()
+
+    def _apply(self) -> None:
         self.require_idle()
         for folder in self.folders:
             folder.require_ready()
@@ -113,11 +248,18 @@ class TranscriptMoves:
             for folder in self.folders:
                 folder.apply()
                 self.applied.append(folder)
+            conversation = conversation_move(self.session, self.launch)
+            conversation.apply()
+            self.applied.append(conversation)
         except BaseException:
             self.restore()
             raise
 
     def restore(self) -> None:
+        with build_folders.hold_publication_names(self.publication_names(), extend=True):
+            self._restore()
+
+    def _restore(self) -> None:
         errors: list[str] = []
         while self.applied:
             folder = self.applied.pop()
@@ -130,12 +272,13 @@ class TranscriptMoves:
 
     @contextmanager
     def renaming(self) -> Generator[None]:
-        self.apply()
-        try:
-            yield
-        except BaseException:
-            self.restore()
-            raise
+        with build_folders.hold_publication_names(self.publication_names(), extend=True):
+            self._apply()
+            try:
+                yield
+            except BaseException:
+                self._restore()
+                raise
 
 
 def _require_idle_temp_folders(sources: tuple[Path, ...]) -> None:
@@ -156,11 +299,57 @@ def _require_idle_temp_folders(sources: tuple[Path, ...]) -> None:
             raise ValueError(f"{name}: pid {pid} {how}")
 
 
-def transcript_moves(old: Path, new: Path) -> TranscriptMoves:
-    """Check every Claude project destination before any rename."""
+@dataclass(frozen=True)
+class BackgroundJob:
+    """A Claude background task that still writes its output file."""
+
+    task: str
+    command: str
+
+
+@dataclass(frozen=True)
+class BackgroundJobsUnknown:
+    reason: str
+
+
+def session_background_jobs(session: str) -> tuple[BackgroundJob, ...] | BackgroundJobsUnknown:
+    """Name the session's running background tasks, which end when the session stops."""
+    from scripts.herdr import herdr
+    from scripts.lint import tmp_sweep
+
+    temp_name = f"claude-{os.getuid()}"
+    parents = (_LEGACY_TEMP_PARENT / temp_name, *session_folder.configured_root().glob(f"*/{temp_name}"))
+    folders = tuple(str(tasks) for parent in parents for tasks in parent.glob(f"*/{session}/tasks") if tasks.is_dir())
+    if not session or not folders:
+        return ()
+    uses = (tmp_sweep.lsof_paths(folders) if sys.platform == "darwin"
+            else tmp_sweep.process_paths(str(herdr.proc_root()), folders))
+    if isinstance(uses, tmp_sweep.ProcessUsesUnavailable):
+        return BackgroundJobsUnknown(f"cannot read the processes that use {folders[0]}")
+    holders: dict[str, int] = {}
+    for name, pid, how in sorted(uses.paths, key=lambda use: use[1]):
+        path = Path(name.removesuffix(tmp_sweep.DELETED_SUFFIX))
+        if how in (tmp_sweep.HOLDS_FILE, tmp_sweep.WRITES_FILE) and path.suffix == ".output":
+            _ = holders.setdefault(path.stem, pid)
+    return tuple(BackgroundJob(task, _process_command(pid)) for task, pid in sorted(holders.items()))
+
+
+def _process_command(pid: int) -> str:
+    from scripts.herdr import herdr
+
+    try:
+        arguments = (herdr.proc_root() / str(pid) / "cmdline").read_bytes().split(b"\0")
+    except OSError:
+        return f"pid {pid}"
+    command = " ".join(argument.decode(errors="replace") for argument in arguments if argument)
+    return " ".join(command.split())[:160] or f"pid {pid}"
+
+
+def transcript_moves(old: Path, new: Path, *, session: str = "") -> TranscriptMoves:
+    """Check every Claude project destination before any rename; the session's own entry follows its new folder."""
     old_name, new_name = project_folder(old), project_folder(new)
     if old_name == new_name:
-        return TranscriptMoves(())
+        return TranscriptMoves((), session, new)
     roots = {(folder / "projects").resolve(): _ProjectKind.TRANSCRIPT for folder in config_dirs()}
     temp_name = f"claude-{os.getuid()}"
     legacy_temp = _LEGACY_TEMP_PARENT / temp_name
@@ -179,7 +368,7 @@ def transcript_moves(old: Path, new: Path) -> TranscriptMoves:
         if stat.S_ISDIR(entry.st_mode):
             folders.append(ProjectFolderRename(source, destination, kind, entry.st_dev, entry.st_ino,
                                                _project_link(source, destination, kind)))
-    return TranscriptMoves(tuple(folders))
+    return TranscriptMoves(tuple(folders), session, new)
 
 
 @dataclass(frozen=True)

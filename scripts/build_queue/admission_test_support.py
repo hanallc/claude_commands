@@ -34,17 +34,15 @@ from typing import ClassVar, cast, override
 from scripts.lint import memory_admit as gate
 
 from scripts.lint.memory_test_support import (
-    admission_policy_fixture, fake_memory_readings, gate_isolation_environment, write_pressure_reading,
+    admission_policy_fixture, fake_memory_readings, gate_isolation_environment, write_config_fixture, write_pressure_reading,
 )
 from scripts.build_queue import admission_protocol as wire
 from scripts.build_queue import admission_records as records
 from scripts.build_queue import named_machines
 from scripts.build_queue import admission_service as service
 from scripts.build_queue import placement, queue_snapshot
-from scripts.mac_test import claim_state, mac_test
-from scripts.build_hold import build_hold
+from scripts.mac_test import claim_state
 from scripts.build_hold.owning_session import NoOwningSession, OwningSession
-from scripts.build_targets import build_targets
 from scripts.build_queue.queue_fixture import blocking_slot, fixture_reservation, write_process, write_scope
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS, LauncherHangGuard
 from scripts.lib.socket_test_support import short_socket_directory
@@ -141,12 +139,13 @@ class ObservedAdmissionServer(service.AdmissionServer):
                  check_access: Callable[[str], None], before_admission: Callable[[], None],
                  host_probe: Callable[[placement.HostEvidenceKey], placement.HostEvidence] | None = None,
                  job_start_reader: Callable[[wire.Owner], records.CiJobStart] | None = None,
-                 caller_role: Callable[[int], named_machines.CallerRole] | None = None) -> None:
+                 caller_role: Callable[[int], named_machines.CallerRole] | None = None,
+                 mac_queue_caller: Callable[[int], bool] | None = None) -> None:
         self.check_access: Callable[[str], None] = check_access
         self.before_admission: Callable[[], None] = before_admission
         self.wake_lock: threading.Lock = threading.Lock()
         super().__init__(state_dir, clock, readings, proc, fault=fault, socket_path=socket_path, host_probe=host_probe,
-                         job_start_reader=job_start_reader, caller_role=caller_role)
+                         job_start_reader=job_start_reader, caller_role=caller_role, mac_queue_caller=mac_queue_caller)
 
     @override
     def close(self) -> None:
@@ -444,6 +443,16 @@ class LoopAccess:
         _ = cast(list[AbstractContextManager[None]], self.held.turns).pop().__exit__(None, None, None)
 
 
+# A test that runs the sender process with its own command patches this back over the fixture's stand-in.
+real_run_admission_sender = service.run_admission_sender
+
+
+def refuse_real_sender(command: list[str], *, message: str, timeout: float) -> subprocess.CompletedProcess[str]:
+    """Stand in for the alert sender process: a fixture never starts the real scripts/message/send.py."""
+    del message, timeout
+    return subprocess.CompletedProcess(command, 1, "", "the admission test fixture starts no real sender")
+
+
 class AdmissionFixture(ExitStack):
     """Every server test uses this temporary state, socket, clock and owner set."""
     def __init__(self, *, root: Path | None = None, log_dir: Path | None = None,
@@ -455,6 +464,9 @@ class AdmissionFixture(ExitStack):
         self.root: Path = root if root is not None else Path(self.enter_context(tempfile.TemporaryDirectory()))
         try:
             self.enter_context(mock.patch.dict(os.environ, gate_isolation_environment(self.root)))
+            # The server sends alerts from a background thread, so an alert can come after a test's own sender
+            # patch ends. This patch lasts until the server closes; a test that checks an alert patches over it.
+            _ = self.enter_context(mock.patch.object(service, "run_admission_sender", side_effect=refuse_real_sender))
             self.temporary: Path = self.root / "tmp"
             self.temporary.mkdir(parents=True, exist_ok=True)
             logs = log_dir if log_dir is not None else self.root / "log"
@@ -481,6 +493,7 @@ class AdmissionFixture(ExitStack):
                 "BUILDLOG_LIVE_MEMORY_TRIPWIRE": str(self.root / "live-memory-reads.jsonl"),
                 "LINT_CONFIG_READER": str(Path(__file__).resolve().parents[1] / "lint/lint_config.sh"),
                 "BUILDLOG_DIR": str(logs),
+                "FOR_YOU_ACTIONS_DIR": str(self.root / "actions"),
                 "BUILDLOG_PROC": str(self.proc.path),
                 "BUILDLOG_RUN": "",
                 "NOTIFY_SOCKET": "", "LISTEN_FDS": "",
@@ -512,6 +525,8 @@ class AdmissionFixture(ExitStack):
             # The test process has no Claude session chain; a test that checks List 845 sets its own role.
             self.caller_role: Callable[[int], named_machines.CallerRole] = (
                 lambda pid: named_machines.ShowrunnerCaller("fixture showrunner"))
+            # The test process runs no mac_queue_run.py; a test of the Mac queue route sets its own answer.
+            self.mac_queue_caller: Callable[[int], bool] = lambda pid: False
             self.server: ObservedAdmissionServer = self.new_server()
         except BaseException:
             self.close()
@@ -523,7 +538,8 @@ class AdmissionFixture(ExitStack):
                                          fault=self.fault, socket_path=self.socket_path, check_access=self.require_loop_turn,
                                          before_admission=self.advance_idle_spacing, host_probe=self.read_provider,
                                          job_start_reader=self.read_job_start,
-                                         caller_role=lambda pid: self.caller_role(pid))
+                                         caller_role=lambda pid: self.caller_role(pid),
+                                         mac_queue_caller=lambda pid: self.mac_queue_caller(pid))
         if start:
             server.start()
         return server
@@ -612,6 +628,9 @@ class AdmissionFixture(ExitStack):
 
     def configure(self, **seconds: float) -> None:
         write_memory_config(self.root / "build_admission.conf", **{name: str(value) for name, value in seconds.items()})
+
+    def configure_cloud_lanes(self, maximum: int) -> None:
+        _ = write_config_fixture(self.root / "build_targets.conf", f"lanes.claude-aws.claude_commands={maximum}\n")
 
     def scope_events(self) -> ScopeEvents:
         events = ScopeEvents(self.server.epoll)
@@ -1180,6 +1199,8 @@ def private_provider_evidence(fixture: AdmissionFixture, key: placement.HostEvid
                               paths: claim_state.StatePaths,
                               eligibility: placement.HostEligibility = PRIVATE_HOST_ALLOWED) -> PrivateHostEvidence:
     """Read only the fixture's provider records and checked local process identities."""
+    from scripts.mac_test import mac_test
+
     adopted: list[placement.AdoptedProviderClaim] = []
     cleanup: list[placement.RetainedCleanupClaim] = []
     with claim_state.locked(paths.lock):
@@ -1189,6 +1210,9 @@ def private_provider_evidence(fixture: AdmissionFixture, key: placement.HostEvid
     diagnostic: placement.BusyProviderDiagnostic | placement.NoProviderDiagnostic = placement.NO_PROVIDER_DIAGNOSTIC
     scope = None
     if key.destination.provider == "local":
+        from scripts.build_hold import build_hold
+        from scripts.build_targets import build_targets
+
         directory = fixture.root / "build-hold"
         owner = key.local_hold_owner
         lineage = (build_targets.read_caller_lineage(fixture.proc.path, owner.pid, owner.start_time)

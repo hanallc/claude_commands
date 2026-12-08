@@ -18,6 +18,7 @@ from types import SimpleNamespace
 from typing import BinaryIO, cast, override
 import unittest
 from unittest import mock
+from zoneinfo import ZoneInfo
 
 
 from scripts.test_times import gate_record
@@ -198,6 +199,25 @@ class GateRecordTests(unittest.TestCase):
             VALUES ('d', 'd', 'gate', 32, 0, 0, 'full', 420, 16, 790)""").close()
         self.assertEqual(gate_record.history_time_limit(connection, 32, (), 16, False), gate_record.GateTimeLimit(630))
 
+    def test_an_aws_gate_records_used_reads_until_the_first_green_one_of_the_day(self) -> None:
+        connection = sqlite3.connect(":memory:")
+        self.addCleanup(connection.close)
+        index.create_schema(connection)
+        day_start = datetime(2026, 12, 1, tzinfo=ZoneInfo("America/New_York"))
+        cloud = store.CLOUD_GATE_SOURCE
+        for identity, started, source, step, selection, status, modules in (
+                ("yesterday", "2026-12-01T04:59:59+00:00", cloud, "gate", "full", 0, 978),
+                ("red", "2026-12-01T05:10:00+00:00", cloud, "gate", "full", 1, 978),
+                ("affected", "2026-12-01T05:20:00+00:00", cloud, "test-affected", "affected", 0, 900),
+                ("natedev", "2026-12-01T05:30:00+00:00", "tests-only", "gate", "full", 0, 978),
+                ("types", "2026-12-01T05:40:00+00:00", cloud, "gate", "full", 0, 0)):
+            connection.execute("""INSERT INTO gate_runs (id, started_at, source, step, selection, status, aborted, modules_run)
+                VALUES (?, ?, ?, ?, ?, ?, 0, ?)""", (identity, started, source, step, selection, status, modules)).close()
+        self.assertTrue(gate_record.used_reads_due(connection, day_start))
+        connection.execute("""INSERT INTO gate_runs (id, started_at, source, step, selection, status, aborted, modules_run)
+            VALUES ('green', '2026-12-01T06:00:00+00:00', ?, 'gate', 'full', 0, 0, 978)""", (cloud,)).close()
+        self.assertFalse(gate_record.used_reads_due(connection, day_start))
+
     def test_full_time_limit_skips_runs_of_the_type_check_alone(self) -> None:
         """Five passing --full runs of the type check alone set a 175 s limit that cut the 11-15 nightly."""
         _ = write_config_fixture(self.config / "gate.conf", "gate_time_limit_factor=1.5")
@@ -214,6 +234,28 @@ class GateRecordTests(unittest.TestCase):
         connection.execute("DELETE FROM gate_runs WHERE id = 'a'").close()
         self.assertEqual(gate_record.history_time_limit(connection, 32, (), 16, False), gate_record.NoGateTimeLimit(
             "no passing full gate history for 32 vCPUs at 16 jobs"))
+
+    def test_used_reads_are_a_kept_read_set(self) -> None:
+        module: dict[str, object] = {"suite": "fixture", "module": "test_one.py",
+                                     "used_reads": ["scripts/b.py", "scripts/a.py", "scripts/b.py"]}
+        kept = gate_record.kept_read_sets(module, self.root)
+        self.assertNotIn("used_reads", kept)
+        self.assertEqual(gate_record.kept_read_set_text(self.root, "used_reads", kept["used_reads_set"]),
+                         '["scripts/a.py", "scripts/b.py"]')
+        # A list that is not of paths stays in the row.
+        self.assertEqual(gate_record.kept_read_sets({"used_reads": [1]}, self.root), {"used_reads": [1]})
+
+    def test_nested_read_set_is_absent_with_or_without_a_matching_digest(self) -> None:
+        depth = 100_000
+        text = "[" * depth + "]" * depth
+        for digest, decode_calls in ((gate_record.read_set_digest("[]"), 0), (gate_record.read_set_digest(text), 1)):
+            with self.subTest(decode_calls=decode_calls):
+                path = gate_record.read_set_path(self.root, digest)
+                path.parent.mkdir(parents=True, exist_ok=True)
+                _ = path.write_text(text, encoding="utf-8")
+                with mock.patch.object(json, "loads", wraps=json.loads) as decode:
+                    self.assertIsNone(gate_record.kept_read_set_text(self.root, "used_reads", digest))
+                    self.assertEqual(decode.call_count, decode_calls)
 
     def write_json(self, value: object) -> None:
         _ = self.timing_path.write_text(json.dumps(value), encoding="utf-8")

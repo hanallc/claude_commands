@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from scripts.lib.process_supervisor import launch as launch_process
+
 import unittest
 from contextlib import ExitStack, redirect_stderr, redirect_stdout
 import io
@@ -13,6 +15,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from textwrap import dedent
 from typing import cast, final, override
 from unittest import mock
 from scripts.build_queue import admission_records
@@ -20,11 +23,11 @@ from scripts.copies import copies
 from scripts.lib import build_folders, cancellation
 from scripts.lib.process_start import Gone, Started, Unreadable, Zombie
 from scripts.lib.python_startup.sitecustomize import GATE_PARENT_SOURCE_FD
-from scripts.lib.process_group import fixture_process_lifeline, send_process_group
+from scripts.lib.process_group import STOP_WAIT_SECONDS, fixture_process_lifeline, send_process_group
 from scripts.production import gate, gate_suites_test_support
 from scripts.production.gate_modules import GateRefused
 from scripts.direct.wait_for_test_state import wait_until
-from scripts.production.gate_test_support import SUITE_MODULE, gate_suites
+from scripts.production.gate_test_support import SUITE_MODULE, gate_suites, write_nightly_child_program
 from scripts.production.gate_suites_test_support import GateSuitesFixture
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
@@ -221,9 +224,9 @@ child = subprocess.Popen([sys.executable, '-c',
 print(child.stdout.readline(), end='', flush=True)
 sys.stdin.read(1)
 """
-        leader = subprocess.Popen([sys.executable, "-c", source], env=self.environment,
+        leader = self.enterContext(launch_process([sys.executable, "-c", source], env=self.environment,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            text=True, start_new_session=True)
+            text=True))
         member = 0
         try:
             output = leader.stdout
@@ -232,7 +235,9 @@ sys.stdin.read(1)
             recovery = gate.GateRecovery(self.state / "dead-gate.json", str(self.checkout),
                                                leader.pid, "ended-owner")
             recovery.add_group(leader.pid)
-            stdout, stderr = leader.communicate(input="x", timeout=TEST_HANG_GUARD_SECS)
+            assert leader.stdin is not None
+            _ = leader.stdin.write("x")
+            stdout, stderr = leader.communicate(timeout=TEST_HANG_GUARD_SECS)
             self.assertEqual(leader.returncode, 0, stdout + stderr)
             folder = self.abandoned_gate(recovery)
             _ = self.git(self.checkout, "merge", "--no-edit", self.checkpoint)
@@ -320,9 +325,8 @@ sys.stdin.read(1)
                                         rollback_source=self.checkpoint)
             refused.save()
             resources = gate.GateRecovery(directory / "z-resources.json", str(self.checkout), os.getpid(), "ended-owner")
-            with subprocess.Popen(
-                    [sys.executable, "-c", "import signal; signal.pause()"], env=self.environment,
-                    stdin=subprocess.DEVNULL, start_new_session=True) as child:
+            with launch_process([sys.executable, "-c", "import signal; signal.pause()"], env=self.environment,
+                                stdin=subprocess.DEVNULL) as child:
                 try:
                     resources.add_group(child.pid)
                     descriptor = os.open(self.environment["BUILDLOG_JOBSERVER_FIFO"], os.O_RDWR | os.O_NONBLOCK)
@@ -487,12 +491,13 @@ gate.run_suites(Path.cwd(), full=True)
                     recovery_scope = (gate.gate_recovery(self.checkout) if scope == "shared"
                                       else gate.private_gate_recovery(self.checkout, parent))
                     with (recovery_scope as recovery,
-                          mock.patch.object(build_folders, "may_remove_build_path", return_value=False) as remove,
+                          mock.patch.object(build_folders, "_remove_folder", return_value=False) as remove,
                           mock.patch.object(gate, "report_retained_gate_folder", side_effect=report_with_restored_mask),
                           redirect_stderr(io.StringIO()) as report):
                         with gate.gate_temporary(recovery, "merge-gate", parent) as folder:
                             self.assertTrue(folder.is_dir())
-                    remove.assert_called_once_with(folder)
+                    remove.assert_called_once()
+                    self.assertEqual(remove.call_args.args[0], folder)
                     self.assertTrue(folder.is_dir())
                     saved = cast(dict[str, object], json.loads(recovery.path.read_text()))
                     self.assertEqual(saved["folders"], [str(folder)])
@@ -654,19 +659,125 @@ with gate.unwind_gate_on_sigterm(), gate.gate_recovery(Path({str(self.checkout)!
 
     def test_nightly_skips_the_sweep_on_sigterm(self) -> None:
         sweep_started = self.state / "nightly-sweep"
-        preamble = f"""from contextlib import nullcontext
+        for stage in ("fetch", "child"):
+            with self.subTest(stage=stage):
+                preamble = f"""from contextlib import nullcontext
 
-def terminate_nightly(*args):
+def terminate_nightly(*args, **kwargs):
     signal.raise_signal(signal.SIGTERM)
     raise AssertionError("the nightly continued after SIGTERM")
 
 gate.scratch.copy_lock = lambda checkout: nullcontext()
-gate.nightly = terminate_nightly
 gate._sweep_nightly_build_folders = lambda: Path({str(sweep_started)!r}).touch()
 """
-        result = self.run_gate("--nightly", forked=True, preamble=preamble)
-        self.assertEqual(result.returncode, -signal.SIGTERM, result.stdout + result.stderr)
-        self.assertFalse(sweep_started.exists())
+                if stage == "fetch":
+                    preamble += """
+def fetch(repo, action, *args):
+    if action == "fetch":
+        terminate_nightly()
+    return ""
+
+gate.nightly_git = fetch
+"""
+                    arguments = ("--nightly",)
+                else:
+                    preamble += f"""
+gate.__file__ = {str(self.checkout / "scripts/production/gate.py")!r}
+gate.nightly_owner = lambda args: "fixture"
+gate.run_gate_suites = terminate_nightly
+"""
+                    arguments = ("--nightly", "--nightly-copy-commit", self.base)
+                result = self.run_gate(*arguments, own_process=True, preamble=preamble)
+                self.assertEqual(result.returncode, -signal.SIGTERM, result.stdout + result.stderr)
+                self.assertFalse(sweep_started.exists())
+
+    def test_nightly_stops_and_reaps_its_child_before_releasing_the_copy(self) -> None:
+        cases = (
+            ("term", signal.SIGTERM, -signal.SIGTERM, STOP_WAIT_SECONDS + 1),
+            ("interrupt", signal.SIGINT, 128 + signal.SIGINT, 0),
+            ("cleanup", signal.SIGTERM, -signal.SIGTERM, 1),
+        )
+        for case, signum, status, cleanup_time in cases:
+            with self.subTest(case=case, signum=signum):
+                ready = self.state / f"nightly-child-{case}"
+                ended = self.state / f"nightly-ended-{case}"
+                write_nightly_child_program(self.checkout, dedent(f"""\
+                    from contextlib import nullcontext
+                    import os
+                    import signal
+                    import time
+                    from scripts.production import nightly_run
+
+                    gate.nightly_owner = lambda args: "fixture"
+                    gate.gate_suite_target = lambda *args: nullcontext("natedev")
+                    gate._sweep_nightly_build_folders = lambda: None
+                    nightly_run.tell_not_run = lambda *args: None
+                    signal.signal(signal.SIGINT, signal.SIG_DFL)
+
+                    def stop_the_launcher(*args, **kwargs):
+                        Path({str(ready)!r}).write_text(str(os.getpid()))
+                        try:
+                            os.kill(os.getppid(), {int(signum)})
+                            signal.pause()
+                        except (KeyboardInterrupt, SystemExit) as error:
+                            time.sleep({cleanup_time})
+                            observed = signal.SIGINT if isinstance(error, KeyboardInterrupt) else signal.SIGTERM
+                            Path({str(ended)!r}).write_text(observed.name)
+                            raise
+
+                    gate.run_gate_suites = stop_the_launcher
+                    raise SystemExit(gate.main())
+                    """))
+                _ = self.commit(self.checkout, "Set up a nightly child that stops its launcher")
+                _ = self.git(self.checkout, "push", "origin", "integration")
+                preamble = dedent(f"""\
+                    from contextlib import contextmanager, suppress
+
+                    signal.signal(signal.SIGINT, signal.SIG_DFL)
+                    standing = gate.copies.standing
+
+                    @contextmanager
+                    def watch_child_reap(*args, **kwargs):
+                        with standing(*args, **kwargs) as clone:
+                            try:
+                                yield clone
+                            finally:
+                                ready = Path({str(ready)!r})
+                                if ready.is_file():
+                                    pid = int(ready.read_text())
+                                    try:
+                                        os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT | os.WNOHANG)
+                                    except ChildProcessError:
+                                        ended = Path({str(ended)!r})
+                                        print("Child cleanup before copy release:", ended.read_text()
+                                              if ended.is_file() else "missing", flush=True)
+                                    else:
+                                        print("Copy release before child reap", flush=True)
+                                        with suppress(ProcessLookupError):
+                                            os.kill(pid, signal.SIGKILL)
+                                        os.waitpid(pid, 0)
+
+                    gate.copies.standing = watch_child_reap
+                    gate._sweep_nightly_build_folders = lambda: None
+                    """)
+                if case == "cleanup":
+                    preamble += dedent("""\
+                        import subprocess
+
+                        gate.process_group.STOP_WAIT_SECONDS = 0.1
+                        wait_for_process = subprocess.Popen.wait
+
+                        def shorten_finite_wait(process, timeout=None):
+                            if timeout is not None and "--nightly-copy-commit" in process.args:
+                                timeout = min(timeout, gate.process_group.STOP_WAIT_SECONDS)
+                            return wait_for_process(process, timeout)
+
+                        subprocess.Popen.wait = shorten_finite_wait
+                        """)
+                result = self.run_gate("--nightly", own_process=True, preamble=preamble)
+                output = result.stdout + result.stderr
+                self.assertEqual(result.returncode, status, output)
+                self.assertIn(f"Child cleanup before copy release: {signum.name}", output)
 
     @gate_suites("hooks", "lib")
     def test_stop_with_pending_modules_returns_owned_slot_and_reservation(self) -> None:

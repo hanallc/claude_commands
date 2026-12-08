@@ -38,8 +38,8 @@ class StepNames:
         return template.format(branch=job.branch, modules=job.modules)
 
     def changes(self, job: StepJob) -> str:
-        """What the job changes: a branch name, or the default text."""
-        template = self.settings.get(f"changes.{job.step}", self.settings.get("changes.default", ""))
+        """Name the branch the job changes, or return empty text when the job only tests."""
+        template = self.settings.get(f"changes.{job.step}", "")
         return template.format(branch=job.branch)
 
 
@@ -81,6 +81,25 @@ def verify_command(argv: Sequence[str]) -> VerifyCommand | OtherCommand:
     return VerifyCommand(tuple(program[1]))
 
 
+def shell_function(source: str, name: str) -> str:
+    """Read one function from shell source."""
+    match = re.search(
+        rf"(?ms)^{re.escape(name)}\(\) (?:(?P<brace>\{{)|\()\n.*?^(?(brace)\}}|\))",
+        source,
+    )
+    if match is None:
+        raise AssertionError(f"missing shell function: {name}")
+    return match.group(0)
+
+
+def shell_functions(path: Path, *names: str) -> str:
+    """Return shell functions in the requested dependency order."""
+    if not names:
+        raise ValueError("At least one shell function name is required")
+    source = path.read_text(encoding="utf-8")
+    return "".join(shell_function(source, name) + "\n" for name in names)
+
+
 def command_program(argv: Sequence[str]) -> str:
     """Name the script after interpreter arguments."""
     program = parse_command_program(argv)
@@ -92,11 +111,13 @@ SCRIPT_SUFFIXES = frozenset({".awk", ".bash", ".fish", ".js", ".lua", ".mjs", ".
                              ".sh", ".ts", ".zsh"})
 VERIFY_VERBS = frozenset({"check", "test", "lint", "doc", "build", "example", "final", "example-test"})
 RECORDED_VERBS = VERIFY_VERBS | CARGO_BUILD_VERBS | {"cargo", "fmt", "sweep", "taplo", "rust-analyzer",
-    "targeted-test", "merge-gate", "gate", "integrate", "test-all", "test-modules",
+    "gate", "integrate", "test-all", "test-modules",
     "test-affected", "test-nightly", "fast-track", "toolchain-trial", "promote", HAND_MADE.step}
 QUEUE_STEP_DISPLAY = {"run": "cargo run", "test-modules": "test named", HAND_MADE.step: "hand made"}
 GATE_SCRIPTS = frozenset({"gate.py"})
-GATE_STEPS = frozenset({"gate", "test-affected", "merge-gate", "targeted-test"})
+GATE_STEPS = frozenset({"gate", "test-affected"})
+# A known AWS fault prevented a verdict. Request placement after settlement.
+GATE_MACHINE_FAILURE_STATUS = 75
 # The assigned target started no tests. A claim failure can allow the queue to place the gate again.
 GATE_PRELAUNCH_REFUSED_STATUS = 79
 # The assigned target could have started tests and supplied no verdict.
@@ -204,13 +225,28 @@ def _verify_step(arguments: Sequence[str]) -> StepJob | OtherCommand:
     return StepJob(arguments[index]) if index < len(arguments) else OTHER_COMMAND
 
 
+# `copies.py basedpyright` type checks this branch when it names none.
+TYPE_CHECK_BRANCH = "main"
+
+
+def type_check_command(branch: str, production: str) -> tuple[str, ...]:
+    """The copy's own gate command that `copies.py basedpyright` runs, so the queue can place it on AWS."""
+    return ("./scripts/lib/py", "scripts/production/gate.py", "--types-only",
+            "--merge-branch", branch, "--production", production, "--repo", "{tree}")
+
+
 def copies_run_command(argv: Sequence[str]) -> CopiesRunCommand | OtherCommand:
     """Read the command that the copies.py process supervises."""
     program = parse_command_program(argv)
-    if (isinstance(program, OtherCommand) or program[0] != "copies.py"
-            or not program[1] or program[1][0] not in ("run", "gate-step")):
+    if isinstance(program, OtherCommand) or program[0] != "copies.py" or not program[1]:
         return OTHER_COMMAND
     arguments = program[1]
+    if arguments[0] == "basedpyright":
+        source, production = _option(arguments, "--repo"), _option(arguments, "--production")
+        command = type_check_command(_option(arguments, "--branch") or TYPE_CHECK_BRANCH, production)
+        return CopiesRunCommand(source, command) if source and production else OTHER_COMMAND
+    if arguments[0] not in ("run", "gate-step"):
+        return OTHER_COMMAND
     if "--" not in arguments:
         return OTHER_COMMAND
     separator = arguments.index("--")
@@ -289,7 +325,7 @@ def command_job(argv: Sequence[str]) -> StepJob | OtherCommand:
     if "--affected" in arguments:
         return _test_job(arguments, affected=True)
     branch = _option(arguments, "--merge-branch")
-    if "--nightly" in arguments:
+    if "--nightly" in arguments or "--types-only" in arguments:
         return StepJob("test-nightly", branch=branch)
     if "--promote-only" in arguments:
         return StepJob("promote", branch=branch)

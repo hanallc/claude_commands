@@ -34,6 +34,7 @@ from scripts.whoami import account
 from scripts.whoami import agent_accounts
 from scripts.whoami import codex_pacer
 from scripts.whoami import five_hour
+from scripts.whoami import github_unlock
 from scripts.whoami import quota_alert
 from scripts.whoami import usage_store
 from scripts.whoami import whoami
@@ -111,6 +112,7 @@ class AgentNotesTests(unittest.TestCase):
         _ = self.enterContext(private_notes_state(self.root))
         self.job_config = Path(os.environ["CONF_DIR"]) / "agent_notes.conf"
         _ = write_config_fixture(self.job_config, "mac_usage.interval_seconds=60\nmac_usage.codex_interval_seconds=1800\n")
+        _ = self.enterContext(patch.object(github_unlock, "publish"))
         _ = self.enterContext(patch.object(showrunners, "NOTIFIER_STATE_DIR", self.root / "notifier"))
         self.rows = cast(MagicMock, self.enterContext(patch.object(session_table, "live_sessions", return_value=session_table.ReadSessions({}, frozenset()))))
         _ = self.enterContext(patch("scripts.message.sessions.live_sessions", return_value=[]))
@@ -131,6 +133,7 @@ class AgentNotesTests(unittest.TestCase):
             quotas=[Quota("Weekly", 25, self.future)],
             usage_read_outcome=agent_accounts.UsageReadOutcome.OK)
         with (patch.object(sys, "argv", ["agent_notes.py", "usage-only"]),
+              patch.object(github_unlock, "publish") as publish,
               patch.object(accounts, "claude_account_selection", return_value=selection),
               patch.object(agent_notes, "resolve_workers_home", return_value=home),
               patch.object(agent_notes, "live_reports", return_value=[report]) as reads,
@@ -141,6 +144,7 @@ class AgentNotesTests(unittest.TestCase):
               patch.object(codex_pacer, "tick", side_effect=AssertionError("pacer")),
               patch.object(refusal_watch, "run", side_effect=AssertionError("routing"))):
             _ = agent_notes.main()
+        publish.assert_called_once_with()
         _ = reads.assert_awaited_once()
         self.assertEqual(reads.call_args.args, (selection, home))
         self.assertIsInstance(cast(object, reads.call_args.kwargs["schedule"]), agent_accounts.ScheduledUsageReads)
@@ -182,6 +186,34 @@ class AgentNotesTests(unittest.TestCase):
         check.assert_not_called()
         complete.assert_called_once()
         self.assertEqual(note.path.read_bytes(), before)
+
+    def test_notes_timer_reports_a_github_unlock_publish_failure(self) -> None:
+        selection = agent_accounts.ClaudeAccountsInUse(
+            agent_accounts.UnreadableIdentity(self.root / ".claude", "fixture"), False, (), frozenset())
+        home = agent_accounts.NoWorkersHome("fixture")
+        with (patch.object(github_unlock, "publish", side_effect=OSError("fixture")) as publish,
+              patch.object(accounts, "claude_account_selection", return_value=selection),
+              patch.object(agent_notes, "resolve_workers_home", return_value=home),
+              patch.object(agent_notes, "update_alert_pass", return_value=agent_notes.UpdatedAgentNotes(
+                  ("notes updated",), quota_alert.CodexAlertPassReadings(home, home, ()))) as update):
+            self.assertEqual(agent_notes.update(include_warnings=False),
+                             ["GitHub unlock: could not publish status", "notes updated"])
+        publish.assert_called_once_with()
+        update.assert_called_once_with(selection, home, include_warnings=False)
+
+    def test_notes_timer_reports_one_github_unlock_peer_read_failure(self) -> None:
+        selection = agent_accounts.ClaudeAccountsInUse(
+            agent_accounts.UnreadableIdentity(self.root / ".claude", "fixture"), False, (), frozenset())
+        home = agent_accounts.NoWorkersHome("fixture")
+        with (patch.object(github_unlock, "publish", return_value=github_unlock.PeerReadFailed("mac")) as publish,
+              patch.object(accounts, "claude_account_selection", return_value=selection),
+              patch.object(agent_notes, "resolve_workers_home", return_value=home),
+              patch.object(agent_notes, "update_alert_pass", return_value=agent_notes.UpdatedAgentNotes(
+                  ("notes updated",), quota_alert.CodexAlertPassReadings(home, home, ()))) as update):
+            self.assertEqual(agent_notes.update(include_warnings=False),
+                             ["GitHub unlock: could not read status from mac", "notes updated"])
+        publish.assert_called_once_with()
+        update.assert_called_once_with(selection, home, include_warnings=False)
 
     @contextmanager
     def usage_only_renewal_read(self, outcome: agent_accounts.UsageReadOutcome) -> Generator[list[Report]]:
@@ -490,7 +522,7 @@ class AgentNotesTests(unittest.TestCase):
             return {"claudeAiOauth": {"accessToken": "fixture"}}
 
         def usage_response(request: urllib.request.Request, *, timeout: int) -> io.BytesIO:
-            self.assertEqual(request.full_url, "https://api.anthropic.com/api/oauth/usage")
+            self.assertEqual(request.full_url, "https://api.anthropic.com/api/oauth/usage?cedar_ember=1")
             self.assertEqual(timeout, 15)
             return io.BytesIO(json.dumps({"seven_day": {
                 "utilization": 25, "resets_at": self.future.isoformat()}}).encode())
@@ -1384,7 +1416,7 @@ class AgentNotesTests(unittest.TestCase):
         refused_at = self.now - timedelta(seconds=3)
         with (patch.object(sys, "argv", ["agent_notes.py", "blocked", str(self.root / ".codex"),
                   "workers@example.invalid", "codex 1", "--window", "five_hour", "--refused-at", refused_at.isoformat()]),
-              patch.object(agent_notes, "blocked", return_value=[]) as blocked,
+              patch.object(agent_notes, "blocked", return_value=quota_alert.RefusalRecordedAndRouted([])) as blocked,
               patch.object(note_file, "read_notes", return_value=[])):
             agent_notes.main()
         blocked.assert_called_once()
@@ -1396,7 +1428,7 @@ class AgentNotesTests(unittest.TestCase):
     def test_blocked_cli_missing_time_has_explicit_unknown_refusal_time(self) -> None:
         with (patch.object(sys, "argv", ["agent_notes.py", "blocked", str(self.root / ".codex"),
                   "workers@example.invalid", "codex1"]),
-              patch.object(agent_notes, "blocked", return_value=[]) as blocked,
+              patch.object(agent_notes, "blocked", return_value=quota_alert.RefusalRecordedAndRouted([])) as blocked,
               patch.object(note_file, "read_notes", return_value=[])):
             agent_notes.main()
         self.assertEqual(blocked.call_args.kwargs["refused_at"], quota_alert.RefusalTimeUnknown())
@@ -1405,7 +1437,7 @@ class AgentNotesTests(unittest.TestCase):
     def test_blocked_cli_converts_stopped_worker_at_the_argument_boundary(self) -> None:
         with (patch.object(sys, "argv", ["agent_notes.py", "blocked", str(self.root / ".codex"),
                   "workers@example.invalid", "codex1", "--stopped", "own-director", "impl"]),
-              patch.object(agent_notes, "blocked", return_value=[]) as blocked,
+              patch.object(agent_notes, "blocked", return_value=quota_alert.RefusalRecordedAndRouted([])) as blocked,
               patch.object(note_file, "read_notes", return_value=[])):
             agent_notes.main()
         blocked.assert_called_once()
@@ -2193,6 +2225,41 @@ class AgentNotesTests(unittest.TestCase):
         ]})
         self.assertEqual(history.weekly, {})
         self.assertEqual(history.credits, {})
+
+    def test_claude_fable_history_keeps_shared_and_fable_only_readings(self) -> None:
+        from scripts.whoami import run_out
+
+        login = "fable@example.invalid"
+        note = self.note("claude1.md", login)
+        weekly = Quota("Weekly", 40, self.future)
+        legacy = Report("Claude", email=login, quotas=[weekly])
+        _ = apply_quota_and_write([note], legacy, self.now)
+        for minute, used, quotas in ((5, 57, [weekly]), (10, 58, [])):
+            fable = agent_accounts.claude_fable_weekly({"limits": [{
+                "kind": "weekly_scoped", "scope": {"model": {"display_name": agent_accounts.FABLE_SCOPE_MODEL}},
+                "percent": used, "resets_at": self.future.isoformat(), "is_active": True,
+            }]})
+            report = Report("Claude", email=login, quotas=quotas, weekly_fable=fable)
+            _ = apply_quota_and_write([note], report, self.now + timedelta(minutes=minute))
+        _ = apply_quota_and_write([note], legacy, self.now + timedelta(minutes=15))
+
+        path = self.root / "readings.jsonl"
+        records = [cast(object, json.loads(line)) for line in path.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(records, [
+            {"account": "claude1", "at": self.now.isoformat(), "remaining": 60},
+            {"account": "claude1", "at": (self.now + timedelta(minutes=5)).isoformat(),
+             "remaining": 60, "fable_remaining": 43, "fable_reset": self.future.isoformat()},
+            {"account": "claude1", "at": (self.now + timedelta(minutes=10)).isoformat(),
+             "fable_remaining": 42, "fable_reset": self.future.isoformat()},
+            {"account": "claude1", "at": (self.now + timedelta(minutes=15)).isoformat(), "remaining": 60},
+        ])
+        history = run_out.read_account_history(path)
+        self.assertEqual(history.weekly["claude1"], [
+            run_out.Reading(self.now + timedelta(minutes=minute), 40) for minute in (0, 5, 15)])
+        self.assertEqual(history.fable["claude1"], [
+            run_out.FableReading(run_out.Reading(self.now + timedelta(minutes=5), 57), self.future),
+            run_out.FableReading(run_out.Reading(self.now + timedelta(minutes=10), 58), self.future),
+        ])
 
     def test_codex_reading_omits_absent_or_non_numeric_credit_balance(self):
         absent = self.note("codex1.md", "a@example.com")

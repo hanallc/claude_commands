@@ -142,6 +142,7 @@ class SharedGateAdmissionTests(ServiceGateFixture):
     def test_suites_report_old_gate_folders_and_keep_their_records(self) -> None:
         parent = self.root / "gate-test-runs"
         fixture_parent = gate.gate_test_parent(parent / "mg-fixture")
+        self.assertEqual(fixture_parent, parent / "mg-fixture" / "gate-tests")
         fixture_parent.mkdir(parents=True)
         held = build_folders.create_build_folder(build_folders.UniqueBuildFolder(
             "merge-gate-test-", build_folders.ExplicitBuildParent(fixture_parent)))
@@ -177,6 +178,7 @@ class SharedGateAdmissionTests(ServiceGateFixture):
     def test_gate_reservation_refuses_unusable_config_before_default_sizing_admission(self) -> None:
         config = self.root / "invalid-config" / "build_admission.conf"
         _ = write_config_fixture(config, "safety_gib=invalid")
+        _ = write_config_fixture(config.with_name("build_targets.conf"))
         diagnostics = io.StringIO()
         with mock.patch.dict(os.environ, {**self.environment, "CONF_DIR": str(config.parent)}), \
              mock.patch.object(step_estimator, "memory_config", wraps=step_estimator.memory_config) as read_config, \
@@ -312,7 +314,7 @@ class SharedGateAdmissionTests(ServiceGateFixture):
              mock.patch.object(client, "admit", side_effect=acquire), redirect_stderr(output):
             with gate.gate_reservation(self.checkout, self.state, gate.BuildHoldWait()):
                 pass
-        self.assertIn("head older-step: nextest needs 0.4 GiB", output.getvalue())
+        self.assertIn("behind older-step: nextest, which waits for free memory", output.getvalue())
         self.assertIsInstance(waits[0].reason, admission_records.BehindHead)
         self.assertIsInstance(client.release(busy.reservation, 0, busy.cleanup_timing), wire.Ok)
         self.assert_gate_released()
@@ -689,7 +691,7 @@ class MergeGateRecordedPeakTests(ServiceGateFixture):
                      governor_mib: int = 4096,
                      type_dirs: tuple[str, ...] = ()) -> AdmissionRun:
         """Hold real jobs until a controlled sample, then release them through fixture events."""
-        self.configure_gate(f"merge_gate_governor_gib={governor_mib / 1024}")
+        self.configure_gate(f"gate_memory_limit_gib={governor_mib / 1024}")
         self.write(self.state / "concurrency-barrier", "held")
         if type_dirs:
             self.write(self.state / "types-hold", "held")

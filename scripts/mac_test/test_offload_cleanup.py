@@ -28,7 +28,7 @@ from scripts.lint.memory_test_support import (
 )
 from scripts.mac_test.offload_test_support import HANA, HANA_COMMAND_PATTERN, SelectorEvent
 from scripts.lib.checkout_test_support import fixture_shim_source
-from scripts.lib import build_folders, conf, removal_guard, test_hang_guard
+from scripts.lib import build_folders, conf, removal_guard, test_hang_guard, testing_folders
 from scripts.lib.shell_test_support import fixture_zsh_environment
 
 
@@ -89,6 +89,8 @@ def shell_environment(root: Path) -> dict[str, str]:
                 else {"PYTHONDONTWRITEBYTECODE": "1"})
     return {
         **fixture_zsh_environment(),
+        # The run marker keeps the shells' holds in the test namespace.
+        **testing_folders.run_environment(),
         "CONF_DIR": str(root / "config"),
         "HOME": str(root / "home with spaces"),
         "TMPDIR": str(root / "tmp"),
@@ -246,7 +248,7 @@ class MacTargetCleanupShellTests(unittest.TestCase):
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"CONF_DIR": str(configuration)})))
         _ = cast(object, self.enterContext(mock.patch.object(nextest_log, "DEFAULT_SETTINGS", mac_settings)))
         self.home_directory = self.root / "home with spaces"
-        self.mirror = self.home_directory / offload.remote_mirror(eligibility.KnownRepository("hana's project"))
+        self.mirror = self.home_directory / offload.mac_mirror_root().relative / "hana's project"
         self.mirror.mkdir(parents=True)
         (self.mirror / floor_claims.MIRROR_MARK).touch()
         self.temporary_directory = self.root / "tmp"
@@ -334,10 +336,12 @@ exit "$CLEANUP_TEST_STATUS"
             settings=conf.read(settings),
         )
 
-        text = (
-            '[ "$(command -v df)" = ' + shlex.quote(str(self.bin_directory / "df")) + ' ] || exit 99\n'
-            + offload.remote_test_command(config, request, eligibility.KnownRepository("hana's project"))
-        )
+        # These shell tests use the historical mirror lease and trim path.
+        with mock.patch.object(offload, "remote_mirror", return_value=str(self.mirror.relative_to(self.home_directory))):
+            text = (
+                '[ "$(command -v df)" = ' + shlex.quote(str(self.bin_directory / "df")) + ' ] || exit 99\n'
+                + offload.remote_test_command(config, request, eligibility.KnownRepository("hana's project"))
+            )
         with build_folders.mac_mirror_hold(self.mirror, build_folders.MacMirrorHold.SHARED,
                                            root=self.mirror.parent) as lease:
             assert isinstance(lease, int), lease
@@ -761,7 +765,7 @@ exit 7
         relative_root = "/".join(("m" * 125, "n" * 125))
         mac_settings = self.root / "config/mac_test.conf"
         _ = mac_settings.write_text(f"mirror_root=~/{relative_root}\n" + nextest_settings())
-        self.mirror = self.home_directory / offload.remote_mirror(eligibility.KnownRepository("hana's project"))
+        self.mirror = self.home_directory / relative_root / "hana's project"
         self.mirror.mkdir(parents=True)
         (self.mirror / floor_claims.MIRROR_MARK).touch()
 
@@ -852,7 +856,7 @@ class MacActivityShellTests(unittest.TestCase):
                 self.assertIn("-u", pgrep[0]["args"])
                 self.assertIn("501", pgrep[0]["args"])
                 self.assertIn("[.]local/state/mac-test/test-mirror/", pgrep[0]["args"])
-                self.assertEqual(lsof[0]["args"], ["-a", "-u", "501", "-d", "cwd", "-Fpn"])
+                self.assertEqual(lsof[0]["args"], ["-n", "-P", "-a", "-u", "501", "-d", "cwd", "-Fpn"])
                 self.assertEqual(len(ps), 1)
 
     def test_activity_selector_failure_prints_no_success_under_sh_and_zsh(self) -> None:
@@ -871,9 +875,10 @@ class MacActivityShellTests(unittest.TestCase):
         marker = "select_leftovers() { return 1; }\n"
         root = MacMirrorRoot("saved/mirror")
         with mock.patch.object(offload, "mirror_selector_script", return_value=marker) as selector:
-            self.assertTrue(offload.leftover_check_script(HANA).startswith(marker))
+            self.assertTrue(offload.leftover_check_script(HANA, mode=offload.LeftoverCheckMode.SIGNAL_MIRROR_PROCESSES)
+                            .startswith(marker))
             self.assertTrue(mac_test.mac_activity_script().startswith(marker))
-            observation = offload.leftover_check_script(HANA, observe=True, mirror_root=root)
+            observation = offload.leftover_check_script(HANA, mode=offload.LeftoverCheckMode.OBSERVE, mirror_root=root)
             self.assertTrue(observation.startswith(marker))
         self.assertEqual(selector.call_args_list, [mock.call(HANA, "mac", 1, mirror_root=None),
             mock.call(offload.ALL_MIRRORS), mock.call(HANA, "mac", 1, mirror_root=root)])

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from scripts.lib.process_supervisor import launch as launch_process
+
 import json
 import fcntl
 import subprocess
@@ -58,7 +60,7 @@ class VerifyHoldWaitTests(VerifyHoldWaitFixture):
         send_process_group(process.pid, signum)
         # Drain the log pipes while the coordinator records the interrupted call.
         code, output = self.finish(process)
-        survivors = self.wait_for_owned_exit(TEST_HANG_GUARD_SECS)
+        survivors = self.wait_for_owned_exit(process, TEST_HANG_GUARD_SECS)
         elapsed = time.monotonic() - started
         remaining = self.memory_queue_pids()
         diagnostic = (f"{signum.name}: exit={code}, elapsed={elapsed:.3f}s, "
@@ -74,10 +76,31 @@ class VerifyHoldWaitTests(VerifyHoldWaitFixture):
     def test_group_signals_end_memory_wait_and_all_children(self) -> None:
         for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
             with self.subTest(signal=signum.name):
+                if signum == signal.SIGINT and signal.getsignal(signal.SIGINT) == signal.SIG_IGN:
+                    self.skipTest("The caller ignores SIGINT.")
                 if signum != signal.SIGTERM:
                     self.assertTrue(self.doCleanups(), "the preceding signal fixture did not stop")
                     self.setUp()
                 self.assert_group_stop_clears_memory_wait(signum)
+
+    def test_memory_wait_signal_cleanup_uses_one_new_helper(self) -> None:
+        # A new Python start per cleanup step made this exit pass the limit on slow hosts.
+        trace = self.fixture.root / "python-starts.tsv"
+        self.fixture.environment["VERIFY_PY_TRACE"] = str(trace)
+        process = self.start_memory_queued_lint()
+        before = len(trace.read_text().splitlines()) if trace.exists() else 0
+        started = time.monotonic()
+        send_process_group(process.pid, signal.SIGTERM)
+        code, output = self.finish(process)
+        survivors = self.wait_for_owned_exit(process, TEST_HANG_GUARD_SECS)
+        elapsed = time.monotonic() - started
+        starts = [row.split("\t")[0] for row in trace.read_text().splitlines()[before:]]
+        self.assertEqual(survivors, set(), output)
+        self.assertEqual(code, 128 + signal.SIGTERM, output)
+        # The tree watch ends with the signal. One new helper runs each cleanup step.
+        self.assertEqual(sorted(starts), ["tree_watch.py", "verify_helper.py"], output)
+        self.assertLessEqual(elapsed, SIGNAL_EXIT_SECONDS, output)
+        self.assertEqual(self.fixture.last_call()["outcome"], "interrupted", output)
 
     def test_sigint_before_placement_pid_is_saved_reaps_the_waiter(self) -> None:
         hold = self.fixture.runner_state
@@ -88,7 +111,7 @@ class VerifyHoldWaitTests(VerifyHoldWaitFixture):
         signal_bindings = after_handler.split("\nif ", 1)[0]
         harness = (
             shell_functions(
-                VERIFY, "placement_once", "interrupt_hold_wait", "finish_exit_diagnostics",
+                VERIFY, "placement_once", "restart_verify_helper", "interrupt_hold_wait", "finish_exit_diagnostics",
                 "finish_verify_temp_allocation", "close_verify_session_temp", "stop_verify_step",
             )
             + interrupted + signal_bindings + "\n"
@@ -106,6 +129,7 @@ unset BUILDLOG_FIRST_STEP_REQUEST BUILDLOG_FIRST_STEP_ASSIGNMENT
 exec 7<&0 8<>"$HOLD_WAIT_DIR/placement-ready"
 
 verify_helper() {
+    [[ "$1" != --start ]] || return 0
     [[ "$2" == place-step ]]
     exec 9>"$HOLD_WAIT_DIR/placement-lock"
     flock -x 9
@@ -137,12 +161,12 @@ placement_once
 '''
         )
         step_record = self.fixture.verify_script.with_name("step_record.py")
-        process = subprocess.Popen(
+        process = self.enterContext(launch_process(
             ["bash", "-c", harness, "verify-placement", str(step_record)],
             cwd=self.fixture.root, env=self.fixture.environment,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            text=True, start_new_session=True,
-        )
+            text=True,
+        ))
         self.addCleanup(self.stop_process, process)
         placement_pid = wait_for_pid(hold / "placement-pid", processes=(process,))
         process.send_signal(signal.SIGINT)
@@ -203,9 +227,9 @@ printf '%s\n' "${RUN_LOG_PIDS[*]}" >&3
 read -r command
 '''
             with (
-                subprocess.Popen(["bash", "-c", harness, "test", str(log)],
-                                 env=verify_test_environment(), stdin=subprocess.PIPE, stdout=write_fd,
-                                 stderr=subprocess.PIPE, start_new_session=True, text=True) as process,
+                launch_process(["bash", "-c", harness, "test", str(log)],
+                               env=verify_test_environment(), stdin=subprocess.PIPE, stdout=write_fd,
+                               stderr=subprocess.PIPE, text=True) as process,
                 ExitStack() as cleanup,
             ):
                 descriptors: list[int] = []
@@ -245,7 +269,7 @@ read -r command
         observation = self.observe_waits()
         process = self.start("test", "sample", "--local", "local admission test", "--filter", "smoke")
         _ = self.wait_for_call(process)
-        process.send_signal(signal.SIGTERM)
+        send_process_group(process.pid, signal.SIGTERM)
         code, output = self.finish(process)
         self.assertEqual(code, 143, output)
         self.assertEqual(self.fixture.local_runs(), [])
@@ -284,7 +308,7 @@ read -r command
         observation = self.observe_waits()
         process = self.start("final")
         _ = self.wait_for_call(process)
-        process.send_signal(signal.SIGTERM)
+        send_process_group(process.pid, signal.SIGTERM)
         code, output = self.finish(process)
         self.assertEqual(code, 143, output)
         self.assertEqual(self.fixture.local_runs(), [])
@@ -299,6 +323,31 @@ read -r command
         self.assertTrue(started)
         self.assertEqual({row["wait_id"] for row in started}, {row["wait_id"] for row in finished})
         self.assertTrue(all(cast(dict[str, object], row["wait_end"])["state"] == "Finished" for row in finished))
+
+    def test_group_signal_that_bash_drops_still_ends_the_step_wait(self) -> None:
+        # Bash 5.3 can drop a trapped group TERM. A TERM to the helper alone is that case: only the
+        # helper records it, and the next placement pass sends it to the shell again.
+        self.hold_after_first_step()
+        process = self.start("final")
+        _ = self.wait_for_call(process)
+        descriptor = open_descendant_pidfd(verify_helper_pid(process.pid))
+        try:
+            signal.pidfd_send_signal(descriptor, signal.SIGTERM)
+        finally:
+            os.close(descriptor)
+        code, output = self.finish(process)
+        self.assertEqual(code, 143, output)
+        self.assertEqual(self.fixture.local_runs(), [])
+        self.assertEqual(read_cycle_file(self.cycle_file)["entries"], [])
+
+
+def verify_helper_pid(shell: int) -> int:
+    """Return the pid of the verify_helper.py coprocess of a verify.sh shell."""
+    for child in Path(f"/proc/{shell}/task/{shell}/children").read_text().split():
+        with suppress(OSError):
+            if b"verify_helper.py" in Path(f"/proc/{child}/cmdline").read_bytes():
+                return int(child)
+    raise AssertionError(f"verify.sh {shell} has no helper process")
 
 
 class VerifyExitTests(unittest.TestCase):
@@ -326,6 +375,7 @@ save_verify_exit_stderr
 exit_diagnostics="$RUN_LOG.exit-diagnostics"
 : > "$exit_diagnostics"
 interrupt_hold_wait() { printf 'hold diagnostic\n' >&2; }
+restart_verify_helper() { :; }
 release_token() { rm -- "$held_token"; }
 verify_cleanup() {
     printf '%*s\n' "${cleanup_diagnostic_width:-0}" 'cleanup diagnostic' >&2

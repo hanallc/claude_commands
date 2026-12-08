@@ -1,4 +1,4 @@
-"""Keep the shared marker for a local producer creation record."""
+"""Keep the shared marker for a local producer creation record, and admit producer clones."""
 from __future__ import annotations
 
 import json
@@ -12,7 +12,7 @@ from typing import cast
 from urllib.parse import quote
 
 from scripts.agents import pane_record, remote
-from scripts.lib import atomic_file, models_registry, registry_rows
+from scripts.lib import atomic_file, build_folders, models_registry, registry_rows
 from scripts.lib import names as display_names
 from scripts.production import staff
 
@@ -56,6 +56,14 @@ def retry(name: str) -> str:
     return recovery_command("add-producer", name)
 
 
+def check_name(name: str) -> None:
+    if name.casefold() == "morty":
+        raise ValueError("morty: reserved producer name")
+    staff.validate_name("producer", name)
+    if name in {".", ".."} or any(mark in name for mark in "#[]="):
+        raise ValueError(f"{name!r}: invalid producer name")
+
+
 @dataclass(frozen=True)
 class Marker:
     machine: str
@@ -89,24 +97,16 @@ def require_record(name: str, record: Mapping[str, object]) -> Marker | None:
     return marker
 
 
-def claim(name: str, marker: Marker, profile: models_registry.ProducerProfile) -> None:
-    _ = staff.producer_creation_registry("claim", name, marker.value(), profile.value())
-
-
-def sync_profile(name: str) -> None:
-    """Fetch the shared profile after a claim or on retry."""
-    if not staff.is_owner():
-        path = models_registry.registry_path()
-        before = models_registry.registry_text(path)
-        _ = models_registry.store_registry(path, before, before, f"read producer profile for {name}")
+def claim(name: str, marker: Marker) -> None:
+    _ = staff.producer_creation_registry("claim", name, marker.value())
 
 
 def finish(name: str, marker: Marker) -> None:
     _ = staff.producer_creation_registry("finish", name, marker.value())
 
 
-def owner_registry_action(action: str, name: str, value: str,
-                          profile: str) -> staff.RecordedProducerCreation | staff.ProducerCreationRegistryStatus:
+def owner_registry_action(action: str, name: str,
+                          value: str) -> staff.RecordedProducerCreation | staff.ProducerCreationRegistryStatus:
     """Compare and edit the marker on the staff owner under one lock."""
     staff.validate_name("producer", name)
     if any(mark in name for mark in "#[]="):
@@ -115,8 +115,7 @@ def owner_registry_action(action: str, name: str, value: str,
     with staff.slot_operation("producer-marker-" + key, name):
         path = models_registry.registry_path()
         before = models_registry.registry_text(path)
-        registry = models_registry.parse_registry(before)
-        markers = registry.get(SECTION, {})
+        markers = models_registry.parse_registry(before).get(SECTION, {})
         marker_name = next((stored for stored in markers if stored.casefold() == key), name)
         current = markers.get(marker_name)
         if action == "read":
@@ -132,12 +131,7 @@ def owner_registry_action(action: str, name: str, value: str,
             with suppress(staff.StaffAbsent):
                 if any(row.name.casefold() == key for row in staff.authority_snapshot().all_rows):
                     raise ValueError(f"{name}: a staff row already has this name")
-            checked = models_registry.parse_producer_profile(profile)
-            registered = registry.get("producers", {}).get(name)
-            if registered is not None and registered != checked.value():
-                raise ValueError(f"{name}: its producer settings changed during creation")
-            edits = [registry_rows.RowChange("producers", name, f"{name}={checked.value()}"),
-                     registry_rows.RowChange(SECTION, name, f"{name}={marker.value()}")]
+            edits = [registry_rows.RowChange(SECTION, name, f"{name}={marker.value()}")]
         elif action == "finish":
             edits = [registry_rows.RowChange(SECTION, marker_name, "")]
         else:
@@ -145,3 +139,22 @@ def owner_registry_action(action: str, name: str, value: str,
         after = registry_rows.replay(before, edits, False)
         _ = models_registry.store_registry(path, before, after, f"{action} producer creation for {name}")
         return staff.ProducerCreationRegistryStatus.UPDATED
+
+
+def admit_clone(name: str, identity: str, clone_of: staff.ProducerClone, folder: staff.PresentWorktree,
+                home: staff.SessionHome) -> staff.StaffRow:
+    """Admit the producer clone when no creation of the name is pending."""
+    staff.validate_name("session", name)
+    check_name(name)
+    if not home.path.is_absolute():
+        raise staff.StaffRefused(f"{name}: the session home must be absolute")
+    if not staff.is_owner():
+        return staff.remote_producer_clone(name, identity, clone_of, folder, home)
+    checkouts = (folder.path,) if staff.same_worktree_host(folder.machine, remote.local_machine()) else ()
+    with (build_folders.hold_checkout_publication(*checkouts),
+          staff.slot_operation("producer-marker-" + name.casefold(), name)):
+        try:
+            _ = require_record(name, {})
+        except ValueError as error:
+            raise staff.StaffRefused(str(error)) from error
+        return staff.admit_producer_clone(name, identity, clone_of, folder, home)

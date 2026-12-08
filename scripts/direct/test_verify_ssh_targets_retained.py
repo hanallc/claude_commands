@@ -6,6 +6,7 @@ from collections.abc import Generator
 from contextlib import contextmanager
 import json
 import os
+import shutil
 from pathlib import Path
 import subprocess
 import sys
@@ -18,6 +19,7 @@ from scripts.build_targets import test_ssh_eligibility as eligibility_support
 from scripts.build_queue import admission_protocol as wire, admission_records, admission_service as service, placement
 from scripts.build_queue.admission_test_support import caller_provider_controls
 from scripts.direct import verify_ssh_targets_test_support as support
+from scripts.direct.verify_mac_offload_test_support import FIXED_FOLDER_HOLDER
 from scripts.direct.verify_ssh_targets_test_support import VerifySshTargetsFixture
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -43,6 +45,18 @@ class VerifySshRetainedTests(VerifySshTargetsFixture):
     def test_mac_post_fetch_cleanup_timeout_preserves_the_failed_verdict(self) -> None:
         self.check_lost_mac("post-fetch-cleanup-timeout", status=42)
 
+    def test_per_unit_mac_post_fetch_cleanup_timeout_keeps_the_start_fence(self) -> None:
+        local_config = Path(self.environment["CONF_DIR"])
+        mac_config = self.root / "remote-config"
+        mac_config.mkdir()
+        for settings in local_config.glob("*.conf"):
+            _ = shutil.copyfile(settings, mac_config / settings.name)
+        _ = write_config_fixture(mac_config / "build_folders.conf", "forms.build.mac=per-repository\n")
+        _ = write_config_fixture(local_config / "build_folders.conf", "forms.build.mac=per-unit\n")
+        self.write_executable(self.bin_directory / "fixed-folder-holder",
+            f"import os\nos.environ['CONF_DIR'] = {str(mac_config)!r}\n" + FIXED_FOLDER_HOLDER)
+        self.check_lost_mac("post-fetch-cleanup-timeout", status=42)
+
     def test_mac_check_cleanup_timeout_preserves_the_failed_verdict(self) -> None:
         self.check_lost_mac("cleanup-stream-timeout", status=42, command="check")
 
@@ -56,7 +70,7 @@ class VerifySshRetainedTests(VerifySshTargetsFixture):
         self.configure("natedev,mac")
         self.enable_mac()
         settings = self.root / "mac_test.conf"
-        _ = write_config_fixture(settings, "leftover_timeout_s=1\n")
+        _ = write_config_fixture(settings, "leftover_timeout_s=1\nfloor_sweep_timeout_s=1\n")
         _ = self.hold_memory()
         slots_during_authorization: list[int] = []
         previous = self.admission.server.handle_request
@@ -83,10 +97,12 @@ class VerifySshRetainedTests(VerifySshTargetsFixture):
 
         self.assertEqual(process.returncode, status, output + errors)
         if status == 2:
-            self.assertIn("the Mac does not answer; stop and submit again", errors)
+            self.assertIn("Mac cleanup is unconfirmed; stop and submit again", errors)
         else:
-            self.assertIn("cleanup timed out after 1 s", output)
+            # The leftover second plus the trim second.
+            self.assertIn("cleanup timed out after 2 s", output)
             self.assertNotIn("the Mac does not answer; stop and submit again", errors)
+            self.assertNotIn("Mac cleanup is unconfirmed; stop and submit again", errors)
         # A Mac run takes no natedev run slot (036f97c797: the slot comes with the first local memory grant).
         self.assertEqual(slots_during_authorization, [])
         self.assertEqual(self.local_runs(), [])
@@ -108,7 +124,7 @@ class VerifySshRetainedTests(VerifySshTargetsFixture):
         claim, = controls.claims("mac")
         identity = claim_state.claim_identity(claim.record)
         journal = claim_state.claim_pending_start(controls.claim_paths("mac"), claim.path, claim.record)
-        self.assertEqual(journal.is_file(), mode != "post-fetch-cleanup-timeout")
+        self.assertTrue(journal.is_file(), "The start fence still needs clearance")
 
         _ = self.admission.run_pass()
         with self.admission.loop_turn():
@@ -172,9 +188,10 @@ if output_size:
         self.enable_mac()
         registry = self.root / "build_targets.conf"
         _ = registry.write_text(registry.read_text().replace("platform.spare=linux", "platform.spare=macos"))
+        _ = write_config_fixture(registry, f"lanes.spare.{self.root.name.lower()}=1\n")
         settings = self.root / "spare.conf"
         settings.unlink()
-        _ = write_config_fixture(settings, "offload=on\nhost=fake-spare\nlinux_only.case=\nlinux_only.hana=\n",
+        _ = write_config_fixture(settings, "host=fake-spare\nlinux_only.case=\nlinux_only.hana=\n",
                                  template="mac_test")
 
 
@@ -343,7 +360,9 @@ with mock.patch.object(process_identity, "process_start", return_value=process_i
         self.assertEqual(cleanup["result_type"], "BusyMacDecline")
         self.assertEqual(cleanup["adopted_claim_ids"], [old_claim_id])
         self.assertNotIn(old_claim_id, cleanup["remaining_claim_ids"])
-        self.assertEqual(run["actions"], ["claim:0", "probe", "source-copy", "run", "release"])
+        # The release confirms fence settlement after the fixed folder holder closes.
+        self.assertEqual(run["actions"], ["claim:0", "probe", "source-copy", "run", "release", "cleanup"])
+        self.assertEqual(run["remaining_claim_ids"], [])
         self.assertEqual(run["result_type"], "PassedOnMac")
         self.assertEqual(len(run["entry_claim_ids"]), 1)
         self.assertNotIn(old_claim_id, run["entry_claim_ids"])

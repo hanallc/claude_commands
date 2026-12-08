@@ -17,6 +17,7 @@ import os
 import shlex
 import subprocess
 import sys
+from contextlib import ExitStack
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -31,7 +32,8 @@ from scripts.production.showrunners import registered_showrunners, require_compl
 from scripts.accounts import accounts  # noqa: E402
 from scripts.whoami import account  # noqa: E402
 from scripts.production import staff  # noqa: E402
-from scripts.lib import models_registry
+from scripts.agents import code_mode, member_launch, remote
+from scripts.lib import claude_flags, models_registry
 from scripts.lib import names as display_names  # noqa: E402
 
 USAGE = "usage: herdr_sessions.py list [--on <host>] | sort-tabs | attach <name> | focus <name> | attach-remote <host> <name> | start [--name N] [--cwd D] [-- <claude args>] | resume <name> --session-id ID --cwd D [--config-dir D] [--restore] [--prompt-file P] [--attach] [-- <claude args>]"
@@ -142,22 +144,36 @@ def _launch(verb: str, arguments: list[str]) -> int:
     separator = arguments.index("--") if "--" in arguments else len(arguments)
     options = parser.parse_args(arguments[:separator], namespace=LaunchOptions())
     claude_arguments = arguments[separator + 1:]
+    values = claude_flags.parse_claude_flags(claude_arguments).values
     session_kind = herdr.security_session()
     folder = Path(options.cwd).expanduser().resolve(strict=True)
     if not folder.is_dir():
         raise ValueError(f"{folder}: not a directory")
     if options.name is not None:
         _ = herdr.server_unit(options.name)
-    selected = accounts.account_for_unscoped_launch(
-        dict(os.environ, CLAUDE_CONFIG_DIR=options.config_dir) if options.config_dir else os.environ)
+    record = staff.initial_snapshot()
+    owner = (record.by_member_reference(options.session_id) if verb == "resume"
+             else record.unit_by_worktree(remote.local_machine(), folder))
     unset_variables = {"CLAUDE_CODE_OAUTH_TOKEN"}
-    if isinstance(selected, accounts.LegacyHomeLaunch):
-        config_dir = accounts.main_config_dir()
-        pane_environment: dict[str, str] = {}
-        unset_variables.update(account.NAMED_ACCOUNT_VARIABLES)
+    configured: member_launch.ConfiguredLaunch | member_launch.LaunchWithoutStaff = member_launch.LaunchWithoutStaff()
+    if owner is not None and owner.kind != "session":
+        if values.keys() & {"--model", "--effort"}:
+            raise ValueError("Staff starts do not take --model or --effort. Use /set_model, then restart.")
+        configured = member_launch.configured_launch(owner.id)
+        if configured.account.tool != "claude":
+            raise ValueError(f"{owner.name}: use the configured {configured.account.tool} launch")
+        pane_environment = accounts.configured_launch_environment(configured)
+        config_dir = Path(pane_environment["CLAUDE_CONFIG_DIR"])
     else:
-        config_dir = selected.dir
-        pane_environment = account.named_account_environment(config_dir)
+        selected = accounts.account_for_unscoped_launch(
+            dict(os.environ, CLAUDE_CONFIG_DIR=options.config_dir) if options.config_dir else os.environ)
+        if isinstance(selected, accounts.LegacyHomeLaunch):
+            config_dir = accounts.main_config_dir()
+            pane_environment = {}
+            unset_variables.update(account.NAMED_ACCOUNT_VARIABLES)
+        else:
+            config_dir = selected.dir
+            pane_environment = account.named_account_environment(config_dir)
     opening: herdr.OpeningPrompt | herdr.NoOpeningPrompt = herdr.NoOpeningPrompt()
     if options.prompt_file:
         try:
@@ -168,7 +184,6 @@ def _launch(verb: str, arguments: list[str]) -> int:
     shared = herdr.shared_session()
     _ = herdr.restore_server(shared, SERVER_RESTORE_TIMEOUT_MS, session_kind=session_kind)
     panes = herdr.Herdr(shared).panes()
-    record = staff.initial_snapshot()
     entries = pane_launch.read(pane_launch.record_directory() / f"{shared}.json")
     opened = {pane["pane_id"] for pane in panes}
     taken = {row.name for row in record.rows}
@@ -183,25 +198,79 @@ def _launch(verb: str, arguments: list[str]) -> int:
                                                      frozenset(unset_variables))
         if isinstance(prepared, herdr.nix_env.Refused):
             raise herdr_types.HerdrFailure(prepared.reason)
-        values = pane_launch.parse_claude_flags(claude_arguments).values
-        member = record.by_member_reference(options.session_id) if "--autocompact" not in values else None
+        member = owner if "--autocompact" not in values else None
         if member is not None or values.keys() & pane_launch.MODEL_FLAGS:
             configuration = models_registry.optional_launch_snapshot(prepared.env)
             prepared = replace(prepared, model_configuration=configuration)
             if member is not None and member.kind != "session":
                 claude_arguments.extend(models_registry.compact_window_arguments(
                     member.kind, session_id=options.session_id, configuration=configuration))
-        claude_arguments.extend(["--resume", options.session_id, "-n", name])
-        launched = herdr.launch_prepared_agent(shared, herdr.NewTab(name, name), prepared,
-            kind="claude", agent=name, agent_arguments=claude_arguments, opening=opening, timeout_ms=90_000)
+        with ExitStack() as locks:
+            switch: code_mode.CodeModeSwitch | code_mode.ResumeConversation = code_mode.ResumeConversation.CURRENT
+            if owner is not None and isinstance(owner.code_mode, staff.CodeMode):
+                from scripts.agents import stop_resume
+
+                _ = locks.enter_context(herdr.reboot_lock())
+                _ = locks.enter_context(staff.row_operation(owner.id))
+                if staff.by_id(owner.id) != owner:
+                    raise ValueError(f"{owner.name}: the staff row changed before launch")
+                pending = stop_resume.pending_director_opening(owner)
+                if isinstance(pending, code_mode.PendingDirectorOpening):
+                    resumed = stop_resume.resume(owner.id, client=herdr.Herdr(shared))
+                    if not isinstance(resumed, stop_resume.ClaudeUp):
+                        raise OSError(resumed.reason if isinstance(resumed, stop_resume.ResumeFailed) else "takeover not confirmed")
+                    if options.attach:
+                        _attach(resumed.pane_id)
+                    return 0
+                home = owner.home if isinstance(owner.home, staff.SessionHome) else staff.SessionHome(config_dir)
+                reading = code_mode.switch_for(owner, home)
+                if isinstance(reading, code_mode.TranscriptUnavailable):
+                    raise OSError(" ".join(reading.reason.splitlines()))
+                switch = reading
+                environment = code_mode.launch_environment(owner.code_mode, prepared.env)
+                prepared = replace(prepared, env=environment, unset_environment=prepared.unset_environment - {code_mode.CODE_MODE_ENV})
+                code_mode.ensure_launch(environment)
+                claude_arguments = code_mode.fresh_arguments(claude_arguments)
+                name = owner.name
+            if owner is not None and isinstance(switch, code_mode.CodeModeSwitch):
+                from scripts.agents import pane_record, stop_resume
+
+                observed = herdr.read_conversation(owner.current_session, "claude")
+                if not isinstance(observed, herdr.StoppedConversation):
+                    reason = observed.reason if isinstance(observed, herdr.UnknownConversation) else "the old session still runs"
+                    raise ValueError(f"{owner.name}: {' '.join(reason.splitlines())}")
+                publication = pane_record.publication_for_session(owner.current_session, record=record)
+                source = stop_resume.takeover_source_pane(publication)
+                opening = stop_resume.code_mode_opening(owner, record, folder, config_dir, switch, source_pane=source)
+                claude_arguments.extend(code_mode.launch_form(owner.code_mode, name, remote_control=False))
+                destination = herdr.NewTab(herdr.row_workspace(owner, record, name), name)
+                launched = herdr.launch_prepared_agent(shared, destination, prepared, "claude", claude_arguments,
+                    opening, 90_000, agent=owner.current_session, agent_name=name, configured=configured)
+                if not isinstance(launched.outcome, herdr.PromptSubmitted) or launched.outcome.publication_error is not None:
+                    outcome = launched.outcome
+                    reason = outcome.reason if isinstance(outcome, herdr.PromptNotSubmitted) else "takeover not confirmed"
+                    raise OSError(outcome.publication_error if isinstance(outcome, herdr.PromptSubmitted)
+                                  and outcome.publication_error is not None else reason)
+                pending = stop_resume.pending_director_opening(owner)
+                if not isinstance(pending, code_mode.PendingDirectorOpening):
+                    raise OSError(f"{owner.name}: the takeover session binding is unavailable")
+                pending.confirm()
+            else:
+                identity = owner.current_session if owner is not None and isinstance(owner.code_mode, staff.CodeMode) else options.session_id
+                claude_arguments.extend(["--resume", identity, "-n", name])
+                launched = herdr.launch_prepared_agent(shared, herdr.NewTab(name, name), prepared,
+                    kind="claude", agent=name, agent_arguments=claude_arguments, opening=opening, timeout_ms=90_000,
+                    configured=configured)
     else:
         claude_arguments.extend(["-n", name])
         launched = herdr.launch_agent(shared, name, name, str(folder), pane_environment,
             kind="claude", agent=name, agent_arguments=claude_arguments, opening=opening, timeout_ms=90_000,
-            unset_environment=frozenset(unset_variables))
+            unset_environment=frozenset(unset_variables), configured=configured)
     if isinstance(launched, herdr.nix_env.Refused):
         raise herdr_types.HerdrFailure(launched.reason)
     pane, outcome = launched.pane, launched.outcome
+    if isinstance(outcome, herdr.AgentNotStarted):
+        raise herdr_types.HerdrFailure(outcome.reason)
     if isinstance(opening, herdr.OpeningPrompt) and not isinstance(outcome, herdr.PromptSubmitted):
         reason = outcome.reason if isinstance(outcome, herdr.PromptNotSubmitted) else "launcher supplied no submit proof"
         print(f"herdr_sessions: {name}: opening prompt not submitted: {reason}", file=sys.stderr)
@@ -275,7 +344,7 @@ def _main(argv: list[str]) -> int:
         except herdr.RebootLockBusy as error:
             print(error, file=sys.stderr)
             return 1
-        except (herdr_types.HerdrFailure, OSError, ValueError) as error:
+        except (herdr_types.HerdrFailure, OSError, ValueError, staff.StaffRefused) as error:
             print(f"herdr_sessions: {error}", file=sys.stderr)
             return 1
     if argv[1:] not in (["list"], ["sort-tabs"]) and not (len(argv) == 3 and argv[1] in ("attach", "focus") and argv[2]):

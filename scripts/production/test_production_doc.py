@@ -1,8 +1,6 @@
 """Production readers use explicit names and one document format."""
 from __future__ import annotations
 
-import inspect
-import json
 import os
 import re
 import subprocess
@@ -12,17 +10,18 @@ from pathlib import Path
 from unittest.mock import patch
 
 from scripts.lib.git_test_support import commit_repository, fixture_git_environment
-from scripts.production import production_doc, session_staff, showrunners, staff
-from scripts.production.production_names import GUARD_READY_FILE, MERGE_CHECKOUT_FIELD, NOTES_DIRECTORY
+from scripts.agents import remote
+from scripts.lint.memory_test_support import write_config_fixture
+from scripts.production import production_doc, session_staff, staff
+from scripts.production.production_names import MERGE_CHECKOUT_FIELD, NOTES_DIRECTORY
 from scripts.lib.user_zone import user_zone
 from scripts.production.staff_test_support import StaffTestCase, fixture_member, fixture_runtime_id
 
 
-def enrolled_document(doc: Path, integration: Path, *, log: str = "") -> None:
-    """Write an enrolled document; a log writes the legacy Log line that the staff fallback reads."""
+def enrolled_document(doc: Path, integration: Path) -> None:
+    """Write an enrolled document."""
     doc.parent.mkdir(parents=True, exist_ok=True)
-    legacy_log = f"- **Log:** `{log}`\n" if log else ""
-    _ = doc.write_text(f"- **{MERGE_CHECKOUT_FIELD}:** `{integration}`\n{legacy_log}")
+    _ = doc.write_text(f"- **{MERGE_CHECKOUT_FIELD}:** `{integration}`\n")
 
 
 class ProductionUnitsSourceTests(unittest.TestCase):
@@ -48,8 +47,6 @@ class ProductionUnitsSourceTests(unittest.TestCase):
     def test_scripts_do_not_read_or_write_production_log_lines(self) -> None:
         root = Path(__file__).resolve().parents[1]
         references = re.compile(r'''(?:\\?\*){2}Log:(?:\\?\*){2}|\b(?:production_field|optional_field)\([^)]*["']Log["']''')
-        fallback_source, first = inspect.getsourcelines(session_staff.showrunner_log_binding)
-        fallback = range(first, first + len(fallback_source))
         findings: list[str] = []
         for path in sorted(root.rglob("*")):
             relative = path.relative_to(root)
@@ -58,7 +55,7 @@ class ProductionUnitsSourceTests(unittest.TestCase):
                     or path.suffix not in {"", ".py", ".sh", ".zsh", ".bash", ".rs", ".js", ".ts"}):
                 continue
             for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
-                if references.search(line) and not (relative == Path("production/session_staff.py") and number in fallback):
+                if references.search(line):
                     findings.append(f"{relative.as_posix()}:{number}")
         self.assertEqual(findings, [], "Read showrunner_log from staff.")
 
@@ -123,8 +120,24 @@ class ProductionDocumentTests(StaffTestCase):
             binding = staff.ShowrunnerLog(Path(log))
             with self.subTest(log=log), self.assertRaisesRegex(production_doc.Refusal, "must name a separate file"):
                 _ = production_doc.read_production(replace(row, showrunner_log=binding))
-        with self.assertRaisesRegex(production_doc.Refusal, "production doc lacks Log"):
+        with self.assertRaisesRegex(production_doc.Refusal, "the staff row has no showrunner_log"):
             _ = production_doc.read_production(replace(row, showrunner_log=staff.SHOWRUNNER_LOG_UNFILLED))
+
+    def test_no_reader_reads_a_document_log_line(self) -> None:
+        _ = self.fixture_git(self.root, "init", "-qb", "main")
+        document = self.root / "legacy-production.md"
+        _ = document.write_text("# Production\n- **Log:** `document.log`\n")
+        row = fixture_member("showrunner", name="legacy-log", doc=staff.LiveDoc("natedev", document),
+                             showrunner_log=staff.ShowrunnerLog(Path("staff.log")))
+        self.assertEqual(production_doc.read_production(row).log, self.root / "staff.log")
+        unfilled = replace(row, showrunner_log=staff.SHOWRUNNER_LOG_UNFILLED)
+        with self.assertRaisesRegex(production_doc.Refusal, "the staff row has no showrunner_log"):
+            _ = production_doc.read_production(unfilled)
+        with self.assertRaisesRegex(production_doc.Refusal, "the staff row has no showrunner_log"):
+            _ = session_staff.showrunner_log(document, staff.SHOWRUNNER_LOG_UNFILLED, self.root)
+        default = staff.ShowrunnerLog(Path("legacy-log-log.md"))
+        self.assertEqual(session_staff.showrunner_log_binding(document, staff.SHOWRUNNER_LOG_UNFILLED, default=default),
+                         default)
 
     def test_old_checkout_field_does_not_select_the_showrunner_folder(self) -> None:
         _ = self.fixture_git(self.root, "init", "-qb", "main")
@@ -203,59 +216,52 @@ class ProductionDocumentTests(StaffTestCase):
         with self.assertRaisesRegex(production_doc.Refusal, f"{integration}.*detached HEAD"):
             _ = production_doc.read_production(member)
         enrolled_document(document, repository)
-        with self.assertRaisesRegex(production_doc.Refusal, "expected a separate worktree"):
-            _ = production_doc.read_production(member)
+        self.assertEqual(production_doc.read_production(member).merge_branch, "main")
+        self.assertEqual(production_doc.origin_ref_protection("refs/heads/integration"), "")
         missing = self.root / "missing"
         enrolled_document(document, missing)
         with self.assertRaisesRegex(production_doc.Refusal, f"must name a Git checkout: {missing}"):
             _ = production_doc.read_production(member)
 
-    def test_guard_ready_requires_current_registrations_and_a_revision_in_main(self) -> None:
-        repo = self.root / "installed"
-        environment = {**fixture_git_environment(self.root), "GIT_CONFIG_SYSTEM": os.devnull}
-        self.enterContext(patch.dict(os.environ, environment, clear=True))
-        _ = subprocess.run(["git", "init", "-qb", "main", str(repo)], env=environment, check=True)
-        revision = commit_repository(repo, "Install guard", allow_empty=True, env=environment)
-        _ = subprocess.run(["git", "-C", str(repo), "switch", "-qc", "other"], env=environment, check=True)
-        other = commit_repository(repo, "Other change", allow_empty=True, env=environment)
-        state = self.root / "guard"
-        state.mkdir()
-        codex_home = self.root / "codex"
-        codex_home.mkdir()
-        settings = self.root / "settings.json"
-        events = ("PreToolUse", "PostToolUse")
-        claude = [{"settings": str(settings), "event": event, "matcher": "Bash", "command": f"claude-{event}"}
-                  for event in events]
-        codex = [{"codex_home": str(codex_home), "event": event, "tool": tool, "matcher": tool,
-                  "command": f"codex-{event}-{tool}"}
-                 for event in events for tool in ("Bash", "apply_patch")]
+    def test_publication_ignores_an_alias_document_row_without_a_log(self) -> None:
+        repository = self.root / "main"
+        repository.mkdir()
+        _ = self.fixture_git(repository, "init", "-qb", "main")
+        _ = self.fixture_git(repository, "commit", "--allow-empty", "-qm", "Fixture")
+        document = repository / "production-live.md"
+        enrolled_document(document, repository)
+        machine = remote.local_machine()
+        alias = "staff-alternate"
+        config = self.root / "config"
+        _ = write_config_fixture(config / "machines.conf", f"{machine}.hosts={machine} {alias}\n")
+        _ = write_config_fixture(config / "user_zone.conf", "zone=UTC\n")
+        with patch.dict(os.environ, {"CONF_DIR": str(config)}):
+            self.assertEqual(staff.worktree_host(alias), staff.worktree_host(machine))
+            _ = fixture_member("showrunner", name="exact", doc=staff.LiveDoc(machine, document))
+            _ = staff.ensure("showrunner", name="alternate", doc=staff.LiveDoc(alias, document),
+                             runtime_id=fixture_runtime_id("alternate"))
 
-        def registrations(entries: list[dict[str, str]]) -> str:
-            return json.dumps({"hooks": {event: [
-                {"matcher": entry["matcher"], "hooks": [{"type": "command", "command": entry["command"]}]}
-                for entry in entries if entry["event"] == event] for event in events}})
+            production_doc.require_no_live_file_conflicts(repository, "HEAD")
 
-        _ = settings.write_text(registrations(claude))
-        hooks = codex_home / "hooks.json"
-        proof = state / GUARD_READY_FILE
-        installed = registrations(codex)
-        no_matcher = [dict(entry) for entry in codex]
-        del no_matcher[0]["matcher"]
-        wrong_tool = [{**codex[0], "matcher": "apply_patch"}, *codex[1:]]
-        with patch.object(showrunners, "SHOWRUNNER_STATE_DIR", state), patch.object(production_doc, "GUARD_REPOSITORY", repo):
-            for case, tip, registry, rows in (
-                ("current", revision, installed, codex),
-                ("command changed", revision, installed.replace("codex-PreToolUse-Bash", "codex-PreToolUse-Bash "), codex),
-                ("matcher changed", revision, installed.replace('"matcher": "Bash"', '"matcher": "Bash|Edit"'), codex),
-                ("missing matcher", revision, installed, no_matcher),
-                ("matcher omits tool", revision, registrations(wrong_tool), wrong_tool),
-                ("revision outside main", other, installed, codex),
-            ):
-                with self.subTest(case=case):
-                    _ = hooks.write_text(registry)
-                    _ = proof.write_text(json.dumps({"version": 1, "revision": tip, "recorded_at": "2026-11-20T00:00:00Z",
-                                                     "claude": claude, "codex": rows}))
-                    self.assertEqual(isinstance(production_doc.read_guard_ready(), production_doc.GuardReady), case == "current")
+    def test_remote_merge_checkout_protection_reads_the_branch_with_git(self) -> None:
+        document = self.root / "remote" / "production-live.md"
+        integration = Path("/srv/fixture/integration")
+        enrolled_document(document, integration)
+        _ = fixture_member("showrunner", name="fixture", doc=staff.LiveDoc("fixture-remote", document))
+        calls: list[tuple[str, ...]] = []
+
+        def command(_host: remote.MachineAlias, *args: str) -> subprocess.CompletedProcess[str]:
+            calls.append(args)
+            if args[0] == "cat":
+                return subprocess.CompletedProcess(args, 0, document.read_text(encoding="utf-8"), "")
+            return subprocess.CompletedProcess(args, 0, "refs/heads/integration\n", "")
+
+        with (patch.object(remote, "machine_alias", remote.MachineAlias),
+              patch.object(production_doc, "_remote_protection_command", side_effect=command)):
+            self.assertEqual(production_doc.origin_ref_protection("refs/heads/integration"),
+                             "fixture uses this production merge branch")
+        self.assertEqual(calls, [("cat", str(document)),
+                                 ("git", "-C", str(integration), "symbolic-ref", "--quiet", "HEAD")])
 
 
 if __name__ == "__main__":

@@ -24,9 +24,12 @@ from scripts.whoami.quota_alert import (PROTOCOL, load_config, recipients, relay
                          CodexAlertPassReadings, ReadCurrentCodexReadings, READ_CURRENT_CODEX_READINGS,
                          codex_alert_pass, selected_codex_report, codex_swap_line)
 
+from scripts.alerts import switch  # noqa: E402
 from scripts.message import escalate, session_send  # noqa: E402
 # Percent of the five-hour window left at which the alert list is told.
 THRESHOLD = 20
+# The Five-hour limit row on the Alerts page (scripts/alerts/registry.py).
+FIVE_HOUR_ALERT = 33
 STATE = Path(os.environ.get("FIVE_HOUR_STATE_DIR")
              or Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state") / "five_hour")
 
@@ -252,7 +255,8 @@ def watch(reports: list[Report], *,
                 continue
             delivery: WarningDelivery = claimed
             names = recipients(config)
-            if not old_hold_closed:
+            # A switched-off alert records each recipient as told, so it never sends later.
+            if not old_hold_closed and switch.allowed(FIVE_HOUR_ALERT):
                 owed = [recipient for recipient in names if recipient not in delivery.delivered]
                 text = (f"5-hour limit: {news}\nTell the user in one line and change nothing else."
                         + f"\nProtocol: {PROTOCOL}")

@@ -35,7 +35,7 @@ Claude's `Edit|MultiEdit|Write` PostToolUse group runs basedpyright and fn-lengt
 
 ### Codex registration and trust
 
-`scripts/hooks/codex_hooks.py install|check` manages twelve handlers.
+`scripts/hooks/codex_hooks.py install|check` manages thirteen handlers.
 The `queue-start` and `queue-tools` handlers run `codex-queue-drain.py` at `SessionStart` and `PostToolUse`.
 Both use matcher `*` and 10-second timeouts.
 `docs/as-built/session-roster.md` describes these handlers.
@@ -80,7 +80,7 @@ Claude registration in `settings.json` and Codex installation are separate deplo
 Claude's `SessionStart` registration runs `session-start-ste.py` with matcher `startup|resume|clear|compact`.
 Its `SubagentStart` registration runs the same script.
 On natedev and the Mac, `~/.codex`, `~/.codex1`, and `~/.codex2` share one `hooks.json`.
-Each home must trust its twelve handlers separately.
+Each home must trust its thirteen handlers separately.
 
 Codex 0.167.0 requires integer `timeout` values in `hooks.json`. A floating value such as `10.0` rejects the whole file, including fn-length, STE, and queue handlers. The installer rounds configured timeouts up to whole seconds. It also rounds existing floating timeouts up to integers in every handler, including user handlers. It keeps every other field of a user handler unchanged. This preserves their groups and indexes. The listed `timeoutSec` is then an integer. No older-version matching rule is used.
 
@@ -106,8 +106,7 @@ An install that removes nothing makes no extra app-server calls for cleanup. A s
 
 The user retired the reply footer, its `Waiting on:` block, and `/showrunner:footer` on 2026-10-18.
 The user retired the question Stop hook on 2026-10-19.
-The user reads counts in the status line.
-The remaining readers supply production questions for that line.
+The status line shows no production counts since List 1096 (nate 2026-12-01).
 
 Files: `scripts/hooks/showrunner_footer.py`, `scripts/production/footer_counts.py`, the Open-questions list and The hook bullets of `commands/showrunner/produce.md`. The Stop hook that checked a showrunner's reply is gone (2026-10-19).
 
@@ -120,7 +119,6 @@ The router reads the fixed staff id in each row's Producer cell.
 It follows the unit's staff parents to its showrunner.
 An empty Producer cell belongs to the list's showrunner.
 An unknown id or a broken parent chain counts under `unrouted`.
-The status line shows that count as a separate item.
 This global count includes the same lists as the page across independent production roots.
 The page, footer, and `/next` use the same typed waiting rule.
 The status count watches staff, lists, and delivery records.
@@ -136,7 +134,6 @@ An unreadable source contributes zero.
 `counts_line` prints `For you: 1 question, 2 changes, 130 efficiency, 1 proposal` and omits zero counts.
 It returns `None` when all counts are zero.
 Every kind is available through `/next`.
-The status line includes open questions from `open_questions` through `showrunner_footer.counts_line`.
 Replies carry no count line.
 - **Old state.** Switch files left in `~/.local/state/showrunner/footers-off/` are not read; `tidy_wrapped.py` deletes a production's file at wrap. Pause records still load. Their footer keys have no effect. Shutdown restart keeps only staff row IDs.
 
@@ -184,6 +181,11 @@ Files: `scripts/hooks/pre-tool-use-tool-output-read.py`, `scripts/hooks/test_too
     `prompt_request` skips the banner when it reads the request.
     With one-minute ticks, the default alert arrives one to two minutes after the prompt appears.
     If the herdr state is unreadable, the watcher reports the error on stderr and keeps the prompt state.
+  - **Prompt in a scrolled view (2026-12-01).** A full-screen view that is scrolled up hides the dialog from the screen, and herdr reads the pane idle.
+    On 2026-11-25 this hid an admin-console prompt for 5 h.
+    `own_call_waits(session_id)` reads the session's own transcript.
+    A pane that herdr reads `idle` or `done` is blocked when that transcript ends with a tool call that has no result.
+    A helper's call does not count, because a helper in the background runs its tools while the session is idle.
   - **Retire the alert when its prompt is gone (2026-10-23).** The alert is an emergency push: Pushover repeats it every 300 s for 3 h until the user taps Acknowledge, so on 2026-10-23 an alert sent at 09:04 AST went on after the user answered the prompt at 09:22. It is sent with the per-unit key `stall-watch:prompt:<showrunner name>:<unit>` (`prompt_key`), which pushover.py tags it with. When the prompt is gone after its alert went out (`alerted` true), `end_prompt` marks `<stretch>.prompt.json` `retiring` and queues `send.py retire --to user --from stall-watch --key <key>` (`push_texts.user_retire_argv`) in the `send_all` batch, kind `retire`, under the same 90 s deadline. The prompt is gone when the unit is no longer blocked, when its prompt shows the auto-deny banner, when its run is no longer running (`forget`), and when its Claude is not running. A different pending call while the unit stays blocked also retires the old alert first, since both alerts have the one key; the new prompt can alert after the retire, independently of case creation. Exit 0 ("cancelled" or "nothing to cancel") removes the prompt state or, if its case is still pending, atomically moves the saved snapshot to `<report hash>.case.json` in the same state directory for case retries. Exit 3, a timeout or a failure to start keeps it with `retiring` true and prints to stderr: the next tick sends the retire again and no new alert, also when the unit is blocked again. A prompt that never alerted sends no retire; its state is removed. The alert's rca.py case keeps the wait's start, the sender `stall-watch` and this key (`prompt_report`), so `rca.py fixed` retires the alert too.
   - **Request and wait start from the transcript (2026-10-21).** `pending_tool(session_id)` reads the newest tool call with no `tool_result` yet, from the end of the session's transcript and of each helper (subagent) transcript, `projects/*/<session id>/subagents/agent-*.jsonl`, since a helper's prompt shows in the session's pane (2026-10-23). `prompt_request(pane, pending)` words it: a Bash call is "run <command>", with whitespace collapsed to single spaces and each path with a folder shown as its file name, cut at `COMMAND_LENGTH` (90: 89 characters and "…"), as send.py cuts a refused command (2026-10-23). The description is never used, since the user decides on the command that runs. Edit, MultiEdit, NotebookEdit and Write are "edit <file>" or "write <file>". Without a pending call the screen is read: the Bash prompt's description is its sentence line plus its wrapped lowercase lines, and the warning paragraph is never the description. When that prompt shows Claude Code's warning "<path>, which is outside the allowed working directories", the request names what the command does to that file instead ("delete its saved tool output b1e4yc8b9.txt, which is outside its allowed folders"; `rm`, `cp`, `mv` give delete, copy, move, any other program "use"; a file in the `tool-results` folder is "its saved tool output"). `<stretch>.prompt.json` also keeps the call's id as `tool`: the wait starts at the call's transcript time, not at herdr's first `blocked` reading, and a different call is a new prompt with its own alert. On 2026-10-21 herdr reported cargo-liner-style-types idle from its 10:54 prompt until 16:21 (herdr owns that), so the alert said "since 16:21" and cut the request at 200 characters.
   - Staff supplies the unit's identity, parent, current session, and retirement state.
@@ -291,8 +293,8 @@ Run files keep staff references instead of copied native identities.
 
 - `settings.json` order: the `Edit|MultiEdit|Write` group keeps basedpyright first with the fn-length hook after it. An edit to either group keeps every entry.
 
-- `load_settings` reads `showrunners.conf` from the live configuration folder.
-  Set `SHOWRUNNERS_CONFIG` to select a different file.
+- `load_settings` reads `showrunners.conf` through `conf.read`.
+  `CONF_DIR` selects a test folder.
 
 - Stalled detection belongs to the stall watcher, not `unit_status.sh`. Idleness rests on the pane hash plus transcript and `subagents/` mtimes, never on status-file text.
 

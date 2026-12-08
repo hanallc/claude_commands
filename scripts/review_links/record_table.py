@@ -94,11 +94,16 @@ OWNER_QUERY_KEYS = ("owner", "showrunner")
 LIST_QUERY_FIELDS = ("show", *OWNER_QUERY_KEYS, "producer", "q", "key", "item", "reveal", "state", "tag")
 
 
-def identity_attribute(value: str) -> str:
-    """Preserve identity characters that the HTML parser changes."""
+def identity_value(value: str) -> str:
+    """Encode the identity characters that the HTML parser changes."""
     if "%" in value or "\r" in value or "\0" in value:
         value = value.replace("%", "%25").replace("\r", "%0D").replace("\0", "%00")
-    return html.escape(value, quote=True)
+    return value
+
+
+def identity_attribute(value: str) -> str:
+    """Preserve identity characters that the HTML parser changes."""
+    return html.escape(identity_value(value), quote=True)
 
 
 def chip_row(name: str, chips: Iterable[Chip], selected: str, *, encode_values: bool = False,
@@ -252,6 +257,12 @@ function updateEmptyResult(table,{empty,noun='item',search='',labels=[],clearSea
 '''
 
 
+
+def with_empty_result(source: str) -> str:
+    """Include the shared empty row in a published page."""
+    return source.replace('</head>', EMPTY_RESULT_STYLE + '<script>' + EMPTY_RESULT_SCRIPT + '</script></head>', 1)
+
+
 STYLE = EMPTY_RESULT_STYLE + '''<style>
 [hidden]{display:none!important}body{background:var(--bg);color:var(--ink)}
 main{font-size:15px;line-height:1.5}
@@ -301,7 +312,6 @@ font:inherit;font-variant-numeric:tabular-nums;margin:0;min-height:24px}
 .list-chevron{font-size:22px;line-height:1;transition:transform .12s}.list-toggle[aria-expanded=true] .list-chevron{transform:rotate(90deg)}
 .list-state{display:inline-block;border:1px solid currentColor;border-radius:999px;padding:2px 8px;font-size:12px;font-weight:600}
 .warning{color:var(--warning)}.error{color:var(--error)}.accent{color:var(--accent)}.room{color:var(--room)}.muted{color:var(--ink-3)}
-.list-dot{display:inline-block;width:10px;height:10px;border-radius:50%;background:var(--accent)}
 .list-table td:last-child{text-align:center}[data-detail]>td{padding:0;background:var(--hover)}
 .list-panel{display:grid;grid-template-columns:1fr 1fr;gap:32px;padding:4px 24px 24px;border-left:3px solid var(--accent);text-align:left}
 .list-panel h3{font-size:12px;letter-spacing:.03em;text-transform:uppercase;color:var(--ink-3);margin:16px 0 5px}
@@ -412,6 +422,11 @@ min-height:32px;padding:5px 10px;border:0;border-radius:6px;background:none;colo
 
 DETAIL_SCRIPT = r'''
 function recordDetails(item){return item?.openDetails ?? item?.querySelector('[data-detail]>td');}
+function actionNoticeStatus(item,questionKey){
+ const selector=questionKey===undefined ? '[data-send-status]:not([data-studio-question-card] *)' :
+  '[data-studio-question-card="'+CSS.escape(questionKey)+'"] [data-send-status]';
+ return recordDetails(item)?.querySelector(selector);
+}
 function recordIsOpen(item){return item?.querySelector('.list-toggle')?.getAttribute('aria-expanded')==='true';}
 function recordFromDetail(element){
  return element?.closest('[data-list-item]');
@@ -678,7 +693,7 @@ const contentProxy=()=>options.content();
 const defaultShow=options.defaultShow ?? 'open';
 let content=contentProxy(),owner='',show=defaultShow,query='',sort='',direction='asc',type='',sourceOwner='',keys=new Set();
 const pendingFilterIds=new Set();
-let linkedItem='',revealedLinkedItem='',pendingItem=false;
+let linkedItem='',revealedLinkedItem='',pendingItem=false,awaitedJump='',awaitedReveal='';
 let placeHash=location.hash;
 let highlightedRow,highlightTimer;
 const opened=new Set(),filterNames=options.filters || [],filters={};
@@ -1066,7 +1081,7 @@ function filterSelection(name){
   return {
    set(value,fallback='all'){
     const stored=isStaffChipFilter(name) ? encodeIdentity(value) : value;
-    const allowHidden=name!=='show' || Boolean(options.selectShow);
+    const allowHidden=name!=='show' || Boolean(options.selectShow) || Boolean(options.keepHiddenShow?.(value,type));
     return filterValue(filterControl.select(row,filterChipValue(name,stored),{allowHidden,fallback}));
    },
    bind(change){filterControl.bind(row,value=>change(filterValue(value)));},
@@ -1118,7 +1133,11 @@ function readFilterKeys(params,saved){
   }
  }
 }
-function place(){return readPlace(placeParams());}
+function place({revealOnLoad=false}={}){
+ const top=readPlace(placeParams());
+ if(revealOnLoad && !history.state?.recordTable) revealKey=linkedItem;
+ return top;
+}
 function itemWithKey(key){
  if(options.hasKey && !options.hasKey(key)) return;
  return options.entries ? options.entries().map(dataset=>({dataset})).find(item=>item.dataset.key===key) :
@@ -1146,7 +1165,7 @@ function readPlace(params,{followingItemLink=false,keepKeys=false}={}){
   if(!['owner','showrunner','show','q','sort','dir','type','source-owner',...filterNames].some(key=>params.has(key))){
    owner='';show='all';
    query='';type='';for(const name of filterNames) filters[name]='';}
-  if(itemWithKey(item)){openCard(item);revealKey=item;}
+  if(itemWithKey(item)){openCard(item);if(options.mount) revealKey=item;}
   else if(inlineView && !options.keepItemOnMissingLink) opened.clear();
  }else if(inlineView && !followingItemLink) opened.clear();
  linkedItem=options.missingItem ? saved?.linkedItem ?? (
@@ -1159,16 +1178,17 @@ function readPlace(params,{followingItemLink=false,keepKeys=false}={}){
  if(sharedWords()) filterControl.setWords(words(),query);
  return saved?.top;
 }
-function followItemLink({inheritFilters=false,unappliedOnly=false,beforeJump}={}){
+function followItemLink({inheritFilters=false,unappliedOnly=false,beforeJump,revealInView=false}={}){
  if(unappliedOnly && location.hash===placeHash) return false;
  const params=placeParams();
  const {key,pending}=recordItemLink(params,linkLookup);
  if(!key) return false;
+ const focusTarget=Boolean(params.get('jump')) || resolveStoredItem(key)===awaitedJump;
  const motion=rowMotion.size ? motionsByKey().get(key) : undefined;
  if(motion){
   const hash=location.hash;
   void motion.finished.then(()=>{
-   if(location.hash===hash) followItemLink({inheritFilters,unappliedOnly:true,beforeJump});
+   if(location.hash===hash) followItemLink({inheritFilters,unappliedOnly:true,beforeJump,revealInView});
   });
   return true;
  }
@@ -1179,7 +1199,8 @@ function followItemLink({inheritFilters=false,unappliedOnly=false,beforeJump}={}
  }
  const hasKeyParams=['key','filter-key','filter-id'].some(name=>params.has(name));
  readPlace(params,{followingItemLink:true,keepKeys:inheritFilters && !hasKeyParams});
- jump(key,{pushPlace:false,focusTarget:Boolean(params.get('jump')),keepMatchingFilters:true,unresolved:pending});
+ jump(key,{pushPlace:false,focusTarget,keepMatchingFilters:true,unresolved:pending,
+  revealInView:revealInView || resolveStoredItem(key)===awaitedReveal});
  return true;
 }
 function retryLinks(){
@@ -1260,27 +1281,28 @@ function animateRow(table,item,showRow,previousItem=item){
  rowMotion.set(item,{spacer,clip,copy,animation,finished,leaving:!showRow,sortValues:showRow ? sortValues(item.dataset) :
   previous?.sortValues ?? sortValues(item.dataset)});
 }
+const actionNoticeKey=(key,questionKey)=>questionKey===undefined ? key : JSON.stringify([key,questionKey]);
 function showHiddenActionResults(items){
  const status=content.querySelector('[data-hidden-action-status]');
  if(!status) return;
- const hidden=key=>{
+ const hidden=(key,questionKey)=>{
   const item=items ? items.find(item=>item.dataset.key===key) :
    content.querySelector('[data-list-item][data-key="'+CSS.escape(key)+'"]');
-  return !item || item.hidden || openItem!==item ||
-   !recordDetails(item)?.querySelector('[data-send-status]');
+  return !item || item.hidden || openItem!==item || !actionNoticeStatus(item,questionKey);
  };
  const messages=[];
- for(const [key,{hiddenMessage}] of actionNotices)
-  if(hiddenMessage && hidden(key)) messages.push(hiddenMessage);
- if(latestActionFailure && hidden(latestActionFailure.key)) messages.push(latestActionFailure.message);
+ for(const {key,questionKey,hiddenMessage} of actionNotices.values())
+  if(hiddenMessage && hidden(key,questionKey)) messages.push(hiddenMessage);
+ if(latestActionFailure && hidden(latestActionFailure.key,latestActionFailure.questionKey))
+  messages.push(latestActionFailure.message);
  showActionFailure(status,messages.join(' '));
 }
-/** @param {{kind:'success' | 'failure' | 'undone', message:string, hiddenMessage?:string}} result */
-function showActionResult(item,submission,label,{kind,message,hiddenMessage}){
+/** @param {{kind:'success' | 'failure' | 'undone', message:string, hiddenMessage?:string, questionKey?:string}} result */
+function showActionResult(item,submission,label,{kind,message,hiddenMessage,questionKey}){
  const key=item.dataset.key;
- actionNotices.set(key,{message,hiddenMessage});
- if(kind==='failure' && submission===latestSubmission) latestActionFailure={key,message:label+': '+message};
- const status=recordDetails(item)?.querySelector('[data-send-status]');
+ actionNotices.set(actionNoticeKey(key,questionKey),{key,questionKey,message,hiddenMessage});
+ if(kind==='failure' && submission===latestSubmission) latestActionFailure={key,questionKey,message:label+': '+message};
+ const status=actionNoticeStatus(item,questionKey);
  if(status) showActionFailure(status,message);
  apply(false,{animate:true});
  const restored=mounted.get(key);
@@ -1350,7 +1372,7 @@ function applyRows(write,{animate=false,dismissMissingItem=false,normalizeOwner=
  if(normalizeOwner) owner=options.selectOwner?.(rows,currentSelection({now})) ?? owner;
  owner=filterSelection('owner').set(owner);
  if(previousOwner && !owner) sourceOwner='';
- if(chipRow('type')) filterSelection('type').set(type,null);
+ if(chipRow('type')) type=filterSelection('type').set(type,null) ?? '';
  show=options.selectShow?.(show,type) ?? show;
  show=filterSelection('show').set(show);
  if(!sharedWords()) words().value=query;
@@ -1457,6 +1479,8 @@ function applyRows(write,{animate=false,dismissMissingItem=false,normalizeOwner=
  const group=content.querySelector('[data-clear-linked-reviews]');
  if(group) group.hidden=!hasFilterKeys();
  const selection=items.filter(item=>!active.keys.size || active.keys.has(item.dataset.key));
+ // A page can count rows that it has not read yet; they show when they arrive.
+ if(counts) for(const entry of options.pendingEntries?.() ?? []) matches(entry,active,counts);
  if(counts) for(const [name,values] of Object.entries(counts)) filterSelection(name).setCounts?.(values);
  const countLine=content.querySelector('[data-list-count]');
  if(countLine) countLine.textContent=options.counts(selection,count,{show,keys:active.keys,counts});
@@ -1475,6 +1499,16 @@ function applyRows(write,{animate=false,dismissMissingItem=false,normalizeOwner=
   (closedHiddenItem || revealedLinkedItem!==previousReveal || owner!==previousOwner || show!==previousShow ||
    filterNames.some(name=>filters[name]!==previousFilters[name])))
   writePlace(pushPlace,top);
+ if(!options.mount && revealKey){
+  if(revealKey!==linkedItem) revealKey='';
+  else if(openItem?.dataset.key===revealKey && !openItem.hidden){
+   revealKey='';
+   const row=openItem.querySelector('.list-row');
+   const inset=typeof stuckPageActionsBottom==='function' ? stuckPageActionsBottom() : 0;
+   const bounds=row.getBoundingClientRect();
+   if(bounds.top<inset || bounds.bottom>innerHeight) scrollRecordRow(row);
+  }
+ }
  if(inlineView && (rowMotion.size || trackedRecordRow)){
   const row=visibleRecordRow(openItem);
   if(row && rowMotion.size){
@@ -1506,6 +1540,7 @@ function writePlace(push=false,top){
 function restorePlace(event){
  // A changed fragment sends hashchange after popstate.
  if(event?.type==='popstate' && location.hash!==placeHash) return;
+ if(!options.mount) revealKey='';
  const top=place();
  if(retryLinks()) return;
  const newPlace=!history.state?.recordTable;
@@ -1520,11 +1555,19 @@ function saveDeparturePlace(){
   writePlace(false,scrollY);
  }else history.replaceState(placeState(scrollY),'');
 }
+function scrollRecordRow(row){
+ row.style.scrollMarginTop='16px';
+ if(typeof measurePageActions==='function') measurePageActions();
+ row.scrollIntoView({block:'start',behavior:'instant'});
+}
 function jump(key,{pushPlace=true,focusTarget=true,keepMatchingFilters=false,preserveFilters=false,unresolved=false,
- keepItemOnMissing=options.keepItemOnMissingLink}={}){
+ keepItemOnMissing=options.keepItemOnMissingLink,revealInView=false}={}){
  key=resolveStoredItem(key);
  if(pushPlace) saveDeparturePlace();
  const target=itemWithKey(key);
+ // A clicked link to a row that loads later goes to that row when it arrives.
+ awaitedJump=!target && focusTarget ? key : '';
+ awaitedReveal=!target && revealInView ? key : '';
  linkedItem=options.missingItem ? key : '';
  pendingItem=unresolved;
  if(target){
@@ -1556,16 +1599,26 @@ function jump(key,{pushPlace=true,focusTarget=true,keepMatchingFilters=false,pre
  }
  const row=mountedTarget.querySelector('.list-row');
  if(mountedTarget.hidden) return;
- if(!focusTarget) return;
+ if(!focusTarget){
+  if(revealInView && !options.mount){
+   const session=openSession;
+   // The Console shows Studio after it sends the destination.
+   requestAnimationFrame(()=>{
+    if(openSession!==session || openItem!==mountedTarget) return;
+    const inset=typeof stuckPageActionsBottom==='function' ? stuckPageActionsBottom() : 0;
+    const box=row.getBoundingClientRect();
+    if(box.height>0 && (box.top<inset || box.bottom>innerHeight))
+     scrollTo({top:scrollY+box.top-inset-16,behavior:'instant'});
+   });
+  }
+  return;
+ }
  highlightedRow?.removeAttribute('data-record-highlight');
  clearTimeout(highlightTimer);
- row.style.scrollMarginTop='16px';
  // The frozen top can change size after its last measure, so measure it before the scroll.
  if(typeof measurePageActions==='function') measurePageActions();
  row.querySelector('.list-toggle').focus({preventScroll:true});
- // A header resize can precede its observer callback.
- if(typeof measurePageActions==='function') measurePageActions();
- row.scrollIntoView({block:'start',behavior:'instant'});
+ scrollRecordRow(row);
  row.dataset.recordHighlight='';
  highlightedRow=row;
  highlightTimer=setTimeout(()=>row.removeAttribute('data-record-highlight'),1200);
@@ -1612,7 +1665,8 @@ function resetFilters(){
  Object.assign(filters,reset.filters);
  if(sharedWords()) filterControl.setWords(words(),query);
  apply(true);
- options.firstFilter(content).focus({preventScroll:true});
+ if(options.focusFirstFilter) options.focusFirstFilter(content);
+ else options.firstFilter(content).focus({preventScroll:true});
 }
 function bind(){
  if(boundRoots.has(content)) return;boundRoots.add(content);
@@ -1649,7 +1703,8 @@ function bind(){
   // A keyboard click (detail 0) has no press of its own.
   const fromField=pressedInField && event.detail>0;pressedInField=false;
   const item=event.target.closest('.list-row')?.closest('[data-list-item]');if(!item || fromField) return;
-  if(event.target.closest('a') || (event.target.closest('button') && !event.target.closest('.list-toggle'))) return;
+  // A click in a field of the row, such as the tag field, edits; it does not toggle the row.
+  if(event.target.closest('a,input,select,textarea') || (event.target.closest('button') && !event.target.closest('.list-toggle'))) return;
   const key=item.dataset.key,expanded=!opened.has(key);
   if(expanded) openCard(key);else closeCard(key,{write:false});
   apply(true,{animate:true});
@@ -1682,18 +1737,18 @@ return {place,apply,bind,opened,openCard,closeCard,restorePlace,drawWindow,updat
    writePlace();
   };
  },
- startAction(item,{redraw=true}={}){
+ startAction(item,{redraw=true,questionKey}={}){
   const submission=++latestSubmission;
   latestActionFailure=null;
-  actionNotices.delete(item.dataset.key);
-  const status=recordDetails(item)?.querySelector('[data-send-status]');
+  actionNotices.delete(actionNoticeKey(item.dataset.key,questionKey));
+  const status=actionNoticeStatus(item,questionKey);
   if(status) showActionFailure(status);
   if(redraw) apply(false,{animate:true});
   else showHiddenActionResults();
   return submission;
  },
  showActionResult,
- actionNotice(item){return actionNotices.get(item.dataset.key)?.message ?? '';},
+ actionNotice(item,questionKey){return actionNotices.get(actionNoticeKey(item.dataset.key,questionKey))?.message ?? '';},
  applyAction(){apply(false,{animate:true});},
  rowFading(key){return [...rowMotion.keys()].some(item=>item.dataset.key===key);},
  async rowSettled(item){while(rowMotion.has(item)) await rowMotion.get(item).finished;},

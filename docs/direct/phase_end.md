@@ -25,17 +25,8 @@ Run these steps in order for each completed loop or verbose phase:
    `<YYYY-MM-DDTHH:MM>`. State the time the recorder printed. Its hash is
    mergeable now;
    `Phase <next> ETA` counts from this commit.
-   Read `findings.py status --phase <completed phase>` before sending the notice.
-   Include every `held_for_decision` item as `Held simplify: <id> — <files> — <proposed change>; ledger <path>`.
    Outside a production, report
    `Checkpoint <short hash> — phase N: <title>.`.
-   Start the daily simplify run as a background shell after the code ready notice:
-
-   ```sh
-   bash ~/.claude/scripts/direct/assign.sh --role simplify --session-dir "${SESSION_DIR}" --cwd "${WORKING_DIR}"
-   ```
-
-   The next phase does not wait for this run.
 3. **Plan review.** Run <RunPhaseReview/> before the next phase's Work Order is
    used. A defect found in the committed phase becomes a follow-up phase
    inserted next under `/plan:to_phased_plan` → <PhaseNumbering/> and runs next.
@@ -49,8 +40,11 @@ Run these steps in order for each completed loop or verbose phase:
    Retain pane workers and their native conversations under <LongLivedWorkers/>.
    Then run <RecordPhaseCompletion/>, including `finish-phase` and deletion of the
    inactive reservation state file before the next phase writes its own.
-   When the phase used its own model worktree, after the checkpoint reaches origin, run `~/.claude/scripts/lib/py ~/.claude/scripts/worktree/worktrees.py remove <path>`.
-   Send the reported checkout and output paths to the showrunner as a removal list.
+   When the phase used its own model worktree and the merge notice says the phase is on main, run `~/.claude/scripts/lib/py ~/.claude/scripts/worktree/worktrees.py finish <path>`.
+   Exit 0 means the checkout, its build output and both branches are gone.
+   Exit 3 means a pushed branch is not on main: send the printed line to the showrunner for bob.
+   Exit 4 means uncommitted work: file the printed line as a question for nate.
+   Exit 1 prints the reason the worktree stays.
    Use a distinct short name `p<phase id>` for each phase.
 6. **Next launch.** In loop mode or an active auto window with a next phase,
    run <NextPhase/> through that phase's <LaunchImplementation/>. The review has

@@ -13,15 +13,35 @@ The [worker design](long-lived-workers.md#staff-membership-and-dispatch) defines
 
 ## How it works
 
+### Fresh document jobs
+
+The test designer and reviewer jobs save a numeric receipt under the job ID.
+`scripts/usage/collect.py` writes the receipt through `write_job_usage`.
+The receipt identifies the host, role, family, native session, and job outcome.
+It records measured turns and distinguishes complete capture from an unmeasured interval.
+The collector imports measurements from the receipt.
+
+1. Save a copy of the job transcript in the receipt folder.
+2. Close the job pane.
+3. Check the native process ID and start time.
+4. Save the final numeric usage receipt.
+5. Publish cleanup completion.
+
+Recovery uses the same job ID and preserves the usage totals.
+
 ### Role log: `scripts/usage/agents_log.py`
 
 The code that assigns a role records it when it assigns it, in an append-only `<state_dir>/agents.jsonl` on each machine. `state_dir()` is `USAGE_STATE_DIR` when set, else `~/.local/state/usage-model`.
 
 - A line is `{"id", "role", "at"}`, plus `"lens"` when known and `"approximate": true` for a backfilled line. `id` is a Claude session id, a Claude subagent id (`a` + 16 hex), a Codex thread id, or the 8-hex prefix of a worker's transcript uuid.
-- `Role = Literal["showrunner", "director", "impl", "test", "fix", "review", "worker", "interactive", "subagent"]`; `Lens = Literal["adversary", "contract", "craft", "ux", "rerun", "simplify"]`. The CLI refuses any other value with exit 2.
+- `Role = Literal["showrunner", "director", "impl", "test", "fix", "review", "worker", "interactive", "subagent"]`.
+  `Lens = Literal["adversary", "contract", "craft", "ux", "rerun"]`.
+  The CLI refuses any other value with exit 2.
 - `append(agent_id, role, lens, at, approximate=False)` writes under an exclusive `fcntl.flock` and starts a new line after a truncated tail.
 - `register_default(agent_id, role, at) -> bool` reads the log and appends under the same lock, only when no line already names the agent. A line names it when its id equals `agent_id`, or when its id is 8 hex characters and a prefix of `agent_id`. Concurrent deliveries write one line.
-- `assignments(path) -> RoleLog(assignments, problems)` reads the file as bytes and decodes each line inside its own handler. A malformed or undecodable line is a counted `problems` entry; the reader never raises.
+- `assignments(path) -> RoleLog(assignments, problems)` reads and decodes one line at a time.
+  It records one problem for each invalid line, including a saved row with an unknown lens.
+  For a saved row with the retired lens, it keeps the role and time and omits the lens.
 - `role_at(log, agent_id, at) -> Assignment | Unassigned` returns the latest assignment at or before `at`.
   For a full id, it merges history under `agent_id[:8]` when that prefix is a recorded 8-hex id.
   Old worker lines under that prefix still count.
@@ -154,6 +174,20 @@ It identifies the source event in the history file, including a finding's title 
 - A `review` role with no lens is `lens_state = 'unrecorded'`.
 
 `reattribute` re-resolves every stored turn of the machine on every pass, so a late role-log line corrects earlier turns without adding rows. An `unreadable` role log leaves stored attribution as it was.
+
+### Staff attribution and its effect on live data
+
+The collector also attributes each native turn to its staff role, family and job at event time. It reads a job-keyed usage receipt for test roles (`is_test_role`). For live data, these are the only differences from the role-log attribution above:
+
+1. Four tables for staff attribution exist. They stay empty for live data.
+2. When a replaced transcript file gives a turn with a different model, `codex_turn_corrections` gets one side row.
+3. Each collector pass reads the staff record once. A failed read writes one stderr line.
+4. The report lists show the `family` and `job` dimensions and five raw token metrics.
+
+Two other paths read the staff record:
+
+- `/new_item` does one silent local staff read for each unnamed Mac caller.
+- Each scheduled notice does one staff read.
 
 ### Command use
 
@@ -580,7 +614,7 @@ No job runs the command on a schedule. nixos 03c7c81 removed `modules/common/tra
 `scripts/lib/transcripts.py` owns the seekable binary reader for both forms.
 Decompression uses zstd and temporary disk storage rather than holding the transcript in memory.
 Usage collection, context economy, and screenshot reports use it.
-Reply review, nightly review, and Codex pacing use it.
+Reply review and Codex pacing use it.
 Inventory and build-launch collection also use it.
 The folder audit uses it for transcript discovery, creation commands, and session start times.
 The screenshot report sends the same reader source to the Mac.
@@ -591,7 +625,6 @@ Active hooks, `production/worker_admission.py`, and worker lifecycle readers ret
 Recent worker transcripts stay plain through the age rule.
 `message/sessions.py` and `message/rca.py` locate active sessions and do not parse historical transcripts.
 `shot_report/transcripts.py` retains `rg` only for plain-file candidate selection; its archive selection and parsing use the shared reader.
-`nightly_review` sends selected paths to the reply review subprocess, which uses the shared reader.
 The remaining `rg` subprocesses in `production/waiting.py` and `style/candidate_generators.py` inspect checkout files rather than transcripts.
 
 Claude Code 2.1.319's `nt` cleanup keeps subagent folders while the parent transcript remains in the project's file set.

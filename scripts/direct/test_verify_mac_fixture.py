@@ -1,6 +1,9 @@
 """Real verify.sh Mac fixture with disposable tools."""
 from __future__ import annotations
 
+from scripts.build_hold.build_hold_test_support import fixture_hold_words
+from scripts.lib.process_supervisor import launch as launch_process
+
 import unittest
 import json
 import os
@@ -120,7 +123,7 @@ class VerifyMacFixtureTests(VerifyMacOffloadFixture):
     def test_exceptional_verify_exit_stops_its_processes_before_the_next_case(self) -> None:
         for failure in (subprocess.TimeoutExpired("verify", 0), FixtureHang("the fixture stopped")):
             with self.subTest(failure=type(failure).__name__):
-                process = subprocess.Popen([sys.executable, "-c", """
+                process = self.enterContext(launch_process([sys.executable, "-c", """
 import subprocess
 from pathlib import Path
 import os
@@ -129,7 +132,7 @@ child = subprocess.Popen(["sleep", "300"])
 print("ready", flush=True)
 wait_for_file(Path(os.environ["TEST_RUNNER_STATE"]) / "exception-release")
 """], cwd=VERIFY.parents[2], env=self.environment, stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE, text=True, start_new_session=True)
+                    stderr=subprocess.PIPE, text=True))
                 assert process.stdout is not None
                 self.assertEqual(process.stdout.readline(), "ready\n")
                 communicate = process.communicate
@@ -219,7 +222,7 @@ Path({str(completed)!r}).touch()
                     try:
                         _ = build_hold.start_hold(Path(self.environment["BUILD_HOLD_DIR"]),
                             build_hold.HolderIdentity(f"hana-{delayed_start}", "hana"), "fixture recording", build_hold.NoReleaseEta(),
-                            datetime.now().astimezone())
+                            datetime.now().astimezone(), words=fixture_hold_words())
                     except BaseException as error:
                         failures.append(error)
 
@@ -295,7 +298,7 @@ signal.pause()
                         for key in ("first", "second"):
                             _ = build_hold.start_hold(Path(self.environment["BUILD_HOLD_DIR"]),
                                 build_hold.HolderIdentity(key, key), "blocked recording", build_hold.NoReleaseEta(),
-                                datetime.now().astimezone())
+                                datetime.now().astimezone(), words=fixture_hold_words())
                             self.wait_for_path(ready / key)
                 self.assertEqual(len(children), 2)
                 self.assertEqual(len(threads), 2)

@@ -105,6 +105,7 @@ it:
 | <BerthDecisions/> | `docs/direct/berth_decisions.md` | — |
 | <CodexDispatchWait/> | `docs/direct/codex_dispatch_wait.md` | — |
 | <ProductionUnit/> | `docs/production_format.md` | — |
+| <TurnTraffic/> | `commands/message.md` | `/message` |
 | <FastTrack/> | `commands/unit/fast_track.md` | `/unit:fast_track` |
 
 Paths are under `~/.claude/`.
@@ -171,8 +172,7 @@ Other prompts carry the Three Gods and Type Design Contract under <WritePromptCo
 <CoreContract>
 - Never modify unrelated files. The unit director creates a separate worktree with `worktrees.py make <repo word> <unit> <short-name>`.
   The unit's staff row keeps its home worktree. The run record keeps the worker's checkout.
-  When the work ends, run `~/.claude/scripts/lib/py ~/.claude/scripts/worktree/worktrees.py remove <path>`.
-  Send the reported paths to the showrunner as a removal list.
+  When the merge notice says the work is on main, run `~/.claude/scripts/lib/py ~/.claude/scripts/worktree/worktrees.py finish <path>` (<PhaseEnd/> step 5).
   In the home worktree, create only the branch that <PushCheckpoint/> pushes.
   Never switch to an existing branch.
 - The unit director does not write implementation code unless the user explicitly asks.
@@ -211,6 +211,7 @@ Read `~/.claude/docs/direct/no_worker_mode.md` in full when this mode turns on.
 <ProductionUnit>
 Your staff row identifies your unit and its parent showrunner.
 The parent row's `name` is your production name. Its `doc.path` gives the document.
+Apply <TurnTraffic/> before each message you send.
 Read `~/.claude/docs/production_format.md` → <ProductionUnit/> at <PrepareSession/> and after every compaction.
 Apply it throughout the run when your staff row has a parent showrunner. It changes six things in this command:
 - it adds one commit kind to <CoreContract/>: merging the production's merge
@@ -252,12 +253,19 @@ The closed list:
   <CICleanup/>, or the authorization round trip in <AuthorizationContract/>.
 - **decision** — a genuine user decision under <DecisionRouting/>. State the
   question being asked.
-- **blocked** — a hard stop this command defines: a structural check that blocks
-  checkpoint, a refused tool call, a launch failure that survived
-  <WorkerLaunchFailure/>'s retry. With no showrunner, alert the user to an auto-mode
-  refusal with `send.py --to user --text-id auto_mode.refused` and its `--value`s.
+- **blocked** — Stop for a structural checkpoint block, a refused action or
+  a launch failure after <WorkerLaunchFailure/>'s retry.
+  Use `~/.claude/scripts/lib/py -m scripts.production.refused_actions pending` to list refusal IDs.
+  Run `~/.claude/scripts/lib/py -m scripts.production.refused_actions resumed <refusal-id>` when work continues.
+  Use `resumed --all` when all work continues.
+  File a For you question when a refusal stops work and you need Nate.
+  Run `~/.claude/scripts/lib/py -m scripts.production.refused_actions file <refusal-id> --action "<action>" --why "<why>" --answer "<answer>: <effect>" --answer "<answer>: <effect>"`.
+  For form-only refusals (`a && b`, pipes, subshells), run plain, separate steps
+  that each pass the safety check (nate, 2026-12-03).
+  With no showrunner, report the action if auto mode refused it.
+  Use `send.py --to user --text-id auto_mode.refused` and its `--value`s.
   Read the send rule in `send.py --help`.
-  If you have no showrunner, have the item's producer open the Go ask with
+  If a List item needs a Go and you have no showrunner, have its producer open the Go ask with
   `the_list.py ask LN --kind go --target "<staff id>" --what "<change>" --why "<reason>"`.
   Then send `send.py --to user --text-id session.needs_go
   --value "session=<session>" --value "item=N"`.
@@ -304,7 +312,9 @@ calls run in the foreground. Unqualified worker script names below resolve
 under that directory. This avoids half-applied durable-state writes.
 
 - Run pane assignments in the foreground. They return after submission.
-- Run `verify.sh final` through its detached verification path.
+- A typed `verify.sh` call or `copies.py run` detaches by itself (List 1079).
+  It returns at once, and its result arrives as your next message.
+  A stop or move of your session does not end it. Never wrap it in another program; that call runs attached.
 - Each folder or file you make on another machine (the Mac) needs automatic removal. Use a `with` block or a `scratch.py` task with an end. Never use a fixed path such as `~/.cache`.
 - Saved run output (traces, captures, logs) stays under a few GB: read each run
   and delete it before the next. No job frees disk space automatically;
@@ -367,7 +377,7 @@ only to complete a report.
 
 - For a `detached_runs.py` run, run
   `~/.claude/scripts/lib/py ~/.claude/scripts/agents/detached_runs.py stop --reason "<why>" <record>` with its record in
-  `${SESSION_DIR}/detached_runs/` (the `.json` beside its log). It checks the
+  `${SESSION_DIR}/detached_runs/` (the `.json` beside its log) or its bare run id. It checks the
   supervisor and the command identity, so a reused pid is never hit, and stops
   the command's process group. The supervisor delivers the stopped result.
 - A detached `verify.sh` run uses the same record and command: `verify.sh`
@@ -391,11 +401,10 @@ Read `~/.claude/docs/direct/codex_dispatch_wait.md` in full when the director is
 Run every `verify.sh` call as one plain command,
 `bash ~/.claude/scripts/direct/verify.sh --session-dir "${SESSION_DIR}" <command> [<package>] [flags]`,
 with no env prefix, redirect or trailing command: the settings allow rule
-matches only that shape, and the task notification already carries its exit
-code. For `verify.sh final`, launch under <ToolingContract/> so `verify.sh`
-opens its own progress window, and tell the user what is running. Claude ends
-the turn and resumes from a task message; Codex applies
-<CodexDispatchWait/>.
+matches only that shape. The call detaches under <ToolingContract/>, and its
+result message carries the exit code. For `verify.sh final`, `verify.sh` opens
+its own progress window; tell the user what is running. Claude ends the turn
+and resumes from the result message; Codex applies <CodexDispatchWait/>.
 </BackgroundVerificationContract>
 
 
@@ -524,6 +533,8 @@ finishes, report its result and current progress header.
 
 A `conversation-pause:` message asks you to put its question to the user word for
 word. Never answer it for them.
+
+A pause of a session, a unit or the studio changes no List item: not its state, not its Paused mark, not its ETA status. The Paused mark is for one item that its owner sets aside for other work.
 </ProgressContract>
 
 <AuthorizationContract>

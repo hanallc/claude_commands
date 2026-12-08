@@ -188,6 +188,7 @@ class StyleConfigTests(unittest.TestCase):
             with self.subTest(reader=reader), mock.patch.dict(os.environ, {"CONF_DIR": str(self.root)}):
                 _ = config.write_text(
                     f"# one of: python, rust\nreader={reader.value}\n"
+                    + "# one of: python, rust\nselection=python\n# one of: python, rust\nmembership=python\n"
                     + "# whole: 1..\nprotocol=7\n# text:\nminimum_version=2.3.4\n")
                 self.assertEqual(style_config.refill_reader(), reader)
                 self.assertEqual(style_config.reader_protocol(), 7)

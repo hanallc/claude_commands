@@ -4,6 +4,7 @@ from __future__ import annotations
 import fcntl
 import os
 import stat
+import time
 from collections.abc import Collection, Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -15,6 +16,8 @@ from typing import Literal
 PROC_LOCKS = "/proc/locks"
 # Read again because the kernel can omit a line when another lock ends.
 PROC_LOCKS_READS = 3
+# The pause between tries of a lock with a time limit; flock has no timed wait.
+LOCK_RETRY_SECONDS = 0.05
 
 
 class LockResult(Enum):
@@ -87,6 +90,27 @@ def exclusive(path: Path, *, wait: bool = True) -> Generator[LockResult]:
                 raise
             yield LockResult.BUSY
             return
+        try:
+            yield LockResult.ACQUIRED
+        finally:
+            fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
+
+
+@contextmanager
+def exclusive_within(path: Path, seconds: float) -> Generator[LockResult]:
+    """Take the lock within `seconds`, or yield BUSY when a holder keeps it longer."""
+    deadline = time.monotonic() + seconds
+    with path.open("a", encoding="utf-8") as stream:
+        while True:
+            try:
+                fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    yield LockResult.BUSY
+                    return
+                time.sleep(min(LOCK_RETRY_SECONDS, remaining))
         try:
             yield LockResult.ACQUIRED
         finally:

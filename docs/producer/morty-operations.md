@@ -26,7 +26,7 @@ For relevant production queues, use the existing next skill and command:
 Resolve root documents from staff. Compare results with the tracking list; they do not replace its priority.
 Route decisions to the owning showrunner, which records its answer.
 
-Read nate's answers before an item says `Waiting for nate`:
+Read nate's answers before an item says `Needs me`:
 
 ```sh
 ~/.claude/scripts/lib/py ~/.claude/scripts/production/next_item.py show --id <owner>/C<n> --production <owner>

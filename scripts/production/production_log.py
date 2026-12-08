@@ -55,8 +55,10 @@ def join_log(history: str, tail: str) -> str:
 
 @contextmanager
 def log_lock(path: Path) -> Generator[None]:
-    """Lock the directory because replacing the log changes its inode."""
-    path.parent.mkdir(parents=True, exist_ok=True)
+    """Lock the directory because replacing the log changes its inode.
+
+    Make no folder: a missing folder means the production moved, and a write must not make the old folder again.
+    """
     descriptor = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
     try:
         fcntl.flock(descriptor, fcntl.LOCK_EX)

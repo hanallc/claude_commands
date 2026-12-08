@@ -21,10 +21,11 @@ from pathlib import Path
 from typing import Literal, cast, override
 
 from scripts.console_text import check as console_text
+from scripts.notify import review
 
 from scripts.lib import atomic_file
 from scripts.lib.user_zone import user_zone
-from scripts.production import change_routing, delivery_state, record_store, staff
+from scripts.production import change_routing, delivery_state, new_item_answer, record_store, staff
 from scripts.production.issues import Issue, header_fields, located_numbered_note
 from scripts.review_links import new_item_dialog, reply_proofs, reply_tokens, review_events
 from scripts.review_links.review_events import ReviewLog
@@ -54,6 +55,7 @@ class InvestigationPurpose(StrEnum):
     BUG_REPORT = "bug report"
     MOVING_LEGACY_BUG = "moving legacy bug"
     ENHANCEMENT = "enhancement"
+    TASK = "task"
 
 
 _filing_purpose: ContextVar[InvestigationPurpose] = ContextVar(
@@ -99,6 +101,7 @@ class ListFilingMode(Enum):
     NEW_REPORT = "new report"
     MOVE_BUG = "move and close the old Bug"
     MOVE_WAIT = "move and keep the native reply open"
+    MOVE_INVESTIGATION = "move and keep the investigation state"
 
 
 class NoListMove(Enum):
@@ -110,7 +113,7 @@ LIST_MOVE_PENDING = "A move to the List is pending."
 
 @dataclass(frozen=True)
 class PendingListMove:
-    mode: Literal[ListFilingMode.MOVE_BUG, ListFilingMode.MOVE_WAIT]
+    mode: Literal[ListFilingMode.MOVE_BUG, ListFilingMode.MOVE_WAIT, ListFilingMode.MOVE_INVESTIGATION]
     destination: ListDestination | NoListDestination = NoListDestination.ABSENT
 
 
@@ -208,6 +211,10 @@ class Investigations(record_store.NumberedRecords):
                 yield
             finally:
                 _held_recipients.reset(token)
+
+
+def investigation_record_key(record: Investigation) -> str:
+    return f"investigation/{record.owner}/{record.id}"
 
 
 def _store(owner: staff.StaffId) -> Investigations:
@@ -559,7 +566,7 @@ def _cli_filing_words(title: str, question: str, reason: str) -> CliFilingWords:
 
 
 @contextmanager
-def cli_filing(owner: staff.StaffId, title: str, question: str, reason: str
+def cli_filing(owner: staff.StaffId, title: str, question: str, reason: str, *, check_title: Callable[[str], None]
                ) -> Generator[tuple[Path, Investigation]]:
     """Resume an unfinished CLI filing with the same words."""
     reason = review_events.require_waiting_why(reason)
@@ -591,6 +598,7 @@ def cli_filing(owner: staff.StaffId, title: str, question: str, reason: str
             if _cli_filing_words(report.title, report.question, report.waiting_why) == requested:
                 break
         else:
+            check_title(requested.title)
             with file_for_list(InvestigationPurpose.LIST_INVESTIGATION):
                 report = file(owner, title, question, waiting_why=reason)
             path = _record_path(store, report.id)
@@ -644,9 +652,21 @@ def prepare_submission_reply(path: Path, key: new_item_dialog.ScopedSubmissionKe
     return lambda: save()[1]
 
 
+def answer_review_key(owner: staff.StaffId, identity: str, question_id: str) -> review.QuestionKey:
+    """Return the review key of a native answer. The save and its repeat share it (List 2495)."""
+    return _answer_key(_record_path(_store(owner), identity), question_id)
+
+
+def _answer_key(path: Path, exchange: str) -> review.QuestionKey:
+    return console_text.key_for_identity("investigation answer", f"{path}/{exchange}")
+
+
 def _answer_target(store: Investigations, identity: str, text: str, question_id: str,
                    reply: SubmissionReply | NativeReply, source: Path | None) -> tuple[Path, Investigation, bool]:
     path = _record_path(store, identity) if source is None else source
+    # List 2495: a repeat of words that saved in a rewritten form matches that saved form.
+    text = console_text.saved_form(text, _answer_key(path, reply.key.request_id if isinstance(reply, SubmissionReply)
+                                                     else question_id))
     item = _load(store, identity, path)
     if isinstance(reply, SubmissionReply):
         key = reply.key
@@ -679,10 +699,9 @@ def _prepare_answer(store: Investigations, identity: str, text: str, question_id
     if not text.strip():
         raise InvestigationError("answer must not be empty")
     selected_path, selected, repeated = _answer_target(store, identity, text, question_id, reply, source)
-    if not repeated:
-        exchange = reply.key.request_id if isinstance(reply, SubmissionReply) else question_id
-        console_text.require(text, "investigation answer", identity=f"{selected_path}/{exchange}",
-                             refusal=InvestigationError)
+    key = _answer_key(selected_path, reply.key.request_id if isinstance(reply, SubmissionReply) else question_id)
+    # List 2495: an answer saves at the first call, in its simple form when it fails the check.
+    answer = text if repeated else console_text.settle(text, "investigation answer", key=key).words
 
     def save() -> tuple[Investigation, bool]:
         with store.locked():
@@ -691,9 +710,10 @@ def _prepare_answer(store: Investigations, identity: str, text: str, question_id
                 return item, False
             if (path, item) != (selected_path, selected):
                 raise InvestigationError("The selected investigation changed.")
-            item = replace(item, state=InvestigationState.ANSWER_READY, answered=_now(), answer=text,
-                           log=(*item.log, ReviewLog(datetime.now(timezone.utc), str(store.owner), "Answer: "+text)))
+            item = replace(item, state=InvestigationState.ANSWER_READY, answered=_now(), answer=answer,
+                           log=(*item.log, ReviewLog(datetime.now(timezone.utc), str(store.owner), "Answer: "+answer)))
             _ = _save(store, item, path)
+            console_text.clear_refusal(key)
             return item, True
 
     return save
@@ -710,8 +730,8 @@ def file_on_list(path: Path, write_list_item: Callable[[Investigation], ListDest
             if not resume_move or mode is not pending.mode:
                 raise InvestigationError(LIST_MOVE_PENDING)
         else:
-            if isinstance(item.list_destination, ListDestination) or (mode is not ListFilingMode.NEW_REPORT and
-                                                                      item.state == InvestigationState.READ):
+            if isinstance(item.list_destination, ListDestination) or (
+                    mode in (ListFilingMode.MOVE_BUG, ListFilingMode.MOVE_WAIT) and item.state == InvestigationState.READ):
                 return item
             if mode is ListFilingMode.MOVE_WAIT and item.state != InvestigationState.OPEN:
                 return item
@@ -894,6 +914,7 @@ def main(argv: list[str] | None = None) -> int:
     respond = subcommands.add_parser("answer")
     _ = respond.add_argument("--id", required=True)
     _ = respond.add_argument("--text", required=True)
+    _ = respond.add_argument(new_item_answer.NEW_ITEM_OPTION, default="", help=new_item_answer.NEW_ITEM_HELP)
     _ = respond.add_argument("--owner", default="")
     read = subcommands.add_parser("read")
     _ = read.add_argument("--id", required=True)
@@ -920,7 +941,8 @@ def main(argv: list[str] | None = None) -> int:
                              record) as identity:
                 print(identity, flush=True)
         elif command == "answer":
-            _ = answer(owner, cast(str, args.id), cast(str, args.text))
+            _ = answer(owner, cast(str, args.id), new_item_answer.checked_text(cast(str, args.text),
+                                                                                cast(str, args.new_item)))
         elif command == "read":
             _ = mark_read(owner, cast(str, args.id))
         else:

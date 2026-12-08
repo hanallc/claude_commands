@@ -3,6 +3,7 @@
 from __future__ import annotations
 from scripts.lint.memory_test_support import copy_config_fixture, write_config_fixture
 
+import argparse
 import unittest
 import fcntl
 from concurrent.futures import ThreadPoolExecutor
@@ -10,7 +11,7 @@ from threading import Event
 import io
 import json
 import tempfile
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager, nullcontext, redirect_stderr, redirect_stdout
 import os
 import subprocess
@@ -22,14 +23,15 @@ from datetime import UTC, datetime, timedelta, tzinfo
 from scripts.agents import remote
 from scripts.copies import copies
 from scripts.direct import progress_history
-from scripts.lib import build_folders, scratch
+from scripts.lib import build_folders
 from scripts.lib.build_steps import GATE_RESULT_UNKNOWN_STATUS, MAC_LINUX_PRELAUNCH_REFUSED_STATUS
-from scripts.production import change_review, gate, nightly_schedule, staff, showrunners
+from scripts.production import change_review, gate, nightly_run, nightly_schedule, staff, showrunners
 from scripts.production.staff_test_support import isolated_staff_file, fixture_member, fixture_unit_saved_name
 from scripts.production.gate_modules import GateRefused
 from scripts.production.gate_routes import GateResultUnknown
 from scripts.production.cli_fixture import invoke_cli
-from scripts.production.gate_test_support import gate_suites, wait_for_file
+from scripts.production.gate_test_support import gate_suites, nightly_child_checkout, nightly_child_process, wait_for_file
+from scripts.lib.git_test_support import commit_repository, fixture_git_environment
 from scripts.production.gate_suites_test_support import GateSuitesFixture
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
@@ -48,7 +50,7 @@ class MergeGateTypesTests(GateSuitesFixture):
         else:
             arguments.extend(["--unit", "fixture-merge"])
         owner = nullcontext() if production else mock.patch.object(gate, "nightly_owner", return_value="fixture-showrunner")
-        with owner, mock.patch.object(gate, "_sweep_nightly_build_folders"):
+        with owner, nightly_child_process(), mock.patch.object(gate, "_sweep_nightly_build_folders"):
             return invoke_cli(gate, lambda: gate.main(arguments), arguments,
                               self.environment, self.root, environment_lock=self.admission.loop_access)
 
@@ -90,7 +92,7 @@ class MergeGateTypesTests(GateSuitesFixture):
         arguments = notice.call_args
         assert arguments is not None
         tree = self.git(self.checkout, "rev-parse", "HEAD^{tree}")
-        self.assertEqual(arguments.args[:2], ("fixture-showrunner", f"merge-gate-nightly:{tree}"))
+        self.assertEqual(arguments.args[:2], ("fixture-showrunner", f"gate-nightly:{tree}"))
         message = cast(str, arguments.args[2])
         self.assertIn(failing_file, message)
         self.assertNotIn("full-required marker exists", message)
@@ -394,6 +396,50 @@ class MergeGateTypesTests(GateSuitesFixture):
         self.assertEqual(self.git(self.checkout, "rev-parse", "HEAD"), self.git(self.origin, "rev-parse", "integration"))
         self.assertEqual(self.git(self.checkout, "status", "--porcelain"), "")
 
+    def run_types_only(self) -> subprocess.CompletedProcess[str]:
+        arguments = ["--types-only", "--repo", str(self.checkout), "--merge-branch", "integration"]
+        with mock.patch.object(gate, "nightly_owner", return_value="fixture-showrunner"):
+            return invoke_cli(gate, lambda: gate.main(arguments), arguments,
+                              self.environment, self.root, environment_lock=self.admission.loop_access)
+
+    def test_types_only_checks_the_checkout_and_starts_no_test_module(self) -> None:
+        result = self.run_types_only()
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        type_call, = [call for call in self.calls() if call["tool"] == "basedpyright"]
+        python = self.state / "runner/typecheck-venv/bin/python"
+        self.assertEqual(type_call["args"], ["--pythonpath", str(python), "scripts"])
+        self.assertEqual(self.module_events(), [])
+        self.assertIn("basedpyright: OK", result.stdout)
+        push = cast(mock.MagicMock, gate.push_nightly_result)
+        push.assert_called_once()
+        self.assertEqual(push.call_args.kwargs, {"tests_due": False})
+        self.assertEqual(self.git(self.origin, "rev-parse", "main"), self.base)
+
+    def test_types_only_red_tells_the_owner_and_keeps_the_full_required_marker(self) -> None:
+        failing_file = "scripts/fixture.py"
+        self.write(self.state / "types-red", "red")
+        self.write(self.state / "runner/full-required", "older marker\n")
+        with mock.patch.object(showrunners, "tell", return_value="sent to fixture-showrunner") as notice:
+            result = self.run_types_only()
+
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn(failing_file, result.stdout)
+        self.assertEqual(self.module_events(), [])
+        notice.assert_called_once()
+        arguments = notice.call_args
+        assert arguments is not None
+        tree = self.git(self.checkout, "rev-parse", "HEAD^{tree}")
+        self.assertEqual(arguments.args[:2], ("fixture-showrunner", f"gate-nightly:{tree}"))
+        message = cast(str, arguments.args[2])
+        self.assertIn(failing_file, message)
+        self.assertIn("This run checks types only. A type failure does not require full test runs.", message)
+        self.assertNotIn("Tests passed", message)
+        self.assertNotIn("full-required marker exists", message)
+        # No test module ran, so the marker from an older run stays.
+        self.assertEqual((self.state / "runner/full-required").read_text(), "older marker\n")
+        cast(mock.MagicMock, gate.push_nightly_result).assert_not_called()
+
 
 class NightlyClock(datetime):
     current: ClassVar[datetime] = datetime(2026, 11, 11, 8, 0, tzinfo=UTC)
@@ -407,6 +453,8 @@ class NightlyClock(datetime):
 @final
 class NightlyPushTests(unittest.TestCase):
     root: Path = Path()
+    commit: str = ""
+    tree: str = ""
     next_run = "Tue 11-24 00:53 PST"
 
     @property
@@ -428,23 +476,35 @@ class NightlyPushTests(unittest.TestCase):
         _ = self.enterContext(isolated_staff_file(self.root / "staff.json", {}))
         owner = fixture_member("showrunner", name="sdlc")
         _ = fixture_member("unit", name="fixes", parent=owner.id)
+        environment = fixture_git_environment(self.root)
+        _ = subprocess.run(["git", "init", "-q", str(self.root)], check=True, env=environment)
+        self.commit = commit_repository(self.root, "Nightly checkout", allow_empty=True, env=environment)
+        self.tree = gate.checked_git(self.root, "rev-parse", "HEAD^{tree}")
 
     @contextmanager
     def execution(self, run: gate.GateRun | Exception) -> Generator[mock.MagicMock, None, None]:
         with (mock.patch.object(gate, "nightly_git", return_value=""),
-              mock.patch.object(gate, "checked_git", return_value="fixture-tree"),
               mock.patch.object(gate, "nightly_owner", return_value="sdlc"),
               mock.patch.object(nightly_schedule, "nightly_next_run", return_value=self.next_run),
-              mock.patch.object(copies, "standing", return_value=nullcontext(self.root)),
+              mock.patch.object(gate, "_sweep_nightly_build_folders"),
+              mock.patch.object(gate, "checked_gate_target", return_value="natedev"),
               mock.patch.object(gate, "run_gate_suites", return_value=run,
                                 side_effect=run if isinstance(run, Exception) else None),
               mock.patch.object(showrunners, "tell", return_value="told sdlc"),
+              mock.patch.object(nightly_run, "log_place", return_value="journalctl --user -u claude-nightly.service"),
               mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess(
                   [], 0, "SENT: fixture\n", "")) as sent):
             yield sent
 
     def nightly(self) -> int:
-        return gate.nightly(gate.GateArguments(repo=str(self.root), merge_branch="main", unit="fixture-merge"))
+        args = gate.GateArguments(merge_branch="main", unit="fixture-merge", production="sdlc",
+                                  nightly_copy_commit=self.commit)
+        return gate.nightly(args, self.root)
+
+    def launch_nightly(self) -> int:
+        args = gate.GateArguments(repo=str(self.root), merge_branch="main", unit="fixture-merge", production="sdlc")
+        with build_folders.use_build_root(self.root / "build"):
+            return gate.launch_nightly(args)
 
     def test_nightly_push_describes_the_run_and_limits_failed_modules(self) -> None:
         good = gate.GateJobResult("message", "test_send.py", 0, 0, "")
@@ -492,6 +552,7 @@ class NightlyPushTests(unittest.TestCase):
         from scripts.maintenance import herdr_upkeep
         from scripts.herdr import herdr, detection_rules
         from scripts.accounts import accounts
+        from scripts.production import the_list
 
         fixer = fixture_unit_saved_name(self.fixer, "staff")
         expected_push = ("Nightly check failed", "Fix assigned to: staff.")
@@ -543,7 +604,7 @@ class NightlyPushTests(unittest.TestCase):
                     self.assertIn("production/test_staff.py", cast(str, notice.call_args.args[2]))
                     record_path, = (state / "nightly-red").glob("*.json")
                     saved = cast(dict[str, object], json.loads(record_path.read_text()))
-                    self.assertEqual(saved["tree"], "fixture-tree")
+                    self.assertEqual(saved["tree"], self.tree)
                     self.assertIn("FAIL: saved branch differs", cast(list[str], saved["failures"]))
                     self.assertEqual(saved["received"], {} if route == "notice failure" else {"at": finished.isoformat()})
                     self.assertEqual(saved["finished"], finished.isoformat())
@@ -583,11 +644,12 @@ class NightlyPushTests(unittest.TestCase):
                               mock.patch.object(herdr, "live_sessions", return_value=[]),
                               mock.patch.object(herdr, "save_shared_layout"),
                               mock.patch.object(detection_rules, "refresh"),
-                              mock.patch.object(accounts, "producer_upkeep_members", return_value=[])):
+                              mock.patch.object(accounts, "producer_upkeep_members", return_value=[]),
+                              mock.patch.object(the_list, "start_scheduled_job")):
                             herdr_upkeep.upkeep()
                         sent.assert_not_called()
                         self.assertEqual(notice.call_count, 2)
-                        self.assertEqual(notice.call_args.args[1], f"merge-gate-nightly-unassigned:{record_path.stem}")
+                        self.assertEqual(notice.call_args.args[1], f"gate-nightly-unassigned:{record_path.stem}")
                     if route == "assignment race":
                         def racing_check(command: list[str], **options: object) -> subprocess.CompletedProcess[str]:
                             del options
@@ -683,7 +745,7 @@ class NightlyPushTests(unittest.TestCase):
                 self.assertEqual(alerts.call_count, expected, f"minute {minutes}")
             owner, key, text = cast(tuple[str, str, str], alerts.call_args.args)
             self.assertEqual(owner, "sdlc")
-            self.assertEqual(key, f"merge-gate-nightly-unassigned:{record_path.stem}")
+            self.assertEqual(key, f"gate-nightly-unassigned:{record_path.stem}")
             self.assertIn(f"nightly-assigned --result {record_path.stem} --unit UNIT", text)
             self.assertIn("production/test_staff.py", text)
             alerts.return_value = "could not tell sdlc: offline"
@@ -728,7 +790,7 @@ class NightlyPushTests(unittest.TestCase):
                 render.assert_not_called()
                 with mock.patch.object(gate, "nightly_git", side_effect=OSError("fetch failed")):
                     with self.assertRaisesRegex(OSError, "fetch failed"):
-                        _ = self.nightly()
+                        _ = self.launch_nightly()
                 sent.assert_not_called()
                 render.assert_not_called()
 
@@ -818,6 +880,7 @@ class NightlyPushTests(unittest.TestCase):
                                      ["systemd-analyze", "calendar", f"--base-time=@{int(now.timestamp())}", calendar])
 
     def test_setup_failure_push_preserves_the_exception(self) -> None:
+        _ = gate.checked_git(self.root, "update-ref", "refs/remotes/origin/main", self.commit)
         good = gate.GateRun((gate.GateJobResult("test", "ok", 0, 0, ""),), 0, 0)
         for stage in ("fetch", "standing"):
             failure = GateRefused(stage + " failed\nconnection closed")
@@ -825,7 +888,7 @@ class NightlyPushTests(unittest.TestCase):
                 with (mock.patch.object(gate, "nightly_git", side_effect=["", failure]) if stage == "fetch"
                       else mock.patch.object(copies, "standing", side_effect=failure)):
                     with self.assertRaises(GateRefused) as caught, redirect_stdout(io.StringIO()):
-                        _ = self.nightly()
+                        _ = self.launch_nightly()
                 self.assertIs(caught.exception, failure)
                 sent.assert_called_once()
                 command = cast(list[str], sent.call_args.args[0])
@@ -841,12 +904,11 @@ class NightlyPushTests(unittest.TestCase):
                 (gate.MacLinuxTookNoRun("fixture guest did not start"), MAC_LINUX_PRELAUNCH_REFUSED_STATUS),
                 (GateResultUnknown("fixture guest gave no verdict"), GATE_RESULT_UNKNOWN_STATUS)):
             with (self.subTest(status=status), self.execution(failure) as sent,
-                  mock.patch.object(gate, "_sweep_nightly_build_folders"),
-                  mock.patch.object(scratch, "copy_lock", return_value=nullcontext()),
-                  redirect_stdout(io.StringIO()),
+                  nightly_child_checkout(self.root), redirect_stdout(io.StringIO()),
                   redirect_stderr(io.StringIO()) as errors):
                 self.assertEqual(gate.main(["--nightly", "--merge-branch", "main",
-                                            "--unit", "fixture-merge", "--repo", str(self.root)]), status)
+                                            "--unit", "fixture-merge", "--repo", str(self.root),
+                                            "--nightly-copy-commit", self.commit]), status)
                 self.assertEqual(errors.getvalue(), f"{failure}\n")
                 notices = [command for call in sent.call_args_list
                            if "--text-id" in (command := cast(list[str], call.args[0]))]
@@ -855,6 +917,37 @@ class NightlyPushTests(unittest.TestCase):
                 self.assert_not_run_push(command, str(failure))
                 self.assertIn(f"reason={failure}", command)
 
+    def test_nightly_with_no_result_tells_the_owner_the_job_the_error_and_the_log(self) -> None:
+        stages: tuple[tuple[str, BaseException, str], ...] = (
+            ("nightly_git", GateRefused("nightly git fetch origin: connection closed."), "nightly git fetch origin: connection closed"),
+            ("run_gate_suites", gate.MacLinuxTookNoRun("Mac Linux guest\ntook no run"), "Mac Linux guest took no run"),
+            ("run_gate_suites", KeyboardInterrupt(), "interrupted by SIGINT"))
+        for stage, failure, reason in stages:
+            with (self.subTest(failure=type(failure).__name__), self.execution(gate.GateRun((), 0, 0)) as sent,
+                  mock.patch.object(gate, stage, side_effect=failure),
+                  mock.patch.object(showrunners, "tell", return_value="told sdlc") as notice):
+                with self.assertRaises(type(failure)) as caught, redirect_stdout(io.StringIO()) as output:
+                    _ = self.launch_nightly() if stage == "nightly_git" else self.nightly()
+                self.assertIs(caught.exception, failure)
+                sent.assert_called_once()
+                self.assert_not_run_push(cast(list[str], sent.call_args.args[0]), reason)
+                notice.assert_called_once_with(
+                    "sdlc", "gate-nightly-not-run:main",
+                    f"The test nightly job gave no result on main. {reason}. Log: journalctl --user -u claude-nightly.service.")
+                self.assertIn("Nightly notice: told sdlc", output.getvalue())
+
+    def test_log_place_names_the_journal_of_the_service_that_runs_the_check(self) -> None:
+        cases = (("0::/user.slice/user-1000.slice/user@1000.service/app.slice/claude-nightly.service\n",
+                  "journalctl --user -u claude-nightly.service"),
+                 ("0::/system.slice/claude-nightly.service\n", "journalctl -u claude-nightly.service"),
+                 ("0::/user.slice/user-1000.slice/session-4.scope\n", f"the output of process {os.getpid()}"))
+        cgroup = self.root / "cgroup"
+        for groups, place in cases:
+            with self.subTest(place=place):
+                _ = cgroup.write_text(groups)
+                self.assertEqual(nightly_run.log_place(cgroup), place)
+        self.assertEqual(nightly_run.log_place(self.root / "missing"), f"the output of process {os.getpid()}")
+
     def test_interrupt_push_preserves_the_exception(self) -> None:
         run = gate.GateRun((), 0, 0)
         for stage in ("nightly_git", "run_gate_suites"):
@@ -862,7 +955,7 @@ class NightlyPushTests(unittest.TestCase):
             with self.subTest(stage=stage), self.execution(run) as sent:
                 with mock.patch.object(gate, stage, side_effect=failure):
                     with self.assertRaises(KeyboardInterrupt) as caught, redirect_stdout(io.StringIO()):
-                        _ = self.nightly()
+                        _ = self.launch_nightly() if stage == "nightly_git" else self.nightly()
                 self.assertIs(caught.exception, failure)
                 sent.assert_called_once()
                 command = cast(list[str], sent.call_args.args[0])
@@ -875,7 +968,7 @@ class NightlyPushTests(unittest.TestCase):
         failure = OSError()
         with self.execution(run) as sent, mock.patch.object(gate, "nightly_git", side_effect=failure):
             with self.assertRaises(OSError) as caught, redirect_stdout(io.StringIO()):
-                _ = self.nightly()
+                _ = self.launch_nightly()
             self.assertIs(caught.exception, failure)
             sent.assert_called_once()
             command = cast(list[str], sent.call_args.args[0])
@@ -883,15 +976,9 @@ class NightlyPushTests(unittest.TestCase):
             self.assertIn("reason=OSError", command)
 
     def test_cleanup_failure_does_not_send_a_second_push(self) -> None:
-        @contextmanager
-        def failing_cleanup() -> Generator[Path, None, None]:
-            try:
-                yield self.root
-            finally:
-                raise OSError("cleanup failed")
-
         run = gate.GateRun((gate.GateJobResult("test", "ok", 0, 0, ""),), 0, 0)
-        with self.execution(run) as sent, mock.patch.object(copies, "standing", return_value=failing_cleanup()):
+        with (self.execution(run) as sent,
+              mock.patch.object(gate, "_sweep_nightly_build_folders", side_effect=OSError("cleanup failed"))):
             with self.assertRaisesRegex(OSError, "cleanup failed"), redirect_stdout(io.StringIO()):
                 _ = self.nightly()
             sent.assert_called_once()
@@ -905,19 +992,19 @@ class NightlyPushTests(unittest.TestCase):
             with (self.subTest(reason=reason), self.execution(run) as sent,
                   mock.patch.object(gate, "nightly_git", side_effect=OSError(detail))):
                 with self.assertRaises(OSError), redirect_stdout(io.StringIO()):
-                    _ = self.nightly()
+                    _ = self.launch_nightly()
                 command = cast(list[str], sent.call_args.args[0])
                 self.assert_not_run_push(command, reason)
                 self.assertIn("action=", command)
 
     def test_not_run_reason_fits_the_message_limit(self) -> None:
         from scripts.notify import push_texts
-        from scripts.notify.pushover import MESSAGE_MAX, phone_message_limit
+        from scripts.notify.phone_footer import MESSAGE_MAX, phone_message_limit
 
         run = gate.GateRun((), 0, 0)
         with self.execution(run) as sent, mock.patch.object(gate, "nightly_git", side_effect=OSError("word\n" * 2000)):
             with self.assertRaises(OSError), redirect_stdout(io.StringIO()):
-                _ = self.nightly()
+                _ = self.launch_nightly()
             command = cast(list[str], sent.call_args.args[0])
             values = dict(command[i + 1].split("=", 1) for i, word in enumerate(command) if word == "--value")
             rendered = push_texts.render("nightly.not_run", **values)
@@ -928,6 +1015,103 @@ class NightlyPushTests(unittest.TestCase):
             self.assertLessEqual(len(rendered.message), limit)
             self.assertNotIn("\n", values["reason"])
             self.assertIn("word word", values["reason"])
+
+    def type_check(self, target: Callable[[], gate.GateTarget] = lambda: "natedev") -> int:
+        args = gate.GateArguments(repo=str(self.root), merge_branch="main", production="sdlc", types_only=True)
+        return gate.type_check(args, self.root, target)
+
+    def test_types_only_green_push_says_the_tests_are_not_part_of_the_check(self) -> None:
+        types = gate.GateJobResult("types", "basedpyright", 0, 0, "", kind=gate.GateJobKind.TYPE_CHECK)
+        with self.execution(gate.GateRun((types,), 0, 0)) as sent, redirect_stdout(io.StringIO()):
+            self.assertEqual(self.type_check(), 0)
+        command = cast(list[str], sent.call_args.args[0])
+        values = dict(command[i + 1].split("=", 1) for i, word in enumerate(command) if word == "--value")
+        self.assertEqual(command[command.index("--text-id") + 1], "nightly.result")
+        self.assertEqual((values["outcome"], values["types"], values["tests"]), ("passed", "passed", "not part of this check"))
+
+    def test_types_only_failed_start_sends_the_not_run_push_and_tells_the_owner(self) -> None:
+        failures: tuple[BaseException, ...] = (RuntimeError("fixture placement\nfailed."), KeyboardInterrupt())
+        for failure in failures:
+            with (self.subTest(failure=type(failure).__name__), self.execution(gate.GateRun((), 0, 0)) as sent,
+                  mock.patch.object(gate, "run_gate_suites", side_effect=failure),
+                  mock.patch.object(showrunners, "tell", return_value="told sdlc") as notice):
+                with self.assertRaises(type(failure)) as caught, redirect_stdout(io.StringIO()):
+                    _ = self.type_check()
+                self.assertIs(caught.exception, failure)
+                reason = "fixture placement failed" if isinstance(failure, RuntimeError) else "interrupted by SIGINT"
+                self.assert_not_run_push(cast(list[str], sent.call_args.args[0]), reason)
+                notice.assert_called_once_with("sdlc", "gate-nightly-not-run:main",
+                                               f"The test nightly job gave no result on main. {reason}. Log: journalctl --user -u claude-nightly.service.")
+
+    def test_types_only_run_of_another_branch_sends_no_push_and_tells_the_owner(self) -> None:
+        args = gate.GateArguments(repo=str(self.root), merge_branch="testcut-p17", production="sdlc", types_only=True)
+        types = gate.GateJobResult("types", "basedpyright", 0, 0, "", kind=gate.GateJobKind.TYPE_CHECK)
+        for run in (gate.GateRun((types,), 0, 0), RuntimeError("fixture failure")):
+            with (self.subTest(run=type(run).__name__), self.execution(run) as sent,
+                  mock.patch.object(showrunners, "tell", return_value="told sdlc") as notice,
+                  redirect_stdout(io.StringIO()) as output):
+                if isinstance(run, Exception):
+                    with self.assertRaises(RuntimeError):
+                        _ = gate.type_check(args, self.root, lambda: "natedev")
+                    notice.assert_called_once_with("sdlc", "gate-nightly-not-run:testcut-p17",
+                                                   "The test nightly job gave no result on testcut-p17. fixture failure. "
+                                                   + "Log: journalctl --user -u claude-nightly.service.")
+                else:
+                    self.assertEqual(gate.type_check(args, self.root, lambda: "natedev"), 0)
+            self.assertEqual([call for call in sent.call_args_list if "--text-id" in cast(list[str], call.args[0])], [])
+            self.assertIn("Nightly result push: not sent, because testcut-p17 is not main", output.getvalue())
+
+    def test_types_only_refused_placement_tells_the_owner(self) -> None:
+        failure = gate.GateAssignmentRefused("The placement owner's command does not match this gate job")
+
+        def refused() -> gate.GateTarget:
+            raise failure
+
+        with (self.execution(gate.GateRun((), 0, 0)) as sent,
+              mock.patch.object(showrunners, "tell", return_value="told sdlc") as notice,
+              self.assertRaises(gate.GateAssignmentRefused) as caught, redirect_stdout(io.StringIO())):
+            _ = self.type_check(refused)
+        self.assertIs(caught.exception, failure)
+        reason = "The placement owner's command does not match this gate job"
+        self.assert_not_run_push(cast(list[str], sent.call_args.args[0]), reason)
+        notice.assert_called_once_with("sdlc", "gate-nightly-not-run:main",
+                                       f"The test nightly job gave no result on main. {reason}. Log: journalctl --user -u claude-nightly.service.")
+
+    def test_types_only_placement_retry_sends_no_notice(self) -> None:
+        failure = GateResultUnknown("fixture guest gave no verdict")
+        with (self.execution(failure) as sent, mock.patch.object(showrunners, "tell") as notice,
+              self.assertRaises(GateResultUnknown), redirect_stdout(io.StringIO())):
+            _ = self.type_check()
+        sent.assert_not_called()
+        notice.assert_not_called()
+
+    def test_types_only_runner_failure_says_the_type_check_did_not_finish(self) -> None:
+        with (self.execution(OSError("fixture runner gone")) as sent,
+              mock.patch.object(showrunners, "tell", return_value="told sdlc") as notice,
+              redirect_stdout(io.StringIO()) as output):
+            self.assertEqual(self.type_check(), 1)
+        self.assertIn("Type check runner failed: fixture runner gone", output.getvalue())
+        message = cast(str, notice.call_args.args[2])
+        self.assertIn("The type check did not finish: runner/suite-run.", message)
+        self.assertNotIn("full-required marker exists", message)
+        self.assertEqual([call for call in sent.call_args_list if "nightly.not_run" in cast(list[str], call.args[0])], [])
+
+    def test_types_only_refuses_test_options_and_needs_a_merge_branch(self) -> None:
+        for extra, error in (
+                (["--merge-branch", "main", "--nightly", "--unit", "fixture"], "--types-only cannot be combined"),
+                (["--merge-branch", "main", "--tests-only"], "--types-only cannot be combined"),
+                (["--merge-branch", "main", "--affected"], "--types-only cannot be combined"),
+                (["--merge-branch", "main", "--promote-only"], "--types-only cannot be combined"),
+                ([], "--types-only needs --merge-branch")):
+            with (self.subTest(extra=extra), redirect_stderr(io.StringIO()) as errors,
+                  self.assertRaises(SystemExit) as stop):
+                _ = gate.parse_gate_arguments(["--types-only", *extra], argparse.ArgumentParser(allow_abbrev=False),
+                                              repo_default=str(self.root))
+            self.assertEqual(stop.exception.code, 2)
+            self.assertIn(error, errors.getvalue())
+        args = gate.parse_gate_arguments(["--types-only", "--merge-branch", "main", "--production", "sdlc"],
+                                         argparse.ArgumentParser(allow_abbrev=False), repo_default=str(self.root))
+        self.assertTrue(args.types_only)
 
 
 MAIN_RED_TRACEBACK = """FAIL: test_send (scripts.message.test_send.SendTests.test_send)
@@ -984,6 +1168,21 @@ class MainRedTests(unittest.TestCase):
         path, = (self.root / "state/main-red").glob("*.json")
         return path
 
+    def test_a_red_run_of_a_dirty_checkout_at_the_main_tip_does_not_count(self) -> None:
+        commit = self.commit("fast-track(fixes): add the send test", main=True)
+        for name, change in (("tracked", "scripts/message/test_send.py"), ("untracked", "scripts/message/test_new.py")):
+            with self.subTest(change=name):
+                _ = (self.repo / change).write_text("import unittest\nassert False\n")
+                output = io.StringIO()
+                with mock.patch.object(showrunners, "tell", return_value="told builds") as notice, redirect_stdout(output):
+                    self.run_end(1)
+                notice.assert_not_called()
+                self.assertFalse((self.root / "state/main-red").exists())
+                self.assertIn(f"Main red: the checkout at {commit[:10]} has uncommitted changes; its run does not count.",
+                              output.getvalue())
+                _ = self.git("checkout", "--", ".")
+                _ = self.git("clean", "-fdq")
+
     def test_a_red_main_module_tells_the_author_team_once_until_a_later_main_passes(self) -> None:
         first = self.commit("fast-track(fixes): add the send test", main=True)
         with mock.patch.object(showrunners, "tell", return_value="told builds") as notice, redirect_stdout(io.StringIO()):
@@ -1023,7 +1222,7 @@ class MainRedTests(unittest.TestCase):
         with self.assertRaisesRegex(GateRefused, "expected a main red result table"):
             _ = gate.read_main_red(path)
 
-    def test_a_merge_gate_run_counts_only_after_a_push_puts_its_exact_commit_on_origin_main(self) -> None:
+    def test_a_gate_run_counts_only_after_a_push_puts_its_exact_commit_on_origin_main(self) -> None:
         base = self.commit("fast-track(fixes): add the send test", main=True)
         origin = self.root / "origin.git"
         _ = subprocess.run(["git", "init", "-q", "--bare", str(origin)], check=True)

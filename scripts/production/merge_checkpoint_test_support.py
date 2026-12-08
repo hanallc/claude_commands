@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from scripts.lib.process_supervisor import ManagedProcess, launch as launch_process
+
 from scripts.production.change_review_test_support import registered_fixture_image
 
 from scripts.lib.py_floor_test_support import interpreter_cache_environment
@@ -14,7 +16,7 @@ from scripts.production.fake_unit_host import labeled as labeled_host
 from scripts.copies.copies_test_support import copies_environment
 from scripts.lint.memory_test_support import config_environment
 from collections.abc import Generator, Mapping, Sequence
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, suppress
 import fcntl
 import json
 import os
@@ -135,6 +137,14 @@ SIMPLE_MERGE_TESTS = "- **Merge tests:** `checkpoint-test`"
 REAL_MERGE_TESTS = ("- **Merge tests:** `python3 -m unittest discover -s scripts/buildlog -p 'test_*.py'` "
                     "and `basedpyright scripts/buildlog` (status zero and a clean summary), run in the showrunner checkout")
 DELIVERS = "Delivers checkpoint merge behavior."
+
+
+def fixture_review_message(message: str) -> str:
+    if "Change-Review:" in message:
+        return message
+    return message + "\n\nChange-Review: none — fixture"
+
+
 STUB = '''#!/usr/bin/env python3
 import json
 import os
@@ -203,6 +213,14 @@ if name == "verify.sh":
             raise SystemExit(status)
 if (state / ("fail-" + name)).exists():
     raise SystemExit(1)
+if name == "push_direct.sh" and args[:1] == ["--publish-only"]:
+    # Publish the exact commit as push_direct.sh does, and print its receipt.
+    import subprocess
+    target = "refs/heads/" + os.environ["PUSH_TARGET_BRANCH"]
+    subprocess.run(["git", "push", "origin", args[1] + ":" + target], check=True, capture_output=True,
+                   timeout=TEST_HANG_GUARD_SECS)
+    print(args[1], "pushed")
+    raise SystemExit(0)
 if name == "basedpyright":
     print("0 errors, 0 warnings, 0 notes", flush=True)
     print("venv .venv subdirectory not found in venv path " + os.getcwd() + ".", file=sys.stderr)
@@ -299,6 +317,15 @@ class MergeResult(NamedTuple):
     before: str
 
 
+class ShowrunnerCheckoutState(NamedTuple):
+    branch: str
+    head: str
+    reflog: str
+    index_entries: str
+    tracked_edits: str
+    untracked_files: dict[str, bytes]
+
+
 class MergeCheckpointFixture(unittest.TestCase):
     def __init__(self, methodName: str = "runTest") -> None:
         super().__init__(methodName)
@@ -379,6 +406,7 @@ class MergeCheckpointFixture(unittest.TestCase):
                     "UNIT_RUN_DIR": "", "UNIT_SESSION_DIR": "", "PLAN_DELEGATE_BOARD_DIR": "",
                     "CODEX_THREAD_ID": "", "CLAUDE_CODE_SESSION_ID": "",
                     "MERGE_CHECKPOINT_RUN_ROOT": str(self.root / "unit-runs"),
+                    "MERGE_CHECKPOINT_GATE_ROOT": str(self.root / "gates"),
                     "UNIT_HISTORY_DIR": str(self.root / "history"), "UNIT_SYNC_WRITES": "0",
                     "CLAUDE_PROBE_SESSION": ""}
 
@@ -422,6 +450,9 @@ class MergeCheckpointFixture(unittest.TestCase):
         (home / "rust/hanadocs/change-review").mkdir(parents=True)
         home_stubs = self.root / "home-stubs"
         home_stubs.mkdir()
+        # The validate push starts push_direct.sh with bash, so a shell script starts the Python stub.
+        self.executable(home_stubs / "push_direct.sh", STUB)
+        self.executable(self.bin / "push_direct.sh", f'#!/bin/sh\nexec {shlex.quote(str(home_stubs / "push_direct.sh"))} "$@"\n')
         for relative, name in ((".claude/scripts/direct", "verify.sh"),
                                (".claude/scripts/validate_and_push", "validate_and_push.sh"),
                                (".claude/scripts/production", "review_regime.py")):
@@ -440,11 +471,32 @@ class MergeCheckpointFixture(unittest.TestCase):
                 _ = fixture_member("unit", name=name, parent=owner.id,
                                    worktree=staff.PresentWorktree(remote.local_machine(), folder))
 
-    def git(self, *args: str, cwd: Path | None = None) -> str:
+    def git(self, *args: str, cwd: Path | None = None, fixture_trailer: bool = True) -> str:
+        if (fixture_trailer and cwd in (self.unit, self.other) and len(args) == 3
+                and args[:2] in (("commit", "-m"), ("commit", "-am"))):
+            args = (*args[:2], fixture_review_message(args[2]))
         result = subprocess.run(["git", *args], cwd=cwd or self.checkout,
                                 env=self.env, capture_output=True, text=True, check=False, timeout=TEST_HANG_GUARD_SECS)
         self.assertEqual(result.returncode, 0, (args, result.stdout, result.stderr))
         return result.stdout.strip()
+
+    @property
+    def gate_checkout(self) -> Path:
+        owner = staff.snapshot().by_path("example")
+        merge_unit = staff.serving_merge_unit(owner.id) if owner is not None else None
+        name = merge_unit.name if merge_unit is not None else "example"
+        return Path(self.env["MERGE_CHECKPOINT_GATE_ROOT"]) / name
+
+    def showrunner_state(self) -> ShowrunnerCheckoutState:
+        untracked = self.git("-c", "core.quotePath=false", "ls-files", "--others", "--exclude-standard")
+        return ShowrunnerCheckoutState(
+            self.git("branch", "--show-current"),
+            self.git("rev-parse", "HEAD"),
+            self.git("reflog", "--format=%H%x09%gs", "HEAD"),
+            self.git("ls-files", "--stage"),
+            self.git("diff", "--binary", "--no-ext-diff"),
+            {name: (self.checkout / name).read_bytes() for name in untracked.splitlines()},
+        )
 
     def write(self, checkout: Path, relative: str, content: str) -> None:
         path = checkout / relative
@@ -506,6 +558,22 @@ class MergeCheckpointFixture(unittest.TestCase):
         _ = self.git("commit", "-m", subject, cwd=writer)
         _ = self.git("push", "origin", "main", cwd=writer)
         return self.git("rev-parse", "HEAD", cwd=writer)
+
+    def advance_origin_past_tracking_ref(self) -> tuple[str, str]:
+        """Publish a second checkpoint while the local tracking ref names the first merge."""
+        first = self.checkpoint("src/first.txt", "First checkpoint\n")
+        _ = self.git("switch", "--detach", "production", cwd=self.other)
+        _ = self.git("merge", "--no-ff", "-m", f"Merge alpha phase 1 ({first[:7]}) into production", first,
+                     cwd=self.other)
+        _ = self.git("push", "origin", "HEAD:refs/heads/production", cwd=self.other)
+        second = self.checkpoint("src/second.txt", "Second checkpoint\n")
+        _ = self.git("merge", "--no-ff", "-m", f"Merge alpha phase 2 ({second[:7]}) into production", second,
+                     cwd=self.other)
+        published = self.git("rev-parse", "HEAD", cwd=self.other)
+        _ = self.git("push", str(self.origin), "HEAD:refs/heads/production", cwd=self.other)
+        self.assertEqual(self.git("rev-parse", "origin/production^2"), first)
+        self.assertEqual(self.git("rev-parse", "production^2", cwd=self.origin), second)
+        return second, published
 
     def run_checkpoint(self, sha: str, *extra: str, phase: str = "2",
                        review: bool = True, trial: str = TRIAL,
@@ -578,7 +646,9 @@ class MergeCheckpointFixture(unittest.TestCase):
         self.executable(self.bin / "git", "\n".join([
             "#!/bin/sh", "slot_add() {",
             '    while [ "$#" -ge 2 ] && { [ "$1" = -c ] || [ "$1" = -C ]; }; do shift 2; done',
-            '    [ "$1" = worktree ] && [ "$2" = add ]', "}",
+            '    [ "$1" = worktree ] && [ "$2" = add ] || return 1',
+            f'    for word do [ "$word" != {shlex.quote(str(self.gate_checkout))} ] || return 1; done',
+            "    return 0", "}",
             'if slot_add "$@"; then', "    echo 'fixture slot refused' >&2", "    exit 1", "fi",
             f'exec {shlex.quote(git)} "$@"', "",
         ]))
@@ -621,24 +691,23 @@ class MergeCheckpointFixture(unittest.TestCase):
                 _ = path.write_text(json.dumps(row))
         _ = timer.write_text(timer_text)
 
-    def launch_competing_bump_gate(self, tip: str) -> subprocess.Popen[bytes]:
+    def launch_competing_bump_gate(self, tip: str) -> ManagedProcess[bytes]:
         path = merge_checkpoint.checkpoint_step_record(self.checkout, tip, "bump-gate")
         output = self.enterContext((self.state / "competing-gate.log").open("wb"))
-        process = subprocess.Popen(
+        process = self.enterContext(launch_process(
             [sys.executable, str(SCRIPT.with_name("bump_gate.py")), "--record", str(path)],
             cwd=self.checkout, env=self.env, stdin=subprocess.DEVNULL,
-            stdout=output, stderr=subprocess.STDOUT, start_new_session=True,
-        )
+            stdout=output, stderr=subprocess.STDOUT,
+        ))
 
         def cleanup() -> None:
-            if process.poll() is None:
-                process_group.send_process_group(process.pid, signal.SIGKILL)
+            process.send_group_signal(signal.SIGKILL)
             _ = process.wait(timeout=TEST_HANG_GUARD_SECS)
 
         self.addCleanup(cleanup)
         return process
 
-    def wait_competing_bump_gate(self, process: subprocess.Popen[bytes]) -> None:
+    def wait_competing_bump_gate(self, process: ManagedProcess[bytes]) -> None:
         wait_until(lambda: process.poll() is not None or len(self.bump_gate_runs()) > 1,
                    self.state / "gate-runs", processes=(process,))
 
@@ -705,11 +774,13 @@ class MergeCheckpointFixture(unittest.TestCase):
             pass
 
     def stop_bump_gate(self, run: BumpGateObservation) -> None:
-        if run.checkout == self.checkout:
+        if run.checkout in (self.checkout, self.gate_checkout):
             return
         if isinstance(sessions.process_liveness(run.gate_pid, run.gate_start), sessions.LiveSessionProcess):
-            self.assertEqual(os.getsid(run.gate_pid), run.gate_pid, "fixture gate must own its session")
-            process_group.send_process_group(run.gate_pid, signal.SIGKILL)
+            # The gate is not a child of this test; its reaper can remove it after the liveness check.
+            with suppress(ProcessLookupError):
+                self.assertEqual(os.getsid(run.gate_pid), run.gate_pid, "fixture gate must own its session")
+                process_group.send_process_group(run.gate_pid, signal.SIGKILL)
             try:
                 _ = os.waitpid(run.gate_pid, 0)
             except ChildProcessError:
@@ -786,7 +857,7 @@ class MergeCheckpointFixture(unittest.TestCase):
                 self.assertTrue(phase["candidates"])
 
     def dated_checkpoint(self, message: str) -> str:
-        """A checkpoint(...) commit on the unit branch, dated after the Change-Review rule landed."""
+        """Write the exact message for a Change-Review rule test."""
         _ = registered_fixture_image(Path(self.env["REVIEW_LINKS_ROOT"]), "012345abcdef")
         self.write(self.unit, "src/alpha.txt", message)
         _ = self.git("add", "src/alpha.txt", cwd=self.unit)

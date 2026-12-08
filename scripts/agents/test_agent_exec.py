@@ -18,7 +18,7 @@ from typing import TypedDict, cast, override
 import unittest
 from unittest.mock import patch
 
-from scripts.lib import models_registry
+from scripts.lib import models_registry, session_folder
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.message import sessions
 from scripts.production.staff_test_support import (
@@ -37,11 +37,6 @@ class LaunchedClaude(TypedDict):
     config: str
     memory: str
     token: str
-
-
-class LaunchedCodex(TypedDict):
-    home: str
-    arguments: list[str]
 
 
 class CodexCliLauncherTests(NixFixture):
@@ -75,11 +70,10 @@ class CodexCliLauncherTests(NixFixture):
                         CODEX_CONFIG_FILE=str(self.root / "codex.toml"),
                         CODEX_MODELS_CACHE_FILE=str(self.root / "models.json"),
                         CODEX_START_LOG=str(self.launched))
-        self.script(self.bin / "codex", '''import json, os, sys
-from pathlib import Path
-_ = Path(os.environ["CODEX_START_LOG"]).write_text(json.dumps({
-    "home": os.environ.get("CODEX_HOME", ""), "arguments": sys.argv[1:]}))
-''')
+        # The fake records its home and arguments as NUL-ended fields.
+        codex = self.bin / "codex"
+        _ = codex.write_text('#!/bin/sh\nprintf "%s\\0" "${CODEX_HOME-}" "$@" > "$CODEX_START_LOG"\n')
+        codex.chmod(0o755)
 
     def test_cli_repl_and_skill_use_the_workers_home_over_a_callers_home(self) -> None:
         for arguments in ([], ["merge_branch", "feature"]):
@@ -92,13 +86,13 @@ _ = Path(os.environ["CODEX_START_LOG"]).write_text(json.dumps({
                                             env=environment, cwd=self.work, capture_output=True, text=True,
                                             timeout=300, check=False)
                     self.assertEqual(result.returncode, 0, result.stderr)
-                    launched = cast(LaunchedCodex, json.loads(self.launched.read_text()))
-                    self.assertEqual(launched["home"], str(self.workers))
+                    home, *launched = self.launched.read_text().split("\0")[:-1]
+                    self.assertEqual(home, str(self.workers))
                     expected = ["-m", "gpt-test", "-c", 'model_reasoning_effort="high"',
                                 "-c", 'service_tier="default"']
                     if arguments:
                         expected.append("merge_branch feature")
-                    self.assertEqual(launched["arguments"], expected)
+                    self.assertEqual(launched, expected)
 
     def test_a_launch_inside_a_worker_reads_the_changed_registry(self) -> None:
         registry = (Path(self.env["CONF_DIR"]) / "models.conf")
@@ -174,6 +168,7 @@ class ClaudeLauncherTests(unittest.TestCase):
         notes.mkdir()
         _ = cast(object, self.enterContext(patch.dict(os.environ, {"HOME": str(self.home), "PATH": os.environ.get("PATH", os.defpath),
             "AGENT_NOTES_DIR": str(notes), "STAFF_FILE": str(self.home / "staff.json"),
+            session_folder.ROOT_ENV: str(self.home / "session"),
             **config_environment(self.home / "config"),
             **source_environment(self.home / "sources")}, clear=True)))
         _ = copy_helpers(self.home)
@@ -383,6 +378,7 @@ class ClaudeLauncherTests(unittest.TestCase):
         before = {path.name: path.read_bytes() for path in paths}
         environment = {**self.environment, "UNIT_RUN_DIR": str(parent),
             "PLAN_DELEGATE_BOARD_DIR": str(parent), "UNIT_RUN_ROOT": str(parent),
+            session_folder.ROOT_ENV: str(parent),
             "STAFF_FILE": str(paths[1]), "STAFF_ID": "parent-worker",
             "WORKER_STAFF_ID": "parent-worker", **build_fixture_sessions("parent-session"),
             "ROSTER_RUN_ROOT": str(parent),

@@ -48,23 +48,6 @@ class SuiteMode(Enum):
     GATE = "gate"
     TARGETED = "test-affected"
 
-    @classmethod
-    @override
-    def _missing_(cls, value: object) -> SuiteMode | None:
-        # Box requests and older checkouts name the steps merge-gate and targeted-test.
-        return {"merge-gate": cls.GATE, "targeted-test": cls.TARGETED}.get(str(value))
-
-    @property
-    def wire(self) -> str:
-        """Name the step on a box request with the value that old and new box code both read."""
-        return "merge-gate" if self is SuiteMode.GATE else "targeted-test"
-
-    @classmethod
-    def step(cls, value: str) -> str:
-        """Name a recorded step by its new value; a step that is not a suite mode keeps its name."""
-        mode = cls._missing_(value)
-        return mode.value if mode is not None else value
-
 
 class GateJobKind(Enum):
     TEST_MODULE = auto()
@@ -88,6 +71,17 @@ class TreeSelection:
     """Hold selected paths and the Git tree that the selection read."""
     paths: tuple[str, ...]
     tree: str
+
+
+@dataclass(frozen=True)
+class RecordSelection:
+    """Name the selection that a guest run writes in its gate_run record, as a natedev run does (List 1006)."""
+    name: Literal["full", "affected"]
+
+
+@dataclass(frozen=True)
+class NoGateRecord:
+    """Write no gate_run record: a named run, or a run that starts no test module."""
 
 
 class ModuleCoverage(Enum):
@@ -150,28 +144,3 @@ class CloudGateRoute(Protocol):
     def route(self, repo: Path, *, mode: SuiteMode, full: bool, module_time_limit_s: float,
                        assignment: placement.PlacementAssignment, selected: AllModules | TreeSelection,
                        gate_job: StepJob | GateJobNotRecorded) -> GateRun: ...
-
-
-@dataclass(frozen=True)
-class MacGateCancellation:
-    """The descriptor becomes readable when the caller cancels or exits."""
-    caller_fd: int
-
-
-@dataclass(frozen=True)
-class MacGateExcludeFileMissing:
-    """The checkout has no Mac gate exclude file."""
-
-
-@dataclass(frozen=True)
-class MacGateExclusions:
-    """The exclude file lists these test paths."""
-    paths: tuple[str, ...]
-
-
-class MacGateRoute(Protocol):
-    """Read the exclude list and run the modules that the Mac queue assigns."""
-    def read_modules(self, repo: Path) -> MacGateExclusions | MacGateExcludeFileMissing: ...
-
-    def route(self, repo: Path, *, mode: SuiteMode, full: bool, module_time_limit_s: float,
-              selected: TreeSelection, cancellation: MacGateCancellation) -> GateRun | str: ...

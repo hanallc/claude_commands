@@ -125,6 +125,39 @@ class VerifyStepListTests(VerifyStepRoutesFixture):
         self.assertEqual([request.run for request in placements], [run] * 4)
         self.assert_removed()
 
+    def test_build_in_a_numbered_copy_prints_the_binary_in_the_copy(self) -> None:
+        # A copies.py run build compiled in a numbered copy and looked for its binary in the source (Nov 30).
+        self.prepare_repository()
+        root = self.fixture.root
+        _ = subprocess.run(["git", "remote", "add", "origin", str(root)], cwd=root,
+                           env=self.fixture.environment, check=True, capture_output=True, timeout=TEST_HANG_GUARD_SECS)
+        metadata = cast(dict[str, list[dict[str, list[dict[str, object]]]]], json.loads(self.fixture.environment["TEST_METADATA"]))
+        metadata["packages"][0]["targets"].append({"name": "sample-app", "kind": ["bin"], "test": False,
+                                                   "src_path": str(root / "src" / "main.rs")})
+        cargo = self.fixture.bin_directory / "cargo"
+        _ = cargo.write_text(cargo.read_text().replace('if arguments[:1] == ["metadata"]:', '''if arguments[:1] == ["build"]:
+    binary = Path(os.environ["CARGO_TARGET_DIR"]) / "debug" / arguments[arguments.index("--bin") + 1]
+    binary.parent.mkdir(parents=True, exist_ok=True)
+    binary.write_text("")
+    binary.chmod(0o755)
+    raise SystemExit(0)
+if arguments[:1] == ["metadata"]:''', 1))
+        self.fixture.environment.update({"BUILDLOG_OFF": "0", "COPIES_STEP_SOURCE": str(root),
+                                         "COPIES_STEP_OWNER": "fixture", "COPIES_STEP_POOL": str(root),
+                                         "CARGO_TARGET_DIR": str(root / "target"),
+                                         "TEST_METADATA": json.dumps(metadata)})
+        (Path(self.fixture.environment["BUILD_HOLD_DIR"]) / "other").unlink()
+        result = self.run_verify("build", "sample", "--target", "natedev")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        lines = [line.removeprefix("binary: ") for line in result.stdout.splitlines() if line.startswith("binary: ")]
+        self.assertEqual(len(lines), 1, result.stdout)
+        binary = Path(lines[0])
+        self.assertEqual(binary.parts[-2:], ("debug", "sample-app"))
+        self.assertNotEqual(binary.parent.parent, root / "target")
+        self.assertTrue(binary.is_file())
+        self.assertIn(f"verify.sh: {binary} is in a numbered copy", result.stderr)
+        self.assert_removed()
+
     def test_each_call_records_its_admission_wait_under_the_outer_run(self) -> None:
         self.prepare_repository()
         root = self.fixture.root
@@ -485,7 +518,8 @@ fi
 
     def test_step_list_refuses_unsupported_verbs_and_empty_steps(self) -> None:
         for arguments in (("check", "+", "build"), ("help", "+", "check"),
-                          ("test,lint", "+", "check"), ("+", "check"),
+                          ("test,lint", "+", "check"),
+                          ("test,lint", "--gpu-tests", "only", "+", "check"), ("+", "check"),
                           ("check", "+"), ("check", "+", "+", "test")):
             with self.subTest(arguments=arguments):
                 result = self.run_verify(*arguments)

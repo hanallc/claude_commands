@@ -18,14 +18,14 @@ from collections.abc import Sequence
 from contextlib import ExitStack, redirect_stdout
 from unittest import mock
 from zoneinfo import ZoneInfo
-from scripts.production import gate, land_runs
+from scripts.production import gate
 from scripts.lib import build_folders, conf
 from scripts.lib.checkout_test_support import write_stdlib_tool
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import ADMISSION_CONFIG_FIXTURE
 from scripts.production.affected_modules import CertifiedBase, FullSuite
 from scripts.buildlog.store import host_name
-from scripts.production.gate_test_support import FIXTURE_FOLDERS, GATE_TEST_SETTINGS, MergeGateFixture, gate_suites
+from scripts.production.gate_test_support import FIXTURE_FOLDERS, GATE_TEST_SETTINGS, MergeGateFixture, gate_suites, nightly_child_process
 
 
 # Run the same fixture test in one child. The suite tests cover the full runner.
@@ -135,7 +135,6 @@ about.test-affected=Runs the test modules that the change affects
 about.test-nightly=Tests the {branch} branch each night and records a red result with its owner.
 changes.integrate={branch} branch
 changes.promote=main branch
-changes.default=no branch
 """,
 }
 
@@ -148,7 +147,7 @@ def pin_ledger_settings(directory: Path, root: Path) -> None:
     _ = (directory / "build_admission.conf").write_text(
         ADMISSION_CONFIG_FIXTURE.read_text() + """
 # range: 0.125..64
-merge_gate_governor_gib=4
+gate_memory_limit_gib=4
 # whole: 0..50
 peak_history_share_percent=10
 # range: 0..
@@ -380,7 +379,7 @@ class MergeGateLedgerTests(MergeGateFixture):
                 self.assertEqual(self.pass_records()[-1]["kind"], "full")
 
     @gate_suites("lib", "hooks")
-    def test_merge_gate_runs_all_modules_on_a_small_change(self) -> None:
+    def test_gate_runs_all_modules_on_a_small_change(self) -> None:
         subject, _ = self.prepare_affected_subject()
         first = self.run_gate("--tests-only", "--full")
         self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
@@ -492,13 +491,7 @@ class MergeGateLedgerTests(MergeGateFixture):
                                             sorted(self.suites))
         with mock.patch.dict(os.environ, self.environment):
             with mock.patch.dict(os.environ, {"HOME": str(self.state / "default-home")}):
-                old = Path.home() / ".local/state/merge-gate"
-                old.mkdir(parents=True)
                 _ = os.environ.pop("GATE_PASSED_DIR", None)
-                with self.assertRaises(land_runs.GateStateMoveRequired):
-                    _ = ledger.path
-                with self.assertRaises(land_runs.GateStateMoveRequired):
-                    _ = gate.push_record_path(self.checkout, "checkpoint", "fixture")
                 os.environ["GATE_PASSED_DIR"] = str(self.state / "explicit-passes")
                 self.assertEqual(ledger.path, self.state / "explicit-passes/passed-trees.jsonl")
                 self.assertEqual(gate.push_record_path(self.checkout, "checkpoint", "fixture").parent,
@@ -537,7 +530,8 @@ class MergeGateLedgerTests(MergeGateFixture):
         tip = self.commit(self.checkout, "repository without a build cache")
         _ = self.git(self.checkout, "push", "origin", "HEAD:integration")
         self.write(self.state / "red-hooks", "red")
-        with mock.patch.object(showrunners, "tell", return_value="sent to quiet") as notice:
+        with (mock.patch.object(showrunners, "tell", return_value="sent to quiet") as notice,
+              nightly_child_process(), mock.patch.object(gate, "_sweep_nightly_build_folders")):
             result = self.run_gate("--nightly")
 
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
@@ -556,7 +550,7 @@ class MergeGateLedgerTests(MergeGateFixture):
         self.assertEqual(record["tree"], tree)
         self.assertEqual(record["failed_modules"], ["hooks/test_first.py"])
         notice.assert_called_once()
-        self.assertEqual(notice.call_args.args[:2], ("quiet", f"merge-gate-nightly:{tree}"))
+        self.assertEqual(notice.call_args.args[:2], ("quiet", f"gate-nightly:{tree}"))
         message = cast(str, notice.call_args.args[2])
         self.assertIn("hooks/test_first.py", message)
         self.assertNotIn(str(checkout), message)
@@ -587,7 +581,8 @@ class MergeGateLedgerTests(MergeGateFixture):
                     return gate.GateRun((gate.GateJobResult("hooks", "test_first.py", int(red), 0, "fixture"),), 0, 0)
 
                 output = io.StringIO()
-                with mock.patch.dict(os.environ, self.environment), \
+                with mock.patch.dict(os.environ, self.environment), nightly_child_process(), \
+                        mock.patch.object(gate, "_sweep_nightly_build_folders"), \
                         mock.patch.object(gate, "run_gate_suites", side_effect=suite_run), \
                         mock.patch.object(gate, "tell_nightly_red", return_value=gate.NightlyNoticeUnreceived()) as notice, \
                         mock.patch.object(gate, "nightly_owner", return_value="quiet"), redirect_stdout(output):
@@ -627,7 +622,8 @@ class MergeGateLedgerTests(MergeGateFixture):
             self.assertTrue((repo / ".git").is_file())
             return gate.GateRun((gate.GateJobResult("hooks", "test_first.py", 0, 0, "fixture"),), 0, 0)
 
-        with (mock.patch.dict(os.environ, self.environment),
+        with (mock.patch.dict(os.environ, self.environment), nightly_child_process(),
+              mock.patch.object(gate, "_sweep_nightly_build_folders"),
               mock.patch.object(change_review, "production_doc", side_effect=change_review.ChangeReviewError("none")),
               mock.patch.object(showrunners, "timer_docs", return_value={}),
               mock.patch.object(gate, "run_suites", side_effect=suite_run),
@@ -662,7 +658,7 @@ class MergeGateLedgerTests(MergeGateFixture):
         send.assert_called_once()
         arguments = send.call_args
         assert arguments is not None
-        self.assertEqual(arguments.args[:2], ("quiet", "merge-gate-nightly:fixture-tree"))
+        self.assertEqual(arguments.args[:2], ("quiet", "gate-nightly:fixture-tree"))
         self.assertIn("hooks/test_first.py", cast(str, arguments.args[2]))
         self.assertIn("could not tell quiet: offline", output.getvalue())
 

@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 from contextlib import ExitStack, redirect_stderr
+import errno
 from io import StringIO
 import os
 from pathlib import Path
 import signal
 import subprocess
 import sys
+import threading
 from tempfile import TemporaryDirectory
 from typing import cast, override
 import unittest
@@ -151,8 +153,10 @@ class ProcessStopTests(unittest.TestCase):
             gone = subprocess.CompletedProcess[str]([], 1,
                 "LoadState=not-found\nActiveState=inactive\nControlGroup=\nJob=0\n", "")
             collected = False
+            collect_on_stop = False
 
             def systemctl(arguments: list[str], **_options: object) -> subprocess.CompletedProcess[str]:
+                nonlocal collected
                 self.assertEqual(arguments[:2], ["systemctl", "--user"])
                 self.assertEqual(arguments[-1], unit)
                 self.assertIs(file_lock.probe_existing_exclusive(process_stop.gate_controller_lock(root)),
@@ -161,6 +165,8 @@ class ProcessStopTests(unittest.TestCase):
                 operations.append(operation)
                 if operation == "stop":
                     self.assertEqual(arguments, ["systemctl", "--user", "stop", unit])
+                    if collect_on_stop:
+                        collected = True
                     return subprocess.CompletedProcess(arguments, 0, "", "")
                 return gone if collected else active
 
@@ -170,6 +176,24 @@ class ProcessStopTests(unittest.TestCase):
                   patch.object(process_stop, "CGROUP_ROOT", cgroups),
                   patch("scripts.lib.process_stop._cgroup_path", return_value=Path(relative) / "step.scope"),
                   patch.object(subprocess, "run", side_effect=systemctl)):
+                registry = root / "claude-gate-controllers" / run_slice.name
+                registry.mkdir(parents=True)
+                folder = root / "gate"
+                link = registry / "fixture.controller"
+                for folder_present in (False, True):
+                    with self.subTest(folder_present=folder_present), redirect_stderr(StringIO()) as errors:
+                        if folder_present:
+                            folder.mkdir()
+                        link.symlink_to(folder / link.name)
+                        try:
+                            self.assertIs(process_stop.slice_has_ended(identity), not folder_present)
+                            self.assertEqual(list(registry.iterdir()), [link] if folder_present else [])
+                            if not folder_present:
+                                self.assertEqual(len(errors.getvalue().splitlines()), 1)
+                                self.assertIn(str(link), errors.getvalue())
+                                self.assertIn(str(folder), errors.getvalue())
+                        finally:
+                            link.unlink(missing_ok=True)
                 controller = process_stop.GateController.register(unit, 10, root)
                 self.assertEqual(list(process_stop.GateController.pending_in(root)), [controller])
                 worker = {process_stop.GATE_CONTROLLER_ENV: str(controller.record)}
@@ -199,7 +223,188 @@ class ProcessStopTests(unittest.TestCase):
                     process_stop.record_gate_controller_cleanup()
                 process_stop.stop_slice(identity, 0, 0)
                 self.assertTrue(process_stop.slice_has_ended(identity))
-            self.assertEqual(operations, ["show", "stop", "show", "show", "show"])
+                self.assertEqual(operations, ["show", "stop", "show", "show", "show"])
+
+                with self.subTest(target_folder="permission denied"):
+                    operations.clear()
+                    collected = False
+                    collect_on_stop = True
+                    denied = process_stop.GateController.register(unit, 10, folder)
+                    readable = process_stop.GateController.register(unit, 10, root)
+                    with patch.dict(os.environ, {process_stop.GATE_CONTROLLER_ENV: str(readable.record)}):
+                        self.assertTrue(process_stop.start_gate_controller())
+                        process_stop.record_gate_controller_cleanup()
+                    original_stat = os.stat
+                    denied_paths = (str(denied.folder), str(denied.record))
+
+                    def stat_with_denied_controller(
+                        path: int | str | bytes | os.PathLike[str] | os.PathLike[bytes], *,
+                        dir_fd: int | None = None, follow_symlinks: bool = True,
+                    ) -> os.stat_result:
+                        if not isinstance(path, int) and os.fsdecode(path) in denied_paths:
+                            raise PermissionError(errno.EACCES, "the fixture denies controller access", path)
+                        return original_stat(path, dir_fd=dir_fd, follow_symlinks=follow_symlinks)
+
+                    with patch.object(os, "stat", new=stat_with_denied_controller):
+                        with self.assertRaisesRegex(
+                            process_stop.GateControllerStopFailed, "the fixture denies controller access",
+                        ) as raised:
+                            process_stop.stop_gate_controllers(identity)
+                        self.assertFalse(process_stop.slice_has_ended(identity))
+                    self.assertIn(str(denied.folder), str(raised.exception))
+                    self.assertEqual(operations, ["show", "stop", "show"])
+                    self.assertCountEqual(registry.glob("*.controller"),
+                                          [registry / controller.record.name, registry / denied.record.name])
+
+
+CONTROLLER_UNIT = "cloud-gate-" + "c" * 32
+
+
+def open_null(_pid: int) -> int:
+    return os.open(os.devnull, os.O_RDONLY)
+
+
+@unittest.skipUnless(process_stop.supported(), "pidfd stop needs Linux")
+class SliceStopWaitTests(unittest.TestCase):
+    """A slice process that stops an AWS gate controller after TERM gets that controller's stop limit."""
+
+    root: Path  # pyright: ignore[reportUninitializedInstanceVariable]
+    run_slice: Path  # pyright: ignore[reportUninitializedInstanceVariable]
+    identity: process_stop.RunSliceIdentity  # pyright: ignore[reportUninitializedInstanceVariable]
+
+    @override
+    def setUp(self) -> None:
+        self.root = Path(self.enterContext(TemporaryDirectory()))
+        cgroups = self.root / "cgroup"
+        self.run_slice = cgroups / "builds.slice/builds-detached.slice/builds-detached-fixture.slice"
+        self.run_slice.mkdir(parents=True)
+        relative = "/" + str(self.run_slice.relative_to(cgroups))
+        _ = (self.run_slice / "cgroup.procs").write_text(f"{LEADER.pid}\n")
+        _ = (self.run_slice / "cgroup.events").write_text("populated 1\n")
+        _ = (self.run_slice / "cgroup.kill").write_text("")
+        fixture = StopFixture(self.root)
+        _ = (fixture.proc / str(LEADER.pid) / "cgroup").write_text(f"0::{relative}\n")
+        stat = self.run_slice.stat()
+        self.identity = {"path": relative, "unit": self.run_slice.name, "device": stat.st_dev, "inode": stat.st_ino}
+        self.enterContext(patch.dict(os.environ, {"XDG_RUNTIME_DIR": str(self.root)}))
+        _ = self.enterContext(patch.object(process_stop, "CGROUP_ROOT", cgroups))
+        _ = self.enterContext(patch.object(process_stop, "PROC", fixture.proc))
+        _ = self.enterContext(patch.object(os, "pidfd_open", side_effect=open_null))
+        _ = self.enterContext(patch.object(signal, "pidfd_send_signal"))
+
+    def register_controller(self, timeout: float) -> None:
+        folder = self.root / "gate"
+        folder.mkdir()
+        record = folder / "fixture.controller"
+        _ = record.write_text(f'{{"unit": "{CONTROLLER_UNIT}", "timeout": {timeout}, "folder": "{folder}", '
+                              + f'"slice": "{self.run_slice.name}"}}')
+        registry = self.root / "claude-gate-controllers" / self.run_slice.name
+        registry.mkdir(parents=True)
+        (registry / record.name).symlink_to(record)
+
+    def stop(self, *, ends_after_term: bool, grace: float) -> tuple[list[float], str]:
+        """Stop the slice; the process ends at the first wait after TERM, or only after KILL."""
+        waits: list[float] = []
+
+        def wait(_descriptor: int, seconds: float) -> None:
+            waits.append(seconds)
+            if ends_after_term or (self.run_slice / "cgroup.kill").read_text():
+                _ = (self.run_slice / "cgroup.events").write_text("populated 0\n")
+
+        errors = StringIO()
+        with patch("scripts.lib.process_stop._wait_slice_event", side_effect=wait), redirect_stderr(errors):
+            process_stop._stop_slice_processes(self.identity, grace, 5)  # pyright: ignore[reportPrivateUsage]
+        return waits, errors.getvalue()
+
+    def test_a_slice_with_a_gate_controller_ends_by_term_within_the_controller_stop_limit(self) -> None:
+        self.register_controller(180)
+        waits, output = self.stop(ends_after_term=True, grace=2)
+        self.assertEqual(len(waits), 1)
+        self.assertGreater(waits[0], 181)
+        self.assertLessEqual(waits[0], 182)
+        self.assertEqual((self.run_slice / "cgroup.kill").read_text(), "")
+        self.assertEqual(output, f"{self.run_slice.name}: waiting up to 182 s for the AWS gate controller stop "
+                         + "before KILL\n")
+
+    def test_a_process_that_ignores_term_still_gets_the_slice_kill(self) -> None:
+        self.register_controller(0.01)
+        waits, _ = self.stop(ends_after_term=False, grace=0)
+        self.assertEqual((self.run_slice / "cgroup.kill").read_text(), "1\n")
+        self.assertGreater(waits[-1], 4)
+
+    def test_a_slice_with_no_gate_controller_keeps_the_term_grace(self) -> None:
+        waits, output = self.stop(ends_after_term=True, grace=2)
+        self.assertEqual(len(waits), 1)
+        self.assertLessEqual(waits[0], 2)
+        self.assertGreater(waits[0], 1)
+        self.assertEqual(output, "")
+
+
+class GateControllerLockTests(unittest.TestCase):
+    def controller(self, timeout: float) -> process_stop.GateController:
+        folder = Path(self.enterContext(TemporaryDirectory()))
+        return process_stop.GateController(CONTROLLER_UNIT, timeout, folder / "gone.controller", folder)
+
+    def test_a_slice_stop_waits_for_a_submission_that_stops_its_own_unit(self) -> None:
+        controller = self.controller(5)
+        holder = file_lock.take_exclusive(process_stop.gate_controller_lock(controller.folder))
+        assert holder is not file_lock.LockResult.BUSY
+        with self.assertRaisesRegex(process_stop.GateControllerBusy, "the controller submission is busy"):
+            controller.stop()
+        release = threading.Timer(0.2, holder.release)
+        release.start()
+        try:
+            controller.stop(wait_for_submission=True)
+        finally:
+            release.join()
+
+    def test_a_submission_held_past_the_controller_stop_limit_is_busy(self) -> None:
+        controller = self.controller(0.1)
+        holder = file_lock.take_exclusive(process_stop.gate_controller_lock(controller.folder))
+        assert holder is not file_lock.LockResult.BUSY
+        try:
+            with self.assertRaisesRegex(process_stop.GateControllerBusy, "the controller submission is busy"):
+                controller.stop(wait_for_submission=True)
+        finally:
+            holder.close()
+
+    def test_a_record_its_holder_removed_after_the_listing_has_ended(self) -> None:
+        root = Path(self.enterContext(TemporaryDirectory()))
+        slice_name = "builds-detached-fixture.slice"
+        registry = root / "claude-gate-controllers" / slice_name
+        registry.mkdir(parents=True)
+        removed = registry / "removed.controller"
+        dangling = registry / "dangling.controller"
+        dangling.symlink_to(root / "missing.controller")
+        identity: process_stop.RunSliceIdentity = {"path": "/fixture", "unit": slice_name, "device": 0, "inode": 0}
+        with (patch.dict(os.environ, {"XDG_RUNTIME_DIR": str(root)}),
+              patch("scripts.lib.process_stop._gate_controller_records", return_value=[removed])):
+            process_stop.stop_gate_controllers(identity)
+        with (patch.dict(os.environ, {"XDG_RUNTIME_DIR": str(root)}),
+              patch("scripts.lib.process_stop._gate_controller_records", return_value=[dangling]),
+              self.assertRaisesRegex(process_stop.GateControllerStopFailed, "missing.controller")):
+            process_stop.stop_gate_controllers(identity)
+        dangling.unlink()
+
+        folder = root / "gate"
+        folder.mkdir()
+        target = folder / "gone.controller"
+        target.touch()
+        link = registry / target.name
+        link.symlink_to(target)
+        read = process_stop.GateController.read
+
+        def read_after_removal(record: Path) -> process_stop.GateController:
+            target.unlink()
+            folder.rmdir()
+            return read(record)
+
+        with (self.subTest(folder_removed_after_listing=True),
+              patch.dict(os.environ, {"XDG_RUNTIME_DIR": str(root)}),
+              patch.object(process_stop.GateController, "read", side_effect=read_after_removal),
+              redirect_stderr(StringIO())):
+            process_stop.stop_gate_controllers(identity)
+            self.assertEqual(list(registry.iterdir()), [])
 
 
 @unittest.skipUnless(sys.platform == "linux", "run slices need Linux")

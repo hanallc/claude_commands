@@ -1,6 +1,8 @@
 """Test Claude launcher validation and artifact placement."""
 from __future__ import annotations
 
+from scripts.lib.process_supervisor import launch as launch_process
+
 from collections.abc import Callable, Generator
 import json
 import os
@@ -8,7 +10,7 @@ import select
 import shlex
 import signal
 import socket
-from contextlib import ExitStack, contextmanager, suppress
+from contextlib import ExitStack, contextmanager
 import subprocess
 import sys
 from pathlib import Path
@@ -93,8 +95,8 @@ def stop_assignment(command: list[str], environment: dict[str, str], number: int
         listener.bind(address)
         listener.listen()
         listener.settimeout(TEST_HANG_GUARD_SECS)
-        with subprocess.Popen(command[3:], env={**environment, "TEST_STOP_SOCKET": address},
-                start_new_session=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as launcher:
+        with launch_process(command[3:], env={**environment, "TEST_STOP_SOCKET": address},
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as launcher:
             try:
                 with ExitStack() as connections:
                     peers: list[socket.socket] = []
@@ -121,10 +123,9 @@ def stop_assignment(command: list[str], environment: dict[str, str], number: int
                     if private_worker:
                         pid = int((Path(environment["STUB_CLAUDE_ROOT"]) / "private-worker-pid").read_text())
                         assert isinstance(process_start.process_start(pid), (process_start.Gone, process_start.Zombie))
-                return subprocess.CompletedProcess(command, launcher.returncode, output, errors), child
+                return subprocess.CompletedProcess(command, launcher.wait(), output, errors), child
             finally:
-                with suppress(ProcessLookupError):
-                    process_group.send_process_group(launcher.pid, signal.SIGKILL)
+                launcher.send_group_signal(signal.SIGKILL)
                 _ = launcher.communicate(timeout=TEST_HANG_GUARD_SECS)
 
 
@@ -270,13 +271,16 @@ exec python3 -c ''' + shlex.quote(GROUP_STOP_READY) + "\n")
         self.assertNotIn("agent_bg.sh", processes[parent_pid][1])
 
     @process_boundary
-    def test_implementation_reads_one_registry_snapshot_across_its_child_processes(self) -> None:
+    def test_implementation_and_accounts_gate_each_read_the_registry_once(self) -> None:
         session = self.start_phase("registry-snapshot")
         environment = self.environment()
         probe = RegistryReadProbe(self.root, (Path(environment["CONF_DIR"]) / "models.conf"))
         result = self.run_assignment(self.assign_command(session), probe.environment(environment))
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(len(probe.reads()), 1, probe.reads())
+        reads = probe.reads()
+        readers = [reading.split(" ", 1) for reading in reads]
+        self.assertCountEqual([Path(script).name for _, script in readers], ["assign.py", "accounts.py"], reads)
+        self.assertEqual(len({pid for pid, _ in readers}), 2, reads)
 
     def test_a_dispatch_names_its_director_in_the_run_folder(self) -> None:
         # Staff records the director for each worker.

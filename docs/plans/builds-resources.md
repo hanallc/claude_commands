@@ -36,7 +36,7 @@ Own what a build may use and when it starts: memory admission and the memory que
   Run it from `~/.claude` main after a merge of `origin/builds`.
   Check `build_hold.py status` first.
   Run no tests during a natedev build hold that this unit does not hold.
-- **Lint:** `basedpyright --pythonpath ~/.local/state/merge-gate/typecheck-venv/bin/python <files>` from the worktree root. `<files>` is what the acceptance gate names; with no list, `scripts/lint scripts/hooks scripts/build_hold scripts/production` plus the directory of every other changed module. The interpreter is the merge gate's type-check venv (`merge_gate.py` `typecheck_python()` :629, pinned pillow and fake-bpy-module), so `bpy` and `PIL` resolve; a bare `basedpyright` reports false import errors. If the venv is absent, a merge gate run builds it. Every `basedpyright` line in an acceptance gate below means this form. Pass is its `0 errors, 0 warnings, 0 notes` line (exit status says nothing). `bash -n scripts/lint/memory_gate.sh`.
+- **Lint:** Run `basedpyright --pythonpath ~/.local/state/gate/typecheck-venv/bin/python <files>` from the worktree root. Use the files that the acceptance gate names. If it gives no list, use `scripts/lint scripts/hooks scripts/build_hold scripts/production` and the directories of all other changed modules. `typecheck_python()` in `scripts/production/gate.py:1291` creates the virtual environment if it is absent. The pinned `fake-bpy-module` package supplies the `bpy` imports. Use this form for every `basedpyright` check below. The output must show `0 errors, 0 warnings, 0 notes`. Run `bash -n scripts/lint/memory_gate.sh`.
 - **Invariants:**
   - Admission and hold check errors stop the step; only an explicit admission answer starts it (`docs/as-built/build-memory-admission.md` → Invariants).
   - Outside a test the tripwire does nothing: it acts only when `BUILDLOG_LIVE_MEMORY_TRIPWIRE` is set, and no installed caller sets it. A live session's gate behaves as before, byte for byte in its output.
@@ -616,7 +616,7 @@ The phase stopped at Spec 2. The builds showrunner ruled the `ANON_SHARE` share 
 
 **Binds later work:** a new head result joins `HeadRelease` or `HeadAfterEnd`, and release-line text goes only in `queue_evidence.release_text` (The memory queue starts steps in queue order and records when a step became first; Replay a looser head rule, and adopt it only on the replay). `HeadStartsAt` is per snapshot and not saved; build-why and `/build:queue`'s head explanation show it from the same `QueueRead`.
 
-**Gotchas:** the type check that counts is the merge gate's form, `basedpyright --pythonpath ~/.local/state/merge-gate/typecheck-venv/bin/python`; a bare run reports bpy and PIL errors. The merge gate's type job can go above its 4.000 GiB sampled cap; it passes when it runs alone.
+**Gotchas:** Run `basedpyright --pythonpath ~/.local/state/gate/typecheck-venv/bin/python` to resolve the `bpy` imports. The gate's type check can exceed its 4.000 GiB memory cap. It passes when it runs alone.
 
 ### Phase 26 — The memory queue starts steps in queue order, and the user's bump puts one unit first  · status: done
 
@@ -2432,7 +2432,7 @@ Each Mac run without `--target-dir` trims the mirror target to `mac_budget_gib.<
 - `scripts/build_queue/memory_feed.py`, `scripts/build_queue/test_memory_feed.py` — `test_swapped_demand_stays_right_of_the_cap_when_reserved_fills_free_memory`.
 - `scripts/build_queue/memory_live.html`.
 
-**Gotchas:** with a shortfall, the reserved block is shorter than the reserved amount; the legend and the walk chart show the full amount ("25.9 of 14.2 GiB taken").
+**Gotchas:** with a shortfall, the reserved block is shorter than the reserved amount; the legend and the taken bar show the full amount (25.9 taken over a 14.2 GiB cap).
 
 ### Phase 124 — The Builds page memory bar names every GiB  · status: done
 

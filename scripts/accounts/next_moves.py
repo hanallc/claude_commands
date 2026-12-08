@@ -12,7 +12,7 @@ import tempfile
 from collections.abc import Generator
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass, replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from enum import StrEnum
 from importlib import import_module
 from pathlib import Path
@@ -20,7 +20,7 @@ from typing import Literal, Protocol, cast
 from uuid import uuid4
 
 from scripts.accounts import role_map
-from scripts.lib import conf
+from scripts.lib import conf, user_zone
 from scripts.lib.conf import UseConfiguredValue
 from scripts.whoami import run_out
 
@@ -203,6 +203,25 @@ def _check_move_input(percent: float, added_at: datetime) -> None:
         raise NextMoveError("next: added_at needs a zone")
 
 
+@dataclass(frozen=True)
+class TargetReset:
+    """Move the group when the target's weekly quota resets."""
+
+    at: datetime
+
+    def __post_init__(self) -> None:
+        if self.at.utcoffset() is None:
+            raise NextMoveError("next: the reset time needs a zone")
+
+
+@dataclass(frozen=True)
+class NoTargetReset:
+    """The entry moves when the source reaches its percent."""
+
+
+NO_TARGET_RESET = NoTargetReset()
+
+
 @dataclass(frozen=True, init=False)
 class ClaudeGroupMove:
     id: str
@@ -213,10 +232,12 @@ class ClaudeGroupMove:
     added_at: datetime
     fallback_targets: tuple[str, ...]
     measure: QuotaMeasure
+    at_reset: TargetReset | NoTargetReset
 
     def __init__(self, id: str, group: role_map.ClaudeGroup, at_percent: float,
                  hold_mode: HoldMode | float, to: str, added_at: datetime,
-                 fallback_targets: tuple[str, ...] = (), *, measure: QuotaMeasure = QuotaMeasure.ALL_MODELS) -> None:
+                 fallback_targets: tuple[str, ...] = (), *, measure: QuotaMeasure = QuotaMeasure.ALL_MODELS,
+                 at_reset: TargetReset | NoTargetReset = NO_TARGET_RESET) -> None:
         object.__setattr__(self, "id", id)
         object.__setattr__(self, "group", group)
         object.__setattr__(self, "at_percent", at_percent)
@@ -225,6 +246,7 @@ class ClaudeGroupMove:
         object.__setattr__(self, "added_at", added_at)
         object.__setattr__(self, "fallback_targets", fallback_targets)
         object.__setattr__(self, "measure", measure)
+        object.__setattr__(self, "at_reset", at_reset)
         self.__post_init__()
 
     @property
@@ -239,6 +261,11 @@ class ClaudeGroupMove:
         _check_move_input(self.at_percent, self.added_at)
         if any(not re.fullmatch(r"claude[1-9][0-9]*", target) for target in (self.to, *self.fallback_targets)):
             raise NextMoveError("next: target must be a numbered Claude account")
+        # A reset entry moves when the target has any quota left after its reset.
+        if isinstance(self.at_reset, TargetReset) and (
+                self.at_percent != 0 or self.measure is not QuotaMeasure.ALL_MODELS
+                or self.hold_mode != FixedHold(0) or self.fallback_targets):
+            raise NextMoveError("next: a reset entry takes no percent, measure, hold or else target")
 
 
 @dataclass(frozen=True)
@@ -292,6 +319,14 @@ NextMove = ClaudeGroupMove | WorkersMove
 NextMoveGroup = role_map.Role
 
 
+def has_same_family_move(entries: tuple[NextMove, ...], group: NextMoveGroup,
+                         family: Literal["claude", "codex"]) -> bool:
+    """Check the first scheduled move without treating a family change as recovery."""
+    head = next((entry for entry in entries if entry.group == group), None)
+    return (isinstance(head, ClaudeGroupMove) if family == "claude"
+            else isinstance(head, WorkersMove) and isinstance(head.to, CodexWorkersTarget))
+
+
 def target_label(entry: NextMove) -> str:
     if isinstance(entry, ClaudeGroupMove):
         return entry.to
@@ -309,6 +344,8 @@ def encode_next_moves(entries: tuple[NextMove, ...]) -> str:
                             **(encode_hold_mode(entry.hold_mode) | {"measure": entry.measure.value}
                                if isinstance(entry, ClaudeGroupMove) else {}),
                             **({"else": entry.fallback_targets} if isinstance(entry, ClaudeGroupMove) and entry.fallback_targets else {}),
+                            **({"at_reset": entry.at_reset.at.isoformat()}
+                               if isinstance(entry, ClaudeGroupMove) and isinstance(entry.at_reset, TargetReset) else {}),
                             to=target_label(entry), added_at=entry.added_at.isoformat()) for entry in entries])
 
 
@@ -355,7 +392,12 @@ def _decode_next_moves(text: str) -> DecodedNextMoves:
             fallback_targets = tuple(cast(list[str], fallbacks))
             entry: NextMove
             measure = parse_quota_measure(fields.get("measure", QuotaMeasure.ALL_MODELS.value))
+            reset = fields.get("at_reset")
+            if reset is not None and not isinstance(reset, str):
+                raise NextMoveError("next: at_reset must be a time")
             if group == "workers":
+                if reset is not None:
+                    raise NextMoveError("next: workers entries cannot move at a reset")
                 if measure is QuotaMeasure.FABLE:
                     raise NextMoveError("next: workers entries cannot use a Fable measure")
                 if fallback_targets:
@@ -369,7 +411,8 @@ def _decode_next_moves(text: str) -> DecodedNextMoves:
             else:
                 entry = ClaudeGroupMove(name, group, float(percent),
                                         HalfPointHold() if mode == "half-point" else FixedHold(float(hold)),
-                                        target, datetime.fromisoformat(added), fallback_targets, measure=measure)
+                                        target, datetime.fromisoformat(added), fallback_targets, measure=measure,
+                                        at_reset=NO_TARGET_RESET if reset is None else TargetReset(datetime.fromisoformat(reset)))
             if entry.id in ids:
                 raise NextMoveError("next: duplicate entry id")
             ids.add(entry.id)
@@ -506,9 +549,11 @@ def console_next_move_percent() -> float:
 
 
 def set_first_next_move(group: role_map.ClaudeGroup, at_percent: float, to: str, *,
-                        measure: QuotaMeasure = QuotaMeasure.ALL_MODELS) -> NextMove:
-    """Set the target, threshold, and measure of the group's first entry."""
-    entry = ClaudeGroupMove(uuid4().hex, group, at_percent, 0, to, datetime.now(timezone.utc), measure=measure)
+                        measure: QuotaMeasure = QuotaMeasure.ALL_MODELS,
+                        at_reset: TargetReset | NoTargetReset = NO_TARGET_RESET) -> NextMove:
+    """Set the target and the trigger of the group's first entry."""
+    entry = ClaudeGroupMove(uuid4().hex, group, at_percent, 0, to, datetime.now(timezone.utc), measure=measure,
+                            at_reset=at_reset)
     if not role_map.is_role_map_host():
         try:
             return _write_remote_next_move(entry, "--replace-first")
@@ -522,9 +567,13 @@ def set_first_next_move(group: role_map.ClaudeGroup, at_percent: float, to: str,
             entries = list(read_next_moves())
             for index, saved in enumerate(entries):
                 if isinstance(saved, ClaudeGroupMove) and saved.group == group:
-                    if (saved.to, saved.at_percent, saved.measure) == (to, at_percent, measure):
+                    if (saved.to, saved.at_percent, saved.measure, saved.at_reset) == (to, at_percent, measure, at_reset):
                         return saved
-                    entry = replace(saved, id=entry.id, to=to, at_percent=at_percent, measure=measure)
+                    # A reset entry has no hold or else target.
+                    at_target_reset = isinstance(at_reset, TargetReset)
+                    entry = replace(saved, id=entry.id, to=to, at_percent=at_percent, measure=measure, at_reset=at_reset,
+                                    hold_mode=FixedHold(0) if at_target_reset else saved.hold_mode,
+                                    fallback_targets=() if at_target_reset else saved.fallback_targets)
                     entries[index] = entry
                     edit.commit_rule_replacement(tuple(entries), saved.id)
                     return entry
@@ -591,6 +640,21 @@ def format_next_move_threshold(percent: float, measure: QuotaMeasure) -> str:
     return f"{format_next_move_percent(percent)}%{suffix}"
 
 
+RESET_TIME_FORMAT = "%a %m-%d %H:%M %Z"
+
+
+def reset_minute(at: datetime) -> datetime:
+    """Round a weekly reset time to the nearest minute, so each place shows the same time for one reset."""
+    return (at + timedelta(seconds=30)).replace(second=0, microsecond=0)
+
+
+def format_next_move_trigger(entry: ClaudeGroupMove) -> str:
+    """Name the condition that makes the entry due."""
+    if isinstance(entry.at_reset, TargetReset):
+        return f"{entry.to} reset {reset_minute(entry.at_reset.at).astimezone(user_zone.user_zone()):{RESET_TIME_FORMAT}}"
+    return format_next_move_threshold(entry.at_percent, entry.measure)
+
+
 def render_time() -> datetime:
     return datetime.now(timezone.utc)
 
@@ -624,7 +688,8 @@ def _render_next_move(entry: NextMove, position: GroupPosition,
                         else f"≈{duration.minutes:g} min")
             hold = f", hold half a point ({estimate})"
     fallback = "".join(f", else {target}" for target in entry.fallback_targets) if isinstance(entry, ClaudeGroupMove) else ""
-    threshold = format_next_move_threshold(entry.at_percent, entry.measure if isinstance(entry, ClaudeGroupMove) else QuotaMeasure.ALL_MODELS)
+    threshold = (format_next_move_trigger(entry) if isinstance(entry, ClaudeGroupMove)
+                 else format_next_move_threshold(entry.at_percent, QuotaMeasure.ALL_MODELS))
     return f"{entry.group} {position.value}: at {threshold} → {target_label(entry)}{fallback}{hold}"
 
 

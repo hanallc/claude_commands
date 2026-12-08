@@ -60,12 +60,11 @@ import os
 import sys
 import time
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, NamedTuple, NotRequired, TypedDict, cast
 
-from scripts.build_queue import execution_identity
 from scripts.lib.test_phase import (
     CallRecord,
     NoCallRecord,
@@ -81,7 +80,7 @@ from scripts.lib.test_phase import (
     UnreadableTestPhaseRecord as UnreadableTestPhaseRecord,
 )
 
-from scripts.buildlog import cgroup_capture, parse, store, step_context
+from scripts.buildlog import cgroup_capture, store
 from scripts.buildlog.repository import (
     GIT_TIMEOUT_S as GIT_TIMEOUT_S,
     MANIFEST_IDENTITY_PREFIX,
@@ -91,9 +90,8 @@ from scripts.buildlog.repository import (
 )
 
 
-from scripts.lib.cargo_output import CargoOutputRoots, CargoOutputUnavailable
 if TYPE_CHECKING:
-    from scripts.aws_target import hana_result
+    from scripts.buildlog import parse, step_context
 
 
 __all__ = ["_target_hosts"]
@@ -109,11 +107,15 @@ CPU_SIDECAR, IO_SIDECAR = ".cpu.stat", ".io.stat"
 
 def git_directory(argv: list[str], cwd: str) -> str:
     """Keep the directory helper available to memory admission callers."""
+    from scripts.buildlog import step_context
+
     return step_context.git_directory(argv, cwd)
 
 
 def transcript_target_folder(metadata: Mapping[str, object], parameters: Mapping[str, object]) -> step_context.StepTargetFolder:
     """Use saved build facts without the collector's current Cargo settings."""
+    from scripts.buildlog import step_context
+
     target = metadata.get("target_directory")
     if isinstance(target, str) and Path(target).is_absolute():
         return step_context.CargoTargetFolder(Path(target))
@@ -526,6 +528,8 @@ def new_id(host: str, epoch: float) -> str:
 
 
 def rustc_version(argv: list[str], cwd: str) -> str | None:
+    from scripts.buildlog import parse
+
     words = ["rustc"]
     chosen = parse.toolchain(argv)
     if chosen:
@@ -703,6 +707,8 @@ def completed_test_phase_charge(reservation_id: str) -> TestPhaseChargeUse | NoT
 
 def test_phase_context(sampling_context: str, argv: list[str]) -> dict[str, object]:
     """Copy admission's selection, using the argv that actually runs for its width."""
+    from scripts.buildlog import parse
+
     loaded = cast(object, json.loads(sampling_context))
     if not isinstance(loaded, dict):
         raise ValueError("test-phase sampling context is not an object")
@@ -933,103 +939,10 @@ def finish_pending_step(path: Path) -> PublishedStep:
     return _finish_step(path, pending, _resume_step_line)
 
 
-@dataclass(frozen=True)
-class HanaStepContext:
-    """The caller supplies record metadata without replacing the execution host."""
-    target: str
-    step: str
-    repo_identity: str
-    cwd: str
-    target_dir: str
-    environment: Mapping[str, str] = field(default_factory=dict[str, str])
-
-
-def placement_step_fields() -> dict[str, object]:
-    """Read the link passed by the assigned offload or fallback adapter."""
-    encoded = os.environ.get('BUILDLOG_HANA_ATTEMPT')
-    if not encoded:
-        assignment_path = os.environ.get('BUILDLOG_PLACEMENT_FILE')
-        return fallback_step_fields(Path(assignment_path)) if assignment_path else {}
-    from scripts.aws_target import hana_result
-
-    key = hana_result.decode_attempt_key(cast(object, json.loads(encoded)))
-    link = hana_result.LogicalStepLink(os.environ['BUILDLOG_CALL_ID'], key.episode)
-    return {**hana_result.linked_step_fields(key, link, os.environ['BUILDLOG_ATTEMPT_ROLE'],
-                                           os.environ['BUILDLOG_IS_FINAL_RESULT'] == '1'),
-            'source_key': os.environ['BUILDLOG_SOURCE_KEY']}
-
-
-def save_hana_fallback_link(assignment_path: Path, key: hana_result.HanaAttemptKey,
-                            link: hana_result.LogicalStepLink) -> None:
-    """Pass result metadata from the remote child to the later local recorder."""
-    from scripts.lib.atomic_file import write_text_atomic
-    from scripts.aws_target import hana_result
-
-    write_text_atomic(Path(str(assignment_path) + '.hana-link'), json.dumps({'version': 1,
-        'key': hana_result.encode_attempt_key(key), 'link': {'call_id': link.call_id, 'episode': link.episode}}))
-
-
-def fallback_step_fields(assignment_path: Path) -> dict[str, object]:
-    """Link a local grant without claiming that it ran on the Hana boot."""
-    try:
-        content = Path(str(assignment_path) + '.hana-link').read_text()
-    except FileNotFoundError:
-        return {}
-    from scripts.aws_target import hana_result
-    from scripts.build_queue import admission_protocol as wire, admission_wire
-
-    row = hana_result.object_fields(cast(object, json.loads(content)))
-    if type(row.get('version')) is not int or row['version'] != 1:
-        raise ValueError('Unsupported Hana fallback link version')
-    remote_key = hana_result.decode_attempt_key(row['key'])
-    fields = hana_result.object_fields(row['link'])
-    link = hana_result.LogicalStepLink(hana_result.string_field(fields, 'call_id'), hana_result.string_field(fields, 'episode'))
-    reply = admission_wire.read_assignment(assignment_path)
-    if (not isinstance(reply, wire.LocalPlacementGranted) or reply.assignment.episode != link.episode
-            or remote_key.episode != link.episode
-            or link.call_id != os.environ.get('BUILDLOG_CALL_ID')):
-        return {}
-    assignment = reply.assignment
-    return {'step_link': json.dumps([link.call_id, link.episode], separators=(',', ':')),
-            'placement_episode': assignment.episode, 'placement_attempt': assignment.attempt,
-            'attempt_role': 'fallback', 'is_final_result': True,
-            **({'source_key': assignment.source_key.key} if isinstance(assignment.source_key, execution_identity.SourceKeyKnown) else {})}
-
-
-def _publish_hana_step(row: dict[str, object], output: bytes) -> PublishedStep:
-    """Retain one deterministic row through recorder failure and replay."""
-    root = store.root()
-    root.mkdir(parents=True, exist_ok=True)
-    path = pending_steps_root() / f"{row['id']}.json"
-    with (root / LAUNCH_LOCK_NAME).open('a+b') as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        if path.exists():
-            return finish_pending_step(path)
-        if path.with_suffix('.done').exists():
-            return PublishedStep(False)
-        if output:
-            started = datetime.fromisoformat(str(row['started_at'])).timestamp()
-            row['log'] = keep_log(output, str(row['host']), started, str(row['id']))
-        pending = PendingStep(str(row['id']), row, NoHeldLog(), NoPeakFile(),
-                              store.read_last_whole_row_end(_step_month_file(row)))
-        return _finish_step(_save_pending_step(pending), pending, _resume_step_line)
-
-
-def _hana_step_row(key: hana_result.HanaAttemptKey, link: hana_result.LogicalStepLink,
-                   context: HanaStepContext, host: str, started: float, finished: float,
-                   status: int, final: bool) -> dict[str, object]:
-    from scripts.aws_target import hana_result
-
-    return {'kind': 'step', 'v': RECORD_VERSION, 'id': hana_result.attempt_record_id(key),
-            'host': host, 'target': context.target, 'step': context.step,
-            'repo_identity': context.repo_identity, 'cwd': context.cwd, 'target_dir': context.target_dir,
-            'started_at': store.utc_iso(started), 'ended_at': store.utc_iso(finished),
-            'duration_s': finished - started, 'status': status, 'caller': 'verify-linux',
-            'call_id': link.call_id, **hana_result.linked_step_fields(key, link, 'remote', final)}
-
-
 def captured_log_facts(step: str, source: str, argv: Sequence[str], environment: Mapping[str, str],
                        *streams: bytes) -> parse.LogFacts:
+    from scripts.buildlog import parse
+
     try:
         trust = step != "nextest" or parse.nextest_status_is_trusted(argv, environment)
         return parse.log_facts(step, *(stream.decode("utf-8", "replace") for stream in streams),
@@ -1037,31 +950,6 @@ def captured_log_facts(step: str, source: str, argv: Sequence[str], environment:
     except Exception:  # noqa: BLE001 -- a parser failure must preserve the step result
         store.note_error(f"parse {step} {source}")
         return parse.no_facts()
-
-
-def publish_hana_result(accepted: hana_result.AcceptedHanaResult, link: hana_result.LogicalStepLink,
-                        context: HanaStepContext) -> PublishedStep:
-    """Publish only a result accepted under the execution journal lock."""
-    from scripts.aws_target import hana_result
-
-    result = accepted.result
-    row = _hana_step_row(result.key, link, context, result.host, result.started_at, result.finished_at,
-                         result.status, True)
-    row.update({'argv': list(result.argv), 'source_key': result.source_key, 'source_commit': result.commit,
-                'sha': result.commit[:12], 'toolchain_identity': result.toolchain,
-                'duration_s': result.execution_seconds,
-                'peak_mem_bytes': result.memory.bytes if isinstance(result.memory, hana_result.MeasuredPeak) else None,
-                **captured_log_facts(context.step, str(row['id']), result.argv, context.environment,
-                                     result.stdout, result.stderr)})
-    return _publish_hana_step(row, result.stdout + result.stderr)
-
-
-def publish_hana_loss(key: hana_result.HanaAttemptKey, link: hana_result.LogicalStepLink,
-                      context: HanaStepContext, host: str, started: float, finished: float,
-                      reason: str) -> PublishedStep:
-    """Record settled remote loss separately from the queue's later fallback."""
-    row = _hana_step_row(key, link, context, host, started, finished, 75, False)
-    return _publish_hana_step(row, reason.encode())
 
 
 def scope_resources(peak: str) -> cgroup_capture.StepScopeCounters:
@@ -1084,7 +972,8 @@ def scope_resources(peak: str) -> cgroup_capture.StepScopeCounters:
 
 def step(args: list[str]) -> None:
     import hashlib
-    from scripts.buildlog import treekey
+    from scripts.buildlog import parse, step_context, treekey
+    from scripts.lib.cargo_output import CargoOutputRoots, CargoOutputUnavailable
 
     status_text, start_text, end_text, tty_text, held, peak = args[:6]
     argv = args[6:]
@@ -1194,7 +1083,6 @@ def step(args: list[str]) -> None:
             **facts,
             "log": log,
             **(test_phase_fields(phase) if not isinstance(phase, UnreadableTestPhaseRecord) else {}),
-            **placement_step_fields(),
         }
         with (store.root() / LAUNCH_LOCK_NAME).open("a+b") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
@@ -1468,13 +1356,29 @@ def floor_scan(free_after_scan: int, floor: int, idle_targets: list[IdleFloorTar
 
 
 def sweep_trim(folder: str, bytes_freed: int, extent: Literal["whole", "partial"],
-               cause: Literal["budget take", "floor take"], at: float) -> None:
+               cause: Literal["budget take", "floor take", "abandoned session", "mirror removal",
+                             "finished worktree", "copy release"], at: float, *,
+               outcome: Literal["intent", "failed"] | None = None) -> None:
     host = store.host_name()
     store.append_line(store.host_file(host, at), {
         "kind": "sweep_trim", "v": RECORD_VERSION,
         "id": f"{host}-{time.time_ns()}", "host": host, "at": store.utc_iso(at),
         "folder": folder, "bytes_freed": bytes_freed, "extent": extent, "cause": cause,
+        **({"outcome": outcome} if outcome is not None else {}),
     })
+
+
+def folder_check(reason: str, cwd: str, at: float) -> None:
+    """Record one Cargo call that folders.check=enforce would refuse. A failed write goes to the error log."""
+    host = store.host_name()
+    try:
+        store.append_line(store.host_file(host, at), {
+            "kind": "folder_check", "v": RECORD_VERSION,
+            "id": f"{host}-{time.time_ns()}", "host": host, "at": store.utc_iso(at),
+            "reason": reason, "cwd": cwd,
+        })
+    except OSError:
+        store.note_error("folder_check record")
 
 
 class HandMadeFile(TypedDict):

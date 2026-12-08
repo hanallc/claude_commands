@@ -21,6 +21,7 @@ from scripts.aws_target.ledger_test_support import account_reply, instant
 from scripts.aws_target.control_test_support import AwsReplies
 
 from scripts.buildlog import aws_report, index, report, store
+from scripts.lint.memory_test_support import write_config_fixture
 
 
 class MeasurementTests(MeasurementFixture):
@@ -32,6 +33,7 @@ class MeasurementTests(MeasurementFixture):
         self.assertIn("cost_explorer_tag_key", decision.reason)
 
     def test_newest_pending_reply_recovers_without_reading_corrupt_older_charges(self) -> None:
+        _ = write_config_fixture(self.root / "build_targets.conf", "enabled.claude-aws=on\n")
         self.seed_previous_day()
         fetch = self.charge_fetch(Decimal(2))
         with mock.patch.object(ledger.CostLedger, "_save", side_effect=OSError("confirmation failed")), self.assertRaises(OSError):
@@ -74,7 +76,8 @@ class MeasurementTests(MeasurementFixture):
 
     def test_utc_reconciliation_prices_both_overlapping_new_york_days(self) -> None:
         self.text_setting("accounting_zone", "America/New_York")
-        self.costs({"fallback_usd_per_hour": "0", "price_max_age_seconds": "86400"})
+        # One read settles the bill here; the test is about the two New York days, not the settle rule.
+        self.costs({"fallback_usd_per_hour": "0", "price_max_age_seconds": "86400", "cost_explorer_unchanged_reads": "1"})
         start, end = MIDNIGHT, MIDNIGHT + 86400
         now = end + 6 * 3600
         book = self.book()

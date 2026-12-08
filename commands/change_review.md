@@ -26,6 +26,7 @@ A showrunner answer, feedback action or fault returns the change to Open.
 A works result moves the change to Done without a notice.
 Ask question sends the words to the owner and returns the item after the owner answers.
 Owners use `change_page.py answer-question --item <Review key> --question <id> --text "<answer>"` for all five types.
+An answer that makes a new List item adds `--new-item L<n>`; an answer that says new item without it is refused.
 Use the question ID from the request message.
 Later keeps the state and hides the item from Review, the For you count and `/next` until its time.
 A change hand-off clears the saved Later time.
@@ -55,6 +56,13 @@ Every action runs:
 ```
 
 On exit 1 report its one line.
+
+## Commit lines
+
+The merge gate requires a `Change-Review:` line on each incoming non-merge commit, regardless of its subject.
+A commit can omit the line if every changed file is Markdown or matches a test path.
+Use `Change-Review: none — <reason>` when the commit has no visible result.
+Every supplied line must follow the format.
 
 ## Find the list
 
@@ -88,9 +96,8 @@ A row requires a change the user can check now, merged where they run it and liv
 Until then, add no row.
 `add --merged` refuses a hash that is not on `origin/main`.
 
-For a change the user should check that no checkpoint `Change-Review:` line
-carries: a showrunner's own change, a fix outside a run, or a change nobody
-sees in the app, such as a table's columns or a status line.
+Use this action for a ready change without a commit review line.
+This includes a change to a command's output, such as a table column or a status line.
 
 ```sh
 … add [--production <name>] --change "<what changed for you>" --check "<how to try it: where and what to type>" --see "<what you see>" [--merged <hash>] [--urgency <level>] [--due <ISO>] [--after C<n>] [--image <png> | --output <text file>]
@@ -111,15 +118,16 @@ check cell is `<how to try it> You see: <what you see>`. Pass `--merged` when a
 commit holds the change. The Merged cell holds the date and time of the add, in the
 user's zone, then the commit: `2026-11-13 16:20 · 31770c75`. It prints the new row's id, such as `C12`.
 
-`add`, `list-ready`, and `live` first save the row with an empty `Item` cell.
-They use one List item whose `reviews` key names the row.
-A join record can show that a link belongs to an older row.
-If the join moved the List links, publication can use a link added after the join.
-If no item qualifies, publication creates an item and removes that key from all other items in the same List write.
-A second edit fills the `Item` cell. If item filing or the edit fails, the command keeps the row and prints a warning.
-If an add fails during the write, repeat the original command with the reported `--request-id`.
-The row stores its request ID after publication.
-A join preserves the request ID.
+Name the List item of each change with `add --item L123` or `| item L123` in its `Change-Review` line.
+Publication then tries `Change-Review-Item`, the digits in the subject scope, and the nearest recorded checkpoint on the first-parent line.
+`add --merged` finds the merge that carries a supplied row commit.
+It searches `origin/main` if the production's merge branch lacks the commit.
+With a merge ID, it searches for the row in that merge's own commits.
+It uses the same checkpoint row selection as `list-ready`.
+One List item carries all changes to its work. Publication creates a separate item when no work item resolves.
+A producer can run `change_review.py move-item --row OWNER/C123 --from L456 --item L789` to correct a separate item created in error. The command moves the change to its work item. It refuses a separate item with Nate's answer or verdict.
+Repeat the command after a write failure. Use the reported `--request-id` for an interrupted `add`.
+The retry can finish a saved row after the checkpoint's phase item changes.
 
 ## backfill-items
 
@@ -137,6 +145,33 @@ Conflicting List numbers cause the command to propose a new item.
 It reads all configured Change Review lists unless you pass `--list`.
 Use `--repo` to supply a checkout for the commit search.
 
+```sh
+… backfill-items --write --production <name> [--list <path>] [--repo <directory>] [--owner <list>=<name>] [--matches <tsv>]
+```
+
+`--write` saves the List item of each row in the row's Item cell (List 753).
+1. A row that matches a List item gets that item. The match comes from the saved item, the reviews key, the commit text or the row text.
+2. `--matches` names a tsv file with the columns `key` and `item`. Each item is a List number such as `L698`, or `new`. A `new` row gets no link.
+3. A row with no match and a closed verdict stays out of the List. Its Item cell says `before the List`.
+4. A row with no match and no closed verdict gets a new open item.
+A closed verdict starts with works, fine or withdrawn, or names the change as superseded, obsolete, closed, retired, removed or a duplicate.
+A verdict that starts with `not works` or `returned` is not closed.
+The row's routed owner owns a new item. `--owner hanadocs=sdlc` gives the owner for a list with no routed owner.
+The command prints one line for each new item, then the count of each result.
+A second run changes nothing, because each row then names its item or `before the List`.
+
+```sh
+… backfill-items --trial <folder> --slices <n> [--list <path>] [--repo <directory>]
+```
+
+`--trial` maps each row to an existing List item or to a new item, and writes no List item (List 753).
+Each backfill action also links a row when its cells other than the title name one List item.
+`trial.tsv` holds every row with its item, its match and its plan:
+`link, item closed`, `link, item open`, `before the List` or `new item, open`.
+Each `slice-<n>.tsv` holds an equal share of the rows with no match, in list order.
+In each slice row, write a List item number such as `L698` or `new` in the `item` cell.
+The command prints the matched and left counts of each list, then the totals.
+
 ## Change images
 
 Every change review carries one image: a dark mode shot at desktop width, or `image --output <text file>` for terminal output.
@@ -147,7 +182,7 @@ Use `edit --row <id> --image <png>` to attach or replace an image on an existing
 Use `add --output <text file>` or `edit --row <id> --output <text file>` to attach rendered text.
 Pass one of `--image` and `--output`. Other actions refuse these options except `image`.
 An image replacement deletes the old image after the row is written.
-For a checkpoint, register the image first:
+Register the image before you write the commit line.
 
 ```sh
 … image --image <png>
@@ -167,10 +202,10 @@ Click the thumbnail to zoom over the page.
 Press Escape or click the zoom to return.
 Shift-click or use the right-click menu to open the full image in a new tab.
 A landing or return verdict deletes the image and clears its cell.
-Change images use `change-images/` and never appear on the Images page.
-`| image <id>` accepts a change image id or an Images page id.
-An Images page id copies its file into `change-images/` and uses the new id in the row.
-For a pair, it copies the after image. The source stays on the Images page.
+Change images use `change-images/` and never appear on the Mockups page.
+`| image <id>` accepts a change image id or a Mockups page id.
+An Mockups page id copies its file into `change-images/` and uses the new id in the row.
+For a pair, it copies the after image. The source stays on the Mockups page.
 The server deletes unclaimed images after `change_image_unclaimed_days`, which starts at 14 days.
 
 ## list-ready and live
@@ -373,7 +408,8 @@ At startup, the server scans the review lists and resumes pending records with t
 It ignores legacy page context and reads the current owner and production document through the same function as the browser.
 Recovery skips records that a live request owns.
 It ignores legacy failed records and preserves validation ownership and open questions.
-The router alerts `unrouted_alert_recipient` once for each unrouted row and reason.
+The console server logs each unrouted row and sends no alert.
+A command outside the server alerts `unrouted_alert_recipient` once for each unrouted row and reason.
 It alerts only for a list in the real change-review folder; a list elsewhere never alerts.
 It alerts only from the production staff record; a `STAFF_FILE` override never alerts.
 This config key starts at `natedev`.

@@ -94,7 +94,7 @@ class ReaderClientTests(unittest.TestCase):
                 configuration = root / "config"
                 configuration.mkdir()
                 _ = (configuration / "style_reader.conf").write_text(
-                    "# whole: 1..\nprotocol=7\n# text:\nminimum_version=2.3.4\n")
+                    "selection=python\nmembership=python\n# whole: 1..\nprotocol=7\n# text:\nminimum_version=2.3.4\n")
                 self.addCleanup(style_reader.reset_reader_cache)
                 with patch.dict(os.environ, {"CONF_DIR": str(configuration)}), oracle_reader() as oracle:
                     self.assertEqual(style_reader.reader_binary(), oracle)
@@ -133,7 +133,7 @@ class InstalledReaderTests(unittest.TestCase):
         (self.root / "bin").mkdir()
         self.calls = self.root / "calls"
         _ = (self.root / "style_reader.conf").write_text(
-            "# one of: python, rust\nreader=rust\n# whole: 1..\nprotocol=7\n"
+            "# one of: python, rust\nreader=rust\nselection=python\nmembership=python\n# whole: 1..\nprotocol=7\n"
             + "# text:\nminimum_version=2.3.4\n")
         _ = cast(object, self.enterContext(patch.dict(os.environ, {
             "CONF_DIR": str(self.root), "PATH": str(self.root / "bin")})))

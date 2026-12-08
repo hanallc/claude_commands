@@ -450,32 +450,709 @@ Closed: the AWS pair gains 0.80 CPU s, under the 3 CPU s bar (before gate-1a5133
 - A partial rerun reads fewer files than the first attempt. A reader of the reads record joins the reads of all attempts, as `full_run_reads` does.
 - A subtest failure records under its parent test, so the parent test reruns.
 
-### Phase 16 — Round 15: test_list_page runs as three modules  · status: todo
+### Phase 16 — Round 15: test_list_page runs as three modules  · status: done
+
+#### As-built
+
+`review_links/test_list_page.py` runs as three modules, so the last module of each AWS gate ends sooner. The 500 tests and 3154 checks stay, and each test body is the same.
+- `list_page_test_support.py` holds `ListPageFixture` (class setup, browsers, all helpers), the module constants and the test order (`load_tests`).
+- A test that patches Chrome patches it in `ListPageFixture.__module__`.
+- `lib/test_live_state_tests.py` `KEPT_PLACES` and `docs/as-built/staff-accessors.md` name the split modules.
+- The AWS pair (c7a.8xlarge) shows 14 s less gate time. The gate keeps all 32 places full, so the module wall sum / 32 is the floor.
+
+**Files:**
+- `scripts/review_links/list_page_test_support.py` — the shared fixture, constants and test order
+- `scripts/review_links/test_list_page_firefox.py` — 72 tests that start the shared Firefox
+- `scripts/review_links/test_list_page_delivery.py` — 68 send, delivery, receipt and Not fixed tests
+- `scripts/review_links/test_list_page.py` — the other 360 tests
+
+**Gotchas:**
+- A branch that edits the old `test_list_page.py` rejoins by a split of main's file with the current placements kept.
+
+### Phase 17 — List 899: a daily basedpyright run through the queue, and no nightly test run of main  · status: todo
 
 #### Work Order
 
-**Goal:** `review_links/test_list_page.py` (328-343 s AWS wall, 188-202 CPU s, the last module of each AWS gate) runs as three modules of about equal wall, so the box ends sooner. Each test and each assertion stays.
+**Goal:** the nightly run of all test modules on main ends. basedpyright on all of `scripts` runs once a day through the configured queue placement, AWS first by `config/build_targets.conf`.
 
 **Spec:**
-1. `review_links/list_page_test_support.py` holds `ListPageFixture` (class setup, browsers, all helpers), the module constants and the test order (`load_tests`).
-2. `test_list_page_firefox.py` holds every test that starts the shared Firefox (72 tests, about 164 s natedev wall). `test_list_page_delivery.py` holds the send, delivery, receipt and Not fixed tests (about 159 s). `test_list_page.py` keeps the rest (about 139 s).
-3. The move is mechanical: each test body stays byte for byte. Only the import blocks, the class headers and the Chrome patch target of `test_replacing_chrome_leaves_its_leader_unreaped_until_cleanup` change.
-4. `config/mac_gate_modules.txt` needs two new lines; they go to builds for nate's go and are not committed before it.
+1. `copies.py basedpyright` is one more claude_commands verb. It fetches `origin/<branch>` and runs basedpyright over `NIGHTLY_TYPE_DIRS` under the configured placement. It has no placement rule of its own.
+2. The AWS box runs the type check itself; today the gate runs AWS type checks on natedev after the box result.
+3. Each type error goes to the unit that changed the code; a red goes to sdlc. A red or a failed start sends a message.
+4. The 03:00 `claude-nightly` job calls the verb, not `gate.py --nightly`. That is one prepared `/etc/nixos` hand step for nate: a diff of `modules/linux/claude-nightly.nix`, then `rebuild`. The job keeps its name, because the not-run push reads the next run time from `claude-nightly.timer`.
+5. The first run assigns the open errors.
+6. Order: the tip with the verb keeps `gate.py --nightly` working. nate runs the hand step after that tip is on main. A second small tip then removes `gate.py --nightly` and `nightly_result_modules`. So no 03:00 run calls a removed flag.
 
 **Files:**
-- `scripts/review_links/test_list_page.py`
-- `scripts/review_links/test_list_page_delivery.py`
-- `scripts/review_links/test_list_page_firefox.py`
-- `scripts/review_links/list_page_test_support.py`
-- `docs/as-built/staff-accessors.md`
+- `scripts/copies/copies.py`
+- `scripts/copies/test_copies.py`
+- `scripts/production/gate.py`
+- `scripts/production/test_gate.py`
+- `scripts/aws_target/gate_box.py`
+- `scripts/aws_target/test_gate_box.py`
+- `docs/as-built/merge-gate-and-test-speed.md`
 
 **Workers:** none.
 
 **State:** none.
 
 **Constraints from prior phases:**
-- builds 14:30 EST: "A with 3 parts". Measure both the module CPU and the whole run's tests-to-end time on the box in the AWS pair.
-- builds 14:41 EST: merge main first; the split goes into the merge line behind each of the 9 open branches that edit test_list_page.py and are in a merge line then. testcut ports the hunks of each branch that merges after the split.
-- builds 15:05 EST: hold the split until nate's go on the two `config/mac_gate_modules.txt` lines. Without them, the Mac gate loses two files.
+- nate 15:33 EST via builds: List 899. nate 16:14 EST: no placement rule of its own; normal configured queue behavior.
+- Each new or changed config key goes to builds for nate's go before it is written.
+- Phase 20: basedpyright on main's scripts is 0/0 with `reportImportCycles` on (865a6eb8b8). A red on the first daily run is a new regression.
 
-**Acceptance gate:** the same test count and assertion count before and after. `basedpyright` 0/0/0 on the four files. Each module passes through the queue. The Round flow `--affected` run on the tip is green. An AWS pair run by builds shows the module CPU and the box tests-to-end time.
+**Acceptance gate:** a fixture run of the verb places through the queue and reports type errors per unit. A red and a failed start each send a message. `basedpyright` 0/0/0 on the changed files. The Round flow `--affected` run on the tip is green.
+
+### Phase 18 — List 929 step e: a pass of the same tree on AWS is reused, with no second AWS run  · status: todo
+
+#### Work Order
+
+**Goal:** a test run whose code tree already passed on AWS does not start a second AWS box. It reuses the pass.
+
+**Spec:**
+1. Today the passed-trees ledger in `scripts/production/gate.py` reuses only a pass from the same host. Each AWS box is a new host, so an AWS pass is never reused.
+2. An AWS pass record keeps the tree id, the suites, and the set of modules that passed.
+3. A later run reuses that pass only when all of these match: the git tree id, the suites, the target kind (AWS), and each module the run selects is in the passed set. A full pass covers each selection. A red, killed or partial result is never reused.
+4. A reused run starts no box. Its run record and the Builds page show that it reused the pass, and name the attempt and time of that pass.
+5. The exact rule and the Builds page text go to builds with the tip. Main waits until bob brings the rule to nate.
+
+**Code today (read Nov 30 19:30 EST):**
+- Reuse: `gate.py` about line 2214. Only an `AllModules` run that is not `--full` and has no full-required marker calls `PassedTreeLedger.reuse()`. It needs a record of kind `full`, the same tree, `host == host_name()` and the same suites.
+- So an `--affected` run and a merge line subset run (`SelectedModules`) never reuse a pass.
+- Publish: `gate.py` about line 2645. A passed run makes a `PendingTestPass`; a routed gate holds it in `RoutedGateTree.pending_pass`, else it publishes at once. `finalize_gate` (about line 1832) publishes it in the process that ran the suites. On AWS that is the box, so the pass goes to the box's own ledger file and is lost with the box. natedev decodes the box result but writes no pass record. Confirmed: no file in `scripts/aws_target/` writes or reads `passed-trees.jsonl`.
+
+**Measure (Nov 30, from AWS run records):** 71 of 707 runs tested a tree that had a pass before they started. They used 5.2 box h (about 2.4 USD). 54 were merge line subset runs, 14 were affected runs, 3 were full runs. The module-set rule decides how many of the 71 a pass covers.
+
+**Files:**
+- `scripts/production/gate.py`
+- `scripts/production/test_gate.py`
+- `scripts/aws_target/cloud_gate.py`
+- `scripts/aws_target/test_cloud_gate.py`
+- `scripts/build_queue/queue_view.py` — the Builds page rows
+- `docs/as-built/merge-gate-and-test-speed.md`
+
+**Workers:** none.
+
+**State:** none.
+
+**Constraints from prior phases:**
+- bob's go 18:45 EST via builds. Start after the List 899 tip, about 22:30 EST.
+- No check is removed or made weaker. No config key without nate's go.
+
+**Acceptance gate:** fixture tests prove each match rule and each refusal. A reused run starts no box and shows the reuse on the Builds page. `basedpyright` 0/0/0 on the changed files. The Round flow `--affected` run on the tip is green.
+
+### Phase 19 — List 943: remove the old route that ran test files on macOS itself  · status: done
+
+#### As-built
+
+The old macOS test route is gone. Each test run runs on natedev, Linux on the Mac, or AWS.
+- Removed files: `scripts/mac_test/mac_gate.py`, `scripts/mac_test/test_mac_gate.py`, `scripts/production/mac_gate_process.py`, `scripts/production/mac_route_test_support.py`, `config/mac_gate_modules.txt`.
+- Removed code: `NativeMacGateParent` and the Mac gate re-exports in `gate.py`; `MacGateRoute`, `MacGateCancellation`, `MacGateExclusions` and `MacGateExcludeFileMissing` in `gate_routes.py`; `copies.reconcile_remote_mirrors` with its helpers; the `cleanup-ended` callback in `mac_queue_run.py`.
+- Removed config: the key `roots.gate.nates-macbook-pro-2023` in `config/build_folders.conf`.
+- Removed tests: 54 (the 46 of `test_mac_gate.py`, 7 Mac child tests in `test_gate_suites_mac.py`, 1 in `test_remote_copies.py`). Tests that also cover natedev, mac-linux, AWS or `mac_queue_run.py` stay without their Mac part.
+
+**Files:**
+- `scripts/production/gate.py` — no Mac gate parent
+- `scripts/production/gate_routes.py` — no Mac gate route
+- `scripts/copies/copies.py` — no remote mirror reconcile
+- `scripts/mac_test/mac_queue_run.py` — the Mac route for Rust work
+
+**Gotchas:**
+- The Mac route for Rust work stays: `mac_queue_run.py`, Mac claims, `config/mac_gate.conf`.
+
+### Phase 20 — Main's type check is clean: the single errors and the import cycle set  · status: done
+
+#### As-built
+
+basedpyright 1.39.10 on main's scripts reports 0 errors and 0 warnings, with `reportImportCycles` on and no check made weaker.
+- The single errors are fixed: the Herdr fake, `vault.project_rule_roots`, the `Pressure` assert, the `merge_lock` imports and an unused keyword parameter.
+- Four moves of used code to modules below the cycle remove the cyclic set:
+  - The producer clone admission is `producer_creation.admit_clone`. `staff.admit_producer_clone` keeps the staff write. The staff CLI verb runs through `producer_creation.cli_admit_clone`, so the remote protocol is the same as the move and live verbs.
+  - The Claude flag parser is in `lib/claude_flags.py`.
+  - `codex_thread_host` is in `lib/agent_program.py`.
+  - The hold reads are in `hold_registry.py`. The `holds.py` command stays.
+- `lib/session_folder.py` ships in the Hana guest and imports `lib/claude_flags.py`. The guest marks that import as not shipped, because the guest does not run `claude_launch`.
+
+**Files:**
+- `scripts/agents/producer_creation.py` — the producer clone admission and its CLI verb
+- `scripts/lib/claude_flags.py` — the Claude flag parser
+- `scripts/lib/agent_program.py` — `codex_thread_host`
+- `scripts/production/hold_registry.py` — the hold reads
+
+**Gotchas:**
+- basedpyright counts an import inside a function and an import under `TYPE_CHECKING` as cycle edges.
+- The whole check needs more node heap than the 2 GB probe cap gives on natedev. Prove it on the Mac.
+
+### Phase 21 — The Firefox test helper waits for a complete Marionette port write  · status: done
+
+#### As-built
+
+`marionette_port(root, process, deadline)` in `browser_test_support.py` waits until `MarionetteActivePort` holds the port text, and returns the port. `Firefox` and `MarionetteFirefox` both use it. The deadline and the exit check stay, and each raises with the Firefox log. A test in `test_browser_test_support` starts with the empty file.
+
+**Files:**
+- `scripts/review_links/browser_test_support.py` — `marionette_port`
+- `scripts/review_links/test_browser_test_support.py` — the empty-file start test
+
+**Gotchas:**
+- Firefox opens `MarionetteActivePort` with `O_CREAT|O_TRUNC` and writes the port in a separate write call. A wait for the file alone reads `''`.
+
+### Phase 22 — Bug: copies.py imports no module that reaches back to it  · status: done
+
+#### As-built
+`nightly_run` imports no module that reaches `copies` again, so the cycle of 23 modules through `copies.py` is gone. The phone footer layout (`MESSAGE_MAX`, `SESSION_SOURCE`, `FREE_TEXT`, `sender_name`, `phone_footer` and `phone_message_limit`) is in `scripts/notify/phone_footer.py`, which imports only `scripts.lib.conf`. Each caller imports these names from it, with no `TYPE_CHECKING` import and no `import_module`.
+
+**Files:**
+- `scripts/notify/phone_footer.py` — the phone footer layout
+- `scripts/notify/pushover.py`, `scripts/production/nightly_run.py`, `scripts/agents/stop_resume.py` — import the layout from `phone_footer`
+- `scripts/lib/config_form_exceptions_test_support.py` — the `MESSAGE_MAX` literal exception moves with the name
+- `scripts/notify/test_pushover.py`, `scripts/agents/test_stop_resume.py`, `scripts/production/test_gate_suites_types.py` — import from `phone_footer`
+
+**Gotchas:**
+- The `copies.py` edge to `nightly_run` stays. The `gate_pin` cycle in the same group is a separate fix of the aws unit.
+
+### Phase 23 — List 643: a design that cuts the cost of tool starts, with a profile of the open 1604 CPU s  · status: done
+
+#### As-built
+The design below profiles the full AWS test run and names the levers that cut the CPU of Python process starts. It holds no code. Levers A, B and C are the List 643 phases after it; a forked start server is ruled out.
+
+#### Design — profile and levers (to builds, Dec 1)
+
+**Sources.** Each number comes from AWS gate records that already exist (the gate index), or from 428 saved `module_cost` tables of Nov 29 and Nov 30 (natedev). The design used no new run.
+
+**1. Where the CPU went since Nov 19.** The median of 5 green full AWS runs on each side:
+
+| | Test files | Tests | CPU s |
+| --- | ---: | ---: | ---: |
+| Nov 19 (16 vCPU) | 867 | 21,690 | 5,595 |
+| Dec 1 (32 vCPU) | 978 | 28,988 | 8,962 (`show.py top`: 9,059) |
+
+| Part of the rise | CPU s |
+| --- | ---: |
+| More tests in 325 old files | about +1,630 |
+| 162 new files, less 51 removed files (moves and splits included) | about +690 |
+| Fewer tests in 21 old files | about −30 |
+| Each test costs more | about +1,090 |
+| — of it: the used-read hook of List 780 | +1,094 (pair) |
+| Machine size, 16 to 32 vCPU | about +1% (4 near pairs of Nov 17 and 18) |
+| Total | +3,368 |
+
+Without the hook, one test costs about the same as on Nov 19. The gap comes from 34% more tests and from the hook.
+
+Largest growers since Nov 19 (CPU s on Nov 19 → now, tests on Nov 19 → now): `review_links/test_serve.py` 6.6 → 155.8 (111 → 511), `review_links/test_review_page.py` 5.7 → 132.3 (118 → 289), `agents/test_shutdown_cli.py` 33.6 → 114.6 (149 → 164), `build_queue/test_memory_feed.py` 24.8 → 104.0 (137 → 299), `production/test_merge_checkpoint_batch.py` 15.1 → 76.8 (8 → 49), `hooks/test_codex_hooks.py` 19.9 → 76.0 (36 → 44), `worktree/test_worktrees.py` 27.6 → 80.1 (11 → 191). New files: `build_targets/test_mac_linux.py` 163.0, `copies/test_copy_order.py` 99.8, `review_links/test_list_page_firefox.py` 76.0.
+
+**2. The rise from 7,258 to 9,059 in one day (bob, 09:19 EST).** Windows: 5 green runs of Nov 30 near 00:00 EST against the 5 newest.
+
+| Part | CPU s |
+| --- | ---: |
+| The used-read hook (List 780), on main since Dec 1 04:20 EST (69f80df0dd) | +842 to +1,121 (3 pairs) |
+| More tests in 179 old files | +250 |
+| 28 new files, less 2 removed files | +185 |
+| Other slower tests | about +230 to +500 |
+| Machine type | 0 |
+
+- Hook pairs: 90d7d0d57b → e8cf2e17ea, where only the 5 hook commits differ (same region, same 958 files and test counts): +1,094, +14%. 3ecd5da3a3 → 5fefca8e62 (same region, 14 minutes apart): +842. f8f0a0354d → e8cf2e17ea (same region, 4 minutes apart): +1,121.
+- Machine type: all runs since Nov 28 21:41 EST use c7a.8xlarge or m7a.8xlarge (32 vCPU, one CPU family). The 5 newest runs ran in eu-south-2, where the per-file cost was normal on Nov 30.
+- Separate finding: 5 linus merge runs cost 40% to 50% more on each file than other runs of near-same code (d480796165 against a67b35d39a: +2,668, and d480796165 has no commit that a67b35d39a lacks). The cause is the box. The gate record does not name the instance type. These runs are not in the 7,258 or the 9,059 medians. This goes to the owner of List 775 and List 859.
+
+**3. Process starts.** The 428 tables cover 79% of the AWS CPU. They are from before the hook.
+
+| Kind | Starts | CPU per start | Share of module CPU | Scaled to AWS CPU s |
+| --- | ---: | ---: | ---: | ---: |
+| Python child (a tool or a fixture script) | 19,411 | 99 ms | 38% | about 2,500 |
+| The test process itself | — | — | 37% | about 2,730 |
+| Browser | 1,329 | 234 ms | 6% | about 430 |
+| git | 242,713 | 1.2 ms | 6% | about 460 |
+| Shell | 144,912 | 1.4 ms | 4% | about 310 |
+| Other programs | 94,925 | 2.7 ms | 5% | about 370 |
+
+A bare Python start costs about 10 ms (1,905 small starts in `hooks/test_hook_dispatch.py`: 21 CPU s). So about 90% of a Python child start is the imports and the work of its tool, not the interpreter start.
+
+| Python child command | AWS CPU s | Starts | ms per start |
+| --- | ---: | ---: | ---: |
+| small `python3 -c` scripts | 549 | 6,608 | 83 |
+| `scripts/direct/verify_helper.py` | 412 | 757 | 544 |
+| `scripts/build_queue/admission_client.py` | 167 | 577 | 290 |
+| `scripts/lib/models_registry.py` | 80 | 479 | 167 |
+| `scripts/mac_test/mac_test.py` | 54 | 270 | 198 |
+| `scripts/lib/build_folders.py` | 45 | 284 | 160 |
+| `scripts/direct/assign.py` | 42 | 51 | 832 |
+| `scripts/direct/pass_record.py` | 39 | 212 | 186 |
+| `scripts/production/gate.py` | 35 | 35 | 1,006 |
+| `scripts/copies/copies.py` | 26 | 36 | 717 |
+
+`admission_client.py` uses 111 ms of each start for imports (import profile of Nov 29). `verify_helper.py` already runs programs with a top-level `main` inside its own process, so its 544 ms include the work of those programs.
+
+**4. Levers.**
+
+Lever A — the used-read hook (List 780, owner aws, nate's item).
+- Cost: +1,094 CPU s in each full AWS run. It also runs in each natedev gate run.
+- The hook runs a check for each file open in each test process and each Python child, and each import opens files.
+- No code reads the record yet. The record is data for the List 780 test selection, which waits on nate's yes.
+- A1: record the used reads in one full run of main each day, and in a run that asks for them. Other runs do not install the hook. Gain: about 1,094 in each other full run. Risk: the selection reads a record up to one day old. The selection keeps each file with no record, and the import rule still finds each importer.
+- A2: keep the hook in each run and make it cheaper. Take imports from `sys.modules` at the end, not from each open. Do not walk the frames or read the working folder for each event. Gain: not known before a natedev `module_cost` pair.
+- Recommendation: A1. A2 only if List 780 needs a record of each run. A1 changes behavior that nate asked for, so it needs nate's go through bob.
+- Tests: no test or assert changes.
+- Proof: one AWS pair of one tip with and without the hook, or the next green full run on main against the pair above.
+
+Lever B — lighter imports in the most-started tools.
+- Scope: the tools in the table above.
+- Change: move an import that one command path uses into that path. Import names for type checks only under `TYPE_CHECKING`. What each tool does stays the same.
+- Gain: about 250 to 400 CPU s (estimate: half of the import part of these starts). The same tools also start faster in production (`verify.sh`, the build queue).
+- Risk: an import error shows only on its path. Each path keeps its test.
+- Proof: an import profile of each tool before and after, for scope. One AWS `gate.py --tests-only --module` pair over the files that start these tools.
+
+Lever C — one real start of each tool in each test file.
+- Many tests start the same tool again and again to check one function. One test in each file keeps the real start of each tool (the rule of Nov 29 08:33). The other tests call the tool's `main` in the test process through one shared helper. The helper takes the arguments, environment, folder and input, and gives back the exit code, output and error output.
+- Precedent: the List 80 changes of resources (13.8 and 7.83 CPU s), and `verify_helper.py`.
+- Gain: about 300 to 500 CPU s over the 20 files with the most Python starts (estimate).
+- Risk: a call in the test process can see a mock or a cache of the test. The helper refuses a call while a mock patch is active or another thread runs; that test keeps the real start. Each assert stays.
+- Proof: one AWS pair for each batch of files.
+
+Rejected — a forked start server. It saves only the interpreter start (about 10 ms of 99 ms) when it does not load the tools first. When it loads the tools, it has the risks of lever C and more: the parent process changes for process tree checks, a value that a module reads at import gets old, and each caller needs a new process client. It is not simple. Reconsider it only if A to C do not reach the goal.
+
+**5. What A to C give.**
+- After A: about 7,970 CPU s.
+- After B and C (estimates): about 7,070 to 7,420.
+- The goal is 5,597 with 28,988 tests. That is 0.193 CPU s for each test: 38% less than now, and 25% less than on Nov 19 (0.258).
+- A to C close about half of the gap of about 3,460 CPU s. The next levers by size: the test process itself (37%: the imports of each test file and its setup), browser starts (one browser for each file; one Firefox process waits on nate), and git fixture repositories.
+
+**6. Order and times (estimates).**
+1. A1: the aws unit, after nate's go. About 2 hours of work.
+2. B: testcut, Dec 1 to Dec 3.
+3. C: testcut, Dec 3 to Dec 5.
+
+List 643 estimate: Dec 5 18:00 EST for A to C (about 7,100 to 7,400 CPU s). For the full goal: Dec 10 18:00 EST, estimate. Basis: about 400 CPU s for each day of lever work after C.
+
+**7. Runs.** Each lever proof is one AWS pair, on bob's order.
+
+### Phase 24 — List 643: the List 780 used-read hook records in one merge gate each day  · status: done
+
+#### As-built
+
+The List 780 used-read hook runs only in AWS merge gate runs before the first green one of each user-zone day. Every other test run skips it and its cost (about 14% of the test CPU).
+
+- `module_run.start_watch` starts the hook only when `RECORD_USED_READS=1`.
+- `gate_record.used_reads_due(connection, day_start)` is true until a green, not aborted AWS merge gate run (`cloud-gate`, step `gate`, selection `full`, modules run > 0) has started since `day_start`. `gate.used_reads_due()` reads the report index with the user-zone day start.
+- `cloud_gate.prepare_request` sets `record_used_reads` on a `SuiteMode.GATE` request when due. It prints "used reads: this run records them (no green merge gate run yet today)".
+- The box `CANDIDATE_GUEST` sets `RECORD_USED_READS=1` for such a request. After its suites it prints "used reads: recorded for N of M modules".
+- The `--affected` runs, the natedev runs and the pair runs skip the hook. A run that skips it writes no `used_reads`, so the last recorded day stays the newest record.
+- No config key and no flag.
+- The AWS pair 1134a25cf7 / 962cb8044c (two boxes) measured 92 CPU s less on the 8 hook-heavy modules, about 40 CPU s after the control normalization.
+
+**Files:**
+- `scripts/test_times/module_run.py` — `RECORD_USED_READS` and the `start_watch` switch
+- `scripts/test_times/gate_record.py` — `used_reads_due`, the index query
+- `scripts/production/gate.py` — `used_reads_due`, the index read
+- `scripts/aws_target/cloud_gate.py` — the `record_used_reads` request field and the start line
+- `scripts/aws_target/gate_box.py` — the box switch and the count line
+- `scripts/test_times/test_used_reads.py`, `test_gate_record.py`, `scripts/aws_target/test_cloud_gate.py`, `test_gate_box.py` — the tests
+
+**Binds later work:**
+- The List 780 selection design (aws) states how old a record can be before a run falls back to all tests. The recommendation to aws is 3 days.
+
+**Gotchas:**
+- A test of the hook sets `RECORD_USED_READS=1`. Without it `start_watch` returns `NoChildReadWatch` and names no `USED_READS_LOG`.
+- The box imports the candidate's own `gate_box.run_guest` and `module_run`, so the switch and the hook come from one tree.
+
+**Ruled out:**
+- A switch that turns the hook off until a new yes from nate: the List 780 log holds nate's yes to the measurement.
+
+### Phase 25 — List 643: one shared test helper runs a tool's main in the test process (lever C)  · status: done
+
+#### As-built
+A test calls a tool's `main` in the test process and gets the result of a child start, at no start cost.
+- `scripts/lib/in_process_test_support.py` has `call_main(main, argv, *, env=None, cwd=None, input=None) -> subprocess.CompletedProcess[str]`. The result equals `subprocess.run([python, *argv], env=env, cwd=cwd, input=input, capture_output=True, text=True)`. `argv` is the child's `sys.argv`: the tool path, then its arguments.
+- During the call, `os.environ` is `env` only, `sys.argv` is `argv` and the working folder is `cwd`. `input` is on descriptor 0 and `sys.stdin`. Descriptors 1 and 2 go to private files, so the output of the tool's own children is kept too.
+- After the call, the descriptors, `sys.argv`, the environment, the folder, `sys.path`, the umask and the signal handlers are restored.
+- The exit code is the int that `main` returns, or 0 for `None`. A `SystemExit` gives its code; a text code goes to the error output with exit 1. Any other exception prints its traceback, with exit 1.
+- `CallRefused` is raised while another thread runs, while a `scripts` module is or holds a mock, and when the tool leaves a thread running. Such a test keeps its real start.
+- `mac_test/test_mac_queue_run.py` uses `call_main`.
+
+**Files:**
+- `scripts/lib/in_process_test_support.py` — `call_main`, `CallRefused`
+- `scripts/lib/test_in_process_test_support.py` — its tests
+- `scripts/mac_test/test_mac_queue_run.py` — uses `call_main`
+
+**Binds later work:**
+- One test in each file keeps the real start of each tool. The other tests may use `call_main`.
+
+**Gotchas:**
+- Module-level state of a tool stays between calls in one process. A tool that reads an environment value or a file at import can read the test runner's state.
+- The tool's `__main__` block must be `raise SystemExit(main())`, `sys.exit(main())` or `main()`.
+- verify.sh, mac_test.sh and the gate start their own Python tools, so `call_main` cannot reach those starts.
+
+### Phase 26 — List 643: lighter tool imports (lever B) and part 3 of the in-process tool calls  · status: done
+
+#### As-built
+Two often-started tools import less at start, and six test files start 126 fewer Python processes in each run.
+- `scripts/buildlog/record.py` imports `execution_identity`, `parse`, `step_context`, the cargo output names and `treekey` only in the functions that use them (about 10 ms less in each of 209 starts).
+- `scripts/copies/copies.py` imports `message.sessions` and `process_table` only in `BusyCopy` (about 19 ms less in each of 122 starts).
+- Python starts removed in each run: `hooks/test_hook_dispatch.py` 51 (`call_main` for the fake hooks), `agents/test_detached_runs.py` 66 (sh stand-ins for the supervisor and single commands), `agents/test_agent_exec.py` 4 (sh codex fake), `direct/test_review_launcher.py` 2 (printf for the stub registry write), `production/test_add_unit.py` 2 (in-process CLI), `message/test_send.py` 1 (sh claude fake).
+- One test in each file keeps the real start of each tool.
+
+**Files:**
+- `scripts/buildlog/record.py`, `scripts/copies/copies.py` — lazy imports
+- the six test files above
+
+**Gotchas:**
+- `hooks/test_codex_hooks.py`: the fake `codex` is a stateful JSON-RPC server, and the hooks it starts read the environment at import. Its starts stay.
+- `direct/test_review_launcher_trees.py`, `_records.py` and `_delivery.py`: each start comes from `review.sh` or the shared stub agent, so only a shared helper change cuts them.
+- `direct/test_end_session.py` and `production/test_staff.py` check what real processes do.
+
+**Ruled out:**
+- An in-process lint in `style/test_style_sync.py`: it checked the 15 s hang bound only after the verifier's 300 s sleep, a weaker check.
+- A lazy import change in `mac_test.py` for its own start: the gain was inside the noise.
+
+### Phase 27 — List 643: lighter imports on the verify.sh helper path (lever B)  · status: done
+
+#### As-built
+Each tool on the verify.sh helper path imports a module only in the function that uses it, and names only for types are under `TYPE_CHECKING`. The stored snapshot form is the same: `snapshot_codec` reads type hints and `__module__`, so each encoded class keeps its module.
+
+**AWS gain of phases 25 to 27 together:** about 16.2 CPU s less on the 17 changed modules (pair on c7a.8xlarge in eu-north-1, 3 controls of 117.66 CPU s, control ratio 0.994): 648.50 to 628.71 CPU s raw. No changed module rose.
+
+**Module counts (new `sys.modules` entries, probe of the helper calls):**
+- `admission_client place-step`: 42 → 30. `cancel-placement` after it: 2 → 0.
+- `build_targets constraints` and `reserve`, template registry: 156 → 99 (with the 57 of the helper load). `targets=mac,natedev` registry: 107 → 87.
+
+**Files:**
+- `scripts/build_queue/admission_client.py` — `_query` imports `admission_protocol` and `admission_records` after the wait branch
+- `scripts/build_queue/admission_records.py` — `ZoneInfo` under `TYPE_CHECKING`; `state_root` in `family_owner`
+- `scripts/buildlog/index.py` — `gate_record` names in `module_read_set_id` and `add_gate_run`
+- `scripts/build_targets/build_targets.py` — `mac_linux` and `build_folders` only for an accepted guest step; `hana_placement` only for a Hana control target; `reserve` reads the assignment with `admission_wire`
+- `scripts/aws_target/hana_placement_adapter.py` — `HanaUnprovisioned` and `HanaLifecycleUnavailable` from `hana_box`, so `configured_route` does not load it
+- `scripts/mac_test/mac_test.py` — `user_zone`, `session_send` and `transfer_bytes` in the functions that use them
+
+**Gotchas:**
+- `reserve` with a view, explain or mine reply in its assignment file fails with "invalid admission envelope". Nothing writes such a reply there.
+
+**Ruled out:**
+- A small module for the memory config read: place-step uses `admission_records` in `step_request`, `process_start_time` and `_call`, and `step_estimator` imports it at the top, so a split saves no module; a move changes the `__module__` of encoded classes.
+- Fewer imports in `step_estimator.py`: the path uses each of its imports.
+
+### Phase 28 — List 643: lighter imports of the other tools, and shared test helpers  · status: done
+
+#### As-built
+Six often-started tools load each module only in the function or command path that uses it, and names only for types are under `TYPE_CHECKING`. The review launcher stub agent (`STUB_AGENT_EXEC`) is a bash script. It starts Python only for the `STUB_REVIEW_FINISH_FILE` wait and for a call record with an argument outside printable ASCII.
+
+**AWS gain:** about 23.3 CPU s less on the 18 changed modules (pair on c7a.8xlarge in eu-north-1, 12 controls of 353.50 CPU s, control ratio 0.993): 443.34 to 417.32 CPU s raw. 17 of the 18 modules went down.
+
+**Start costs before this phase (AWS CPU s / starts / ms per start):** `models_registry.py` 80 / 479 / 167; `build_folders.py` 45 / 284 / 160; `assign.py` 42 / 51 / 832; `pass_record.py` 39 / 212 / 186; `gate.py` 35 / 35 / 1,006.
+
+**Module counts (new `sys.modules` entries or `-X importtime` lines, before → after):**
+- `models_registry.py`: `shell`, `worker-window`, `changed-rows`, `catalog`, `store` 149 → 121; `cli-tier`, `cli-rows` 149 → 138.
+- `build_folders.py`: `run-temp-path` 152 → 134; `stable --path`, `tool`, `unique` 151 → 143; library import 146 → 116.
+- `mac_idle_alert.py` library import: 125 → 117.
+- `assign.py`: help, argument errors and the live-director refusal 328 → 125; no-worker and start-hold refusals 276 → 216; dispatch paths 276 → 276.
+- `pass_record.py`: worker launch `start-pass` 118 → 93; a run with a staffed owner 118 → 104.
+- `gate.py`: import 288 → 264; a named `--module` run on natedev 335 → 273; a routed `--tests-only` or `--affected` run 335 → 312.
+- Stub agent Python starts: `direct/test_review_launcher_trees.py` 12 → 0, `_records.py` 14 → 3, `_delivery.py` 10 → 3, `_style.py` 13 → 2, `_ux.py` 2 → 0, `test_review_launcher.py` 13 → 0 (from the code).
+
+**Files:**
+- `scripts/lib/models_registry.py` — `conf`, `names`, `autocompact` and `failure_detail` in the functions that use them
+- `scripts/lib/build_folders.py` — `ctypes`, `json`, `secrets`, `tempfile` and `urlsplit` in the functions that use them
+- `scripts/buildlog/mac_idle_alert.py` — `ZoneInfo` under `TYPE_CHECKING`
+- `scripts/direct/assign.py` — each function loads its modules; `main` loads `worker_panes` and `quota_state` after argument parsing; the `launch` lock default is `None` (acquire at use)
+- `scripts/direct/pass_record.py` — `transcripts`, `session_records`, `conf_reads`, `models_registry` and `remote` in their paths
+- `scripts/production/gate.py` — nightly, promote and sweep modules in their routes; `cloud_gate` only in a routed or cloud run
+- `scripts/direct/review_launcher_test_support.py` — bash stub agent
+
+**Gotchas:**
+- A name that a test patches, or that other code reads through the module, stays a top-level import.
+- `build_folders.py` is in `scripts/aws_target/hana_runtime.files`, so a change to its imports needs `test_hana_render.py`.
+- Almost every large test module imports `build_folders` and `models_registry`, so few clean AWS pair controls exist. A clean control loads the same modules on both shas, in its test process and in each tool it starts. Of 98 modules of 20 to 110 CPU s, 12 pass: 9 are `direct/test_verify_*`.
+- With 3 controls, one 38 CPU s control (`lib/test_live_state_tests.py`) set the ratio to 0.914 and hid the gain. Use 6 or more controls, none over 30% of the control sum.
+
+**Ruled out:**
+- Fewer starts in `scripts/production/staff_test_support.py`: `production/test_staff.py` checks real processes, and `call_main` refuses there because `StaffTestCase.machine()` patches `remote` and `process_table` names.
+
+### Phase 29 — List 643: a design that cuts the CPU of the test process itself  · status: done
+
+#### As-built
+The design below profiles the test process from existing records and names levers D1, D2 and D3. It holds no code. builds accepted D1 and D2 (12:54 EST Dec 1); D3 waits for bob's order; the first-wave wait went to aws.
+
+#### Design — the test process itself (to builds, Dec 1)
+
+**Sources.** The 5 newest green full AWS runs on 32 vCPUs (8,894 CPU s median sum, 980 modules), the gate index, the saved `module_cost` tables (326 modules, 72% of the AWS CPU), and a static import graph of `scripts`. No new run.
+
+**1. Split of the profiled CPU (AWS-scaled).**
+- Child processes: 3,716 s (58%). Python tools 2,249 s, git 478 s (228,708 starts), browsers 416 s, other 309 s, shell 264 s.
+- The test process and its forks (`module_run.py`): 2,437 s (38%).
+- Fixtures outside tests: 180 s (3%).
+
+**2. The test process before and after its tests.** The AWS gate records the wall time of each module and the sum of its test times.
+- After the first wave, a module spends a median 0.7 s outside its tests: interpreter start, imports, `setUpModule` and `setUpClass`. The sum is about 700 s in each full run.
+- A test file loads a median 109 repo modules at import (p90 229, max 477). 176 test files load 200 or more.
+- The shared support modules that bring the most loads: `staff_test_support` (384 test files × 61 modules), `admission_test_support` (229 × 97), `copies` (367 × 56), `admission_service` (250 × 78), `verify_mac_offload_test_support` (147 × 125), `herdr` (432 × 40), `copies_test_support` (227 × 73), `session_staff` (446 × 37), `pane_record` (392 × 41), `memory_admit` (338 × 43).
+
+**3. The first wave on AWS.** The first 32 modules start together. Each one spends 26 to 30 s outside its tests; on a 16-vCPU box the first 16 spend about 12 s. On natedev the first wave spends 1 to 4 s. The CPU of most of these modules is the natedev CPU × 1.16, the same ratio as later modules, so the time is a wait, not CPU. It costs about 26 s of box time in each AWS run. The cause is not known: a lock that each module start takes, or a cold disk.
+
+**4. Inside the tests.** The test process and its forks spend about 2,200 s inside tests (2,437 s less about 0.7 s for each of the 326 modules). The records do not split this part. The modules with the most test-process CPU: `review_links/test_serve.py` 89 s, `agents/test_shutdown_cli.py` 66, `production/test_worker.py` 58, `build_queue/test_admission_service.py` 52, `production/test_gate.py` 47, `lib/test_source_scans.py` 41, `herdr/test_turn_end.py` 40, `lint/test_sweep.py` 40, `message/test_send.py` 38, `copies/test_copies.py` 37. The top 25 hold about 1,000 s.
+
+**5. Levers.**
+
+Lever D1 — lighter imports in the shared test support.
+- The support modules in item 2 import a module only in the function or fixture that uses it, as lever B did for the tools.
+- A name that a test patches through the module stays a top-level import.
+- Gain: 100 to 200 CPU s, estimate (part of the 700 s outside tests).
+- Proof: one AWS pair of the test files that import the changed support modules.
+
+Lever D2 — each git fixture repository is built once.
+- The modules with the most git starts: `production/test_merge_checkpoint_batch.py` 14,852, `copies/test_copies.py` 11,771, `production/test_merge_checkpoint.py` 11,417, `agents/test_shutdown_cli.py` 9,905, `build_targets/test_mac_linux.py` 9,856, `production/test_merge_checkpoint_promotion.py` 9,216, `style/test_style_footprint.py` 7,536, `style/test_style_ledger_findings.py` 6,524, `style/test_style_proposals.py` 6,498, `production/test_fast_track.py` 6,295, `worktree/test_worktrees.py` 6,265.
+- A fixture builds its repository once in each test process (`setUpClass` or a module cache) and gives each test a copy (`cp -a`). One `git fast-import` call replaces a chain of `git add` and `git commit` calls where a test needs many commits.
+- Each test still gets its own repository, with the same commits, refs and config.
+- Gain: about half of the 478 s of git CPU, plus the start cost in the test process: 200 to 250 CPU s, estimate.
+- Proof: one AWS pair of these modules.
+
+Lever D3 — a profile of the test process inside tests.
+- The largest part (item 4) has no split in the records. One queued cProfile run of the top 20 modules by test-process CPU (about 900 AWS s) names the hot functions.
+- It is a measure run, so it goes through the queue and only on bob's order. A cProfile share of a function called more than 1M times is an upper bound.
+- The levers from this profile come to builds as a new design.
+
+The first-wave wait (item 3) is box time, not CPU. It goes to the owner of the AWS gate runner: one probe of the module start on a box finds the wait.
+
+**6. What D1 and D2 give.** About 300 to 450 CPU s together, estimate. With the List 643 gap of about 3,300 s (8,894 to 5,597), the lever B and C pairs and D3 decide the rest.
+
+**7. Order.** D1 first, then D2. Each is about one day of work by testcut with subagents. D3 waits for bob's order.
+
+### Phase 30 — List 643: lighter imports in the shared test support (lever D1)  · status: done
+
+#### As-built
+The shared test support, `copies.py` and `admission_service.py` load a module only in the function or fixture that uses it. Names only for types are under `TYPE_CHECKING`. Tip c34b82d28, sent to builds Dec 1.
+
+**Module counts (`-X importtime` repo modules, before → after):**
+- `verify_mac_offload_test_support.py` 137 → 11. The admission, copies, memory, checkout and hold helpers load in the fixture `setUp` or in the helper that uses them.
+- `admission_test_support.py` 107 → 94. `mac_test`, `build_hold` and `build_targets` load in `private_provider_evidence`; the two local ones load only for a local provider.
+- `admission_service.py` 88 → 84. `SuiteMode` loads in `_read_target_evidence`.
+- `copies.py` 64 → 51; `copies_test_support.py` 82 → 62.
+- `staff_test_support.py`: `fake_ssh`, `launch`, `process_group` and three test helpers load where they are used.
+- All test files: repo module loads 120,494 → 110,887. 590 files load fewer modules. No file loads more.
+
+**Gain:** about 14 s of natedev import CPU in each full run, priced by the baseline self times. About 5 s of it loads again in the `setUp` of 36 fixture test files, so the net is about 9 s. This is below the noise of an AWS pair, so the proof is the module count; builds decides on a pair.
+
+**Files:**
+- `scripts/direct/verify_mac_offload_test_support.py`
+- `scripts/build_queue/admission_test_support.py`, `scripts/build_queue/admission_service.py`
+- `scripts/copies/copies.py`, `scripts/copies/copies_test_support.py`
+- `scripts/production/staff_test_support.py`
+
+**Gotchas:**
+- `pane_record` and `models_registry` read `HOME` at import. `StaffTestCase.setUp` patches `HOME`, so a first import inside a test binds a fixture path. `pane_launch` and `pane_record` stay at the top of `staff_test_support`, and `session_staff.py` stays as it was (finding F001).
+- `TEST_HANG_GUARD_SECS` stays at the top of `verify_mac_offload_test_support.py`: a test patches it.
+- `snapshot_codec` reads field annotations with `get_type_hints`, so the annotation names of codec classes stay at the top.
+- `copies.py` is in `scripts/aws_target/hana_runtime.files`, so an import change needs `test_hana_render.py`.
+
+**Ruled out:**
+- `pane_record.py`, `herdr.py`, `memory_admit.py` and `queue_fixture.py`: each top-level import is used at module level, patched, or re-exported.
+- The hub modules `admission_records`, `step_estimator` and `staff` are used at module level (base classes, constants, defaults), so they stay loaded. The phase 29 estimate of 100 to 200 s assumed that they could move.
+
+**Next lever found:** dataclass creation is about half of the import time of the heavy modules (`admission_test_support`: 135 of 275 ms profiled; `admission_records`: 115 dataclasses). Sent to builds as an add-on.
+
+### Phase 31 — List 643: merge_checkpoint makes fewer git calls (lever D2b)  · status: dropped
+
+#### As-built
+Dropped by builds (14:54 EST Dec 1): the gain is about 10 AWS CPU s, and the change needs a shared cache across five modules. No tip. The diff stays in the unit director's scratch folder.
+
+**Measured (git calls, one process for each named test, before → after, all OK):**
+- `test_merge_checkpoint_batch`: 1874 → 1706, 1519 → 1384, 194 → 180, 179 → 166, 297 → 272. Sum 4063 → 3708 (-8.7%).
+- `test_merge_checkpoint`: 332 → 305, 306 → 279.
+
+**Why the gain is small:** most repeats come from about 10 tool runs in one test at the same fixture path. A cache for one tool run only (builds' limit) keeps those repeats, and it must keep them.
+
+**Ruled out:**
+- D2 (fixture build-once): the merge_checkpoint family, copies, shutdown_cli and the style modules already build each fixture once in each class. About 5 AWS CPU s (builds, 14:12 EST Dec 1).
+- D2b (a run-scoped git cache in `merge_checkpoint`, `main_push_lock`, `change_review`, `session_staff` and `worktree_records`, and a fetch skip that each later ref write clears by hand): about 10 AWS CPU s. Simple ranks before fast.
+
+### Phase 32 — List 643: less dataclass creation at import (lever D4)  · status: dropped
+
+#### As-built
+Dropped by builds before code (14:56 EST Dec 1). No tip.
+
+**Measured (natedev, Python 3.13.15, a timer on `dataclasses._process_class`):**
+- One dataclass costs about 66 us. `admission_test_support` import: 864 dataclasses, 53 of 120 ms. `merge_checkpoint` import: 1603 dataclasses, 110 of 251 ms.
+- The 967 test files create about 828,000 dataclasses at import: about 55 s natedev CPU in each full run. All test-process imports are 185 s; the full AWS run is 8,894 s.
+- Of the 66 us: about 42% compiles the generated methods, about 15% is `inspect.signature` for the class `__doc__`, about 8% reads fields.
+
+**Ruled out:**
+- A class docstring skips the `__doc__` signature: thousands of edits for about 8 s.
+- `eq=False`, `repr=False`, `NamedTuple` and late hub imports change behavior. `slots=True` makes creation slower.
+- A fork parent that imports the common modules once (62 to 107 s ceiling): about 1% of the run, and it changes the test runner (builds, 14:56 EST Dec 1).
+
+### Phase 33 — List 1095: linus merge runs can run outside the daily limit  · status: done
+
+#### As-built
+Tip 8674524f6 on branch `testcut-l1095` (from origin/main dbad92b372), sent to builds at 16:54 EST Dec 1. Source: nate (bob tab, about 14:37 EST Dec 1): "One other exception can be merge runs for the linus production - they should be allowed to break through the cap also".
+
+- `merge_checkpoint.py` takes `--outside-daily-limit "<words>"` in a single run, a `--batch` run and a `--from-child` hand-off. Each gate.py command of the run's Merge tests gets the flag and the words, so reruns, base checks, batch module probes and bump gates carry them.
+- A run whose Merge tests are not gate.py stops before any merge with a refusal. With no flag, each command word stays as it was.
+- Only the linus production uses it; that is a showrunner rule, not a code check.
+- Proof: `--affected` on AWS, 742 of 981 modules green, about 10 min on the box, with the override under nate's go.
+
+**Gotcha:** a new copies.py submit replaces each waiting run of the same unit, repository and job kind (all test jobs are one kind) that has no grant and no current AWS assignment (`admission_service.py` `_take_place`). A replaced run's wrapper can still append its `exit=` line to a log path that a new submit reuses.
+
+### Phase 34 — List 643: Python child processes for each test module (measurement)  · status: done
+
+#### As-built
+No repo change. The counts and scripts are in the unit director's scratch folder. The first result went to builds at 15:30 EST Dec 1; a correction followed.
+
+**Method:** `strace -f` on `execve`, `clone`, `vfork` and `fork`, with each SIGCHLD for the child CPU, on up to 3 named tests of each of 971 modules. Each module count is scaled to its test count. The 7 queue-only modules are not measured.
+
+**Result: upper bounds only.** The first figures (21,740 Python children, 974 s count x start-up, 1,952 s Python child CPU, git 376,641 calls and 2,315 s) are too high. Three errors cause it:
+1. The scale by tests / sampled tests also multiplies the starts in class and module set-up.
+2. The SIGCHLD CPU of a child includes the descendants that it reaped, so nested processes count two times.
+3. The 10 ms tick with the 5 ms correction overstates git calls that use about 1 ms.
+
+**Real starts of the 5 slowest-starting tools (phase 35):** `guest.py` 1 (not 98); `cli_driver.py` 10 (not 35); `receive.py` 3; `notice_fixture.py` 27; `cli_probe_test_support` call 6.
+
+**Gotchas:**
+- 16 modules fail when their named tests run directly from a unit worktree: the run folder is under the live build root, and the fixture refuses it (`LiveBuildRootInTest`). They pass in the AWS full runs.
+- The `scripts/lib/py` shim version check starts about 745 times, about 5.5 s CPU. It is small.
+- From 15:49 EST Dec 1 (builds), each new measure runs with the hook on one AWS box with `gate.py --outside-daily-limit`. Ask builds before each submit.
+
+### Phase 35 — List 643: a design for the 5 slowest-starting tools, and a git call ranking  · status: done
+
+#### As-built
+No repo change. The design and the ranking went to builds at 15:51 EST Dec 1. The scripts and outputs are in the unit director's scratch folder. builds accepted no code for the 5 tools and gave no go for the `restore_fixture` template (15:49 EST Dec 1): it is below the bar on AWS.
+
+**5 tools: no code.** Each change is under the 3 CPU s bar of this plan; all 5 together are about 3.5 natedev CPU s.
+- `guest.py` (`aws_target/test_cloud_gate.py`): 1 start, the real candidate guest run that the rule keeps. Saving 0.
+- `cli_driver.py` (`aws_target/test_real_aws_cli.py`): 10 starts in the aws CLI's own nix Python. The AWS module is 0.9 CPU s. Saving 0.
+- `receive.py` (`herdr/test_turn_end.py`): 3 starts, 1.2 s. A sh stand-in for the 2 small payloads saves about 0.75 s.
+- `notice_fixture.py` (`message/test_repeat_guard.py`): 27 starts, 5.9 s. The crash runs need the real chain. Draining the 6 ok and queued runs in the test process saves about 1.9 s.
+- `cli_probe_test_support` call (`buildlog/test_mac_report.py`): 6 starts, 3.3 s; 2.6 s is CLI work that the tests keep. `call_main` refuses, because `setUpModule` mocks `scripts.agents.shutdown.local_machine`. Saving at most 0.6 s.
+
+**Git ranking method:** the 49 modules with the most git calls in phase 34 (64% of its git calls), 582 sampled tests. A git wrapper on PATH times each call with ms resolution. A hook on `TestCase.run` and `Popen.__init__` joins each call to its test and fixture. Per module: the sampled sum plus the trimmed per-test mean times the tests not sampled, so one heavy test counts once.
+
+**Git result (natedev CPU):** 49 modules: 134,219 calls, 172 s. Whole run: about 210,000 calls and 270 s, about 3% of a full run. By subcommand: `rev-parse` 42,877 calls 43.0 s (1.0 ms a call); `push` 1,598 calls 16.2 s (10.1 ms); `fetch` 2,600 calls 12.8 s (4.9 ms); `commit` 6.6 s; `cat-file` 6.3 s; `worktree` 6.3 s; `diff`, `merge-base`, `add`, `ls-tree` 5.0 to 5.6 s each; `init` 1.6 s. Calls that make a repository: 59 s of 172 s.
+
+**Top 5 fixtures by git CPU, and the template repository answer:**
+1. `test_merge_checkpoint_batch.py` `land_batch`: 20.6 s, 16,883 calls from the merge checkpoint code under test. Template: no.
+2. `merge_checkpoint_test_support.py` `run_checkpoint`: 13.1 s, 9,633 calls from the code under test. Template: no.
+3. `test_fast_track.py` `fast_track`: 5.6 s, 4,926 calls from the code under test. Template: no.
+4. `git_test_support.py` `commit_repository`: 4.7 s. 3.6 s is one detached auto maintenance after one large commit in `test_cloud_gate.py`; the gate module CPU (`wait4`) does not count detached work. Template: no.
+5. `gate_test_support.py` `restore_fixture`: 4.3 s, 32 git calls in each test set-up. Template: yes, about 3 to 4 s, at the bar.
+
+**Gotchas:**
+- Python test fixtures that route product git calls through a test-support runner (`merge_checkpoint_test_support.run`) hide the product call site. Classify set-up and product calls by the fixture, not by the innermost caller.
+- The largest git pool is `rev-parse` in the code under test (merge checkpoint and style tools). Fewer calls need a change to that code, not to a fixture.
+
+### Phase 36 — List 643: the remaining levers ranked by AWS CPU  · status: done
+
+#### As-built
+No repo change. The ranking went to builds at 16:25 EST Dec 1 (source: builds, 15:49 EST: "rank the remaining levers by AWS CPU, the largest first, and send me the top 3").
+
+**Split of 49 modules (phase 35 hook data against the AWS median of the 5 newest full runs, 1,298 AWS s):** children about 250 natedev s (22%: git 172, Python tools 71, other about 9); the test process and its forks about 870 natedev s (78%). The phase 29 split (58% children) came from `module_cost` tables with the tick error of phase 34.
+
+**Top 3 (estimated AWS saving):**
+1. D3, the test process inside tests: one profile on one AWS box, then cuts of its hot spots. Pool about 5,000 to 5,800 AWS s. Estimate 150 to 400 AWS s (a cut of 3 to 7%; the profile-led levers of phases 8 to 11 and 24 gave 6 to 40 AWS s each).
+2. `rev-parse` in the merge checkpoint and style code: one call for several refs in one function, with no cache. Pool about 78 AWS s. Estimate 10 to 20 AWS s.
+3. `finished_worktrees.py` starts in `worktree/test_worktrees.py`: about 23 starts at 200 to 350 ms. Estimate 5 to 9 AWS s.
+
+**Gotchas:**
+- The AWS box sends back only the gate record and one log (boot, gate, timeline). A profile on the box needs a measure branch that writes a short summary of each module into that log.
+- The newest full runs have a median of 7,777 AWS s over 980 modules; one run (gate-11fedfb3) has 4,686 s; the median of 5 is robust to it.
+
+### Phase 37 — List 643: the D3 measure branch, a profile of the test process on one AWS box  · status: done
+
+#### As-built
+No repo change. Measure branch `testcut-d3profile` ade4f9851 (from origin/main dbad92b372; never merges). Source: builds, 15:56 EST Dec 1; bob's order 16:22 EST; nate's go in the testcut pane.
+
+- `module_run.py` profiles each gate module's test load and run with `cProfile.Profile(time.process_time)` and writes the top 30 by own CPU; `gate.py` `finish_gate_job` prints them with the prefix `profile| ` into the box log.
+- Run: eu-north-1, c7a.8xlarge, 20 modules, all green; profile 2,738 s own CPU. The result went to builds at about 17:05 EST Dec 1.
+- Largest named lever (L1): `conf_reads.shifted_values` has no cache, and every gate module turns on shift tracing (`module_run.py` line 1165), so each conf read scans each line again. 1.43M calls, 125 s cumulative profiled in 10 of the 20 modules (59 s in `review_links/test_serve`). Estimate 50 to 75 AWS s in those 10 modules.
+- Not named: file and path work in stdlib leaves (`_io.open` 1.97M calls, `posix.open` 824K, `unlink` 744K, `realpath` 608K, about 10M pathlib constructions). An own-time summary cannot name their callers.
+
+**Gotchas:**
+- cProfile about doubles the CPU, mostly on tiny calls. The share of a function with millions of tiny calls is an upper bound.
+- Under the profiler `review_links/test_serve` was red once (a tearDown "Directory not empty" after 524 s) and green on its rerun alone.
+
+### Phase 38 — base red: agents/test_stop_resume load flake  · status: done
+
+#### As-built
+Tip afec329bd6 on `testcut-srflake` (from origin/main dbad92b372). Source: builds, 17:07 EST Dec 1 (base red for linus).
+
+- `scripts/agents/test_stop_resume.py`: the two `escalated.wait(5)` calls wait `HOLDER_END_WAIT_SECONDS` (120 s). The bound only stops a test that hangs. The deadline under test stays 0.5 s and the kill grace 0.2 s. Each assert stays.
+- Proof: `--affected` on AWS with the override, 740 of 740 modules green; `agents/test_stop_resume.py` 33.6 s. Sent to builds Dec 1.
+
+**Gotchas:**
+- Under a load average of 55 to 63 a slow step needs more than 5 s for the deadline to end the holders.
+
+### Phase 39 — List 643: L1, cache the shift marks of a conf text  · status: done
+
+#### As-built
+Tip f772847153 on `testcut-l1cache` (from origin/main dbad92b372). Source: builds, 17:07 EST Dec 1.
+
+- `scripts/lib/conf_reads.py`: `shifted_values` has `lru_cache(maxsize=256)`, keyed by the text, and returns a tuple of `ShiftedValue`. The scan is the same.
+- `scripts/lib/test_conf.py`: `test_shift_marks_scan_each_text_one_time`.
+- Pair on AWS (10 modules, eu-north-1): 741.5 s before, 738.0 s after. Gain 3.5 CPU s (0.5%); 2.6 s in `review_links/test_serve`.
+- Proof: `--affected` on AWS with the override, 754 of 754 modules green.
+
+**Gotchas:**
+- The phase 37 profile gave 125 cumulative s for `shifted_values`; the real gain is 3.5 s. cProfile overstates functions with millions of tiny calls.
+
+### Phase 40 — List 643: D3b, the callers of the top stdlib leaves  · status: done
+
+#### As-built
+No repo change. Measure branch `testcut-d3profile` b4b98fac44 (never merges). Source: builds, 17:07 EST Dec 1.
+
+- `module_run.py` prints "caller|" rows: the top 5 callers of each of the top 8 stdlib leaves, and the repository owner of each leaf.
+- Run: eu-north-1, c7a.8xlarge, the same 20 modules; 18 green. `review_links/test_serve` and `review_links/test_list_page_firefox` were red only under the profiler.
+- Findings:
+  1. The profile overstates in-process CPU by about 3.5x: 2,733 profiled s against 1,571 s for the 20 modules in a normal AWS run.
+  2. About 785 of the 1,571 s are in child processes, which cProfile does not see. D3 counted about 68,800 child starts.
+  3. `module_run.py` `preserve_child_shift_log.launch` owns the largest share of the leaf calls: each Popen builds the full box PATH list (about 150 entries) and encodes about 118 environment keys.
+  4. No in-process tiny-call lever is larger than L1.
+
+### Phase 41 — List 643: D4, the child processes of the 20 profiled modules  · status: done
+
+#### As-built
+No repo change. Measure branch `testcut-d3profile` 249999c42a, fixed in 2ac0283e0a (never merges). Source: builds, 17:32 EST Dec 1.
+
+- `module_run.py` `record_children` reaps each child with `os.wait4` and prints "child|" rows: CPU, starts and ms per start by program and by test, and the recorded CPU against all child CPU. The call profile is off.
+- Run: eu-north-1, c7a.8xlarge, 20 of 20 modules green. The recorder saw 888.7 of 895.2 s child CPU in 80,677 children; the test processes used 461 s. Children are 66% of the CPU of these modules.
+- Top programs: the browser guardian (`python3 -I`, `process_supervisor`) 207 s in 190 starts; git 150 s in 73,455 starts (2.0 ms each); bash 125 s (85 s in the `test_mac_linux` SSH fixture hops); `python3 -c` 71 s; `statusline.sh` 60 s; fork children 52 s (41 s in `test_copy_order`); the codex fake 34 s.
+- Next levers sent to builds: D5 (the browser CPU by test), then L2 (the costly browser tests) and L3 (a cheaper codex fake in `test_codex_hooks`).
+
+**Gotchas:**
+- The first box run (249999c42a) hung in `production/test_gate.py`. The recorder looked up `os.wait4` at each call, and `test_guest_report_prints_failure_tails_and_pending_modules` patches `os.wait4` to return pid 0, so `Popen.wait` spun with no end. The test also ignores SIGTERM. The fix binds the real `os.wait4` once and makes the lock reentrant.
+- A child counts for the test that started it. The browser guardian starts in the first browser test of a module and serves all of them.
+
+
+### Phase 42 — List 643: D5, the browser CPU by test  · status: done
+
+#### As-built
+No repo change. Measure branch `testcut-d3profile` 08c964ca57 (never merges). Source: builds, 18:17 EST Dec 1.
+
+- `module_run.py` `record_children` reads the CPU of each live child's process tree from /proc at each test start and end. It prints the growth by test and child program as "child| live" rows.
+- Run: eu-north-1, c7a.8xlarge, 3 of 3 browser modules green. Guardian CPU 169.5 s: `test_list_page` 77.0 s in 2 starts, `test_review_page` 36.6 s in 1 start, `test_serve` 55.9 s in 18 starts.
+- No single test is costly. In `test_list_page` the browser uses 0.69 core for the full module time (83.1 s CPU in 120.9 s wall). The top test is 4.9 s.
+- builds read D5 at 18:30 EST and gave the go for the L2 measures and the L3 read (phase 43).
+
+### Phase 43 — List 643: L2 and L3 measures, the test_serve.py cut, and two base red flakes  · status: done
+
+#### As-built
+Sources: builds, 18:30, 19:14, 19:34, 19:35, 19:38 and 19:39 EST Dec 1. Measure branches `testcut-d3profile` and `testcut-l2serve` are removed.
+
+- L2 `test_list_page` and `test_review_page` (box trace, each fourth test): the CPU is page load and render in each test, about 6.4 pages for each test. There is no idle load (timers 0.24 s, animation frames 0.17 s of 22.9 s traced). No cheap cut; builds chose no page-load cut.
+- L2 `test_serve`: each version notice test started its own Firefox, at about 2.6 CPU s for each start. Cut: the tests share one Firefox for the module. The three lifecycle tests check the same three behaviors on the shared Firefox, with an Assertion-Change line each (builds go 19:14). AWS pair, c7a.8xlarge eu-north-1, control `test_review_page`: 130.20 -> 95.33 CPU s; control-scaled gain 29.19 s (22.4 %). Tip `testcut-serveff` 5f8b38e67e, green --affected (738 modules).
+- L3 `test_codex_hooks`: 1491 codex fake starts at 22.8 ms (34 s) and 85 installer runs at 340 ms (28.9 s). The cost is the installer design, a new app-server for each step. builds chose no L3 change.
+- Temp git flake (`test_verify_nix_shell`, `test_coverage_overlap`): a commit starts detached `git maintenance`, which writes in .git/objects after the commit returns, so the TemporaryDirectory removal fails. `module_run.private_run_roots` adds maintenance.auto=false through GIT_CONFIG_COUNT for every gate module; fixtures that drop the GIT_ variables add `git_test_support.NO_DETACHED_MAINTENANCE`. Tip `testcut-gitflake` 327b1278ba, green --affected (771 modules).
+- Sampler flake (`test_invoke_scope`): `process_running` read a reaped zombie as running when the reap fell between its signal check and its stat read. It now returns False for a missing stat file when procfs exists. Tip `testcut-sampler` 2454dc4d57, green --affected (739 modules).
+
+**Gotchas:**
+- With `GIT_CONFIG_GLOBAL=/dev/null`, `maintenance.auto` is on. strace shows 1 maintenance process for each commit without the setting, 0 with it.
+- `cleanup_old_folders` refuses an environment with GIT_CONFIG_COUNT, so its tests remove the runner setting in setUp.
+- `finish-phase` and `start-phase` print "phase table not written: StaffUnreadable" for run owner da82452f; the phase records are written.
+
+### Phase 44 — List 643: history readers skip a removed run owner (StaffUnreadable fix)  · status: done
+
+#### As-built
+Sources: builds, 20:11, 20:18 and 21:00 EST Dec 1.
+
+- Cause: since 8bf72b40f9 (11-27), `agents retire` removes an old retired unit's staff row. The run history keeps its `owner_staff_id`. The strict `unit_runs.run_owner` raised StaffUnreadable for the absent row, so the first retired owner (da82452f, the cargo-port "tile" unit, 17 runs) stopped each scan of past runs. Two more owners had no row: fc0ab8f8 (6 runs) and 51607412 (1 run).
+- Main bf0d322616 and e1c2023b75 (an sdlc order, 19:12 and 19:25 EST) added `unit_runs.recorded_run_owner` for `plan_history.plan_runs`, project timing and `unit_lookup.read_run_states`. My first tip did the same and conflicted, so it was not sent and is removed.
+- `pass_record.staff_directory` still used `run_owner`. `progress_history.events_for_worktrees` calls it, so `merge_checkpoint.merged_checkpoints` and `production_lifecycle.py load --resume` still stopped ("input: failed"). Tip `testcut-staffdir` d86dd8eaaa moves it to `recorded_run_owner`, green --affected (743 modules). builds verified it at linus 21:00 EST.
+- No line names a retired owner: it is normal history, not a fault.
+
+**Gotchas:**
+- `StaffUnreadable` is an `OSError`. In `load` it was raised outside the session `try`, so it showed as "input: failed".
+- A probe of the worktree code must run through the worktree's own `scripts/lib/py`, or it imports the live `~/.claude` modules.

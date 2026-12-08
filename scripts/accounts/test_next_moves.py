@@ -10,6 +10,7 @@ from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import math
+import os
 from pathlib import Path
 from typing import cast, override
 from unittest.mock import ANY, patch
@@ -55,6 +56,16 @@ class NextMovesTests(unittest.TestCase):
         self.assertNotIn('"else"', document)
         self.assertEqual(next_moves.decode_next_moves(document), (legacy,))
         self.assertEqual(legacy.fallback_targets, ())
+
+    def test_recovery_uses_the_first_scheduled_move_in_the_saved_family(self) -> None:
+        claude = next_moves.ClaudeGroupMove("unit", "units", 0, 0, "claude2", NOW)
+        codex = next_moves.WorkersMove("codex", 0, next_moves.CodexWorkersTarget("codex2"), NOW)
+        switch = next_moves.WorkersMove("switch", 0, next_moves.WorkersToClaude(), NOW)
+        queue = next_moves.decode_next_moves(next_moves.encode_next_moves((claude, switch, codex)))
+        self.assertTrue(next_moves.has_same_family_move(queue, "units", "claude"))
+        self.assertFalse(next_moves.has_same_family_move(queue, "workers", "claude"))
+        self.assertFalse(next_moves.has_same_family_move(queue, "workers", "codex"))
+        self.assertTrue(next_moves.has_same_family_move((claude, codex, switch), "workers", "codex"))
 
     def test_legacy_log_defaults_to_all_models_and_fable_round_trips(self) -> None:
         legacy = {"id": "old", "group": "units", "at_percent": 7, "to": "claude2", "added_at": NOW.isoformat()}
@@ -138,6 +149,23 @@ class NextMovesTests(unittest.TestCase):
                 self.assertEqual(next_moves.read_next_moves(), ())
                 self.assertIn("auto: " + entry.id, accounts.roles_history_file().read_text())
                 self.assertEqual(fixture.notifications, [])
+
+    def test_zero_percent_entry_waits_until_the_source_has_no_quota(self) -> None:
+        with self.watch_fixture() as fixture:
+            _ = fixture.groups()
+            _ = fixture.owner("unit", host="unit")
+            fixture.reading(watch_tests.SOURCE_LOGIN, 0.5)
+            fixture.reading(watch_tests.TARGET_LOGIN, 80)
+            entry = next_moves.set_first_next_move("units", 0, "claude2")
+
+            _ = refusal_watch.run_auto_moves(watch_tests.NOW)
+            self.assertEqual(next_moves.read_next_moves(), (entry,))
+            self.assertEqual(fixture.moves.calls, [])
+
+            fixture.reading(watch_tests.SOURCE_LOGIN, 0)
+            _ = refusal_watch.run_auto_moves(watch_tests.NOW)
+            self.assertEqual([call.target for call in fixture.moves.calls], ["claude2"])
+            self.assertEqual(next_moves.read_next_moves(), ())
 
     def test_due_entry_uses_else_for_each_blocked_first_target(self) -> None:
         for cause in ("low", "zero", "stale", "missing reading", "refusal", "login", "missing account"):
@@ -358,6 +386,31 @@ class NextMovesTests(unittest.TestCase):
         with self.assertRaises(next_moves.NextMoveError):
             _ = next_moves.set_first_next_move("units", 1, "codex2")
         self.assertEqual(next_moves.read_next_moves(), (runner, changed_percent, later))
+
+    def test_reset_entry_replaces_the_first_entry_round_trips_and_lists_its_time(self) -> None:
+        reset = next_moves.TargetReset(NOW + timedelta(hours=5))
+        _ = next_moves.add_next_move("units", 5, "claude4", next_moves.HalfPointHold(), fallback_targets=("claude2",))
+        entry = next_moves.set_first_next_move("units", 0, "claude3", at_reset=reset)
+        assert isinstance(entry, next_moves.ClaudeGroupMove)
+        self.assertEqual((entry.at_reset, entry.hold_mode, entry.fallback_targets, entry.measure),
+                         (reset, next_moves.FixedHold(0), (), next_moves.QuotaMeasure.ALL_MODELS))
+        self.assertEqual(next_moves.read_next_moves(), (entry,))
+        self.assertIn('"at_reset": "2026-10-17T05:00:00+00:00"', next_moves.encode_next_moves((entry,)))
+        self.assertEqual(next_moves.set_first_next_move("units", 0, "claude3", at_reset=reset), entry)
+        with patch.dict(os.environ, {"USER_ZONE": "UTC"}):
+            self.assertEqual(next_moves.format_next_move_trigger(entry), "claude3 reset Sat 10-17 05:00 UTC")
+        percent = next_moves.set_first_next_move("units", 1, "claude3")
+        assert isinstance(percent, next_moves.ClaudeGroupMove)
+        self.assertEqual(percent.at_reset, next_moves.NO_TARGET_RESET)
+        self.assertNotIn('"at_reset"', next_moves.encode_next_moves((percent,)))
+        with self.assertRaisesRegex(next_moves.NextMoveError, "reset entry takes no percent"):
+            _ = next_moves.ClaudeGroupMove("bad", "units", 1, 0, "claude2", NOW, at_reset=reset)
+        with self.assertRaises(next_moves.NextMoveError):
+            _ = next_moves.TargetReset(datetime(2026, 10, 17))
+        workers = {"id": "w", "group": "workers", "at_percent": 0, "to": "codex2", "added_at": NOW.isoformat(),
+                   "at_reset": reset.at.isoformat()}
+        with self.assertRaisesRegex(next_moves.NextMoveError, "workers entries cannot move at a reset"):
+            _ = next_moves.decode_next_moves(json.dumps([workers]))
 
     def test_remote_set_first_keeps_the_hosts_hold_and_fallback_in_one_write(self) -> None:
         original = next_moves.add_next_move("units", 1, "claude2", next_moves.HalfPointHold(),

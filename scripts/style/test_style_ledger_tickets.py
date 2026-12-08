@@ -5,7 +5,7 @@ from __future__ import annotations
 from scripts.agents import remote
 
 from scripts.style.ledger_test_support import add_saved_reservation_path, legacy_overlapping_tickets
-from scripts.style.ledger_test_support import DEFAULT_STYLE_ASSIGNMENTS, ticket_owner_id, write_style_units
+from scripts.style.ledger_test_support import DEFAULT_STYLE_ASSIGNMENTS, merged_not_built, ticket_owner_id, write_style_units
 
 import unittest
 import io
@@ -530,7 +530,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
             _ = connection.executemany("UPDATE held_findings SET kind='restructure' WHERE finding_id=?",
                                        [(identity,) for identity in ids])
         ledger.ticket_restore_checkpoint("1")
-        self.assertEqual(len(ledger.ticket_merge("1")), len(ids))
+        self.assertEqual(len(merged_not_built(ledger.ticket_merge("1"))), len(ids))
         self.assertEqual(self.ticket_row("1")[0], "merged")
         rule_file = self.rule_dir / "decision.md"
         _ = rule_file.write_text(rule_file.read_text() + "New requirement after merge.\n")
@@ -915,10 +915,10 @@ class StyleLedgerTicketsTests(LedgerTestCase):
         executable = self.root / "failed-reader"
         read_tip = cast(Callable[[Path, str], style_ledger.RepositoryTip], vars(style_ledger)["_tip"])
         with mock.patch.dict(os.environ, {"CONF_DIR": str(self.root)}):
-            _ = settings.write_text("reader=python\n")
+            _ = settings.write_text("reader=python\nselection=python\nmembership=python\n")
             cache = style_ledger.GitReadCache(self.repo)
             _ = cache.tip(self.initial_tip)
-            _ = settings.write_text("reader=rust\n")
+            _ = settings.write_text("reader=rust\nselection=python\nmembership=python\n")
             for failure, command in (("exit", "exit 7"), ("reply", "printf 'invalid JSON\\n'")):
                 _ = executable.write_text(f"#!/bin/sh\n{command}\n")
                 executable.chmod(0o700)

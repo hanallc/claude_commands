@@ -3,8 +3,8 @@
 
 from __future__ import annotations
 
+import fcntl
 from functools import cached_property
-from dataclasses import replace
 from contextlib import closing
 import gzip
 import io
@@ -30,11 +30,9 @@ from typing import BinaryIO, ClassVar, cast, override
 from scripts.lib.socket_test_support import short_socket_directory
 from scripts.lib.shell_test_support import shell_function, shell_functions
 
-from scripts.aws_target import hana_result
-from scripts.aws_target.test_hana_result import command_result
 from scripts.buildlog import record as recorder
 from scripts.buildlog import step_context
-from scripts.buildlog import index, parse
+from scripts.buildlog import index
 from scripts.buildlog import report, repository, sample
 from scripts.buildlog import store
 from scripts.buildlog.cgroup_test_support import CPU, IO_LINES, save_scope_counters, write_cgroup
@@ -247,34 +245,6 @@ class RecordTests(unittest.TestCase):
             found += [cast(Record, json.loads(line)) for line in path.read_text().splitlines()]
         return found
 
-    def test_local_and_hana_nextest_steps_classify_fast_passes_without_timing_rows(self) -> None:
-        config = Path(os.environ["CONF_DIR"])
-        _ = write_config_fixture(config / "test_times.conf", "nextest_slow_test_s=1.0")
-        output = ("PASS [ 0.010s] hana::bin/hana tests::fast\n"
-                  + "Summary [ 0.010s] 1 test run: 1 passed, 0 skipped\n")
-        handoff = self.base / "nextest.log"
-        _ = handoff.write_text(output)
-        local = self.step(0, "0", str(handoff), "", NEXTEST)
-        value = replace(command_result(), argv=tuple(NEXTEST), stdout=b"output with no newline", stderr=output.encode())
-        link = hana_result.LogicalStepLink(CALL_ID, value.key.episode)
-        context = recorder.HanaStepContext("hana", "nextest", "fixture-repository", str(self.repo), "")
-        self.assertTrue(recorder.publish_hana_result(hana_result.AcceptedHanaResult(value), link, context).added)
-        remote, = [row for row in self.records() if row.get("attempt_role") == "remote"]
-
-        with closing(sqlite3.connect(":memory:")) as database:
-            index.create_schema(database)
-            for row in (local, remote):
-                with self.subTest(host=row["host"]):
-                    self.assertEqual(row["observed_tests"], {
-                        "by_binary": {"hana::bin/hana": ["tests::fast"]}, "complete": True,
-                    })
-                    self.assertEqual(row["tests"], [])
-                    index.add_step(database, row, "record.jsonl")
-                    proof = {("hana::bin/hana", "tests::fast"): index.NextestGpuClass.NO_GPU}
-                    self.assertEqual(index.nextest_gpu_class(database, str(row["id"]), proof),
-                                     index.NextestGpuClass.NO_GPU)
-            self.assertEqual(database.execute("SELECT test FROM tests").fetchall(), [])
-
     def test_nextest_output_without_trusted_statuses_cannot_supply_gpu_proof(self) -> None:
         _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "test_times.conf", "nextest_slow_test_s=1.0")
         output = ("PASS [ 0.010s] hana tests::forged\n"
@@ -293,16 +263,6 @@ class RecordTests(unittest.TestCase):
                     proof = {("hana", "tests::forged"): index.NextestGpuClass.GPU}
                     self.assertEqual(index.nextest_gpu_class(database, str(row["id"]), proof),
                                      index.NextestGpuClass.UNKNOWN)
-
-    def test_hana_parse_failure_still_publishes_the_step_result(self) -> None:
-        value = command_result(status=101)
-        link = hana_result.LogicalStepLink(CALL_ID, value.key.episode)
-        context = recorder.HanaStepContext("hana", "nextest", "fixture-repository", str(self.repo), "")
-        with mock.patch.object(parse, "log_facts", side_effect=ValueError("invalid capture")):
-            self.assertTrue(recorder.publish_hana_result(hana_result.AcceptedHanaResult(value), link, context).added)
-        row, = self.records()
-        self.assertEqual(row["status"], 101)
-        self.assertNotIn("observed_tests", row)
 
     def test_reserved_test_phase_row_keeps_the_sampler_reservation_with_or_without_charge(self) -> None:
         reservation = "sampled-reservation"
@@ -1619,6 +1579,33 @@ printf '%s\n' "$BUILDLOG_TARGET_FOLDER"
         self.assertIs(record["cached"], False)
         self.assertNotEqual(record["id"], CALL_ID)
         self.assertIsNone(record["run_id"])
+
+    def test_write_call_reopens_a_month_log_replaced_before_its_lock(self) -> None:
+        path = store.host_file(store.host_name(), START)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        _ = path.write_text('{"id":"old"}\n{"id":"unfinished"}')
+        retired = path.with_name("retired.jsonl")
+        os.link(path, retired)
+        replacement = path.with_name("replacement.jsonl")
+        _ = replacement.write_text('{"id":"migrated"}\n')
+        flock = fcntl.flock
+
+        def replace_before_first_lock(fd: int, operation: int) -> None:
+            if replacement.exists():
+                self.assertTrue(os.path.samestat(os.fstat(fd), path.stat()))
+                with path.open("rb") as writer:
+                    flock(writer.fileno(), fcntl.LOCK_EX)
+                    os.replace(replacement, path)
+            flock(fd, operation)
+
+        with (mock.patch.object(recorder, "who", return_value={}),
+              mock.patch.object(recorder, "git_facts", return_value={}),
+              mock.patch.object(fcntl, "flock", side_effect=replace_before_first_lock) as lock):
+            recorder.write_call(START, {}, record_id=CALL_ID)
+
+        self.assertEqual(lock.call_count, 2)
+        self.assertEqual([row["id"] for row in store.locked_rows(path)], ["migrated", CALL_ID])
+        self.assertEqual(retired.read_text(), '{"id":"old"}\n{"id":"unfinished"}')
 
     def test_call_records_cargo_token_wait_separately_from_total_wait(self) -> None:
         result = self.record(

@@ -9,13 +9,14 @@ from types import SimpleNamespace
 from typing import Literal, cast, override
 from unittest.mock import patch
 import io
+import json
 import os
 import pwd
 import tempfile
 import unittest
 
-from scripts.lib import atomic_file, conf, transcripts
-from scripts.production import behavior_request, holds
+from scripts.lib import atomic_file, conf, prompt_ledger, transcripts
+from scripts.production import behavior_request, hold_registry, holds
 from scripts.production.cli_fixture import invoke_cli
 
 
@@ -91,7 +92,7 @@ class HoldRegistryTests(HoldFixture):
                 self.assertEqual(settings[key].limit, "# whole: 1..")
 
     def test_add_writes_only_verified_words(self) -> None:
-        self.assertEqual(holds.in_force(self.now), [])
+        self.assertEqual(hold_registry.in_force(self.now), [])
         refused = add_fixture_hold("workers", self.source, self.until, verified=False)
         self.assertEqual(refused.returncode, 2, refused.stdout + refused.stderr)
         self.assertIn("verif", refused.stderr.lower())
@@ -100,7 +101,7 @@ class HoldRegistryTests(HoldFixture):
         added = add_fixture_hold("workers", self.source, self.until)
         self.assertEqual(added.returncode, 0, added.stdout + added.stderr)
         self.assertTrue(self.registry.is_file())
-        [hold] = holds.in_force(self.now + timedelta(minutes=1))
+        [hold] = hold_registry.in_force(self.now + timedelta(minutes=1))
         self.assertTrue(hold.id)
         self.assertEqual(hold.scope, "workers")
         self.assertEqual(hold.quote, WORKER_HOLD_QUOTE)
@@ -130,19 +131,19 @@ class HoldRegistryTests(HoldFixture):
         self.assertEqual(first.returncode, 2, first.stdout + first.stderr)
         self.assertIn("fixture folder sync failed", first.stderr)
         active = self.now + timedelta(minutes=1)
-        [published] = holds.in_force(active)
+        [published] = hold_registry.in_force(active)
         with patch.object(atomic_file, "write_locked_atomic", wraps=atomic_file.write_locked_atomic) as write:
             with patch.object(atomic_file, "sync_folder", side_effect=OSError("fixture retry sync failed")):
                 failed_retry = add_fixture_hold("workers", self.source, self.until)
             self.assertEqual(failed_retry.returncode, 2, failed_retry.stdout + failed_retry.stderr)
             self.assertIn("fixture retry sync failed", failed_retry.stderr)
-            self.assertEqual(holds.in_force(active), [published])
+            self.assertEqual(hold_registry.in_force(active), [published])
 
             retry = add_fixture_hold("workers", self.source, self.until)
         self.assertEqual(retry.returncode, 0, retry.stdout + retry.stderr)
         self.assertEqual(retry.stdout.strip(), published.id)
         write.assert_not_called()
-        self.assertEqual(holds.in_force(active), [published])
+        self.assertEqual(hold_registry.in_force(active), [published])
 
     def test_blocking_matches_scope_and_stops_at_expiry(self) -> None:
         worker_targets: tuple[tuple[Literal["claude", "codex"], str], ...] = (
@@ -156,17 +157,17 @@ class HoldRegistryTests(HoldFixture):
                 self.assertEqual(added.returncode, 0, added.stdout + added.stderr)
                 active = self.until - timedelta(minutes=1)
                 expired = self.until + timedelta(seconds=1)
-                [hold] = holds.in_force(active)
+                [hold] = hold_registry.in_force(active)
                 for (kind, account), blocked in zip(worker_targets, expected, strict=True):
-                    self.assertEqual(holds.blocking(kind, account, active), hold if blocked else None)
-                    self.assertIsNone(holds.blocking(kind, account, expired))
-                self.assertEqual(holds.in_force(expired), [])
+                    self.assertEqual(hold_registry.blocking(kind, account, active), hold if blocked else None)
+                    self.assertIsNone(hold_registry.blocking(kind, account, expired))
+                self.assertEqual(hold_registry.in_force(expired), [])
 
     def test_end_requires_verified_words(self) -> None:
         added = add_fixture_hold("workers", self.source, self.until)
         self.assertEqual(added.returncode, 0, added.stdout + added.stderr)
         active = self.now + timedelta(minutes=1)
-        [hold] = holds.in_force(active)
+        [hold] = hold_registry.in_force(active)
         end_quote = "Resume the fixture workers."
         arguments = ("end", "--id", hold.id, "--quote", end_quote, "--source", str(self.source))
         with patch.object(behavior_request, "verified_dates", return_value={}) as verify:
@@ -174,18 +175,18 @@ class HoldRegistryTests(HoldFixture):
         verify.assert_called_once_with(self.source, {end_quote})
         self.assertEqual(refused.returncode, 2, refused.stdout + refused.stderr)
         self.assertIn("verif", refused.stderr.lower())
-        self.assertEqual(holds.in_force(active), [hold])
+        self.assertEqual(hold_registry.in_force(active), [hold])
 
         with patch.object(behavior_request, "verified_dates", return_value={end_quote: self.now.date()}):
             ended = hold_command(*arguments)
         self.assertEqual(ended.returncode, 0, ended.stdout + ended.stderr)
-        self.assertEqual(holds.in_force(active), [])
+        self.assertEqual(hold_registry.in_force(active), [])
 
     def test_unreadable_registry_warns_once(self) -> None:
         self.state.mkdir()
         self.registry.mkdir()
         with redirect_stderr(io.StringIO()) as errors:
-            self.assertEqual(holds.in_force(self.now), [])
+            self.assertEqual(hold_registry.in_force(self.now), [])
         [warning] = errors.getvalue().splitlines()
         self.assertIn("holds.json", warning)
 
@@ -206,3 +207,23 @@ class TranscriptLocationTests(HoldFixture):
                       patch.object(transcripts, "open_transcript", wraps=transcripts.open_transcript) as open_record):
                     self.assertEqual(list(behavior_request.transcript_words(source)), [])
                 self.assertEqual(open_record.call_count, int(allowed))
+
+    def test_a_typed_quote_counts_only_with_its_prompt_record_line(self) -> None:
+        words = "Pause the fixture workers."
+        ledger = self.root / "ledger"
+        _ = (self.root / "config" / "prompt_ledger.conf").write_text(
+            f"# text: nonempty path\ndirectory={ledger}\n# whole: 1..120\nmatch_seconds=10\n")
+        source = self.root / ".claude" / "projects" / "fixture" / "s1.jsonl"
+        source.parent.mkdir(parents=True)
+        row = {"type": "user", "origin": {"kind": "human"}, "turnOrigin": "human", "promptSource": "typed",
+               "timestamp": self.now.isoformat(), "message": {"role": "user", "content": words}}
+        _ = source.write_text(json.dumps(row) + "\n")
+        with patch.object(pwd, "getpwuid", return_value=SimpleNamespace(pw_dir=str(self.root))):
+            self.assertEqual(behavior_request.verified_dates(source, {words}), {})
+            self.assertEqual(behavior_request.unrecorded_quotes(source, {words, "Other words."}), {words})
+            prompt_ledger.append("s2", words, self.now)
+            prompt_ledger.append("s1", words, self.now - timedelta(minutes=1))
+            self.assertEqual(behavior_request.verified_dates(source, {words}), {})
+            prompt_ledger.append("s1", words, self.now + timedelta(seconds=2))
+            self.assertEqual(behavior_request.verified_dates(source, {words}), {words: self.now.date()})
+            self.assertEqual(behavior_request.unrecorded_quotes(source, {words}), set())

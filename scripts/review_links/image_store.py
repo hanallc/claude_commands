@@ -6,10 +6,13 @@ import json
 import re
 import secrets
 import shutil
+import stat
 import tempfile
 from collections.abc import Iterator
 from datetime import UTC, datetime
 from dataclasses import dataclass
+from enum import Enum
+from hashlib import file_digest, sha256
 from pathlib import Path
 from typing import NotRequired, TypedDict, cast
 
@@ -21,12 +24,16 @@ from scripts.review_links import question_record
 CHANGE_FOLDER = "change-images"
 IMAGES_FOLDER = "images"
 RECORD = ".review-link-image.json"
+REMOVED = "removed_from_mockups"
 DRAFT_PREFIX = ".review-link-draft-"
 SUFFIXES = frozenset((".png", ".jpg", ".jpeg", ".gif", ".webp"))
 IDENTITY = re.compile(r"[0-9a-f]{12}")
 _ANSWERS_PREFIX = ".review-link-image-answers-"
 _LIST_ITEM_ID = re.compile(r"L[1-9][0-9]*")
 LOCK = ".review-link-images.lock"
+# The first line of a Mockups page answer message is this prefix and then the answer.
+ANSWER_PREFIX = "From the user (via the Mockups page): "
+APPROVED_ANSWER = "your image is approved."
 # Chrome clips a headless screenshot below about 150 pixels.
 MIN_OUTPUT_IMAGE_HEIGHT = 160
 
@@ -112,14 +119,26 @@ def _answers_path(directory: Path, identity: str) -> Path:
     return directory / f"{_ANSWERS_PREFIX}{identity}.json"
 
 
-def deleted_answer_ids(directory: Path) -> Iterator[str]:
-    """Find saved answers for pictures with no picture record."""
+def is_removed(folder: Path) -> bool:
+    """Check the removal marker for a picture."""
+    try:
+        _ = (folder / REMOVED).lstat()
+    except FileNotFoundError:
+        return False
+    return True
+
+
+def deleted_answer_ids(directory: Path, *, include_removed: bool = False) -> Iterator[str]:
+    """Find saved answers for missing records and, if requested, removed pictures."""
     for path in sorted(directory.glob(f"{_ANSWERS_PREFIX}*.json")):
         identity = path.stem.removeprefix(_ANSWERS_PREFIX)
         folder = directory / identity
         if not IDENTITY.fullmatch(identity) or path.is_symlink() or folder.is_symlink():
             continue
         try:
+            if include_removed and is_removed(folder):
+                yield identity
+                continue
             _ = (folder / RECORD).lstat()
         except FileNotFoundError:
             yield identity
@@ -174,6 +193,66 @@ def read_answers(directory: Path, identity: str) -> ImageAnswers:
             saved["words"] = words
         answers["attempts"][key] = saved
     return answers
+
+
+@dataclass(frozen=True)
+class LivePicture:
+    identity: str
+
+
+class PictureUnavailable(Enum):
+    DELETED = "no picture or live replacement"
+
+
+class PictureRecordReadError(OSError):
+    """An existing picture has an unreadable record."""
+
+
+def picture_replacement_chain(directory: Path, identity: str) -> Iterator[str]:
+    """Yield each picture ID before reading its answers for the next ID."""
+    seen: set[str] = set()
+    while identity and identity not in seen:
+        seen.add(identity)
+        yield identity
+        try:
+            identity = read_answers(directory, identity).get("replaced_by", "")
+        except (FileNotFoundError, ValueError):
+            return
+
+
+def picture_link_destination(directory: Path, identity: str) -> LivePicture | PictureUnavailable:
+    """Find the first picture with a readable record in the replacement chain."""
+    for current in picture_replacement_chain(directory, identity):
+        folder = directory / current
+        # Replacement saves the answers before it removes the picture folder.
+        try:
+            mode = folder.lstat().st_mode
+        except FileNotFoundError:
+            continue
+        try:
+            if not stat.S_ISDIR(mode):
+                raise ValueError("Expected a picture folder.")
+            _ = read_record(folder)
+        except (OSError, ValueError, RecursionError) as error:
+            raise PictureRecordReadError(f"Cannot read the picture record in {folder}.") from error
+        return LivePicture(current)
+    return PictureUnavailable.DELETED
+
+
+def approved_at(identity: str) -> datetime | None:
+    """Return when the last Mockups page answer for the picture said approved, or None."""
+    if not IDENTITY.fullmatch(identity):
+        return None
+    directory = change_routing.review_root() / IMAGES_FOLDER
+    try:
+        answers = read_answers(directory, identity)
+        saved = _answers_path(directory, identity).stat().st_mtime
+    except (OSError, ValueError):
+        return None
+    last = next(reversed(answers["attempts"].values()), None)
+    if last is None or last["message"].partition("\n")[0] != ANSWER_PREFIX + APPROVED_ANSWER:
+        return None
+    return datetime.fromtimestamp(saved, UTC)
 
 
 def write_answers(directory: Path, answers: ImageAnswers) -> None:
@@ -248,7 +327,7 @@ class ImageQuestionStore:
         if not IDENTITY.fullmatch(item):
             raise question_record.AnswerRefused('not an image id')
         folder = self.root / item
-        if folder.is_symlink() or not folder.is_dir():
+        if folder.is_symlink() or not folder.is_dir() or is_removed(folder):
             raise question_record.AnswerRefused(f'no image {item}')
         return folder
 
@@ -365,8 +444,18 @@ def change_image(root: Path, identity: str) -> str:
     return f"/{CHANGE_FOLDER}/{identity}/{file.name}" if file is not None else ""
 
 
+def registered_change_digest(identity: str) -> str:
+    """Hash the image that the change store published."""
+    folder = change_routing.review_root().resolve() / CHANGE_FOLDER
+    image = _checked_image_file(folder / identity) if IDENTITY.fullmatch(identity) else None
+    if image is None:
+        raise ValueError(f"{identity}: no such change image")
+    with image.open("rb") as stream:
+        return file_digest(stream, "sha256").hexdigest()
+
+
 def copy_page_image(identity: str) -> str:
-    """Copy an Images page file into the change store and return its new id, or an empty string."""
+    """Copy a Mockups page file into the change store and return its new id, or an empty string."""
     if not IDENTITY.fullmatch(identity):
         return ""
     file = _checked_image_file(change_routing.review_root() / IMAGES_FOLDER / identity)
@@ -388,7 +477,19 @@ def remove_change(root: Path, identity: str) -> None:
 
 def register_output(output: Path) -> str:
     """Render command output as a dark terminal image and register it."""
-    text = output.read_text(encoding="utf-8", errors="replace").expandtabs(4)
+    return capture_output(output).identity
+
+
+@dataclass(frozen=True)
+class RegisteredOutput:
+    identity: str
+    input_digest: str
+
+
+def capture_output(output: Path) -> RegisteredOutput:
+    """Register an image and hash the input that produced it."""
+    data = output.read_bytes()
+    text = data.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n").expandtabs(4)
     lines = text.splitlines() or [""]
     width = min(1440, max(640, max(map(len, lines)) * 9 + 48))
     with tempfile.TemporaryDirectory(prefix="change-output-") as temporary:
@@ -413,4 +514,4 @@ def register_output(output: Path) -> str:
         window_height = min(4096, max(MIN_OUTPUT_IMAGE_HEIGHT, int(size[1])))
         run_process_group([*chrome, f"--window-size={width},{window_height}", f"--screenshot={shot}", page.as_uri()],
                           timeout=30).check_returncode()
-        return register_change(shot)
+        return RegisteredOutput(register_change(shot), sha256(data).hexdigest())

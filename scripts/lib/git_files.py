@@ -8,14 +8,16 @@ from __future__ import annotations
 
 import codecs
 import errno
+import fcntl
 import os
 import re
 import stat
 import subprocess
+import sys
 import time
 from collections import deque
-from collections.abc import Callable, Generator
-from contextlib import closing, contextmanager
+from collections.abc import Callable, Generator, Iterable
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
@@ -75,6 +77,112 @@ class Checkout:
     common_dir: Path
     git_dir_status: os.stat_result = field(compare=False, repr=False)
     common_dir_status: os.stat_result = field(compare=False, repr=False)
+
+
+def descriptor_path(descriptor: int) -> Path:
+    """Name a Linux descriptor in the process that uses it."""
+    return Path("/proc/self/fd") / str(descriptor)
+
+
+def _check_directory_path(path: Path, descriptor: int) -> None:
+    try:
+        current = os.open(path, _DIRECTORY_FLAGS)
+    except OSError as error:
+        raise OSError(f"{path}: the open directory has no checked pathname") from error
+    try:
+        if not os.path.samestat(os.fstat(current), os.fstat(descriptor)):
+            raise OSError(f"{path}: the open directory has no checked pathname")
+    finally:
+        os.close(current)
+
+
+def directory_path(descriptor: int) -> Path:
+    """Get the current pathname of an open directory."""
+    if sys.platform == "darwin":
+        raw = fcntl.fcntl(descriptor, 50, bytes(1024))  # F_GETPATH
+        path = Path(os.fsdecode(raw.split(b"\0", 1)[0]))
+        if not path.is_absolute():
+            raise OSError("the open directory has no checked pathname")
+        _check_directory_path(path, descriptor)
+        return path
+    return descriptor_path(descriptor).resolve(strict=True)
+
+
+def child_directory_path(descriptor: int) -> Path:
+    """Name the held directory on the host that runs the child."""
+    return directory_path(descriptor) if sys.platform == "darwin" else descriptor_path(descriptor)
+
+
+@contextmanager
+def check_child_directory(path: Path, descriptor: int) -> Generator[None]:
+    """Check the Darwin pathname before and after the child uses it."""
+    if sys.platform != "darwin":
+        yield
+        return
+    _check_directory_path(path, descriptor)
+    try:
+        yield
+    finally:
+        _check_directory_path(path, descriptor)
+
+
+@dataclass(frozen=True)
+class HeldGitCheckout:
+    """Bind Git commands to the open worktree and metadata directories."""
+
+    worktree: int
+    registration: int
+    common: int
+
+    @property
+    def descriptors(self) -> tuple[int, ...]:
+        return tuple(dict.fromkeys((self.worktree, self.registration, self.common)))
+
+    def child_paths(self) -> GitChildPaths:
+        return GitChildPaths(self, child_directory_path(self.worktree),
+                             child_directory_path(self.registration), child_directory_path(self.common))
+
+
+@dataclass(frozen=True)
+class GitChildPaths:
+    """Name the same held Git directories for the lifetime of a command."""
+
+    checkout: HeldGitCheckout
+    work_tree: Path
+    git_dir: Path
+    common_dir: Path
+
+    @contextmanager
+    def checked(self) -> Generator[None]:
+        with (check_child_directory(self.work_tree, self.checkout.worktree),
+              check_child_directory(self.git_dir, self.checkout.registration),
+              check_child_directory(self.common_dir, self.checkout.common)):
+            yield
+
+    def environment(self) -> dict[str, str]:
+        return {"GIT_DIR": str(self.git_dir), "GIT_COMMON_DIR": str(self.common_dir), "GIT_WORK_TREE": "."}
+
+
+@contextmanager
+def hold_checkout(work_tree: Path) -> Generator[HeldGitCheckout]:
+    """Hold the checkout that supplied the metadata paths, or refuse a changed directory."""
+    with ExitStack() as opened:
+        def hold(path: Path) -> int:
+            descriptor = os.open(path, _DIRECTORY_FLAGS)
+            _ = opened.callback(os.close, descriptor)
+            return descriptor
+
+        # Resolve the descriptor in this process before opening the checked name.
+        tree = hold(work_tree.resolve(strict=True))
+        checkout = at(work_tree.resolve(strict=True))
+        if not os.path.samestat(os.fstat(tree), checkout.toplevel.stat()):
+            raise UnreadableGitFiles(work_tree, "the worktree changed during acquisition")
+        metadata = hold(checkout.git_dir)
+        common = metadata if checkout.git_dir == checkout.common_dir else hold(checkout.common_dir)
+        if (not os.path.samestat(os.fstat(metadata), checkout.git_dir_status)
+                or not os.path.samestat(os.fstat(common), checkout.common_dir_status)):
+            raise UnreadableGitFiles(work_tree, "the Git directories changed during acquisition")
+        yield HeldGitCheckout(tree, metadata, common)
 
 
 @dataclass(frozen=True)
@@ -195,6 +303,38 @@ def objects_in_git_directory(git_dir: Path, *, on_link: Callable[[Path], None] |
     return _common_directory(_folder(git_dir, git_dir, on_link=on_link), on_link).path / "objects"
 
 
+def _git_file_location(path: Path, entry: str) -> str:
+    prefix, separator, location = entry.strip().partition(":")
+    if not separator or prefix != "gitdir" or not location.strip():
+        raise UnreadableGitFiles(path, "expected a gitdir: line")
+    return location.strip()
+
+
+def linked_registration_path(worktree: Path, entry: str) -> Path:
+    """Read the registration path from the held worktree's Git file."""
+    return Path(os.path.normpath(worktree / _git_file_location(worktree / ".git", entry)))
+
+
+def worktree_back_pointer(registration: Path, *, parent: int) -> Path:
+    """Read the checkout that a worktree registration names."""
+    pointer = registration / "gitdir"
+    directory = os.open(registration.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+    try:
+        descriptor = os.open("gitdir", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+        try:
+            if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+                raise UnreadableGitFiles(pointer, "expected a regular gitdir file")
+            with os.fdopen(descriptor, encoding="utf-8", errors="surrogateescape", closefd=False) as stream:
+                target = stream.read().removesuffix("\n")
+        finally:
+            os.close(descriptor)
+    finally:
+        os.close(directory)
+    if not target:
+        raise UnreadableGitFiles(pointer, "empty gitdir path")
+    return (registration / target).resolve()
+
+
 def at(toplevel: Path, *, on_link: Callable[[Path], None] | None = None) -> Checkout:
     """Read the checkout whose `.git` entry is in this folder, with no search of parent folders."""
     dot_git = toplevel / ".git"
@@ -207,10 +347,7 @@ def at(toplevel: Path, *, on_link: Callable[[Path], None] | None = None) -> Chec
     if isinstance(entry, _ResolvedGitDirectory):
         git_dir = entry
     else:
-        entry = entry.strip()
-        location = entry.removeprefix("gitdir:").strip()
-        if not entry.startswith("gitdir:") or not location:
-            raise UnreadableGitFiles(dot_git, "expected a gitdir: line")
+        location = _git_file_location(dot_git, entry)
         git_dir = _folder(toplevel / location, dot_git, missing=MissingReferencedGitDirectory, on_link=on_link)
     common_dir = _common_directory(git_dir, on_link)
     return Checkout(toplevel.resolve(), git_dir.path, common_dir.path, git_dir.status, common_dir.status)
@@ -459,9 +596,48 @@ class AlternateEvidence:
     unreadable: str
 
 
+def alternate_is_missing(path: Path) -> bool:
+    """Check that the alternate has no entry and has a reachable parent directory."""
+    if not isinstance(_entry_status(path), _AbsentGitEntry):
+        return False
+    for parent in path.parents:
+        status = _entry_status(parent)
+        if isinstance(status, _AbsentGitEntry):
+            continue
+        if stat.S_ISLNK(status.st_mode):
+            status = parent.stat()
+        return stat.S_ISDIR(status.st_mode)
+    return False
+
+
+def missing_alternate_removal_problem(paths: Iterable[Path], source: Path, *other_sources: Path) -> str:
+    """Check absolute alternate paths against the original locations of the removal trees."""
+    roots = (source, *other_sources)
+    for path in sorted(paths):
+        prefix = Path(os.sep)
+        try:
+            status = _entry_status(prefix)
+            for part in path.parts[1:]:
+                if isinstance(status, os.stat_result) and not stat.S_ISDIR(status.st_mode):
+                    return f"{path}: Git alternate ancestor {prefix} must be a real folder"
+                prefix = prefix.parent if part == ".." else prefix / part
+                status = _entry_status(prefix)
+        except UnreadableGitFiles as error:
+            return f"{path}: cannot verify that the Git alternate is still missing: {error}"
+        if isinstance(status, os.stat_result):
+            return f"{path}: a missing Git alternate appeared after the scan"
+        if any(prefix.is_relative_to(root) for root in roots):
+            return f"{path}: the Git alternate points inside the source at {prefix}"
+    return ""
+
+
 def object_stores(objects: Path, cache: dict[Path, AlternateEvidence], deadline: float, *,
-                  hold: Callable[[Path], None] | None = None) -> tuple[set[Path], set[Path], str]:
-    """Find object stores and the files that they need. Hold paths before opening the alternates file."""
+                  hold: Callable[[Path], None] | None = None,
+                  on_missing_alternate: Callable[[Path], None] = lambda _path: None) -> tuple[set[Path], set[Path], str]:
+    """Find object stores and the files that they need.
+
+    Hold paths before reading alternates. Report the lookup path and resolved path of each missing alternate.
+    """
     pending = [objects]
     visited: set[Path] = set()
     stores: set[Path] = set()
@@ -471,7 +647,8 @@ def object_stores(objects: Path, cache: dict[Path, AlternateEvidence], deadline:
         if time.monotonic() >= deadline:
             return stores, files, unreadable or "the borrowed object scan timed out"
         store = pending.pop()
-        stores.add(Path(os.path.abspath(store)))
+        absolute = Path(os.path.abspath(store))
+        stores.add(absolute)
         links: set[Path] = set()
         try:
             folder = _path_links(store, links.add)
@@ -484,6 +661,19 @@ def object_stores(objects: Path, cache: dict[Path, AlternateEvidence], deadline:
         if hold is not None:
             for path in (store, folder, *sorted(links)):
                 hold(path)
+        if store != objects:
+            try:
+                missing = alternate_is_missing(store) and (
+                    store == folder or isinstance(_entry_status(folder), _AbsentGitEntry))
+            except (OSError, UnreadableGitFiles) as error:
+                unreadable = unreadable or str(error)
+                continue
+            if missing:
+                lookup = store.absolute()
+                on_missing_alternate(lookup)
+                if folder != lookup:
+                    on_missing_alternate(folder)
+                continue
         if folder in visited:
             continue
         visited.add(folder)

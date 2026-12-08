@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import IO, cast, override
 from unittest import mock
 
+from scripts.lib.process_supervisor import launch as launch_process
 from scripts.lib.socket_test_support import short_socket_directory
 from scripts.message.process_test_support import OwnedTestProcesses
 from scripts.notify import push_texts  # noqa: E402
@@ -28,7 +29,7 @@ from scripts.message import rca  # noqa: E402
 from scripts.message import send  # noqa: E402
 from scripts.message import sessions  # noqa: E402
 from scripts.production import session_staff  # noqa: E402
-from scripts.production import showrunners, staff, fake_showrunner  # noqa: E402
+from scripts.production import showrunners, staff, fake_showrunner, stall_watch  # noqa: E402
 from scripts.production.staff_test_support import isolated_staff_file, recorded_showrunner, fixture_member  # noqa: E402
 from scripts.production.test_showrunners import stalled_session_reader  # noqa: E402
 from scripts.notify import silence  # noqa: E402
@@ -104,7 +105,8 @@ class RcaTests(unittest.TestCase):
                        if key != "CLAUDE_CODE_SESSION_ID" and not key.startswith("SHOWRUNNER_")}
         self.enterContext(mock.patch.dict(os.environ, environment | {
             "RCA_TEST_LOG": str(self.log), "USER_ZONE": "America/Puerto_Rico",
-            "NOTIFIER_SESSIONS_DIR": str(self.root / "sessions"), "NOTIFY_STATE_DIR": str(self.root / "notify")},
+            "NOTIFIER_SESSIONS_DIR": str(self.root / "sessions"), "NOTIFY_STATE_DIR": str(self.root / "notify"),
+            "STALL_WATCH_STATE_DIR": str(self.root / "stall")},
             clear=True))
         _ = self.enterContext(isolated_staff_file(self.root / "staff.json", {}))
         _ = (self.root / "staff.json").write_text(json.dumps({"schema": 2, "rows": []}))
@@ -263,10 +265,9 @@ subprocess.run([sys.executable, '-c',
                     "OWNER_TEST_RETURN": str(returned), "OWNER_TEST_CASE_DIR": str(rca.STATE),
                     "OWNER_TEST_PIDS": str(descendants)}
                 self.owned.markers.append(descendants)
-                with REAL_POPEN([str(Path(__file__).resolve().parents[2] / "scripts/lib/py"), "-c", caller, mode], cwd=Path(__file__).resolve().parents[2],
+                with mock.patch.object(subprocess, "Popen", REAL_POPEN), launch_process([str(Path(__file__).resolve().parents[2] / "scripts/lib/py"), "-c", caller, mode], cwd=Path(__file__).resolve().parents[2],
                                 env=self.owned.environment(environment), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                text=True, start_new_session=True) as process:
-                    self.owned.track(process, group=True)
+                                text=True) as process:
                     try:
                         with receiver.accept()[0] as connection:
                             connection.settimeout(10)
@@ -275,6 +276,7 @@ subprocess.run([sys.executable, '-c',
                             connection.sendall(b"delivered")
                         out, err = process.communicate(timeout=10)
                     finally:
+                        process.close()
                         self.owned.finish()
                 self.assertEqual(process.returncode, -signal.SIGTERM, out + err)
                 self.assertEqual(json.loads(returned.read_text()), {"failure": "", "delivered": True})
@@ -291,6 +293,23 @@ subprocess.run([sys.executable, '-c',
         self.assertEqual(rca.open_case(two._replace(commands=("git push",)), OPENED), "rca: opened 261023-2")
         self.assertEqual(self.quiet(["fixed", "261023-1", "--cause", "c", "--fix", "f", "--commit", "abc"])[0], 0)
         self.assertEqual(rca.open_case(two, OPENED), "rca: opened 261023-3")
+
+    def test_showrunner_case_groups_by_staff_id_across_rename(self) -> None:
+        row = fixture_member("showrunner", name="builds")
+        unit = HANDLER._replace(session=row.name)
+        showrunner = unit._replace(showrunner_id=row.id)
+        renamed = showrunner._replace(session="renamed-builds")
+        for report, expected in (
+            (showrunner, "opened 261023-1"),
+            (unit, "opened 261023-2"),
+            (renamed, "joined 261023-1"),
+            (unit, "joined 261023-2"),
+        ):
+            with self.subTest(expected=expected):
+                self.assertEqual(rca.open_case(report, OPENED, defer_owner=True), f"rca: {expected}")
+        self.assertEqual(self.case("261023-1").get("showrunner_id"), row.id)
+        self.assertEqual(self.case("261023-1")["alerts"], 2)
+        self.assertEqual(self.case("261023-2")["alerts"], 2)
 
     def test_the_owner_is_natedev_without_a_running_showrunner_and_the_mark_names_the_production(self) -> None:
         _ = rca.open_case(HANDLER._replace(production=""), OPENED)
@@ -408,6 +427,45 @@ subprocess.run([sys.executable, '-c',
         [_, retire] = self.sends()
         self.assertEqual(retire, ["retire", "--to", "user", "--from", "stall-watch",
                                   "--key", "stall-watch:prompt:cargo-liner:handler"])
+
+    def test_fixed_leaves_a_newer_prompt_alert_with_the_same_key_active(self) -> None:
+        folder = self.root / "stall"
+        folder.mkdir()
+        path = folder / "handler.prompt.json"
+        first_seen = OPENED - timedelta(minutes=2)
+        second_seen = OPENED - timedelta(minutes=1)
+        for legacy in (True, False):
+            with self.subTest(legacy_case=legacy):
+                key = ALERTED.key if legacy else "stall-watch:prompt:handler:host:natedev"
+                first = ALERTED._replace(key=key, commands=(f"git status {key}",), stopped=first_seen.isoformat(),
+                                         prompt_created=0 if legacy else first_seen.timestamp())
+                second = first._replace(commands=(f"git diff {key}",), stopped=second_seen.isoformat(),
+                                        prompt_created=second_seen.timestamp())
+                first_id = rca.open_case(first, OPENED).split()[-1]
+                second_id = rca.open_case(second, OPENED).split()[-1]
+                stall_watch.save_prompt(path, stall_watch.PromptWait(
+                    session_id="handler", created=second_seen.timestamp(), key=key, since=second_seen.timestamp(),
+                    alerted=True, tool="toolu_2", retiring=False))
+                sends = self.sends()
+                fix = ["--cause", CAUSE, "--fix", FIX, "--commit", "abc"]
+                self.assertEqual(self.quiet(["fixed", first_id, *fix]), (0, "", ""))
+                self.assertEqual(self.case(first_id)["status"], "fixed")
+                self.assertEqual(self.sends(), sends)
+                self.assertEqual(self.quiet(["fixed", second_id, *fix]), (0, "SENT: to the user\n", ""))
+                self.assertEqual(self.sends()[len(sends):],
+                                 [["retire", "--to", "user", "--from", ALERTED.source, "--key", key]])
+
+    def test_fixed_retires_old_and_host_keys_joined_to_the_same_case(self) -> None:
+        self.assertEqual(rca.open_case(ALERTED, OPENED), "rca: opened 261023-1")
+        host_key = "stall-watch:prompt:handler-id:host:natedev"
+        for _repeat in range(2):
+            self.assertEqual(rca.open_case(ALERTED._replace(key=host_key), OPENED), "rca: joined 261023-1")
+        code, out, _ = self.quiet(["fixed", "261023-1", "--cause", CAUSE, "--fix", FIX, "--commit", "abc"])
+        self.assertEqual((code, out), (0, "SENT: to the user\nSENT: to the user\n"))
+        self.assertEqual(self.case("261023-1")["status"], "fixed")
+        self.assertEqual(self.sends()[1:],
+                         [["retire", "--to", "user", "--from", ALERTED.source, "--key", key]
+                          for key in (ALERTED.key, host_key)])
 
     def test_fixed_reports_retirement_failure_and_retries_the_saved_alert(self) -> None:
         _ = rca.open_case(ALERTED, OPENED)

@@ -106,14 +106,10 @@ class StylePlanTests(StylePlanFixture):
         for path in self.sources[:3]:
             self.assertTrue(busy.contains(path), path)
         definitions = {rule.rule_id: rule for rule in rules.load_rules(self.repo)}
-        for selection in (style_plan.FamilySelection.OWN, style_plan.FamilySelection.COUNT):
-            with self.subTest(selection=selection), redirect_stdout(io.StringIO()):
-                result = style_plan._select_phase(  # pyright: ignore[reportPrivateUsage]
-                    ledger, ticket_owner_id("names"), "demo-style-names", self.plan, self.repo, self.doc,
-                    self.plan.read_text(), unit_plans.AllCrates(), busy, frozenset(), definitions,
-                    style_plan.MainChanges(self.tip), family="names", selection=selection)
-                if isinstance(result, style_plan.BuildableFindings):
-                    self.assertEqual(result.count, 0)
-                else:
-                    self.assertNotIsInstance(result, style_plan.PhaseWritten)
+        with redirect_stdout(io.StringIO()):
+            result = style_plan._select_phase(  # pyright: ignore[reportPrivateUsage]
+                ledger, ticket_owner_id("names"), "demo-style-names", self.plan, self.repo, self.doc,
+                self.plan.read_text(), unit_plans.AllCrates(), busy, frozenset(), definitions,
+                style_plan.MainChanges(self.tip), family="names")
+        self.assertNotIsInstance(result, style_plan.PhaseWritten)
         self.assertEqual(ledger.ticket_open(ticket_owner_id("names")), ())

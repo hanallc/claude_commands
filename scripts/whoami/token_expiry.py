@@ -6,15 +6,26 @@ from dataclasses import dataclass
 from datetime import date, datetime, tzinfo
 import re
 
+from scripts.alerts import switch
 from scripts.whoami import mac_fallback_token, note_file
 
 
 EXPIRY_ALERT_ID = "quota.token_expiry"
 LEGACY_MAC_EXPIRY_ID = "quota.mac_token_expiry"
-ALERT_IDS = frozenset({EXPIRY_ALERT_ID, "quota.mac_token_login"})
+MAC_LOGIN_ID = "quota.mac_token_login"
+ALERT_IDS = frozenset({EXPIRY_ALERT_ID, MAC_LOGIN_ID})
+# The Mac token login row on the Alerts page (scripts/alerts/registry.py).
+MAC_LOGIN_ALERT = 31
+# The Token end dates row on the Alerts page (scripts/alerts/registry.py).
+EXPIRY_ALERT = 32
 MAC_TOKEN = "mac_fallback"
 MAC_NAME = "Mac fallback token"
 END_KEY = re.compile(r"token_expiry\.([a-zA-Z0-9_-]+)\.ends")
+
+
+def allowed(push_id: str) -> bool:
+    """False when the Alerts page switched off the alert of this token push."""
+    return switch.allowed(MAC_LOGIN_ALERT if push_id == MAC_LOGIN_ID else EXPIRY_ALERT)
 
 
 @dataclass(frozen=True)

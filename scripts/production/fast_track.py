@@ -8,9 +8,8 @@ except FileNotFoundError:
     pass
 
 import argparse
-import ast
 from collections.abc import Generator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 import fcntl
@@ -37,6 +36,9 @@ from scripts.lib.copy_record import CopyError
 from scripts.lib.command_locks import COMMAND_LOCKS
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.process_failure import failure_detail
+
+
+GATE_CLEANUP_SECONDS = 10
 
 
 class Refused(Exception):
@@ -241,12 +243,12 @@ def patch_counts(runner: GitRunner, repo: Path, patch: bytes) -> list[tuple[str,
     return counts
 
 
-def check_size(runner: GitRunner, repo: Path, counts: list[tuple[str, int, int]], config: FastTrackLimits) -> None:
+def check_size(counts: list[tuple[str, int, int]], config: FastTrackLimits) -> None:
     if sum(added + removed for _, added, removed in counts) > config.max_changed_lines:
         raise Refused("max_changed_lines exceeded")
     if len(counts) > config.max_files:
         raise Refused("max_files exceeded")
-    check_paths(runner, repo, [path for path, _, _ in counts], config)
+    check_paths([path for path, _, _ in counts], config)
 
 
 def refused_path(path: str, config: FastTrackLimits) -> bool:
@@ -254,65 +256,10 @@ def refused_path(path: str, config: FastTrackLimits) -> bool:
                for pattern in config.refused_paths)
 
 
-def imported_paths(runner: GitRunner, repo: Path, path: str) -> set[str]:
-    source = repo / path
-    if source.is_file():
-        text = source.read_text()
-    else:
-        text = runner.git(repo, "show", f"HEAD:{path}")
-    try:
-        tree = ast.parse(text, filename=path)
-    except SyntaxError as error:
-        raise Refused(f"invalid Python module {path}: {error}") from error
-    imported: set[str] = set()
-    for node in ast.walk(tree):
-        modules: list[tuple[Path, str]] = []
-        if isinstance(node, ast.Import):
-            modules.extend((Path(path).parent, alias.name) for alias in node.names)
-        elif isinstance(node, ast.ImportFrom):
-            directory = Path(path).parent
-            if node.level:
-                for _level in range(node.level - 1):
-                    directory = directory.parent
-            module = node.module or ""
-            modules.append((directory if node.level else Path(path).parent, module))
-            modules.extend((directory if node.level else Path(path).parent,
-                            ".".join(part for part in (module, alias.name) if part))
-                           for alias in node.names if alias.name != "*")
-        for directory, module in modules:
-            relative = Path(*module.split(".")) if module else Path()
-            roots = (directory,) if isinstance(node, ast.ImportFrom) and node.level else (directory, Path())
-            for root in roots:
-                candidate = root / relative
-                files = (candidate.with_suffix(".py"), candidate / "__init__.py") if module else (candidate / "__init__.py",)
-                found = next((p for p in files if (repo / p).is_file()), None)
-                if found is not None:
-                    imported.add(found.as_posix())
-                    # A package initializer can import a refused module as well.
-                    for parent in found.parents:
-                        initializer = parent / "__init__.py"
-                        if (repo / initializer).is_file():
-                            imported.add(initializer.as_posix())
-                    break
-    return imported
-
-
-def check_paths(runner: GitRunner, repo: Path, paths: list[str], config: FastTrackLimits) -> None:
+def check_paths(paths: list[str], config: FastTrackLimits) -> None:
     for path in paths:
         if refused_path(path, config):
             raise Refused(f"refused path: {path}")
-        if not path.endswith(".py"):
-            continue
-        pending = [path]
-        seen: set[str] = set()
-        while pending:
-            dependency = pending.pop()
-            if dependency in seen:
-                continue
-            seen.add(dependency)
-            if refused_path(dependency, config):
-                raise Refused(f"refused import: {path} imports {dependency}")
-            pending.extend(imported_paths(runner, repo, dependency) - seen)
 
 
 def state_file() -> Path:
@@ -420,7 +367,17 @@ def mark_reviewed(unit: str, commits: list[str], review_pass: str) -> None:
 
 
 def check_command(command: list[str], repo: Path, environment: dict[str, str], deadline: float,
-                  *, empty_suite: bool = False) -> None:
+                  *, gate: bool = False) -> None:
+    recovery_directory: Path | None = None
+    if gate:
+        from scripts.production import land_runs
+
+        selected = environment.get("GATE_STATE_DIR")
+        state = (land_runs.default_state_dir() if selected is None else Path(selected).expanduser()).resolve()
+        environment = {**environment, "GATE_STATE_DIR": str(state)}
+        identity = hashlib.sha256(os.fsencode(repo.resolve())).hexdigest()
+        recovery_directory = state / "active-runs" / identity
+
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         raise Refused("over the fast-track time limit; use the normal path")
@@ -430,22 +387,37 @@ def check_command(command: list[str], repo: Path, environment: dict[str, str], d
         try:
             _ = process.wait(timeout=remaining)
         except subprocess.TimeoutExpired as error:
-            process_group.send_process_group(process.pid, signal.SIGKILL)
-            _ = process.wait()
+            if gate:
+                # The gate stops its module groups when it gets SIGTERM.
+                with suppress(ProcessLookupError):
+                    process.terminate()
+                try:
+                    _ = process.wait(timeout=GATE_CLEANUP_SECONDS)
+                except subprocess.TimeoutExpired:
+                    pass
+            if process.returncode is None:
+                with suppress(ProcessLookupError):
+                    process_group.send_process_group(process.pid, signal.SIGKILL)
+                _ = process.wait()
+            if recovery_directory is not None and recovery_directory.is_dir():
+                from scripts.production import gate as gate_runner
+                from scripts.production.gate_modules import GateRefused
+
+                try:
+                    gate_runner.recover_gate_directory(recovery_directory, own_directory=recovery_directory)
+                except (OSError, GateRefused) as recovery_error:
+                    raise Refused(f"fast-track time limit; gate cleanup failed: {recovery_error}") from recovery_error
             raise Refused("over the fast-track time limit; use the normal path") from error
         _ = output.seek(0)
         text = output.read().decode(errors="replace")
     print(text, end="" if text.endswith("\n") else "\n")
-    passed = process.returncode == 0 or empty_suite and process.returncode == 5 and "Ran 0 tests" in text
-    if not passed:
+    if process.returncode != 0:
         raise Refused(f"fast check failed: {' '.join(command)}")
 
 
-def fast_check(runner: GitRunner, repo: Path, paths: list[str], config: FastTrackLimits) -> None:
-    from scripts.production import gate
-
+def fast_check(repo: Path, paths: list[str], config: FastTrackLimits) -> None:
     deadline = time.monotonic() + config.check_time_limit_seconds
-    check_paths(runner, repo, paths, config)
+    check_paths(paths, config)
     python_paths = [Path(p) for p in paths if p.endswith(".py")]
     python_files = [p for p in python_paths if (repo / p).is_file()]
     modules: set[Path] = set()
@@ -456,21 +428,18 @@ def fast_check(runner: GitRunner, repo: Path, paths: list[str], config: FastTrac
             modules.update(p.relative_to(repo) for p in (repo / path.parent).glob(pattern))
     environment = {key: value for key, value in os.environ.items()
                    if key not in ("PYTHONUNBUFFERED", "REFUSAL_WATCH_INVENTORY", "STAFF_OPERATION_FD")}
-    with build_folders.tool_folder("fast-track-check") as temporary:
-        for number, module in enumerate(sorted(modules)):
-            root = temporary / str(number)
-            root.mkdir()
-            isolated = gate.test_module_environment(root, environment)
-            check_command([str(repo / "scripts/lib/py"), "-m", "unittest",
-                           ".".join(module.with_suffix("").parts)], repo, isolated, deadline, empty_suite=True)
-            for marker in (root / "build-tool-calls.jsonl", root / "live-memory-reads.jsonl"):
-                if marker.exists() and marker.stat().st_size:
-                    raise Refused(f"fast check tripwire: {marker.read_text()}")
-        for path in python_files:
-            module = ".".join(path.with_suffix("").parts)
-            if not all(part.isidentifier() for part in module.split(".")):
-                raise Refused(f"not a Python package module: {path}")
-            check_command([sys.executable, "-c", f"import {module}"], repo, environment, deadline)
+    if modules:
+        command = [str(repo / "scripts/lib/py"), str(repo / "scripts/production/gate.py"), "--tests-only"]
+        for module in sorted(modules):
+            if not module.is_relative_to("scripts") or len(module.parts) < 3:
+                raise Refused(f"test module must be in a suite folder under scripts/: {module}")
+            command.extend(("--module", module.relative_to("scripts").as_posix()))
+        check_command(command, repo, environment, deadline, gate=True)
+    for path in python_files:
+        module = ".".join(path.with_suffix("").parts)
+        if not all(part.isidentifier() for part in module.split(".")):
+            raise Refused(f"not a Python package module: {path}")
+        check_command([sys.executable, "-c", f"import {module}"], repo, environment, deadline)
 
 
 def drop_recovery_refs(runner: GitRunner, repo: Path, prefix: str) -> None:
@@ -754,13 +723,17 @@ def push_patch(runner: GitRunner, repo: Path, production: str, unit: str, why: s
     # Only a push loads the copy, gate and land code; --pending and --mark-reviewed start without it.
     from scripts.copies import copies
     from scripts.lib import land_main, main_push_lock
-    from scripts.production import checkpoint_gate
+    from scripts.production import change_review, checkpoint_gate
 
+    message = f"fast-track({unit}): {why}\n\nFast-Track: {unit}"
+    work_item = change_review.fast_track_work_item(why)
+    if isinstance(work_item, change_review.WorkListItem):
+        message += f"\n{change_review.WORK_ITEM_TRAILER}: {work_item.identity}"
     patch = selection.patch
     digest = hashlib.sha256(patch).hexdigest()
     with build_folders.tool_folder("fast-track") as temporary:
         fetch_main(runner, repo, settings_read)
-        # Git edits and direct Python checks precede publication.
+        # Apply the patch and check it before publication.
         with copies.standing(copies.source_owner(repo), repo, copies.CommittedSource("origin/main"), step="fast-track") as copy:
             _ = runner.git(copy, "remote", "set-url", "origin", runner.git(repo, "remote", "get-url", "origin").strip())
             identity = commit_identity(runner, repo)
@@ -773,8 +746,8 @@ def push_patch(runner: GitRunner, repo: Path, production: str, unit: str, why: s
                 _ = runner.git(copy, "checkout", "--detach", "--force", base)
                 _ = runner.git(copy, "clean", "-ffdq")
                 _ = runner.git(copy, "apply", "--3way", str(patch_file))
-                fast_check(runner, copy, paths, config)
-                _ = runner.git(copy, *identity, "commit", "-m", f"fast-track({unit}): {why}\n\nFast-Track: {unit}")
+                fast_check(copy, paths, config)
+                _ = runner.git(copy, *identity, "commit", "-m", message)
                 commit = runner.git(copy, "rev-parse", "HEAD").strip()
                 row = PushRecord(patch_sha256=digest, unit=unit, commit=commit, why=why,
                                  time=datetime.now(UTC).isoformat(), review="pending", repo=str(repo),
@@ -849,7 +822,7 @@ def main(argv: list[str] | None = None) -> int:
                 raise Refused("no change")
             counts = patch_counts(runner, repo, patch)
             paths = [path for path, _, _ in counts]
-            check_size(runner, repo, counts, config)
+            check_size(counts, config)
             commit = push_patch(runner, repo, args.production, args.unit, args.why.strip(), paths, selection, config, settings_read)
         print(f"fast-track {args.unit} pushed main at {commit[:12]}")
         return 0

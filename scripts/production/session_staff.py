@@ -165,8 +165,12 @@ def worker_row(entry: Mapping[str, object], record: staff.StaffSnapshot | None =
 
 
 def worker_session(entry: Mapping[str, object], record: staff.StaffSnapshot | None = None) -> str:
+    record = record if record is not None else staff.local_snapshot()
     member = worker_row(entry, record)
-    return member.current_session if member is not None else ""
+    if member is None:
+        return ""
+    owner = staff.resolve_owner(record, member.id)
+    return member.current_session if isinstance(owner, (staff.StaffOwner, staff.LegacyOwner)) else ""
 
 
 class WorkerRunEvidence(NamedTuple):
@@ -340,36 +344,25 @@ def showrunner_git(document: Path) -> CheckoutGit:
 
 def showrunner_log_binding(
         document: Path, binding: staff.ShowrunnerLog | staff.ShowrunnerLogUnfilled, *,
-        lines: list[str] | None = None,
         default: staff.ShowrunnerLog | staff.ShowrunnerLogUnfilled = staff.SHOWRUNNER_LOG_UNFILLED,
 ) -> staff.ShowrunnerLog:
-    """Read the log path from staff or from a legacy production document."""
-    from scripts.production.production_doc import FieldPresent, Refusal, cell_value, optional_field
+    """Read the log path from the staff row, or use the default for a new row. The document is never read."""
+    from scripts.production.production_doc import Refusal
 
     if isinstance(binding, staff.ShowrunnerLog):
         return binding
-    # Remove this fallback when every showrunner row has showrunner_log.
-    if lines is None:
-        lines = document.read_text(encoding="utf-8").splitlines()
-    field = optional_field(lines, "Log")
-    value = cell_value(field.text) if isinstance(field, FieldPresent) else ""
-    if not value:
-        if isinstance(default, staff.ShowrunnerLog):
-            return default
-        raise Refusal(f"{document}: production doc lacks Log")
-    try:
-        return staff.ShowrunnerLog(Path(value))
-    except staff.StaffRefused as error:
-        raise Refusal(f"{document}: {error}") from error
+    if isinstance(default, staff.ShowrunnerLog):
+        return default
+    raise Refusal(f"{document}: the staff row has no showrunner_log")
 
 
 def showrunner_log(document: Path, binding: staff.ShowrunnerLog | staff.ShowrunnerLogUnfilled,
-                   folder: Path, lines: list[str] | None = None,
+                   folder: Path,
                    default: staff.ShowrunnerLog | staff.ShowrunnerLogUnfilled = staff.SHOWRUNNER_LOG_UNFILLED) -> Path:
     """Resolve the log in the Git checkout that contains the document."""
     from scripts.production.production_doc import Refusal
 
-    binding = showrunner_log_binding(document, binding, lines=lines, default=default)
+    binding = showrunner_log_binding(document, binding, default=default)
     log = (folder / binding.path).resolve()
     if not log.is_relative_to(folder) or log in (folder, document.resolve()) or log.is_dir():
         raise Refusal(f"{document}: showrunner_log must name a separate file below {folder}")
@@ -397,8 +390,8 @@ def production_merge_git(document: Path, lines: list[str]) -> CheckoutGit:
         raise Refusal(f"{document}: cannot read the main checkout: {error}") from error
     if main.git_dir != main.common_dir or git_files.head(main) != git_files.OnBranch("main"):
         raise Refusal(f"{main.toplevel}: expected the main checkout on main")
-    if integration == main or integration.common_dir != main.common_dir:
-        raise Refusal(f"{folder}: expected a separate worktree of {main.toplevel}")
+    if integration.common_dir != main.common_dir:
+        raise Refusal(f"{folder}: expected a worktree of {main.toplevel}")
     return _checkout_git(folder)
 
 
@@ -426,11 +419,10 @@ def _checkout_git(folder: Path) -> CheckoutGit:
 
 def local_showrunner_document(name: str) -> Path:
     """Find the live production document for a named local showrunner."""
-    from scripts.production import showrunners
     from scripts.production.production_doc import Refusal
 
     try:
-        row = showrunners.owner_for(name, staff.local_snapshot())
+        row = staff.showrunner_owner(name, staff.local_snapshot())
     except (OSError, ValueError) as error:
         raise Refusal(str(error)) from error
     if not isinstance(row.doc, staff.LiveDoc) or row.doc.machine != remote.local_machine():
@@ -770,32 +762,6 @@ class RowResolver:
         return MemberFound(row) if row is not None else NoSuchMember(FolderMember(machine, path))
 
 
-def fill_legacy_showrunner_logs(rows: list[staff.StaffRow]) -> tuple[list[str], list[str]]:
-    """Fill missing log paths while the staff writer holds its lock; return the filled and failed rows."""
-    from scripts.production.production_doc import Refusal
-
-    resolver = RowResolver(staff.StaffSnapshot(tuple(rows)))
-    machine = remote.local_machine()
-    filled: list[str] = []
-    failed: list[str] = []
-    for index, row in enumerate(rows):
-        if row.kind != "showrunner" or isinstance(row.showrunner_log, staff.ShowrunnerLog):
-            continue
-        try:
-            document = resolver.production_doc(row)
-            if not isinstance(document, ProductionDoc):
-                raise Refusal(document.reason)
-            binding = showrunner_log_binding(document.path, row.showrunner_log, lines=document.text.splitlines())
-            if document.machine == machine:
-                _ = showrunner_log(document.path, binding, showrunner_folder(document.path))
-        except (Refusal, OSError, RuntimeError, ValueError) as error:
-            failed.append(f"{row.name} {row.id}: {' '.join(str(error).splitlines())}")
-            continue
-        rows[index] = replace(row, showrunner_log=binding)
-        filled.append(f"{row.name} {row.id}: {binding.path.as_posix()}")
-    return filled, failed
-
-
 @dataclass(frozen=True)
 class ShowrunnerMember:
     name: str
@@ -1055,6 +1021,12 @@ def process_pid(unit: LabeledSession) -> int:
     return unit.claude.pid if isinstance(unit.claude, LiveClaude) else 0
 
 
+def thread_anomaly(unit: LabeledSession) -> str:
+    """Name the read that failed, so the next report shows the cause."""
+    reason = f" ({unit.claude.reason})" if isinstance(unit.claude, ClaudeUnknown) and unit.claude.reason else ""
+    return f"{holder_text(unit)}: cannot read its thread{reason}; staff status may be incomplete"
+
+
 def holder_text(unit: LabeledSession) -> str:
     """Identify the observed process, including uncertain holders."""
     if isinstance(unit.process, ObservedProcess):
@@ -1099,6 +1071,13 @@ class ProvedAbsentUnit:
     """Complete evidence contains no live owner."""
 
     pane: LabeledSession | NoUnitPane = NoUnitPane()
+
+
+@dataclass(frozen=True, kw_only=True)
+class ProvedAbsentOwner(ProvedAbsentUnit):
+    """The staff owner is known and the pane scan proves absence."""
+
+    owner: staff.StaffOwner
 
 
 @dataclass(frozen=True)
@@ -1177,6 +1156,7 @@ class LabeledProductions:
     unreadable_pane_lists: tuple[UnreadablePaneList, ...] = ()
     registry_failures: tuple[str, ...] = ()
     registry_owners: dict[str, dict[str, ProvedLiveUnit | UnknownUnit]] = field(default_factory=dict)
+    staff_owners: dict[str, dict[str, staff.OwnerResolution]] = field(default_factory=dict, compare=False)
 
     @property
     def failures(self) -> tuple[str, ...]:
@@ -1188,11 +1168,29 @@ class LabeledProductions:
         return (*self.failures, *(item.reason for item in self.unassigned_panes))
 
     def checked_unit(self, production_name: str, name: str) -> UnitOwner:
+        staff_owner = self.staff_owners.get(production_name, {}).get(name)
+        if isinstance(staff_owner, (staff.OwnerFenced, staff.OwnerUnproved)):
+            return UnknownUnit(staff_owner.reason)
+        if isinstance(staff_owner, staff.OwnerStopped):
+            return ProvedAbsentUnit()
+        if isinstance(staff_owner, staff.StaffOwner):
+            if staff.worktree_host(staff_owner.host) != staff.worktree_host(remote.local_machine()):
+                return UnknownUnit(f"{name}: owner reach must be checked on {staff_owner.host}")
         owner = checked_unit_owner(self.units.get(production_name, {}).get(name), self.failures)
-        if isinstance(owner, ProvedLiveUnit):
-            return owner
-        registered = self.registry_owners.get(production_name, {}).get(name)
-        return registered if registered is not None else owner
+        if not isinstance(owner, ProvedLiveUnit):
+            owner = self.registry_owners.get(production_name, {}).get(name, owner)
+        if isinstance(staff_owner, staff.StaffOwner):
+            if isinstance(owner, ProvedLiveUnit):
+                observed = owner.owner
+                if isinstance(observed, LiveClaude):
+                    if staff_owner.family != "claude" or observed.session_id != staff_owner.native_session:
+                        return UnknownUnit(f"{name}: the observed owner differs from the staff owner")
+                elif (observed.identity != LiveSession(staff_owner.native_session)
+                      or (staff_owner.family == "codex") != isinstance(observed.process, ProvedCodexPaneProcess)):
+                    return UnknownUnit(f"{name}: the observed owner differs from the staff owner")
+            elif isinstance(owner, ProvedAbsentUnit):
+                return ProvedAbsentOwner(pane=owner.pane, owner=staff_owner)
+        return owner
 
     def reported_unit(self, production_name: str, name: str) -> UnitOwner:
         """Keep failed pane observations visible in the report."""
@@ -1285,8 +1283,7 @@ def _group_labeled_sessions(marked: SessionLabelObservations | Iterable[LabeledS
             if not unproved:
                 stopped = isinstance(unit.claude, ClaudeNotRunning)
                 if candidates and not stopped:
-                    report_anomaly(f"{holder_text(unit)}: cannot read its thread; staff status may be incomplete",
-                                   pid=process_pid(unit))
+                    report_anomaly(thread_anomaly(unit), pid=process_pid(unit))
                 if len(candidates) != 1:
                     continue
                 if not stopped:
@@ -1325,8 +1322,7 @@ def _group_labeled_sessions(marked: SessionLabelObservations | Iterable[LabeledS
                                pid=process_pid(unit), check_identity=False,
                                exited_pid=herdr.exited_process_pid(unit.claude.reason) or 0)
             elif process_pid(unit):
-                report_anomaly(f"{holder_text(unit)}: cannot read its thread; staff status may be incomplete",
-                               pid=process_pid(unit), check_identity=False)
+                report_anomaly(thread_anomaly(unit), pid=process_pid(unit), check_identity=False)
     units: dict[str, dict[str, LabeledSession]] = {}
     for production_name, production in found.items():
         units[production_name] = {}
@@ -1354,9 +1350,11 @@ def _group_labeled_sessions(marked: SessionLabelObservations | Iterable[LabeledS
         name: {row.name: registry_owners[row.current_session] for row in rows if row.current_session in registry_owners}
         for name, rows in membership.items() if any(row.current_session in registry_owners for row in rows)
     }
+    staff_owners = {name: {row.name: staff.resolve_owner(record, row.id) for row in rows}
+                    for name, rows in membership.items()}
     return LabeledProductions(units, {production_name: tuple(row.name for row in rows)
                                      for production_name, rows in membership.items()}, tuple(unassigned), unreadable,
-                              registry_failures, owners_by_production)
+                              registry_failures, owners_by_production, staff_owners)
 
 
 def session_staff_and_directors(
@@ -1531,15 +1529,6 @@ def main(arguments: list[str] | None = None) -> int:
 
 def inbox_path(identity: staff.StaffId) -> Path:
     return staff.record_path().parent / "inbox" / f"{identity}.pending.json"
-
-
-def worker_inbox_path(session_dir: str | Path, name: str) -> Path:
-    """Select the fixed staff inbox or the unpublished admission inbox."""
-    folder = Path(session_dir)
-    find_member = cast(Callable[[Path, str], staff.StaffRow | None],
-                       import_module("scripts.production.worker_admission").member)
-    member = find_member(folder, name)
-    return inbox_path(member.id) if member is not None else folder / f"{name}.pending.json"
 
 
 if __name__ == "__main__":

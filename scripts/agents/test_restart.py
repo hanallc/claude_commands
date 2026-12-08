@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 from scripts.lib.fixture_test_support import FixtureConfiguration, set_up_fixture
-from scripts.lib.fsync_test_support import fsync_skipped
 from scripts.lint.memory_test_support import write_config_fixture
 
 from scripts.agents import remote
@@ -34,33 +33,38 @@ from typing import Literal, cast, override
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from enum import Enum
-from functools import cache
+from functools import cache, partial
 from types import MethodType, SimpleNamespace
 from uuid import NAMESPACE_URL, uuid5
 from unittest.mock import Mock, call, patch
 
-from scripts.agents import inventory
+from scripts.agents import inventory, member_launch
 from scripts.herdr import herdr, pane_launch, turn_end, worker_panes
 from scripts.message import sessions, session_records
-from scripts.agents import restart, shutdown
+from scripts.agents import code_mode, restart, shutdown
 from scripts.agents.unit_staff_test_support import unit_host
 from scripts.production import fake_unit_host, session_staff, staff, worker, worker_admission
 from scripts.production import test_holds, test_worker
-from scripts.accounts import accounts
+from scripts.accounts import accounts, role_map
 from scripts.whoami import agent_accounts, note_file, quota_state
 from scripts.whoami.account import Account, UnknownAccountName
 from scripts.message import codex_daemon
 from scripts.agents import member_account, shutdown_record, stop_resume, pane_record, worker_lifecycle
-from scripts.lib import conf, file_lock, models_registry, session_folder, unit_runs, resume_message
+from scripts.lib import conf, file_lock, limit_stops, models_registry, session_folder, unit_runs, resume_message
 from scripts.lib.socket_test_support import short_socket_directory
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.transcript_test_support import compressed_copy
 from scripts.lib.test_models_registry import claude_catalog_environment, write_registry
 from scripts.lib.atomic_file import create_text_atomic, write_text_atomic
-from scripts.production.staff_test_support import fixture_member
+from scripts.production.staff_test_support import (
+    StaffTestCase, create_staff_launch_claude_account, fixture_member, fixture_runtime_id, write_staff_launch_accounts,
+)
+from scripts.message.codex_test_support import write_codex_account
+from scripts.worktree import worktree_links
 from scripts.herdr.fake_herdr import herdr_listener
 from scripts.direct import pass_record, progress_history
 from scripts.agents.test_support import ShutdownTestCase, registry_confirmation
+from scripts.agents.stop_results import StopResult
 from scripts.lib.script_envelope import script_prompt
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
 
@@ -95,10 +99,7 @@ def restart_command_configuration() -> FixtureConfiguration:
         configuration = Path(directory) / "conf"
         restart_configuration().copy_to(configuration)
         _ = write_config_fixture(configuration / "staff.conf", "producer_workspace=producers\n")
-        _ = write_registry(configuration / "models.conf", {"producers": {
-            "unit-0": "claude:opus:max", "probe-codex": "codex:gpt-test:high",
-            "morty": "claude:opus:max", "TEST-agent": "claude:opus:max",
-            "TEST-brain": "codex:gpt-test:high", "owner": "claude:opus:max"}})
+        _ = write_registry(configuration / "models.conf", {"producer_defaults": {"model": "claude:opus:max"}})
         return FixtureConfiguration.capture(configuration)
 
 
@@ -113,6 +114,12 @@ def short_resume_check_config(file: str | Path) -> conf.ConfigRead:
     return settings
 
 
+def seed_restart_accounts(home: Path) -> None:
+    write_staff_launch_accounts(home)
+    create_staff_launch_claude_account("claude2", "claude2@example.invalid")
+    write_codex_account(home / ".codex1", home / "notes", "codex1")
+
+
 class RestartTestCase(ShutdownTestCase):
     @override
     def setUp(self) -> None:
@@ -122,11 +129,12 @@ class RestartTestCase(ShutdownTestCase):
         (home / "proc").mkdir()
         _ = cast(object, self.enterContext(patch.dict(os.environ, {
             "HOME": str(home), "CODEX_HOME": str(home / ".codex"),
-            "HERDR_PROC": str(home / "proc"), "ROSTER_RUN_ROOT": str(home / "runs"),
+            "AGENT_NOTES_DIR": str(home / "notes"), "HERDR_PROC": str(home / "proc"), "ROSTER_RUN_ROOT": str(home / "runs"),
             "HERDR_BIN": MISSING_HERDR_BIN,
             "UNIT_RUN_DIR": str(home / "run"), "PLAN_DELEGATE_BOARD_DIR": "",
             "XDG_STATE_HOME": str(home / "state"), "SHUTDOWN_STATE_DIR": str(home / "shutdown"),
         })))
+        seed_restart_accounts(home)
         _ = self.enterContext(patch.object(herdr, "_PLATFORM", "linux"))
         _ = cast(object, self.enterContext(patch.multiple(unit_runs, RUN_ROOT=home / "runs",
                                                         FORMER_RUN_ROOT=home / "former-runs",
@@ -606,18 +614,21 @@ class SessionLaunchTests(RestartTestCase):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         registry = root / "models.conf"
         _ = write_registry(registry)
+        _ = (root / "cli.conf").write_text("[interactive]\n")
         snapshot_key = models_registry.OPERATION_ENVIRONMENT[0]
+        fixture = {"CONF_DIR": str(root), "MODELS_CONFIG_FILE": str(registry),
+                   "MODELS_CONFIG_TIER_ONLY": "1", snapshot_key: ""}
+        expected = models_registry.launch_configuration(fixture).environment({})
         directories = [str(root / "postmaster"), str(root / "second plugin")]
         entry = pane_record.launch("w1:p2", "saved", str(root), {},
             ["claude", "--plugin-dir", directories[0], "--plugin-dir=" + directories[1]])
         with (patch.object(pane_record, "RECORD_DIR", root / "panes"),
               patch.object(restart, "named_account_environment", return_value={"CLAUDE_CONFIG_DIR": "/account"}),
-              patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry), snapshot_key: ""})):
+              patch.dict(os.environ, fixture)):
             pane_record.write("agents", entry)
             kind, environment, arguments = restart.session_launch("saved", "current-name")
         self.assertEqual(kind, "claude")
-        self.assertEqual(environment, {"CLAUDE_CONFIG_DIR": "/account",
-                                       snapshot_key: json.dumps([str(registry), registry.read_text()])})
+        self.assertEqual(environment, {**expected, "CLAUDE_CONFIG_DIR": "/account"})
         parsed = pane_record.parse_claude_arguments(["claude", *arguments])
         self.assertEqual(parsed.plugin_directories, tuple(directories))
         self.assertEqual(parsed.values["--resume"], "saved")
@@ -670,9 +681,9 @@ class RecordedResumeTests(RestartTestCase):
                 "plugin_directories": ["/plugins/first", "/plugins/second plugin"], "written_at": "fixture"}
 
     def resumed_arguments(self, entry: pane_record.PaneLaunch) -> list[str]:
-        row = staff.StaffRow(staff.StaffId("row"), "unit", "current-name", staff.StaffRoot(),
+        row = staff.StaffRow(staff.StaffId("row"), "session", "current-name", staff.StaffRoot(),
                             current_session=staff.StaffId("current-id"),
-                            worktree=staff.PresentWorktree(remote.local_machine(), self.folder), unit_type=staff.UnitDetails("direct"))
+                            launch_folder=staff.SessionLaunchFolder(remote.local_machine(), self.folder))
         with (patch.object(pane_record, "launch_for_session", return_value=entry),
               patch.object(restart, "named_account_environment", return_value={"CLAUDE_CONFIG_DIR": "/account"}),
               patch.object(herdr, "read_conversation", return_value=herdr.StoppedConversation()),
@@ -685,18 +696,16 @@ class RecordedResumeTests(RestartTestCase):
             self.assertEqual(restart.start_row(row, staff.StaffSnapshot((row,)), herdr.Herdr("agents")), "w1:p1")
         return cast(list[str], launch.call_args.args[4])
 
-    def test_codex_resume_keeps_the_recorded_model_and_omits_an_empty_model(self) -> None:
+    def test_codex_resume_keeps_the_thread_without_the_recorded_model(self) -> None:
         folder = str(self.folder.resolve())
         for model in ("", "codex-model"):
             with self.subTest(model=model):
                 arguments = self.resumed_arguments(self.entry("codex", model))
                 expected = ["-C", folder, "-c",
                             f'projects={{"{folder}"={{trust_level="trusted"}}}}', "resume", "current-id"]
-                if model:
-                    expected.extend(("--model", model))
                 self.assertEqual(arguments, expected)
 
-    def test_claude_resume_keeps_model_plugins_and_one_current_name(self) -> None:
+    def test_claude_resume_keeps_plugins_and_one_current_name_without_observed_settings(self) -> None:
         home = Path(self.enterContext(tempfile.TemporaryDirectory())) / "claude account"
         for recorded_name, turn_model, effort in (("recorded-name", "", ""), ("", "", ""),
                                                  ("recorded-name", "claude-opus-5-5", "high")):
@@ -709,9 +718,6 @@ class RecordedResumeTests(RestartTestCase):
                         json.dumps({"type": "assistant", "message": {"model": turn_model}, "effort": effort}) + "\n")
                 arguments = self.resumed_arguments(entry)
                 expected = ["--resume", "current-id", "-n", "current-name", "--remote-control", "current-name"]
-                expected.extend(("--model", turn_model or "claude-model"))
-                if effort:
-                    expected.extend(("--effort", effort))
                 expected.extend(("--plugin-dir", "/plugins/first",
                                  "--plugin-dir", "/plugins/second plugin", "--settings", '{"disableAgentView": true}'))
                 self.assertEqual(arguments, expected)
@@ -725,8 +731,7 @@ class RecordedResumeTests(RestartTestCase):
                   patch.object(restart, "named_account_environment", return_value={"CLAUDE_CONFIG_DIR": "/account"})):
                 _kind, _environment, arguments = restart.session_launch("requested-id", "requested-name")
                 self.assertEqual(arguments[:2], ["resume" if kind == "codex" else "--resume", "requested-id"])
-                self.assertIn("--model", arguments)
-                self.assertEqual(arguments[arguments.index("--model") + 1], "saved-model")
+                self.assertNotIn("--model", arguments)
                 self.assertEqual(entry["session_id"], "recorded-id")
                 self.assertEqual(entry["name"], "recorded-name")
                 if kind == "claude":
@@ -810,20 +815,20 @@ class MixedRestartTests(ShutdownTestCase):
             "XDG_STATE_HOME": str(root / "state"), "SHUTDOWN_STATE_DIR": str(root / "shutdown"),
             "HERDR_PROC": str(root / "proc"), "HERDR_PANE_RECORD_DIR": str(root / "panes"),
             "CLAUDE_CONFIG_DIR": str(root / ".claude2"), "CODEX_HOME": str(root / ".codex1"),
-            "ROSTER_RUN_ROOT": str(root / "runs"), "UNIT_RUN_DIR": str(root / "runs/pane"),
+            "AGENT_NOTES_DIR": str(root / "notes"), "ROSTER_RUN_ROOT": str(root / "runs"), "UNIT_RUN_DIR": str(root / "runs/pane"),
             "CONF_DIR": str(root / "conf"), "SHUTDOWN_PROOF_WORKSPACE": "w1",
             "MODELS_CONFIG_PUBLISH": "0",
             "CODEX_THREAD_ID": "", "CLAUDE_CODE_SESSION_ID": ""}
         _ = cast(object, fixture.enter_context(patch.dict(os.environ, environment)))
         restart_configuration().copy_to(root / "conf")
+        seed_restart_accounts(root)
         registry = root / "conf/models.conf"
         invalid_role = role_case in ("selected", "owner", "owner-lock")
         if invalid_role:
             _ = write_registry(registry, {"assignments": {"direct": "claude"},
                 "direct.claude": {"impl": "opus:invalid-effort"}})
         else:
-            write_text_atomic(registry,
-                Path(__file__).resolve().parents[1].joinpath("lib/test_models_registry.conf").read_text())
+            _ = write_registry(registry)
         directory = staff.PresentWorktree(remote.local_machine(), root)
         doc = root / "production.md"
         _ = subprocess.run(["git", "init", "-q", str(root)], check=True, capture_output=True)
@@ -1110,7 +1115,7 @@ class MixedRestartTests(ShutdownTestCase):
                     shell_pids[pane] = 991000 + index
                     process(shell_pids[pane], 990999, ["zsh"], {})
             for pane in panes:
-                kind = "codex" if pane in ("w1:p1", "w1:p5") or (pane == "w1:p4" and not invalid_role) else "claude"
+                kind = "codex" if pane == "w1:p5" or (pane == "w1:p4" and not invalid_role) else "claude"
                 start(pane, [kind, "resume" if kind == "codex" else "--resume", str(rows[int(pane[-1])].current_session)])
 
             def serial_executor(**_options: object) -> ThreadPoolExecutor:
@@ -1296,17 +1301,17 @@ class WorkerRestartTests(unittest.TestCase):
                 self.assertIsInstance(progress_history.active_dispatch(sibling.row.id, self.case.run_dir),
                                       progress_history.ActiveDispatch)
 
-    def test_start_row_keeps_the_selected_unnumbered_codex_home(self) -> None:
+    def test_start_row_uses_the_numbered_home_for_a_standalone_account_request(self) -> None:
         opened = self.case.opened()
         _ = progress_history.begin_dispatch(self.case.run_dir, slot=opened.row.name, phase="8", role="impl",
             worker_name=opened.row.name, worker_id=opened.row.id, launcher_command=["assign.sh"],
             prompt=self.case.prompt, kind="impl", lens="")
         world = self.case.fixture.world
         _ = world.stop(opened.row, world)
-        destination = self.case.fixture.root / ".codex"
-        selected = accounts.CodexWorkersAccount("codex", destination)
+        request_home = self.case.fixture.root / ".codex"
+        selected = accounts.CodexWorkersAccount("codex", request_home)
+        destination = Path.home() / ".codex1"
         with (patch.object(herdr, "read_conversation", return_value=herdr.StoppedConversation()),
-              patch.object(agent_accounts, "codex_account_home", wraps=agent_accounts.codex_account_home) as resolve,
               patch.object(worker, "restore", wraps=worker.restore) as restore,
               redirect_stdout(io.StringIO())):
             resumed_pane = restart.start_row(opened.row, staff.snapshot(), world,
@@ -1317,7 +1322,6 @@ class WorkerRestartTests(unittest.TestCase):
         self.assertEqual(staff.snapshot().by_id(opened.row.id), replace(opened.row,
             role=staff.KnownWorkerRole("impl"), home=staff.SessionHome(destination)))
         self.assertIs(cast(object, restore.call_args.kwargs["account"]), selected)
-        resolve.assert_not_called()
         self.assertEqual(world.requests[-1][2]["CODEX_HOME"], str(destination))
         self.assertIn(opened.row.current_session, world.requests[-1][1])
 
@@ -1349,20 +1353,22 @@ class RestartTests(RestartTestCase):
     @override
     def setUp(self) -> None:
         super().setUp()
-        _ = self.enterContext(fsync_skipped())
         configuration = Path(self.enterContext(tempfile.TemporaryDirectory())) / "conf"
         restart_command_configuration().copy_to(configuration)
         _ = cast(object, self.enterContext(patch.dict(os.environ, {"CONF_DIR": str(configuration)})))
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         config = self.root / ".claude2"
-        config.mkdir()
-        _ = (config / ".claude.json").write_text(json.dumps({
-            "projects": {str(self.root): {"hasTrustDialogAccepted": True}},
-        }))
         _ = cast(object, self.enterContext(patch.dict(os.environ, {"SHUTDOWN_STATE_DIR": str(self.root),
                                                      "XDG_STATE_HOME": str(self.root), "HOME": str(self.root),
+                                                     "AGENT_NOTES_DIR": str(self.root / "notes"),
                                                      "CODEX_HOME": str(self.root / ".codex"),
                                                      "CLAUDE_CONFIG_DIR": str(config)})))
+        _ = os.environ.pop(code_mode.CODE_MODE_ENV, None)
+        seed_restart_accounts(self.root)
+        settings = config / ".claude.json"
+        fields = cast(dict[str, object], json.loads(settings.read_text()))
+        fields["projects"] = {str(self.root): {"hasTrustDialogAccepted": True}}
+        write_text_atomic(settings, json.dumps(fields))
         _ = self.enterContext(patch.object(herdr.Herdr, "run_in_pane"))
         self.rows = tuple(staff.StaffRow(staff.StaffId(f"row-{n}"), "unit", f"unit-{n}", staff.StaffRoot(),
             current_session=staff.StaffId(f"conversation-{n}"),
@@ -1372,11 +1378,26 @@ class RestartTests(RestartTestCase):
 
         for row in self.rows:
             fixture_session(str(row.current_session), staff.ClaudeBackend())
+            # A stopped conversation sits in the project folder of its launch folder, so a restart moves nothing.
+            worktree_links.conversation_move(str(row.current_session), self.root).apply()
         self.running = {str(row.current_session) for row in self.rows}
         self.launches = []
         self.stops = []
         record = staff.StaffSnapshot(self.rows)
         _ = self.enterContext(patch.object(staff, "initial_snapshot", return_value=record))
+        read_local_staff = staff.local_snapshot
+
+        def local_staff() -> staff.StaffSnapshot:
+            local = read_local_staff()
+            lookup = staff.initial_snapshot
+            if isinstance(lookup, Mock):
+                selected = cast(object, lookup.return_value)
+                if isinstance(selected, staff.StaffSnapshot):
+                    return staff.StaffSnapshot((*selected.rows, *(row for row in local.rows
+                        if row.id not in selected.rows_by_id)))
+            return local
+
+        _ = self.enterContext(patch.object(staff, "local_snapshot", side_effect=local_staff))
         _ = self.enterContext(patch.object(session_records, "read_registry", side_effect=self.registry))
         _ = self.enterContext(patch.object(sessions, "session_liveness", side_effect=self.liveness))
         _ = self.enterContext(patch.object(stop_resume, "stop", side_effect=self.stop))
@@ -1480,8 +1501,10 @@ class RestartTests(RestartTestCase):
                _prepared: herdr.PreparedAgentEnvironment, _kind: str, arguments: list[str],
                _opening: herdr.OpeningPrompt | herdr.NoOpeningPrompt, _timeout: int, *, agent: str = "", reported_unknown: str = "",
                codex: herdr.CodexConversations | herdr.CodexLaunchRead = herdr.CodexLaunchRead.CURRENT,
-               client: herdr.Herdr | herdr.LaunchClientSource = herdr.LaunchClientSource.NEW) -> herdr.AgentLaunched:
-        _ = reported_unknown, codex, client
+               client: herdr.Herdr | herdr.LaunchClientSource = herdr.LaunchClientSource.NEW,
+               configured: member_launch.ConfiguredLaunch | member_launch.LaunchWithoutStaff =
+               member_launch.LAUNCH_WITHOUT_STAFF) -> herdr.AgentLaunched:
+        _ = reported_unknown, codex, client, configured
         row = next(row for row in self.rows if row.name == agent)
         expected = ["--resume", str(row.current_session), "--name", row.name]
         if row.kind == "producer":
@@ -1572,6 +1595,24 @@ class RestartTests(RestartTestCase):
             self.assertEqual(restart.restart(stop_all=True), 0)
         self.assertEqual(shutdown_record.read(), [str(row.id)])
         launch.assert_called_once()
+
+    def test_a_failed_launch_passes_the_start_limit_to_the_stop_record(self) -> None:
+        self.running.clear()
+        row = self.rows[0]
+        with (patch.object(restart, "live_rows", return_value=restart.CompleteLiveRows([row])),
+              patch.object(herdr, "codex_conversations", return_value=herdr.CodexConversations(
+                  {str(row.current_session): (990100,)}, ())),
+              patch.object(restart, "stop_row", return_value=False),
+              patch.object(restart, "session_launch", return_value=("codex", {}, ["resume", str(row.current_session)])),
+              patch.object(herdr, "launch_prepared_agent", side_effect=OSError("launch failed")),
+              patch.object(limit_stops, "record_spent") as spent,
+              redirect_stdout(io.StringIO())):
+            self.assertEqual(restart.restart(stop_all=True), 0)
+        (limit, value, allowed, elapsed, work), = [cast(tuple[object, ...], stop.args) for stop in spent.call_args_list]
+        self.assertEqual((limit, value, allowed, work), (limit_stops.ConfigLimit("shutdown", "start_seconds"),
+                         conf.read("shutdown").number("start_seconds"), value,
+                         f"restart of {row.name}: codex start not confirmed"))
+        self.assertGreaterEqual(cast(float, elapsed), 0)
 
     def test_restart_reports_workers_without_finished_dispatches(self) -> None:
         owner = replace(self.rows[0], name="efficiency-unit")
@@ -2720,11 +2761,13 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
             write_text_atomic(source, "".join(json.dumps({"type": role, "message": {"role": role, "content": text}}) + "\n"
                 for role, text in (("user", line), ("assistant", f"The report is ready.\nDONE {dispatch}"))))
 
-            def recover_after_send(row: staff.StaffRow, parent: staff.StaffRow, path: Path,
-                                   hold: worker_panes.WorkerLockHold, *, record: staff.StaffSnapshot,
-                                   pane: worker.CloseCompletedPane | worker.KeepCompletedPane) -> worker.CompletionRecovery:
+            def recover_after_send(
+                row: staff.StaffRow, parent: staff.StaffRow, path: Path,
+                hold: worker_panes.WorkerLockHold, *, record: staff.StaffSnapshot,
+                pane: worker_panes.CloseCompletedPane | worker_panes.KeepCompletedPane,
+            ) -> worker.CompletionRecovery:
                 send.assert_called_once()
-                self.assertIs(pane, worker.KeepCompletedPane.KEEP)
+                self.assertIs(pane, worker_panes.KeepCompletedPane.KEEP)
                 result = recover(row, parent, path, hold, record=record, pane=pane)
                 self.assertIs(result, worker.CompletionRecovery.WAITING_ON_RUNS)
                 return result
@@ -3217,20 +3260,23 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
 
     def test_restart_reports_unknown_once_across_the_real_launch_boundary(self) -> None:
         self.running.clear()
-        row = self.rows[0]
         for kind in ("claude", "codex"):
+            row = self.rows[0] if kind == "claude" else self.standalone_codex_row()
+            record = staff.StaffSnapshot((row,))
             with (self.subTest(kind=kind),
+                  patch.object(staff, "initial_snapshot", return_value=record),
                   patch.object(herdr, "read_conversation", return_value=herdr.UnknownConversation(
                       "test-tab (conversation unreadable)")) as read,
                   patch.object(restart, "session_launch", return_value=(kind, {},
                       ["--resume", str(row.current_session)] if kind == "claude" else ["resume", str(row.current_session)])),
                   patch.object(herdr, "launch_prepared_agent", LAUNCH_PREPARED_AGENT),
                   patch.object(herdr.Herdr, "open_tab", return_value="w1:p9"),
+                  patch.object(herdr.Herdr, "saved_row_tab", return_value=herdr.NewTab("saved", row.name)),
                   patch.object(herdr, "start_agent", return_value=herdr.PromptSubmissionNotRequired()) as start,
                   redirect_stderr(io.StringIO()) as errors, redirect_stdout(io.StringIO())):
-                self.assertEqual(restart.start_row(row, staff.StaffSnapshot(self.rows), herdr.Herdr("agents")), "w1:p9")
+                self.assertEqual(restart.start_row(row, record, herdr.Herdr("agents")), "w1:p9", errors.getvalue())
             self.assertEqual(read.call_count, 3)
-            start.assert_called_once()
+            self.assertEqual(start.call_count, 1, errors.getvalue())
             self.assertEqual(errors.getvalue().splitlines(), [
                 "anomaly: test-tab (conversation unreadable); not blocking"])
 
@@ -3358,7 +3404,10 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
                 def launched(_session: str, destination: herdr.NewTab | herdr.SplitPane | herdr.ExistingPane,
                              _prepared: herdr.PreparedAgentEnvironment, launch_kind: str, arguments: list[str],
                              _opening: herdr.OpeningPrompt | herdr.NoOpeningPrompt, _timeout: int, *, agent: str = "",
-                             reported_unknown: str = "", codex: herdr.CodexConversations | herdr.CodexLaunchRead = herdr.CodexLaunchRead.CURRENT, client: herdr.Herdr | herdr.LaunchClientSource = herdr.LaunchClientSource.NEW) -> herdr.AgentLaunched:
+                             reported_unknown: str = "", codex: herdr.CodexConversations | herdr.CodexLaunchRead = herdr.CodexLaunchRead.CURRENT, client: herdr.Herdr | herdr.LaunchClientSource = herdr.LaunchClientSource.NEW,
+                    configured: member_launch.ConfiguredLaunch | member_launch.LaunchWithoutStaff =
+                    member_launch.LAUNCH_WITHOUT_STAFF) -> herdr.AgentLaunched:
+                    del configured
                     _ = client
                     _ = codex
                     self.assertEqual((launch_kind, reported_unknown), (kind, ""))
@@ -3402,6 +3451,9 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
 
     def test_start_row_uses_the_target_account_environment(self) -> None:
         source, target = self.root / ".claude3", self.root / ".claude4"
+        create_staff_launch_claude_account("claude4", "claude4@example.invalid")
+        role_map.write_role_map(role_map.RoleMapChange("units", "claude4", "fixture selection",
+                                                      datetime.now(timezone.utc).isoformat()))
         environment = {"CLAUDE_CONFIG_DIR": str(self.root / ".claude4"), "ACCOUNT_SETTING": "target"}
         for requested in ("claude4", ""):
             with (self.subTest(target_account=requested),
@@ -3415,10 +3467,7 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
                 self.running.clear()
                 pane = restart.start_row(self.rows[0], staff.StaffSnapshot(self.rows),
                                          herdr.Herdr("agents"), target_account=requested)
-            if requested:
-                selection.assert_not_called()
-            else:
-                selection.assert_called_once_with("unit")
+            selection.assert_not_called()
             account.assert_called_once_with(target)
             prepare.assert_called_once_with(str(self.rows[0].current_session), str(self.root),
                                             environment, herdr.NO_ENVIRONMENT_REMOVALS)
@@ -3467,7 +3516,7 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
                         write_text_atomic(config,
                             f"# range: 1..\nstart_seconds={start_seconds}\n"
                             + f"# range: 1..\nopening_prompt_seconds={opening_seconds}\n")
-                        row = self.rows[0]
+                        row = self.rows[0] if kind == "claude" else self.standalone_codex_row()
                         arguments = (["--resume", str(row.current_session)] if kind == "claude" else
                                      ["resume", str(row.current_session)])
                         with (patch.object(restart, "session_launch", return_value=(kind, {}, arguments)),
@@ -3486,10 +3535,14 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
 
     def test_start_row_selects_the_workers_account_unless_the_target_is_explicit(self) -> None:
         self.running.clear()
-        for row in (self.rows[0], replace(self.rows[0], kind="producer", unit_type=staff.NotUnit(), name="probe-codex")):
+        unit = self.rows[0]
+        standalone = self.standalone_codex_row()
+        producer = replace(unit, kind="producer", unit_type=staff.NotUnit(), name="probe-codex")
+        _ = write_registry(models_registry.registry_path(), {"producer_defaults": {"model": "codex:gpt-test:high"}}, update=True)
+        for row in (standalone, producer):
             for saved in (False, True):
                 for requested in ("", "codex3"):
-                    expected = requested or "codex1"
+                    expected = requested if requested and row.kind == "session" else "codex1"
                     entry = pane_record.launch("w1:p0", str(row.current_session), str(self.root),
                         {"CODEX_HOME": str(self.root / ".codex2")}, ["codex", "--model", "old-model", "--sandbox", "read-only",
                          "-c", 'model_reasoning_effort="low"', "-c", 'service_tier="flex"'], kind="codex")
@@ -3497,6 +3550,7 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
                     fixture_launch_transcript(self.root, entry, staff.StaffSnapshot((row,)))
                     publication = pane_launch.LaunchPublication(self.root / "agents.json", entry) if saved else None
                     with (self.subTest(kind=row.kind, saved=saved, target=requested),
+                          patch.object(staff, "initial_snapshot", return_value=staff.StaffSnapshot((row,))),
                           patch.object(pane_record, "publication_for_session", return_value=publication),
                           patch.object(accounts, "role_account", return_value=accounts.CodexWorkersAccount(
                               "codex1", self.root / ".codex1")) as role,
@@ -3518,19 +3572,20 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
                         self.assertNotIn('service_tier="flex"', arguments)
                         if saved:
                             self.assertEqual(arguments[arguments.index("--sandbox") + 1], "read-only")
-                    if requested:
-                        role.assert_not_called()
-                    else:
+                    if not requested and row.kind == "session":
                         role.assert_called_once_with("workers")
+                    else:
+                        role.assert_not_called()
 
-    def test_start_row_with_a_saved_entry_uses_the_role_account(self) -> None:
+    def test_start_row_with_a_saved_entry_uses_the_role_account_model_and_effort(self) -> None:
         self.running.clear()
         row = self.rows[0]
         source, target = self.root / ".claude3", self.root / ".claude2"
         environment = claude_catalog_environment(source, {"fable": "claude-fable-source-fixture"})
         _ = claude_catalog_environment(target, {"fable": "claude-fable-selected-fixture"})
-        for saved_model, expected in (("", ""), ("fable", "claude-fable-selected-fixture"),
-                                      ("claude-fable-saved-fixture", "claude-fable-saved-fixture")):
+        _ = write_registry(Path(os.environ["CONF_DIR"]) / "models.conf",
+                           {"production.claude": {"director": "fable:max"}}, update=True)
+        for saved_model in ("", "sonnet", "claude-fable-saved-fixture"):
             arguments = ["claude", "--resume", str(row.current_session)]
             if saved_model:
                 arguments.extend(("--model", saved_model, "--effort", "high"))
@@ -3549,20 +3604,21 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
                   patch.object(herdr, "start_agent", return_value=herdr.PromptSubmissionNotRequired()) as launch):
                 self.assertEqual(restart.start_row(row, staff.StaffSnapshot(self.rows), herdr.Herdr("agents")), "w1:p0")
             self.assertEqual(prepare.call_args.args[2]["CLAUDE_CONFIG_DIR"], str(target))
-            if saved_model:
-                resumed = cast(list[str], launch.call_args.args[3])
-                self.assertEqual(resumed[resumed.index("--model") + 1], expected)
-                self.assertEqual(entry["model"], saved_model)
+            resumed = cast(list[str], launch.call_args.args[3])
+            self.assertEqual(resumed[resumed.index("--model") + 1], "claude-fable-selected-fixture")
+            self.assertEqual(resumed[resumed.index("--effort") + 1], "max")
+            self.assertEqual(entry["model"], saved_model)
 
-    def test_start_row_uses_the_producer_account_unless_the_target_is_explicit(self) -> None:
+    def test_start_row_uses_the_configured_producer_account(self) -> None:
         self.running.clear()
         row = replace(self.rows[0], kind="producer", unit_type=staff.NotUnit())
         source, target = self.root / ".claude3", self.root / ".claude2"
         entry = pane_record.launch("w1:p0", str(row.current_session), str(self.root),
             {"CLAUDE_CONFIG_DIR": str(source)}, ["claude", "--resume", str(row.current_session), "--remote-control", "old-name",
              "--plugin-dir", str(self.root / "plugins")])
-        for requested, expected in (("", target), ("claude3", source)):
+        for requested in ("", "claude3"):
             with (self.subTest(target=requested),
+                  patch.object(staff, "initial_snapshot", return_value=staff.StaffSnapshot((row,))),
                   patch.object(pane_record, "publication_for_session",
                       return_value=pane_launch.LaunchPublication(self.root / "agents.json", entry)),
                   patch.object(accounts, "role_account", return_value=accounts.NamedAccount("claude2", target)) as role,
@@ -3572,7 +3628,7 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
                       "w1:p0", herdr.PromptSubmissionNotRequired())) as launch):
                 self.assertEqual(restart.start_row(row, staff.StaffSnapshot((row,)), herdr.Herdr("agents"),
                                                   target_account=requested), "w1:p0")
-                self.assertEqual(prepare.call_args.args[2]["CLAUDE_CONFIG_DIR"], str(expected))
+                self.assertEqual(prepare.call_args.args[2]["CLAUDE_CONFIG_DIR"], str(target))
                 arguments = cast(list[str], launch.call_args.args[4])
                 self.assertEqual(launch.call_args.args[3], "claude")
                 self.assertIn(str(row.current_session), arguments)
@@ -3580,10 +3636,7 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
                 self.assertEqual(arguments[arguments.index("--effort") + 1], "max")
                 self.assertEqual(arguments[arguments.index("--remote-control") + 1], row.name)
                 self.assertEqual(arguments[arguments.index("--plugin-dir") + 1], str(self.root / "plugins"))
-                if requested:
-                    role.assert_not_called()
-                else:
-                    role.assert_called_once_with("producer")
+                role.assert_not_called()
 
     def test_a_claude_producer_starts_and_resumes_with_remote_control(self) -> None:
         row = replace(self.rows[0], kind="producer", unit_type=staff.NotUnit())
@@ -3612,8 +3665,9 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
                 self.assertEqual(arguments.count("--autocompact"), 1)
                 self.assertEqual(arguments[arguments.index("--autocompact") + 1], "300000")
                 self.assertFalse(pane_record.parse_claude_arguments(["claude", *arguments]).has_prompt)
-        codex = replace(row, name="probe-codex")
-        self.assertNotIn("--autocompact", restart.producer_first_arguments(codex.name)[1])
+        _ = write_registry(registry, {"producer_defaults": {"model": "codex:gpt-test:high"}}, update=True)
+        self.assertNotIn("--autocompact", restart.producer_first_arguments(row.name)[1])
+        _ = write_registry(registry, {"producer_defaults": {"model": "claude:opus:max"}}, update=True)
         unit = pane_record.launch("w1:p1", str(self.rows[1].current_session), str(self.root), {},
                                   ["claude", "--resume", str(self.rows[1].current_session), "-n", self.rows[1].name])
         self.assertNotIn("--autocompact", restart._saved_launch(unit, str(self.rows[1].current_session),  # pyright: ignore[reportPrivateUsage]
@@ -3641,9 +3695,13 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
         self.assertIsInstance(stop_resume.heal_account_trust(self.root, target, target, "test"), herdr.Trusted)
         self.assertEqual((target / ".claude.json").read_text(), before)
 
+    def standalone_codex_row(self) -> staff.StaffRow:
+        return replace(self.rows[0], kind="session", unit_type=staff.NotUnit(), home=staff.HomeUnknown(),
+                       launch_folder=staff.SessionLaunchFolder(remote.local_machine(), self.root))
+
     def test_start_row_opens_and_trusts_the_codex_folder(self) -> None:
         self.running.clear()
-        row = self.rows[0]
+        row = self.standalone_codex_row()
         with (patch.object(restart, "session_launch", return_value=("codex", {}, ["resume", row.current_session])),
               patch.object(herdr, "launch_prepared_agent", return_value=herdr.AgentLaunched(
                   "w1:p0", herdr.PromptSubmissionNotRequired())) as launch):
@@ -3664,7 +3722,7 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
 
     def test_saved_codex_record_uses_workers_home_without_claude_trust(self) -> None:
         self.running.clear()
-        row = self.rows[0]
+        row = self.standalone_codex_row()
         home = self.root / ".codex2"
         workers = self.root / ".codex1"
         entry = pane_record.launch("w1:p0", str(row.current_session), str(self.root),
@@ -3685,7 +3743,7 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
 
     def test_saved_codex_restart_uses_explicit_account(self) -> None:
         self.running.clear()
-        row = self.rows[0]
+        row = self.standalone_codex_row()
         home = self.root / ".codex2"
         target = self.root / ".codex3"
         entry = pane_record.launch("w1:p0", str(row.current_session), str(self.root),
@@ -4185,7 +4243,7 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
         self.running.clear()
         home = self.root / ".claude2"
         requested = herdr.SessionTranscript(home, str(row.current_session))
-        original = home / "projects/fixture" / f"{row.current_session}.jsonl"
+        original = home / "projects" / worktree_links.project_folder(self.root) / f"{row.current_session}.jsonl"
         history = json.dumps({"timestamp": "2020-01-01T00:00:00+00:00", "type": "assistant",
                               "message": {"role": "assistant", "content": "prelaunch-only-history"}}) + "\n"
         for native_identity_changes in (False, True):
@@ -4274,6 +4332,71 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
         keys.assert_not_called()
         self.assertEqual(checks.checks[0].reader.transcript.session_id, discovered)
 
+    def test_restart_starts_paused_directors_without_restoring_their_workers(self) -> None:
+        pause = staff.Paused("2026-11-11", "user", "wait for review", keep_workers=True)
+        exited = staff.Exited("2026-11-11", "user", "finished")
+        runner_id = staff.native_id(fixture_runtime_id("paused showrunner restart"))
+        unit_id = staff.native_id(fixture_runtime_id("paused unit restart"))
+        exited_id = staff.native_id(fixture_runtime_id("exited unit restart"))
+        _ = subprocess.run(["git", "init", "-q", str(self.root)], check=True, capture_output=True)
+        runner_doc = self.root / "showrunner.md"
+        _ = runner_doc.write_text("# Showrunner\n")
+        runner = replace(self.rows[0], id=runner_id, current_session=runner_id, kind="showrunner", paused=pause,
+                         unit_type=staff.NotUnit(), worktree=staff.WORKTREE_UNFILLED,
+                         doc=staff.LiveDoc(remote.local_machine(), runner_doc))
+        unit = replace(self.rows[1], id=unit_id, current_session=unit_id, parent=staff.ReportsTo(runner.id), paused=pause)
+        ended_folder = self.root / "exited-unit"
+        ended_folder.mkdir()
+        ended = replace(self.rows[2], id=exited_id, current_session=exited_id, parent=staff.ReportsTo(runner.id),
+                        worktree=staff.PresentWorktree(remote.local_machine(), ended_folder), exited=exited)
+        child_id = staff.native_id(fixture_runtime_id("paused owner's worker"))
+        child = staff.StaffRow(child_id, "worker", "impl", staff.ReportsTo(unit.id), current_session=child_id,
+                              role=staff.KnownWorkerRole("impl"))
+        self.rows = (runner, unit, ended, child)
+        staff_file = Path(os.environ["STAFF_FILE"])
+        write_text_atomic(staff_file, json.dumps({"schema": 2, "rows": [row.to_json() for row in self.rows]}))
+        staff_before = staff_file.read_bytes()
+
+        def session_launch(identity: str, name: str) -> tuple[Literal["claude", "codex"], dict[str, str], list[str]]:
+            return ("codex", {}, ["resume", identity]) if identity == runner_id else self.session_launch(identity, name)
+
+        for reboot in (False, True):
+            with self.subTest(reboot=reboot):
+                self.running.clear()
+                shutdown_record.save([str(row.id) for row in self.rows])
+                report = restart.BulkReport(self.root / "restart.log", "agents restart", "agents restart", reboot=reboot)
+                with (restart.use_report(report), patch.object(staff, "initial_snapshot", side_effect=staff.local_snapshot),
+                      patch.object(restart, "session_launch", side_effect=session_launch),
+                      patch.object(worker, "restore") as restore,
+                      patch.object(herdr.Herdr, "prompt") as prompt,
+                      patch.object(herdr, "launch_prepared_agent", return_value=herdr.AgentLaunched(
+                          "w1:p0", herdr.PromptSubmissionNotRequired())) as launch):
+                    self.assertEqual(restart.restart(), 0)
+                self.assertCountEqual([attempt.kwargs["agent"] for attempt in launch.call_args_list],
+                                      [unit.name, runner.name], "\n".join(report.lines()))
+                self.assertEqual({attempt.args[3] for attempt in launch.call_args_list}, {"claude", "codex"})
+                openings = {cast(str, attempt.args[3]): cast(herdr.OpeningPrompt | herdr.NoOpeningPrompt, attempt.args[5])
+                            for attempt in launch.call_args_list}
+                claude = openings["claude"]
+                assert isinstance(claude, herdr.OpeningPrompt)
+                self.assertIsInstance(openings["codex"], herdr.NoOpeningPrompt)
+                prompt.assert_called_once()
+                self.assertEqual(prompt.call_args.kwargs["target"], runner.current_session)
+                self.assertIn('send.py pending "codex:$CODEX_THREAD_ID"`', cast(str, prompt.call_args.args[1]))
+                self.assertIn("send.py pending`", claude.text)
+                for message in (claude.text, cast(str, prompt.call_args.args[1])):
+                    self.assertIn("You are paused:", message)
+                    self.assertIn("Start no work until the pause ends.", message)
+                    self.assertIn("send.py pending", message)
+                    self.assertNotIn("Continue where you stopped", message)
+                restore.assert_not_called()
+                self.assertEqual(staff_file.read_bytes(), staff_before)
+                self.assertEqual(report.completed, {runner.id, unit.id})
+                self.assertEqual(report.follow_ups()[ended.id].reason, f"{ended.name} is exited")
+                self.assertNotIn("is paused", "\n".join(report.lines()))
+                self.assertCountEqual(shutdown_record.read(), [str(ended.id), str(child.id)])
+                self.assertEqual(report.follow_ups()[child.id].reason, "Work stays on hold")
+
     def test_restart_fixed_reference_uses_current_native_id_name_and_folder(self) -> None:
         class ContinuationDelivery(Enum):
             SENT = "the director receives the message"
@@ -4309,8 +4432,8 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
                     exited=hold if isinstance(hold, staff.Exited) else staff.Active(),
                     worktree=staff.PresentWorktree(remote.local_machine(), folder)), *self.rows[1:])
                 record = staff.StaffSnapshot(self.rows)
-                held = isinstance(hold, (staff.Paused, staff.Exited))
-                if held:
+                saved_hold = isinstance(hold, (staff.Paused, staff.Exited))
+                if saved_hold:
                     write_text_atomic(Path(os.environ["STAFF_FILE"]), json.dumps({
                         "schema": 2, "rows": [parent.to_json(), self.rows[0].to_json()]}))
                 self.running.clear()
@@ -4318,7 +4441,7 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
                 arguments = (["--resume", native_id, "--name", "renamed"] if family == "claude" else
                              ["resume", native_id])
                 with (patch.object(staff, "initial_snapshot", side_effect=staff.local_snapshot)
-                      if held else patch.object(staff, "initial_snapshot", return_value=record),
+                      if saved_hold else patch.object(staff, "initial_snapshot", return_value=record),
                       patch.object(restart, "session_launch", return_value=(family, {}, arguments)),
                       patch.object(herdr, "prepare_session_environment", return_value=prepared) as prepare,
                       patch.object(quota_state, "no_worker_mode", return_value=workers_held),
@@ -4331,12 +4454,12 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
                       redirect_stdout(io.StringIO()) as output,
                       redirect_stderr(io.StringIO()) as errors):
                     self.assertEqual(shutdown.main(["restart", *flags]), 0)
-                if held:
+                if isinstance(hold, staff.Exited):
                     prepare.assert_not_called()
                     launch.assert_not_called()
                     self.assertEqual(shutdown_record.read(), [str(self.rows[0].id)])
                     saved = next(row for row in staff.local_snapshot().rows if row.id == self.rows[0].id)
-                    self.assertEqual(saved.paused if isinstance(hold, staff.Paused) else saved.exited, hold)
+                    self.assertEqual(saved.exited, hold)
                     continue
                 prepare.assert_called_once()
                 self.assertEqual(prepare.call_args.args[:2], (native_id, str(folder)))
@@ -4351,7 +4474,15 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
                 self.assertEqual(launch.call_args.kwargs["agent"], "renamed")
                 self.assertEqual(shutdown_record.read(), [])
                 launch.assert_called_once()
-                if family == "claude":
+                if isinstance(hold, staff.Paused):
+                    opening = cast(herdr.OpeningPrompt, launch.call_args.args[5])
+                    self.assertIn("You are paused: wait for review.", opening.text)
+                    self.assertNotIn("Continue where you stopped", opening.text)
+                    prompt.assert_not_called()
+                    saved = next(row for row in staff.local_snapshot().rows if row.id == self.rows[0].id)
+                    self.assertEqual(saved.paused, hold)
+                    self.assertEqual(errors.getvalue(), "")
+                elif family == "claude":
                     opening = cast(herdr.OpeningPrompt, launch.call_args.args[5])
                     self.assertIsInstance(opening, herdr.OpeningPrompt)
                     self.assertIn(cause, opening.text)
@@ -4443,9 +4574,17 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
                              opening: herdr.OpeningPrompt | herdr.NoOpeningPrompt, timeout: int, *,
                              agent: str, reported_unknown: str = "",
                              codex: herdr.CodexConversations | herdr.CodexLaunchRead = herdr.CodexLaunchRead.CURRENT
-                             , client: herdr.Herdr | herdr.LaunchClientSource = herdr.LaunchClientSource.NEW) -> herdr.AgentLaunched:
+                             , client: herdr.Herdr | herdr.LaunchClientSource = herdr.LaunchClientSource.NEW,
+                    configured: member_launch.ConfiguredLaunch | member_launch.LaunchWithoutStaff =
+                    member_launch.LAUNCH_WITHOUT_STAFF) -> herdr.AgentLaunched:
+                    del configured
                     _ = client
-                    del session, destination, prepared, kind, arguments, timeout, agent, reported_unknown, codex
+                    del session, destination, prepared, kind, arguments, timeout, reported_unknown, codex
+                    if agent == held.name:
+                        assert isinstance(opening, herdr.OpeningPrompt)
+                        self.assertIn("You are paused:", opening.text)
+                        return herdr.AgentLaunched("w1:p1", herdr.PromptSubmissionNotRequired())
+                    self.assertEqual(agent, row.name)
                     if isinstance(opening, herdr.OpeningPrompt):
                         _ = opening.before_prompt(herdr.SessionTranscript(home, native_id))
                     message = (opening.text if isinstance(opening, herdr.OpeningPrompt) else
@@ -4480,20 +4619,22 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
                 with (patch.object(staff, "initial_snapshot", return_value=record),
                       patch.object(restart, "session_launch", return_value=(family, {},
                           ["--resume" if family == "claude" else "resume", str(row.current_session)])),
-                      patch.object(member_account, "resume_account", return_value=account),
+                      patch.object(accounts, "configured_launch_account", return_value=account),
                       patch.object(worker, "restore", side_effect=restore_worker),
-                      patch.object(herdr, "launch_prepared_agent", side_effect=launched),
+                      patch.object(herdr, "launch_prepared_agent", side_effect=launched) as launch,
                       patch.object(time, "monotonic", side_effect=lambda: now[0]),
                       patch.object(time, "sleep", side_effect=advance),
                       redirect_stdout(io.StringIO()) as output):
                     self.assertEqual(restart.restart(only=tuple(str(item.id) for item in requested)), 0)
+                expected_launches = [row.name, held.name] if transcript_case is TranscriptAfterRestart.HELD_AND_WORKER else [row.name]
+                self.assertCountEqual([attempt.kwargs["agent"] for attempt in launch.call_args_list], expected_launches)
                 lines = [line for line in output.getvalue().splitlines() if "restart check:" in line]
                 self.assertEqual(lines, ([f"{row.name}: restart check: {failure}"] if failure else []) +
                                  [f"restart check: {passed} of 1 directors resumed"])
                 self.assertEqual(Path(os.environ["STAFF_FILE"]).read_bytes(), staff_before)
                 self.assertEqual(len(intervals), int(bool(failure) or (
                     family == "claude" and transcript_case is TranscriptAfterRestart.ASSISTANT)))
-                self.assertEqual(shutdown_record.read(), [str(held.id)] if transcript_case is TranscriptAfterRestart.HELD_AND_WORKER else [])
+                self.assertEqual(shutdown_record.read(), [])
 
     def test_restart_failure_keeps_only_the_failed_fixed_reference(self) -> None:
         identities = [str(row.id) for row in self.rows]
@@ -4504,7 +4645,10 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
         def fail_first(name: str, destination: herdr.NewTab | herdr.SplitPane | herdr.ExistingPane,
                        prepared: herdr.PreparedAgentEnvironment, kind: str, arguments: list[str],
                        opening: herdr.NoOpeningPrompt, timeout: int, *, agent: str = "",
-                       reported_unknown: str = "", codex: herdr.CodexConversations | herdr.CodexLaunchRead = herdr.CodexLaunchRead.CURRENT, client: herdr.Herdr | herdr.LaunchClientSource = herdr.LaunchClientSource.NEW) -> herdr.AgentLaunched:
+                       reported_unknown: str = "", codex: herdr.CodexConversations | herdr.CodexLaunchRead = herdr.CodexLaunchRead.CURRENT, client: herdr.Herdr | herdr.LaunchClientSource = herdr.LaunchClientSource.NEW,
+            configured: member_launch.ConfiguredLaunch | member_launch.LaunchWithoutStaff =
+            member_launch.LAUNCH_WITHOUT_STAFF) -> herdr.AgentLaunched:
+            del configured
             _ = client
             if agent == self.rows[0].name:
                 raise herdr_types.HerdrFailure("fixture launch failed")
@@ -4862,10 +5006,12 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
             def launch(name: str, destination: herdr.SplitPane | herdr.ExistingPane,
                        prepared: herdr.PreparedAgentEnvironment, kind: str, arguments: list[str],
                        opening: herdr.OpeningPrompt | herdr.NoOpeningPrompt, timeout: int, *, agent: str,
-                       agent_name: str, codex: herdr.CodexConversations) -> herdr.AgentLaunched:
+                       agent_name: str, codex: herdr.CodexConversations,
+                       configured: member_launch.ConfiguredLaunch | member_launch.LaunchWithoutStaff =
+                       member_launch.LAUNCH_WITHOUT_STAFF) -> herdr.AgentLaunched:
                 del codex
                 return world.launch(name, destination, prepared, kind, arguments, opening, timeout,
-                                    agent=agent, agent_name=agent_name)
+                                    agent=agent, agent_name=agent_name, configured=configured)
 
             _ = cleanup.enter_context(patch.object(herdr, "launch_prepared_agent", side_effect=launch))
             world.locations["w1:p0"]["agent_session"] = {"value": case.fixture.parent.current_session}
@@ -5361,10 +5507,61 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
         self.assertIn("unit-0: down: unit-0: the staff worktree is unavailable", output.getvalue().splitlines())
         self.assertEqual(shutdown_record.read(), [str(self.rows[0].id)])
 
+    def test_restart_resumes_a_code_mode_unit_in_code_mode(self) -> None:
+        self.rows = (replace(self.rows[0], code_mode=staff.CodeMode()), *self.rows[1:])
+        record = staff.StaffSnapshot(self.rows)
+        marked = self.rows[0]
+        home = self.root / ".claude2"
+        transcript = home / "projects" / worktree_links.project_folder(self.root) / f"{marked.current_session}.jsonl"
+        transcript.parent.mkdir(parents=True, exist_ok=True)
+        write_text_atomic(transcript, '{"type":"repl-mode","replMode":true}\n')
+        entry = pane_record.launch("w1:p0", str(marked.current_session), str(self.root),
+            {"CLAUDE_CONFIG_DIR": str(home)}, ["claude", "-n", marked.name, "--remote-control", marked.name])
+        publication = pane_launch.LaunchPublication(pane_record.record_path("agents"), entry)
+
+        def saved(identity: str, **_options: object) -> pane_launch.LaunchPublication | None:
+            return publication if identity == marked.current_session else None
+
+        def launch(name: str, destination: herdr.NewTab | herdr.SplitPane | herdr.ExistingPane,
+                   prepared: herdr.PreparedAgentEnvironment, kind: str, arguments: list[str],
+                   opening: herdr.OpeningPrompt | herdr.NoOpeningPrompt, timeout: int, *, agent: str,
+                   reported_unknown: str, codex: herdr.CodexConversations | herdr.CodexLaunchRead,
+                   client: herdr.Herdr | herdr.LaunchClientSource,
+            configured: member_launch.ConfiguredLaunch | member_launch.LaunchWithoutStaff =
+            member_launch.LAUNCH_WITHOUT_STAFF) -> herdr.AgentLaunched:
+            del configured
+            if agent != marked.name:
+                return self.launch(name, destination, prepared, kind, arguments, opening, timeout,
+                                   agent=agent, reported_unknown=reported_unknown, codex=codex, client=client)
+            self.assertEqual(kind, "claude")
+            self.assertEqual(arguments[:4], ["--resume", marked.current_session, "-n", marked.name])
+            self.assertNotIn("--remote-control", arguments)
+            self.assertEqual(prepared.env[code_mode.CODE_MODE_ENV], "1")
+            settings = cast(dict[str, object], json.loads((home / ".claude.json").read_text()))
+            self.assertTrue(all(settings.get(key) is True for key in code_mode.START_SCREEN_KEYS))
+            self.launches.append((agent, destination))
+            self.running.add(marked.current_session)
+            return herdr.AgentLaunched("w1:p0", herdr.PromptSubmissionNotRequired())
+
+        for only in ((), (str(marked.id),)):
+            with self.subTest(only=only):
+                self.running.clear()
+                self.launches.clear()
+                shutdown_record.save([str(row.id) for row in self.rows])
+                with (patch.object(staff, "initial_snapshot", return_value=record),
+                      patch.object(pane_record, "publication_for_session", side_effect=saved),
+                      patch.object(herdr, "launch_prepared_agent", side_effect=launch),
+                      redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as errors):
+                    self.assertEqual(restart.restart(only=only), 0)
+                self.assertCountEqual([name for name, _ in self.launches],
+                                      [row.name for row in self.rows] if not only else [marked.name])
+                self.assertEqual(errors.getvalue(), "")
+                self.assertNotIn(str(marked.id), shutdown_record.read())
+
     def test_socketless_running_sessions_restart_or_print_and_unassigned_sessions_print_once(self) -> None:
         for row in self.rows:
             assert isinstance(row.home, staff.SessionHome)
-            (row.home.path / "projects/fixture" / f"{row.current_session}.jsonl").unlink()
+            (row.home.path / "projects" / worktree_links.project_folder(self.root) / f"{row.current_session}.jsonl").unlink()
         for dry_run in (True, False):
             with self.subTest(dry_run=dry_run):
                 records = self.records_for(self.running | {"orphan"})
@@ -5407,7 +5604,10 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
         launch = self.launch
         def fail_one(name: str, destination: herdr.NewTab | herdr.SplitPane | herdr.ExistingPane,
                      prepared: herdr.PreparedAgentEnvironment, kind: str, arguments: list[str],
-                     opening: herdr.NoOpeningPrompt, timeout: int, *, agent: str = "", reported_unknown: str = "", codex: herdr.CodexConversations | herdr.CodexLaunchRead = herdr.CodexLaunchRead.CURRENT, client: herdr.Herdr | herdr.LaunchClientSource = herdr.LaunchClientSource.NEW) -> herdr.AgentLaunched:
+                     opening: herdr.NoOpeningPrompt, timeout: int, *, agent: str = "", reported_unknown: str = "", codex: herdr.CodexConversations | herdr.CodexLaunchRead = herdr.CodexLaunchRead.CURRENT, client: herdr.Herdr | herdr.LaunchClientSource = herdr.LaunchClientSource.NEW,
+            configured: member_launch.ConfiguredLaunch | member_launch.LaunchWithoutStaff =
+            member_launch.LAUNCH_WITHOUT_STAFF) -> herdr.AgentLaunched:
+            del configured
             _ = client
             if agent == self.rows[1].name:
                 raise OSError("fixture launch failed")
@@ -5429,7 +5629,10 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
 
         def fail_one(name: str, destination: herdr.NewTab | herdr.SplitPane | herdr.ExistingPane,
                      prepared: herdr.PreparedAgentEnvironment, kind: str, arguments: list[str],
-                     opening: herdr.NoOpeningPrompt, timeout: int, *, agent: str = "", reported_unknown: str = "", codex: herdr.CodexConversations | herdr.CodexLaunchRead = herdr.CodexLaunchRead.CURRENT, client: herdr.Herdr | herdr.LaunchClientSource = herdr.LaunchClientSource.NEW) -> herdr.AgentLaunched:
+                     opening: herdr.NoOpeningPrompt, timeout: int, *, agent: str = "", reported_unknown: str = "", codex: herdr.CodexConversations | herdr.CodexLaunchRead = herdr.CodexLaunchRead.CURRENT, client: herdr.Herdr | herdr.LaunchClientSource = herdr.LaunchClientSource.NEW,
+            configured: member_launch.ConfiguredLaunch | member_launch.LaunchWithoutStaff =
+            member_launch.LAUNCH_WITHOUT_STAFF) -> herdr.AgentLaunched:
+            del configured
             _ = client
             if agent == self.rows[1].name:
                 raise OSError("fixture launch failed")
@@ -5461,6 +5664,38 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
         stopped.assert_not_called()
         self.assertEqual(len(errors.getvalue().splitlines()), 1)
         self.assertIn("terminal is unknown", errors.getvalue())
+
+    def test_director_stop_ends_the_restore_record_before_signaling(self) -> None:
+        row = self.rows[0]
+        identity = str(row.current_session)
+        pane: herdr.PaneIdentity = {"pane_id": "w1:p0", "workspace_id": "w1", "session_id": identity}
+        retained = self.retained_director().entry
+        pane_record.write("agents", retained)
+        with (patch.object(pane_launch, "reference_panes", return_value=[pane]),
+              patch.object(herdr, "check_target", return_value=True),
+              redirect_stderr(io.StringIO())):
+            def stop(session: str, *, deadline: float) -> StopResult:
+                self.assertEqual(session, identity)
+                self.assertEqual(deadline, math.inf)
+                self.assertTrue(pane_record.read("agents")["w1:p0"].get("ended"))
+                return result
+
+            with patch.object(stop_resume, "stop", side_effect=stop) as stopped:
+                with (self.subTest(restore_write_fails=True),
+                      patch.object(pane_record, "save", side_effect=OSError("fixture restore write failure")),
+                      redirect_stderr(io.StringIO()) as errors):
+                    self.assertFalse(restart.stop_row(row, herdr.Herdr("agents")))
+                stopped.assert_not_called()
+                self.assertFalse(pane_record.read("agents")["w1:p0"].get("ended", False))
+                self.assertIn(identity, self.running)
+                self.assertIn("fixture restore write failure", errors.getvalue())
+                for result, expected in ((stop_resume.StopFailed(identity, "fixture signal refusal"), False),
+                                         (stop_resume.Stopped(identity, 123), True)):
+                    with self.subTest(expected=expected):
+                        pane_record.write("agents", retained)
+                        stopped.reset_mock()
+                        self.assertEqual(restart.stop_row(row, herdr.Herdr("agents")), expected)
+                        stopped.assert_called_once()
 
     def test_restart_all_skips_a_stop_when_the_pane_runs_another_conversation(self) -> None:
         with (patch.object(herdr, "native_process", return_value=herdr.NativeAgentProcess(
@@ -5593,7 +5828,10 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
                              opening: herdr.OpeningPrompt | herdr.NoOpeningPrompt, timeout: int, *,
                              agent: str, reported_unknown: str = "",
                              codex: herdr.CodexConversations | herdr.CodexLaunchRead = herdr.CodexLaunchRead.CURRENT,
-                             client: herdr.Herdr | herdr.LaunchClientSource = herdr.LaunchClientSource.NEW) -> herdr.AgentLaunched:
+                             client: herdr.Herdr | herdr.LaunchClientSource = herdr.LaunchClientSource.NEW,
+                    configured: member_launch.ConfiguredLaunch | member_launch.LaunchWithoutStaff =
+                    member_launch.LAUNCH_WITHOUT_STAFF) -> herdr.AgentLaunched:
+                    del configured
                     del prepared, kind, opening, timeout, agent, reported_unknown, codex, client
                     destinations.append(destination)
                     selected = destination.pane if isinstance(destination, herdr.ExistingPane) else "w1:p9"
@@ -5824,6 +6062,327 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
         observe.assert_not_called()
 
 
+class CodeModeTakeoverTests(RestartTestCase):
+    folder: Path = Path()
+    account: Path = Path()
+    document: Path = Path()
+    run_dir: Path = Path()
+    takeover_session: staff.StaffId = staff.StaffId("")
+    client: herdr.Herdr = cast(herdr.Herdr, Mock())
+
+    @override
+    def setUp(self) -> None:
+        super().setUp()
+        self.folder = Path.home()
+        self.account = self.folder / ".claude2"
+        configuration = self.folder / "conf"
+        restart_configuration().copy_to(configuration)
+        registry = write_registry(configuration / "models.conf")
+        _ = cast(object, self.enterContext(patch.dict(os.environ, {
+            "CLAUDE_CONFIG_DIR": str(self.account), "HERDR_PANE_ID": "",
+            "CONF_DIR": str(configuration), "MODELS_CONFIG_FILE": str(registry),
+        })))
+        self.document = self.folder / "production.md"
+        write_text_atomic(self.document, "# Fixture production\n")
+        self.run_dir = self.folder / "director-run"
+        self.takeover_session = staff.native_id(fixture_runtime_id("restart-code-mode-takeover"))
+        self.client = herdr.Herdr("agents")
+        _ = self.enterContext(patch.object(pane_record, "RECORD_DIR", self.folder / "panes"))
+        _ = self.enterContext(patch.object(self.client, "remember_row_tab"))
+        _ = self.enterContext(patch.object(restart, "_restore_workers"))
+        _ = self.enterContext(patch.object(herdr, "read_conversation", return_value=herdr.StoppedConversation()))
+        _ = self.enterContext(patch.object(herdr, "prepare_session_environment", side_effect=self.prepare))
+        _ = self.enterContext(patch.object(accounts, "check_claude_launch_credit"))
+
+    @staticmethod
+    def prepare(_identity: str, folder: str, environment: dict[str, str],
+                _unset: frozenset[str]) -> herdr.PreparedAgentEnvironment:
+        return herdr.PreparedAgentEnvironment(Path(folder), environment)
+
+    def director(self, kind: Literal["showrunner", "unit"]) -> staff.StaffRow:
+        document = staff.LiveDoc(remote.local_machine(), self.document)
+        if kind == "unit":
+            parent = fixture_member("showrunner", name="takeover-parent", doc=document)
+            row = fixture_member(kind, name="takeover", parent=parent.id,
+                                 worktree=staff.PresentWorktree(remote.local_machine(), self.folder))
+        else:
+            row = fixture_member(kind, name="takeover", doc=document)
+        _ = staff.set_home(row.id, staff.SessionHome(self.account))
+        _ = staff.set_run(row.id, staff.OpenRun(self.run_dir))
+        transcript = self.transcript(row.current_session)
+        transcript.parent.mkdir(parents=True)
+        write_text_atomic(transcript, '{"type":"repl-mode","replMode":false}\n')
+        return staff.set_code_mode(row.id)
+
+    def transcript(self, identity: str) -> Path:
+        return self.account / "projects" / worktree_links.project_folder(self.folder) / f"{identity}.jsonl"
+
+    def assert_showrunner_launch(self, row: staff.StaffRow, _server: str, _pane: herdr.NewTab,
+                                 prepared: herdr.PreparedAgentEnvironment, kind: str, arguments: list[str],
+                                 opening: herdr.OpeningPrompt, _timeout: int, *, agent: str,
+                                 agent_name: str, **_options: object) -> herdr.AgentLaunched:
+        self.assertEqual((kind, agent, agent_name), ("claude", row.current_session, row.name))
+        self.assertEqual(prepared.env[code_mode.CODE_MODE_ENV], "1")
+        self.assertNotIn("--resume", arguments)
+        self.assertNotIn("--remote-control", arguments)
+        self.assertEqual(arguments[arguments.index("-n") + 1], row.name)
+        self.assertIn(f"/showrunner:produce {self.document} resume", opening.text)
+        self.assertIn(f"Take over session {row.current_session}.", opening.text)
+        self.assertIn(str(self.transcript(row.current_session)), opening.text)
+        self.assertIn(str(self.run_dir), opening.text)
+        if isinstance(row.paused, staff.Paused):
+            self.assertIn(f"\nYou are paused: {row.paused.why}.", opening.text)
+        else:
+            self.assertNotIn("You are paused", opening.text)
+        self.assertEqual(staff.by_id(row.id), row)
+        _ = opening.before_prompt(herdr.SessionTranscript(self.account, self.takeover_session))
+        self.assertEqual(staff.authority_snapshot().by_id(row.id), replace(row, current_session=self.takeover_session))
+        return herdr.AgentLaunched("w1:p9", herdr.PromptSubmitted(datetime.now(timezone.utc)))
+
+    def test_restart_starts_a_code_mode_takeover_and_binds_the_new_session_before_the_prompt(self) -> None:
+        for paused in (False, True):
+            with self.subTest(paused=paused), ExitStack() as fixture:
+                case = CodeModeTakeoverTests()
+                _ = fixture.callback(case.doCleanups)
+                case.setUp()
+                row = case.director("showrunner")
+                opening: herdr.NoOpeningPrompt | restart.PausedRestartNotice = restart.NO_RESTART_MESSAGE
+                if paused:
+                    row = staff.pause(row.id, "wait for review")
+                    assert isinstance(row.paused, staff.Paused)
+                    opening = restart.PausedRestartNotice("maintenance", row.paused)
+                record = staff.initial_snapshot()
+                with (patch.object(shutdown_record, "launch_folder", return_value=(remote.local_machine(), case.folder)),
+                      patch.object(herdr, "launch_prepared_agent", side_effect=partial(case.assert_showrunner_launch, row)) as started):
+                    self.assertEqual(restart.start_row(row, record, case.client, opening=opening), "w1:p9")
+                started.assert_called_once()
+                self.assertEqual(stop_resume.pending_director_opening(row), code_mode.DirectorOpeningDelivery.COMPLETE)
+
+    def test_agents_resume_starts_a_showrunner_takeover_and_binds_before_the_prompt(self) -> None:
+        _ = subprocess.run(["git", "init", "-q", str(self.folder)], check=True, capture_output=True)
+        row = self.director("showrunner")
+
+        def running(identity: str, pane: str, *, kind: str) -> stop_resume.ClaudeUp | sessions.SessionNotLive:
+            self.assertEqual(kind, "claude")
+            if identity == row.current_session:
+                return sessions.SessionNotLive()
+            self.assertEqual((identity, pane), (self.takeover_session, "w1:p9"))
+            return stop_resume.ClaudeUp(identity, pane, "claude2")
+
+        with (patch.object(stop_resume, "running_on_account", side_effect=running),
+              patch.object(herdr, "launch_prepared_agent", side_effect=partial(self.assert_showrunner_launch, row)) as started):
+            result = stop_resume.resume(row.name, keep_workers=True, client=self.client)
+            self.assertEqual(result, stop_resume.ClaudeUp(self.takeover_session, "w1:p9", "claude2"), repr(result))
+        started.assert_called_once()
+        self.assertEqual(stop_resume.pending_director_opening(row), code_mode.DirectorOpeningDelivery.COMPLETE)
+
+    def interrupt_opening(self, row: staff.StaffRow, *, before_bind: bool,
+                          source_pane: code_mode.TakeoverSourcePane | code_mode.NoTakeoverSourcePane =
+                          code_mode.NoTakeoverSourcePane.CURRENT) -> code_mode.PendingDirectorOpening:
+        opening = stop_resume.code_mode_opening(row, staff.initial_snapshot(), self.folder, self.account,
+            code_mode.CodeModeSwitch(self.transcript(row.current_session)), source_pane=source_pane)
+        transcript = herdr.SessionTranscript(self.account, self.takeover_session)
+        if before_bind:
+            with (patch.object(staff, "update_current_session", side_effect=InterruptedError("launcher stopped")),
+                  self.assertRaisesRegex(InterruptedError, "launcher stopped")):
+                _ = opening.before_prompt(transcript)
+        else:
+            _ = opening.before_prompt(transcript)
+        pending = stop_resume.pending_director_opening(row)
+        assert isinstance(pending, code_mode.PendingDirectorOpening)
+        current = staff.by_id(row.id)
+        assert current is not None
+        self.assertEqual(current.current_session, row.current_session if before_bind else self.takeover_session)
+        return pending
+
+    def record_prompt(self, identity: str, pane: str, text: str) -> None:
+        self.assertEqual(pane, "w1:p9")
+        with self.transcript(identity).open("a", encoding="utf-8") as stream:
+            _ = stream.write(json.dumps({
+                "type": "user", "timestamp": datetime.now(timezone.utc).isoformat(),
+                "message": {"role": "user", "content": text},
+            }) + "\n")
+
+    def prompt_transport(self, identity: str) -> Mock:
+        self.transcript(identity).touch()
+        _ = self.enterContext(patch.object(self.client, "composer", return_value=herdr.ComposerInput("")))
+        _ = self.enterContext(patch.object(self.client, "wait_for_prompt_input",
+            return_value=herdr.PromptInputReady(idle=True)))
+        _ = self.enterContext(patch.object(herdr, "check_target", return_value=True))
+        _ = self.enterContext(patch.object(herdr, "prompt_recipient_process",
+            return_value=herdr.PromptRecipientProcess(990109, "fixture-start")))
+        _ = self.enterContext(patch.object(herdr, "herdr_place_of", return_value=herdr.HerdrPlace("agents", "w1:p9")))
+        return self.enterContext(patch.object(self.client, "_prompt",
+            side_effect=partial(self.record_prompt, identity)))
+
+    def read_live_pending(self, identity: str, *_args: object, **_kwargs: object
+                          ) -> herdr.StoppedConversation | herdr.LiveConversation:
+        if identity == self.takeover_session:
+            return herdr.LiveConversation("claude", (990109,))
+        return herdr.StoppedConversation()
+
+    def retry_live_pending(self, *, before_bind: bool) -> None:
+        row = self.director("unit")
+        pending = self.interrupt_opening(row, before_bind=before_bind)
+        transport = self.prompt_transport(self.takeover_session)
+
+        with (patch.object(herdr, "read_conversation", side_effect=self.read_live_pending),
+              patch.object(herdr, "launch_prepared_agent") as launch):
+            for expected in ("w1:p9", ""):
+                record = staff.initial_snapshot()
+                current = record.by_id(row.id)
+                assert current is not None
+                self.assertEqual(restart.start_row(current, record, self.client), expected)
+        launch.assert_not_called()
+        transport.assert_called_once_with("w1:p9", script_prompt(pending.text))
+        self.assertEqual(staff.by_id(row.id), replace(row, current_session=self.takeover_session))
+        self.assertFalse(pending.path.exists())
+        turn, = self.transcript(self.takeover_session).read_text().splitlines()
+        self.assertEqual(herdr.json_object(cast(object, json.loads(turn)), "fixture")["message"],
+                         {"role": "user", "content": script_prompt(pending.text)})
+
+    def test_retry_sends_the_takeover_prompt_once_after_the_bind(self) -> None:
+        self.retry_live_pending(before_bind=False)
+
+    def test_retry_binds_the_new_session_and_sends_the_takeover_prompt_once(self) -> None:
+        self.retry_live_pending(before_bind=True)
+
+    def test_paused_restart_confirms_the_live_replacement_with_the_saved_opening(self) -> None:
+        row = self.director("unit")
+        paused = staff.pause(row.id, "wait for review")
+        assert isinstance(paused.paused, staff.Paused)
+        pending = self.interrupt_opening(paused, before_bind=True)
+        transport = self.prompt_transport(self.takeover_session)
+        notice = restart.PausedRestartNotice("maintenance", paused.paused)
+
+        with (patch.object(herdr, "read_conversation", side_effect=self.read_live_pending),
+              patch.object(herdr, "launch_prepared_agent", side_effect=AssertionError("another conversation would start")) as launch):
+            pane = restart.start_row(paused, staff.initial_snapshot(), self.client, opening=notice,
+                                     worker_scope=restart.WorkerRestartScope.SELECTED_ROWS)
+        launch.assert_not_called()
+        self.assertEqual(pane, "w1:p9")
+        transport.assert_called_once_with("w1:p9", script_prompt(pending.text))
+        self.assertIn("You are paused: wait for review.", pending.text)
+        self.assertEqual(staff.by_id(row.id), replace(paused, current_session=self.takeover_session))
+        self.assertFalse(pending.path.exists())
+
+    def test_retry_starts_a_replacement_when_the_unbound_takeover_session_stopped(self) -> None:
+        row = self.director("unit")
+        pending = self.interrupt_opening(row, before_bind=True)
+        fresh = staff.native_id(fixture_runtime_id("replacement-code-mode-takeover"))
+        transport = self.prompt_transport(fresh)
+
+        def launch(_server: str, _pane: herdr.NewTab, prepared: herdr.PreparedAgentEnvironment,
+                   kind: str, arguments: list[str], opening: herdr.OpeningPrompt,
+                   timeout: int, **_options: object) -> herdr.AgentLaunched:
+            self.assertEqual(kind, "claude")
+            self.assertEqual(prepared.env[code_mode.CODE_MODE_ENV], "1")
+            self.assertNotIn("--resume", arguments)
+            self.assertNotIn("--session-id", arguments)
+            self.assertFalse(pending.path.exists())
+            transcript = herdr.SessionTranscript(self.account, fresh)
+            _ = opening.before_prompt(transcript)
+            proof = self.client.submit_opening_prompt("w1:p9", herdr.OpeningPrompt(opening.text, transcript),
+                                                     datetime.now(timezone.utc), timeout)
+            return herdr.AgentLaunched("w1:p9", proof)
+
+        with patch.object(herdr, "launch_prepared_agent", side_effect=launch) as started:
+            self.assertEqual(restart.start_row(row, staff.initial_snapshot(), self.client), "w1:p9")
+        started.assert_called_once()
+        transport.assert_called_once_with("w1:p9", script_prompt(pending.text))
+        self.assertEqual(staff.by_id(row.id), replace(row, current_session=fresh))
+        self.assertFalse(pending.path.exists())
+
+    def test_retry_restarts_the_bound_takeover_session_and_sends_the_prompt_once(self) -> None:
+        row = self.director("unit")
+        pending = self.interrupt_opening(row, before_bind=False)
+        transport = self.prompt_transport(self.takeover_session)
+        launched = False
+
+        def read(identity: str, *_args: object, **_kwargs: object
+                 ) -> herdr.StoppedConversation | herdr.LiveConversation:
+            return self.read_live_pending(identity) if launched else herdr.StoppedConversation()
+
+        def launch(_server: str, _pane: herdr.NewTab, prepared: herdr.PreparedAgentEnvironment,
+                   kind: str, arguments: list[str], opening: herdr.NoOpeningPrompt,
+                   _timeout: int, **_options: object) -> herdr.AgentLaunched:
+            nonlocal launched
+            self.assertEqual(kind, "claude")
+            self.assertEqual(prepared.env[code_mode.CODE_MODE_ENV], "1")
+            self.assertEqual(arguments[arguments.index("--resume") + 1], self.takeover_session)
+            self.assertIsInstance(opening, herdr.NoOpeningPrompt)
+            launched = True
+            return herdr.AgentLaunched("w1:p9", herdr.PromptSubmissionNotRequired())
+
+        record = staff.initial_snapshot()
+        current = record.by_id(row.id)
+        assert current is not None
+        with (patch.object(herdr, "read_conversation", side_effect=read),
+              patch.object(herdr, "launch_prepared_agent", side_effect=launch) as started):
+            self.assertEqual(restart.start_row(current, record, self.client), "w1:p9")
+        started.assert_called_once()
+        transport.assert_called_once_with("w1:p9", script_prompt(pending.text))
+        self.assertEqual(staff.by_id(row.id), current)
+        self.assertFalse(pending.path.exists())
+
+    def test_live_pending_takeover_retires_the_old_pane_restores_workers_and_records_restart(self) -> None:
+        row = self.director("unit")
+        pane = "w1:p0"
+        terminal = "old-terminal"
+        entry = pane_record.launch(pane, row.current_session, str(self.folder),
+            {"CLAUDE_CONFIG_DIR": str(self.account)}, ["claude", "-n", row.name])
+        pane_record.save("agents", {pane: entry}, record=staff.initial_snapshot())
+        source_pane = code_mode.TakeoverSourcePane("agents", pane, terminal, entry["written_at"])
+        pending = self.interrupt_opening(row, before_bind=False, source_pane=source_pane)
+        transport = self.prompt_transport(self.takeover_session)
+        record = staff.initial_snapshot()
+        current = record.by_id(row.id)
+        assert current is not None
+        replacement = pane_record.launch("w1:p9", self.takeover_session, str(self.folder),
+            {"CLAUDE_CONFIG_DIR": str(self.account)}, ["claude", "-n", row.name])
+        pane_record.save("agents", {**pane_record.read_strict("agents"), "w1:p9": replacement}, record=record)
+        old_pane: herdr.PaneIdentity = {"pane_id": pane, "workspace_id": "w1", "session_id": None,
+                                       "terminal_id": terminal}
+        with (patch.object(herdr, "read_conversation", side_effect=self.read_live_pending),
+              patch.object(herdr, "launch_prepared_agent") as launch,
+              patch.object(self.client, "panes", return_value=[old_pane]),
+              patch.object(self.client, "pane_activity", return_value=herdr.PaneAtShell()),
+              patch.object(pane_launch, "native_sessions", return_value=set()),
+              patch.object(self.client, "close_tab_confirmed", return_value=True) as closed,
+              patch.object(restart, "_restore_workers") as workers,
+              patch.object(self.client, "remember_row_tab") as remembered,
+              redirect_stdout(io.StringIO()) as output):
+            self.assertEqual(restart.start_row(current, record, self.client), "w1:p9")
+        launch.assert_not_called()
+        transport.assert_called_once_with("w1:p9", script_prompt(pending.text))
+        closed.assert_called_once_with(pane, terminal=terminal)
+        self.assertEqual(set(pane_record.read_strict("agents")), {"w1:p9"})
+        remembered.assert_called_once_with(row.id, "w1:p9")
+        workers.assert_called_once_with(current, record)
+        self.assertEqual(output.getvalue().splitlines(), [f"{row.name}: restarted"])
+        self.assertFalse(pending.path.exists())
+
+    def test_retry_refuses_unknown_pending_session_with_one_line(self) -> None:
+        row = self.director("unit")
+        pending = self.interrupt_opening(row, before_bind=True)
+
+        def read(identity: str, *_args: object, **_kwargs: object
+                 ) -> herdr.UnknownConversation | herdr.StoppedConversation:
+            if identity == self.takeover_session:
+                return herdr.UnknownConversation("fixture state unavailable")
+            return herdr.StoppedConversation()
+
+        with (patch.object(herdr, "read_conversation", side_effect=read),
+              patch.object(herdr, "launch_prepared_agent") as launch,
+              self.assertRaises(OSError) as refused):
+            _ = restart.start_row(row, staff.initial_snapshot(), self.client)
+        reason, = str(refused.exception).splitlines()
+        self.assertIn("fixture state unavailable", reason)
+        self.assertEqual(staff.by_id(row.id), row)
+        self.assertTrue(pending.path.exists())
+        launch.assert_not_called()
+
+
 class RetainedSplitRestartTests(RestartTestCase):
     def test_interrupted_restart_keeps_the_director_and_resumes_workers_in_their_panes(self) -> None:
         from scripts.direct import progress_history
@@ -5844,7 +6403,9 @@ class RetainedSplitRestartTests(RestartTestCase):
         showrunner = fixture_member("showrunner", name="showrunner")
         holder = fixture_member("unit", name="unit", parent=showrunner.id,
             worktree=staff.PresentWorktree("natedev", root))
-        children = tuple(fixture_worker(name, holder.id, backend=staff.CodexBackend(root / "codex"))
+        workers_home = Path.home() / ".codex1"
+        write_codex_account(workers_home, Path.home() / "notes", "codex1")
+        children = tuple(fixture_worker(name, holder.id, backend=staff.CodexBackend(workers_home))
                          for name in ("impl1", "impl2"))
         world = PaneWorld()
         for index, row in enumerate((holder, *children)):
@@ -5884,7 +6445,7 @@ class RetainedSplitRestartTests(RestartTestCase):
             return herdr.PreparedAgentEnvironment(Path(directory), environment)
 
         def role_account(role: str) -> accounts.NamedAccount | accounts.CodexWorkersAccount:
-            return (accounts.CodexWorkersAccount("codex1", root / "codex") if role == "workers" else
+            return (accounts.CodexWorkersAccount("codex1", workers_home) if role == "workers" else
                     accounts.NamedAccount("claude2", Path(os.environ["CLAUDE_CONFIG_DIR"])))
 
         def launch(name: str, destination: herdr.NewTab | herdr.SplitPane | herdr.ExistingPane,
@@ -5892,10 +6453,13 @@ class RetainedSplitRestartTests(RestartTestCase):
                    opening: herdr.OpeningPrompt | herdr.NoOpeningPrompt, timeout: int, *, agent: str,
                    reported_unknown: str = "", agent_name: str | herdr.AgentNameSource = herdr.AgentNameSource.MEMBER_REFERENCE,
                    codex: herdr.CodexConversations | herdr.CodexLaunchRead = herdr.CodexLaunchRead.CURRENT,
-                   client: herdr.Herdr | herdr.LaunchClientSource = herdr.LaunchClientSource.NEW) -> herdr.AgentLaunched:
+                   client: herdr.Herdr | herdr.LaunchClientSource = herdr.LaunchClientSource.NEW,
+            configured: member_launch.ConfiguredLaunch | member_launch.LaunchWithoutStaff =
+            member_launch.LAUNCH_WITHOUT_STAFF) -> herdr.AgentLaunched:
             _ = codex, client
             return world.launch(name, destination, prepared, kind, arguments, opening, timeout,
-                                agent=agent, reported_unknown=reported_unknown, agent_name=agent_name)
+                                agent=agent, reported_unknown=reported_unknown, agent_name=agent_name,
+                                configured=configured)
 
         with (patch.object(herdr, "Herdr", return_value=world),
               patch.object(herdr, "read_conversation", side_effect=conversation),
@@ -5930,3 +6494,45 @@ class RetainedSplitRestartTests(RestartTestCase):
             self.assertEqual(staff.snapshot().by_id(row.id), replace(row, role=staff.KnownWorkerRole("impl")))
         self.assertEqual({world.processes[pid].current_identity for pid, _family, _arguments in world.foreground.values()},
                          {row.current_session for row in (holder, *children)})
+
+
+class ConversationPlacementTests(StaffTestCase):
+    def test_restart_moves_a_stopped_conversation_to_its_launch_folder_project(self) -> None:
+        # List 921: hana and spacetime kept writing conversations named for earlier launch folders.
+        account = self.root / "home/.claude"
+        _ = self.enterContext(patch.object(worktree_links, "config_dirs", return_value=[account]))
+        row = fixture_member("showrunner", name="placed")
+        launch = self.root / "launch"
+        earlier = account / "projects" / worktree_links.project_folder(self.root / "earlier")
+        transcript = earlier / f"{row.current_session}.jsonl"
+        transcript.parent.mkdir(parents=True)
+        _ = transcript.write_text("conversation")
+        place = cast(Callable[[staff.StaffRow, Path], None], getattr(restart, "_place_conversation"))
+
+        output = io.StringIO()
+        with redirect_stdout(output):
+            place(row, launch)
+
+        moved = account / "projects" / worktree_links.project_folder(launch) / transcript.name
+        self.assertEqual(moved.read_text(), "conversation")
+        self.assertIn("placed: conversation moved", output.getvalue())
+
+    def test_a_conflict_keeps_the_conversation_and_reports_it(self) -> None:
+        account = self.root / "home/.claude"
+        _ = self.enterContext(patch.object(worktree_links, "config_dirs", return_value=[account]))
+        row = fixture_member("showrunner", name="kept")
+        launch = self.root / "launch"
+        for folder in (self.root / "earlier", launch):
+            side = account / "projects" / worktree_links.project_folder(folder) / str(row.current_session) / "same.txt"
+            side.parent.mkdir(parents=True)
+            _ = side.write_text(str(folder))
+        transcript = account / "projects" / worktree_links.project_folder(self.root / "earlier") / f"{row.current_session}.jsonl"
+        _ = transcript.write_text("conversation")
+        place = cast(Callable[[staff.StaffRow, Path], None], getattr(restart, "_place_conversation"))
+
+        errors = io.StringIO()
+        with redirect_stderr(errors):
+            place(row, launch)
+
+        self.assertEqual(transcript.read_text(), "conversation")
+        self.assertIn("kept: restart anomaly: conversation file kept in place", errors.getvalue())

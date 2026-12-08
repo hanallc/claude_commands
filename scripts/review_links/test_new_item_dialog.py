@@ -16,10 +16,11 @@ from typing import cast, override
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
+from scripts.agents.remote import local_machine
 from scripts.console_text.test_support import accepting_console_text
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.lib import conf
-from scripts.production import investigation, record_store, staff
+from scripts.production import investigation, producer_map, record_store, staff
 from scripts.review_links import (console_theme, new_item_dialog, page_frame, reply_proofs, reply_tokens, review_page,
                                   review_submissions)
 from scripts.review_links.browser_test_support import firefox_probe_results, firefox_until_complete
@@ -358,10 +359,10 @@ async function sendSaved() {
     check(morty() && !morty().checked, 'The page dialog also offers morty.');
     check(to()[0].nextElementSibling.hasAttribute('data-button-face'), 'The owner chip uses the shared button style.');
     const shown = [...dialog.querySelectorAll('[data-kind]:not([hidden])')].map(chip=>chip.textContent.trim());
-    check(shown.join(',') === 'Bug,Question,Feedback,Proposal,Investigation,Enhancement,Scheduled', 'The dialog has all seven types.');
+    check(shown.join(',') === 'Bug,Question,Proposal,Investigation,Enhancement,Task,Scheduled', 'The dialog has all seven types.');
    }
    async function sendOwner() {
-    selectType('feedback');
+    selectType('investigation');
     if (checkbox.checked) await whenShown(pngAvailable ? shot : dialog.querySelector('[data-fallback]'));
     type('Show the queue state.');
     return sendSaved();
@@ -727,7 +728,7 @@ OWNER_OPTIONS_PROBE = r"""
   if (!dialog.open) throw new Error('The owner button must open the dialog.');
   await loaded;
   const types = [...dialog.querySelectorAll('[data-kind-label]')].map(label => label.textContent);
-  check(types.join(',') === 'Bug,Question,Feedback,Proposal,Investigation,Enhancement,Scheduled', 'All seven types appear in order.');
+  check(types.join(',') === 'Bug,Question,Proposal,Investigation,Enhancement,Task,Scheduled', 'All seven types appear in order.');
   check(dialog.querySelector('[name="kind"]:checked').value === 'bug', 'Bug starts selected.');
   const inputs = () => [...recipients.querySelectorAll('input')];
   check(inputs().map(input => input.value).join() === __RECIPIENTS__.map(row => row.id).join(),
@@ -1051,8 +1052,10 @@ ROW_EVIDENCE_PROBE = r"""
    observer.observe(dialog, {attributes: true, childList: true, subtree: true, characterData: true});
   });
   const selected = () => dialog.querySelector('[name="recipient_id"]:checked')?.value;
+  const reason = () => field('[data-owner-reason]');
+  const hasProducer = __HAS_PRODUCER__;
   async function openRow(trigger, data) {
-   dialog = window.reviewNewItem.open({trigger, recipientName: 'builds', evidence: data});
+   dialog = window.reviewNewItem.open({trigger, recipientPage: 'builds', evidence: data});
    await until(() => loading().hidden);
   }
   async function save(id, trigger) {
@@ -1068,7 +1071,14 @@ ROW_EVIDENCE_PROBE = r"""
   check(window.reviewNewItem.evidenceLimits.tipEntries === 64, 'The launcher API exposes the evidence limits.');
   await openRow(first, capture);
   check(dialog.querySelector('[name="kind"]:checked').value === 'question', 'A row opens a Question.');
-  check(selected() === 'builds-staff', 'A row selects builds by name.');
+  check(selected() === (hasProducer ? 'bob-staff' : undefined), 'The row selects the page owner’s producer when present.');
+  check(hasProducer
+    ? !reason().hidden && reason().firstElementChild.textContent ===
+      '(why bob? because bob is the producer of builds, and builds owns the Builds page)'
+    : reason().hidden, 'The reason appears above the choices when the page owner has a producer.');
+  field('[name="recipient_id"][value="cargo-liner"]').click();
+  check(selected() === 'cargo-liner' && reason().hidden, 'The user can select another producer.');
+  field('[name="recipient_id"][value="bob-staff"]').click();
   check(!evidence().hidden && evidence().querySelector('h4').textContent === 'hana nextest', 'The row evidence shows.');
   const memory = evidence().querySelector('.new-item-memory');
   check(memory.querySelector('strong').textContent === '17.9 GiB' &&
@@ -1092,6 +1102,7 @@ ROW_EVIDENCE_PROBE = r"""
   check(error().textContent === 'Fixture rejected the first send.' && words().value, 'A failed send keeps the draft.');
   await save('I1', first);
   await openRow(second, other);
+  if (!hasProducer) field('[name="recipient_id"][value="bob-staff"]').click();
   type('What does this step run?');
   await save('Q1', second);
   document.querySelector('[data-owner-new]').click();
@@ -1107,7 +1118,7 @@ ROW_EVIDENCE_PROBE = r"""
 """
 
 
-def row_evidence_page() -> bytes:
+def row_evidence_page(*, has_producer: bool) -> bytes:
     captured = asdict(EVIDENCE)
     captured["memory"] = {
         "free_for_next_gib": EVIDENCE.memory.free_for_next_gib, "queue_cap_gib": EVIDENCE.memory.queue_cap_gib,
@@ -1115,7 +1126,9 @@ def row_evidence_page() -> bytes:
         "segments": [{**asdict(segment), "text": text} for segment, text in zip(
             EVIDENCE.memory.segments, ("9.9 GiB", "30.0 GiB", "2.0 GiB", "8.0 GiB", "29.0 GiB"), strict=True)],
     }
-    return fixture_page(1440, photo=False, script=ROW_EVIDENCE_PROBE.replace("__CAPTURE__", json.dumps(captured)))
+    script = (ROW_EVIDENCE_PROBE.replace("__CAPTURE__", json.dumps(captured))
+              .replace("__HAS_PRODUCER__", json.dumps(has_producer)))
+    return fixture_page(1440, photo=False, script=script)
 
 
 CAPTURE_TEXT = r"""
@@ -1201,7 +1214,11 @@ const send = async () => {
 };
 (async () => {
  try {
-  history.replaceState(null, '', location.pathname + location.search + '&view=queue#show=open&owner=builds');
+  const url = new URL(location.href);
+  url.searchParams.set('view', 'queue');
+  url.searchParams.set('detail', 'long-address-'.repeat(48));
+  url.hash = 'show=open&owner=builds';
+  history.replaceState(null, '', url);
   if (!__PHOTO__) {
    for (let index=0; index<21; index++) dispatchEvent(new ErrorEvent('error', {
     message:'Error '+index,filename:location.origin+'/review.js',lineno:9,colno:3}));
@@ -1220,8 +1237,13 @@ const send = async () => {
   check(dialog.querySelector('[data-kind="proposal"]').getClientRects().length > 0,
         'The owner dialog displays Proposal.');
   check(state.textContent.includes('Type All · Show Open · Owner builds'), 'The dialog shows the selected filters.');
-  const address = term('Address');
-  check(address?.nextElementSibling.textContent === location.href, 'The Address row shows the full address.');
+  const address = term('Address').nextElementSibling;
+  const addressStyle = getComputedStyle(address);
+  check(address.textContent === location.href && address.title === location.href,
+        'The Address cell keeps the full address in its text and title.');
+  check(addressStyle.whiteSpace === 'nowrap' && addressStyle.overflowX === 'hidden' &&
+        addressStyle.textOverflow === 'ellipsis' && address.scrollWidth > address.clientWidth,
+        'The long Address stays on one line with an ellipsis.');
   check(state.querySelector('[data-visible-text]').textContent === 'Page data and visible text',
         'The Bug block lists page data and visible text.');
   check(state.textContent.includes('2.40 s') && state.textContent.includes('Could not load …/brain.'),
@@ -1685,7 +1707,9 @@ const saved = linked ? {id:'Q1',key:'question/owner/Q1'} : {id:'I1',key:'bug/own
 const report = outcome.startsWith('report-');
 const builds = report || outcome === 'skipped-list';
 if (report) saved.list_number = 17;
-if (outcome === 'report-receipt') Object.assign(saved, {list_owner:'builds', list_producer:'sdlc'});
+if (outcome === 'report-receipt') Object.assign(saved, {
+ list_owner:'builds', list_producer:'sdlc', list_url:'/console/studio.html#item=keeper%2FL17'
+});
 const filing = Promise.withResolvers(), confirmFiling = Promise.withResolvers();
 let realSends = 0;
 window.fetch = async (path, options = {}) => {
@@ -1822,6 +1846,12 @@ const type = text => {
    const receipt = outcome === 'report-receipt' ? 'List item 17. Owner builds. Producer sdlc.' : 'List item 17.';
    check(toastVisible() && !undoToast.querySelector('button') && undoToast.querySelector('span').textContent === receipt,
          'The same toast shows the List receipt at full opacity.');
+   const link = undoToast.querySelector('a');
+   const destination = link && new URL(link.href);
+   check(saved.list_url ? destination?.pathname === '/console/' &&
+          destination.searchParams.get('page') === 'studio' &&
+          destination.searchParams.get('at.studio') === saved.list_url && link.target === '_top' &&
+          link.textContent === 'List item 17.' : !link, 'The verified receipt links to its Studio item.');
    const [fade] = undoToast.getAnimations();
    check(fade.effect.getTiming().duration === 3000, 'The List receipt starts a new three-second fade.');
    fade.finish();
@@ -2295,6 +2325,7 @@ class DialogFixture:
     retire_recipient_on_restart: bool = False
     owner_reason: str = ""
     list_row_saved: bool = True
+    route_from_staff: bool = False
 
     def __post_init__(self) -> None:
         self.root.mkdir(parents=True, exist_ok=True)
@@ -2370,6 +2401,13 @@ def capture_dialogs(fixtures: dict[int, DialogFixture], *, pages: dict[int, byte
                         self.response(200, "image/png", image.png)
                         return
                 fixture.recipient_reads += 1
+                if fixture.route_from_staff:
+                    with patch.dict(os.environ, fixture.environment()):
+                        page = fields.get("page", [""])[0]
+                        routing = review_submissions.new_item_routing(
+                            page, conf.read(fixture.root / "config" / "console.conf"), staff.snapshot())
+                    self.send_json(200, {"token": fixture.token, **routing})
+                    return
                 recipients = RECIPIENTS
                 if fixture.retire_recipient_on_restart and fixture.token == RESTARTED_TOKEN:
                     recipients = [row for row in RECIPIENTS if row["id"] != OTHER_RECIPIENT]
@@ -2530,6 +2568,54 @@ class NewItemDialogTests(unittest.TestCase):
             self.assertEqual(new_item_dialog.read_saved_item_limits().images, 20)
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
+    def test_change_opens_one_assignee_menu_with_none_first(self) -> None:
+        self.check_assignee_choice("menu")
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
+    def test_other_studio_personnel_is_the_last_menu_choice(self) -> None:
+        self.check_assignee_choice("other-menu")
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
+    def test_other_studio_personnel_lists_chips_in_name_order(self) -> None:
+        self.check_assignee_choice("other-chips")
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
+    def test_other_studio_personnel_selects_an_assignee_in_one_click(self) -> None:
+        self.check_assignee_choice("other-selection")
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
+    def test_enter_applies_the_focused_assignee(self) -> None:
+        self.check_assignee_choice("other-enter")
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
+    def test_personnel_keeps_the_selected_chip_visible_after_resize(self) -> None:
+        self.check_assignee_choice("other-resize")
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
+    def test_personnel_keeps_the_focused_chip_visible_after_resize(self) -> None:
+        self.check_assignee_choice("other-focus-resize")
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
+    def test_assignee_menu_closes_when_focus_leaves(self) -> None:
+        self.check_assignee_choice("menu-focus")
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
+    def test_assignee_menu_fits_a_short_viewport(self) -> None:
+        self.check_assignee_choice("menu-fit")
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
+    def test_assignee_menu_follows_the_dialog_when_width_changes(self) -> None:
+        self.check_assignee_choice("menu-width")
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
+    def test_closing_assignee_menu_with_change_returns_focus(self) -> None:
+        self.check_assignee_choice("menu-toggle")
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
+    def test_assignee_menu_fits_when_the_route_row_grows(self) -> None:
+        self.check_assignee_choice("menu-grow")
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
     def test_none_assignee_is_first_and_sends_null(self) -> None:
         self.check_assignee_choice("none")
 
@@ -2611,26 +2697,43 @@ async function open() {
         page = bug_fixture_page(script=probe).replace(b'data-page-owner="review"', b'data-page-owner="list"')
         self.assertEqual(firefox_probe_results(page), [[]])
 
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
+    def test_undo_keeps_none_selected(self) -> None:
+        self.check_assignee_choice("undo")
+
     def check_assignee_choice(self, scenario: str) -> None:
         probe = r"""
 const scenario = __SCENARIO__, nativeFetch = window.fetch;
 const draftKey = 'console.new-item.submitted';
 const submitted = JSON.parse(sessionStorage.getItem(draftKey));
 const recovering = scenario === 'retry' && Boolean(submitted);
+frameElement.width = 1440;
+frameElement.height = 900;
 const dialog = document.querySelector('#review-new-item');
 const trigger = document.querySelector('[data-owner-new]');
 const route = dialog.querySelector('[data-route]');
 const change = route.querySelector('[data-route-change]');
+const menu = route.querySelector('[data-assignees]');
+const other = menu.querySelector('[data-other-assignees]');
+const personnel = menu.querySelector('[data-assignee-personnel]');
 const send = dialog.querySelector('[type="submit"]');
 const words = dialog.querySelector('textarea');
 const separate = dialog.querySelector('[data-later-draft]');
-const assignees = () => [...route.querySelectorAll('[name="assignee_id"]')];
+const assignees = () => [...menu.querySelectorAll('[name="assignee_id"]')];
 const checked = () => assignees().find(input => input.checked);
 const routeEnd = () => route.querySelector('[data-route-assignee]').textContent;
-const shown = () => route.querySelector('[data-route-producer]').textContent + ' > ' + routeEnd();
 const posts = [];
+const hold = 'a'.repeat(24), toast = () => window.top.document.querySelector('[data-send-undo] button');
 const check = (ok, message) => { if (!ok) throw new Error(message); };
-const observe = (test, message) => new Promise((resolve, reject) => {
+const focusResize = scenario === 'other-focus-resize';
+const longRoster = focusResize || scenario === 'other-resize';
+const buildName = scenario === 'menu-grow' ? 'Release package owners'
+                : longRoster ? 'studio builds' : 'builds';
+const crew = longRoster ? Array.from({length:42}, (_, index) => {
+ const id = (index < 36 ? 'crew-' : 'visual-') + String(index + 1).padStart(2, '0');
+ return {id, name:id};
+}) : [];
+const observe = (test, message, root = dialog) => new Promise((resolve, reject) => {
  const ready = () => {
   if (!test()) return;
   clearTimeout(deadline);
@@ -2642,52 +2745,321 @@ const observe = (test, message) => new Promise((resolve, reject) => {
   observer.disconnect();
   reject(new Error(message));
  }, 8000);
- observer.observe(dialog, {attributes:true, childList:true, subtree:true});
+ observer.observe(root, {attributes:true, childList:true, subtree:true});
  ready();
 });
 window.fetch = (path, options) => {
+ if (path === '/send-hold/' + hold + '/undo') return Promise.resolve(Response.json({outcome:'undone'}));
  if (String(path).startsWith('/send-hold/')) return Promise.resolve(Response.json({}));
  if (!String(path).startsWith('/console/review/new-item')) return nativeFetch(path, options);
  if (!options.body) return Promise.resolve(Response.json({
   token:recovering ? 'fresh' : 'first', page_owner:'dwight', page_assignee:recovering ? 'tests' : 'builds',
-  recipients:[{id:'dwight',name:'dwight',proposal:true},{id:'release',name:'release',proposal:true}],
-  assignees:[{id:'builds',name:'builds'},{id:'tests',name:'tests'}],
+  recipients:[{id:'dwight',name:scenario === 'menu-grow' ? 'Bo' : 'dwight',proposal:true},
+   {id:'release',name:'release',proposal:true}],
+  assignees:[{id:'builds',name:buildName}, {id:'tests',name:'tests'},
+   ...(scenario.startsWith('other-') ? [{id:'accounts',name:'Accounts'}] : []), ...crew],
  }));
  const payload = JSON.parse(options.body);
  if (payload.page_capture) return Promise.resolve(Response.json({}, {status:503}));
  if (payload.discard_capture) return Promise.resolve(Response.json({}));
  posts.push(payload);
+ if (scenario === 'undo' && posts.length === 1) {
+  return Promise.resolve(Response.json({hold,seconds:30},{status:202,headers:{'X-Send-Hold':'held'}}));
+ }
  if (scenario === 'retry' && !recovering) {
   return Promise.resolve(Response.json({error:'The reply was lost.'}, {status:503}));
  }
  return Promise.resolve(Response.json({id:'I1',key:'investigation/dwight/I1'}));
+};
+const choose = input => {
+ if (menu.hidden) change.click();
+ check(!menu.hidden && input.getClientRects().length, 'Change must show the assignee option.');
+ input.click();
+ check(menu.hidden && change.getAttribute('aria-expanded') === 'false', 'Selection must close the menu.');
+};
+const chooseChip = id => {
+ if (menu.hidden) change.click();
+ other.click();
+ const chip = personnel.querySelector(`button[value="${id}"]`);
+ check(chip && !personnel.hidden, 'The chip list must show the assignee.');
+ chip.click();
+ check(menu.hidden && routeEnd() === chip.textContent, 'The chip must set the assignee and close the list.');
 };
 (async () => {
  const failures = [];
  try {
   trigger.click();
   await observe(() => !route.hidden, 'The route did not open.');
-  const [none, builds, tests] = assignees();
+  const [none, builds] = assignees();
   if (recovering) {
    check(send.textContent === 'Retry' && words.readOnly, 'The submitted draft did not recover.');
    check(checked() === none && none.value === '', 'Recovery must select None even if the page default changes.');
-   check(shown() === 'dwight > dwight assigns it', 'Recovery must show the saved route.');
+   check(routeEnd() === 'dwight assigns it', 'Recovery must show the saved route.');
   } else {
+   check(menu.hidden && assignees().every(input => !input.getClientRects().length),
+         'The assignee options must start hidden.');
    change.click();
-   check(!none.closest('fieldset').hidden, 'Change must open the assignee choices.');
+   check(!menu.hidden && change.getAttribute('aria-expanded') === 'true', 'Change must open the assignee menu.');
    check(none.value === '' && none.labels[0].textContent === 'None',
-         'The first assignee chip must offer None.');
+         'The first menu choice must offer None.');
    check(checked() === builds && builds.value === 'builds', 'Builds must stay selected at open.');
-   check(shown() === 'dwight > builds', 'The route must show the page default.');
-   if (scenario !== 'default') {
-    tests.click();
-    none.click();
-    check(checked() === none && shown() === 'dwight > dwight assigns it',
+   check(routeEnd() === builds.labels[0].textContent,
+         'The route must show the page default.');
+   if (scenario === 'other-menu') {
+    const labels = [...menu.querySelectorAll('label,button')].filter(row => row.getClientRects().length);
+    check(labels.map(row => row.textContent).join(',') === 'None,builds,Other studio personnel',
+          'The menu must show None, builds, and Other studio personnel in that order.');
+    await nativeFetch('/results', {method:'POST', body:JSON.stringify(failures)});
+    return;
+   }
+   if (scenario === 'other-enter') {
+    chooseChip('accounts');
+    change.click();
+    none.focus({preventScroll:true});
+    check(document.activeElement === none && !checked() && routeEnd() === 'Accounts',
+          'Focus must move to None before it applies.');
+    const enter = new KeyboardEvent('keydown', {key:'Enter',bubbles:true,cancelable:true});
+    none.dispatchEvent(enter);
+    check(enter.defaultPrevented && menu.hidden && dialog.open && document.activeElement === change,
+          'Enter must close the menu and return focus to Change.');
+    check(checked() === none && routeEnd() === 'dwight assigns it', 'Enter must apply the focused choice.');
+   }
+   if (longRoster) {
+    other.click();
+    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    const chips = [...personnel.querySelectorAll('button')];
+    const selected = personnel.querySelector('[aria-pressed="true"]');
+    const fullyVisible = (chip, margin = 1) => {
+     const row = chip.getBoundingClientRect(), box = menu.getBoundingClientRect();
+     const top = box.top + menu.clientTop;
+     return row.top >= top - margin && row.bottom <= top + menu.clientHeight + margin &&
+            document.elementFromPoint(row.left + row.width / 2, row.top + row.height / 2) === chip;
+    };
+    check(chips.length === 47 && chips.indexOf(selected) >= 36 && selected.value === 'builds',
+          'The long list must select the page role near the end.');
+    check(menu.scrollHeight > menu.clientHeight && menu.scrollTop > 0 && fullyVisible(selected, 2),
+          'The long list must scroll the selected chip into view on open.');
+    const focused = focusResize ? chips[0] : selected;
+    if (focusResize) {
+     focused.focus();
+     check(document.activeElement === focused && fullyVisible(focused) && !fullyVisible(selected),
+           'Focus must move to a chip near the start of the list.');
+    }
+    const resize = async height => {
+     const resized = new Promise(resolve => addEventListener('resize', resolve, {once:true}));
+     frameElement.height = height;
+     await resized;
+     await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    };
+    const oldHeight = menu.clientHeight;
+    await resize(480);
+    check(menu.clientHeight < oldHeight, 'The shorter viewport must reduce the chip box height.');
+    check(!menu.hidden && document.activeElement === focused && fullyVisible(focused),
+          'The focused chip must stay fully visible after the resize.');
+    if (focusResize) {
+     menu.focus({preventScroll:true});
+     check(document.activeElement === menu && !fullyVisible(selected),
+           'Focus must move to the box while the selected chip is out of view.');
+     await resize(550);
+     check(!menu.hidden && document.activeElement === menu && fullyVisible(selected),
+           'The resize must reveal the selected chip when no chip has focus.');
+    }
+    await nativeFetch('/results', {method:'POST', body:JSON.stringify(failures)});
+    return;
+   }
+   if (scenario === 'other-chips' || scenario === 'other-selection') {
+    check(other && personnel?.hidden, 'Other studio personnel must open a separate chip list.');
+    if (scenario === 'other-chips') choose(none);
+    if (menu.hidden) change.click();
+    other.click();
+    const chips = [...personnel.querySelectorAll('button')];
+    check(!personnel.hidden && !other.getClientRects().length &&
+          chips.map(chip => chip.textContent).join(',') === 'Accounts,builds,dwight,release,tests',
+          'The chip list must show all the staff in alphabetical order.');
+    const pageRole = chips[1];
+    check(chips.filter(chip => chip.getAttribute('aria-pressed') === 'true').length === 1 &&
+          pageRole.getAttribute('aria-pressed') === 'true' && document.activeElement === pageRole,
+          'The page role must start selected and focused.');
+    if (scenario === 'other-chips') {
+     const resized = new Promise(resolve => addEventListener('resize', resolve, {once:true}));
+     frameElement.height = 480;
+     await resized;
+     await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+     const body = dialog.querySelector('.new-item-body').getBoundingClientRect();
+     const box = menu.getBoundingClientRect();
+     check(!menu.hidden && box.top >= body.top && box.bottom <= body.bottom && chips.every(chip => {
+      const row = chip.getBoundingClientRect();
+      const hit = document.elementFromPoint(row.left + row.width / 2, row.top + row.height / 2);
+      return row.top >= box.top && row.bottom <= box.bottom && chip.contains(hit);
+     }), 'The chip list must keep every choice reachable at 480 px.');
+     const escape = new KeyboardEvent('keydown', {key:'Escape',bubbles:true,cancelable:true});
+     pageRole.dispatchEvent(escape);
+     check(escape.defaultPrevented && menu.hidden && dialog.open && document.activeElement === change &&
+           routeEnd() === 'dwight assigns it', 'Escape must close the chip list without selecting the page role.');
+     change.click();
+     other.click();
+     const focused = document.activeElement;
+     words.focus();
+     if (!document.hasFocus())
+      focused.dispatchEvent(new FocusEvent('focusout', {bubbles:true,relatedTarget:words}));
+     check(menu.hidden && document.activeElement === words, 'The chip list must close when focus leaves it.');
+     await nativeFetch('/results', {method:'POST', body:JSON.stringify(failures)});
+     return;
+    }
+    chips[3].click();
+    check(personnel.hidden && menu.hidden && dialog.open && document.activeElement === change &&
+          routeEnd() === 'release',
+          'One click must select release and return to the New item dialog.');
+    change.click();
+    check(!menu.hidden && !checked() && document.activeElement === other,
+          'Change must focus Other studio personnel when the assignee has no menu radio.');
+    other.dispatchEvent(new KeyboardEvent('keydown', {key:'Escape',bubbles:true,cancelable:true}));
+   }
+   if (scenario === 'menu-focus') {
+    const moveFocus = target => {
+     const previous = document.activeElement;
+     target.focus();
+     // Firefox screenshot mode moves focus without sending focus events.
+     if (!document.hasFocus())
+      previous.dispatchEvent(new FocusEvent('focusout', {bubbles:true,relatedTarget:target}));
+    };
+    moveFocus(words);
+    check(menu.hidden && change.getAttribute('aria-expanded') === 'false' && document.activeElement === words,
+          'Leaving the menu must close it and keep focus on the words field.');
+    change.click();
+    moveFocus(change);
+    check(menu.hidden && document.activeElement === change, 'Moving focus back to Change must close the menu.');
+    change.click();
+    const escape = new KeyboardEvent('keydown', {key:'Escape',bubbles:true,cancelable:true});
+    checked().dispatchEvent(escape);
+    check(escape.defaultPrevented && menu.hidden && dialog.open && document.activeElement === change,
+          'Escape must close only the open menu and return focus to Change.');
+    await nativeFetch('/results', {method:'POST', body:JSON.stringify(failures)});
+    return;
+   }
+   if (scenario === 'menu-toggle') {
+    check(document.activeElement === builds, 'Opening the menu must focus the selected radio.');
+    change.dispatchEvent(new MouseEvent('mousedown', {bubbles:true,cancelable:true,button:0}));
+    change.click();
+    check(menu.hidden && dialog.open && document.activeElement === change,
+          'Closing the menu with Change must return focus to Change.');
+    await nativeFetch('/results', {method:'POST', body:JSON.stringify(failures)});
+    return;
+   }
+   if (scenario === 'menu-grow') {
+    const body = dialog.querySelector('.new-item-body'), assignment = change.parentElement;
+    assignment.style.maxWidth = '180px';
+    choose(none);
+    change.click();
+    const menuHeight = menu.getBoundingClientRect().height;
+    change.click();
+    const resized = new Promise(resolve => addEventListener('resize', resolve, {once:true}));
+    frameElement.height = 480;
+    await resized;
+    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    const bounds = body.getBoundingClientRect();
+    body.scrollTop += assignment.getBoundingClientRect().bottom + 18 + menuHeight - bounds.bottom;
+    change.click();
+    const before = assignment.getBoundingClientRect();
+    const initialMenu = menu.getBoundingClientRect();
+    check(!menu.hidden && initialMenu.top >= before.bottom && initialMenu.bottom <= bounds.bottom,
+          `The menu must fit below Change before the route grows. Room below: ${bounds.bottom - before.bottom}.`);
+    const oldBodyHeight = body.clientHeight, oldScroll = body.scrollTop;
+    // Apply the radio change that an arrow key makes.
+    builds.checked = true;
+    builds.focus({preventScroll:true});
+    builds.dispatchEvent(new Event('input', {bubbles:true}));
+    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    const after = assignment.getBoundingClientRect(), box = menu.getBoundingClientRect();
+    check(after.height > before.height && checked() === builds && document.activeElement === builds &&
+          body.clientHeight === oldBodyHeight && body.scrollTop === oldScroll,
+          `The assignment row must wrap without moving the dialog body. Row: ${before.height} to ${after.height}. ` +
+          `Body: ${oldBodyHeight} to ${body.clientHeight}. Scroll: ${oldScroll} to ${body.scrollTop}. ` +
+          `Selected: ${checked()?.value}. Focus: ${document.activeElement.value}.`);
+    check(!menu.hidden && box.top >= bounds.top && box.bottom <= bounds.bottom,
+          'The open menu must fit after the route row grows.');
+    const clipped = [...assignees().map(input => input.labels[0]), other].filter(choice => {
+     const row = choice.getBoundingClientRect();
+     const target = document.elementFromPoint(row.left + row.width / 2, row.top + row.height / 2);
+     return row.top < box.top || row.bottom > box.bottom || !choice.contains(target);
+    }).map(choice => choice.textContent);
+    check(!clipped.length, `The menu clips ${clipped.join(', ')} after the route row grows.` +
+          ` Menu height: ${box.height}/${menuHeight}. Room above: ${after.top - bounds.top}.`);
+    await nativeFetch('/results', {method:'POST', body:JSON.stringify(failures)});
+    return;
+   }
+   if (scenario === 'menu-fit') {
+    choose(none);
+    change.click();
+    const body = dialog.querySelector('.new-item-body'), originalScroll = body.scrollTop;
+    const resized = new Promise(resolve => addEventListener('resize', resolve, {once:true}));
+    frameElement.height = 480;
+    await resized;
+    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    const bounds = body.getBoundingClientRect(), box = menu.getBoundingClientRect();
+    check(innerHeight === 480 && body.scrollTop === originalScroll && !menu.hidden,
+          'The open menu must stay open at 480 px without scrolling the dialog.');
+    check(box.height > 0 && box.top >= bounds.top && box.bottom <= bounds.bottom,
+          'The whole menu must fit inside the dialog body.');
+    check([...assignees().map(input => input.labels[0]), other].every(choice => {
+     const row = choice.getBoundingClientRect();
+     const target = document.elementFromPoint(row.left + row.width / 2, row.top + row.height / 2);
+     return row.top >= box.top && row.bottom <= box.bottom && choice.contains(target);
+    }), 'All three choices must be visible and reachable.');
+    await nativeFetch('/results', {method:'POST', body:JSON.stringify(failures)});
+    return;
+   }
+   if (scenario === 'menu-width') {
+    choose(none);
+    change.click();
+    const body = dialog.querySelector('.new-item-body');
+    const bodyWidth = body.offsetWidth, dialogLeft = dialog.getBoundingClientRect().left;
+    const menuOffset = () => change.getBoundingClientRect().right - menu.getBoundingClientRect().right;
+    const originalOffset = menuOffset();
+    const resized = new Promise(resolve => addEventListener('resize', resolve, {once:true}));
+    frameElement.width = 1120;
+    await resized;
+    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    check(innerWidth === 1120 && innerHeight === 900 && body.offsetWidth === bodyWidth &&
+          dialog.getBoundingClientRect().left < dialogLeft, 'The dialog must move without changing width.');
+    const checkMenuPosition = () => {
+     check(!menu.hidden && Math.abs(menuOffset() - originalOffset) < 1 &&
+           menu.getBoundingClientRect().right <= dialog.getBoundingClientRect().right,
+           'The open menu must follow Change and stay within the dialog.');
+    };
+    checkMenuPosition();
+    const resizedLeft = dialog.getBoundingClientRect().left;
+    dialog.style.insetInlineStart = '48px';
+    check(dialog.getBoundingClientRect().left !== resizedLeft, 'The dialog must move again at the same window size.');
+    checkMenuPosition();
+    await nativeFetch('/results', {method:'POST', body:JSON.stringify(failures)});
+    return;
+   }
+   if (scenario === 'menu') {
+    check(change.getAttribute('aria-controls') === menu.id && menu.closest('.route-assignment') === change.parentElement,
+          'Change must control the menu beside the route end.');
+    check(assignees().map(input => input.labels[0].textContent).join() === 'None,builds',
+          'None must come before the page role.');
+    check(dialog.querySelectorAll('[name="assignee_id"]').length === assignees().length &&
+          !menu.querySelector('.new-item-chip'), 'All assignee choices must be in one menu.');
+    check(document.activeElement === builds, 'Change must focus the selected assignee.');
+    check(menu.getBoundingClientRect().top >= change.getBoundingClientRect().bottom,
+          'The menu must open below Change.');
+    builds.dispatchEvent(new KeyboardEvent('keydown', {key:'Escape',bubbles:true,cancelable:true}));
+    check(menu.hidden && dialog.open && document.activeElement === change,
+          'Escape must close the menu and return focus to Change.');
+    await nativeFetch('/results', {method:'POST', body:JSON.stringify(failures)});
+    return;
+   }
+   if (scenario === 'none') chooseChip('tests');
+   if (!['default', 'other-selection', 'other-enter'].includes(scenario)) {
+    choose(none);
+    check(checked() === none && routeEnd() === 'dwight assigns it',
           'None must clear the assignee and show the producer route.');
    }
    if (scenario === 'producer') {
     dialog.querySelector('[name="recipient_id"][value="release"]').click();
-    check(checked() === none && shown() === 'release > release assigns it',
+    check(checked() === none && routeEnd() === 'release assigns it',
           'The new producer must keep None.');
    }
    const include = dialog.querySelector('[name="include_page"]');
@@ -2707,8 +3079,21 @@ window.fetch = (path, options) => {
    location.reload();
    return;
   }
+  if (scenario === 'undo') {
+   await observe(toast, 'The Undo button did not appear.', window.top.document.body);
+   check(!dialog.open && posts.length === 1 && posts[0].assignee_id === null,
+         'The held Send must carry None.');
+   toast().click();
+   await observe(() => dialog.open && !send.disabled, 'Undo did not restore the draft.');
+   change.click();
+   check(!menu.hidden && checked() === none && routeEnd() === 'dwight assigns it',
+         'Undo must restore None in the assignee menu and route.');
+   change.click();
+   send.click();
+  }
   await created;
-  check(posts.length === 1 && posts[0].assignee_id === (scenario === 'default' ? 'builds' : null),
+  check(posts.length === (scenario === 'undo' ? 2 : 1) &&
+        posts.every(post => post.assignee_id === ({default:'builds', 'other-selection':'release'}[scenario] ?? null)),
         'Send must use the assignee shown in the route.');
   check(posts[0].recipient_id === (scenario === 'producer' ? 'release' : 'dwight'), 'Send must use the selected producer.');
   if (recovering) {
@@ -2723,7 +3108,7 @@ window.fetch = (path, options) => {
 """
         page = bug_fixture_page(script=probe.replace("__SCENARIO__", json.dumps(scenario))).replace(
             b'data-page-owner="review"', b'data-page-owner="builds"')
-        self.assertEqual(firefox_probe_results(page), [[]])
+        self.assertEqual(firefox_probe_results(page, window_size=(1480, 940)), [[]])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
     def test_producer_route_and_assignee_change_in_the_browser(self) -> None:
@@ -2768,16 +3153,33 @@ window.fetch = (path, options) => {
   words.dispatchEvent(new Event('input', {bubbles:true}));
   check([...dialog.querySelectorAll('[data-recipients] input')].map(input => input.value).join() === 'bob,dwight',
         'To shows only producers.');
+  const steps = route.querySelector('.route-steps');
+  check(!steps.querySelector('[data-route-producer]') && !steps.textContent.includes('tracks it'),
+        'The route omits the producer step and its label.');
+  check(steps.children.length === 3 && steps.firstElementChild.textContent === 'You' &&
+        steps.children[1].matches('svg') && steps.lastElementChild.contains(change),
+        'The route has one arrow from You to the assignee and Change.');
   if (list) {
    dialog.querySelector('[data-kind="investigation"] input').click();
-   check(text('producer') === 'a producer' && text('assignee') === 'The producer assigns it', 'The List has no default route.');
+   check(text('assignee') === 'The producer assigns it', 'The List has no default route.');
    check(send.disabled && !hint.hidden && hint.textContent === 'Pick a producer', 'The List requires a producer.');
    send.click();
    check(posts.length === 0, 'A disabled Send makes no request.');
    dialog.querySelector('[name="recipient_id"][value="dwight"]').click();
    check(!send.disabled && hint.hidden, 'The producer enables Send.');
+   change.click();
+   const menu = route.querySelector('[data-assignees]');
+   check([...menu.querySelectorAll('label')].map(label => label.textContent).join() === 'None',
+         'The List has no page role in the menu.');
+   menu.querySelector('[data-other-assignees]').click();
+   const personnel = menu.querySelector('[data-assignee-personnel]');
+   check(!personnel.hidden && !personnel.querySelector('[aria-pressed="true"]'),
+         'The List opens the chip list without a selected page role.');
+   document.activeElement.dispatchEvent(new KeyboardEvent('keydown', {key:'Escape',bubbles:true,cancelable:true}));
+   check(menu.hidden && text('assignee') === 'dwight assigns it', 'Escape keeps the List assignee empty.');
   } else {
-   check(text('producer') === 'dwight' && text('assignee') === 'spacetime', 'The page sets the producer and assignee.');
+   check(dialog.querySelector('[name="recipient_id"]:checked').value === 'dwight' && text('assignee') === 'spacetime',
+         'The page sets the producer and assignee.');
    check(!route.querySelector('p'), 'Where it goes shows no sentence below the route.');
    const mockup = dialog.querySelector('[data-mockup]'), hint = mockup.querySelector('p');
    check(!mockup.hidden && dialog.querySelector('[name="mockup"]:checked').value === 'first' &&
@@ -2785,11 +3187,13 @@ window.fetch = (path, options) => {
    dialog.querySelector('[name="mockup"][value="none"]').click();
    check(getComputedStyle(hint).display === 'none', 'No mockup hides the hint.');
    check(!dialog.querySelector('[data-kind="enhancement"]').hidden, 'The dialog still shows Enhancement.');
-   check(dialog.querySelector('[data-assignees]').closest('fieldset').hidden, 'The assignees start collapsed.');
+   const menu = route.querySelector('[data-assignees]');
+   check(menu.hidden, 'The assignee menu starts closed.');
    change.click();
-   check(change.getAttribute('aria-expanded') === 'true', 'Change opens the assignee choices.');
-   dialog.querySelector('[name="assignee_id"][value="fps"]').click();
-   check(text('assignee') === 'fps', 'The new assignee appears in the route.');
+   check(!menu.hidden && change.getAttribute('aria-expanded') === 'true', 'Change opens the assignee menu.');
+   menu.querySelector('[data-other-assignees]').click();
+   menu.querySelector('[data-assignee-personnel] button[value="fps"]').click();
+   check(menu.hidden && text('assignee') === 'fps', 'The new assignee appears in the route.');
    check(dialog.querySelector('[name="recipient_id"]:checked').value === 'dwight', 'The producer stays selected.');
   }
   const saved = new Promise(resolve => document.addEventListener('review-item-created', resolve, {once:true}));
@@ -3043,6 +3447,10 @@ window.fetch = (path, options) => {
     def test_a_retry_does_not_capture_another_page(self) -> None:
         self._check_capture_lifecycle("retry-other-page")
 
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for live page capture.")
+    def test_cancel_after_a_refused_send_releases_the_capture(self) -> None:
+        self._check_capture_lifecycle("refused-cancel")
+
     def _check_capture_lifecycle(self, *outcomes: str) -> None:
         probe = r"""
 const failures = [], fetchHTTP = window.fetch;
@@ -3146,6 +3554,9 @@ window.fetch = async (path, options = {}) => {
  }
  sends.push({payload, signal:options.signal, holdId:new Headers(options.headers).get('X-Undo-Request')});
  if (sends.length === 1) {
+  if (outcome === 'refused-cancel') {
+   return Response.json({reason:'The title is too long.'},{status:400});
+  }
   if (outcome.startsWith('undo-')) {
    return Response.json({hold,seconds:30},{status:202,headers:{'X-Send-Hold':'held'}});
   }
@@ -3295,6 +3706,14 @@ async function checkOtherPage() {
    check(first.defer_capture?.document_gzip === upload.payload.page_capture.document_gzip &&
          sends[0].signal && sends[0].signal !== upload.signal,
          'A pending capture is sent with the held request.');
+  }
+  if (outcome === 'refused-cancel') {
+   check(dialog.open && notice.textContent.includes('The title is too long.') && !words.readOnly,
+         'A fresh refusal restores the editable draft.');
+   close.click();
+   check(upload.aborted && discarded.includes(key), 'Cancel after a refusal discards the capture.');
+   checkReleased();
+   return;
   }
   if (['lost','error-close'].includes(outcome)) {
    check(dialog.open && !notice.hidden && words.readOnly && !upload.signal?.aborted,
@@ -3515,19 +3934,37 @@ window.fetch = (path, options = {}) => {
                 self.assertIn(new_item_dialog.MOCKUP_FIRST, record.question)
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
-    def test_builds_row_sends_its_evidence_to_builds_without_the_page(self) -> None:
+    def test_builds_row_selects_its_page_producer_and_sends_only_row_evidence(self) -> None:
         temporary = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        recipient = staff.StaffRow(OWNER, "producer", "builds", staff.StaffRoot(), current_session=OWNER)
-        _ = self.enterContext(patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((recipient,))))
-        fixture = DialogFixture(temporary / "row")
-        (fixture.root / "config").mkdir(parents=True)
-        capture_dialogs({1440: fixture}, pages={1440: row_evidence_page()})
+        document = temporary / "builds.md"
+        _ = document.write_text("> **Status: PRODUCTION — running.**\n")
+        owner = staff.StaffRow(OWNER, "showrunner", "builds", staff.StaffRoot(), current_session=OWNER,
+                               doc=staff.LiveDoc(local_machine(), document))
+        producer_id = staff.StaffId("bob-staff")
+        producer = staff.StaffRow(producer_id, "producer", "bob", staff.StaffRoot(), current_session=producer_id)
+        alternate = replace(producer, id=OTHER_RECIPIENT, name="cargo-liner", current_session=OTHER_RECIPIENT)
+        _ = self.enterContext(patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((owner, producer, alternate))))
+        cases = {1440: True, 900: False}
+        fixtures = {width: DialogFixture(temporary / str(width), route_from_staff=True) for width in cases}
+        for width, has_producer in cases.items():
+            configuration = fixtures[width].root / "config"
+            configuration.mkdir()
+            _ = (configuration / "console.conf").write_text(f"page.builds.owner={OWNER}\npage.builds.label=Builds\n")
+            mapping = f"{OWNER}={producer_id}\n" if has_producer else ""
+            _ = (configuration / f"{producer_map.STEM}.conf").write_text(mapping)
+        capture_dialogs(fixtures, pages={width: row_evidence_page(has_producer=value) for width, value in cases.items()})
+        for width, fixture in fixtures.items():
+            with self.subTest(has_producer=cases[width]):
+                self.check_row_evidence(fixture, producer_id)
+
+    def check_row_evidence(self, fixture: DialogFixture, producer_id: staff.StaffId) -> None:
         self.assertEqual(fixture.results, [])
         rejected, request, other = fixture.posts
         self.assertEqual(rejected, request)
         self.assertEqual((request.kind, request.recipient_id, request.page), (
-            review_submissions.SubmissionKind.INVESTIGATION, OWNER, ""))
-        self.assertEqual((other.kind, other.recipient_id, other.page), (review_submissions.SubmissionKind.QUESTION, OWNER, ""))
+            review_submissions.SubmissionKind.INVESTIGATION, producer_id, ""))
+        self.assertEqual((other.kind, other.recipient_id, other.page),
+                         (review_submissions.SubmissionKind.QUESTION, producer_id, ""))
         self.assertNotEqual(other.request_id, request.request_id)
         assert isinstance(other.evidence, new_item_dialog.BuildStepEvidence)
         self.assertEqual(other.evidence.step_id, "other-step")
@@ -3537,7 +3974,7 @@ window.fetch = (path, options = {}) => {
         assert isinstance(request.evidence, new_item_dialog.BuildStepEvidence)
         self.assertEqual((request.evidence.step_id, request.evidence.memory.free_text), ("build-step-50", "17.9 GiB"))
         with patch.dict(os.environ, fixture.environment()):
-            saved, = investigation.records(OWNER)
+            saved, = investigation.records(producer_id)
         assert isinstance(saved.submission, new_item_dialog.ReviewSubmission)
         card = review_page.submission_assets("investigation/fixture/I1", saved.submission)
         self.assertIn("17.9 GiB free for the next step · Queue cap 27.9 GiB", card)
@@ -3553,10 +3990,13 @@ window.fetch = (path, options = {}) => {
         self.assertEqual(markup.count('type="radio" name="kind"'), 7)
         self.assertEqual(markup.count('type="radio" name="mockup"'), 2)
         self.assertEqual(markup.count('<span data-button-face>'), 9)
+        self.assertNotIn('data-kind="feedback"', markup)
         self.assertIn('data-kind="bug"', markup)
         self.assertIn('data-kind="scheduled"', markup)
         self.assertIn('data-kind="enhancement"', markup)
         self.assertIn('class="lucide lucide-sparkles"', markup)
+        self.assertIn('data-kind="task"', markup)
+        self.assertIn('class="lucide lucide-list-checks"', markup)
         self.assertIn('<svg aria-hidden="true"', markup)
         self.assertIn('name="include_page" checked', markup)
         self.assertIn('data-sent-details aria-labelledby="sent-details-title"', markup)
@@ -3581,7 +4021,8 @@ window.fetch = (path, options = {}) => {
         legacy_hash = hashlib.sha256(json.dumps(["bug", f"{DISPLAY_WORDS}\n\n{new_item_dialog.MOCKUP_FIRST}", evidence, []], sort_keys=True).encode()).hexdigest()
         with (patch.dict(os.environ, fixture.environment()), patch.object(Path, "home", return_value=fixture.root),
               patch.object(staff, "snapshot", return_value=members)):
-            with patch.object(review_submissions, "_submission_fingerprint", return_value=legacy_hash):
+            with patch.object(review_submissions, "_submission_fingerprints",
+                              return_value=review_submissions.SubmissionFingerprints(current=legacy_hash)):
                 saved = review_submissions.submit(request, members=members)
             receipt_path = review_submissions.image_folder(saved).parent / "receipt.json"
             receipt = receipt_path.read_bytes()
@@ -3592,7 +4033,7 @@ window.fetch = (path, options = {}) => {
             self.assertEqual([item.id for item in investigation.records(OWNER)], [saved.id])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
-    def test_enhancement_fits_a_desktop_window_and_keeps_three_lines_in_a_short_one(self) -> None:
+    def test_enhancement_text_box_keeps_its_place_when_the_body_scrolls(self) -> None:
         probe = r"""
 const nativeFetch = window.fetch;
 const dialog = document.querySelector('#review-new-item');
@@ -3613,15 +4054,43 @@ window.fetch = (path, options) => {
  await Promise.all(document.getAnimations().map(animation => animation.finished));
  await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
  const words = dialog.querySelector('textarea'), body = dialog.querySelector('.new-item-body');
- const box = words.getBoundingClientRect(), view = body.getBoundingClientRect();
+ const mockup = dialog.querySelector('[data-mockup]');
+ const box = words.getBoundingClientRect();
  const style = getComputedStyle(words), line = parseFloat(style.lineHeight);
- const shown = Math.min(box.bottom, view.bottom) - Math.max(box.top, view.top)
-   - parseFloat(style.paddingTop) - parseFloat(style.paddingBottom) - 2;
+ const insets = parseFloat(style.paddingTop) + parseFloat(style.paddingBottom)
+   + parseFloat(style.borderTopWidth) + parseFloat(style.borderBottomWidth);
  const short = __SHORT__, overflow = body.scrollHeight - body.clientHeight;
- if (short && overflow <= 0) failures.push('The window must be short enough to scroll the body.');
- if (!short && overflow > 0) failures.push('The window scrolls by ' + overflow + ' px at 1440 by 900.');
- if (shown + 0.5 < 3 * line) failures.push('The text box shows ' + (shown / line).toFixed(2) + ' lines.');
- if (dialog.querySelector('[data-mockup]').hidden) failures.push('An Enhancement shows the Mockup line.');
+ if (mockup.hidden) failures.push('An Enhancement shows the Mockup line.');
+ if (short) {
+  if (overflow <= 0) failures.push('The body scrolls in a short window.');
+  if (box.height - insets + 0.5 < 3 * line) failures.push('The text box has room for three lines.');
+  if (style.position !== 'static') failures.push('The text box has a static position.');
+  body.scrollTop = body.scrollHeight;
+  await new Promise(resolve => requestAnimationFrame(resolve));
+  if (body.scrollTop <= 0 || Math.abs(body.scrollTop - overflow) > 1)
+   failures.push('The body scrolls to its end.');
+  const scrolled = words.getBoundingClientRect();
+  if (mockup.getBoundingClientRect().bottom > scrolled.top)
+   failures.push('The text box stays below the Mockup line.');
+  for (let section = words.nextElementSibling; section; section = section.nextElementSibling) {
+   const bounds = section.getBoundingClientRect();
+   if (bounds.height > 0 && bounds.top < scrolled.bottom)
+    failures.push('The text box stays above ' + section.tagName + '.');
+  }
+  const windowBounds = dialog.getBoundingClientRect();
+  const bodyEnd = body.getBoundingClientRect().bottom;
+  for (const button of dialog.querySelectorAll('[data-cancel], button[type="submit"]')) {
+   const bounds = button.getBoundingClientRect();
+   if (bounds.height <= 0 || bounds.top < bodyEnd || bounds.bottom > windowBounds.bottom
+       || bounds.left < windowBounds.left || bounds.right > windowBounds.right)
+    failures.push(button.textContent + ' stays at the bottom of the window.');
+  }
+ } else {
+  const view = body.getBoundingClientRect();
+  const shown = Math.min(box.bottom, view.bottom) - Math.max(box.top, view.top) - insets;
+  if (overflow > 0) failures.push('The body scrolls by ' + overflow + ' px at ' + innerWidth + ' by ' + innerHeight + '.');
+  if (shown + 0.5 < 3 * line) failures.push('The text box shows ' + (shown / line).toFixed(2) + ' lines.');
+ }
  await nativeFetch('/results', {method:'POST', body:JSON.stringify(failures)});
 })();
 """
@@ -3638,7 +4107,8 @@ window.fetch = (path, options) => {
                                      "evidence": {"kind": "none"}, "images": []}
         cases = (({"kind": "bug"}, "Fix the row.\n\n" + new_item_dialog.MOCKUP_FIRST),
                  ({"kind": "enhancement", "mockup_first": False}, "Enhancement: Fix the row.\n\n" + new_item_dialog.NO_MOCKUP),
-                 ({"kind": "question", "mockup_first": False}, "Fix the row."))
+                 ({"kind": "question", "mockup_first": False}, "Fix the row."),
+                 ({"kind": "task", "mockup_first": True}, "Fix the row."))
         for extra, words in cases:
             with self.subTest(extra=extra):
                 request = new_item_dialog.read_request({**fields, **extra})
@@ -3692,7 +4162,7 @@ window.fetch = (path, options) => {
                 for report, title in zip(records[-2:], ("First queue state", "Second queue state"), strict=True):
                     self.assertEqual(report.question, "Show the queue state.")
                     assert isinstance(report.submission, new_item_dialog.ReviewSubmission)
-                    self.assertEqual(report.submission.notice, new_item_dialog.SubmissionNotice("feedback"))
+                    self.assertEqual(report.submission.notice, new_item_dialog.DefaultSubmissionNotice.FILED_KIND_FROM_REVIEW)
                     evidence = report.submission.evidence
                     assert isinstance(evidence, new_item_dialog.PageDataEvidence)
                     self.assertEqual(evidence.title, title)

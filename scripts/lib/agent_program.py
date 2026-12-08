@@ -165,6 +165,23 @@ def is_codex_process(arguments: Sequence[str]) -> bool:
     return is_agent_process(arguments, "codex")
 
 
+def codex_thread_host(arguments: list[str]) -> bool:
+    """An app-server hosts threads; its inherited staff mark is not a session."""
+    index = 2 if arguments and Path(arguments[0]).name in ("node", "nodejs") else 1
+    while index < len(arguments):
+        option = arguments[index]
+        if option in ("-c", "--config", "--enable", "--disable", "--remote",
+                      "--remote-auth-token-env", "--local-provider", "-m", "--model",
+                      "-p", "--profile", "-s", "--sandbox", "-a", "--ask-for-approval",
+                      "-C", "--cd", "--add-dir", "-i", "--image"):
+            index += 2
+        elif option.startswith("-") and option != "--":
+            index += 1
+        else:
+            return option == "app-server"
+    return False
+
+
 def _main(arguments: list[str]) -> int:
     if len(arguments) != 1 or arguments[0] not in ("claude", "codex"):
         print("usage: agent_program.py <claude|codex>", file=sys.stderr)

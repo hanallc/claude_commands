@@ -226,7 +226,7 @@
    "mac_text": "",
    "call": "gate.py --affected --repo guestset",
    "about": "Runs the test modules that the change affects",
-   "changes": "no branch",
+   "changes": "",
    "machine": "natedev",
    "vcpus": 32,
    "tokens": 1,
@@ -295,7 +295,7 @@
    "mac_text": "",
    "call": "gate.py --checkout . --tests-only",
    "about": "Runs every test module",
-   "changes": "no branch",
+   "changes": "",
    "machine": "natedev",
    "vcpus": 32,
    "tokens": 12,
@@ -362,9 +362,9 @@
    ],
    "because": "mac-linux: the target is busy · aws: the daily spending limit is reached",
    "mac_text": "",
-   "call": "merge_gate.py --checkout . --tests-only",
+   "call": "gate.py --checkout . --tests-only",
    "about": "Runs every test module",
-   "changes": "no branch",
+   "changes": "",
    "machine": "natedev",
    "vcpus": 32,
    "tokens": 12,
@@ -420,9 +420,9 @@
     "total": 1,
     "step": "nextest"
    },
-   "runs_on": "hana-aws or Mac or mac-linux or natedev",
+   "runs_on": "hana-gpu or Mac or mac-linux or natedev",
    "targets": [
-    "hana-aws",
+    "hana-gpu",
     "mac",
     "mac-linux",
     "natedev"
@@ -508,7 +508,7 @@
    "because": "",
    "mac_text": "",
    "about": "Runs the test modules that the change affects",
-   "changes": "no branch",
+   "changes": "",
    "move": {
     "kind": "QueueMoveMember",
     "row_id": "a07abdde5a1949519a6e85daa899f343",
@@ -556,7 +556,7 @@
    "because": "direct cargo command",
    "mac_text": "",
    "about": "Runs the test modules that the change affects",
-   "changes": "no branch",
+   "changes": "",
    "move": {
     "kind": "QueueMoveMember",
     "row_id": "086b861d3092431d98676c4578d7f799",
@@ -604,7 +604,7 @@
    "because": "",
    "mac_text": "",
    "about": "Runs the test modules that the change affects",
-   "changes": "no branch",
+   "changes": "",
    "move": {
     "kind": "QueueMoveMember",
     "row_id": "54d198aa02874bef9fda79331bb6f97e",
@@ -652,7 +652,7 @@
    "because": "direct cargo command",
    "mac_text": "",
    "about": "Runs the test modules that the change affects",
-   "changes": "no branch",
+   "changes": "",
    "move": {
     "kind": "QueueMoveMember",
     "row_id": "0a6d2eff272640c7a83f34392dcd929b",
@@ -695,9 +695,9 @@
     "total": 1,
     "step": "nextest"
    },
-   "runs_on": "hana-aws or Mac or mac-linux or natedev",
+   "runs_on": "hana-gpu or Mac or mac-linux or natedev",
    "targets": [
-    "hana-aws",
+    "hana-gpu",
     "mac",
     "mac-linux",
     "natedev"
@@ -751,9 +751,9 @@
     "total": 1,
     "step": "nextest"
    },
-   "runs_on": "hana-aws or Mac or mac-linux or natedev",
+   "runs_on": "hana-gpu or Mac or mac-linux or natedev",
    "targets": [
-    "hana-aws",
+    "hana-gpu",
     "mac",
     "mac-linux",
     "natedev"
@@ -930,9 +930,9 @@
     "total": 2,
     "step": "mend"
    },
-   "runs_on": "hana-aws or Mac or mac-linux or natedev",
+   "runs_on": "hana-gpu or Mac or mac-linux or natedev",
    "targets": [
-    "hana-aws",
+    "hana-gpu",
     "mac",
     "mac-linux",
     "natedev"
@@ -1039,7 +1039,7 @@
    "because": "mac-linux: requested by the caller · aws: requested by the caller",
    "mac_text": "",
    "about": "Runs the test modules that the change affects",
-   "changes": "no branch",
+   "changes": "",
    "move": {
     "kind": "QueueMoveMember",
     "row_id": "gate-proof-caller",
@@ -1085,10 +1085,10 @@
     "natedev",
     "mac-linux"
    ],
-   "because": "aws: cloud gates are off (cloud_gate.conf enabled=off)",
+   "because": "aws: cloud gates are off (check the switch and lane in build_targets.conf)",
    "mac_text": "",
    "about": "Runs the test modules that the change affects",
-   "changes": "no branch",
+   "changes": "",
    "move": {
     "kind": "QueueMoveMember",
     "row_id": "gate-proof-aws-off",
@@ -1136,7 +1136,7 @@
    "because": "natedev: requested by the caller · mac-linux: the target is busy · aws: requested by the caller",
    "mac_text": "",
    "about": "Runs the test modules that the change affects",
-   "changes": "no branch",
+   "changes": "",
    "move": {
     "kind": "QueueMoveMember",
     "row_id": "gate-proof-guest-wait",

@@ -1,4 +1,4 @@
-"""Test the shared wall-clock escape hatch without sleeping."""
+"""Test the shared wall-clock hang guard."""
 
 from collections.abc import Iterator
 from concurrent.futures import Future
@@ -13,6 +13,7 @@ import sys
 import tempfile
 import threading
 import time
+from types import FrameType
 from typing import cast, override
 import unittest
 from unittest.mock import patch
@@ -63,6 +64,58 @@ class HangGuardTests(unittest.TestCase):
             self.assertIn("provider refusal RPC: no /proc on this machine, so no process tree", diagnostic)
         self.assertEqual(signal.getsignal(signal.SIGALRM), handler)
         self.assertEqual(signal.getitimer(signal.ITIMER_REAL), (0.0, 0.0))
+
+    def test_nested_guards_keep_the_earliest_deadline(self) -> None:
+        elapsed = 0.0
+
+        def guard_time() -> float:
+            return time.monotonic() + elapsed
+
+        def alarm_deadline() -> float:
+            return time.monotonic() + signal.getitimer(signal.ITIMER_REAL)[0]
+
+        advance = 10.0
+        with patch.object(test_hang_guard, "monotonic", guard_time):
+            for inner_age in (0, 60):
+                with self.subTest(inner_age=inner_age):
+                    outer = test_hang_guard.LauncherHangGuard("outer", guard_time() - 30)
+                    with outer.protect():
+                        outer_deadline = alarm_deadline()
+                        inner = test_hang_guard.LauncherHangGuard("inner", guard_time() - inner_age)
+                        with inner.protect():
+                            inner_deadline = alarm_deadline()
+                            elapsed += advance
+                        restored_deadline = alarm_deadline()
+                    if inner_age == 0:
+                        self.assertAlmostEqual(inner_deadline, outer_deadline, delta=2)
+                        self.assertAlmostEqual(restored_deadline, outer_deadline, delta=2)
+                    else:
+                        self.assertLess(inner_deadline, outer_deadline)
+                        self.assertAlmostEqual(restored_deadline, outer_deadline - advance, delta=2)
+
+    def test_returning_alarm_does_not_disable_hang_guard(self) -> None:
+        def return_from_alarm(_number: int, _frame: FrameType | None) -> None:
+            pass
+
+        handler = signal.getsignal(signal.SIGALRM)
+        timer = signal.setitimer(signal.ITIMER_REAL, 0)
+        try:
+            _ = signal.signal(signal.SIGALRM, return_from_alarm)
+            with patch.object(test_hang_guard, "TEST_HANG_GUARD_SECS", 1.0):
+                started = time.monotonic()
+                guard = test_hang_guard.LauncherHangGuard("guard after returning alarm", started)
+                _ = signal.setitimer(signal.ITIMER_REAL, 0.1)
+                with self.assertRaisesRegex(test_hang_guard.FixtureHang, guard.name):
+                    with guard.protect():
+                        _ = threading.Event().wait(5)
+            elapsed = time.monotonic() - started
+            self.assertGreaterEqual(elapsed, 0.9)
+            self.assertLess(elapsed, 4)
+            self.assertIs(signal.getsignal(signal.SIGALRM), return_from_alarm)
+        finally:
+            _ = signal.setitimer(signal.ITIMER_REAL, 0)
+            _ = signal.signal(signal.SIGALRM, handler)
+            _ = signal.setitimer(signal.ITIMER_REAL, *timer)
 
     def test_synchronous_alarm_reports_missing_proc(self) -> None:
         with tempfile.TemporaryDirectory() as directory, \
@@ -149,6 +202,27 @@ except FixtureHang as error:
         self.assertEqual(lines[1].split()[:2], [str(os.getpid()), parent])
         self.assertIn(f"  {child.pid} {os.getpid()} ", written.getvalue())
         self.assertTrue(any(line.endswith("sleep 60") for line in lines))
+
+    @unittest.skipUnless(HAS_PROC, "the process tree reads /proc")
+    def test_process_tree_shows_an_ignored_signal_and_the_wait_channel(self) -> None:
+        child = subprocess.Popen(
+            [sys.executable, "-c", "\n".join(("import signal, time",
+                                              "signal.signal(signal.SIGTERM, signal.SIG_IGN)",
+                                              "print('ready', flush=True)", "time.sleep(60)"))],
+            stdout=subprocess.PIPE, text=True)
+        self.addCleanup(child.wait)
+        self.addCleanup(child.kill)
+        assert child.stdout is not None
+        self.assertEqual(child.stdout.readline(), "ready\n")
+        written = io.StringIO()
+        with redirect_stderr(written):
+            test_hang_guard.write_process_tree("hung fixture")
+        row = next(line.split() for line in written.getvalue().splitlines()
+                   if line.split()[:1] == [str(child.pid)])
+        masks = dict(field.split("=") for field in row[7].split(","))
+        self.assertEqual(sorted(masks), ["blk", "cgt", "ign", "pnd", "shd"])
+        self.assertTrue(int(masks["ign"], 16) & (1 << (signal.SIGTERM - 1)), row)
+        self.assertNotEqual(row[6], "-", row)
 
     @unittest.skipUnless(HAS_PROC, "the process tree reads /proc")
     def test_process_tree_names_an_orphan_that_keeps_a_group_of_the_tree(self) -> None:

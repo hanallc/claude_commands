@@ -18,6 +18,11 @@ The keys are in KEYS_FILE (PUSHOVER_USER, PUSHOVER_TOKEN; 0600, filled in by the
 user). Nothing here prints them. (user, 2026-10-05) Each LOG_FILE JSON line
 holds the local time, source, priority, posted title and message, and outcome.
 
+The phone message and its delivery log show one empty line between the action and the body.
+Kept and held messages use a single line break before the body.
+The aws.snapshot_failed template names the refused read and its region.
+Its action points to For you on the console. Its body includes the For you link when available.
+
 Every posted push ends with one line after review: "Sent by: <sender> · Template: <text id>",
 or "Sent by: <sender> · Template: none (free text)" for a legacy kept push. The
 sender is the source; "send.py in hana" shows as "hana". A long body is cut so that last line
@@ -57,6 +62,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import ClassVar, NotRequired, TypedDict, cast
 
+from scripts.alerts import registry, switch
 from scripts.lib import conf
 from scripts.message import session_send
 from scripts.notify import review
@@ -65,12 +71,13 @@ from scripts.notify import push_reference
 from scripts.notify import question_pushes
 from scripts.notify import silence
 from scripts.notify import decision_priority
+from scripts.notify.phone_footer import MESSAGE_MAX, phone_footer, sender_name
 from scripts.notify.push_catalog import (NATE_ADHOC_TEXT_ID, NEEDS_GO_ASK, NEEDS_GO_TEXT,
                                          PAID_CREDIT_ACTION_PREFIX, RESTART_FAILED_TEXT_ID,
                                          remaining_credit_accounts)
 from scripts.notify.user_action import (FIX, REFUSED_BEFORE_SENDING, ActionAllowed, ActionRefused,
                          ActionRequired, ActionUnstated, UserAction, notification_body, notification_header,
-                         notification_message, parse_user_action, read_notification, refused_at,
+                         notification_message, parse_user_action, phone_message, read_notification, refused_at,
                          NotificationSession, NO_SESSION_LINE, split_session, session_prefix, typed_texts)
 from scripts.production import record_store, staff, the_list
 from scripts.whoami import token_expiry
@@ -88,12 +95,8 @@ PAID_CREDIT_DETAIL_PREFIX = "paid-credit account="
 RETRY_S = 300
 EXPIRE_S = 10800
 TITLE_MAX = 250
-MESSAGE_MAX = 1024
 ACTION_TEXT_MAX = MESSAGE_MAX - len("Action: ") - 1
 TIMEOUT_S = 15
-# send.py's default_sender: the Claude session that ran send.py follows this prefix.
-SESSION_SOURCE = "send.py in "
-FREE_TEXT = "none (free text)"
 USAGE = "usage: pushover.py --text-id ID --value KEY=VALUE ... [--due ISO8601] [--source NAME] [--key KEY] [--through-silence] [--user-asked]"
 CANCEL_USAGE = "usage: pushover.py cancel [--source NAME] KEY"
 REMOTE = '"$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/notify/pushover.py"'
@@ -211,21 +214,6 @@ def parent_source() -> str:
     except OSError:
         found = ""
     return (found or fallback)[:limit]
-
-
-def sender_name(source: str) -> str:
-    """Return the sender on one line. Use the session name for a send.py source."""
-    limit = conf.read("notify").whole("pushover.max_source_chars")
-    return " ".join(source.removeprefix(SESSION_SOURCE).split())[:limit]
-
-
-def _phone_footer(sender: str, text_id: str) -> str:
-    return f"\n\nSent by: {sender} · Template: {text_id or FREE_TEXT}"
-
-
-def phone_message_limit(source: str, text_id: str) -> int:
-    """Return the message space before the phone footer."""
-    return MESSAGE_MAX - len(_phone_footer(sender_name(source), text_id))
 
 
 def log(source: str, priority: str, title: str, message: str, outcome: str, *,
@@ -502,6 +490,13 @@ def refuse(source: str, priority: str, title: str, message: str, reason: str) ->
     return 2
 
 
+def _switched_off_reason(text_id: str) -> str:
+    number = registry.NIXOS_ALERT_NUMBERS.get(text_id)
+    if number is not None and not switch.allowed(number):
+        return f"the Alerts page switched alert {number} off"
+    return ""
+
+
 def send(argv: list[str], keys_file: Path = KEYS_FILE, post: Post = http_post) -> int:
     if "--text-id" not in argv:
         print("pushover: " + push_texts.TEMPLATE_REQUIRED, file=sys.stderr)
@@ -519,6 +514,9 @@ def send(argv: list[str], keys_file: Path = KEYS_FILE, post: Post = http_post) -
     if not arguments["text_id"]:
         print("pushover: " + push_texts.TEMPLATE_REQUIRED, file=sys.stderr)
         return 2
+    if reason := _switched_off_reason(arguments["text_id"]):
+        print(f"pushover: skipped: {reason}")
+        return 0
     priority = arguments["priority"]
     source = arguments["source"] if arguments["source"] is not None else parent_source()
     title = arguments["title"][:TITLE_MAX]
@@ -806,17 +804,17 @@ def refresh_paid_credit_action(push: silence.KeptPush, account: str, action: Use
 
 
 def post_kept(push: silence.KeptPush, keys_file: Path = KEYS_FILE, post: Post = http_post) -> int:
-    """Drop settled requests and retired alerts before posting kept pushes."""
+    """Check if each kept push still qualifies before posting it."""
     reference = push.get("reference", push_reference.NO_REFERENCE)
     text_id = push["text_id"]
-    reason = ""
+    reason = _switched_off_reason(text_id)
     confirmed_open = False
     identity = silence.push_identity(push)
     title = push["title"]
     action, body, session = read_notification(push["message"], push.get("header"))
-    if text_id and not any(entry.id == text_id for entry in push_texts.catalog()):
+    if not reason and text_id and not any(entry.id == text_id for entry in push_texts.catalog()):
         reason = f"retired template {text_id}"
-    else:
+    elif not reason:
         if text_id == RESTART_FAILED_TEXT_ID and (
                 title == "Claude coding work remains stopped"
                 or (isinstance(action, ActionRequired) and "/agents restart " in action.text)):
@@ -938,8 +936,8 @@ def _post_message(identity: push_reference.PushIdentity, priority: str, title: s
         print(f"pushover: {REFUSED_BEFORE_SENDING}: no sender. Name the sender with --source NAME.", file=sys.stderr)
         return PostRejected("no sender", 2)
     action, body, session = read_notification(message, header)
-    footer = _phone_footer(sender, text_id)
-    message = notification_message(action, body, session)[:MESSAGE_MAX - len(footer)].rstrip()
+    footer = phone_footer(sender, text_id)
+    message = phone_message(action, body, session)[:MESSAGE_MAX - len(footer)].rstrip()
     sent_header = notification_header(action, session)[:len(message)]
     message = message + footer if message else footer.lstrip("\n")
     keys = read_keys(keys_file)

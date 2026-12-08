@@ -29,7 +29,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Literal, NotRequired, TypedDict, cast
+from typing import Literal, TypedDict, cast
 
 from scripts.accounts import accounts  # noqa: E402
 from scripts.lib import conf, main_publish  # noqa: E402
@@ -214,41 +214,6 @@ def write_settings(account: NewAccount) -> list[Path]:
     return [path]
 
 
-class NightlyReviewPermissions(TypedDict):
-    deny: list[str]
-
-
-class NightlyReviewSettings(TypedDict):
-    disableAgentView: NotRequired[bool]
-    permissions: NightlyReviewPermissions
-
-
-def nightly_review_path() -> Path:
-    return accounts.main_config_dir() / "scripts" / "nightly_review" / "settings.json"
-
-
-def nightly_entry(account: NewAccount) -> str:
-    return f"Edit({account.folder}/**)"
-
-
-def nightly_review_step(account: NewAccount) -> Step:
-    path = nightly_review_path()
-    try:
-        settings = cast(NightlyReviewSettings, json.loads(path.read_text(encoding="utf-8")))
-        deny = settings["permissions"]["deny"]
-        if nightly_entry(account) not in deny:
-            deny.append(nightly_entry(account))
-            temporary = path.with_name(".settings.new-account.tmp")
-            try:
-                _ = temporary.write_text(json.dumps(settings, indent=2) + "\n", encoding="utf-8")
-                _ = temporary.replace(path)
-            finally:
-                temporary.unlink(missing_ok=True)
-    except (OSError, ValueError, KeyError, TypeError) as error:
-        return Step(False, f"could not update {path}: {error}")
-    return Step(True, f"nightly review cannot edit {account.folder}")
-
-
 def statusline_path() -> Path:
     return accounts.main_config_dir() / "config" / "statusline.conf"
 
@@ -370,7 +335,6 @@ class LoginReport(TypedDict):
 
 class FilesReport(TypedDict):
     missing_settings: list[list[str]]
-    nightly: bool
     color: bool
     note: bool
     command: bool
@@ -402,10 +366,8 @@ def local_report(kind: Kind, account: NewAccount) -> Report:
         identity = home_login(account)
         return LoginReport(login=identity.login if isinstance(identity, HomeLogin) else None,
                            others=other_logins(account))
-    nightly = nightly_review_path()
     return FilesReport(
         missing_settings=[[where, entry] for where, entry in missing_settings(account)] if account.tool == "claude" else [],
-        nightly=account.tool != "claude" or (nightly.is_file() and nightly_entry(account) in nightly.read_text(encoding="utf-8")),
         color=account.tool != "claude" or statusline_color(account) is not None,
         note=note_login(account) is not None,
         command=alias_live(account.label))
@@ -698,22 +660,21 @@ class Wizard:
             return Open(f"settings.json: {error}")
         return self.settings_check() or Open(f"settings.json: {result}")
 
-    # Claude 8: nightly review rule and footer color
+    # Claude 8: footer color
     def config_check(self) -> Done | None:
         for report in (self.effects.here("files", self.account), self.effects.mac("files", self.account)):
-            files = cast(FilesReport, report)
-            if not (files["nightly"] and files["color"]):
+            if not cast(FilesReport, report)["color"]:
                 return None
-        return Done(f"nightly review deny rule, footer color {statusline_color(self.account)}; committed and pushed")
+        return Done(f"footer color {statusline_color(self.account)}; committed and pushed")
 
     def config_act(self) -> Done | Open:
         def write() -> list[Path]:
-            for step in (nightly_review_step(self.account), statusline_color_step(self.account)):
-                if not step.done:
-                    raise main_publish.Refusal(step.text)
-            return [nightly_review_path(), statusline_path()]
+            step = statusline_color_step(self.account)
+            if not step.done:
+                raise main_publish.Refusal(step.text)
+            return [statusline_path()]
         try:
-            result = self.effects.publish(f"new-account({self.account.label}): nightly review rule and footer color", write)
+            result = self.effects.publish(f"new-account({self.account.label}): footer color", write)
         except (main_publish.Refusal, OSError) as error:
             return Open(f"config: {error}")
         return self.config_check() or Open(f"config: {result}")
@@ -813,7 +774,7 @@ class Wizard:
         return [folders, here_browser, login, note, mac_browser, mac_login,
                 WizardStep("Settings", self.settings_check, self.settings_act, self.settings_would),
                 WizardStep("Config", self.config_check, self.config_act,
-                           lambda: "add the nightly review rule and the footer color, then commit, push and pull the Mac"),
+                           lambda: "add the footer color, then commit, push and pull the Mac"),
                 rebuild, check]
 
 

@@ -11,7 +11,7 @@ import re
 from pathlib import Path
 import time
 from typing import TYPE_CHECKING, Literal, NewType, Protocol, cast
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 
 from scripts.build_targets import target_config
 from scripts.buildlog import repository, store
@@ -54,9 +54,6 @@ NonBusyMacDeclineReason = Literal[
 ]
 
 
-LegacyMirrorName = NewType("LegacyMirrorName", str)
-
-
 RepositoryPolicyName = NewType("RepositoryPolicyName", str)
 
 
@@ -68,12 +65,8 @@ class KnownRepository:
     key: str = ""
 
     @property
-    def legacy_mirror_name(self) -> LegacyMirrorName:
-        return LegacyMirrorName(self.name)
-
-    @property
     def policy_name(self) -> RepositoryPolicyName:
-        if self.key and not self.key.startswith("git-root:"):
+        if self.key and not self.key.startswith(("git-root:", "git-dir:")):
             return RepositoryPolicyName(self.key.rsplit("/", 1)[-1])
         return RepositoryPolicyName(self.name)
 
@@ -287,7 +280,7 @@ def config_path() -> Path:
 def unreachable_wait_seconds(registry: conf.ConfigRead | conf.UseConfiguredValue = conf.UseConfiguredValue.CURRENT) -> int:
     """Read how long a machine can stay silent before its run ends as unreachable."""
     if isinstance(registry, conf.UseConfiguredValue):
-        registry = conf.read_or_repository("build_targets")
+        registry = target_config.read_registry(repository_if_fixture_missing=True)
     return registry.whole(UNREACHABLE_WAIT_KEY)
 
 
@@ -300,7 +293,7 @@ def probe_settings(configuration: conf.ConfigRead,
 def configured_ssh_target(target: str) -> target_config.SshTarget:
     """Resolve an SSH target before access to its coordination state."""
     if target == MAC_LINUX_TARGET:
-        return mac_linux_target(conf.read("build_targets"))
+        return mac_linux_target(target_config.read_registry())
     return target_config.configured_ssh_target(target)
 
 
@@ -315,7 +308,8 @@ def mac_linux_target(registry: conf.ConfigRead) -> target_config.SshTarget:
 
 
 def mac_linux_enabled(registry: conf.ConfigRead) -> bool:
-    return registry.value(f"enabled.{MAC_LINUX_TARGET}", conf.on_off, recover_invalid=False)
+    return not isinstance(target_config.enabled_lane_limit(registry, MAC_LINUX_TARGET, "claude_commands"),
+                          target_config.ClosedLane)
 
 
 def ssh_target_state_directory(target: str) -> Path:
@@ -344,13 +338,13 @@ def connection_settings(config: conf.ConfigRead) -> SshConnectionSettings:
                                  config.number("leftover_timeout_s"), unreachable_wait_seconds())
 
 
-def read_config(path: Path | DefaultMacSettings = DEFAULT_MAC_SETTINGS) -> OffloadConfig:
+def read_config(path: Path | DefaultMacSettings = DEFAULT_MAC_SETTINGS, *, target: str = "mac") -> OffloadConfig:
     config = read_target_settings(path)
     values = config.values()
     values["mirror_busy_backoff_s"] = str(conf.read("mac_test").number("mirror_busy_backoff_s"))
     values["abandoned_session_minutes"] = str(conf.read("mac_test").whole("abandoned_session_minutes"))
     return OffloadConfig(
-        enabled=config.text("offload") == "on",
+        enabled=target_config.target_enabled(target_config.read_registry(), target),
         connection=connection_settings(config),
         probe_timeout_s=config.number("probe_timeout_s"),
         unreachable_backoff_s=config.number("unreachable_backoff_s"),
@@ -418,12 +412,39 @@ def mirror_busy_path(repository: str, target: str = "mac") -> Path:
     return state_directory(target) / f"mirror-busy-{quote(repository, safe='')}.until"
 
 
-def read_mirror_busy(now: float, repository: str, target: str = "mac") -> BackoffState:
+@dataclass(frozen=True)
+class NoMirrorBusyBackoff:
+    """No active mirror busy backoff exists."""
+
+
+NO_MIRROR_BUSY_BACKOFF = NoMirrorBusyBackoff()
+
+
+def _mirror_busy_until(path: Path, now: float) -> float | NoMirrorBusyBackoff:
     try:
-        until = float(mirror_busy_path(repository, target).read_text(encoding="utf-8"))
+        until = float(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return NO_BACKOFF
-    return ACTIVE_BACKOFF if math.isfinite(until) and until > now else NO_BACKOFF
+        return NO_MIRROR_BUSY_BACKOFF
+    return until if math.isfinite(until) and until > now else NO_MIRROR_BUSY_BACKOFF
+
+
+def read_mirror_busy(now: float, repository: str, target: str = "mac") -> BackoffState:
+    until = _mirror_busy_until(mirror_busy_path(repository, target), now)
+    return NO_BACKOFF if isinstance(until, NoMirrorBusyBackoff) else ACTIVE_BACKOFF
+
+
+@dataclass(frozen=True)
+class MirrorBusyBackoff:
+    repository: str
+    until: float
+
+
+def active_mirror_busy(directory: Path, now: float) -> MirrorBusyBackoff | NoMirrorBusyBackoff:
+    """Read the active mirror backoff with the latest end time."""
+    return max((MirrorBusyBackoff(unquote(path.name[len("mirror-busy-"):-len(".until")]), until)
+                for path in directory.glob("mirror-busy-*.until")
+                if isinstance(until := _mirror_busy_until(path, now), float)),
+               key=lambda backoff: (backoff.until, backoff.repository), default=NO_MIRROR_BUSY_BACKOFF)
 
 
 @dataclass(frozen=True)
@@ -508,19 +529,23 @@ def has_linux_only(repo_root: Path, package: str, excluded: set[str]) -> bool:
     return workspace_has_linux_only(repo_root, excluded)
 
 
+def linux_only_packages(config: OffloadConfig | conf.ConfigRead,
+                        repository: KnownRepository) -> set[str]:
+    """Read the packages named in the repository's linux_only setting."""
+    key = f"linux_only.{repository.name}"
+    values = (config.values.get(key, "") if isinstance(config, OffloadConfig)
+              else config.value(key, str, default="", allow_blank=True))
+    return comma_values(values)
+
+
 def linux_only_policy(config: OffloadConfig | conf.ConfigRead, repository: KnownRepository, repo_root: Path,
                       package: str, kind: str) -> KnownRepository | IneligibleMacStep:
-    """Apply the repository's linux_only setting; an unset or unreadable setting refuses the step."""
-    key = f"linux_only.{repository.name}"
-    missing = IneligibleMacStep("repo")
-    values = (config.values.get(key, missing) if isinstance(config, OffloadConfig)
-              else config.value(key, str, default=missing, allow_blank=True))
-    if isinstance(values, IneligibleMacStep):
-        return values
+    """Apply the repository's linux_only setting."""
+    excluded = linux_only_packages(config, repository)
     if not linux_only_applies(kind):
         return repository
     try:
-        if has_linux_only(repo_root, package, comma_values(values)):
+        if has_linux_only(repo_root, package, excluded):
             return IneligibleMacStep("linux_only")
     except (OSError, UnicodeError, ValueError):
         return IneligibleMacStep("repo")
@@ -558,6 +583,7 @@ def recorded_step_kind(step: str) -> str:
 def mac_step_eligibility(config: OffloadConfig | conf.ConfigRead, repo_root: Path, package: str,
                          verb: MacVerb, target: str = "", *, kind: str = "",
                          backoff: BackoffState | ReadBackoff = READ_BACKOFF,
+                         switch_check: target_config.MacSwitchCheck = target_config.MacSwitchCheck.BEFORE_CLAIM,
                          mac_repository: claim_state.MacMirrorIdentity | claim_state.WholeMacScope
                          | ResolveMacRepository = RESOLVE_MAC_REPOSITORY
                          ) -> KnownRepository | IneligibleMacStep:
@@ -565,8 +591,9 @@ def mac_step_eligibility(config: OffloadConfig | conf.ConfigRead, repo_root: Pat
     platform = configured_ssh_target(target).platform if target else "macos"
     if not target_config.uses_legacy_mac_layout(platform):
         return IneligibleMacStep(LINUX_SSH_OFFLOAD_REFUSED)
-    enabled = config.enabled if isinstance(config, OffloadConfig) else config.value("offload", conf.on_off)
-    if not enabled:
+    registry = target_config.read_registry()
+    if (not target_config.target_enabled(registry, target or "mac")
+            and switch_check is target_config.MacSwitchCheck.BEFORE_CLAIM):
         return IneligibleMacStep("off")
     # A late import: most importers of this module never ask about a Mac step.
     from scripts.mac_test import claim_state
@@ -576,6 +603,8 @@ def mac_step_eligibility(config: OffloadConfig | conf.ConfigRead, repo_root: Pat
     if isinstance(mac_repository, claim_state.WholeMacScope):
         return IneligibleMacStep("repo")
     repository = KnownRepository(mac_repository.mirror_name, mac_repository.key)
+    if isinstance(target_config.lane_limit(registry, target or "mac", repository.policy_name), target_config.ClosedLane):
+        return IneligibleMacStep("repo")
     policy = linux_only_policy(config, repository, repo_root, package, kind or verb_kind(verb))
     if isinstance(policy, IneligibleMacStep):
         return policy

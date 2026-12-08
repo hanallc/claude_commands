@@ -271,20 +271,21 @@ class AwsReportTests(MeasurementFixture):
         self.assertIn('32-CPU gate compute is 67% of the spend on those days.', lines)
         self.assertEqual(report.spend_analysis(spends[:1], Decimal(100), date(2026, 1, 15), 2), [])
 
-    def test_daily_spend_shows_estimates_after_the_newest_bill(self) -> None:
+    def test_daily_spend_shows_every_month_estimate_day(self) -> None:
         spends = tuple(
             ledger.DailySpend(day, source, (ledger.SpendGroupCost('storage', Decimal('1')),), 1, Decimal(0))
             for day, source in (
                 ('2026-01-12', 'AWS bill'),
                 ('2026-01-14', 'estimated from the newest bill'),
                 ('2026-01-10', 'estimated from the newest bill'),
+                ('2025-12-30', 'estimated from the newest bill'),
                 ('2026-01-15', 'estimated from the newest bill'),
                 ('2026-01-13', 'AWS bill'),
             ))
         with mock.patch.object(ledger.CostLedger, 'spend_days', return_value=spends):
             for day, expected_days in (
-                (DAY, ('2026-01-15', '2026-01-14', '2026-01-13', '2026-01-12')),
-                ('2026-01-14', ('2026-01-14', '2026-01-13', '2026-01-12')),
+                (DAY, ('2026-01-15', '2026-01-14', '2026-01-13', '2026-01-12', '2026-01-10')),
+                ('2026-01-14', ('2026-01-14', '2026-01-13', '2026-01-12', '2026-01-10')),
             ):
                 with self.subTest(day=day):
                     output = self.render(day)
@@ -292,9 +293,9 @@ class AwsReportTests(MeasurementFixture):
                     rows = [line for line in table.splitlines() if line.startswith('| 2026-')]
                     self.assertEqual(rows, [
                         f'| {at} | $1.00 | $0.00 | $0.00 | $0.00 | $1.00 | $0.00 | 1 | '
-                        + ('estimate' if at > '2026-01-13' else 'bill') + ' |'
+                        + ('bill' if at in ('2026-01-12', '2026-01-13') else 'estimate') + ' |'
                         for at in expected_days])
-                    self.assertNotIn('2026-01-10', table)
+                    self.assertNotIn('2025-12-30', table)
                     self.assertEqual(output.count('Spot compute can include the older Spot builder.'), 1)
                     self.assertNotIn('Spot cost can include the older builder', output)
                     if day == DAY:
@@ -307,12 +308,12 @@ class AwsReportTests(MeasurementFixture):
         for attempt, size, mode, at, box_s, gate_s in (
             ('merge-m', 'm7a.8xlarge', 'gate', MIDNIGHT - 3600, 100, 60),
             ('target-m', 'm7a.8xlarge', 'test-affected', MIDNIGHT - 3600, 200, 30),
-            ('merge-c', 'c7a.8xlarge', 'merge-gate', MIDNIGHT - 3600, 300, 180),
-            ('target-c', 'c7a.8xlarge', 'targeted-test', MIDNIGHT - 3600, 100, 90),
-            ('unbilled-m', 'm7a.8xlarge', 'merge-gate', NOW, 600, 120),
-            ('unbilled-c', 'c7a.8xlarge', 'targeted-test', NOW, 400, 150),
-            ('old', 'old.8xlarge', 'merge-gate', MIDNIGHT - 86401, 100, 90),
-            ('future', 'future.8xlarge', 'targeted-test', MIDNIGHT + 86400, 100, 90),
+            ('merge-c', 'c7a.8xlarge', 'gate', MIDNIGHT - 3600, 300, 180),
+            ('target-c', 'c7a.8xlarge', 'test-affected', MIDNIGHT - 3600, 100, 90),
+            ('unbilled-m', 'm7a.8xlarge', 'gate', NOW, 600, 120),
+            ('unbilled-c', 'c7a.8xlarge', 'test-affected', NOW, 400, 150),
+            ('old', 'old.8xlarge', 'gate', MIDNIGHT - 86401, 100, 90),
+            ('future', 'future.8xlarge', 'test-affected', MIDNIGHT + 86400, 100, 90),
         ):
             launches.extend((
                 {'time': at - box_s, 'attempt': attempt, 'instance_type': size, 'mode': mode, 'result': 'launched',
@@ -322,10 +323,10 @@ class AwsReportTests(MeasurementFixture):
             {'time': NOW, 'instance_type': 'legacy.8xlarge', 'result': 'finished', 'gate_s': 10},
             {'time': NOW, 'attempt': 'orphan', 'instance_type': 'orphan.8xlarge', 'mode': 'gate', 'result': 'finished', 'gate_s': 30},
             {'time': NOW - 60, 'attempt': 'legacy-launch', 'instance_type': 'orphan.8xlarge', 'result': 'launched'},
-            {'time': NOW, 'attempt': 'legacy-launch', 'instance_type': 'orphan.8xlarge', 'mode': 'targeted-test', 'result': 'finished', 'gate_s': 30},
+            {'time': NOW, 'attempt': 'legacy-launch', 'instance_type': 'orphan.8xlarge', 'mode': 'test-affected', 'result': 'finished', 'gate_s': 30},
             {'time': NOW, 'instance_type': 'refused.8xlarge', 'mode': 'test-affected', 'result': 'refused',
              'error_code': 'InsufficientSpotCapacity', 'region': 'us-east-2'},
-            {'time': NOW, 'instance_type': 'refused.8xlarge', 'mode': 'targeted-test', 'result': 'refused',
+            {'time': NOW, 'instance_type': 'refused.8xlarge', 'mode': 'test-affected', 'result': 'refused',
              'error_code': 'InsufficientSpotCapacity', 'region': 'us-east-2'}))
         _ = (self.state / 'cloud-gate-launches.jsonl').write_text(''.join(json.dumps(row) + '\n' for row in reversed(launches)))
         usage = (ledger.UsageTypeCost('USE2-SpotUsage:m7a.8xlarge', Decimal('.20'), Decimal('.25'), 'Hrs'),
@@ -358,8 +359,8 @@ class AwsReportTests(MeasurementFixture):
         evidence = run_cost.run_evidence(launches, start, end, 'us-east-2')
         box_seconds, _ = evidence.box_seconds('m7a.8xlarge', 'us-east-2', ('gate',))
         self.assertEqual(box_seconds, [Decimal(100), Decimal(600)])
-        box_seconds, _ = evidence.box_seconds('m7a.8xlarge', 'us-east-2', ('merge-gate', 'gate'))
-        self.assertEqual(box_seconds, [Decimal(100), Decimal(600)])
+        box_seconds, _ = evidence.box_seconds('m7a.8xlarge', 'us-east-2', ('gate', 'test-affected'))
+        self.assertEqual(box_seconds, [Decimal(100), Decimal(600), Decimal(200)])
         self.assertEqual(evidence.refusals_per_launch('m7a.8xlarge', 'us-east-2', ('test-affected',))[1:], (0, 1))
         self.assertEqual(evidence.refusals_per_launch('refused.8xlarge', 'us-east-2', ('test-affected',))[1:], (2, 0))
 
@@ -373,13 +374,13 @@ class AwsReportTests(MeasurementFixture):
         }
         runs = [
             run_cost.FinishedGateRun(*unknown_only[:2], 'gpu-size-trial', DAY, Decimal(60), Decimal(100)),
-            run_cost.FinishedGateRun(*mixed_modes[:2], 'merge-gate', DAY, Decimal(60), Decimal(100)),
+            run_cost.FinishedGateRun(*mixed_modes[:2], 'gate', DAY, Decimal(60), Decimal(100)),
             run_cost.FinishedGateRun(*mixed_modes[:2], 'gpu-size-trial', DAY, Decimal(60), Decimal(200)),
-            run_cost.FinishedGateRun(*zero_box_time[:2], 'targeted-test', DAY, Decimal(0), Decimal(0)),
+            run_cost.FinishedGateRun(*zero_box_time[:2], 'test-affected', DAY, Decimal(0), Decimal(0)),
         ]
         self.assertEqual(run_cost.billed_allocations(bills, runs), {
             (*unknown_only, 'gpu-size-trial'): Decimal('0.60'),
-            (*mixed_modes, 'merge-gate'): Decimal('0.20'),
+            (*mixed_modes, 'gate'): Decimal('0.20'),
             (*mixed_modes, 'gpu-size-trial'): Decimal('0.40'),
         })
 
@@ -508,6 +509,8 @@ class AwsReportTests(MeasurementFixture):
 
     def test_daily_charge_reconciliation_changes_cost_once_and_shows_its_difference(self) -> None:
         _ = write_config_fixture(self.root / 'build_targets.conf', 'sync.hosts.aws=aws-build\n')
+        # One read settles the bill here; the test is about the bill row, not the settle rule.
+        numeric_settings(self.settings, {'cost_explorer_unchanged_reads': '1'})
         at = NOW + 86400
         result = measurement.read_charges(self.settings, self.state, at, self.charge_fetch(Decimal(3)))
         reading = narrow(self, result, measurement.ChargeRead)

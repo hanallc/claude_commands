@@ -12,7 +12,7 @@ from functools import partial
 import argparse
 from collections.abc import Callable, Generator
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import ExitStack, closing, contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from difflib import get_close_matches
@@ -41,8 +41,9 @@ from types import FrameType
 from typing import IO, Literal, NamedTuple, NoReturn, NotRequired, TypedDict, cast, override
 from xml.parsers.expat import ExpatError
 
+from scripts.alerts import switch
 from scripts.lib import build_folders
-from scripts.lib import conf, process_group, process_start, scratch
+from scripts.lib import cancellation, conf, process_group, process_start, scratch
 from scripts.lib.conf import UseConfiguredValue
 from scripts.lib.process_failure import failure_detail
 from scripts.notify import push_texts
@@ -52,6 +53,8 @@ PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 STRIP_SCENE_TOOL = Path(".local/share/hana-tools/strip_scene.py")
 # Hana writes these when it replaces a saved scene instead of loading it.
 SCENE_LOST_MARKERS = ("Created Screen", "SavedReferencesDropped")
+# The startup warm-up creates each tool kind and logs its result under this target, so its lines are not scene loss.
+WARMUP_LOG_TARGET = "hana::run_log_only"
 # Wakes the remote display and holds it until the run closes this shell's stdin; -t ends it if that never comes.
 
 ORBIT_CAM = "hana_lagrange::orbit_cam::OrbitCam"
@@ -125,9 +128,9 @@ class CaptureTerminated(SystemExit):
         super().__init__(self.status)
 
 
-def terminate_capture(signum: int, _frame: FrameType | None) -> NoReturn:
+def terminate_capture(signum: int, _frame: FrameType | None) -> None:
     _ = signal.signal(signal.SIGTERM, lambda _signum, _frame: None)
-    raise CaptureTerminated(signum)
+    cancellation.stop(CaptureTerminated(signum))
 
 
 class BrpCallError(Failure):
@@ -851,44 +854,58 @@ def camera_state(components: dict[str, object]) -> CameraState:
 class MacConsole(StrEnum):
     UNLOCKED = "unlocked"
     LOCKED = "locked"
+    LOGIN_REQUIRED = "login required"
     UNAVAILABLE = "unavailable"
 
 
+class MacConsoleReadFailure(Failure):
+    """The ioreg output has no valid lock state."""
+
+    def __init__(self, cause: str) -> None:
+        super().__init__(f"cannot read the Mac lock state: {cause}")
+
+
 MAC_LOCK_TEXT = "hana_shot.mac_locked"
+# The Mac locked row on the Alerts page (scripts/alerts/registry.py).
+MAC_LOCK_ALERT = 5
 SSH_PROBE = ("ssh", "-T", "-o", "BatchMode=yes", "--")
 
 
 def mac_console_state(output: bytes) -> MacConsole:
-    """Read the lock state of the logged-in console session."""
+    """Read the Mac console login and lock state."""
     try:
-        roots = cast(object, plistlib.loads(output))
-    except (ValueError, ExpatError, OverflowError, AttributeError, IndexError):
-        return MacConsole.UNAVAILABLE
-    if not isinstance(roots, list):
-        return MacConsole.UNAVAILABLE
-    rows = cast(list[object], roots)
-    if len(rows) != 1 or not isinstance(rows[0], dict):
-        return MacConsole.UNAVAILABLE
-    properties = cast(dict[str, object], rows[0])
+        root = cast(object, plistlib.loads(output))
+    except (ValueError, ExpatError, OverflowError, AttributeError, LookupError) as exc:
+        raise MacConsoleReadFailure("invalid ioreg property list") from exc
+    if not isinstance(root, dict):
+        raise MacConsoleReadFailure("the ioreg property list must have a top-level dictionary")
+    properties = cast(dict[str, object], root)
+    locked = properties.get("IOConsoleLocked")
+    if "IOConsoleLocked" in properties and not isinstance(locked, bool):
+        raise MacConsoleReadFailure("IOConsoleLocked must be a boolean")
     users = properties.get("IOConsoleUsers")
     if not isinstance(users, list):
-        return MacConsole.UNAVAILABLE
-    console: list[dict[str, object]] = []
+        raise MacConsoleReadFailure("IOConsoleUsers must be an array")
+    console_users = 0
     for user in cast(list[object], users):
         if not isinstance(user, dict):
-            return MacConsole.UNAVAILABLE
+            raise MacConsoleReadFailure("IOConsoleUsers must contain dictionaries")
         session = cast(dict[str, object], user)
-        if session.get("CGSSessionOnConsoleKey") is True and session.get("CGSSessionLoginDoneKey") is True:
-            console.append(session)
-    if len(console) != 1:
-        return MacConsole.UNAVAILABLE
-    locked = properties.get("IOConsoleLocked")
-    screen_locked = console[0].get("CGSSessionScreenIsLocked", False)
-    if locked is True or screen_locked is True:
-        return MacConsole.LOCKED
-    if locked is False and screen_locked is False:
-        return MacConsole.UNLOCKED
-    return MacConsole.UNAVAILABLE
+        on_console = session.get("kCGSSessionOnConsoleKey", False)
+        login_done = session.get("kCGSessionLoginDoneKey", False)
+        if not isinstance(on_console, bool):
+            raise MacConsoleReadFailure("kCGSSessionOnConsoleKey must be a boolean")
+        if not isinstance(login_done, bool):
+            raise MacConsoleReadFailure("kCGSessionLoginDoneKey must be a boolean")
+        if on_console and login_done:
+            console_users += 1
+    if console_users == 0:
+        return MacConsole.LOGIN_REQUIRED
+    if console_users > 1:
+        raise MacConsoleReadFailure(f"expected one logged-in console user in IOConsoleUsers, found {console_users}")
+    if "IOConsoleLocked" not in properties:
+        raise MacConsoleReadFailure("IOConsoleLocked is missing")
+    return MacConsole.LOCKED if locked else MacConsole.UNLOCKED
 
 
 def probe_mac_console(remote: str | None, timeout: float) -> MacConsole:
@@ -906,7 +923,11 @@ def probe_mac_console(remote: str | None, timeout: float) -> MacConsole:
 
 
 def mac_lock_cleared(pid: int, start: str, remote: str | None) -> bool:
-    """Check whether the capture process ended or the Mac unlocked."""
+    """Check whether the capture process ended, the Mac console is ready, or the Mac switch is off."""
+    from scripts.mac_test import mac_test
+
+    if mac_test.machine_switched_off("mac"):
+        return True
     identity = process_start.process_start(pid)
     if isinstance(identity, (process_start.Gone, process_start.Zombie)):
         return True
@@ -916,13 +937,29 @@ def mac_lock_cleared(pid: int, start: str, remote: str | None) -> bool:
     return probe_mac_console(remote, timeout) is MacConsole.UNLOCKED
 
 
+def resolve_owner(owner: str) -> str:
+    """Use the given owner or the caller's owner in staff."""
+    if owner := owner.strip():
+        return owner
+    from scripts.production import staff
+
+    try:
+        current = staff.runtime_id()
+        if current and (row := staff.local_snapshot().owner_of(current)) is not None:
+            return row.name
+    except staff.StaffUnreadable:
+        pass
+    return ""
+
+
 class Session:
     """One script run against one Hana: the camera, caches, and run-wide settings."""
 
-    def __init__(self, brp: Brp, remote: str | None = None) -> None:
+    def __init__(self, brp: Brp, remote: str | None = None, *, owner: str = "") -> None:
         self.brp: Brp = brp
         self.settings: conf.ConfigRead = brp.settings
         self.remote: str | None = remote
+        self.owner: str = owner
         self.remote_shots: int = 0
         # For a remote host, start_capture() checks the system.
         self.macos: bool = remote is None and sys.platform == "darwin"
@@ -973,7 +1010,7 @@ class Session:
             time.sleep(self.settings.number("resend_seconds"))
 
     def wait_for_mac(self) -> None:
-        """Wait for the Mac to unlock before using the camera."""
+        """Wait for an unlocked Mac console with a logged-in user."""
         if not self.macos:
             return
         timeout = self.settings.number("call_timeout_seconds")
@@ -981,16 +1018,23 @@ class Session:
         if state is not MacConsole.UNLOCKED:
             print(f"hana_shot: waiting for {self.remote or 'the Mac'} ({state})", file=sys.stderr)
         while state is not MacConsole.UNLOCKED:
-            if state is MacConsole.LOCKED and not self.mac_lock_alert_sent:
+            if state in (MacConsole.LOCKED, MacConsole.LOGIN_REQUIRED) and not self.mac_lock_alert_sent:
                 self.send_mac_lock_alert()
             time.sleep(self.settings.number("resend_seconds"))
             state = probe_mac_console(self.remote, timeout)
         self.retire_mac_lock_alert()
 
     def send_mac_lock_alert(self) -> None:
-        """Send the first confirmed lock alert for this run."""
+        """Send the first confirmed lock or login alert for this run, or mark it sent without a key if disabled.
+
+        The Alerts switch and the machine switch enabled.mac=off both disable it.
+        """
+        from scripts.mac_test import mac_test
         from scripts.notify import review
 
+        if not switch.allowed(MAC_LOCK_ALERT) or mac_test.machine_switched_off("mac"):
+            self.mac_lock_alert_sent = True
+            return
         pid = os.getpid()
         identity = process_start.process_start(pid)
         if not isinstance(identity, process_start.Started):
@@ -1002,13 +1046,13 @@ class Session:
         probe = [sys.executable, str(Path(__file__).resolve()), "--mac-lock-cleared", str(pid), identity.start]
         if self.remote is not None:
             probe.append(self.remote)
-        rendered = push_texts.render(MAC_LOCK_TEXT)
+        rendered = push_texts.render(MAC_LOCK_TEXT, owner=resolve_owner(self.owner))
         timeout = review.user_send_seconds() + self.settings.number("call_timeout_seconds")
         _ = push_texts.send_user_push(rendered, sender=rendered.sender, key=key, clears_when=shlex.join(probe),
                                       send_timeout_s=timeout)
 
     def retire_mac_lock_alert(self) -> None:
-        """Retire the alert when the Mac unlocks or the run ends."""
+        """Retire the alert when the Mac console is ready or the run ends."""
         if self.mac_lock_alert_key is None:
             return
         sender = push_texts.render(MAC_LOCK_TEXT).sender
@@ -2674,8 +2718,6 @@ class SavedScene:
 
     @classmethod
     def at(cls, scene: Path) -> SavedScene:
-        if sys.platform == "darwin":
-            raise Refused("--scene needs Linux: macOS ignores XDG_CONFIG_HOME, so Hana would not read the copy")
         saved = cls(scene, scene.with_name("toolbox.hana.ron"), Path.home() / STRIP_SCENE_TOOL)
         for path in (saved.scene, saved.toolbox, saved.strip_tool):
             if not path.is_file():
@@ -2695,25 +2737,35 @@ class SavedScene:
         _ = shutil.copyfile(self.toolbox, folder / "toolbox.hana.ron")
 
 
-def check_saved_scene_kept(log: Path) -> None:
-    """Fail when Hana replaced the saved scene instead of loading it."""
-    text = log.read_text(errors="replace")
-    for marker in SCENE_LOST_MARKERS:
-        if marker in text:
-            raise Failure(f"Hana did not keep the saved scene: {log} shows '{marker}'")
+def check_saved_scene_kept(log: Path, port: int) -> None:
+    """Fail when Hana replaced the saved scene instead of loading it, and keep a copy of the log."""
+    lines = log.read_text(errors="replace").splitlines()
+    for number, line in enumerate(lines, start=1):
+        marker = next((marker for marker in SCENE_LOST_MARKERS if marker in line), None)
+        if marker is None or WARMUP_LOG_TARGET in line:
+            continue
+        kept = scratch.new(word=f"hana-shot-{port}-scene-lost") / log.name
+        _ = shutil.copyfile(log, kept)
+        raise Failure(f"Hana did not keep the saved scene: line {number} shows '{marker}': {line.strip()} (log kept at {kept})")
 
 
 def launch(port: int, worktree: str | None, binary: str | None, purpose: str = "", owner: str = "", *,
     scene: Path | None = None,
     hana_shot_settings: conf.ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT,
+    capture_session: Session | Literal["no_capture"] = "no_capture",
 ) -> tuple[LaunchState, subprocess.Popen[bytes]]:
     """Start a Hana build on a test port with scratch config and wait until the scene shows."""
     if isinstance(hana_shot_settings, UseConfiguredValue):
         hana_shot_settings = conf.read("hana_shot")
     if not purpose.strip():
         raise Refused("a test Hana launch needs --purpose <feature under test>")
-    saved = SavedScene.at(scene.expanduser().resolve()) if scene is not None else None
+    if scene is not None and sys.platform == "darwin":
+        raise Refused("--scene needs Linux: macOS ignores XDG_CONFIG_HOME, so Hana would not read the copy")
     check_port(port, hana_shot_settings=hana_shot_settings)
+    if isinstance(capture_session, Session) and capture_session.macos:
+        capture_session.wait_for_mac()
+
+    saved = SavedScene.at(scene.expanduser().resolve()) if scene is not None else None
     if port_answers(port, hana_shot_settings=hana_shot_settings):
         raise Refused(f"something already listens on port {port}; shut it down or pick another port")
     root = Path(worktree).expanduser().resolve() if worktree else git_toplevel(hana_shot_settings=hana_shot_settings)
@@ -2730,18 +2782,7 @@ def launch(port: int, worktree: str | None, binary: str | None, purpose: str = "
             + f"so this Hana runs that code: {build_paths_label(uncommitted_paths, hana_shot_settings=hana_shot_settings)}",
             file=sys.stderr,
         )
-    owner = owner.strip()
-    if not owner:
-        from scripts.production import staff
-        try:
-            current = staff.runtime_id()
-            if current:
-                record = staff.local_snapshot()
-                row = record.owner_of(current)
-                if row is not None:
-                    owner = row.name
-        except staff.StaffUnreadable:
-            pass
+    owner = resolve_owner(owner)
     with ExitStack() as cleanup:
         # Keep the folder after a successful launch. Hana still reads it.
         launch_folder = scratch.new(word=f"hana-shot-{port}")
@@ -2787,7 +2828,7 @@ def launch(port: int, worktree: str | None, binary: str | None, purpose: str = "
             _ = record.launch(state_path, root)
             wait_ready(Brp(port, settings=hana_shot_settings), process, log)
             if saved is not None:
-                check_saved_scene_kept(log)
+                check_saved_scene_kept(log, port)
             print(f"hana_shot: Hana pid {process.pid} ready on port {port} in {time.monotonic() - start:.1f} s (log {log})", file=sys.stderr)
             _ = cleanup.pop_all()
             return state, process
@@ -2992,23 +3033,25 @@ def shutdown(port: int, process: subprocess.Popen[bytes] | None = None, *,
 def instance(port: int, launch_first: bool, shutdown_after: bool, worktree: str | None, binary: str | None, purpose: str = "", owner: str = "", *,
     scene: Path | None = None,
     hana_shot_settings: conf.ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT,
+    capture_session: Session | Literal["no_capture"] = "no_capture",
 ) -> Generator[Brp]:
     if isinstance(hana_shot_settings, UseConfiguredValue):
         hana_shot_settings = conf.read("hana_shot")
     check_port(port, hana_shot_settings=hana_shot_settings)
-    with ExitStack() as cleanup:
+    with ExitStack() as shutdown_actions, ExitStack() as capture_cleanup:
+        if isinstance(capture_session, Session):
+            _ = capture_cleanup.callback(capture_session.close)
         process: subprocess.Popen[bytes] | None = None
         owned_folder: Path | Literal["saved_launch"] = "saved_launch"
         if launch_first:
-            state, process = launch(port, worktree, binary, purpose, owner, scene=scene, hana_shot_settings=hana_shot_settings)
+            state, process = launch(port, worktree, binary, purpose, owner, scene=scene,
+                                    hana_shot_settings=hana_shot_settings, capture_session=capture_session)
             if shutdown_after:
                 owned_folder = Path(state["scratch"])
-                _ = cleanup.callback(shutil.rmtree, owned_folder, ignore_errors=True)
-        try:
-            yield Brp(port, settings=hana_shot_settings)
-        finally:
-            if shutdown_after:
-                shutdown(port, process, owned_folder=owned_folder, hana_shot_settings=hana_shot_settings)
+                _ = shutdown_actions.callback(shutil.rmtree, owned_folder, ignore_errors=True)
+        if shutdown_after:
+            _ = shutdown_actions.callback(shutdown, port, process, owned_folder=owned_folder, hana_shot_settings=hana_shot_settings)
+        yield capture_session.brp if isinstance(capture_session, Session) else Brp(port, settings=hana_shot_settings)
 
 
 # ---------------------------------------------------------------------------
@@ -3110,37 +3153,45 @@ def with_overrides(shot: Shot, args: Arguments, *,
     return shot
 
 
+@contextmanager
+def capture_instance(args: Arguments, *, hana_shot_settings: conf.ConfigRead) -> Generator[Session]:
+    """Use one session for the launch check and capture."""
+    session = Session(Brp(args.port, settings=hana_shot_settings), args.remote, owner=args.owner)
+    with instance(args.port, args.launch, args.shutdown, args.worktree, args.binary, args.purpose, args.owner,
+                  scene=args.scene, hana_shot_settings=hana_shot_settings, capture_session=session):
+        _ = session.start_capture()
+        yield session
+
+
 def run_shots(
-    brp: Brp, shots: list[Shot], out: str | None, remote: str | None, on_result: Callable[[Result], None],
+    session: Session, shots: list[Shot], out: str | None, on_result: Callable[[Result], None],
     invocation: InProgressCaptureInvocation,
 ) -> list[Result]:
-    hana_shot_settings = brp.settings
+    hana_shot_settings = session.settings
     if shots:
         invocation.shot = shots[0]
-    with closing(Session(brp, remote)) as session:
-        _ = session.start_capture()
-        sha = git_sha(Path.cwd(), hana_shot_settings=hana_shot_settings)
-        results: list[Result] = []
-        for shot, path in zip(shots, output_paths(out, [shot.label for shot in shots], hana_shot_settings=hana_shot_settings), strict=True):
-            invocation.shot = shot
-            invocation.orientation = shot.orientation
-            started_ns = time.time_ns()
-            try:
-                result = take(session, shot, path)
-            except (Refused, Failure, CaptureTimeout) as exc:
-                reason = failure_reason(exc)
-                invocation.attempts.append(failed_attempt(shot, path, reason, started_ns, str(exc)))
-                invocation.failures.append(CaptureFailure(reason, str(exc)))
-                raise
-            window = session.last_state.size if session.last_state else (0, 0)
-            timing = timing_record(result, brp.port, sha, session.frame_ms, window, remote)
-            invocation.successful_timings.append(timing)
-            invocation.attempts.append({
-                **timing, "status": "success", "image_paths": [str(result.path)],
-            })
-            on_result(result)
-            results.append(result)
-        return results
+    sha = git_sha(Path.cwd(), hana_shot_settings=hana_shot_settings)
+    results: list[Result] = []
+    for shot, path in zip(shots, output_paths(out, [shot.label for shot in shots], hana_shot_settings=hana_shot_settings), strict=True):
+        invocation.shot = shot
+        invocation.orientation = shot.orientation
+        started_ns = time.time_ns()
+        try:
+            result = take(session, shot, path)
+        except (Refused, Failure, CaptureTimeout) as exc:
+            reason = failure_reason(exc)
+            invocation.attempts.append(failed_attempt(shot, path, reason, started_ns, str(exc)))
+            invocation.failures.append(CaptureFailure(reason, str(exc)))
+            raise
+        window = session.last_state.size if session.last_state else (0, 0)
+        timing = timing_record(result, session.brp.port, sha, session.frame_ms, window, session.remote)
+        invocation.successful_timings.append(timing)
+        invocation.attempts.append({
+            **timing, "status": "success", "image_paths": [str(result.path)],
+        })
+        on_result(result)
+        results.append(result)
+    return results
 
 
 def command_shot(args: Arguments, invocation: InProgressCaptureInvocation, *,
@@ -3167,8 +3218,8 @@ def command_shot(args: Arguments, invocation: InProgressCaptureInvocation, *,
         shots = [replace(shot, hover=HoverTarget(args.hover)) for shot in shots]
     invocation.orientation = shots[0].orientation
     invocation.shot = shots[0]
-    with instance(args.port, args.launch, args.shutdown, args.worktree, args.binary, args.purpose, args.owner, scene=args.scene, hana_shot_settings=hana_shot_settings) as brp:
-        _ = run_shots(brp, shots, args.out, args.remote, report, invocation)
+    with capture_instance(args, hana_shot_settings=hana_shot_settings) as session:
+        _ = run_shots(session, shots, args.out, report, invocation)
     return 0
 
 
@@ -3236,16 +3287,22 @@ def command_targets(args: Arguments, *,
         for tool in tool_rows(session):
             print(f"tool:{tool.kind}  {tool.definition}  id {tool.tool_id}  entity {tool.entity}")
         registered = session.registered_components
-        for path in sorted(item for item in registered if item.endswith("Shield") and "<" not in item):
-            if len(brp.query({"data": {}, "filter": {"with": [path]}})) == 1:
-                print(f"marker:{path}")
+        shields = sorted(item for item in registered if item.endswith("Shield") and "<" not in item)
+        with cancellation.deferred_stops():
+            for path in shields:
+                cancellation.check()
+                rows = cancellation.interruptible(partial(brp.query, {"data": {}, "filter": {"with": [path]}}))
+                if len(rows) == 1:
+                    print(f"marker:{path}")
         names = sorted({
             cast(str, row["components"].get(NAME))
             for row in brp.query({"data": {"components": [NAME]}})
         })
-        for name in names:
-            if "::" not in name:
-                print(f"name:{name}")
+        with cancellation.deferred_stops():
+            for name in names:
+                cancellation.check()
+                if "::" not in name:
+                    print(f"name:{name}")
     return 0
 
 
@@ -3461,11 +3518,7 @@ def views_check(args: Arguments, path: Path, invocation: InProgressCaptureInvoca
         nullcontext(args.out) if args.out is not None
         else build_folders.tool_folder("hana-shot-check")
     ) as out:
-        with (
-            instance(args.port, args.launch, args.shutdown, args.worktree, args.binary, args.purpose, args.owner, scene=args.scene, hana_shot_settings=hana_shot_settings) as brp,
-            closing(Session(brp, args.remote)) as session,
-        ):
-            _ = session.start_capture()
+        with capture_instance(args, hana_shot_settings=hana_shot_settings) as session:
             sha = git_sha(path.parent, hana_shot_settings=hana_shot_settings)
             today = datetime.now().strftime("%Y-%m-%d")
             for name, final in zip(names, output_paths(str(out), names, hana_shot_settings=hana_shot_settings), strict=True):
@@ -3479,6 +3532,10 @@ def views_check(args: Arguments, path: Path, invocation: InProgressCaptureInvoca
                     reason = failure_reason(exc)
                     invocation.attempts.append(failed_attempt(shot, final, reason, started_ns, str(exc)))
                     invocation.failures.append(CaptureFailure(reason, f"{name}: {exc}"))
+                    if isinstance(exc, MacConsoleReadFailure):
+                        if passed:
+                            write_views(path, views)
+                        raise
                     failures.append(f"FAIL {name}: {exc}")
                     print(failures[-1], file=sys.stderr)
                     continue
@@ -3506,7 +3563,7 @@ def views_check(args: Arguments, path: Path, invocation: InProgressCaptureInvoca
                     failures.append(f"FAIL {name}: {error}")
                     print(failures[-1], file=sys.stderr)
                     continue
-                timing = timing_record(result, brp.port, sha, session.frame_ms, window, args.remote)
+                timing = timing_record(result, session.brp.port, sha, session.frame_ms, window, args.remote)
                 invocation.successful_timings.append(timing)
                 invocation.attempts.append({
                     **timing, "status": "success", "image_paths": [str(result.path)],
@@ -3662,7 +3719,11 @@ def main(argv: list[str]) -> int:
         except ValueError:
             return 2
         remote = argv[3] if len(argv) == 4 else None
-        return int(not mac_lock_cleared(pid, argv[2], remote))
+        try:
+            return int(not mac_lock_cleared(pid, argv[2], remote))
+        except MacConsoleReadFailure as exc:
+            print(f"hana_shot: {exc}", file=sys.stderr)
+            return 1
     hana_shot_settings = conf.read("hana_shot")
     try:
         args = arguments(argv, hana_shot_settings=hana_shot_settings)

@@ -25,17 +25,19 @@ from types import ModuleType
 from unittest import mock
 from datetime import datetime
 from pathlib import Path
+from uuid import uuid4
 
-from typing import ClassVar, cast, override
+from typing import cast, override
 from zoneinfo import ZoneInfo
 
-from scripts.agents import detached_run_record, detached_runs
+from scripts.agents import detached_run_process, detached_run_record
 from scripts.build_hold.build_hold_test_support import write_holder
 from scripts.buildlog.test_holds import write_mac_block
 from scripts.lib import unit_runs
 from scripts.lib.test_models_registry import write_registry
+from scripts.lib.process_supervisor import ManagedProcess, launch
 from scripts.lib.socket_test_support import short_socket_directory
-from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
 
 
 from scripts.production import showrunners, staff
@@ -49,6 +51,7 @@ from scripts.production import stall_watch
 from scripts.production.session_pane import HerdrFailure, read_place, agent_status
 from scripts.hooks import context_usage
 from scripts.message import rca, sessions
+from scripts.notify import pushover
 from scripts.whoami import account, usage_store
 from scripts.whoami.agent_accounts import UsageReadOutcome
 from scripts.production.cli_fixture import invoke_cli
@@ -58,7 +61,7 @@ from scripts.production import session_staff, unit_lookup
 from scripts.lib import conf_reads
 from scripts.lib.conf_fixture import write_session_retries_fixture
 from scripts.lib.git_test_support import commit_repository, fixture_git_environment
-from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE, write_config_fixture
+from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE, copy_config_file_fixture, write_config_fixture
 
 
 SCRIPT = Path(__file__).with_name("stall_watch.py")
@@ -80,12 +83,19 @@ OUTSIDE_PROMPT = (" Bash command\n\n   Write the 212 enrolled state; confirm the
                   + "   rm -f deletes a path that resolves to\n"
                   + f"   {SAVED.replace('.claude1', '.claude')}/b1e4yc8b9.txt, which is outside the\n"
                   + "   allowed working directories.\n\n Do you want to proceed?\n ❯ 1. Yes\n   2. No\n")
+# A full-screen view scrolled up: old transcript and the new messages bar, with the dialog out of view.
+SCROLLED_VIEW = ("● The gate run is green on the tip.\n\n● — holding: waiting on the affected gate\n\n"
+                 + "                               120 new messages\n")
 DELETE_CALL = {"command": f"rm -f {SAVED}/b1e4yc8b9.txt",
                "description": "Write the 212 enrolled state; confirm the prompt names the worktree"}
 
 DELETE_REQUEST = "delete its saved tool output b1e4yc8b9.txt, which is outside its allowed folders"
-# unit-one's prompt alert key in the showrunner production, and the retire that cancels its repeats.
-PROMPT_KEY = "stall-watch:prompt:" + fixture_runtime_id("stall-unit:unit-one")
+def host_prompt_key(member: str) -> str:
+    return f"stall-watch:prompt:{member}:host:{stall_watch.machine_name()}"
+
+
+# The unit alert and its retirement use the same host key.
+PROMPT_KEY = host_prompt_key(fixture_runtime_id("stall-unit:unit-one"))
 RETIRE = {"command": "retire", "to": "user", "from": "stall-watch", "key": PROMPT_KEY}
 
 
@@ -193,13 +203,6 @@ class FixtureProcessExit:
         return self.output, ""
 
 
-@dataclass(frozen=True)
-class ListeningPeer:
-    """A fixture listener that can serve another case before its deadline."""
-    process: subprocess.Popen[bytes]
-    deadline: float
-
-
 def stop_child(child: subprocess.Popen[bytes]) -> None:
     if child.stdin is not None:
         child.stdin.close()
@@ -217,21 +220,6 @@ def setUpModule() -> None:
 
 
 class StallWatchTests(unittest.TestCase):
-    listener_root: ClassVar[Path]
-    listeners: ClassVar[list[ListeningPeer]]
-
-    @classmethod
-    @override
-    def setUpClass(cls) -> None:
-        cls.listener_root = Path(cls.enterClassContext(short_socket_directory("sw-peers-")))
-        cls.listeners = []
-        cls.addClassCleanup(cls.close_listeners)
-
-    @classmethod
-    def close_listeners(cls) -> None:
-        for listener in cls.listeners:
-            stop_child(listener.process)
-
     def __init__(self, methodName: str = "runTest") -> None:
         super().__init__(methodName)
         self.root: Path = Path()
@@ -271,6 +259,7 @@ class StallWatchTests(unittest.TestCase):
             "production": "# range: 0..\nprompt_alert_seconds=60\n",
             "rca": "# range: 0.001..\nsend_seconds=300\n",
             "staff": ("# range: 0.001..\noperation_lock_seconds=30\n# range: 0.001..\nremote_seconds=20\n"
+                      + "# range: 1..\ndelivery_receipt_days=7\n"
                       + f"producer_workspace=producers\nproducer_folder_root={self.root / 'producers'}\n"),
             "shutdown": "# range: 5e-324..\nstart_seconds=20\n# range: 5e-324..\nstay_seconds=10\n",
         }
@@ -378,45 +367,74 @@ with open(os.environ['STALL_TEST_RCA_LOG'], 'a') as log:
         self.assertEqual(self.tick(START + 61).returncode, 0)
         self.assertTrue(any(item.get("to") == "user" for item in self.sent()))
 
-    def test_migration_retries_interrupted_alert_and_preserves_cancellation(self) -> None:
+    def test_migration_retries_interrupted_move_and_preserves_cancellation(self) -> None:
         row = unit_membership("showrunner", "unit-one")
         self.state.mkdir()
         digest = hashlib.sha256(b"showrunner\0unit-one").hexdigest()
         stretch = self.state / f"{digest}.json"
         _ = stretch.write_text('{"since": 17}\n')
+        generation_marks = {
+            self.state / f"{row.id}.1.json": '{"since": 17}\n',
+            self.state / f"{row.id}.2.json": '{"since": 42}\n',
+        }
+        for path, content in generation_marks.items():
+            _ = path.write_text(content)
         source = self.state / f"{digest}.prompt.json"
         old_key = "stall-watch:prompt:showrunner:unit-one"
         prompt = stall_watch.PromptWait(session_id=unit_session("unit-one"), created=START,
             key=old_key, since=START - 90, alerted=True, tool="tool", retiring=False)
         stall_watch.save_prompt(source, prompt)
+        replace = Path.replace
+
+        def interrupt_prompt_move(path: Path, target: Path) -> Path:
+            if path == source:
+                raise OSError("interrupted")
+            return replace(path, target)
+
         with (mock.patch.multiple(stall_watch, STATE_DIR=self.state),
               mock.patch.object(subprocess, "run") as send):
-            send.side_effect = [subprocess.CompletedProcess([], 0), OSError("interrupted")]
-            with self.assertRaisesRegex(OSError, "interrupted"):
+            with (mock.patch.object(Path, "replace", interrupt_prompt_move),
+                  self.assertRaisesRegex(OSError, "interrupted")):
                 _ = stall_watch.migrate_staff_ids()
             target = self.state / f"{row.id}.prompt.json"
+            self.assertTrue(source.exists())
+            self.assertEqual(stall_watch.saved_prompt(source), prompt)
+            self.assertEqual(stall_watch.migrate_staff_ids(), 0)
             self.assertFalse(source.exists())
             self.assertEqual(stall_watch.saved_prompt(target), prompt)
-            send.reset_mock(side_effect=True)
-            self.assertEqual(stall_watch.migrate_staff_ids(), 0)
-            self.assertEqual(send.call_count, 2)
-            commands = [cast(list[str], call.args[0]) for call in send.call_args_list]
-            self.assertIn(old_key, commands[0])
-            self.assertIn(PROMPT_KEY, commands[1])
-            expected = {**prompt, "key": PROMPT_KEY}
-            self.assertEqual(stall_watch.saved_prompt(target), expected)
             before = {path: (path.read_bytes(), path.stat().st_mtime_ns) for path in self.state.iterdir()}
-            send.reset_mock()
             self.assertEqual(stall_watch.migrate_staff_ids(), 0)
             send.assert_not_called()
             self.assertEqual({path: (path.read_bytes(), path.stat().st_mtime_ns)
                               for path in self.state.iterdir()}, before)
             self.assertEqual((self.state / f"{row.id}.json").read_text(), '{"since": 17}\n')
+            self.assertEqual({path: path.read_text() for path in generation_marks}, generation_marks)
             watch = stall_watch.watched_staff_unit("showrunner", "unit-one", row)
             self.assertIsNotNone(stall_watch.end_prompt(watch))
             retire = stall_watch.end_prompt(watch)
             assert retire is not None
-            self.assertIn(PROMPT_KEY, retire.command)
+            self.assertIn(old_key, retire.command)
+
+    def test_migration_preserves_a_current_unit_alert_under_its_old_key(self) -> None:
+        row = unit_membership("showrunner", "unit-one")
+        old_key = f"stall-watch:prompt:{row.id}"
+        self.environment["USER_ZONE"] = "America/Los_Angeles"
+        self.panes["unit-one"].update(pane=EDIT_PROMPT, agent_status="blocked")
+        with mock.patch.object(stall_watch, "prompt_key", return_value=old_key):
+            for offset in (0, 60):
+                result = self.tick(START + offset)
+                self.assertEqual(result.returncode, 0, result.stderr)
+        before = self.prompt_state().read_bytes()
+        deliveries = self.sent()
+        values = self.last_alert_values()
+        self.assertEqual((values["request"], values["since"]), ("edit panes.py", "12:00 PDT"))
+        with (mock.patch.object(stall_watch, "STATE_DIR", self.state),
+              mock.patch.object(subprocess, "run") as send):
+            self.assertEqual(stall_watch.migrate_staff_ids(), 0)
+            send.assert_not_called()
+        self.assertEqual(self.prompt_state().read_bytes(), before)
+        self.assertEqual(self.sent(), deliveries)
+        self.assertEqual(self.prompt_followups()[0]["key"], old_key)
 
     def test_migration_lists_an_unmatched_file(self) -> None:
         self.state.mkdir()
@@ -428,6 +446,20 @@ with open(os.environ['STALL_TEST_RCA_LOG'], 'a') as log:
         self.assertIn(str(orphan), errors.getvalue())
         self.assertEqual(orphan.read_text(), "{}\n")
 
+    def test_migration_recognizes_a_current_showrunner_prompt_file(self) -> None:
+        row = self.showrunner_pane("builds")
+        self.state.mkdir()
+        path = self.state / f"{row.id}.prompt.json"
+        stall_watch.save_prompt(path, stall_watch.PromptWait(
+            session_id=row.current_session, created=START, key=host_prompt_key(row.id),
+            since=START, alerted=True, tool="", retiring=False))
+        before = path.read_bytes()
+        errors = io.StringIO()
+        with mock.patch.object(stall_watch, "STATE_DIR", self.state), redirect_stderr(errors):
+            self.assertEqual(stall_watch.migrate_staff_ids(), 0)
+        self.assertEqual(errors.getvalue(), "")
+        self.assertEqual(path.read_bytes(), before)
+
     def test_store_keys_survive_a_rename_and_transfer(self) -> None:
         row = unit_membership("showrunner", "unit-one")
         parent = showrunner_relationship("receiver")
@@ -438,6 +470,67 @@ with open(os.environ['STALL_TEST_RCA_LOG'], 'a') as log:
             moved = staff.move(row.id, staff.ReportsTo(parent.id))
             watch = stall_watch.watched_staff_unit("receiver", "renamed", moved)
             self.assertEqual((watch.stretch_path, watch.prompt_path, watch.prompt_key), before)
+
+    def test_legacy_unit_with_a_codex_pane_is_skipped_before_staff_row_lookup(self) -> None:
+        pane = session_staff.LabeledSession(
+            "unit-one", session_staff.ClaudeNotRunning(), herdr.HerdrPlace("agents", "w1:p3"),
+            process=session_staff.ProvedCodexPaneProcess(456, "codex"),
+            identity=session_staff.LiveSession(unit_session("unit-one")),
+        )
+        observed = session_staff.LabeledProductions({"showrunner": {pane.unit: pane}})
+        self.assertEqual(observed.checked_unit("showrunner", pane.unit), session_staff.ProvedLiveUnit(pane))
+        with (mock.patch.object(session_staff, "group_labeled_sessions", return_value=observed),
+              mock.patch.object(unit_lookup, "unit_row", wraps=unit_lookup.unit_row) as lookup):
+            result = self.tick(START)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        lookup.assert_not_called()
+        self.assertEqual(self.sent(), [])
+
+    def test_a_new_owner_starts_an_idle_stretch_without_the_old_owner_marks(self) -> None:
+        _ = copy_config_file_fixture(SCRIPT.parents[2] / "config/machines.conf", self.root / "machines.conf")
+        prefix = f"i1716-{uuid4().hex[:8]}-1"
+        parent = fixture_member("showrunner", name=f"{prefix}-showrunner")
+        row = fixture_member("unit", name=f"{prefix}-unit", parent=parent.id)
+        before = datetime.fromtimestamp(START, ZoneInfo("UTC"))
+        row = staff.publish_owner(row, row.current_session, "claude", local_machine(), started_at=before)
+        self.state.mkdir(exist_ok=True)
+        with mock.patch.object(stall_watch, "STATE_DIR", self.state):
+            watch = stall_watch.watched_staff_unit(parent.name, row.name, row)
+            stall_watch.save_stretch(watch.stretch_path, stall_watch.Stretch(
+                pane_hash="unchanged", since=START, bump_sent=True, tell_sent=True, reported_status="idle"))
+            successor = staff.publish_owner(row, staff.native_id(fixture_runtime_id(f"{prefix}-successor")),
+                                            "codex", local_machine(), started_at=before)
+            next_watch = stall_watch.watched_staff_unit(parent.name, row.name, successor)
+            stretch = stall_watch.read_stretch(next_watch.stretch_path, "unchanged", START + 30)
+            stall_watch.save_stretch(next_watch.stretch_path, stretch)
+            self.assertFalse(watch.stretch_path.exists())
+        self.assertEqual(stretch["since"], START + 30)
+        self.assertFalse(stretch["bump_sent"])
+        self.assertFalse(stretch["tell_sent"])
+
+    def test_save_stretch_continues_after_an_old_generation_file_cannot_be_removed(self) -> None:
+        blocked = self.root / "owner.1.json"
+        obsolete = self.root / "owner.2.json"
+        current = self.root / "owner.3.json"
+        blocked.touch()
+        obsolete.touch()
+        stretch = stall_watch.Stretch(pane_hash="idle", since=START, bump_sent=False, tell_sent=False, reported_status="")
+        unlink = Path.unlink
+
+        def remove(path: Path, *, missing_ok: bool = False) -> None:
+            if path == blocked:
+                raise PermissionError("fixture cannot remove the file")
+            unlink(path, missing_ok=missing_ok)
+
+        errors = io.StringIO()
+        with (mock.patch.object(Path, "glob", return_value=iter((blocked, obsolete))),
+              mock.patch.object(Path, "unlink", autospec=True, side_effect=remove), redirect_stderr(errors)):
+            stall_watch.save_stretch(current, stretch)
+        self.assertEqual(json.loads(current.read_text()), stretch)
+        self.assertTrue(blocked.exists())
+        self.assertFalse(obsolete.exists())
+        self.assertIn(str(blocked), errors.getvalue())
+        self.assertIn("fixture cannot remove the file", errors.getvalue())
 
     def configure(self, runners: dict[str, list[str]], *, stall_minutes: int = 5) -> None:
         """Give each showrunner an update timer, a production doc and staff rows for its units. Use the staff name."""
@@ -496,14 +589,7 @@ always=natedev
         check = f"CHECK=zsh /scripts/production/production_check.sh {owner.id}\n"
         _ = (directory / "conf").write_text(f"TARGET=session:{owner.id}\nPROMPT_FILE={prompt}\n{check}")
 
-    def unit_listener(self, slot: int, peer_path: Path) -> ListeningPeer:
-        reuse_slot = slot < len(self.listeners)
-        if reuse_slot:
-            previous = self.listeners[slot]
-            if wall_monotonic() < previous.deadline and previous.process.poll() is None:
-                return previous
-            stop_child(previous.process)
-            peer_path.unlink(missing_ok=True)
+    def unit_listener(self, peer_path: Path) -> ManagedProcess[bytes]:
         source = """import os, select, socket, sys, time
 path = sys.argv[1]
 deadline = float(sys.argv[2])
@@ -522,23 +608,18 @@ with socket.socket(socket.AF_UNIX) as sock:
         os.unlink(path)
 """
         deadline = wall_monotonic() + TEST_HANG_GUARD_SECS
-        child = subprocess.Popen([sys.executable, "-c", source, str(peer_path), str(deadline)],
-                                 env=self.environment, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                 stderr=subprocess.DEVNULL)
-        listener = ListeningPeer(child, deadline)
-        if reuse_slot:
-            self.listeners[slot] = listener
-        else:
-            self.listeners.append(listener)
+        child = self.enterContext(launch([sys.executable, "-c", source, str(peer_path), str(deadline)],
+                                        env=self.environment, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                        stderr=subprocess.DEVNULL))
         assert child.stdout is not None
         with child.stdout:
             self.assertEqual(child.stdout.readline(), b"listening\n")
-        return listener
+        return child
 
     def unit(self, name: str) -> tuple[int, Path]:
         socket_path = self.root / f"{unit_session(name)}.sock"
-        peer_path = self.listener_root / str(self.unit_count)
-        pid = self.unit_listener(self.unit_count, peer_path).process.pid
+        peer_path = self.root / f"peer-{self.unit_count}"
+        pid = self.unit_listener(peer_path).pid
         self.unit_count += 1
         socket_path.symlink_to(peer_path)
         pane_pid = 10_000 + len(self.panes)
@@ -667,10 +748,13 @@ runpy.run_path(str(script), run_name='__main__')
             exec(SESSION_LOOKUP_CODE, {})
             return 0
 
-        def start(command: list[str], *arguments: object, **options: object) -> subprocess.Popen[str] | FixtureProcessExit:
-            if not real_ps and command == ["ps", "-eo", "pid=,ppid=,args="]:
-                output = self.ps_file.read_text()
-                return FixtureProcessExit(command, output=output)
+        def start(command: list[str], *arguments: object,
+                  **options: object) -> subprocess.Popen[str] | ManagedProcess[str] | FixtureProcessExit:
+            if command == ["ps", "-eo", "pid=,ppid=,args="]:
+                if real_ps:
+                    self.assertIs(options["start_new_session"], True)
+                    return self.enterContext(launch(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True))
+                return FixtureProcessExit(command, output=self.ps_file.read_text())
             if command[:2] == [sys.executable, str(self.bin / "send.py")] and "STALL_TEST_SEND_BARRIER" not in environment:
                 with mock.patch.object(sys, "argv", command[1:]):
                     try:
@@ -1583,6 +1667,59 @@ runpy.run_path(str(script), run_name='__main__')
         self.assertEqual(list(self.state.glob("*.prompt.cancel.json")), [])
         self.assertEqual(len(self.prompt_notices()), 0)
 
+    def test_unconfirmed_unit_alert_keeps_its_old_key_until_retirement(self) -> None:
+        self.state.mkdir()
+        path = self.prompt_state()
+        row = unit_membership("showrunner", "unit-one")
+        old_key = f"stall-watch:prompt:{row.id}"
+        stall_watch.save_prompt(path, stall_watch.PromptWait(
+            session_id=row.current_session, created=START - 120, key=old_key, since=START - 120,
+            alerted=False, tool="", retiring=False, told=START - 60))
+        self.panes["unit-one"].update(pane=EDIT_PROMPT, agent_status="blocked")
+        result = self.tick(START)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([item["key"] for item in self.prompt_followups()], [old_key])
+        saved = stall_watch.saved_prompt(path)
+        assert saved is not None
+        self.assertEqual(saved["key"], old_key)
+        self.assertTrue(saved["alerted"])
+        self.panes["unit-one"].update(pane=PANE, agent_status="idle")
+        result = self.tick(START + 60)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.prompt_followups()[1:], [{**RETIRE, "key": old_key}])
+        self.assertFalse(path.exists())
+        self.panes["unit-one"].update(pane=EDIT_PROMPT, agent_status="blocked")
+        for offset in (120, 180):
+            result = self.tick(START + offset)
+            self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([item["key"] for item in self.prompt_followups()], [old_key, old_key, PROMPT_KEY])
+
+    def test_unit_wait_saved_before_grace_alerts_once_under_its_old_key(self) -> None:
+        _ = self.watch_settings(prompt_grace_seconds="120")
+        row = unit_membership("showrunner", "unit-one")
+        old_key = f"stall-watch:prompt:{row.id}"
+        since = START - 90
+        self.state.mkdir()
+        stall_watch.save_prompt(self.prompt_state(), stall_watch.PromptWait(
+            session_id=row.current_session, created=since, key=old_key, since=since,
+            alerted=False, tool="", retiring=False, told=since + 60))
+        self.panes["unit-one"].update(pane=EDIT_PROMPT, agent_status="blocked")
+        result = self.tick(START + 89)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.prompt_followups(), [])
+        for offset in (90, 150):
+            result = self.tick(START + offset)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual([item["key"] for item in self.prompt_followups()], [old_key])
+        case_path = self.root / "state/message/rca/261006-1.json"
+        case = cast(rca.Case, json.loads(case_path.read_text()))
+        self.assertEqual(case["alert_key"], old_key)
+        self.panes["unit-one"].update(pane=PANE, agent_status="idle")
+        result = self.tick(START + 210)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.prompt_followups()[1:], [{**RETIRE, "key": old_key}])
+        self.assertFalse(self.prompt_state().exists())
+
     def test_failed_atomic_prompt_or_cancel_replace_leaves_no_temporary_file(self) -> None:
         self.state.mkdir(exist_ok=True)
         path = self.prompt_state()
@@ -1754,8 +1891,201 @@ runpy.run_path(str(script), run_name='__main__')
         self.assertEqual([item["to"] for item in self.prompt_followups()], ["user"])
         self.assertFalse(any(item["key"].endswith(":bump") for item in self.sent()))
 
+    def test_a_prompt_in_a_scrolled_view_is_blocked_by_its_waiting_call(self) -> None:
+        """admin-console, Nov 25: its view was scrolled up, so the screen hid the dialog for 5 h."""
+        transcript = self.projects / "project" / "204f532d-a97a-59e7-a6a7-caf86af3f5ee.jsonl"
+        _ = transcript.write_text(tool_call("Bash", DELETE_CALL, START - 3 * 3600))
+        self.panes["unit-one"].update(agent_status="done", pane=SCROLLED_VIEW)
+        self.tell_prompt_owner(START)
+        result = self.tick(START)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("inspected showrunner/unit-one: permission prompt", result.stdout)
+        self.assertEqual([item["to"] for item in self.prompt_followups()], ["user"])
+
+    def test_a_helper_call_in_an_idle_session_is_not_a_prompt(self) -> None:
+        """A helper in the background runs its tools while the session is idle."""
+        transcript = self.projects / "project" / "204f532d-a97a-59e7-a6a7-caf86af3f5ee.jsonl"
+        _ = transcript.write_text(tool_call("Agent", {"prompt": "read"}, START - 600) + tool_result())
+        helpers = self.projects / "project" / "204f532d-a97a-59e7-a6a7-caf86af3f5ee" / "subagents"
+        helpers.mkdir(parents=True)
+        _ = (helpers / "agent-one.jsonl").write_text(tool_call("Bash", DELETE_CALL, START - 300, "toolu_2"))
+        self.panes["unit-one"].update(agent_status="done", pane=SCROLLED_VIEW)
+        result = self.tick(START)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("permission prompt", result.stdout)
+        self.assertEqual(self.prompt_followups(), [])
+
     def prompt_state(self) -> Path:
         return self.watches["unit-one"].prompt_path
+
+    def showrunner_pane(self, name: str, *, parent: str = "") -> staff.StaffRow:
+        """Use the existing pane fixture with a showrunner staff row."""
+        self.states["unit-one"] = "run-finished"
+        _ = self.unit(name)
+        return fixture_member("showrunner", name=name, runtime_id=unit_session(name),
+                              parent=showrunner_relationship(parent).id if parent else staff.StaffRoot())
+
+    def check_showrunner_prompt(self, row: staff.StaffRow, *, parent_address: str = "") -> None:
+        _ = self.watch_settings(prompt_grace_seconds="120")
+        self.panes[row.name].update(agent_status="idle", pane=EDIT_PROMPT)
+        for offset in (0, 59, 60, 179, 180, 240):
+            with self.subTest(seconds=offset):
+                result = self.tick(START + offset)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(f"inspected showrunner {row.name}: permission prompt", result.stdout)
+                notices = self.prompt_notices()
+                self.assertEqual([item["to"] for item in notices],
+                                 [parent_address] if parent_address and offset >= 60 else [])
+                self.assertEqual([item["to"] for item in self.prompt_followups()],
+                                 ["user"] if offset >= 180 else [])
+        if parent_address:
+            self.assertIn(f"Showrunner {row.name} waits at a permission prompt", self.prompt_notices()[0]["text"])
+        self.assertEqual(self.last_alert_values()["unit"], row.name)
+        self.assertEqual(self.prompt_followups()[0]["key"], host_prompt_key(row.id))
+        case = cast(dict[str, object], json.loads((self.root / "state/message/rca/261006-1.json").read_text()))
+        self.assertEqual((case["session"], case["kind"], case["alert_key"]),
+                         (row.name, "prompt", host_prompt_key(row.id)))
+
+    def test_child_showrunner_prompt_tells_parent_and_alerts_user_after_grace(self) -> None:
+        row = self.showrunner_pane("builds", parent="showrunner")
+        parent = showrunner_relationship("showrunner")
+        self.check_showrunner_prompt(row, parent_address=f"session:{parent.current_session}")
+
+    def test_top_level_showrunner_prompt_alerts_user_after_grace(self) -> None:
+        row = self.showrunner_pane("builds")
+        self.check_showrunner_prompt(row)
+
+    def test_cleared_showrunner_prompt_retires_its_key(self) -> None:
+        row = self.showrunner_pane("builds")
+        self.panes[row.name]["pane"] = EDIT_PROMPT
+        for offset in (0, 60):
+            result = self.tick(START + offset)
+            self.assertEqual(result.returncode, 0, result.stderr)
+        key = host_prompt_key(row.id)
+        path = self.state / f"{row.id}.prompt.json"
+        self.assertEqual([item["key"] for item in self.prompt_followups()], [key])
+        self.assertTrue(path.exists())
+        self.panes[row.name]["pane"] = PANE
+        result = self.tick(START + 120)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.prompt_followups()[1:], [{**RETIRE, "key": key}])
+        self.assertFalse(path.exists())
+
+    def test_scrolled_showrunner_pane_keeps_its_alert_while_its_call_waits(self) -> None:
+        row = self.showrunner_pane("builds")
+        transcript = self.projects / "project" / f"{row.current_session}.jsonl"
+        call = tool_call("Bash", {"command": "pwd"}, START - 120)
+        _ = transcript.write_text(call)
+        self.panes[row.name]["pane"] = OUTSIDE_PROMPT
+        result = self.tick(START)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        key = host_prompt_key(row.id)
+        self.assertEqual([item["key"] for item in self.prompt_followups()], [key])
+        self.panes[row.name].update(pane=SCROLLED_VIEW, agent_status="done")
+        result = self.tick(START + 60)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f"inspected showrunner {row.name}: permission prompt", result.stdout)
+        self.assertEqual([item["key"] for item in self.prompt_followups()], [key])
+        _ = transcript.write_text(call + tool_result())
+        result = self.tick(START + 120)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.prompt_followups()[1:], [{**RETIRE, "key": key}])
+
+    def test_wrapped_showrunner_prompt_alerts_and_retires_when_it_clears(self) -> None:
+        row = self.showrunner_pane("builds")
+        _ = staff.set_doc(row.id, staff.WrappedDoc(local_machine(), self.root / "builds-wrapped.md"))
+        self.panes[row.name]["pane"] = EDIT_PROMPT
+        for offset in (0, 60):
+            result = self.tick(START + offset)
+            self.assertEqual(result.returncode, 0, result.stderr)
+        key = host_prompt_key(row.id)
+        self.assertEqual([item["key"] for item in self.prompt_followups()], [key])
+        self.panes[row.name]["pane"] = PANE
+        result = self.tick(START + 120)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.prompt_followups()[1:], [{**RETIRE, "key": key}])
+        self.assertFalse((self.state / f"{row.id}.prompt.json").exists())
+
+    def test_showrunner_retirement_write_error_does_not_skip_unit_discovery(self) -> None:
+        row = fixture_member("showrunner", name="builds")
+        self.state.mkdir()
+        path = self.state / f"{row.id}.prompt.json"
+        stall_watch.save_prompt(path, stall_watch.PromptWait(
+            session_id=row.current_session, created=START - 60, key=host_prompt_key(row.id),
+            since=START - 60, alerted=True, tool="", retiring=False))
+        before = path.read_bytes()
+        save_prompt = stall_watch.save_prompt
+
+        def fail_showrunner_save(target: Path, prompt: stall_watch.PromptWait) -> None:
+            if target == path:
+                raise PermissionError("fixture cannot write the retirement")
+            save_prompt(target, prompt)
+
+        with mock.patch.object(stall_watch, "save_prompt", fail_showrunner_save):
+            result = self.tick(START)
+        self.assertIn("showrunner builds: retire prompt: fixture cannot write the retirement", result.stderr)
+        self.assertIn("inspected showrunner/unit-one: fresh", result.stdout)
+        self.assertEqual(path.read_bytes(), before)
+
+    def test_unit_and_showrunner_with_same_name_and_command_open_separate_cases(self) -> None:
+        showrunner = self.showrunner_pane("builds")
+        unit = unit_membership("showrunner", "unit-one")
+        _ = staff.rename(unit.id, showrunner.name)
+        self.states["unit-one"] = "running"
+        command = "cat note.txt"
+        for name in ("unit-one", showrunner.name):
+            self.panes[name]["pane"] = BASH_PROMPT
+            transcript = self.projects / "project" / f"{unit_session(name)}.jsonl"
+            _ = transcript.write_text(tool_call("Bash", {"command": command}, START - 60))
+        result = self.tick(START)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        cases = [cast(dict[str, object], json.loads(path.read_text()))
+                 for path in (self.root / "state/message/rca").glob("*.json")]
+        self.assertCountEqual([(case["session"], case["commands"], case["alert_key"], case.get("showrunner_id"))
+                               for case in cases],
+                              [("builds", [command], host_prompt_key(unit.id), None),
+                               ("builds", [command], host_prompt_key(showrunner.id), showrunner.id)])
+
+    def test_delayed_retirement_on_one_host_preserves_the_other_hosts_alerts(self) -> None:
+        row = self.showrunner_pane("builds")
+        self.states["unit-one"] = "running"
+        for name in ("unit-one", row.name):
+            self.panes[name]["pane"] = EDIT_PROMPT
+        for host, offset in (("host-a", 0), ("host-b", 120)):
+            with (mock.patch.object(self, "state", self.root / host),
+                  mock.patch.object(stall_watch, "machine_name", return_value=host)):
+                for seconds in (offset, offset + 60):
+                    result = self.tick(START + seconds)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(self.prompt_followups()), 4)
+        host_b_tags = {pushover.push_tag(item["key"]) for item in self.prompt_followups()[2:]}
+        self.assertEqual(len(host_b_tags), 2)
+        for name in ("unit-one", row.name):
+            self.panes[name]["pane"] = PANE
+        with (mock.patch.object(self, "state", self.root / "host-a"),
+              mock.patch.object(stall_watch, "machine_name", return_value="host-a")):
+            result = self.tick(START + 240)
+            self.assertEqual(result.returncode, 0, result.stderr)
+        active_tags: set[str] = set()
+        for item in self.prompt_followups():
+            tag = pushover.push_tag(item["key"])
+            if item.get("command") == "retire":
+                active_tags.discard(tag)
+            else:
+                active_tags.add(tag)
+        self.assertEqual(len(self.prompt_followups()), 6)
+        self.assertEqual(active_tags, host_b_tags)
+
+    def test_idle_showrunner_without_prompt_gets_no_alert_or_bump(self) -> None:
+        row = self.showrunner_pane("builds")
+        for offset in (0, 600):
+            with self.subTest(seconds=offset):
+                result = self.tick(START + offset)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(f"inspected showrunner {row.name}: no permission prompt", result.stdout)
+        self.assertEqual(self.sent(), [])
+        self.assertFalse((self.state / f"{row.id}.json").exists())
+        self.assertFalse((self.state / f"{row.id}.prompt.json").exists())
 
     def alerted_at_a_prompt(self) -> None:
         """A zero-grace fixture tells the owner and alerts at the same threshold."""
@@ -1797,6 +2127,25 @@ runpy.run_path(str(script), run_name='__main__')
         self.assertEqual(self.prompt_followups()[1:], [RETIRE])
         self.assertFalse(self.prompt_state().exists())
         self.assertEqual(len(self.prompt_notices()), 1)
+
+    def test_a_stopped_owner_without_a_pane_retires_its_saved_prompt_alert(self) -> None:
+        _ = copy_config_file_fixture(SCRIPT.parents[2] / "config/machines.conf", self.root / "machines.conf")
+        prefix = f"i1716-{uuid4().hex[:8]}-1"
+        parent = fixture_member("showrunner", name=f"{prefix}-showrunner")
+        row = fixture_member("unit", name=f"{prefix}-unit", parent=parent.id)
+        started = datetime.fromtimestamp(START - 180, ZoneInfo("UTC"))
+        row = staff.publish_owner(row, row.current_session, "claude", local_machine(), started_at=started)
+        _ = staff.set_hold(row.id, staff.Exited(started.isoformat(), prefix, "fixture stop"))
+        self.state.mkdir(exist_ok=True)
+        with mock.patch.object(stall_watch, "STATE_DIR", self.state):
+            watch = stall_watch.watched_staff_unit(parent.name, row.name, row)
+        stall_watch.save_prompt(watch.prompt_path, stall_watch.PromptWait(
+            session_id=row.current_session, created=START - 150, key=watch.prompt_key,
+            since=START - 150, alerted=True, tool="tool", retiring=False))
+        result = self.tick(START)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.prompt_followups(), [{**RETIRE, "key": watch.prompt_key}])
+        self.assertFalse(watch.prompt_path.exists())
 
     def test_a_prompt_that_never_alerted_sends_no_retire(self) -> None:
         self.panes["unit-one"]["agent_status"] = "blocked"
@@ -2231,6 +2580,15 @@ runpy.run_path(str(script), run_name='__main__')
         self.assertEqual(self.sent(), [])
         self.assertEqual(self.tick(START + 601).returncode, 0)
         self.assertEqual({item["key"].rsplit(":", 1)[-1] for item in self.sent()}, {"bump", "tell"})
+
+    def test_a_unit_with_a_pause_record_gets_no_bump_and_no_tell(self) -> None:
+        row = next(row for row in staff.find(kind="unit") if row.current_session == unit_session("unit-one"))
+        _ = staff.pause(str(row.id), "fixture pause")
+        self.assertEqual(self.tick(START).returncode, 0)
+        result = self.tick(START + 3600)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("inspected showrunner/unit-one: paused", result.stdout)
+        self.assertEqual(self.sent(), [])
 
     def test_a_paused_turn_end_in_the_transcript_also_prevents_bumps(self) -> None:
         self.compacted(self.said({"type": "text", "text": "holding: paused until the showrunner says resume"}))
@@ -2880,25 +3238,32 @@ runpy.run_path(str(script), run_name='__main__')
     def test_running_shell_or_worker_launcher_prevents_a_bump(self) -> None:
         director = next(row for row in staff.find(kind="unit")
                         if row.current_session == unit_session("unit-one"))
-        pane_worker = fixture_member("worker", name="test", parent=director.id)
-        live_records: dict[tuple[Path, str], list[detached_run_record.RunRecord]] = {}
+        supervisors: dict[int, list[str] | detached_run_process.ProcessArgumentsUnavailable] = {}
 
-        def read_live_runs(runs: Path, worker: str) -> list[detached_run_record.RunRecord]:
-            return live_records.get((runs, worker), [])
+        def process_args(pid: int) -> list[str] | detached_run_process.ProcessArgumentsUnavailable | detached_run_process.ProcessAbsent:
+            return supervisors.get(pid, detached_run_process.ProcessAbsent())
 
         cases = (
+            ("director run by name", "", herdr.AgentStatus.IDLE, "director name", False, "running"),
+            ("director run by ID", "", herdr.AgentStatus.IDLE, "director ID", False, "running"),
+            ("director name with another ID", "", herdr.AgentStatus.IDLE, "director other ID", False, "running"),
+            ("director run through a symlink", "", herdr.AgentStatus.IDLE, "director symlink", False, "running"),
+            ("unreadable supervisor arguments", "", herdr.AgentStatus.IDLE, "director unreadable", False, "running"),
             ("shell", "bash", herdr.AgentStatus.IDLE, "", False, "running"),
             ("launcher", "bash scripts/agents/agent_bg.sh", herdr.AgentStatus.IDLE, "", False, "running"),
             ("busy pane", "", herdr.AgentStatus.WORKING, "", False, "running"),
             ("idle pane", "", herdr.AgentStatus.IDLE, "", False, "idle bump requested"),
             ("live detached run", "", herdr.AgentStatus.IDLE, "running", False, "running"),
             ("finished detached run", "", herdr.AgentStatus.IDLE, "finished", False, "idle bump requested"),
+            ("malformed record beside a live run", "", herdr.AgentStatus.IDLE, "malformed", False, "idle bump requested"),
             ("live detached run outside the run roots", "", herdr.AgentStatus.IDLE, "running", True, "running"),
         )
-        for label, command, status, detached_status, outside_roots, decision in cases:
-            with (self.subTest(case=label),
-                  mock.patch.object(detached_runs, "live_runs", side_effect=read_live_runs)):
-                live_records.clear()
+        for pid, (label, command, status, detached_status, outside_roots, decision) in enumerate(cases, start=900001):
+            with (self.subTest(case=label), ExitStack() as cleanup,
+                  mock.patch.object(detached_run_process, "process_args", side_effect=process_args)):
+                supervisors.clear()
+                director_run = detached_status.startswith("director ")
+                pane_worker = None if director_run else fixture_member("worker", name="test", parent=director.id)
                 self.state.mkdir(exist_ok=True)
                 for path in self.state.glob("*.json"):
                     path.unlink()
@@ -2908,6 +3273,11 @@ runpy.run_path(str(script), run_name='__main__')
                 self.assertEqual(initial.returncode, 0, initial.stderr)
                 self.assertIn("inspected showrunner/unit-one: fresh", initial.stdout)
                 held_folder = self.root / "held" / "unit-one"
+                if detached_status == "director symlink":
+                    real_folder = held_folder.rename(self.root / "held-real")
+                    _ = cleanup.callback(real_folder.rename, held_folder)
+                    held_folder.symlink_to(real_folder, target_is_directory=True)
+                    _ = cleanup.callback(held_folder.unlink)
                 if outside_roots:
                     outside_folder = self.root / "outside" / "unit-one"
                     outside_folder.parent.mkdir()
@@ -2916,26 +3286,46 @@ runpy.run_path(str(script), run_name='__main__')
                     self.unheld_runs.add("unit-one")
                     _ = staff.set_run(director.id, staff.OpenRun(held_folder))
                 detached_folder = held_folder / "detached_runs"
+                malformed = detached_folder / "zz-malformed.json"
                 if detached_status:
                     detached_folder.mkdir(parents=True, exist_ok=True)
+                    owner = pane_worker or director
+                    run_id = "worker-test"
+                    owner_id = staff.StaffId("") if detached_status == "director name" else owner.id
+                    if detached_status == "director other ID":
+                        owner_id = staff.StaffId(fixture_runtime_id("other detached owner"))
+                        run_id = f"{run_id}@{owner_id}"
                     record: detached_run_record.RunRecord = {
-                        "run_id": "worker-test", "status": "running" if detached_status == "running" else "finished",
-                        "session_dir": str(detached_folder.parent), "worker": pane_worker.name,
-                        "staff_id": pane_worker.id, "label": "worker tests", "command": ["test"],
-                        "log": str(detached_folder / "worker-test.log"), "started_at": START,
-                        "pid": 900001, "director_dir": str(self.root), "done_message_file": "",
+                        "run_id": run_id, "status": "finished" if detached_status == "finished" else "running",
+                        "session_dir": str(detached_folder.parent),
+                        "worker": "old-director-name" if detached_status == "director ID" else owner.name,
+                        "staff_id": owner_id,
+                        "label": "worker tests", "command": ["test"],
+                        "log": str(detached_folder / f"{run_id}.log"), "started_at": START,
+                        "pid": pid, "director_dir": str(self.root), "done_message_file": "",
                     }
-                    _ = (detached_folder / "worker-test.json").write_text(json.dumps(record))
-                    live_records[(detached_folder, pane_worker.name)] = [record] if detached_status == "running" else []
+                    path = detached_folder / f"{run_id}.json"
+                    _ = path.write_text(json.dumps(record))
+                    if record["status"] == "running":
+                        supervisors[pid] = (detached_run_process.ProcessArgumentsUnavailable()
+                                            if detached_status == "director unreadable"
+                                            else ["detached_runs.py", "supervise", str(path.resolve())])
+                    if detached_status == "malformed":
+                        _ = malformed.write_text("{")
                 if command:
                     worker = subprocess.Popen(["sleep", str(TEST_HANG_GUARD_SECS)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                     self.children.append(worker)
                     claude_pid = self.unit_one_pid
                     self.process_rows.append(f"{worker.pid} {claude_pid} {command} running")
-                observed: dict[staff.StaffId, list[worker_panes.WorkerPane]] = {
-                    director.id: [worker_panes.OpenWorker(pane_worker, "w2:p1", "worker-terminal", status)]}
+                observed: dict[staff.StaffId, list[worker_panes.WorkerPane]] = {}
+                if pane_worker is not None:
+                    observed[director.id] = [worker_panes.OpenWorker(pane_worker, "w2:p1", "worker-terminal", status)]
                 with mock.patch.object(worker_panes, "observe_parents", return_value=observed):
                     result = self.tick(START + 300)
+                if detached_status == "malformed":
+                    malformed.unlink()
+                    self.assertIn(f"stall-watch: detached runs: {director.name}: {malformed}: worker state unreadable",
+                                  result.stderr)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertIn(f"inspected showrunner/unit-one: {decision}", result.stdout)
                 if command:
@@ -2944,7 +3334,7 @@ runpy.run_path(str(script), run_name='__main__')
                     self.assertEqual(self.sent(), [])
                     saved = cast(stall_watch.Stretch, json.loads(self.watches["unit-one"].stretch_path.read_text()))
                     self.assertEqual(saved["since"], START + 300)
-                    live_records.clear()
+                    supervisors.clear()
                     with mock.patch.object(worker_panes, "observe_parents", return_value={}):
                         fresh = self.tick(START + 301)
                     self.assertEqual(fresh.returncode, 0, fresh.stderr)
@@ -3035,6 +3425,19 @@ runpy.run_path(str(script), run_name='__main__')
         self.process_rows.append(f"999999 {claude_pid} bash scripts/agents/agent_bg.sh <defunct>")
         _ = self.tick(START + 300)
         self.assertEqual(len(self.sent()), 2)
+
+    def test_process_descendants_stop_at_a_repeated_pid(self) -> None:
+        director = self.unit_one_pid
+        worker = stall_watch.Process(director + 1, director, "bash running")
+        for cycle in (
+            stall_watch.Process(director, director, "claude"),
+            stall_watch.Process(director, worker.pid, "claude"),
+        ):
+            with self.subTest(parent=cycle.parent):
+                # Bound this in-memory scan even when a regression repeats the cycle.
+                guard = LauncherHangGuard("stall-watch process scan", wall_monotonic() - TEST_HANG_GUARD_SECS + 2)
+                with guard.protect():
+                    self.assertEqual(stall_watch.descendants(director, [cycle, worker]), [worker])
 
     def test_subagent_activity_counts_without_a_parent_transcript(self) -> None:
         _ = self.tick(START)
@@ -3188,7 +3591,7 @@ runpy.run_path(str(script), run_name='__main__')
         original = stall_watch.tick
         for fault in ("timeout", "exit"):
             with self.subTest(fault=fault):
-                executable(self.bin / "ps", "#!/usr/bin/env python3\nimport signal\nsignal.pause()\n"
+                executable(self.bin / "ps", f"#!/usr/bin/env python3\nimport time\ntime.sleep({TEST_HANG_GUARD_SECS})\n"
                            if fault == "timeout" else "#!/bin/sh\nexit 7\n")
                 began = time.monotonic()
                 deadline = began + 1.5
@@ -3235,13 +3638,15 @@ runpy.run_path(str(script), run_name='__main__')
         _ = state.write_text("saved retire state\n")
         _ = self.watch_settings(sender_batch_seconds="0.4", sender_cleanup_seconds="0.4")
         errors = io.StringIO()
-        processes: list[subprocess.Popen[str]] = []
-        original = subprocess.Popen
+        command = [sys.executable, str(script), str(pid_file), str(lifeline)]
+        processes: list[ManagedProcess[str]] = []
+        real_start = cast(Callable[..., subprocess.Popen[str]], subprocess.Popen)
 
-        def start(command: list[str], **keywords: object) -> subprocess.Popen[str]:
-            # Keep the actual process group and inherited pipes; only record the owned pid.
-            child = original(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                             text=True, start_new_session=bool(keywords["start_new_session"]))
+        def start(argv: list[str], *arguments: object, **options: object) -> subprocess.Popen[str] | ManagedProcess[str]:
+            if argv != command:
+                return real_start(argv, *arguments, **options)
+            self.assertIs(options["start_new_session"], True)
+            child = self.enterContext(launch(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True))
             processes.append(child)
             self.addCleanup(child.wait, timeout=TEST_HANG_GUARD_SECS)
             return child
@@ -3254,8 +3659,7 @@ runpy.run_path(str(script), run_name='__main__')
             with (mock.patch.dict(os.environ, self.environment), redirect_stderr(errors),
                   mock.patch.object(subprocess, "Popen", side_effect=start),
                   mock.patch.object(stall_watch, "retry_cases")):
-                stall_watch.send_all([stall_watch.Delivery(state, "retire",
-                    [sys.executable, str(script), str(pid_file), str(lifeline)])], START, deadline=deadline)
+                stall_watch.send_all([stall_watch.Delivery(state, "retire", command)], START, deadline=deadline)
             self.assertLessEqual(time.monotonic(), deadline)
             self.assertEqual(errors.getvalue(), "stall-watch: retire: send timeout\n")
             self.assertEqual(state.read_text(), "saved retire state\n")
@@ -3400,7 +3804,7 @@ runpy.run_path(str(script), run_name='__main__')
         self.assertEqual(self.sent(), [])
 
     def test_a_failed_session_scan_ends_the_tick_and_the_next_tick_scans_again(self) -> None:
-        with (mock.patch.object(unit_lookup, "every_labeled_session", side_effect=OSError("fixture scan failed")) as scans,
+        with (mock.patch.object(unit_lookup, "observed_session_labels", side_effect=OSError("fixture scan failed")) as scans,
               mock.patch.object(showrunners, "registered_showrunners") as discovery):
             first = self.tick(START)
             second = self.tick(START + 60)

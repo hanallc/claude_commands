@@ -28,13 +28,13 @@ OWNER_CLOSE_OBSERVE_SECONDS = 1
 OWNER_PARENT = '''
 import os
 import socket
-import subprocess
 import sys
 from pathlib import Path
 from unittest.mock import patch
+from scripts.lib.process_supervisor import ManagedProcess
 from scripts.production.staff_test_support import SharedStaffOwner
 
-wait_for_owner = subprocess.Popen.wait
+wait_for_owner = ManagedProcess.wait
 
 def report_close(process, *args, **kwargs):
     if kwargs.get("timeout") is not None:
@@ -60,7 +60,7 @@ try:
     print(port, owner.pid, keeper_pid, flush=True)
     sys.stdin.readline()
 finally:
-    with patch.object(subprocess.Popen, "wait", report_close):
+    with patch.object(ManagedProcess, "wait", report_close):
         owner.close()
 if keeper_control is not None:
     with keeper_control:

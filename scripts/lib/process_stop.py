@@ -207,10 +207,30 @@ def _gate_controllers(slice_name: str) -> Path:
     return Path(_user_runtime_directory(), "claude-gate-controllers", slice_name)
 
 
+def _remove_gate_controller_link_if_gone(path: Path) -> bool:
+    """Remove the registry link if its target folder is gone and no marker protects it."""
+    try:
+        folder = (path.parent / os.readlink(path)).parent
+        try:
+            _ = os.stat(folder)
+        except (FileNotFoundError, NotADirectoryError):
+            if path.with_suffix(".unconfirmed").is_file():
+                return False
+            path.unlink(missing_ok=True)
+        else:
+            return False
+    except OSError:
+        return False
+    with suppress(OSError, ValueError):
+        print(f"{path}: removed gate controller link because {folder} is gone", file=sys.stderr, flush=True)
+    return True
+
+
 def _gate_controller_records(slice_name: str) -> list[Path]:
     with suppress(FileNotFoundError):
         return [path for path in _gate_controllers(slice_name).iterdir()
-                if path.suffix == ".controller" and not path.with_suffix(".unconfirmed").is_file()]
+                if path.suffix == ".controller" and not path.with_suffix(".unconfirmed").is_file()
+                and not _remove_gate_controller_link_if_gone(path)]
     return []
 
 
@@ -378,9 +398,14 @@ class GateController:
                     controller._stop_locked()
             return status
 
-    def stop(self) -> None:
-        """Stop the recorded invocation while submissions are excluded."""
-        with file_lock.exclusive(gate_controller_lock(self.folder), wait=False) as access:
+    def stop(self, *, wait_for_submission: bool = False) -> None:
+        """Stop the recorded invocation while submissions are excluded.
+
+        With `wait_for_submission`, a submission that is stopping its own unit holds the lock for up to
+        the controller stop limit; the call waits for that stop instead of reporting busy.
+        """
+        timeout = self.timeout if wait_for_submission else 0.0
+        with file_lock.exclusive_within(gate_controller_lock(self.folder), timeout) as access:
             if access is file_lock.LockResult.BUSY:
                 raise GateControllerBusy(f"{self.unit}: the controller submission is busy")
             if self.record.is_file():
@@ -463,8 +488,14 @@ def stop_gate_controllers(run_slice: RunSliceIdentity) -> None:
     failures: list[str] = []
     for path in _gate_controller_records(run_slice["unit"]):
         try:
-            controller = GateController.read(path)
-            controller.stop()
+            try:
+                controller = GateController.read(path)
+            except FileNotFoundError:
+                # The holder removes the registry link before the record.
+                if _remove_gate_controller_link_if_gone(path) or not path.is_symlink():
+                    continue
+                raise
+            controller.stop(wait_for_submission=True)
         except GateControllerCleanupUnconfirmed as error:
             print(str(error), file=sys.stderr, flush=True)
             atomic_file.write_text_atomic(path.with_suffix(".unconfirmed"), str(error) + "\n", new_file_mode=0o600)
@@ -741,6 +772,24 @@ def stop_slice(run_slice: RunSliceIdentity, grace: float, kill_grace: float) -> 
     stop_gate_controllers(run_slice)
 
 
+def _controller_stop_seconds(run_slice: RunSliceIdentity) -> float:
+    """The longest stop limit of the slice's registered AWS gate controllers, or zero."""
+    limits = [0.0]
+    for path in _gate_controller_records(run_slice["unit"]):
+        with suppress(OSError, ValueError, RecursionError):
+            limits.append(GateController.read(path).timeout)
+    return max(limits)
+
+
+def _term_grace(run_slice: RunSliceIdentity, grace: float) -> float:
+    """A slice process that stops an AWS gate controller after TERM gets that controller's stop limit."""
+    controller_seconds = _controller_stop_seconds(run_slice)
+    if controller_seconds:
+        print(f"{run_slice['unit']}: waiting up to {grace + controller_seconds:.0f} s for the AWS gate "
+              + "controller stop before KILL", file=sys.stderr, flush=True)
+    return grace + controller_seconds
+
+
 def _stop_slice_processes(run_slice: RunSliceIdentity, grace: float, kill_grace: float) -> None:
     if not supported():
         raise SliceStopFailed("this system does not support pidfd stop")
@@ -748,7 +797,7 @@ def _stop_slice_processes(run_slice: RunSliceIdentity, grace: float, kill_grace:
         if _slice_is_empty(run_slice, events):
             return
         _term_slice(directory, run_slice)
-        if _slice_ends_on(run_slice, events, time.monotonic() + grace):
+        if _slice_ends_on(run_slice, events, time.monotonic() + _term_grace(run_slice, grace)):
             return
         try:
             descriptor = os.open("cgroup.kill", os.O_WRONLY | os.O_NOFOLLOW, dir_fd=directory)

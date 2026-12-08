@@ -1,6 +1,8 @@
 """Private workspace seeds and real process trees for verify cancellation tests."""
 from __future__ import annotations
 
+from scripts.lib.process_supervisor import ManagedProcess, launch as launch_process
+
 from scripts.lib.helper_tree_test_support import verify_test_environment
 from scripts.build_queue.admission_test_support import (
     AdmissionFixture, caller_admission, caller_provider_controls, private_provider_evidence,
@@ -150,6 +152,8 @@ class VerifyTreeCancelFixture(VerifyTokenOwnershipFixture):
         self.workspace = self.root / "workspace"
         self.workspace.mkdir()
         metadata = write_workspace(self.workspace)
+        with (self.root / "build_targets.conf").open("a") as settings:
+            _ = settings.write("lanes.natedev.workspace=99\n")
         self.control = self.root / "control"
         self.control.mkdir()
         self.board = self.root / "board"
@@ -201,7 +205,7 @@ class VerifyTreeCancelFixture(VerifyTokenOwnershipFixture):
         self.admission.server.host_probe = provider
         _ = caller_provider_controls(self, self.admission)
 
-    def release_lint_rewrites(self, process: subprocess.Popen[str]) -> None:
+    def release_lint_rewrites(self, process: ManagedProcess[str]) -> None:
         # Formatting runs before clippy fix, then runs again without rewriting.
         for stage in ("mend", "fmt", "fix"):
             self.wait_for_running(self.control / (stage + ".rewritten"), process)
@@ -221,13 +225,13 @@ class VerifyTreeCancelFixture(VerifyTokenOwnershipFixture):
         _ = path.write_text("#!/bin/sh\n" + code)
         path.chmod(0o755)
 
-    def start_verify(self, command: str, **extra: str) -> subprocess.Popen[str]:
+    def start_verify(self, command: str, **extra: str) -> ManagedProcess[str]:
         return self._start_verify(command, False, extra)
 
-    def start_supervised_verify(self, command: str, **extra: str) -> subprocess.Popen[str]:
+    def start_supervised_verify(self, command: str, **extra: str) -> ManagedProcess[str]:
         return self._start_verify(command, True, extra)
 
-    def _start_verify(self, command: str, supervised: bool, extra: dict[str, str]) -> subprocess.Popen[str]:
+    def _start_verify(self, command: str, supervised: bool, extra: dict[str, str]) -> ManagedProcess[str]:
         arguments = ["bash", str(VERIFY), command, "sample"]
         if supervised:
             record_path = self.control / "lint-run.json"
@@ -256,16 +260,15 @@ with (patch.object(detached_runs, "deliver", return_value="private fixture"),
     raise SystemExit(detached_runs.main(["supervise", sys.argv[1]]))
 """
             arguments = [str(Path(__file__).resolve().parents[2] / "scripts/lib/py"), "-c", supervisor, str(record_path)]
-        process = subprocess.Popen(arguments,
+        process = self.enterContext(launch_process(arguments,
                                    cwd=self.workspace, env={**self.environment, **extra},
-                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                                   start_new_session=True)
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True))
         self.started_groups.add(process.pid)
         self.addCleanup(self.finish_process, process)
         return process
 
     @override
-    def wait_for_running(self, path: Path, process: subprocess.Popen[str] | subprocess.Popen[bytes]) -> None:
+    def wait_for_running(self, path: Path, process: ManagedProcess[str] | ManagedProcess[bytes]) -> None:
         try:
             super().wait_for_running(path, process)
         except (AssertionError, TimeoutError):
@@ -274,7 +277,7 @@ with (patch.object(detached_runs, "deliver", return_value="private fixture"),
                 self.fail(f"verify exited before {path.name}: {output!r} {errors!r}")
             raise
 
-    def finish_process(self, process: subprocess.Popen[str]) -> None:
+    def finish_process(self, process: ManagedProcess[str]) -> None:
         if process.poll() is None:
             self.end_group(process.pid)
         _ = process.communicate(timeout=TEST_HANG_GUARD_SECS)
@@ -313,7 +316,7 @@ with (patch.object(detached_runs, "deliver", return_value="private fixture"),
             self.assertEqual(list((self.board / "verify_cache").glob(suffix)), [],
                              "cancelled run recorded a cache verdict")
 
-    def assert_cancelled(self, process: subprocess.Popen[str], command: str) -> re.Match[str]:
+    def assert_cancelled(self, process: ManagedProcess[str], command: str) -> re.Match[str]:
         output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
         self.assertEqual(process.returncode, 77, output + errors)
         matches = cancellation_lines(output + errors, command)
@@ -334,11 +337,13 @@ with (patch.object(detached_runs, "deliver", return_value="private fixture"),
         self.write_tool(runner, MAC_RUNNER)
         self.write_tool(self.root / "stubs/ssh", 'print("free_gib=1000\\nhost=test-mac\\nrc=0")\n')
         settings = self.root / "mac-settings.conf"
-        _ = write_config_fixture(settings, f"offload=on\nlinux_only.{self.workspace.name}=\n", template="mac_test")
+        _ = write_config_fixture(settings, f"linux_only.{self.workspace.name}=\n", template="mac_test")
         targets = self.root / "build_targets.conf"
         order = "natedev,mac" if local_first else "mac,natedev"
         _ = targets.write_text(f"targets={order}\nkind.mac=ssh\nplatform.mac=macos\n"
-                               + f"settings.mac={settings.name}\nkind.natedev=local\nplatform.natedev=linux\n"
+                               + f"settings.mac={settings.name}\nenabled.mac=on\nkind.natedev=local\nplatform.natedev=linux\n"
+                               + "enabled.natedev=on\nlanes.mac.workspace=1\nlanes.natedev.workspace=99\n"
+                               + "lanes.natedev.fixture=99\n"
                                + UNREACHABLE_WAIT_FIXTURE)
         state = self.root / "mac-state"
         self.environment.update({"MAC_TEST_STATE_DIR": str(state), "CONF_DIR": str(settings.parent),

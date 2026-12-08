@@ -1,12 +1,59 @@
-"""Check how the console reads its Undo time and theme."""
+"""Check how the console reads its Undo time, its theme and the Studio closed-items switch."""
 from __future__ import annotations
 
+import os
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import cast
 from unittest import TestCase
+from unittest.mock import patch
 
+from scripts.agents import remote
 from scripts.lib import conf
-from scripts.review_links import console_theme, settings_page
+from scripts.lint.memory_test_support import write_config_fixture
+from scripts.review_links import console_theme, console_tune, settings_page
+from scripts.review_links.browser_test_support import firefox_probe_results
+from scripts.review_links.setting_controls_test_support import assert_shared_switches
+from scripts.whoami import github_unlock
+
+UNLOCK_DAYS = 12
+
+UNLOCK_REFRESH_PROBE = b"""<script>
+(async()=>{
+ const failures=[],fetchResults=window.fetch;
+ try{
+  const card=document.getElementById('github-unlock');
+  const oldRows=card.querySelector('.unlock-machines');
+  const go=document.getElementById('github-unlock-go');
+  const originalDate=oldRows.querySelector('time').dateTime;
+  let requested;
+  window.fetch=async(url,options)=>{
+   if(url===location.href){
+    requested=options.cache;
+    return {ok:true,text:async()=>'<section id="github-unlock"><ul class="unlock-machines">'
+     +'<li><time datetime="2026-12-06">Dec 6</time></li></ul></section>'};
+   }
+   if(options?.method==='POST'){
+    const choice=new URLSearchParams(options.body).get('value');
+    return {ok:true,json:async()=>({state:'saved',live_value:choice})};
+   }
+   return {ok:true,json:async()=>({token:'fixture-token'})};
+  };
+  card.querySelector('input[type=range]').value='5';
+  go.querySelector('[data-setting-go]').click();
+  const saved=new Promise(resolve=>go.addEventListener('setting-saved',resolve,{once:true}));
+  go.querySelector('[data-setting-save]').click();
+  await saved;
+  await new Promise(requestAnimationFrame);
+  const date=card.querySelector('.unlock-machines time').dateTime;
+  if(requested!=='no-store' || date===originalDate || date!=='2026-12-06'){
+   failures.push('Settings did not show the new date after Go saved the setting.');
+  }
+ }catch(error){failures.push(String(error));}
+ await fetchResults('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>"""
 
 
 class UndoTimeTests(TestCase):
@@ -16,18 +63,36 @@ class UndoTimeTests(TestCase):
             root = Path(folder)
             self.assertEqual(settings_page.undo_seconds(root, config), 10)
             path = root / settings_page.SETTINGS_FILE
-            _ = path.write_text('{"seconds":20}', encoding="utf-8")
-            self.assertEqual(settings_page.undo_seconds(root, config), 20)
+            _ = path.write_text('{"seconds":7}', encoding="utf-8")
+            self.assertEqual(settings_page.undo_seconds(root, config), 7)
 
     def test_invalid_saved_undo_time_uses_the_config_default(self) -> None:
         config = conf.read(Path(__file__).resolve().parents[2] / "config/review_links.conf")
         with TemporaryDirectory() as folder:
             root = Path(folder)
             path = root / settings_page.SETTINGS_FILE
-            for contents in ("{", "[]", '{"seconds":true}', '{"seconds":15}', '{"seconds":"20"}'):
+            for contents in ("{", "[]", '{"seconds":true}', '{"seconds":11}', '{"seconds":"7"}'):
                 with self.subTest(contents=contents):
                     _ = path.write_text(contents, encoding="utf-8")
                     self.assertEqual(settings_page.undo_seconds(root, config), 10)
+
+
+class StudioClosedSwitchTests(TestCase):
+    def test_the_switch_is_off_until_saved_and_a_damaged_file_reads_off(self) -> None:
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            self.assertFalse(settings_page.studio_shows_closed(root))
+            with self.assertRaises(ValueError):
+                _ = settings_page.save_studio_closed(root, "yes")
+            self.assertFalse((root / settings_page.STUDIO_CLOSED_FILE).exists())
+            self.assertTrue(settings_page.save_studio_closed(root, "on"))
+            self.assertTrue(settings_page.studio_shows_closed(root))
+            self.assertFalse(settings_page.save_studio_closed(root, "off"))
+            self.assertFalse(settings_page.studio_shows_closed(root))
+            for contents in ("{", "[]", '{"show_closed":1}', '{"show_closed":"true"}'):
+                with self.subTest(contents=contents):
+                    _ = (root / settings_page.STUDIO_CLOSED_FILE).write_text(contents, encoding="utf-8")
+                    self.assertFalse(settings_page.studio_shows_closed(root))
 
 
 class ThemeTests(TestCase):
@@ -64,3 +129,48 @@ class ThemeTests(TestCase):
             ':root[data-theme="contrast"] .x{color-scheme:dark;--a:3}'])
         self.assertIn(':root[data-theme="contrast"]{color-scheme:dark;--bg:#000000;', console_theme.TOKENS)
         self.assertIn(':root[data-theme="contrast"] a{color:var(--accent);text-decoration:underline}', console_theme.TOKENS)
+
+
+class GitHubUnlockCardTests(TestCase):
+    def test_the_card_shows_the_days_slider_and_each_machine(self) -> None:
+        home = Path(self.enterContext(TemporaryDirectory()))
+        config = home / "config/accounts.conf"
+        _ = write_config_fixture(config, f"github_unlock_days={UNLOCK_DAYS}\ngithub_unlock_remote_read_minutes=5\n")
+        _ = write_config_fixture(config.with_name("machines.conf"),
+            "aliases=natedev mac\nnatedev.platform=linux\nnatedev.hosts=natedev\n"
+            + "mac.platform=darwin\nmac.hosts=mac-host\n")
+        _ = cast(object, self.enterContext(patch.dict(os.environ, {
+            "HOME": str(home), "CONF_DIR": str(config.parent), "USER_ZONE": "America/New_York"})))
+        _ = self.enterContext(patch.object(remote, "local_machine", return_value="natedev"))
+        _ = self.enterContext(patch.object(remote, "other_machine", return_value="mac"))
+        now = datetime.now(timezone.utc)
+        state = home / ".local/state/github-unlock"
+        state.mkdir(parents=True)
+        for machine, cached in (("natedev", github_unlock.SshCache.WARM), ("mac", github_unlock.SshCache.COLD)):
+            _ = (state / f"{machine}.json").write_text(github_unlock.UnlockObservation(
+                now - timedelta(hours=1), None, cached, now).json_line(), encoding="utf-8")
+        review_config = config.with_name("review_links.conf")
+        _ = write_config_fixture(review_config)
+        page = settings_page.render(home / "reviews", conf.read(review_config), "fixture-token")
+        assert_shared_switches(self, page)
+        card = page.decode()
+        self.assertIn('min="1" max="90" step="1" value="12"', card)
+        self.assertIn('data-page="settings" data-key="github_unlock_days"', card)
+        self.assertIn(f"({UNLOCK_DAYS} days left)", card)
+        self.assertIn("<b>mac</b><span>locked: run <code>github-warmup</code> in a terminal on mac</span>", card)
+
+        _ = (state / "mac.json").write_text(github_unlock.UnlockObservation(
+            github_unlock.UnavailableUnlockTime.MISSING, None, github_unlock.SshCache.WARM, now)
+            .json_line(), encoding="utf-8")
+        with_missing_time = settings_page.unlock_card()
+        self.assertIn("<b>natedev</b><span>unlocked until <time", with_missing_time)
+        self.assertIn("<b>mac</b><span>unknown</span>", with_missing_time)
+        self.assertEqual(firefox_probe_results(page.replace(b"</body>", UNLOCK_REFRESH_PROBE + b"</body>")), [[]])
+
+    def test_the_go_route_accepts_only_whole_days_from_1_to_90(self) -> None:
+        setting = console_tune.SETTINGS[(console_tune.SETTINGS_PAGE, github_unlock.UNLOCK_DAYS_KEY)]
+        self.assertEqual(setting.document, "accounts")
+        for value in ("0", "91", "2.5"):
+            with self.subTest(value=value):
+                self.assertIsInstance(setting.validate(value), console_tune.Refused)
+        self.assertEqual([setting.validate(value) for value in ("1", "90")], [1, 90])

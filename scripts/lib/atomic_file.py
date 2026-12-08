@@ -40,6 +40,11 @@ def temporary_target(name: str) -> str | None:
     return match.group("target") if match is not None else None
 
 
+def is_staging_file_name(name: str) -> bool:
+    """Match unique staging names and the writer-locked name."""
+    return TEMPORARY_NAME.fullmatch(name) is not None
+
+
 def sync_folder(folder: Path) -> None:
     """Persist the folder's directory entries, including a completed replacement."""
     descriptor = os.open(folder, os.O_RDONLY)

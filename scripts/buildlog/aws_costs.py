@@ -8,7 +8,7 @@ from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from math import ceil
 import re
-from typing import Literal, TypedDict
+from typing import Literal, NotRequired, TypedDict
 from zoneinfo import ZoneInfo
 
 from scripts.aws_target import config, ledger, run_cost
@@ -43,6 +43,11 @@ class UnitCost(TypedDict):
     cost_usd: str
 
 
+class GpuBundleTransferEstimate(TypedDict):
+    size_bytes: int
+    usd: str
+
+
 class RunCost(TypedDict):
     id: str
     start: int
@@ -55,6 +60,7 @@ class RunCost(TypedDict):
     mode: Literal["Spot", "On-Demand"]
     seconds: int
     cost_usd: str
+    gpu_bundle_transfer_estimate: NotRequired[GpuBundleTransferEstimate]
 
 
 class Day(TypedDict):
@@ -73,7 +79,6 @@ class Day(TypedDict):
 class Limits(TypedDict):
     day_usd: str
     month_usd: str
-    reserve_usd: str
 
 
 class KeptItem(TypedDict):
@@ -117,7 +122,7 @@ KEY_REFUSALS = frozenset({"UnrecognizedClientException", "InvalidClientTokenId",
 def empty_costs(instant: int) -> AwsCosts:
     return {"zone": user_zone_name(), "read_at": None, "next_read_at": None, "read_error": None, "price_day": None,
             "records_start": None, "today": bill_day(instant),
-            "limits": {"day_usd": "0.00", "month_usd": "0.00", "reserve_usd": "0.00"}, "days": [], "kept": None}
+            "limits": {"day_usd": "0.00", "month_usd": "0.00"}, "days": [], "kept": None}
 
 
 def bill_day(instant: int) -> str:
@@ -181,6 +186,7 @@ class Run:
     unit: str | None
     zone: str | None
     box: run_cost.FinishedGateRun
+    gpu_bundle_transfer: ledger.GpuBundleTransfer | ledger.NoGpuBundleTransfer
 
     @property
     def bill_key(self) -> run_cost.BilledKey:
@@ -243,8 +249,10 @@ def runs_by_day(state: ledger.LedgerEvidence, rows: Sequence[dict[str, object]],
             day = first + timedelta(days=offset)
             left, right = ledger.period_bounds(day, BILL_ZONE)
             seconds = max(0, min(end, right) - max(start, left))
+            transfer = (reservation.gpu_bundle_transfer if offset == 0 and reservation is not None
+                        else ledger.NoGpuBundleTransfer())
             days[day.isoformat()].append(Run(attempt, start, job, unit, zone, run_cost.FinishedGateRun(
-                size, region, mode, day.isoformat(), Decimal(0), Decimal(seconds))))
+                size, region, mode, day.isoformat(), Decimal(0), Decimal(seconds)), transfer))
     return days
 
 
@@ -418,9 +426,13 @@ def day_row(day: str, amount: Decimal | None, compute: Decimal, bill: ledger.Cha
         previous = rounded
         by_job[run.job].append(cost)
         by_unit[run.unit].append(cost)
-        details.append({"id": run.attempt, "start": run.start, "kind": "gate", "job": run.job, "unit": run.unit,
-                        "region": run.box.region, "zone": run.zone, "machine": run.box.instance_type, "mode": "Spot",
-                        "seconds": int(run.box.box_s), "cost_usd": usd(cost)})
+        detail: RunCost = {"id": run.attempt, "start": run.start, "kind": "gate", "job": run.job, "unit": run.unit,
+                           "region": run.box.region, "zone": run.zone, "machine": run.box.instance_type, "mode": "Spot",
+                           "seconds": int(run.box.box_s), "cost_usd": usd(cost)}
+        transfer = run.gpu_bundle_transfer
+        if isinstance(transfer, ledger.GpuBundleTransfer):
+            detail["gpu_bundle_transfer_estimate"] = {"size_bytes": transfer.size_bytes, "usd": format(transfer.usd, "f")}
+        details.append(detail)
     has_hana = bool(hana_cost or hana_runs)
     rounded_total = (total + hana_cost).quantize(CENT)
     hana_total = rounded_total - previous
@@ -462,7 +474,8 @@ def day_row(day: str, amount: Decimal | None, compute: Decimal, bill: ledger.Cha
 
 def day_rows(state: ledger.LedgerEvidence, days: Sequence[ledger.DailySpend], readings: Sequence[ledger.ChargeRead],
              launches: Sequence[dict[str, object]], settings: config.SpendingSettings | None,
-             names: dict[str, str], home: str, instant: int) -> list[Day]:
+             names: dict[str, str], home: str, instant: int, *,
+             estimate_days: frozenset[str] = ledger.NO_ESTIMATE_DAYS) -> list[Day]:
     bills = {row.day: row for row in readings if row.account_bill and row.period_end <= instant}
     zone = settings.accounting_zone if settings is not None else BILL_ZONE
     amounts = daily_charge_totals(days, zone)
@@ -487,7 +500,7 @@ def day_rows(state: ledger.LedgerEvidence, days: Sequence[ledger.DailySpend], re
     for offset in range((current - first).days + 1):
         day = (current - timedelta(days=offset)).isoformat()
         spend = spends.get(day)
-        bill = bills.get(day)
+        bill = bills.get(day) if day not in estimate_days else None
         active = runs.get(day, [])
         amount = amounts.get(day) if day in recorded_days else None
         compute = hana_compute.get(day, {})
@@ -521,8 +534,7 @@ def read_limits(configuration: conf.ConfigRead) -> Limits:
         value = configuration.origin(key, config.money)
         return usd(value.value) if isinstance(value, conf.UsableLiveValue) else "0.00"
 
-    return {"day_usd": limit("daily_limit_usd"), "month_usd": limit("monthly_limit_usd"),
-            "reserve_usd": limit("limit_reserve_usd")}
+    return {"day_usd": limit("daily_limit_usd"), "month_usd": limit("monthly_limit_usd")}
 
 
 def read_saved_costs(instant: int) -> AwsCosts:
@@ -537,8 +549,10 @@ def read_saved_costs(instant: int) -> AwsCosts:
         settings = None
     try:
         readings = book.read_bills()
+        # A bill day shows as the bill only after the reads settle it; until then it is an estimate.
+        estimate_days = book.unsettled_bill_days(settings, instant) if settings is not None else ledger.NO_ESTIMATE_DAYS
     except SPEND_READ_ERRORS:
-        readings = ()
+        readings, estimate_days = (), ledger.NO_ESTIMATE_DAYS
     try:
         launches = book.launches()
     except SPEND_READ_ERRORS:
@@ -565,10 +579,11 @@ def read_saved_costs(instant: int) -> AwsCosts:
     if settings is not None and state.inventories:
         try:
             state = book.priced_snapshot(instant)
-            days = ledger.gate_spend_days(state, settings, readings, instant)
+            days = ledger.gate_spend_days(state, settings, readings, instant, estimate_days=estimate_days)
         except SPEND_READ_ERRORS:
             pass
-    result["days"] = day_rows(state, days, readings, launches, settings, names, home, instant)
+    result["days"] = day_rows(state, days, readings, launches, settings, names, home, instant,
+                              estimate_days=estimate_days)
     result["records_start"] = result["days"][-1]["day"] if result["days"] else None
     result["price_day"] = next((day["day"] for day in result["days"] if day["state"] in ("billed", "final")), None)
     return result

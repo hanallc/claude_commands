@@ -11,7 +11,7 @@ import tempfile
 import time
 from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
 from contextlib import ExitStack, closing, contextmanager, suppress
-from dataclasses import dataclass
+from inspect import getsource
 from math import inf
 from pathlib import Path
 from typing import IO
@@ -28,32 +28,15 @@ class ChangedProcessIdentity(ProcessLookupError):
     """The process or its parent changed during the ownership check."""
 
 
-@dataclass(frozen=True)
-class ProcessParentLink:
-    parent: int
-    start_ticks: int
-
-
-def _read_process_parent(pid: int) -> ProcessParentLink:
-    try:
-        raw = (Path("/proc") / str(pid) / "stat").read_bytes()
-    except FileNotFoundError as error:
-        raise ProcessLookupError(f"process {pid} exited") from error
-    _, close, tail = raw.rpartition(b")")
-    fields = tail.split()
-    if not close or len(fields) <= 19 or not fields[1].isdigit() or not fields[19].isdigit():
-        raise ProcessLookupError(f"cannot read the parent and start of process {pid}")
-    if fields[0] in {b"Z", b"X", b"x"}:
-        raise ProcessLookupError(f"process {pid} exited")
-    return ProcessParentLink(int(fields[1]), int(fields[19]))
-
-
 def open_descendant_pidfd(pid: int) -> int:
     """Open a pidfd after proving that the process belongs to the caller."""
+    # The guest loads this module before its checkout exists.
+    from scripts.lib.process_start import read_process_parent
+
     owner = os.getpid()
     if type(pid) is not int or pid <= 1 or pid == owner:
         raise NotDescendantProcess(f"process {pid} is not a child of {owner}")
-    link = _read_process_parent(pid)
+    link = read_process_parent(pid)
     descriptor = os.pidfd_open(pid)
     try:
         chain = {pid: link}
@@ -61,14 +44,14 @@ def open_descendant_pidfd(pid: int) -> int:
             if link.parent <= 1 or link.parent in chain:
                 raise NotDescendantProcess(f"process {pid} is not a child of {owner}")
             parent = link.parent
-            ancestor = _read_process_parent(parent)
+            ancestor = read_process_parent(parent)
             if ancestor.start_ticks > link.start_ticks:
                 raise ChangedProcessIdentity(f"the parent of process {pid} changed")
             chain[parent] = ancestor
             link = ancestor
         # Check the target last, after confirming its ancestors still match.
         for member in reversed(chain):
-            if _read_process_parent(member) != chain[member]:
+            if read_process_parent(member) != chain[member]:
                 raise ChangedProcessIdentity(f"process {member} changed during the ownership check")
         return descriptor
     except BaseException:
@@ -204,9 +187,18 @@ def watch_group_leader_exit(process: subprocess.Popen[str] | subprocess.Popen[by
     """
     if process.returncode is not None:
         raise ChildProcessError("the group leader was reaped")
+    with watch_process_exit(process.pid, process.args) as wait_for_exit:
+        yield wait_for_exit
+
+
+@contextmanager
+def watch_process_exit(pid: int, command: str | bytes | os.PathLike[str] | os.PathLike[bytes]
+                       | Sequence[str | bytes | os.PathLike[str] | os.PathLike[bytes]]
+                       ) -> Generator[Callable[[float], None]]:
+    """Open an exit watch on a live process. The caller keeps its PID from reuse until the watch opens."""
     if sys.platform == "darwin":
         with closing(select.kqueue()) as queue:
-            event = select.kevent(process.pid, filter=select.KQ_FILTER_PROC,
+            event = select.kevent(pid, filter=select.KQ_FILTER_PROC,
                                  flags=select.KQ_EV_ADD | select.KQ_EV_ONESHOT, fflags=select.KQ_NOTE_EXIT)
             try:
                 _ = queue.control([event], 0, 0)
@@ -216,18 +208,18 @@ def watch_group_leader_exit(process: subprocess.Popen[str] | subprocess.Popen[by
 
             def wait_on_queue(timeout: float) -> None:
                 if registered and not queue.control(None, 1, None if timeout == inf else timeout):
-                    raise subprocess.TimeoutExpired(process.args, timeout)
+                    raise subprocess.TimeoutExpired(command, timeout)
 
             yield wait_on_queue
         return
-    descriptor = os.pidfd_open(process.pid)
+    descriptor = os.pidfd_open(pid)
     try:
         events = select.poll()
         events.register(descriptor, select.POLLIN)
 
         def wait_on_pidfd(timeout: float) -> None:
             if not events.poll(None if timeout == inf else timeout * 1000):
-                raise subprocess.TimeoutExpired(process.args, timeout)
+                raise subprocess.TimeoutExpired(command, timeout)
 
         yield wait_on_pidfd
     finally:
@@ -299,6 +291,11 @@ def _text(stream: IO[bytes]) -> str:
 
 def _send_checked_group(group: int, signum: int) -> None:
     os.killpg(group, signum)
+
+
+def process_group_signal_source() -> str:
+    """Return three definitions for remote callers. Call send_process_group and never call _send_checked_group."""
+    return "\n\n".join(getsource(function) for function in (check_process_group, _send_checked_group, send_process_group))
 
 
 def main(argv: Sequence[str]) -> int:

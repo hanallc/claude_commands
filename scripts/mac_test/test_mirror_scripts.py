@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from contextlib import nullcontext, redirect_stdout
 from functools import cached_property
-from io import StringIO
+import json
 import os
 from pathlib import Path
 import re
 import shlex
+import subprocess
 import sys
 import tempfile
 from typing import cast, override
@@ -17,12 +17,35 @@ import unittest
 from unittest import mock
 
 from scripts.copies import copies
-from scripts.lib import build_folders, conf
+from scripts.lib import conf
 from scripts.mac_test import claim_state, eligibility, mac_test, offload
 from scripts.mac_test.mirror_root import MacMirrorRoot
 
 
 CONFIG = Path(__file__).resolve().parents[2] / "config"
+
+# The Mac process tools answer from a JSON table of [pid, executable, arguments, cwd] rows.
+FAKE_MAC_PROCESS_TOOLS = r'''import json
+import re
+import sys
+
+tool, table, arguments = sys.argv[1], sys.argv[2], sys.argv[3:]
+with open(table, encoding="utf-8") as stream:
+    rows = json.load(stream)
+if tool == "id":
+    print(501)
+elif tool == "ps":
+    for pid, executable, _words, _cwd in rows:
+        print(pid, 501, executable)
+elif tool == "lsof":
+    for pid, _executable, _words, cwd in rows:
+        print(f"p{pid}\nfcwd\nn{cwd}")
+elif tool == "pgrep":
+    pattern = re.compile(arguments[arguments.index("-f") + 1].replace("[:space:]", r"\s"))
+    found = [pid for pid, _executable, words, _cwd in rows if pattern.search(" ".join(words))]
+    print(*found, sep="\n")
+    raise SystemExit(0 if found else 1)
+'''
 
 
 def command_pattern(scope: offload.MirrorScope) -> re.Pattern[str]:
@@ -60,16 +83,33 @@ class MirrorScriptTests(unittest.TestCase):
               mock.patch.object(controller, "capture", return_value=reply) as capture):
             _ = offload.probe_mac_host(
                 controller, eligibility.probe_settings(self.settings), "mac",
-                tuple(repository.name for repository in self.repositories),
-                setup_mirrors=tuple(repository.legacy_mirror_name for repository in self.repositories),
+                tuple(offload.MacClaimProbe(repository.name, offload.SavedOffloadFolder(Path("fixture.folder")))
+                      for repository in self.repositories),
             )
         arguments = cast(Sequence[str], capture.call_args.args[0])
         return arguments[-1]
 
     def test_mac_control_scripts_do_not_match_mirror_selectors(self) -> None:
+        shared_scripts = (self.host_probe_script(), mac_test.mac_activity_script())
+        all_mirrors = command_pattern(offload.ALL_MIRRORS)
+        for repository in self.repositories:
+            path = f"{self.root.relative}/{repository.name}"
+            observe = offload.leftover_check_script(repository, mode=offload.LeftoverCheckMode.OBSERVE, mirror_root=self.root)
+            for script in (*shared_scripts, observe):
+                with self.subTest(repository=repository.name, script=script):
+                    self.assertNotIn(path, script)
+                    self.assertNotRegex(script, command_pattern(repository))
+                    self.assertNotRegex(script, all_mirrors)
+
+    def test_fixed_mac_control_scripts_do_not_match_mirror_selectors(self) -> None:
+        folder = offload.HeldOffloadFolder(Path("/private/verify builds + output/hana/mac"))
+        self.addCleanup(offload.offload_fixed_folder.reset, offload.offload_fixed_folder.set(folder))
+        self.assert_control_scripts_skip_selectors(self.repositories[:1])
+
+    def assert_control_scripts_skip_selectors(self, repositories: tuple[eligibility.KnownRepository, ...]) -> None:
         config = eligibility.read_config(self.settings.source)
-        paths = [offload.remote_mirror(repository) for repository in self.repositories]
-        patterns = [command_pattern(scope) for scope in (*self.repositories, offload.ALL_MIRRORS)]
+        paths = [offload.remote_mirror(repository) for repository in repositories]
+        patterns = [command_pattern(scope) for scope in (*repositories, offload.ALL_MIRRORS)]
         identity = claim_state.ClaimIdentity("claim", "episode", "attempt")
         fence = offload.start_fence_relative(identity, "mac").with_suffix(".lock")
         machine = "d764b59a-1a37-4c78-8a1a-9c0aa3e5962b"
@@ -85,11 +125,11 @@ class MirrorScriptTests(unittest.TestCase):
               mock.patch.object(offload, "probe_mac", return_value=offload.ProbeSnapshot(config.free_floor_gib, "mac")),
               mock.patch.object(controller, "capture", side_effect=capture)):
             self.assertEqual(offload.ensure_mac_disk_floor(
-                controller, config, self.repositories[0], offload.ProbeSnapshot(0, "mac"),
+                controller, config, repositories[0], offload.ProbeSnapshot(0, "mac"),
             ), offload.MacDiskReady(config.free_floor_gib))
         floor_sweep, = captured
         scripts: dict[str, str] = {
-            "host probe setup and scan": self.host_probe_script(),
+            "host probe and scan": self.host_probe_script(),
             "floor sweep": floor_sweep,
             "activity": mac_test.mac_activity_script(),
             "fence setup": offload.prepare_start_fence_command(identity, "mac", machine_id_timeout=1),
@@ -97,14 +137,15 @@ class MirrorScriptTests(unittest.TestCase):
             "fence holder program": offload.FENCE_HOLDER_PROGRAM,
             "fence release": offload.start_fence_command(identity, "mac", settle=True, report_holders=True),
         }
-        for repository in self.repositories:
+        for repository in repositories:
             request = offload.OffloadRequest(
                 CONFIG, repository.name, "script-test", offload.NO_RESULT_FILE, (),
                 owner="verify", holder_session="fixture-session",
             )
-            mirror = offload.request_mirror(config, request, repository)
+            mirror = offload.request_remote_folder(config, request, repository)
             cleanup = offload.remote_cleanup_command(config, request, repository)
-            observe = offload.leftover_check_script(repository, fence=fence, observe=True, mirror_root=self.root)
+            observe = offload.leftover_check_script(
+                repository, fence=fence, mode=offload.LeftoverCheckMode.OBSERVE, mirror_root=self.root)
             fetch_size = offload.fetch_size_command(repository, "mac", 1, offload.FetchFolder("target/shots"))
             receiver = copies.remote_rsync(CONFIG, mirror, CONFIG / "exclude", offload.ssh_options(config.connection))
             sender = ["rsync", f"{mirror.host}:{mirror.path}/target/shots/", str(CONFIG)]
@@ -137,20 +178,43 @@ class MirrorScriptTests(unittest.TestCase):
                 for pattern in patterns:
                     self.assertNotRegex(script, pattern)
 
-    def test_mac_probe_child_decodes_the_original_path(self) -> None:
-        lines = self.host_probe_script().splitlines()
-        setup = next(line for line in lines if "prepare_mac_probe_mirrors" in line)
-        program, encoded, seconds, *_ = shlex.split(setup.partition(" -c ")[2])
-        requests = [shlex.split(line)[-1] for line in lines if line.startswith("test -f ")]
-        paths = [offload.remote_mirror(repository) for repository in self.repositories]
-        self.assertNotIn(self.root.relative, encoded)
-        for path in paths:
-            self.assertNotIn(path, encoded)
-        with (tempfile.TemporaryDirectory() as home,
-              mock.patch.object(Path, "home", return_value=Path(home)),
-              mock.patch.object(build_folders, "mac_mirror_hold", return_value=nullcontext()),
-              mock.patch.object(copies, "probe_remote_folder") as probe,
-              mock.patch.object(sys, "argv", ["-c", encoded, seconds, *requests]),
-              redirect_stdout(StringIO())):
-            exec(program, {})
-        self.assertEqual(probe.call_args_list, [mock.call(str(Path(home) / path)) for path in paths])
+    def activity(self, processes: Sequence[tuple[str, tuple[str, ...], str]]) -> mac_test.MacActivity:
+        """Run the real activity script with a fake Mac process table: (executable, arguments, cwd) rows."""
+        stubs = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        table = stubs / "table.json"
+        _ = table.write_text(json.dumps([[100 + index, *row] for index, row in enumerate(processes)]))
+        _ = (stubs / "fake_mac.py").write_text(FAKE_MAC_PROCESS_TOOLS)
+        for name in ("pgrep", "lsof", "ps", "id"):
+            tool = stubs / name
+            _ = tool.write_text(f"#!/bin/sh\nexec {shlex.quote(sys.executable)} -I {shlex.quote(str(stubs / 'fake_mac.py'))} "
+                                + f"{name} {shlex.quote(str(table))} \"$@\"\n")
+            tool.chmod(0o755)
+        run = subprocess.run
+
+        def on_fake_mac(arguments: Sequence[str], **_options: object) -> subprocess.CompletedProcess[bytes]:
+            # The ssh call runs its script here; the process tools answer from the table.
+            return run(["/bin/sh", "-c", arguments[-1]], stdin=subprocess.DEVNULL, capture_output=True,
+                       check=False, timeout=10, env={**os.environ, "PATH": f"{stubs}{os.pathsep}{os.environ['PATH']}"})
+
+        with mock.patch.object(subprocess, "run", side_effect=on_fake_mac):
+            return mac_test.check_mac_activity(mac_test.read_config(), "fixture-mac")
+
+    def test_activity_check_counts_only_the_runs_own_test_command(self) -> None:
+        repository = self.repositories[0]
+        folder = offload.HeldOffloadFolder(Path("/Users/fixture/build") / repository.name / "mac")
+        self.addCleanup(offload.offload_fixed_folder.reset, offload.offload_fixed_folder.set(folder))
+        config = eligibility.read_config(self.settings.source)
+        request = offload.OffloadRequest(CONFIG, repository.name, "script-test", offload.NO_RESULT_FILE, (),
+                                         owner="verify", holder_session="fixture-session")
+        identity = claim_state.ClaimIdentity("claim", "episode", "attempt")
+        checks = (self.host_probe_script(), mac_test.mac_activity_script(), offload.probe_script(repository),
+                  offload.leftover_check_script(repository, mode=offload.LeftoverCheckMode.OBSERVE, mirror_root=self.root),
+                  offload.remote_cleanup_command(config, request, repository),
+                  offload.start_fence_command(identity, "mac", settle=True, report_holders=True))
+        # The lost run has no process; other runs' check commands run from the home folder.
+        other_runs = [("/bin/sh", ("/bin/sh", "-c", script), "/Users/fixture") for script in checks]
+        test_run = ("/bin/sh", ("/bin/sh", "-c", offload.remote_test_command(config, request, repository)),
+                    "/Users/fixture")
+        for processes, expected in ((other_runs, mac_test.MacIdle()), ([*other_runs, test_run], mac_test.MacActive(1, 1))):
+            with self.subTest(test_run=len(processes) > len(other_runs)):
+                self.assertEqual(self.activity(processes), expected)

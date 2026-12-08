@@ -13,6 +13,7 @@ from datetime import datetime, timezone, tzinfo
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from scripts.build_targets import target_config
 from scripts.build_targets.target_config import (
     AnyEligibleTarget as AnyEligibleTarget,
     LocalRequired as LocalRequired,
@@ -27,6 +28,7 @@ from scripts.build_targets.target_config import (
     Target as Target,
     read_targets as read_targets,
 )
+from scripts.production import hold_words
 
 
 if TYPE_CHECKING:
@@ -146,6 +148,7 @@ class Held:
     end: HoldEnd
     holder_session: HolderSession | NoHolderSession = NO_HOLDER_SESSION
     kept_claims: tuple[KeptClaim, ...] = ()
+    words: hold_words.HoldWords | hold_words.WordsNotRecorded = hold_words.WordsNotRecorded()
 
 
 @dataclass(frozen=True)
@@ -173,9 +176,12 @@ def target_eligibility(
     repo_root: Path, package: str, routing: Routing
 ) -> tuple[EligibleTarget | ExcludedTarget, ...]:
     """Keep configured order while excluding Mac targets the test cannot use."""
+    from scripts.build_targets.build_targets import local_command_eligibility
+
     configured = read_targets()
     if all(target.platform == "linux" for target in configured):
-        return tuple(EligibleTarget(target) for target in configured)
+        return tuple(local_command_eligibility(target, repo_root) if isinstance(target, LocalTarget)
+                     else EligibleTarget(target) for target in configured)
     return mac_policy_eligibility(repo_root, package, routing, configured)
 
 
@@ -183,19 +189,26 @@ def mac_policy_eligibility(
     repo_root: Path, package: str, routing: Routing, configured: tuple[Target, ...]
 ) -> tuple[EligibleTarget | ExcludedTarget, ...]:
     """Read repository policy when a configured target uses macOS."""
+    from scripts.build_targets.build_targets import local_command_eligibility
     from scripts.mac_test import eligibility
 
     results: list[EligibleTarget | ExcludedTarget] = []
     repository = eligibility.repository_identity(repo_root)
+    registry = target_config.read_registry()
     for target in configured:
-        if target.platform == "linux":
+        if isinstance(target, LocalTarget):
+            results.append(local_command_eligibility(target, repo_root))
+        elif target.platform == "linux":
             results.append(EligibleTarget(target))
         elif isinstance(routing, LocalRequired):
             results.append(ExcludedTarget(target, routing.reason))
-        elif isinstance(repository, eligibility.UnknownRepository):
+        elif not target_config.target_enabled(registry, target.name):
+            results.append(ExcludedTarget(target, "off"))
+        elif (isinstance(repository, eligibility.UnknownRepository)
+              or isinstance(target_config.lane_limit(registry, target.name, repository.policy_name), target_config.ClosedLane)):
             results.append(ExcludedTarget(target, "repo"))
         else:
-            config = eligibility.read_target_settings(target.settings) if isinstance(target, SshTarget) else eligibility.read_target_settings()
+            config = eligibility.read_target_settings(target.settings)
             policy = eligibility.linux_only_policy(config, repository, repo_root, package, kind="")
             results.append(ExcludedTarget(target, policy.reason) if isinstance(policy, eligibility.IneligibleMacStep)
                            else EligibleTarget(target))
@@ -277,7 +290,7 @@ def local_hold_states() -> tuple[TargetState, ...]:
             (ReleaseOverdue(holder.release.at) if build_hold.release_overdue(holder.release, now)
              else ReleaseEstimated(holder.release.at))
             if isinstance(holder.release, build_hold.KnownReleaseEta) else UntilReleased(),
-            HolderSession(build_hold.holder_session(holder.key))) for holder in holds.in_force)
+            HolderSession(build_hold.holder_session(holder.key)), words=holder.words) for holder in holds.in_force)
     except build_hold.ReleaseRecordReadError as error:
         return (StateUnreadable(build_hold.release_record_error_line(error)),)
     except (OSError, UnicodeError, ConfigError) as error:
@@ -310,7 +323,8 @@ def ssh_target_snapshot(target: SshTarget) -> TargetSnapshot:
             block_end = ExpiresAt(block.expires) if block.expires > utc_now() else AwaitingBlockRemoval(block.expires)
             session = (HolderSession(block.delivery.name)
                        if isinstance(block.delivery, mac_test.RecordedSession) else NO_HOLDER_SESSION)
-            return snapshot(Held(mac_test.holder_name(block.holder), block.reason, block.since, block_end, session, kept))
+            return snapshot(Held(mac_test.holder_name(block.holder), block.reason, block.since, block_end, session, kept,
+                                 words=block.words))
         if isinstance(eligibility.read_failed_probe(target.name), eligibility.FailedProbe):
             return snapshot(Unreachable("failed probe"))
         jobs = tuple(running_job(claim) for claim in shown if mac_test.run_holds_work(claim.record))
