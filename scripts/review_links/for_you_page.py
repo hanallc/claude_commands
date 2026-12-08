@@ -31,7 +31,7 @@ def requester_fields(row: for_you.ForYouRow, names: staff_names.StaffNames,
     if not fields:
         fields.append(('Requester', html.escape(row.requested_by or 'Not recorded')))
     if isinstance(row.item, ActionListItem):
-        label = f'item {row.item.number}'
+        label = f'#{row.item.number}'
         target = targets.get(row.item.number)
         if target is not None:
             href = page_frame.STUDIO_PAGE_PATH + target.fragment(only_item=True)

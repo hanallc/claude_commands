@@ -13251,8 +13251,8 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertEqual(list(case.root.glob('.review-link-scratch-*')), [])
         self.assertEqual(len(alerts), 2)
         assert isinstance(case.fixture.unit.parent, staff.ReportsTo)
-        for row, reason in (('C2', 'old note old moves is not live'), ('C3', 'already dropped')):
-            matching = [(owner, message) for owner, message in alerts if row in message]
+        for reason in ('old note old moves is not live', 'already dropped'):
+            matching = [(owner, message) for owner, message in alerts if reason in message]
             self.assertEqual(len(matching), 1)
             self.assertEqual(matching[0][0], case.fixture.unit.parent.id)
             self.assertIn(reason, matching[0][1])
@@ -13266,7 +13266,7 @@ addEventListener('DOMContentLoaded', async () => {
         question = case.status.slots(asked.page, 'C1').question
         assert isinstance(question, change_page.OpenQuestion)
         original = case.fixture.production
-        event = f'Review {key}: works superseded the question {question.question_id} before the answer arrived.'
+        event = 'Change review: works superseded the question before the answer arrived.'
         parent = case.fixture.unit.parent
         assert isinstance(parent, staff.ReportsTo)
         owner = staff.snapshot().by_id(parent.id)
@@ -14961,7 +14961,7 @@ const until=async(test,message)=>{
    names[i].textContent===name && getComputedStyle(names[i]).color===color),
    'The action card has incorrect staff names or colors: '+key);
   const link=rows.querySelector('[data-review-item-link]');
-  check(linked ? link?.textContent==='item 2403' && link.ariaHasPopup==='dialog' : !link,
+  check(linked ? link?.textContent==='#2403' && link.ariaHasPopup==='dialog' : !link,
    'The action card has an incorrect item link: '+key);
  }
  const dialog=document.getElementById('review-bug-dialog'), frame=dialog.querySelector('iframe');
@@ -15019,7 +15019,7 @@ const until=async(test,message)=>{
                 if "Item" in labels:
                     link = values[5].find("a")
                     assert link is not None
-                    self.assertEqual((link.text, link.get("aria-haspopup")), ("item 2403", "dialog"))
+                    self.assertEqual((link.text, link.get("aria-haspopup")), ("#2403", "dialog"))
                 else:
                     self.assertIsNone(rows.find(".//a"))
 
@@ -16285,7 +16285,7 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
               patch.object(unrouted_alert, 'notify') as notify, redirect_stderr(StringIO()) as errors):
             response = self.request('/z12345/changes.html')
             self.assertEqual(response.status, 200, response.body)
-            self.assertIn(b'unrouted/C1', response.body)
+            self.assertNotIn(b'<dt>change:</dt>', response.body)
             self.assertIn('no staff record for unrouted-fixture-owner (change page-owner/C1)', errors.getvalue())
             notify.assert_not_called()
 

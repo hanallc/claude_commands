@@ -7444,10 +7444,12 @@ window.fetch=()=>new Promise(resolve=>{
         log = list_page.item_log(list_page.ListRecord(MORTY.id, item), NOW.astimezone(user_zone()),
                                  staff_names.read(), frozenset()).markup
         self.assertIn('<li class="question" data-log-index="1">', log)
-        self.assertIn('<div><strong>Answer from morty</strong> to question Q1',
+        self.assertIn('<div><strong>Answer from morty</strong>',
                       re.sub(r'<span class="staff-name"[^>]*>(.*?)</span>', r'\1', log))
         self.assertIn('<li class="question" data-log-index="2">', log)
-        self.assertIn('<div><strong>Question</strong> Q2 closed with the item', log)
+        self.assertIn('<div><strong>Question</strong> closed with the item', log)
+        self.assertNotIn('Q1', log)
+        self.assertNotIn('Q2', log)
 
     def test_list_and_review_emit_the_question_color_rule(self) -> None:
         body = self.render_card_fixture(self.root / "reviews", include_counts=False).decode()
@@ -7639,7 +7641,7 @@ window.fetch=()=>new Promise(resolve=>{
         body = self.render_card_fixture(self.root / "reviews").decode()
         log = body.split('<ol class="list-log">', 1)[1].split("</ol>", 1)[0]
         self.assertIn("Recorded &lt;old words&gt;", log)
-        self.assertIn("Unparked because change sdlc/C1 is ready.", log)
+        self.assertIn("Unparked because a linked change is ready.", log)
         self.assertIn("ETA</dt><dd>16:00 EST</dd>", log)
         self.assertIn("Linked reviews: review&lt;key&gt;", log)
         self.assertIn("Unlinked reviews: review&lt;key&gt;", log)
@@ -12168,7 +12170,7 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
             status_cell = opened.split('<td data-label="State">', 1)[1].split('</td>', 1)[0]
             self.assertRegex(status_cell, r'<small data-open-question-note><span[^>]*data-color-text="role.producer"'
                              + r' style="color:#90fe42">Producer</span> answering</small>')
-            self.assertIn('Question Q1 — waiting for an answer</h3>' + asked_time, opened)
+            self.assertIn('<h3>Question — waiting for an answer</h3>' + asked_time, opened)
             self.assertIn("What changed in &lt;List&gt;?", opened)
             self.assertIn('name="action" value="question" disabled>Ask question</button>', opened)
             self.assertNotIn('data-unread="true"', opened)
@@ -12188,7 +12190,7 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
         self.assertNotIn("to question Q1", log)
         self.assertNotIn('What changed in &lt;List&gt;?', log)
         self.assertNotIn('The &lt;filter&gt; changed.', log)
-        self.assertIn('Question Q1</h3>' + asked_time + '<p>What changed in &lt;List&gt;?</p>', panel)
+        self.assertIn('<h3>Question</h3>' + asked_time + '<p>What changed in &lt;List&gt;?</p>', panel)
         # List 2495: an unread answer names who answered.
         self.assertRegex(panel, r'<h3>Answer from <span[^>]*>[^<]+</span> <span class="question-unread">Unread</span></h3>'
                          + re.escape(answer_time + '<p>The &lt;filter&gt; changed.</p>'))
@@ -12203,7 +12205,7 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
         self.assertNotIn('class="question-unread"', panel)
         log = re.sub(r'<span class="staff-name"[^>]*>(.*?)</span>', r'\1', log)
         question_row = ('<li class="question" data-log-index="Q1-asked">' + asked_time
-                        + '<div><strong>Question</strong> Q1 <small>— nate</small>')
+                        + '<div><strong>Question</strong> <small>— nate</small>')
         logged_time = f'<time datetime="{answer_logged_at.isoformat()}">Nov 16 12:36 EST</time>'
         answer_row = ('<li class="question" data-log-index="Q1-answered">' + logged_time
                       + '<div><strong>Answer from morty</strong>')
@@ -12570,7 +12572,7 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
                 second = first_jobs[message_id]
                 self.assertEqual(list_page.saved_action_state(MORTY.id, second.id, status=recovering)["waiting_for_answer"], "true")
                 markup = without_scripts(self.render_card_fixture(root, include_counts=False, status=recovering).decode())
-                self.assertIn('Question Q1 — waiting for an answer', markup)
+                self.assertIn('<h3>Question — waiting for an answer', markup)
                 self.assertNotIn("Question not delivered.", markup)
                 self.assertEqual(len(list_page.waiting_updates(console.NewsRequest(root))), 2)
             return transport.send(recipient, message, message_id)
