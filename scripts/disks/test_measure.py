@@ -105,7 +105,8 @@ class TreeTests(unittest.TestCase):
                 file = root / path
                 file.parent.mkdir(parents=True, exist_ok=True)
                 _ = file.write_bytes(os.urandom(size))
-            os.link(root / "e/f4", root / "a/d/hard")
+            # Both tools count a hard-linked inode once. They can assign it to different folders.
+            os.link(root / "e/f4", root / "e/hard")
             with (root / "e/sparse").open("wb") as sparse:
                 _ = sparse.truncate(5_000_000)
             walk = replace(settings(Path("/unused"), str(root)), keep_bytes=keep, max_depth=1000000, max_lines=1000000)
@@ -124,6 +125,12 @@ class TreeTests(unittest.TestCase):
             self.assertEqual(du_sizes, dust_sizes)
             self.assertEqual(measure.folder_tree(str(root), du_sizes, keep), measure.folder_tree(str(root), dust_sizes, keep))
             self.assertGreater(len(du_sizes), 5)
+            linked_folder = root / "e"
+            blocks_by_inode: dict[tuple[int, int], int] = {}
+            for path in (linked_folder, *linked_folder.rglob("*")):
+                entry = path.stat()
+                blocks_by_inode[entry.st_dev, entry.st_ino] = entry.st_blocks
+            self.assertEqual(du_sizes.get(str(linked_folder)), 512 * sum(blocks_by_inode.values()))
 
 
 class MountTests(unittest.TestCase):

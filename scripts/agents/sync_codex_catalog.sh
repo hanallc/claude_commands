@@ -310,18 +310,26 @@ families_text="$(
     ' <<< "$cache_text"
 )" || fail "invalid Codex model cache: $CODEX_MODELS_CACHE_FILE"
 
-assigned_rows="$(
-    for index in "${!_models_table_sections[@]}"; do
-        section="${_models_table_sections[index]}"
-        [[ "$section" == *.codex && -n "${_models_table_keys[index]}" ]] || continue
-        function="${section%.codex}"
-        task="$function.${_models_table_keys[index]}"
-        family="$(_agents_active_family_from_table "$function" "${_models_table_keys[index]}")"
-        [[ "$family" != codex ]] || printf '%s\t%s\n' "$task" "${_models_table_values[index]}"
-    done
-)"
+if _models_config_roles_configured; then
+    # Read model pins through the shared parser. Keep all role settings in place.
+    assigned_rows="$(
+        MODELS_LAUNCH_CONFIGURATION="$MODELS_LAUNCH_CONFIGURATION" \
+            "$cache_reader/py" "$cache_reader/models_registry.py" codex-pins
+    )" || fail "cannot read active Codex assignments"
+else
+    assigned_rows="$(
+        for index in "${!_models_table_sections[@]}"; do
+            section="${_models_table_sections[index]}"
+            [[ "$section" == *.codex && -n "${_models_table_keys[index]}" ]] || continue
+            function="${section%.codex}"
+            task="$function.${_models_table_keys[index]}"
+            family="$(_agents_active_family_from_table "$function" "${_models_table_keys[index]}")"
+            [[ "$family" != codex ]] || printf '%s\t%s\n' "$task" "${_models_table_values[index]}"
+        done
+    )"
+fi
 
-while IFS=$'\t' read -r task pair; do
+while IFS=$'\t' read -r task pair correction; do
     [[ -n "$task" ]] || continue
     assigned_agent="${pair%%:*}"
     # A model-family word follows the cache rather than pinning an old slug.
@@ -340,7 +348,10 @@ while IFS=$'\t' read -r task pair; do
         continue
     fi
 
-    echo "WARNING: $task is assigned to '$assigned_agent', which is gone from the codex catalog — re-point it: /default_models $task <agent>[:<effort>], or switch the family: /default_models ${task%%.*} <family>" >&2
+    if [[ -z "$correction" ]]; then
+        correction="/default_models $task <agent>[:<effort>], or switch the family: /default_models ${task%%.*} <family>"
+    fi
+    echo "WARNING: $task is assigned to '$assigned_agent', which is gone from the codex catalog — re-point it: $correction" >&2
     if ! old_row="$(previous_catalog_row "$assigned_agent")"; then
         fail "cannot preserve assigned Codex agent '$assigned_agent': no previous [codex.agents] row exists"
     fi

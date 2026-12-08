@@ -18,11 +18,12 @@ from pathlib import Path
 from typing import cast
 
 from scripts.accounts import accounts
-from scripts.agents import worker_lifecycle
+from scripts.agents import member_launch, worker_lifecycle
 from scripts.lib import agent_program, conf, models_registry, nix_env, session_folder
 from scripts.lib.transcripts import open_transcript
 from scripts.message import send_result, session_send, sessions
 from scripts.production import staff, worker_admission
+from scripts.production.development_roles import is_test_role
 from scripts.usage import agents_log
 
 
@@ -44,11 +45,12 @@ class ClaudeTurn:
 
 @dataclass(frozen=True)
 class PreparedClaudeLaunch:
-    """One model and account environment for the records and the command."""
+    """The launch record and the checked shell environment."""
     model: str
     environment: dict[str, str]
     loaded: nix_env.Loaded | nix_env.NoEnvrc
     compact_window: tuple[str, ...]
+    role: staff.KnownWorkerRole | staff.WorkerRoleUnknown = field(default_factory=staff.WorkerRoleUnknown)
 
 
 class ClaudeLaunchPreparation(Enum):
@@ -149,18 +151,42 @@ def _banner_identity(banner: str) -> str:
                  if (match := re.search(r"\b[0-9a-f]{8}\b", line))), "")
 
 
-def _prepare_launch(turn: ClaudeTurn, environment: dict[str, str]) -> PreparedClaudeLaunch:
+def _prepare_launch(turn: ClaudeTurn, environment: dict[str, str], *,
+                    member: staff.StaffRow | staff.StaffId | member_launch.LaunchWithoutStaff = member_launch.LAUNCH_WITHOUT_STAFF,
+                    ) -> PreparedClaudeLaunch:
+    role: staff.KnownWorkerRole | staff.WorkerRoleUnknown = staff.WorkerRoleUnknown()
+    if turn.role in staff.WORKER_ROLES:
+        role = staff.KnownWorkerRole(turn.role)
+    elif turn.role:
+        print(f"claude_worker: {turn.role}: unknown worker role", file=sys.stderr)
+        raise _LaunchFailed(1)
+    model = ""
+    configuration: models_registry.LaunchModelConfiguration | models_registry.FreshLaunchConfiguration = (
+        models_registry.FRESH_LAUNCH_CONFIGURATION)
     try:
-        selected = accounts.account_for_unscoped_launch(environment, workers=turn.workers)
-    except accounts.AccountsError as error:
+        if isinstance(role, staff.KnownWorkerRole):
+            configuration = models_registry.launch_snapshot(environment)
+            if isinstance(member, str) and is_test_role(turn.name):
+                row = staff.local_snapshot().by_id(member)
+                if row is not None and is_test_role(row.name):
+                    member = row
+            configured = member_launch.worker_launch(role.value, "claude", member=member, configuration=configuration)
+            account = accounts.prepare_claude_launch(configured.account.label, resume=False)
+            for key in account.remove:
+                _ = environment.pop(key, None)
+            environment.update(account.variables)
+            model = configured.model
+        else:
+            selected = accounts.account_for_unscoped_launch(environment, workers=turn.workers)
+            if isinstance(selected, accounts.NamedAccount):
+                environment["CLAUDE_CONFIG_DIR"] = str(selected.dir)
+                environment["CLAUDE_CODE_REMOTE_MEMORY_DIR"] = str(Path.home() / ".claude")
+            else:
+                for name in ("CLAUDE_CONFIG_DIR", "CLAUDE_CODE_REMOTE_MEMORY_DIR"):
+                    _ = environment.pop(name, None)
+    except (OSError, ValueError) as error:
         print(f"ERROR: {error}", file=sys.stderr)
         raise _LaunchFailed(1) from error
-    if isinstance(selected, accounts.LegacyHomeLaunch):
-        for name in ("CLAUDE_CONFIG_DIR", "CLAUDE_CODE_REMOTE_MEMORY_DIR"):
-            _ = environment.pop(name, None)
-    else:
-        environment["CLAUDE_CONFIG_DIR"] = str(selected.dir)
-        environment["CLAUDE_CODE_REMOTE_MEMORY_DIR"] = str(Path.home() / ".claude")
     _ = environment.pop("CLAUDE_CODE_OAUTH_TOKEN", None)
     for name in ("CLAUDE_CONFIG_DIR", "CLAUDE_CODE_REMOTE_MEMORY_DIR", "CLAUDE_CODE_OAUTH_TOKEN"):
         _ = os.environ.pop(name, None)
@@ -170,19 +196,22 @@ def _prepare_launch(turn: ClaudeTurn, environment: dict[str, str]) -> PreparedCl
     if isinstance(loaded, nix_env.Refused):
         print(loaded.reason, file=sys.stderr)
         raise _LaunchFailed(1)
-    configuration = models_registry.optional_launch_snapshot(loaded.env)
-    if isinstance(configuration, models_registry.UnreadableLaunchModelConfiguration):
-        return PreparedClaudeLaunch(turn.model, environment, loaded, ())
-    model = models_registry.claude_model(turn.model, configuration.environment(loaded.env)) if turn.model else ""
+    if isinstance(configuration, models_registry.FreshLaunchConfiguration):
+        configuration = models_registry.optional_launch_snapshot(loaded.env)
+    if isinstance(role, staff.WorkerRoleUnknown):
+        model = turn.model
+    if model and not isinstance(configuration, models_registry.UnreadableLaunchModelConfiguration):
+        model = models_registry.claude_model(model, configuration.environment(loaded.env))
     window = models_registry.compact_window_arguments("worker", configuration=configuration)
-    return PreparedClaudeLaunch(model, environment, loaded, tuple(window))
+    return PreparedClaudeLaunch(model, environment, loaded, tuple(window), role)
 
 
 def prepare_launch(turn: ClaudeTurn) -> PreparedClaudeLaunch | NotDelivered:
-    """Prepare the account and model before assign writes the launch records."""
+    """Read the launch configuration before assign writes its records."""
     with _environment(turn) as environment:
         try:
-            return _prepare_launch(turn, environment)
+            member = staff.StaffId(turn.staff_id) if turn.staff_id else member_launch.LAUNCH_WITHOUT_STAFF
+            return _prepare_launch(turn, environment, member=member)
         except _LaunchFailed as error:
             return NotDelivered(error.code)
 
@@ -190,7 +219,8 @@ def prepare_launch(turn: ClaudeTurn) -> PreparedClaudeLaunch | NotDelivered:
 def _start(turn: ClaudeTurn, binary: str, environment: dict[str, str],
            member: session_folder.Member | NewWorkerFolderOwner,
            launch: PreparedClaudeLaunch | ClaudeLaunchPreparation) -> BackgroundClaudeStart:
-    prepared = _prepare_launch(turn, environment) if isinstance(launch, ClaudeLaunchPreparation) else launch
+    staff_id = staff.StaffId(member.id) if isinstance(member, session_folder.Member) else member_launch.LAUNCH_WITHOUT_STAFF
+    prepared = _prepare_launch(turn, environment, member=staff_id) if isinstance(launch, ClaudeLaunchPreparation) else launch
     environment.update(prepared.environment)
     loaded = prepared.loaded
     settings = {name: value for name, value in loaded.env.items()
@@ -199,8 +229,12 @@ def _start(turn: ClaudeTurn, binary: str, environment: dict[str, str],
     settings.update({name: "" for name in environment if name not in loaded.env and name != "CONF_DIR"})
     settings.update({name: environment.get(name, "") for name in
                      ("UNIT_RUN_DIR", "UNIT_TEAM_ROLE", "MODELS_CONFIG_FILE")})
-    settings.update({name: environment[name] for name in ("CLAUDE_CONFIG_DIR", "CLAUDE_CODE_REMOTE_MEMORY_DIR")
-                     if name in environment})
+    if isinstance(prepared.role, staff.KnownWorkerRole):
+        for name in accounts.ACCOUNT_LAUNCH_VARIABLES:
+            _ = settings.pop(name, None)
+    else:
+        settings.update({name: environment[name] for name in ("CLAUDE_CONFIG_DIR", "CLAUDE_CODE_REMOTE_MEMORY_DIR")
+                         if name in environment})
     _ = settings.pop("CLAUDE_CODE_CHILD_SESSION", None)
     conversation = session_folder.claude_launch([])
     fresh = member is NewWorkerFolderOwner.PENDING_ADMISSION
@@ -218,20 +252,24 @@ def _start(turn: ClaudeTurn, binary: str, environment: dict[str, str],
                     settings[name] = start_env[name]
                 elif session_folder.FOLDER_ENV in loaded.env:
                     _ = settings.pop(name, None)
-            arguments = [binary, "--bg", *conversation.arguments, "--name", turn.name, "--dangerously-skip-permissions", "--settings",
+            arguments = ["--bg", *conversation.arguments, "--name", turn.name, "--dangerously-skip-permissions", "--settings",
                          json.dumps({"sandbox": {"enabled": False}, "env": models_registry.agent_environment(settings)})]
-            if prepared.model:
-                arguments += ["--model", prepared.model]
-            if turn.effort:
-                arguments += ["--effort", turn.effort]
+            if isinstance(prepared.role, staff.WorkerRoleUnknown):
+                if prepared.model:
+                    arguments += ["--model", prepared.model]
+                if turn.effort:
+                    arguments += ["--effort", turn.effort]
             arguments += prepared.compact_window
-            for name in ("UNIT_RUN_DIR", "UNIT_TEAM_ROLE", "MODELS_CONFIG_FILE", "UNIT_RESOLVES_ROUND", "CLAUDE_CODE_CHILD_SESSION"):
+            for name in ("UNIT_RUN_DIR", "UNIT_TEAM_ROLE", "UNIT_RESOLVES_ROUND", "CLAUDE_CODE_CHILD_SESSION"):
                 _ = start_env.pop(name, None)
             if isinstance(loaded, nix_env.Loaded):
                 start_env["NIX_ENV_ENVRC"] = str(loaded.envrc.resolve())
             else:
                 _ = start_env.pop("NIX_ENV_ENVRC", None)
-            process = subprocess.Popen(arguments, cwd=turn.cwd, env=start_env,
+            if isinstance(staff_id, str):
+                start_env["STAFF_ID"] = staff_id
+            command = accounts.prepared_worker_exec_command(prepared.role, binary, arguments)
+            process = subprocess.Popen(command, cwd=turn.cwd, env=start_env,
                                        stdout=output, stderr=subprocess.STDOUT)
             try:
                 _ = process.wait()
@@ -340,7 +378,11 @@ def open_worker(turn: ClaudeTurn, *,
                     opening = turn.run / f"{allowed.lock_reference}.opening.md"
                     _ = opening.write_text(handoff.opening(turn.prompt.read_text()))
                     prepared = replace(turn, prompt=opening)
-                started = _start(prepared, binary, environment, member, launch)
+                starting = prepared
+                if (not starting.role and isinstance(allowed.slot, worker_admission.ExistingWorkerSlot)
+                        and isinstance(allowed.slot.row.role, staff.KnownWorkerRole)):
+                    starting = replace(starting, role=allowed.slot.row.role.value)
+                started = _start(starting, binary, environment, member, launch)
                 created, pending = started.short_id, started.folder
                 return _registered(created, register_seconds)
 
