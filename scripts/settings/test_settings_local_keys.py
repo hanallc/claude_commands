@@ -211,6 +211,14 @@ print("SENT: fixture")
         self.assertEqual(cleaned.stdout, json.dumps(expected, indent=2) + "\n")
         self.assertEqual(self.settings.read_bytes(), before)
 
+    def test_smudge_applies_saved_values_only_for_listed_keys(self) -> None:
+        saved = {"precomputeCompactionEnabled": False, "model": "opus"}
+        _ = self.sidecar.write_text(json.dumps(saved))
+        incoming = {"shared": 1, "model": "sonnet"}
+        smudge = self.run_command(BASH, "scripts/settings/smudge_settings_json.sh", contents=json.dumps(incoming))
+        self.assertEqual(json.loads(smudge.stdout), {"shared": 1, "model": "opus"})
+        self.assertEqual(self.read_json(self.sidecar), saved)
+
     def test_unknown_key_is_saved_before_checkout_and_does_not_change_diff_or_status(self) -> None:
         local = {"shared": 1, "newSetting": {"enabled": True}, "voice": {"enabled": True}}
         self.write_settings(local)
@@ -226,11 +234,15 @@ print("SENT: fixture")
         self.assertEqual(self.read_json(self.settings), local)
         self.settings.unlink()
         _ = self.git("checkout", "--", "settings.json")
-        self.assertEqual(self.read_json(self.settings), local)
+        expected = {"shared": 1, "voice": {"enabled": True}}
+        self.assertEqual(self.read_json(self.settings), expected)
         self.write_settings({"shared": 1})
         restored = self.run_command(BASH, "-c", 'source scripts/settings/settings_local_keys.sh; settings_local_keys_restore')
         self.assertIn("restored", restored.stdout)
-        self.assertEqual(self.read_json(self.settings), local)
+        self.assertEqual(self.read_json(self.settings), expected)
+        unchanged = self.run_command(BASH, "-c", 'source scripts/settings/settings_local_keys.sh; settings_local_keys_restore')
+        self.assertEqual(unchanged.stdout, "")
+        self.assertEqual(self.read_json(self.settings), expected)
         self.assertEqual(len(self.sends()), 1)
 
     def test_incoming_commit_promotes_an_unlisted_key_before_head_advances(self) -> None:
@@ -259,7 +271,7 @@ print("SENT: fixture")
         clean = self.run_command(BASH, "scripts/settings/clean_settings_json.sh", contents=self.settings.read_text())
         self.assertEqual(json.loads(clean.stdout), {"shared": 1, "newSetting": "edited"})
 
-    def test_merge_abort_preserves_local_settings(self) -> None:
+    def test_merge_abort_preserves_listed_local_settings(self) -> None:
         conflict = self.root / "conflict.txt"
         _ = conflict.write_text("base\n")
         _ = self.git("add", "-f", "conflict.txt")
@@ -283,15 +295,14 @@ print("SENT: fixture")
         merge = self.run_command("git", "merge", "--no-edit", "incoming", check=False)
         self.assertEqual(merge.returncode, 1, merge.stdout + merge.stderr)
         self.assertEqual(self.git("diff", "--name-only", "--diff-filter=U"), "conflict.txt\n")
-        self.assertEqual(self.read_json(self.settings), {**local, **incoming})
+        self.assertEqual(self.read_json(self.settings), {**incoming, "voice": local["voice"]})
         self.assertEqual(self.git("show", ":settings.json"), json.dumps(incoming, indent=2) + "\n")
         self.assertEqual(self.git("show", "HEAD:settings.json"), json.dumps({"shared": 1}, indent=2) + "\n")
         self.assertEqual(self.git("hash-object", "--path=settings.json", "settings.json").strip(), blob)
 
         abort = self.run_command("git", "merge", "--abort", check=False)
         self.assertEqual(abort.returncode, 0, abort.stdout + abort.stderr)
-        restored = cast(dict[str, object], self.read_json(self.settings))
-        self.assertEqual({key: restored.get(key) for key in ("shared", *local)}, {"shared": 1, **local})
+        self.assertEqual(self.read_json(self.settings), {"shared": 1, "voice": local["voice"]})
         self.assertEqual(self.git("status", "--porcelain", "--untracked-files=no"), "")
 
     def test_clean_keeps_keys_from_each_index_stage(self) -> None:
@@ -318,7 +329,7 @@ print("SENT: fixture")
         self.assertIn("settings.json", self.git("status", "--porcelain", "--untracked-files=no"))
         self.assertEqual(self.sends(), [])
 
-    def test_missing_head_keeps_live_order_and_preserves_live_and_saved_values(self) -> None:
+    def test_missing_head_keeps_live_order_and_ignores_unlisted_saved_values(self) -> None:
         self.write_settings({"shared": 1, "newSetting": "local"})
         _ = self.refresh()
         before = self.settings.read_bytes(), self.sidecar.read_bytes(), self.history.read_bytes()
@@ -329,7 +340,7 @@ print("SENT: fixture")
         self.assertEqual(clean.stderr, "")
         self.assertFalse((self.root / "settings.local-keys.errors.log").exists())
         smudge = self.run_command(BASH, "scripts/settings/smudge_settings_json.sh", contents='{"shared": 1}\n')
-        self.assertEqual(json.loads(smudge.stdout), {"shared": 1, "newSetting": "local"})
+        self.assertEqual(json.loads(smudge.stdout), {"shared": 1})
         self.assertEqual(smudge.stderr, "")
         self.assertEqual((self.settings.read_bytes(), self.sidecar.read_bytes(), self.history.read_bytes()), before)
 

@@ -146,8 +146,10 @@ An open Studio takes a new switch state on its next refresh.
 The **GitHub unlock** card follows this switch. Its Days slider and Go button set `github_unlock_days`.
 The card lists each machine as unlocked until a time with the days left, locked, or unknown.
 A Go confirmation says "Change from <live> to <choice> days." The change writes the key on both machines through `tune.py`.
-The card note says that each machine uses the new time at its next relock check, that a Go does not need `github-warmup`, and that a locked machine stays locked until `github-warmup` runs on it.
-The relock check is the `github-relock` job from the nixos repo; before that job is installed, a Go changes only the stored key and the shown end time.
+The Settings page refreshes the dates as soon as the save succeeds.
+It uses the same end as `github-warm-status`. The end is unknown for a warm cache with no warm-up time.
+The `github-relock` job reads the new setting at its next five-minute check.
+A locked machine stays locked until `github-warmup` runs on it.
 The dialog offers Bug, Question, Proposal, Investigation, Enhancement, Task, and Scheduled.
 A Task files a List item of type Task, and the chosen assignee owns it (List 1114). It asks for no mockup.
 The dialog has no Feedback type. The server still reads old Feedback records and drafts.
@@ -865,9 +867,10 @@ The console badge can show a partial count from readable sources.
 Review requests For you rows with `for-you=1` on index requests.
 The server omits those rows from index responses to older tabs.
 
-`/console/review.html` replaces the Changes, Questions and Investigations navigation pages.
-The old addresses redirect to Review with the corresponding type filter.
+`/console/review.html` is the Review navigation page.
+Old Questions and Investigations addresses redirect to Review with their type filter.
 The redirect retains the owner, filters, sort and open item.
+The old Changes address redirects to Review. A Changes address with a record key opens its card.
 Legacy `row` fields become `item` fields.
 Old Investigations links with `show=not-read`, `show=answer ready`, or `show=read` select Open.
 Old Investigations links with `show=open` select Open.
@@ -967,7 +970,9 @@ A page never shows a staff id code.
 These questions have the state Open and retain their previous count totals.
 They have no answer control until an owner becomes available.
 
-The Type row has All, For you, Changes, Investigations, Proposals and Efficiencies.
+The Type row has All, For you, Investigations, Proposals and Efficiencies.
+Review omits Changes from the table and its counts.
+Change links by key open standalone cards. The saved records and links remain available to For you, Studio and List items.
 The Studio shows filed questions and answers. Review retains unresolved legacy replies under All.
 An old Question or Response filter link still selects that filter for legacy records.
 Legacy Bug records remain visible under All and in searches by ID.
@@ -1274,7 +1279,7 @@ An address with only `item` selects All and clears the filters.
 The default order uses the existing urgency levels and age.
 Questions use a violet circle-help icon.
 Responses use a gold inbox icon and a gold card border.
-Changes use a blue diff icon.
+Standalone change cards use a blue diff icon.
 Investigations use a teal microscope icon.
 Proposals use a pink lamp icon.
 Efficiencies use a lime zap icon.
@@ -1460,7 +1465,7 @@ Each server that handles scoped replies needs the proof store for the records it
 
 #### Other Review actions
 
-Changes offer Works and Does not work in the closing group.
+Standalone change cards offer Works and Does not work in the closing group.
 Ask showrunner to check, Ask question and Send feedback transfer the change to the showrunner.
 Investigations offer Mark read and Send feedback in that group.
 Proposals and efficiencies offer Approve, Decline and Send feedback in that group.
@@ -2737,7 +2742,7 @@ If Mark read requests the next step, it adds the words to that request.
 Opening a row leaves its unread state and status chip unchanged.
 This rule also applies to direct links, refreshes, and reloads.
 A newer update stays unread if it arrives before the read saves.
-After the item is read, the log shows “Question Q<n> — nate” and “Answer — <producer>” at their recorded times.
+After the item is read, the log shows “Question — nate” and “Answer — <producer>” at their recorded times.
 Each of these rows has a left bar in the Review question color and a bold Question or Answer label.
 The List and Review use the same question color rule.
 Mark read restores the List queue for the saved item state and its active parking condition.
@@ -3178,6 +3183,22 @@ The Top priority band follows these filters and scrolls with the page.
 The band has 20 px of space above it and 20 px below it.
 A render failure gives a 503 page with **The Studio page is not available.** and logs `review-links studio:`.
 
+Studio reads and saves linked cards at `/console/studio/card`.
+An inline Question read also supplies the key of its List item.
+The shared card save checks the token and revision before it writes the native record.
+Studio shows the saved replies in the exchange.
+Studio and Review use the same Waiting reason label and style.
+Staff commands still read and write the native records.
+
+The Studio dialog and the New item command use `/console/studio/new-item`.
+The Studio also uses this route when its page is unavailable.
+When the receipt verifies a List item, its link opens the item in Studio and keeps the other console frames.
+New filings save the Studio card URL as evidence.
+The URL opens the card inside the console.
+Details uses the same URL form for saved Review links in Notes and other fields.
+A failed Studio card save records the Studio page and card in the Bug.
+The shared attachment handler serves saved images at `/console/attachment` and accepts the original attachment URLs.
+
 Each row shows the item type as one icon before the title (item 941).
 The Studio defines the type icons once. Rows and Type chips reference those SVG symbols.
 The page has one title editor template. Each editable row supplies its signed request when the row expands.
@@ -3452,11 +3473,11 @@ An unread reply stays unread when the question closes.
 To close a filed question that no longer applies, run `the_list.py close --id L<n> --words "<reason>" --source <name>`.
 Use one nonempty line for `--source`. Omit the clock time and the log separator ` — `.
 The command checks permission under the source and List locks.
-For an open source, one write withdraws the question and saves the closing words, List destination, caller, and `--source`.
+For an open source, one write saves the withdrawal, the closing words, the List destination, and the caller.
 If that write fails, the List row stays open and Nate can still answer.
 If the source is already closed, the command saves the same details before filing.
 After the source write, ordinary filing or a retry saves the closed exchange and the closing words together.
-The **Closed** log entry credits `--source` for the closing words.
+The **Closed** log entry on the List credits the caller for the closing words.
 The **Closed** log entry records the name of a non-producer who closes the item. Studio omits this field.
 If filing leaves the row open after withdrawal, any caller with close permission can finish it with the saved words.
 The log names the caller who closes the row after another caller saves the withdrawal.
@@ -3483,7 +3504,7 @@ For older withdrawals, the command checks the List log for the prior state.
 Studio and producer edits preserve the question type until filing confirms the saved close.
 If the initial exchange closed without an answer, a type edit verifies the exchange receipt and syncs its directory.
 The edit clears the exchange journal if every entry matches the saved row and receipt.
-A filing that brings a closed original question with no open exchange closes a **Working** question to Nate.
+A filing can close a **Working** question to Nate when the original question closes. A reopen keeps the item open.
 A question Nate sends from **New item** starts in **Working**.
 Send and restart recovery file the question with the stable request key from the locked submission.
 They keep the original keeper and number for a reserved row.
@@ -3534,9 +3555,11 @@ The reply mark stays when Nate answers the original question or when the asker o
 The **Answered** filter includes parked question items with an unread reply.
 An **Answered** item shows the words box and **Mark read** even when another question awaits a reply.
 An **Answered** Question offers **Mark read** after its unread mark clears.
-**Ask a follow-up** names the item producer when available and the record keeper otherwise.
-The follow-up uses the recipient on the button.
-**Mark read** saves any words beside the button for delivery to the question owner.
+**Ask a follow-up** appears in the button row whenever nate can ask a follow-up.
+It names the available item owner or the List keeper.
+**Mark read** with words and **Tell** use the same recipient.
+Studio shows each saved question time and answer time once.
+The follow-up heading shows “Question from nate” and the time before and after the reply.
 It closes Nate's own question with “Read by nate” or returns a question to Nate to **Working**.
 When the action closes the question, its tooltip says “Mark read closes this question.”
 Studio refuses **Mark read** with words if the owner changed after the form opened.
@@ -4770,6 +4793,7 @@ Both machines import `/etc/nixos/modules/common/review-links.nix`. It defines th
 - The configured sweep deletes expired snapshots.
   A session end deletes nothing.
 - The skill gives a link only after `curl` on the same machine returns `200`, and only for the review-links service, never for a hand-run server.
+- Pages and messages show no I, C, Q, P or E number (List 2304). A change with a List item shows the item as `#2290`. A change with no item shows no number. The change details show `item: #2290` and the For you Item field shows `#2290`. Commands in messages keep the row and question ids, so an agent can act on them.
 
 ## Gotchas
 

@@ -291,9 +291,23 @@ Stopping the group move retains the replacement's account and creates no recover
 A move without a pending takeover starts the paused director on the target account and leaves its workers in place.
 The first prompt gives the move reason, the source and target accounts, and the pause notice.
 The prompt omits the account sentence when the labels match.
-A retry uses the source account from the saved move request and gives the reason `retry account move`.
-When the saved request has no source account, the retry uses the source account that it proved from the live session.
+A move uses the source account that it proves from the live session.
+A child move uses the source account that its parent proved.
+A move from the Accounts page uses the source account that the page saw in the live inventory.
+When no session proves a source account, the move uses the current home if it is neither the saved source nor the saved target.
+When the current home is on the target and the saved request has no source account, the move uses the current home.
+Otherwise it uses the source account from the saved move request.
+The move saves the proved source account before it stops the director.
+A retry gives the reason `retry account move`.
 A retry that times out on a busy row keeps the saved move request, so a later retry can still send the notice.
+A busy retry that passes to a child process keeps the saved request when the child times out.
+After a busy timeout of a saved retry, the logged command is `retry <request id> <native session id>`.
+That command retries only that session's saved request, so a second timeout still keeps the request.
+It stops when the request is gone or a newer request replaced it.
+`retry` refuses an empty native session id.
+After a busy timeout of an Accounts retry, the logged command is the `batch` command with `--why "retry account move"`.
+That command starts a new move with the retry reason.
+When the native session id is unknown, the log reports the move as pending with its reason and gives no command.
 Start the move from a different pane. The same-pane rule for a pending takeover still applies.
 If Herdr refuses the Codex pause notice, the move stays pending.
 If the paused director is live on the target account, each retry sends the notice to that session.
@@ -562,7 +576,8 @@ Each producer uses its own tab in the `producers` workspace of the shared herdr 
 It takes the family, model, and effort from the current producer profile.
 `pane_launch` reads `--effort` and `--autocompact` as options with a value.
 
-Claude launches use the auto-compact window for producer, showrunner, unit, or worker from `[compact_windows]` in `config/models.conf`.
+Until the 6b publication, Claude launches read the role window from `[compact_windows]` in `config/models.conf`.
+After publication, Claude launches read the role's `.compact_window` setting from `[roles]`.
 The role window applies on start, restart, account move, relaunch, transfer, and resume.
 The unit session's recorded window takes precedence over its role setting.
 An absent key or the value `auto` leaves the window to Claude.
@@ -578,14 +593,17 @@ First admission binds the new conversation to the existing producer row.
 A retry uses the saved admission record to complete the launch or bind the live conversation.
 If an interruption occurs after tab creation and before the admission write, a retry can leave an extra shell tab open.
 
-`producer_defaults.model` in `config/models.conf` is the one saved profile of all producers, in the form `family:model:effort`.
-`agents set-model producers` writes it.
-`models_registry.producer_launch_settings()` validates it for each producer start, restart, resume, move, transfer, and clone.
-No row for one producer exists. A `[producers]` section in the file has no effect.
+`agents set-model producers` saves the default producer profile as `family:model:effort`.
+Until the 6b publication, the command writes `model` in `[producer_defaults]`.
+After publication, the command writes `producer.model` in `[roles]`.
+`models_registry.producer_launch_settings()` validates the profile for each producer start, restart, resume, move, transfer, and clone.
+A named producer profile in `[roles]` uses `producer.instance.model`.
+
+After the 6b publication, the default row has this form.
 
 ```ini
-[producer_defaults]
-model=claude:fable:medium
+[roles]
+producer.model=claude:fable:medium
 ```
 
 The model name is an alias that the shared model registry resolves.
@@ -632,6 +650,15 @@ A Claude compaction summary is one block. A Codex compaction summary is encrypte
 The reader finds transcripts through `scripts/lib/transcripts.py` and reads from the end of the file in windows that double.
 `config/catch_up.conf` sets the default block count, the characters kept from one message, the tool line length and the first read window. Times use the user's zone.
 
+`scripts/agents/catch_up.py NATIVE_ID --since-compaction` prints the last compaction and all later blocks in transcript order.
+The compaction block shows the Claude summary or the Codex compaction time.
+If the block count is below `blocks` in `config/catch_up.conf`, the reader adds earlier blocks up to that total.
+The `--blocks` option has no effect with `--since-compaction`.
+Earlier blocks print before the compaction in transcript order.
+The reader skips blocks with empty text.
+If the transcript has no compaction, the reader prints from the start.
+The message and tool line limits come from `config/catch_up.conf`.
+
 `scripts/agents/catch_up.py NATIVE_ID --user-prompts --near ISO_TIME [--minutes N]` reads typed prompts from the saved transcript.
 `near_minutes` in `config/catch_up.conf` sets the default window on each side of `ISO_TIME` to 10 minutes.
 If `ISO_TIME` has no offset, the reader uses the user's time zone.
@@ -640,7 +667,7 @@ It skips tool results, hook text, system reminders and messages from other sessi
 
 ### Create a producer
 
-`agents add-producer NAME` validates `producer_defaults.model` in `config/models.conf`.
+`agents add-producer NAME` validates the producer profile in `config/models.conf`.
 The create command validates the name and records the README text before it writes the README.
 The staff owner publishes the creation machine and creation ID under `[producer_creations]`.
 The staff owner compares names without case distinctions and refuses a claim when a marker or staff row exists.

@@ -137,8 +137,8 @@ class AstraReviewTests(StaffTestCase):
             _ = reply.write_text("Held reviewer evidence.\n")
             return design_roles.SubmittedRoleTurn(reply, design_roles.design_directory(design.placement.design_id))
 
-        with patch.dict(os.environ, {**self.environment, "CLAUDE_CODE_SESSION_ID": "fixture-holder"}), \
-                patch.object(staff, "runtime_id", return_value="fixture-holder"), \
+        with patch.dict(os.environ, {**self.environment, "CODEX_THREAD_ID": fixture_runtime_id("fixture-holder")}), \
+                patch.object(astra_review, "fresh_review", side_effect=AssertionError("held review started a fresh job")), \
                 patch.object(design_roles, "dispatch_turn", side_effect=dispatch), \
                 patch.object(astra_review, "workers_label", side_effect=AssertionError("held review started a fresh exec")), \
                 contextlib.redirect_stdout(io.StringIO()) as output:
@@ -163,8 +163,8 @@ class AstraReviewTests(StaffTestCase):
         self.assertEqual(self.world.requests, [])
 
     def test_busy_held_reviewer_is_reported_without_a_fresh_thread_or_prompt(self) -> None:
-        with patch.dict(os.environ, {**self.environment, "CLAUDE_CODE_SESSION_ID": "fixture-holder"}), \
-                patch.object(staff, "runtime_id", return_value="fixture-holder"), \
+        with patch.dict(os.environ, {**self.environment, "CODEX_THREAD_ID": fixture_runtime_id("fixture-holder")}), \
+                patch.object(astra_review, "fresh_review", side_effect=AssertionError("busy role started a fresh job")), \
                 patch.object(design_roles, "dispatch_turn", side_effect=AssertionError("busy role dispatched")), \
                 patch.object(astra_review, "workers_label", side_effect=AssertionError("busy role used fresh exec")), \
                 contextlib.redirect_stderr(io.StringIO()) as errors:
@@ -195,6 +195,24 @@ class AstraReviewTests(StaffTestCase):
         })
         stamp = datetime.fromisoformat(cast(str, saved["assigned_at_utc"]).replace("Z", "+00:00"))
         self.assertEqual(stamp.utcoffset(), timedelta(0))
+
+    def test_unregistered_caller_waits_for_the_legacy_review_and_prints_it(self) -> None:
+        self.assertIsNone(staff.snapshot().by_current_session(self.environment["CODEX_THREAD_ID"]))
+        with (patch.object(astra_review, "fresh_review", side_effect=AssertionError("started a document job")),
+              patch.object(astra_review, "read_review_caller", wraps=astra_review.read_review_caller) as read):
+            result = self.run_script(str(self.document))
+        read.assert_called_once_with()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(self.fixture.agent.final, result.stdout)
+        self.assertIn(("agent", "wait"), [entry[:2] for entry in self.world.commands])
+
+    def test_staff_read_failure_keeps_the_original_error(self) -> None:
+        failure = staff.StaffUnreadable("fixture staff read failed")
+        with (patch.object(staff, "snapshot", side_effect=failure) as snapshot,
+              self.assertRaises(staff.StaffUnreadable) as caught):
+            _ = self.run_script(str(self.document))
+        self.assertIs(caught.exception, failure)
+        snapshot.assert_called_once_with()
 
     def test_phase_prompt_copies_the_selected_open_phase_and_history_identity(self) -> None:
         unit = self.root / "unit-run"

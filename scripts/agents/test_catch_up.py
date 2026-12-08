@@ -1,7 +1,7 @@
 """The catch-up reader prints the last blocks of a saved conversation of either family."""
 from __future__ import annotations
 
-from contextlib import AbstractContextManager, redirect_stderr, redirect_stdout
+from contextlib import AbstractContextManager, nullcontext, redirect_stderr, redirect_stdout
 import io
 import json
 import os
@@ -12,6 +12,7 @@ import unittest
 from unittest import mock
 
 from scripts.agents import catch_up
+from scripts.lib import transcripts
 
 CODEX_ID = "01a18dbb-0000-7000-8000-00000000c0de"
 CLAUDE_ID = "c27e8199-0000-4000-8000-0000000c1a0d"
@@ -76,13 +77,16 @@ class CatchUpTests(unittest.TestCase):
             os.environ, {**environment, "HOME": str(self.home), "USER_ZONE": "UTC", "CONF_DIR": str(self.home / "config")},
             clear=True)))
         (self.home / "config").mkdir()
-        _ = (self.home / "config/catch_up.conf").write_text(
-            "".join(f"# whole: 1..1073741824\n{key}={value}\n" for key, value in
-                    (("blocks", 150), ("message_chars", 4000), ("tool_chars", 200), ("window_bytes", 8388608)))
-            + "# whole: 0..\nnear_minutes=8\n",
-            encoding="utf-8")
+        self.write_config(150)
         self.codex = self.write(".codex/sessions/2026/11/13", f"rollout-2026-11-13T12-00-00-{CODEX_ID}.jsonl", CODEX_RECORDS)
         self.claude = self.write(".claude5/projects/-home-fixture", f"{CLAUDE_ID}.jsonl", CLAUDE_RECORDS)
+
+    def write_config(self, blocks: int) -> None:
+        _ = (self.home / "config/catch_up.conf").write_text(
+            "".join(f"# whole: 1..1073741824\n{key}={value}\n" for key, value in
+                    (("blocks", blocks), ("message_chars", 4000), ("tool_chars", 200), ("window_bytes", 8388608)))
+            + "# whole: 0..\nnear_minutes=8\n",
+            encoding="utf-8")
 
     def write(self, folder: str, name: str, records: list[dict[str, object]]) -> Path:
         path = self.home / folder / name
@@ -92,6 +96,210 @@ class CatchUpTests(unittest.TestCase):
 
     def labels(self, path: Path, count: int = 50, window: int = 8388608) -> list[tuple[str, str]]:
         return [(block.label, block.text) for block in catch_up.last_blocks(path, count, window)]
+
+    def since_compaction_output(self, native_id: str, *options: str) -> str:
+        output = io.StringIO()
+        with redirect_stdout(output):
+            self.assertEqual(catch_up.main([native_id, "--since-compaction", *options]), 0)
+        return output.getvalue()
+
+    def test_since_compaction_starts_at_the_latest_claude_summary(self) -> None:
+        self.write_config(2)
+        boundary: dict[str, object] = {"type": "system", "subtype": "compact_boundary"}
+        first = [boundary, *CLAUDE_RECORDS[:6]]
+        second: list[dict[str, object]] = [
+            boundary, {"type": "attachment"},
+            claude_record(9, "user", "Second summary.", isCompactSummary=True),
+            claude_record(10, "user", "Continue from the summary."),
+            claude_record(11, "assistant", [{"type": "text", "text": "The transfer is complete."}]),
+        ]
+        path = self.write(str(self.claude.parent), self.claude.name, first)
+        self.assertTrue(self.since_compaction_output(f"session:{CLAUDE_ID}").startswith(
+            f"{path.resolve()}: 5 blocks, times in UTC\n"
+            + "\n[11-13 22:01:00] compaction summary\nThis session is being continued.\n"))
+
+        _ = self.write(str(self.claude.parent), self.claude.name, [*first, *second])
+        self.assertEqual(self.since_compaction_output(f"session:{CLAUDE_ID}"),
+                         f"{path.resolve()}: 3 blocks, times in UTC\n"
+                         + "\n[11-13 22:09:00] compaction summary\nSecond summary.\n"
+                         + "\n[11-13 22:10:00] user\nContinue from the summary.\n"
+                         + "\n[11-13 22:11:00] assistant\nThe transfer is complete.\n")
+
+    def test_since_compaction_respects_a_claude_boundary_without_a_summary(self) -> None:
+        self.write_config(1)
+        self.assertEqual(self.since_compaction_output(f"session:{CLAUDE_ID}"),
+                         f"{self.claude.resolve()}: 1 blocks, times in UTC\n"
+                         + "\n[11-13 22:08:00] assistant\nThe row is correct.\n")
+
+    def test_since_compaction_doubles_the_window_and_skips_a_partial_line(self) -> None:
+        before, compaction, partial, after = (
+            (json.dumps(record) + "\n").encode() for record in (
+                codex_message(1, "user", "x" * 4000),
+                codex_item(2, {}, "compacted"),
+                codex_item(3, {}, "compacted"),
+                codex_message(4, "assistant", "The task is complete."),
+            )
+        )
+        data = before + compaction + b"invalid " + partial + after
+        window = len(partial) + len(after)
+        with (
+            io.BytesIO(data) as stream,
+            mock.patch.object(transcripts, "open_transcript", return_value=nullcontext(stream)),
+            mock.patch.object(stream, "seek", wraps=stream.seek) as seek,
+            mock.patch.object(catch_up, "record_blocks", wraps=catch_up.record_blocks) as record_blocks,
+        ):
+            blocks = catch_up.blocks_since_compaction(self.codex, 1, window)
+        seek.assert_any_call(len(data) - window - 1)
+        seek.assert_any_call(len(data) - 2 * window - 1)
+        self.assertEqual(record_blocks.call_args_list,
+                         [mock.call(compaction), mock.call(b"invalid " + partial), mock.call(after)])
+        self.assertEqual([(block.label, block.at, block.text) for block in blocks], [
+            ("compaction", "2026-11-13T21:02:00.000Z", "The Codex summary is encrypted."),
+            ("assistant", "2026-11-13T21:04:00.000Z", "The task is complete."),
+        ])
+
+    def test_window_keeps_a_compaction_at_its_exact_start(self) -> None:
+        before, compaction, after = (
+            (json.dumps(record) + "\n").encode() for record in (
+                codex_message(1, "user", "Earlier turn."),
+                codex_item(2, {}, "compacted"),
+                codex_message(3, "assistant", "Later turn."),
+            )
+        )
+        window = len(compaction) + len(after)
+        with (
+            io.BytesIO(before + compaction + after) as stream,
+            mock.patch.object(transcripts, "open_transcript", return_value=nullcontext(stream)),
+            mock.patch.object(stream, "seek", wraps=stream.seek) as seek,
+        ):
+            blocks = catch_up.blocks_since_compaction(self.codex, 2, window)
+            self.assertEqual([block.label for block in blocks], ["compaction", "assistant"])
+            self.assertEqual(seek.call_args_list, [mock.call(0, 2), mock.call(len(before) - 1), mock.call(len(before))])
+            seek.reset_mock()
+
+            self.assertEqual(catch_up.last_blocks(self.codex, 2, window), blocks)
+            self.assertEqual(seek.call_args_list, [mock.call(0, 2), mock.call(len(before) - 1)])
+
+    def test_since_compaction_keeps_the_codex_time_and_later_turns(self) -> None:
+        self.write_config(6)
+        output = self.since_compaction_output(f"codex:{CODEX_ID}")
+        self.assertEqual(output, f"{self.codex.resolve()}: 7 blocks, times in UTC\n"
+                         + "[11-13 21:02:00] compaction: The Codex summary is encrypted.\n"
+                         + "\n[11-13 21:05:00] assistant\nI will read the list.\n"
+                         + "[11-13 21:06:00] tool exec: cat current.md\n"
+                         + "[11-13 21:07:00] result: next-item-number: 92\n"
+                         + '[11-13 21:08:00] tool wait: {"cell_id":"382"}\n'
+                         + "[11-13 21:09:00] result: Script completed\n"
+                         + "\n[11-13 21:11:00] assistant\nItem 35 stays open.\n")
+
+    def test_since_compaction_prints_one_line_for_a_codex_compaction(self) -> None:
+        self.write_config(1)
+        path = self.write(str(self.codex.parent), self.codex.name, [
+            codex_message(1, "user", "Earlier turn."),
+            codex_item(2, {}, "compacted"),
+            codex_item(3, {"type": "item_completed", "item": {"type": "ContextCompaction", "id": "item-1"}},
+                       "event_msg"),
+            codex_message(4, "assistant", "Later turn."),
+        ])
+        self.assertEqual(self.since_compaction_output(f"codex:{CODEX_ID}"),
+                         f"{path.resolve()}: 2 blocks, times in UTC\n"
+                         + "[11-13 21:02:00] compaction: The Codex summary is encrypted.\n"
+                         + "\n[11-13 21:04:00] assistant\nLater turn.\n")
+
+    def test_since_compaction_uses_the_latest_codex_record_and_configured_limits(self) -> None:
+        self.write_config(2)
+        path = self.write(str(self.codex.parent), self.codex.name, [
+            *CODEX_RECORDS,
+            codex_item(12, {"replacement_history": []}, "compacted"),
+            codex_item(13, {"type": "custom_tool_call", "name": "exec", "input": "x" * 201}),
+            codex_message(14, "assistant", "y" * 4001),
+        ])
+        self.assertEqual(self.since_compaction_output(f"codex:{CODEX_ID}"),
+                         f"{path.resolve()}: 3 blocks, times in UTC\n"
+                         + "[11-13 21:12:00] compaction: The Codex summary is encrypted.\n"
+                         + f"[11-13 21:13:00] tool exec: {'x' * 200}…\n"
+                         + f"\n[11-13 21:14:00] assistant\n{'y' * 4000}\n[1 more characters]\n")
+
+    def test_since_compaction_reads_from_the_start_without_a_compaction(self) -> None:
+        self.write_config(1)
+        claude_records = [claude_record(1, "user", "Start."),
+                          claude_record(2, "assistant", [{"type": "text", "text": "The task is complete."}])]
+        codex_records = [codex_message(1, "user", "Start."),
+                         codex_message(2, "assistant", "The task is complete.")]
+        for native_id, path, records, hour in (
+            (f"codex:{CODEX_ID}", self.codex, codex_records, 21),
+            (f"session:{CLAUDE_ID}", self.claude, claude_records, 22),
+        ):
+            with self.subTest(native_id=native_id):
+                _ = self.write(str(path.parent), path.name, records)
+                self.assertEqual(self.since_compaction_output(native_id, "--blocks", "1"),
+                                 f"{path.resolve()}: 2 blocks, times in UTC\n"
+                                 + f"\n[11-13 {hour}:01:00] user\nStart.\n"
+                                 + f"\n[11-13 {hour}:02:00] assistant\nThe task is complete.\n")
+
+    def test_since_compaction_fills_to_the_configured_total_in_transcript_order(self) -> None:
+        path = self.write(str(self.codex.parent), self.codex.name, [
+            codex_message(1, "user", "Start the task."),
+            codex_message(2, "assistant", "I will read the list."),
+            codex_message(3, "assistant", "I read the list."),
+            codex_item(4, {}, "compacted"),
+            codex_message(5, "user", "Check item 35."),
+            codex_message(6, "assistant", "Item 35 stays open."),
+        ])
+        self.write_config(5)
+        self.assertEqual(self.since_compaction_output(f"codex:{CODEX_ID}", "--blocks", "1"),
+                         f"{path.resolve()}: 5 blocks, times in UTC\n"
+                         + "\n[11-13 21:02:00] assistant\nI will read the list.\n"
+                         + "\n[11-13 21:03:00] assistant\nI read the list.\n"
+                         + "[11-13 21:04:00] compaction: The Codex summary is encrypted.\n"
+                         + "\n[11-13 21:05:00] user\nCheck item 35.\n"
+                         + "\n[11-13 21:06:00] assistant\nItem 35 stays open.\n")
+
+        for count in (2, 1):
+            with self.subTest(count=count):
+                self.write_config(count)
+                self.assertEqual(self.since_compaction_output(f"codex:{CODEX_ID}", "--blocks", "9"),
+                                 f"{path.resolve()}: 3 blocks, times in UTC\n"
+                                 + "[11-13 21:04:00] compaction: The Codex summary is encrypted.\n"
+                                 + "\n[11-13 21:05:00] user\nCheck item 35.\n"
+                                 + "\n[11-13 21:06:00] assistant\nItem 35 stays open.\n")
+
+    def test_since_compaction_extends_the_window_only_until_fill_is_complete(self) -> None:
+        compaction = (json.dumps(codex_item(3, {}, "compacted")) + "\n").encode()
+        after = (json.dumps(codex_message(4, "assistant", "The task is complete.")) + "\n").encode()
+        window = len(compaction) + len(after) + 1
+        earlier = (json.dumps(codex_message(2, "user", "p" * window)) + "\n").encode()
+        oldest = (json.dumps(codex_message(1, "user", "x" * 4000)) + "\n").encode()
+        compaction_offset = len(oldest) + len(earlier)
+        with (
+            io.BytesIO(oldest + earlier + compaction + after) as stream,
+            mock.patch.object(transcripts, "open_transcript", return_value=nullcontext(stream)),
+            mock.patch.object(stream, "seek", wraps=stream.seek) as seek,
+            mock.patch.object(catch_up, "record_blocks", wraps=catch_up.record_blocks) as record_blocks,
+        ):
+            blocks = catch_up.blocks_since_compaction(self.codex, 3, window)
+        self.assertEqual([block.label for block in blocks], ["user", "compaction", "assistant"])
+        seek.assert_any_call(compaction_offset - window - 1)
+        seek.assert_any_call(compaction_offset - 2 * window - 1)
+        self.assertNotIn(mock.call(0), seek.call_args_list)
+        self.assertEqual(record_blocks.call_args_list, [mock.call(compaction), mock.call(after), mock.call(earlier)])
+
+    def test_since_compaction_skips_empty_blocks_when_filling(self) -> None:
+        self.write_config(4)
+        path = self.write(str(self.codex.parent), self.codex.name, [
+            codex_message(1, "user", "Check item 35."),
+            codex_message(2, "assistant", "I read the list."),
+            codex_item(3, {"type": "function_call_output", "output": ""}),
+            codex_item(4, {}, "compacted"),
+            codex_item(5, {"type": "custom_tool_call_output", "output": "  \n"}),
+            codex_message(6, "assistant", "Item 35 stays open."),
+        ])
+        self.assertEqual(self.since_compaction_output(f"codex:{CODEX_ID}"),
+                         f"{path.resolve()}: 4 blocks, times in UTC\n"
+                         + "\n[11-13 21:01:00] user\nCheck item 35.\n"
+                         + "\n[11-13 21:02:00] assistant\nI read the list.\n"
+                         + "[11-13 21:04:00] compaction: The Codex summary is encrypted.\n"
+                         + "\n[11-13 21:06:00] assistant\nItem 35 stays open.\n")
 
     def test_codex_blocks_keep_messages_tools_and_the_compaction_time(self) -> None:
         self.assertEqual(self.labels(self.codex), [

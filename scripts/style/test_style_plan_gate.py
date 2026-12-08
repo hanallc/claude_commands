@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from scripts.style.ledger_test_support import ticket_owner_id
+from scripts.style.ledger_test_support import merged_not_built, ticket_owner_id
 from scripts.production.cli_fixture import process_boundary
 
 import io
@@ -65,7 +65,7 @@ class StylePlanTests(StylePlanFixture):
                     ledger = case.ledger()
                     ledger.set_tip(checkpoint, "main")
                     ledger.ticket_checkpoint(ticket, checkpoint)
-                    refused = ledger.ticket_merge(ticket)
+                    refused = merged_not_built(ledger.ticket_merge(ticket))
                     reopened, = case.ledger().proposal_findings(issue)
                     self.assertEqual(reopened.finding_id, finding.finding_id)
                     if blocked:
@@ -101,7 +101,7 @@ class StylePlanTests(StylePlanFixture):
                     ledger = case.ledger()
                     ledger.set_tip(checkpoint, "main")
                     ledger.ticket_checkpoint(ticket, checkpoint)
-                    refused = ledger.ticket_merge(ticket)
+                    refused = merged_not_built(ledger.ticket_merge(ticket))
                     self.assertEqual(len(refused), 1)
                     self.assertIsInstance(refused[0].cause, style_ledger.OuterBindingUnproved)
                     reopened, = case.ledger().proposal_findings(issue)
@@ -130,7 +130,7 @@ class StylePlanTests(StylePlanFixture):
                     ledger = case.ledger()
                     ledger.set_tip(checkpoint, "main")
                     ledger.ticket_checkpoint(ticket, checkpoint)
-                    refused = ledger.ticket_merge(ticket)
+                    refused = merged_not_built(ledger.ticket_merge(ticket))
                     self.assertEqual(refused, (style_ledger.FindingNotBuilt(finding.finding_id, NoAppliedCheck("rename")),))
                     current, = case.ledger().proposal_findings(issue)
                     self.assertEqual(current.finding_id, finding.finding_id)
@@ -166,7 +166,7 @@ class StylePlanTests(StylePlanFixture):
                     ledger = case.ledger()
                     ledger.set_tip(checkpoint, "main")
                     ledger.ticket_checkpoint(ticket, checkpoint)
-                    refused = ledger.ticket_merge(ticket)
+                    refused = merged_not_built(ledger.ticket_merge(ticket))
                     self.assertEqual(len(refused), 1)
                     self.assertIsInstance(refused[0].cause, style_ledger.OuterBindingBlocked | style_ledger.OuterBindingUnproved)
                     current, = case.ledger().proposal_findings(issue)
@@ -218,7 +218,7 @@ class StylePlanTests(StylePlanFixture):
                     ledger = case.ledger()
                     ledger.set_tip(checkpoint, "main")
                     ledger.ticket_checkpoint(ticket, checkpoint)
-                    refused = ledger.ticket_merge(ticket)
+                    refused = merged_not_built(ledger.ticket_merge(ticket))
                     self.assertEqual(len(refused), 1)
                     current_finding, = case.ledger().proposal_findings(issue)
                     self.assertEqual(current_finding.state, style_ledger.Filed(issue))
@@ -240,7 +240,7 @@ class StylePlanTests(StylePlanFixture):
         ledger = self.ledger()
         ledger.set_tip(checkpoint, "main")
         ledger.ticket_checkpoint(ticket, checkpoint)
-        refused = ledger.ticket_merge(ticket)
+        refused = merged_not_built(ledger.ticket_merge(ticket))
         self.assertEqual(len(refused), 1)
         self.assertIsInstance(refused[0].cause, style_ledger.OuterBindingBlocked)
         self.assertEqual(ledger.proposal_findings(issue)[0].finding_id, finding.finding_id)
@@ -258,7 +258,7 @@ class StylePlanTests(StylePlanFixture):
         ledger = self.ledger()
         ledger.set_tip(checkpoint, "main")
         ledger.ticket_checkpoint(ticket, checkpoint)
-        refused = ledger.ticket_merge(ticket)
+        refused = merged_not_built(ledger.ticket_merge(ticket))
         self.assertEqual(len(refused), 1)
         self.assertIsInstance(refused[0].cause, style_ledger.OuterBindingUnproved)
         self.assertEqual(ledger.proposal_findings(issue)[0].finding_id, finding.finding_id)
@@ -291,7 +291,7 @@ class StylePlanTests(StylePlanFixture):
         ledger = self.ledger()
         ledger.set_tip(checkpoint, "main")
         ledger.ticket_checkpoint(ticket, checkpoint)
-        refused = ledger.ticket_merge(ticket)
+        refused = merged_not_built(ledger.ticket_merge(ticket))
         self.assertEqual(len(refused), 1)
         self.assertIsInstance(refused[0].cause, style_ledger.OuterBindingBlocked)
         self.assertEqual(ledger.proposal_findings(issue)[0].state, style_ledger.Filed(issue))
@@ -314,7 +314,7 @@ class StylePlanTests(StylePlanFixture):
         ledger = self.ledger()
         ledger.set_tip(checkpoint, "main")
         ledger.ticket_checkpoint(ticket, checkpoint)
-        refused = ledger.ticket_merge(ticket)
+        refused = merged_not_built(ledger.ticket_merge(ticket))
         self.assertEqual(len(refused), 1)
         self.assertIsInstance(refused[0].cause, style_ledger.OuterBindingUnproved)
         self.assertEqual(ledger.proposal_findings(issue)[0].finding_id, finding.finding_id)

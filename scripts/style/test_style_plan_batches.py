@@ -19,6 +19,7 @@ from scripts.style import style_proposals
 
 from scripts.lib import berth_board
 from scripts.style import rules
+from scripts.style import style_config
 from scripts.style import style_ledger
 from scripts.production.issues import Issue, frontmatter
 
@@ -27,6 +28,55 @@ from scripts.style.style_plan_test_support import StylePlanFixture, unit_staff_i
 
 @final
 class StylePlanTests(StylePlanFixture):
+    def test_proposal_phase_checks_cells_without_preparing_all_blob_facts(self) -> None:
+        rule = self.rule("proposal-phase", "tier: C\nfamily: names\ninput_scope: file\n")
+        self.sync()
+        issue = self.approved_decision(rule, self.sources[:1], "restructure")
+        with self.ledger() as ledger:
+            finding, = ledger.proposal_findings(issue)
+            ledger.ticket_add("1", ticket_owner_id("names"), "proposal", "names", "crates/alpha",
+                              [finding.path], [rule], proposal=str(issue), finding_ids=(finding.finding_id,))
+            ledger.ticket_assign("1", "main")
+        read_tip = style_ledger._tip  # pyright: ignore[reportPrivateUsage]
+
+        def tree(repo: Path, commit: str, *, reader_source: style_config.ReaderSource) -> style_ledger.RepositoryTip:
+            self.assertEqual(reader_source, style_config.ReaderSource.RUST)
+            return read_tip(repo, commit, reader_source=style_config.ReaderSource.PYTHON)
+
+        with (mock.patch.object(style_config, "refill_reader", return_value=style_config.ReaderSource.RUST),
+              self.ledger() as ledger,
+              mock.patch.object(style_ledger, "_tip", side_effect=tree),
+              mock.patch.object(ledger, "prepare_blob_facts", side_effect=AssertionError("cells need the tree only"))):
+            self.assertEqual(ledger.proposal_cells("1"), (style_ledger.ProposalCell(rule, finding.path),))
+
+    def test_structure_phase_reads_its_findings_and_keeps_waived_manifest_sites(self) -> None:
+        manifest = self.rule("manifest-structure", "tier: D\nfamily: modules\ninput_scope: manifest\n")
+        file_rule = self.rule("file-structure", "tier: D\nfamily: modules\ninput_scope: file\n")
+        plan = self.modules_unit()
+        self.sync()
+        blobs = {definition.rule_id: definition.blob for definition in rules.load_rules(self.repo)}
+        with self.ledger() as ledger:
+            held = ledger.hold(file_rule, self.sources[0], 1, "Hold the file site", "restructure",
+                               "before", "after", blobs[file_rule], "outside")
+            waived = ledger.hold(manifest, self.sources[1], 1, "Waive the crate site", "restructure",
+                                 "before", "after", blobs[manifest], "outside")
+            excluded = ledger.hold(manifest, self.sources[2], 1, "Waive another crate site", "restructure",
+                                   "before", "after", blobs[manifest], "outside")
+            for finding in (waived, excluded):
+                ledger.waive_held(finding.finding_id, style_ledger.WaiveByPerson("user"))
+            ledger.ticket_add("1", ticket_owner_id("modules"), "structure", "modules", "crates/alpha",
+                              [self.sources[0]], [file_rule, manifest],
+                              cells=((file_rule, self.sources[0]), (manifest, "crates/alpha")))
+            ledger.ticket_assign("1", "main")
+            with mock.patch.object(ledger, "held_findings", side_effect=AssertionError("Read only phase findings")):
+                style_plan.write_phase(ledger, ledger.ticket_get("1"), plan, plan.read_text())
+        text = plan.read_text()
+        held_section, marker, waived_section = text.partition("Waived by the user:")
+        self.assertEqual(marker, "Waived by the user:")
+        self.assertIn(held.finding_id, held_section)
+        self.assertIn(waived.finding_id, waived_section)
+        self.assertNotIn(excluded.finding_id, text)
+
     def test_secondary_structure_findings_cannot_lower_the_line_cap_below_the_primary_batch(self) -> None:
         primary = self.rule("a-renames")
         secondary = self.rule("b-structure")
@@ -134,6 +184,20 @@ class StylePlanTests(StylePlanFixture):
                     with self.subTest(decision=issue.name):
                         self.assertTrue(style_proposals.close_finished_decision(ledger, issue))
                         command.assert_any_call("close", str(issue), "--reason", f"built in {ticket_id}")
+
+    def test_refill_reads_ticket_ids_and_files_by_state(self) -> None:
+        _, ticket_id = self.combined_decision_ticket()
+        owner = ticket_owner_id("names")
+        with self.ledger() as ledger:
+            files = frozenset(ledger.ticket_get(ticket_id)["files"])
+            self.assertTrue(files)
+            self.assertEqual(ledger.assigned_ticket_ids(owner), (ticket_id,))
+            self.assertEqual(ledger.open_ticket_files(owner), files)
+            ledger.ticket_checkpoint(ticket_id, self.tip)
+            self.assertEqual(ledger.assigned_ticket_ids(owner), ())
+            self.assertEqual(ledger.open_ticket_files(owner), files)
+            _ = ledger.ticket_merge(ticket_id)
+            self.assertEqual(ledger.open_ticket_files(owner), frozenset())
 
     def test_combined_ticket_holds_each_decision_during_migration(self) -> None:
         issues, ticket_id = self.combined_decision_ticket()
