@@ -67,14 +67,7 @@ def _move(source: Path, target: Path, locks: set[Path], kind: LegacyFileKind,
             except FileNotFoundError:
                 saved = None
         if kind is LegacyFileKind.PENDING_HOLD and saved is not None:
-            if planned:
-                _validate_file(source, kind)
-            else:
-                review_hold.merge_legacy_hold(source, target, dry_run=preview is not None)
-            if preview is None:
-                source.unlink()
-            action = "Merged" if preview is None else "Would merge"
-            print(f"{action} {source} -> {target}")
+            print(f"Skipped {source}: {target} exists")
             return
 
         _validate_file(source, kind)

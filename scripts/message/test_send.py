@@ -41,6 +41,7 @@ from types import SimpleNamespace
 from typing import Literal, TextIO, cast, final, override
 from unittest import mock
 
+from scripts.adhoc_review import migrate_legacy
 from scripts.lib.py_floor_test_support import interpreter_cache_environment
 from scripts.lib.test_models_registry import write_registry
 from scripts.herdr import herdr_types
@@ -2834,6 +2835,26 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
                     self.assertEqual(delivered.count(report), 1)
                 with redirect_stderr(io.StringIO()):
                     self.assertEqual(send.release_legacy_review(session, membership).outcome, "skipped")
+
+    def test_migration_leaves_both_files_for_the_staff_batch_release(self) -> None:
+        at = self.producer_batch().timestamp()
+        batch, hold = review_hold.review_file_keys(self.staff_rows["recipient"].id)
+        saved = write_legacy_hold(batch.state_path, at, report_for="staff batch")
+        held = write_legacy_hold(hold.state_path, at, report_for="legacy hold")
+        contents = batch.state_path.read_bytes(), hold.state_path.read_bytes()
+
+        with (mock.patch.object(sys, "argv", ["migrate_legacy.py"]),
+              redirect_stdout(io.StringIO()) as output):
+            migrate_legacy.main()
+
+        self.assertEqual(output.getvalue(), f"Skipped {hold.state_path}: {batch.state_path} exists\n")
+        self.assertEqual((batch.state_path.read_bytes(), hold.state_path.read_bytes()), contents)
+        result = send.release_producer_batch(batch)
+        self.assertEqual(result.outcome, "sent", result.detail)
+        self.assertEqual(len(self.relayed), 2)
+        delivered = "\n".join(self.batch_text(message) for message in self.relayed)
+        for report in (*saved, *held):
+            self.assertEqual(delivered.count(report), 1)
 
     def test_bad_batch_does_not_hide_the_hold_for_the_same_key(self) -> None:
         for fault in ("malformed", "unreadable", "timestamp", "format"):

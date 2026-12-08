@@ -91,39 +91,28 @@ class MigrateLegacyTests(StaffTestCase):
         self.assertEqual(bad.read_text(encoding="utf-8"), "{invalid")
         self.assertEqual(unmatched.read_text(encoding="utf-8"), "9")
 
-    def test_merges_the_fixed_staff_hold_after_a_clear(self) -> None:
+    def test_leaves_the_staff_hold_beside_the_batch(self) -> None:
         member = fixture_member("showrunner", name="cleared-review")
         session = staff.native_id(fixture_runtime_id("cleared-review"))
         _ = staff.update_current_session(member.id, session)
-        key = review_hold.BatchRecipientKey(member.id)
-        old = review_hold.LegacyReviewHoldKey(member.id).state_path
-        held = write_legacy_hold(old, 10.0, report_for="staff hold")
-        saved = write_legacy_hold(key.state_path, 20.0, report_for="staff batch")
-        old_bytes, saved_bytes = old.read_bytes(), key.state_path.read_bytes()
+        batch, hold = review_hold.review_file_keys(member.id)
+        _ = write_legacy_hold(hold.state_path, 10.0, report_for="staff hold")
+        _ = write_legacy_hold(batch.state_path, 20.0, report_for="staff batch")
+        saved = batch.state_path.read_bytes(), hold.state_path.read_bytes()
+        skipped = f"Skipped {hold.state_path}: {batch.state_path} exists\n"
 
-        self.assertIn(f"Would merge {old} -> {key.state_path}", self.migrate("--dry-run"))
-        self.assertEqual((old.read_bytes(), key.state_path.read_bytes()), (old_bytes, saved_bytes))
-        self.assertIn(f"Merged {old} -> {key.state_path}", self.migrate())
-        self.assertFalse(old.exists())
-        _ = old.write_bytes(old_bytes)
-        self.assertIn(f"Merged {old} -> {key.state_path}", self.migrate())
-        self.assertFalse(old.exists())
-
-        with review_hold.pause_lock(member.id):
-            batch = review_hold.reserve_producer_batch(key, 25.0, force=True, schedule=False)
-        assert isinstance(batch, review_hold.ReservedMessageBatch)
-        self.assertCountEqual((message.text for message in batch.messages), (*saved, *held))
-        self.assertEqual(self.migrate(), "")
+        self.assertEqual(self.migrate("--dry-run"), skipped)
+        self.assertEqual(self.migrate(), skipped)
+        self.assertEqual(self.migrate(), skipped)
+        self.assertEqual((batch.state_path.read_bytes(), hold.state_path.read_bytes()), saved)
 
     def test_moves_the_unstaffed_hold_to_its_session_batch(self) -> None:
         session = fixture_runtime_id("unstaffed-review")
         key = review_hold.BatchRecipientKey(session)
         old = review_hold.LegacyReviewHoldKey(session).state_path
         reports = write_legacy_hold(old, 10.0)
-        key.state_path.parent.mkdir(parents=True)
-        key.state_path.touch()
 
-        self.assertIn(f"Merged {old} -> {key.state_path}", self.migrate())
+        self.assertIn(f"Moved {old} -> {key.state_path}", self.migrate())
         self.assertFalse(old.exists())
         with review_hold.pause_lock(staff.StaffId(session)):
             batch = review_hold.reserve_producer_batch(key, 15.0, force=True, schedule=False)

@@ -30,7 +30,9 @@ Run `scripts/lib/py scripts/adhoc_review/migrate_legacy.py --dry-run` on each ma
 Run again without `--dry-run` before the current session IDs change.
 The command uses the local staff record.
 It keeps the newer count when both keys exist.
-It combines pending messages from old holds and leaves delivery archives at their original paths.
+The command moves a legacy hold to the batch path if the batch does not exist.
+If the batch exists, the command prints one skip line and leaves the legacy hold in place.
+Delivery archives keep their original paths.
 If either review file is unreadable or invalid, the command leaves both files in place.
 
 ### The study layout (`~/.local/state/nightly-review/token-study/`)
