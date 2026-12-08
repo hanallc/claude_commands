@@ -60,8 +60,12 @@ if to == os.environ.get("FAIL_FIRST_FOR"):
     except FileExistsError:
         pass
     else:
-        print("FAILED: the worker stopped")
-        raise SystemExit(3)
+        print(f"send.py: no roster session has address {to}", file=sys.stderr)
+        raise SystemExit(2)
+if to == os.environ.get("UNCONFIRMED_WORKER"):
+    print("FAILED: worker message delivery unconfirmed: prompt timed out. "
+          "The message may already have arrived. Do not resend it.")
+    raise SystemExit(3)
 if to == os.environ.get("REFUSED") or len(list(root.glob("started-*"))) < int(os.environ["TOGETHER"]):
     print("QUEUED: relay timed out after 40 s")
     raise SystemExit(1)
@@ -1546,6 +1550,28 @@ class BroadcastTests(unittest.TestCase):
         self.assertEqual([command[1] for command in self.sends()], ["worker:run/resumed", "worker:run/resumed"])
         self.assertEqual(output.splitlines(), ["Workers", "  resumed - sent (started during the send)", "Sent to 1 sessions."])
 
+    def test_announcement_refresh_sends_to_same_named_workers_in_other_units(self) -> None:
+        first = entry("impl", "worker:first/impl", role="worker", director=roster.UnderDirector("first", "", ""))
+        second = entry("impl", "worker:second/impl", role="worker", director=roster.UnderDirector("second", "", ""))
+        self.rows = [first]
+        self.refreshed_rows = [first, second]
+        code, output, errors = self.run_main("--announcement", "--workers", "Update")
+        self.assertEqual((code, errors), (0, ""), output)
+        self.assertCountEqual([command[1] for command in self.sends()], ["worker:first/impl", "worker:second/impl"])
+        self.assertIn("  impl - sent (started during the send)", output)
+
+    def test_announcement_does_not_retry_an_unconfirmed_worker_send(self) -> None:
+        first = entry("impl", "worker:first/impl", role="worker", director=roster.UnderDirector("first", "", ""))
+        second = entry("impl", "worker:second/impl", role="worker", director=roster.UnderDirector("second", "", ""))
+        self.rows = [first]
+        self.refreshed_rows = [first, second]
+        code, output, errors = self.run_main("--announcement", "--workers", "Update",
+                                             UNCONFIRMED_WORKER="worker:first/impl")
+        self.assertEqual((code, errors), (1, ""), output)
+        self.assertCountEqual([command[1] for command in self.sends()], ["worker:first/impl", "worker:second/impl"])
+        self.assertIn("Sessions not reached - impl (failed: worker message delivery unconfirmed:", output)
+        self.assertIn("Sent to 1 sessions.", output)
+
     def test_announcement_reports_a_failed_roster_refresh_on_each_machine(self) -> None:
         self.rows = [entry("local", "session:local")]
         self.peer_rows = [replace(entry("remote", "session:remote"), machine="mac")]
@@ -1568,7 +1594,7 @@ class BroadcastTests(unittest.TestCase):
         self.rows = [worker, stopped]
         code, output, errors = self.run_main("--announcement", "--workers", "Update", FAILED_FOR="worker:run/running")
         self.assertEqual((code, errors), (1, ""), output)
-        self.assertEqual([command[1] for command in self.sends()], ["worker:run/running", "worker:run/running"])
+        self.assertEqual([command[1] for command in self.sends()], ["worker:run/running"])
         self.assertEqual([line for line in output.splitlines() if line.startswith("Sessions not reached")],
                          ["Sessions not reached - running (failed: fixture unavailable)"])
         self.assertIn("Not running, not sent: 1 workers (no error)", output)

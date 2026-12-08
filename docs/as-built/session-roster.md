@@ -609,7 +609,9 @@ The roster keeps these rows for direct sends and other readers.
   An ordinary broadcast prints the refusal from `send.py` for each selected non-worker with `CannotReceiveMessages`.
   These refusals do not affect the sent count or the exit status.
 - For an announcement, each machine reads its roster once more after its first send pass.
-  It sends to each selected running worker whose name has no confirmed delivery from the first pass.
+  It sends to selected workers that start during the first pass.
+  It retries a worker only when the first send failed before submission.
+  A message that `send.py` forwards to a worker's director counts as delivered.
   A Mac worker can miss the announcement if it starts after the Mac refresh while the first local pass is still sending.
   Recorded test recipients keep their staff identity for delivery and retry.
 - Broadcast reports the `KEPT` reason when the sender saves a message for a producer batch or a pause continuation.
