@@ -52,14 +52,16 @@ Run the following command from the staff session.
 
 ```sh
 ~/.claude/scripts/lib/py -m scripts.production.refused_actions file <refusal-id> \
-  --action "<action>" --why "<why>" \
+  --question "<question?>" --action "<action>" --why "<why>" \
   --answer "<answer>: <effect>" --answer "<answer>: <effect>"
 ```
 
-Each card gives the command, the permission check reason, the unit's reason, and the effects of the answers.
-Each open card has an Open question link that opens its Studio item in a dialog.
-Escape closes the dialog and restores focus to the link.
-Studio sends the answer to the unit.
+The card title asks one question. The first paragraph gives the action and why the unit tried it.
+The second paragraph gives the permission check reason.
+Each answer button sends its label to the unit. The text below the button gives the effect.
+Open Refused command to see the tool and command. Copy copies the command.
+Ask question and Later open the right control on the Studio card.
+Escape closes the dialog and restores focus to the control in For you.
 The `owner.default` setting in `config/console.conf` assigns standalone questions to `sdlc`.
 
 The watch starts when the job or a command first reads a member state without a cutoff.

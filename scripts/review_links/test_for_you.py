@@ -89,8 +89,10 @@ class ForYouTests(unittest.TestCase):
 
     def file_refusal(self, unit: staff.StaffRow, now: datetime) -> update_registration.QuestionRecord:
         draft = update_registration.RefusalQuestion(
-            f"{unit.id}/session/reset", "it cannot move the file", "mv old new", "The permission check refused the command.",
-            "The archive needs the file.", (("Move it", "The archive gets the file."), ("Keep it", "The file stays here.")))
+            f"{unit.id}/session/reset", "The unit tried to move it.", "mv old new", "The permission check refused the command.",
+            "The archive needs the file.", (update_registration.RefusalAnswer("Move it", "The archive gets the file."),
+                                            update_registration.RefusalAnswer("Keep it", "The file stays here.")),
+            "Move the file?")
         return update_registration.file_refusal_question(unit, now, draft)
 
     def refusal_members(self) -> tuple[staff.StaffSnapshot, staff.StaffRow]:

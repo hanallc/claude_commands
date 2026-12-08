@@ -320,9 +320,10 @@ class ForYouStudioTests(ListPageFixture):
         members = staff.StaffSnapshot(tuple(owner if row.id == owner.id else row for row in staff.snapshot().rows) + (unit,))
         _ = (self.root / "staff.json").write_text(json.dumps({"schema": 1, "rows": [row.to_json() for row in members.rows]}))
         return unit, update_registration.RefusalQuestion(
-            f"{unit.id}/{unit.current_session}/refusal", "it cannot move the file", "mv old new",
+            f"{unit.id}/{unit.current_session}/refusal", "The unit tried to move it.", "mv old new",
             "The permission check refused the command.", "The archive needs the file.",
-            (("Move it", "The archive gets the file."), ("Keep it", "The file stays here.")))
+            (update_registration.RefusalAnswer("Move it", "The archive gets the file."),
+             update_registration.RefusalAnswer("Keep it", "The file stays here.")), "Move the file?")
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the Studio fault test.")
     def test_studio_filing_fault_shows_the_latest_reason_until_retry(self) -> None:
@@ -366,7 +367,8 @@ return {
                 _ = browser.command("WebDriver:Navigate", {"url": url})
                 browser.wait_for_load(url)
                 self.assertEqual(browser.script(probe, []), {
-                    "fault": "", "links": [["Open question", page_frame.STUDIO_PAGE_PATH]],
+                    "fault": "", "links": [["Ask question", page_frame.STUDIO_PAGE_PATH],
+                                           ["Later", page_frame.STUDIO_PAGE_PATH]],
                 })
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the Studio overlay test.")
@@ -403,12 +405,12 @@ function loaded(){
  const observer=new MutationObserver(check);
  function check(){
   const form=child.querySelector('[data-studio-question-card] [data-review-form]');
-  if(!form || !form.querySelector('[value="answer"]')) return;
+  if(!form || !form.querySelector('[value="answer"]') || form.querySelector('[data-refusal-editor]')?.hidden!==false) return;
   clearTimeout(timer);observer.disconnect();frame.removeEventListener('load',loaded);
   done({open:dialog.open,path:frame.contentWindow.location.pathname,item:new URLSearchParams(
    new URL(frame.src).hash.slice(1)).get('item'),editor:!!form.querySelector('textarea')});
  }
- observer.observe(child.body,{subtree:true,childList:true});check();
+ observer.observe(child.body,{subtree:true,childList:true,attributes:true});check();
 }
 frame.addEventListener('load',loaded);
 link.focus();
@@ -439,20 +441,18 @@ editor.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,canc
                 self.assertEqual(result, {"closed": True, "focus": True, "location": url})
                 result = run(opening)
                 self.assertEqual(result, {"open": True, "path": page_frame.STUDIO_PAGE_PATH, "item": expected, "editor": True})
+                self.assertEqual(run(escape), {"closed": True, "focus": True, "location": url})
                 submit = r"""
-const done=arguments[0], frame=document.querySelector('#review-bug-dialog iframe');
-const form=frame.contentDocument.querySelector('[data-studio-question-card] [data-review-form]');
-const fetch=frame.contentWindow.fetch.bind(frame.contentWindow);
+const done=arguments[0], fetchPage=window.fetch.bind(window);
 const timer=setTimeout(()=>done(-1),10000);
-frame.contentWindow.fetch=async(url,options)=>{
- const result=await fetch(url,options);
+window.fetch=async(url,options)=>{
+ const result=await fetchPage(url,options);
  if(options?.method==='POST' && String(url).includes('review')){
   clearTimeout(timer);done(result.status);
  }
  return result;
 };
-form.querySelector('textarea').value='Keep the draft beside the source.';
-form.querySelector('[value="answer"]').click();
+document.querySelector('[data-refusal-answer="Keep it"]').click();
 """
                 self.assertEqual(run(submit), 200)
                 removed = r"""
@@ -468,4 +468,4 @@ observer.observe(cards,{childList:true,attributes:true});check();
                 self.assertIs(run(removed), True)
         closed = update_registration.read_question_record(question.path, question.owner)
         self.assertEqual(closed.status, "closed")
-        self.assertIn("Keep the draft beside the source.", closed.item.get("review_log", ""))
+        self.assertIn("Keep it", closed.item.get("review_log", ""))

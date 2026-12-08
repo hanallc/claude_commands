@@ -10,9 +10,9 @@ from dataclasses import replace
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-from scripts.for_you.action import SERVICE_REQUESTER_KEYS, ActionListItem
+from scripts.for_you.action import REVIEW_PATH, SERVICE_REQUESTER_KEYS, ActionListItem
 from scripts.lib import conf
-from scripts.production import producer_map, staff, the_list
+from scripts.production import producer_map, staff, the_list, update_registration
 from scripts.review_links import change_browser, change_page, for_you, item_links, page_frame, page_version, staff_names
 
 PAGE_PATH = "/console/for-you.html"
@@ -52,7 +52,7 @@ def _item_targets(rows: tuple[for_you.ForYouRow, ...],
     return item_links.item_link_targets(items, members, folder_aliases=aliases)
 
 
-def question_link(row: for_you.ForYouRow) -> str:
+def question_link(row: for_you.ForYouRow, *, label: str = '', control: str = '') -> str:
     if not row.question_href and row.key.startswith("question/"):
         status = "Studio has not added this question yet."
         if reason := row.studio_filing_error:
@@ -71,8 +71,9 @@ def question_link(row: for_you.ForYouRow) -> str:
         if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", keeper) and re.fullmatch(r"L[1-9][0-9]*", number):
             target = item_links.ItemLinkTarget(keeper, int(number[1:]), row.title, closed=False)
             href = page_frame.STUDIO_PAGE_PATH + target.fragment(only_item=True)
-            label = "Open Go ask" if row.key.startswith("list-go/") else "Open question"
-            return item_links.studio_dialog_link(href, label, review_overlay=True)
+            label = label or ("Open Go ask" if row.key.startswith("list-go/") else "Open question")
+            style = f' class="refusal-link" data-refusal-control="{control}"' if control else ''
+            return item_links.studio_dialog_link(href, label, style=style, review_overlay=True)
     return '<p role="status">The Studio item is unavailable.</p>'
 
 
@@ -94,11 +95,51 @@ def _refusal_body(text: str) -> str:
     return '<div class="for-you-question">' + "".join(content) + '</div>'
 
 
+def refusal_content(title: str, refusal: update_registration.RefusalCard, *, tools: str = '',
+                    receiver: page_frame.SendReceiver | None = None, answerable: bool = False) -> str:
+    """Render the shared refusal card in For you and Studio."""
+    choices: list[str] = []
+    for index, answer in enumerate(refusal.answers):
+        style = ' class="primary"' if index == 0 else ''
+        choice = f' data-refusal-answer="{html.escape(answer.label, quote=True)}"'
+        if receiver is not None:
+            control = page_frame.send_button(answer.label, receiver, f'name="outcome" value="answer"{style}{choice}')
+        else:
+            disabled = '' if answerable else ' disabled'
+            control = f'<button type="button"{style}{choice}{disabled}>{html.escape(answer.label)}</button>'
+        choices.append(f'<div>{control}<p>{change_page.inline_html(answer.effect)}</p></div>')
+    note = update_registration.refusal_command_cut_note(refusal.omitted)
+    cut = f'<p class="refusal-cut">{html.escape(note)}</p>' if note else ''
+    tool = f'<div class="refusal-tool">{html.escape(refusal.tool)}</div>' if refusal.tool else ''
+    return ('<div class="refusal-card"><h2>' + html.escape(title) + '</h2>'
+            + '<div class="refusal-context"><p>' + change_page.inline_html(refusal.context) + '</p><p>'
+            + change_page.inline_html(refusal.reason) + '</p></div>'
+            + '<div class="refusal-answers">' + ''.join(choices) + '</div>'
+            + '<div class="refusal-footer"><details class="refusal-command"><summary>Refused command</summary>'
+            + '<div class="refusal-code">' + tool
+            + page_frame.copy_code_block(refusal.command) + cut + '</div></details>'
+            + tools + '</div></div>')
+
+
 def card(row: for_you.ForYouRow, *,
          names: staff_names.StaffNames | staff_names.NameReading = staff_names.NameReading.CURRENT,
          targets: Mapping[int, item_links.ItemLinkTarget] = item_links.NO_ITEM_TARGETS,
          producers: producer_map.ProducerMapSnapshot | None = None) -> str:
     """Show the action details and the command in two columns."""
+    if row.refusal is not None:
+        if row.question_href:
+            tools = ('<div class="refusal-tools">' + question_link(row, label='Ask question', control='ask')
+                     + question_link(row, label='Later', control='later') + '</div>')
+            status = '<p data-refusal-status role="status" hidden></p>'
+        else:
+            tools, status = '', question_link(row)
+        body = item_links.link_html(refusal_content(row.title, row.refusal, tools=tools,
+                                    answerable=bool(row.question_href)), targets.get,
+                                    item_links.ItemLinkLocation.REVIEW_DIALOG) + status
+        revision = hashlib.sha256((row.clear_id + "\0" + body).encode()).hexdigest()
+        key = html.escape(row.key, quote=True)
+        return (f'<article class="for-you-refusal" data-action="{key}" data-list-item-focus="{key}"'
+                f' tabindex="-1" data-card-revision="{revision}">{body}</article>')
     if (decision := row.decision) is not None:
         sentences = (("You approve:", decision.approves), ("After you say go:", decision.after_go),
                      ("If you do nothing:", decision.if_nothing))
@@ -205,6 +246,7 @@ def _render(snapshot: for_you.ForYouSnapshot | None, started: float, read_at: fl
             + '<p class="for-you-notice" data-for-you-notice role="alert" hidden></p>'
             + f'<div data-for-you-cards data-refresh-seconds="{refresh_seconds}" '
             + f'data-clear-token="{html.escape(clear_token, quote=True)}" '
+            + f'data-review-path="{REVIEW_PATH}" '
             + f'data-request-timeout-seconds="{request_timeout_seconds}"{count_attr}>'
             + f'<p data-for-you-empty role="status"{empty_hidden}>Nothing needs you now.</p>'
             + f'<p data-for-you-partial role="status"{partial_hidden}>{PARTIAL_READ}</p>'
@@ -218,10 +260,50 @@ def _render(snapshot: for_you.ForYouSnapshot | None, started: float, read_at: fl
     return page_frame.rendered(change_page.document(body, "For you"), started, read_at)
 
 
-STYLE = '<style>' + item_links.NUMBER_STYLE + '''
+REFUSAL_STYLE = '''
+.refusal-card{min-width:0;container-type:inline-size;font:15px/1.45 system-ui,sans-serif;color:var(--ink)}
+.refusal-card h2{margin:0 0 12px;font-size:18px;line-height:1.3}
+.refusal-card p{margin:0;color:var(--ink-2);overflow-wrap:anywhere}
+.refusal-context p{max-width:62ch}
+.refusal-context p+p{margin-top:8px}
+.refusal-answers{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px;margin-block:24px}
+.refusal-answers p{margin-top:8px}
+.refusal-card :is(.refusal-answers button,.refusal-tools>button,.refusal-tools [data-later-toggle],.refusal-link){
+ box-sizing:border-box;font:inherit;min-height:44px;
+ margin:0;padding:8px 12px;border:1px solid color-mix(in srgb,var(--ink) 50%,var(--card));
+ border-radius:9px;background:transparent;color:var(--ink)}
+.refusal-card .refusal-answers button[data-refusal-answer]{width:100%;font-weight:600}
+.refusal-card .refusal-answers .primary{color:var(--filled-accent-ink,#fff);
+ background:var(--filled-accent,var(--accent));border-color:var(--accent)}
+.refusal-card .refusal-answers button:disabled{opacity:.65;cursor:default}
+.refusal-footer{position:relative;padding-top:12px;border-top:1px solid var(--line)}
+.refusal-card .refusal-command{margin:0}
+.refusal-command summary{width:max-content;min-height:44px;align-content:center;cursor:pointer;font-weight:600}
+.refusal-tools{display:flex;gap:8px;position:absolute;inset:12px 0 auto auto}
+.refusal-card .refusal-link{display:inline-flex;align-items:center;text-decoration:none}
+.refusal-code{margin-top:8px;padding:12px;border:1px solid var(--line);border-radius:6px;background:var(--bg)}
+.refusal-tool{margin-bottom:4px;color:var(--ink-3);font-size:13px}
+.refusal-code .code-block{margin:0}
+.refusal-code .code-block pre{margin:0;padding:0 42px 0 0;border:0;background:transparent;
+ white-space:pre-wrap;overflow-wrap:anywhere;font:14px/1.45 ui-monospace,monospace}
+.refusal-code pre code{font:inherit}
+.refusal-code .code-block [data-copy-code]{top:50%;transform:translateY(-50%)}
+.refusal-code .refusal-cut{margin-top:8px}
+[data-refusal-editor]{margin-top:12px}
+@container (max-width:440px){
+ .refusal-answers{grid-template-columns:1fr}
+ .refusal-tools{position:static;margin-top:8px}
+}
+'''
+
+
+STYLE = '<style>' + item_links.NUMBER_STYLE + REFUSAL_STYLE + '''
 main{max-width:none}
 [data-for-you-cards]{display:grid;gap:12px;margin-top:22px;font:15px/1.45 system-ui,sans-serif}
 [data-for-you-cards]>[hidden]{display:none}
+.for-you-refusal{box-sizing:border-box;width:min(720px,100%);margin-inline:auto;padding:24px;border:1px solid var(--line);
+ border-radius:12px;background:var(--card)}
+.for-you-refusal [role="status"]{margin:8px 0 0;color:var(--ink-2)}
 .for-you-card{display:grid;grid-template-columns:minmax(0,1.55fr) minmax(0,1fr);gap:24px;
 padding:20px 22px;border-radius:12px;border:1px solid var(--line);background:var(--card)}
 .for-you-card h2{font-size:18px;margin:0 0 6px}
@@ -331,6 +413,67 @@ SCRIPT = r'''(() => {
    }
   }
  }
+ async function answerRefusal(button){
+  const card=button.closest('[data-action]'),key=card.dataset.action;
+  const status=card.querySelector('[data-refusal-status]');
+  const buttons=[...card.querySelectorAll('[data-refusal-answer]')];
+  if(pending.has(key)) return;
+  const link=card.querySelector('[data-refusal-control]');
+  const item=new URLSearchParams(new URL(link.href).hash.slice(1)).get('item');
+  const path=cards.dataset.reviewPath;
+  const query=new URLSearchParams({body:key,view:'studio-inline',item});
+  pending.add(key);
+  buttons.forEach(choice=>choice.disabled=true);
+  status.textContent='Sending answer.';status.hidden=false;
+  drawCards();
+  let saved=false;
+  try{
+   const response=await fetch(path+'?'+query,{cache:'no-store',signal:pageRequestSignal()});
+   if(!response.ok) throw new Error('This question is no longer available.');
+   const template=document.createElement('template');
+   template.innerHTML=await response.text();
+   const form=template.content.querySelector('[data-review-form]');
+   const choice=form?.querySelector('[data-refusal-answer="'+CSS.escape(button.dataset.refusalAnswer)+'"]');
+   if(!choice) throw new Error('This question changed. Check it again before answering.');
+   const data=new URLSearchParams(new FormData(form));
+   data.set('outcome','answer');data.set('feedback',choice.dataset.refusalAnswer);
+   const receiver=sendReceiver(choice);
+   if(receiver!==undefined) data.set('receiver',receiver ?? '');
+   const answer=await heldFetch(path,{method:'POST',body:data,requestTimeoutSeconds:pageRequestSeconds()},null);
+   const result=await answer.json().catch(()=>null);
+   if(!answer.ok || result?.send_failure) throw new Error(result?.send_failure || result?.reason || 'The answer failed.');
+   if(!result?.words_saved) throw new Error('Could not confirm that the answer saved.');
+   saved=true;
+   status.textContent='Answer sent.';
+  }catch(error){
+   status.textContent=error.message || 'The answer failed.';
+  }finally{
+   pending.delete(key);drawCards();
+   if(saved) void live.refresh(true);
+   else buttons.forEach(choice=>choice.disabled=false);
+  }
+ }
+ function openRefusalControl(link){
+  const selector=link.dataset.refusalControl==='ask' ? '[data-refusal-ask]' : '[data-later-toggle]';
+  const key=link.closest('[data-action]').dataset.action;
+  const card='[data-studio-question-card="'+CSS.escape(key)+'"]';
+  const loaded=()=>{
+   const child=bugFrame.contentDocument;
+   if(!bugDialog.open || !child?.body) return;
+   const observer=new MutationObserver(activate);
+   function activate(){
+    const button=child.querySelector(card+' '+selector);
+    if(!button) return;
+    observer.disconnect();
+    button.click();
+   }
+   observer.observe(child.body,{childList:true,subtree:true});
+   bugDialog.addEventListener('close',()=>observer.disconnect(),{once:true});
+   activate();
+  };
+  bugFrame.addEventListener('load',loaded,{once:true});
+  bugDialog.addEventListener('close',()=>bugFrame.removeEventListener('load',loaded),{once:true});
+ }
  async function refresh(_supersede,current){
   try{
    const response=await fetch(location.pathname,{cache:'no-store',signal:pageRequestSignal()});
@@ -358,6 +501,11 @@ SCRIPT = r'''(() => {
  cards.addEventListener('click',event=>{
   const button=event.target.closest('[data-for-you-clear]');
   if(button) void clearCard(button);
+  const answer=event.target.closest('[data-refusal-answer]');
+  if(answer) void answerRefusal(answer);
+  const control=event.target.closest('[data-refusal-control]');
+  if(control && !event.defaultPrevented && event.button===0 && !event.metaKey && !event.ctrlKey &&
+     !event.shiftKey && !event.altKey) openRefusalControl(control);
  });
  cards.querySelector('[data-for-you-retry]').addEventListener('click',()=>live.refresh());
  addEventListener('focus',()=>live.refresh());

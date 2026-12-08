@@ -368,19 +368,23 @@ class ReviewPageTests(unittest.TestCase):
     def file_refusal(self, unit: staff.StaffRow, tool: str = 'refusal', *,
                      command: str = 'mv old new') -> update_registration.QuestionRecord:
         draft = update_registration.RefusalQuestion(
-            f'{unit.id}/{unit.current_session}/{tool}', 'it cannot move the file', command,
+            f'{unit.id}/{unit.current_session}/{tool}', 'The unit tried to move it.', command,
             'The permission check refused the command.', 'The archive needs the file.',
-            (('Move it', 'The archive gets the file.'), ('Keep it', 'The file stays here.')))
+            (update_registration.RefusalAnswer('Move it', 'The archive gets the file.'),
+             update_registration.RefusalAnswer('Keep it', 'The file stays here.')), 'Move the file?')
         return update_registration.file_refusal_question(unit, datetime.now(user_zone()), draft)
 
-    def test_refusal_question_has_one_native_studio_answer(self) -> None:
+    def test_refusal_answer_buttons_share_the_native_studio_question(self) -> None:
         question = self.file_refusal(self.fixture.unit)
         key = review_items.question_record_key(question)
         snapshot = review_page.build_snapshot(self.root)
         self.assertEqual(sum(entry['key'] == key for entry in snapshot.entries), 0)
         self.assertIsInstance(snapshot.records[key].source, review_items.QuestionSource)
         body, _ = self.refusal_studio_body(snapshot, key)
-        self.assertEqual(body.count(b'value="answer"'), 1)
+        self.assertEqual(body.count(b'value="answer"'), 2)
+        self.assertIn(b'<h2>Move the file?</h2>', body)
+        self.assertIn(b'class="primary" data-refusal-answer="Move it"', body)
+        self.assertIn(b'<p>The file stays here.</p>', body)
 
     def test_refusal_command_with_a_question_mark_keeps_one_copy_block(self) -> None:
         command = "cat 'example?.md'\n# ```"
@@ -390,13 +394,12 @@ class ReviewPageTests(unittest.TestCase):
                     question = self.file_refusal(self.fixture.unit, form, command=command)
                 text = question.item.get('question', '')
                 saved_command = f'\n````\n{command}\n````\n'
-                self.assertIn(saved_command, text)
+                self.assertTrue(text.endswith(saved_command.rstrip('\n')))
                 indent = '\n'.join('    ' + line for line in command.splitlines())
-                text = text.replace(saved_command, f'\n{indent}\n', 1)
-                self.assertIn(indent, text)
-                if form == 'fenced':
-                    text = text.replace(indent, f'````sh\n{command}\n````', 1)
-                question.item['question'] = text
+                code = f'````sh\n{command}\n````' if form == 'fenced' else indent
+                _ = question.item.pop('refusal_card')
+                question.item['question'] = (f'The unit is stopped.\n\n{code}\n\n'
+                                             'The permission check refused the command.\n\nThe archive needs the file.')
                 update_registration.write_question_record(question)
                 update_registration.file_open_refusal_in_studio(question, staff.snapshot())
                 key = review_items.question_record_key(question)
@@ -429,9 +432,10 @@ class ReviewPageTests(unittest.TestCase):
                               source='test', changes={}, number=2461)
         unit = self.fixture.unit
         draft = update_registration.RefusalQuestion(
-            f'{unit.id}/{unit.current_session}/verify', 'verify the result', 'verify',
+            f'{unit.id}/{unit.current_session}/verify', 'The unit tried to verify the result.', 'verify',
             'The permission check refused the command.', 'The evidence is on #2461.',
-            (('Allow', 'Verify the result.'), ('Skip', 'Keep the current result.')))
+            (update_registration.RefusalAnswer('Allow', 'Verify the result.'),
+             update_registration.RefusalAnswer('Skip', 'Keep the current result.')), 'Verify the result?')
         question = update_registration.file_refusal_question(unit, the_list.now(), draft)
         key = review_items.question_record_key(question)
         snapshot = review_page.build_snapshot(self.root)
@@ -634,9 +638,11 @@ class ReviewPageTests(unittest.TestCase):
         unit = self.fixture.unit
         command = 'const result = a ? b : c;\n\n```\nconst ticks = "`````";\n'
         draft = update_registration.RefusalQuestion(
-            f'{unit.id}/{unit.current_session}/refusal', 'close the question', command,
+            f'{unit.id}/{unit.current_session}/refusal', 'The unit tried to close it.', command,
             'The action changes a shared record.', 'The user settled the question.',
-            (('Close it', 'Run `review close`.'), ('Leave it', 'The question stays open.')), tool='REPL', omitted=81)
+            (update_registration.RefusalAnswer('Close it', 'Run `review close`.'),
+             update_registration.RefusalAnswer('Leave it', 'The question stays open.')), 'Close the question?',
+            tool='REPL', omitted=81)
         record = update_registration.file_refusal_question(unit, datetime.now(user_zone()), draft)
         self.assertIn(f'\n``````\n{command}\n``````\n', record.item.get('question', ''))
         snapshot = review_page.build_snapshot(self.root)
@@ -645,10 +651,9 @@ class ReviewPageTests(unittest.TestCase):
         self.assertIn(f'<pre><code>{html.escape(command)}</code></pre>'.encode(), body)
         self.assertLess(body.index(b'</pre>'), body.index(b'The command is cut.'))
         self.assertLess(body.index(b'The command is cut.'), body.index(b'81 more characters are not shown.'))
-        self.assertIn(b'<p>Tool: REPL</p>', body)
-        self.assertIn(b'<strong>Why the unit ran it</strong>', body)
-        self.assertIn(b'<strong>Answers</strong>', body)
-        self.assertIn(b'<strong>Close it</strong>: Run <code>review close</code>.', body)
+        self.assertIn(b'<div class="refusal-tool">REPL</div>', body)
+        self.assertIn(b'<details class="refusal-command"><summary>Refused command</summary>', body)
+        self.assertIn(b'>Close it</button><p>Run <code>review close</code>.</p>', body)
 
     def test_unfiled_refusal_stays_a_native_question_in_review(self) -> None:
         members = staff.snapshot()
@@ -682,7 +687,7 @@ class ReviewPageTests(unittest.TestCase):
         row, = [row for row in for_you.read(members=members).open_rows if row.key == key]
         body, href = self.refusal_studio_body(review_page.build_snapshot(self.root), key)
         self.assertEqual(row.question_href, href)
-        self.assertEqual(body.count(b'value="answer"'), 1)
+        self.assertEqual(body.count(b'value="answer"'), 2)
 
     def test_studio_opens_a_refusal_before_the_snapshot_sees_the_filing(self) -> None:
         with patch.object(answer_sources, 'file_saved_question'):

@@ -317,7 +317,7 @@ def parse_outstanding_entries(entries: object, path: Path) -> list[Outstanding]:
                             "review_submission", "reply_log_positions", "answered_at", "request_key", "list_withdrawal",
                             "closed_by", "permission_refusals", "permission_refusals_settled", "permission_refusal_reopened_by",
                             "permission_refusal_withdrawn",
-                            "studio_filing_error"}, where)
+                            "studio_filing_error", "refusal_card"}, where)
         refusals = fields.get("permission_refusals", [])
         if not isinstance(refusals, list) or any(not isinstance(key, str) for key in cast(list[object], refusals)):
             raise InputError(f"{where}.permission_refusals: expected a list of refusal IDs")
@@ -327,6 +327,8 @@ def parse_outstanding_entries(entries: object, path: Path) -> list[Outstanding]:
             raise InputError(f"{where}.permission_refusal_withdrawn: expected true on a refusal question")
         if "studio_filing_error" in fields and (not refusals or not isinstance(fields["studio_filing_error"], str)):
             raise InputError(f"{where}.studio_filing_error: expected an error for a refusal question")
+        if "refusal_card" in fields and (not refusals or _read_refusal_card(fields["refusal_card"]) is None):
+            raise InputError(f"{where}.refusal_card: expected refusal card fields")
         settled = fields.get("permission_refusals_settled", [])
         if not isinstance(settled, list) or any(key not in refusals for key in cast(list[object], settled)):
             raise InputError(f"{where}.permission_refusals_settled: expected covered refusal IDs")
@@ -461,6 +463,7 @@ class ListQuestionWithdrawalFields(TypedDict):
 
 
 class OutstandingItem(TypedDict):
+    refusal_card: NotRequired[RefusalCardFields]
     permission_refusals: NotRequired[list[str]]
     permission_refusals_settled: NotRequired[list[str]]
     permission_refusal_reopened_by: NotRequired[str]
@@ -1533,13 +1536,81 @@ def refusal_review_owner(asker: staff.StaffRow, members: staff.StaffSnapshot) ->
 
 
 @dataclass(frozen=True)
+class RefusalAnswer:
+    label: str
+    effect: str
+
+
+class RefusalCardFields(TypedDict):
+    context: str
+    reason: str
+    tool: str
+    command: str
+    omitted: int
+    answers: list[list[str]]
+
+
+@dataclass(frozen=True)
+class RefusalCard:
+    context: str
+    reason: str
+    tool: str
+    command: str
+    omitted: int
+    answers: tuple[RefusalAnswer, ...]
+
+    def fields(self) -> RefusalCardFields:
+        return RefusalCardFields(context=self.context, reason=self.reason, tool=self.tool, command=self.command,
+                                 omitted=self.omitted, answers=[[answer.label, answer.effect] for answer in self.answers])
+
+
+def _read_refusal_card(value: object) -> RefusalCard | None:
+    if not isinstance(value, dict):
+        return None
+    fields = cast(dict[str, object], value)
+    context, reason, tool, command = (fields.get(key) for key in ("context", "reason", "tool", "command"))
+    if not all(isinstance(field, str) for field in (context, reason, tool, command)):
+        return None
+    omitted, choices = fields.get("omitted"), fields.get("answers")
+    if type(omitted) is not int or omitted < 0 or not isinstance(choices, list):
+        return None
+    answers: list[RefusalAnswer] = []
+    for choice in cast(list[object], choices):
+        if not isinstance(choice, list):
+            return None
+        values = cast(list[object], choice)
+        if len(values) != 2:
+            return None
+        label, effect = values
+        if not isinstance(label, str) or not isinstance(effect, str) or not label.strip() or not effect.strip():
+            return None
+        answers.append(RefusalAnswer(label, effect))
+    if len(answers) < 2:
+        return None
+    return RefusalCard(cast(str, context), cast(str, reason), cast(str, tool), cast(str, command),
+                       omitted, tuple(answers))
+
+
+def refusal_card(item: OutstandingItem) -> RefusalCard | None:
+    return _read_refusal_card(item.get("refusal_card"))
+
+
+def check_refusal_question(question: str) -> str:
+    title = question.strip()
+    if not title.endswith("?") or title == "?" or record_store.has_line_break(question):
+        raise ValueError("Give --question on one line with a question mark at the end.")
+    return title
+
+
+@dataclass(frozen=True)
 class RefusalQuestion:
     identity: str
     action: str
     command: str
     reason: str
     why: str
-    answers: tuple[tuple[str, str], ...]
+    answers: tuple[RefusalAnswer, ...]
+    question: str
     tool: str = ""
     omitted: int = 0
 
@@ -1788,19 +1859,20 @@ def refusal_command_cut_note(omitted: int) -> str:
 
 def _save_refusal_question(path: Path, owner: staff.StaffId, asker: staff.StaffRow, now: datetime,
                            draft: RefusalQuestion) -> QuestionRecord:
-    title = f"{asker.name} is stopped: {draft.action}"
-    lead = f"The permission check refused this action: {draft.action.removesuffix('.')}."
-    console_text.require((title, lead), "list field")
+    title = check_refusal_question(draft.question)
+    why = draft.why.strip()
+    context = f"{why}{'' if why.endswith(('.', '?', '!')) else '.'} {draft.action}"
+    console_text.require((title, context), "list field")
+    card = RefusalCard(context, draft.reason, draft.tool, draft.command, draft.omitted, draft.answers)
     longest = max((len(match[0]) for match in re.finditer(r"`+", draft.command)), default=0)
     fence = "`" * max(3, longest + 1)
-    tool = (f"Tool: {draft.tool}", "") if draft.tool not in ("", "Bash") else ()
-    cut = (note, "") if (note := refusal_command_cut_note(draft.omitted)) else ()
-    body = "\n".join((lead, "", *tool, fence, draft.command, fence, "", *cut,
-                       draft.reason, "", "**Why the unit ran it**", "", draft.why,
-                       "", "**Answers**", "",
-                       *(f"- **{answer}**: {effect}" for answer, effect in draft.answers)))
+    tool = (f"Tool: {card.tool}", "") if card.tool else ()
+    cut = ("", note, "") if (note := refusal_command_cut_note(draft.omitted)) else ()
+    choices = tuple(f"- **{answer.label}**: {answer.effect}" for answer in draft.answers)
+    body = "\n".join((context, "", draft.reason, "", *choices, "", "**Refused command**", "",
+                       *tool, fence, draft.command, fence, *cut))
     item = OutstandingItem(since=now.strftime("%Y-%m-%dT%H:%M"), text=title, asked_by=asker.id,
-                           permission_refusals=[draft.identity], question=body)
+                           permission_refusals=[draft.identity], question=body, refusal_card=card.fields())
     record = QuestionRecord(path, owner, asker.id, item, "open")
     _ = _publish_question(record, wait=False)
     return record
@@ -3488,6 +3560,8 @@ def keep_layout_fields(entry: OutstandingItem, stored: OutstandingItem) -> None:
         entry["parts"] = stored["parts"]
     if "permission_refusals" in stored:
         entry["permission_refusals"] = stored["permission_refusals"]
+    if "refusal_card" in stored:
+        entry["refusal_card"] = stored["refusal_card"]
     if "followup" in stored:
         entry["followup"] = stored["followup"]
     if "followups" in stored:

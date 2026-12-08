@@ -126,7 +126,8 @@ class RefusedActionFixture(unittest.TestCase):
         return f"{UNIT.id}/{session}/{tool_id}"
 
     def file_words(self, tool_id: str, *, session: str = UNIT.current_session) -> list[str]:
-        return ["file", self.identity(tool_id, session=session), "--action", "it cannot move the file",
+        return ["file", self.identity(tool_id, session=session), "--action", "The unit tried to move the file.",
+                "--question", "Move the file to the archive?",
                 "--why", "The archive needs the file.", "--answer", "Move it: The archive gets the file.",
                 "--answer", "Keep it: The file stays here."]
 
@@ -221,7 +222,7 @@ class RefusedActionTests(RefusedActionFixture):
                 self.assertIn(refused, message)
                 self.assertIn("[Git Destructive].", message)
                 self.assertIn(f"resumed {identity}", message)
-                self.assertIn(f"file {identity} --action", message)
+                self.assertIn(f"file {identity} --question", message)
                 self.assertIn("Put the exact command in backticks in an answer that asks Nate to run it.", message)
 
     def test_successful_retry_leaves_the_refusal_pending(self) -> None:
@@ -325,15 +326,11 @@ class RefusedActionTests(RefusedActionFixture):
         self.call("move", command, NOW - MINUTE)
         self.file("move")
         question, = self.questions()
-        self.assertEqual(question.item["text"], "report is stopped: it cannot move the file")
+        self.assertEqual(question.item["text"], "Move the file to the archive?")
         self.assertEqual(question.item.get("permission_refusals"), [self.identity("move")])
         body = question.item.get("question", "")
-        lead = "The permission check refused this action: it cannot move the file."
-        self.assertTrue(body.startswith(f"{lead}\n\n```\n{command}\n```\n\n[Git Destructive]."))
-        self.assertNotIn("Tool:", body)
-        self.assertIn("The archive needs the file.", body)
-        self.assertIn("**Why the unit ran it**", body)
-        self.assertIn("**Answers**", body)
+        self.assertTrue(body.startswith("The archive needs the file. The unit tried to move the file.\n\n[Git Destructive]."))
+        self.assertIn(f"**Refused command**\n\nTool: Bash\n\n```\n{command}\n```", body)
         self.assertIn("- **Move it**: The archive gets the file.", body)
         self.assertIn("- **Keep it**: The file stays here.", body)
         key = review_items.question_record_key(question)
@@ -357,8 +354,10 @@ class RefusedActionTests(RefusedActionFixture):
         self.file("repl")
         question, = self.questions()
         body = question.item.get("question", "")
-        self.assertIn(f"\n\nTool: REPL\n\n```\n{code}\n```\n\n[Git Destructive].", body)
-        markup = for_you_page._refusal_body(body)  # pyright: ignore[reportPrivateUsage]
+        self.assertIn(f"\n\nTool: REPL\n\n```\n{code}\n```", body)
+        card = update_registration.refusal_card(question.item)
+        assert card is not None
+        markup = for_you_page.refusal_content(question.item["text"], card)
         self.assertIn(f"<pre><code>{html.escape(code)}</code></pre>", markup)
 
     def test_scan_limits_command_text_before_saving_or_sending(self) -> None:
@@ -433,6 +432,11 @@ class RefusedActionTests(RefusedActionFixture):
         body = question.item.get("question", "")
         self.assertIn(f"```\n{text}\n```\n\n{cut}", body)
         self.assertNotIn("Tool:", body)
+        card = update_registration.refusal_card(question.item)
+        assert card is not None
+        markup = for_you_page.refusal_content(question.item["text"], card)
+        self.assertNotIn('class="refusal-tool"', markup)
+        self.assertIn(f"<pre><code>{text}</code></pre>", markup)
         migrated = cast(refused_actions.UnitRefusals, json.loads(path.read_text()))["refusals"]
         self.assertEqual(migrated[identity], {"at": NOW - MINUTE, "tool": "", "text": text, "omitted": 2500,
                                               "reason": "Refused.", "notified": [UNIT.id, OWNER.id]})
@@ -510,7 +514,8 @@ class RefusedActionTests(RefusedActionFixture):
         self.scan()
         self.assertEqual(self.pending(), f"{self.identity('move')} REPL: move('archive')\n")
         self.assertEqual(len(self.alerts), 2)
-        words = ["file", self.identity("move"), "--action", "move the archive", "--why", "The file needs a home.",
+        words = ["file", self.identity("move"), "--action", "The unit tried to move the archive.",
+                 "--question", "Move the archive?", "--why", "The file needs a home.",
                  "--answer", "Move it: Use the archive.", "--answer", "Leave it: Keep the file here."]
         with (staff.supplied_snapshot(self.members), redirect_stdout(io.StringIO()) as output,
               redirect_stderr(io.StringIO()) as error):
@@ -538,9 +543,10 @@ class RefusedActionTests(RefusedActionFixture):
         self.assertNotEqual(updated.item.get("review_id"), identity)
         self.assertEqual(first.path.read_bytes(), withdrawn_text)
         self.assertCountEqual(self.questions(), [withdrawn, updated])
-        self.assertEqual(updated.item["text"], "report is stopped: move the archive")
+        self.assertEqual(updated.item["text"], "Move the archive?")
         body = updated.item.get("question", "")
-        self.assertIn("Tool: REPL\n\n```\nmove('archive')\n```\n\nThe archive needs approval.", body)
+        self.assertIn("Tool: REPL\n\n```\nmove('archive')\n```", body)
+        self.assertIn("The archive needs approval.", body)
         self.assertIn("The file needs a home.", body)
         self.assertIn("- **Leave it**: Keep the file here.", body)
         self.assertNotIn("mv old new", body)
@@ -574,7 +580,9 @@ class RefusedActionTests(RefusedActionFixture):
                 self.run_command(*words)
                 question, = [record for record in self.questions()
                              if record.item.get("permission_refusals") == [self.identity(tool_id)]]
-                markup = for_you_page._refusal_body(question.item.get("question", ""))  # pyright: ignore[reportPrivateUsage]
+                card = update_registration.refusal_card(question.item)
+                assert card is not None
+                markup = for_you_page.refusal_content(question.item["text"], card)
                 self.assertIn(f"Rerun <code>{command}</code>.", markup)
 
     def test_file_reports_a_list_read_failure(self) -> None:
@@ -1090,11 +1098,15 @@ class RefusedActionTests(RefusedActionFixture):
         self.assertEqual(self.questions()[0].status, "closed")
         self.assertEqual(self.pending(), "")
 
-    def test_file_requires_the_action_why_and_two_answers_on_one_error_line(self) -> None:
+    def test_file_requires_the_question_action_why_and_two_answers(self) -> None:
         valid = self.file_words("move")
+        question_error = "Give --question on one line with a question mark at the end."
         attempts = ((valid[:-2], "Give --why and at least two --answer options."),
-                    (valid[:4] + valid[6:], "Give --why and at least two --answer options."),
+                    (valid[:6] + valid[8:], "Give --why and at least two --answer options."),
                     (valid[:2] + valid[4:], "Give --action in simple words."),
+                    (valid[:4] + valid[6:], question_error),
+                    (valid[:5] + ["Move the file"] + valid[6:], question_error),
+                    (valid[:5] + ["Move the file?\nKeep it?"] + valid[6:], question_error),
                     (valid[:-1] + ["Keep it"], 'Use --answer "<answer>: <what it does>" on one line.'))
         for words, error in attempts:
             with self.subTest(words=words), redirect_stderr(io.StringIO()) as output:
@@ -1105,7 +1117,7 @@ class RefusedActionTests(RefusedActionFixture):
     def test_file_rejects_a_title_with_a_path(self) -> None:
         self.call("move", "mv old new", NOW - MINUTE)
         words = self.file_words("move")
-        words[3] = "it cannot move /tmp/file"
+        words[5] = "Move /tmp/file?"
         with staff.supplied_snapshot(self.members), redirect_stderr(io.StringIO()) as output:
             self.assertEqual(refused_actions.main(words), 1)
         self.assertIn("omit-file-path", output.getvalue())

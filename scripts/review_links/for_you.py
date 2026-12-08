@@ -108,6 +108,7 @@ class ForYouRow:
     requester_chain: tuple[ActionRequesterName, ...] = ()
     question_href: str = ""
     studio_filing_error: update_registration.StudioFilingReason | None = None
+    refusal: update_registration.RefusalCard | None = None
 
     @property
     def is_question_card(self) -> bool:
@@ -493,7 +494,8 @@ def _refusal_question_rows(names: Mapping[str, str], sources: list[Path],
         rows.append(ForYouRow(key, "action", question.item["text"], "", "", "",
                               names.get(question.asker, question.asker), question.item.get("question", ""),
                               "", question.item["since"], "open", "automatic", "",
-                              requester_reference=question.asker, question_href=href, studio_filing_error=reason))
+                              requester_reference=question.asker, question_href=href, studio_filing_error=reason,
+                              refusal=update_registration.refusal_card(question.item)))
     return rows
 
 

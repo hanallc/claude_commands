@@ -456,7 +456,7 @@ def _send_notice(job: RefusalScan, notice: RefusalNotice, deadline: float) -> No
             f"If work continues, run this command in the {unit} session.\n"
             f"{_COMMAND} resumed {identity}\n\n"
             f"If work stops and needs Nate, run this command in the {unit} session.\n"
-            f'{_COMMAND} file {identity} --action "<action>" --why "<why>" '
+            f'{_COMMAND} file {identity} --question "<question?>" --action "<action>" --why "<why>" '
             '--answer "<answer>: <effect>" --answer "<answer>: <effect>"\n'
             f"{_RUN_ANSWER_HELP}"
         )
@@ -604,11 +604,12 @@ class RefusalArguments(argparse.Namespace):
     source: str = ""
     cache: Path = Path()
     action: str = ""
+    question: str = ""
     why: str = ""
     answer: list[str] = []
 
 
-def _file_answers(options: RefusalArguments) -> tuple[tuple[str, str], ...]:
+def _file_answers(options: RefusalArguments) -> tuple[update_registration.RefusalAnswer, ...]:
     if not options.why.strip() or len(options.answer) < 2:
         raise ValueError("Give --why and at least two --answer options.")
     if not options.action.strip():
@@ -617,7 +618,7 @@ def _file_answers(options: RefusalArguments) -> tuple[tuple[str, str], ...]:
         raise ValueError("Give a refusal ID from pending.")
     if record_store.has_line_break(options.action):
         raise ValueError("Give --action on one line.")
-    answers: list[tuple[str, str]] = []
+    answers: list[update_registration.RefusalAnswer] = []
     for value in options.answer:
         answer, _, effect = value.partition(":")
         if not answer.strip() or not effect.strip() or record_store.has_line_break(value):
@@ -625,7 +626,7 @@ def _file_answers(options: RefusalArguments) -> tuple[tuple[str, str], ...]:
         if _RUN_WORD.search(effect) and not any(" " in code or "/" in code for code in
                                                (match[1].strip() for match in _ANSWER_CODE.finditer(effect))):
             raise ValueError(_RUN_ANSWER_HELP)
-        answers.append((answer.strip(), effect.strip()))
+        answers.append(update_registration.RefusalAnswer(answer.strip(), effect.strip()))
     return tuple(answers)
 
 
@@ -642,7 +643,8 @@ def main(argv: list[str] | None = None) -> int:
     _ = commands.add_parser("pending", help="list the current unit's refusal IDs")
     file = commands.add_parser("file", help="file a question when a refusal stops work")
     _ = file.add_argument("identity", nargs="?", default="", help="one refusal ID from pending")
-    _ = file.add_argument("--action", default="", help="the stopped action in simple words")
+    _ = file.add_argument("--question", default="", help="the question for Nate, ending in a question mark")
+    _ = file.add_argument("--action", default="", help="what the unit tried to do in one sentence")
     _ = file.add_argument("--why", default="", help="why the unit ran the command")
     _ = file.add_argument("--answer", action="append", default=[],
                           help=f"An answer and its effect, separated by a colon. {_RUN_ANSWER_HELP}")
@@ -658,6 +660,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         command = options.command
         answers = _file_answers(options) if command == "file" else ()
+        title = update_registration.check_refusal_question(options.question) if command == "file" else ""
         if command == "resumed" and not options.all and not options.identity.strip():
             raise ValueError("Give a refusal ID from pending.")
         if local_machine() != staff.OWNER_MACHINE:
@@ -689,7 +692,7 @@ def main(argv: list[str] | None = None) -> int:
                     raise _unknown_refusal(discovery)
                 draft = update_registration.RefusalQuestion(
                     options.identity, options.action.strip(), refusal["text"], refusal["reason"],
-                    options.why.strip(), answers, tool=refusal["tool"], omitted=refusal["omitted"])
+                    options.why.strip(), answers, title, tool=refusal["tool"], omitted=refusal["omitted"])
                 card = update_registration.file_refusal_question(
                     member, datetime.fromtimestamp(job.now, user_zone()), draft, refuse_open=True)
                 print(card.item.get("review_id", card.path.stem))
