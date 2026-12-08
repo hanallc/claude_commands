@@ -1630,7 +1630,6 @@ def _refusal_filename(asker: staff.StaffId, identity: str) -> str:
 
 def _saved_refusal_question(asker: staff.StaffId, identity: str) -> QuestionRecord | None:
     filename = _refusal_filename(asker, identity)
-    stem = filename.removesuffix(".md")
     unreadable_candidate = False
     for owner, paths in _refusal_paths_by_owner(asker):
         for path in paths:
@@ -1641,10 +1640,9 @@ def _saved_refusal_question(asker: staff.StaffId, identity: str) -> QuestionReco
                 if path.name == filename:
                     raise OSError("The saved question for this refusal could not be read.") from None
                 if is_refusal_question_file(path.name):
-                    # Only a stable name can rule out this refusal.
+                    # A legacy 64-digit hash can also have an 8 at offset 12.
                     suffix = path.stem.rsplit("-refusal-", 1)[-1]
-                    stable_name = suffix[12] == "8"
-                    unreadable_candidate |= not stable_name or path.stem.startswith(stem)
+                    unreadable_candidate |= re.fullmatch(r"[a-f0-9]{12}8[a-f0-9]{19}", suffix) is None
                 continue
             if _covers_refusal(record, asker, identity):
                 return record

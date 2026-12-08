@@ -50,15 +50,24 @@ class RegistrationTests(RegistrationFixture):
             "XDG_STATE_HOME": self.env["XDG_STATE_HOME"]})))
 
     def test_retry_waits_for_an_unreadable_legacy_refusal(self) -> None:
+        self.assert_retry_waits_for_legacy_refusal("fixture-refusal", "aabbccddeeff4455aa11223344556677")
+
+    def test_retry_waits_for_an_unreadable_legacy_refusal_hash(self) -> None:
+        identity = "fixture-refusal-2"
+        digest = hashlib.sha256(identity.encode()).hexdigest()
+        self.assertEqual(digest[12], "8")
+        self.assert_retry_waits_for_legacy_refusal(identity, digest)
+
+    def assert_retry_waits_for_legacy_refusal(self, identity: str, suffix: str) -> None:
         members = staff.snapshot()
         asker = members.by_id(self.owner_id)
         assert asker is not None
-        draft = registration.RefusalQuestion("fixture-refusal", "Archive the draft", "mv draft archive",
+        draft = registration.RefusalQuestion(identity, "Archive the draft", "mv draft archive",
                                              "The command needs approval.", "Keep the draft.", ())
         moment = datetime(2026, 12, 5, tzinfo=timezone.utc)
         folder = record_store.default_question_folder(self.owner_id)
         folder.mkdir(parents=True, exist_ok=True)
-        legacy = folder / f"question-{asker.id}-refusal-aabbccddeeff4455aa11223344556677.md"
+        legacy = folder / f"question-{asker.id}-refusal-{suffix}.md"
         item = registration.OutstandingItem(since="2026-12-05T00:00", text=draft.action, question=draft.why,
                                             asked_by=asker.id, permission_refusals=[draft.identity])
         registration.write_question_record(registration.QuestionRecord(legacy, asker.id, asker.id, item, "open"))
