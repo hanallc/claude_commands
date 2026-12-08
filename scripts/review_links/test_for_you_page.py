@@ -218,7 +218,32 @@ class ForYouPageTests(unittest.TestCase):
         self.assertIn("Type this in the Release tab.", manual)
         self.assertIn("<p>GitHub access expired on the Mac.</p>", manual)
         self.assertIn("Type in the hana tab.", legacy)
-        self.assertIn('<time datetime="2026-11-19T01:00:00+00:00">Nov 18, 2026, 20:00</time>', auto)
+        self.assertIn('<time datetime="2026-11-19T01:00:00+00:00">Nov 18, 2026, 20:00 EST</time>', auto)
+
+    def test_invalid_request_time_keeps_both_cards_on_the_page(self) -> None:
+        settings = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        _ = write_config_fixture(settings / "review_links.conf")
+        _ = write_config_fixture(settings / "console.conf")
+        _ = write_config_fixture(settings / "user_zone.conf", "zone=America/New_York\n")
+        valid = for_you.ForYouRow("action/valid", "action", "Confirm the layout", "Go", "natedev", "",
+                                 "Alice", "The card is ready.", "", "2026-11-19T01:00:00+00:00", "open", "manual", "")
+        for key, created_at in (
+            ("action/bad", "invalid"),
+            ("question/bad", "2026-02-30T09:00"),
+            ("action/bad", "9999-12-31T23:59:59-23:59"),
+        ):
+            with self.subTest(key=key, created_at=created_at):
+                bad = replace(valid, key=key, title="Check the report", created_at=created_at)
+                snapshot = for_you.ForYouSnapshot((bad, valid), ())
+                with (patch.dict(os.environ, {"CONF_DIR": str(settings), "USER_ZONE": ""}),
+                      patch.object(for_you, "read_for_console", return_value=snapshot)):
+                    markup = for_you_page.render().decode()
+
+                self.assertEqual(markup.count('class="for-you-card"'), 2)
+                self.assertIn("Check the report", markup)
+                self.assertIn("Confirm the layout", markup)
+                self.assertEqual(markup.count("<dt>Requested</dt><dd>Not recorded</dd>"), 1)
+                self.assertIn('<time datetime="2026-11-19T01:00:00+00:00">Nov 18, 2026, 20:00 EST</time>', markup)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the For you browser test.")
     def test_word_card_shows_the_decision_and_only_the_words_to_type(self) -> None:

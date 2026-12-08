@@ -135,7 +135,12 @@ def card(row: for_you.ForYouRow, *,
     if row.created_at:
         zone = zone or user_zone()
         if (moment := row.request_time(zone)) is not None:
-            requested = f'<time datetime="{moment.isoformat()}">{shown_time(moment, zone)}</time>'
+            try:
+                label = shown_time(moment, zone, labeled=True)
+            except OverflowError:
+                pass
+            else:
+                requested = f'<time datetime="{moment.isoformat()}">{html.escape(label)}</time>'
     fields.append(("Requested", requested))
     metadata = '<dl class="for-you-requesters">' + "".join(
         f"<dt>{label}</dt><dd>{value}</dd>" for label, value in fields) + "</dl>"

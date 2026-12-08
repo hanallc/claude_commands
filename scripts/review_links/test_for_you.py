@@ -123,7 +123,7 @@ class ForYouTests(unittest.TestCase):
         markup = for_you_page._render(waiting, 0, 0, "", 15, 15).decode()  # pyright: ignore[reportPrivateUsage]
         self.assertIn('data-count="1" data-count-confirmed', markup)
         self.assertIn('This question is not ready to answer yet. It is tried again each minute.', markup)
-        self.assertIn('<time datetime="2026-12-05T09:00:00-08:00">Dec 05, 2026, 09:00</time>', markup)
+        self.assertIn('<time datetime="2026-12-05T09:00:00-08:00">Dec 05, 2026, 09:00 PST</time>', markup)
         self.assertIn('data-for-you-partial role="status" hidden', markup)
         self.assertIn('data-for-you-sources role="status" hidden', markup)
         with patch.object(staff, "snapshot", return_value=members):
@@ -475,7 +475,7 @@ class ForYouTests(unittest.TestCase):
         markup = for_you_page.card(row)
 
         self.assertIn("<dt>Requested</dt>", markup)
-        self.assertIn('<time datetime="2026-11-19T01:00:00+00:00">Nov 18, 2026, 17:00</time>', markup)
+        self.assertIn('<time datetime="2026-11-19T01:00:00+00:00">Nov 18, 2026, 17:00 PST</time>', markup)
 
     def complete_need(self, machine: need.Machine = "natedev", *, commit: str = "c" * 40,
                       reason: str = "Apply completed settings.", at: str = "2026-11-17T12:00:00Z") -> Path:
@@ -647,7 +647,7 @@ class ForYouTests(unittest.TestCase):
         self.assertEqual([request.created_at for request in row.requests],
                          ["2026-11-19T01:00:00+00:00", "2026-11-19T00:00:00-02:00"])
         markup = for_you_page.card(row)
-        self.assertIn('<time datetime="2026-11-19T01:00:00+00:00">Nov 18, 2026, 17:00</time>', markup)
+        self.assertIn('<time datetime="2026-11-19T01:00:00+00:00">Nov 18, 2026, 17:00 PST</time>', markup)
         self.assertEqual(markup.count("<time "), 1)
 
     def test_damaged_open_record_keeps_valid_requests_and_marks_the_count(self) -> None:
