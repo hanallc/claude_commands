@@ -1077,6 +1077,26 @@ def discard_cleanup_tips(record: WorktreeRecord, heads: merged_branch.Advertised
         return Kept(Path(record.path), f"{record.branch}: {' '.join(str(error).splitlines())}")
 
 
+DISCARD_LOG = "discarded.log"
+
+
+def discard_log() -> Path:
+    """The file that keeps one line per discarded branch, so each branch can be made again."""
+    return state_folder().parent / DISCARD_LOG
+
+
+def record_discard(branch: str, local: str, origin: str) -> None:
+    """Write the branch and its two tips before a discard deletes commits that main does not have."""
+    path = discard_log()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    line = f"{stamp} branch={branch} local={local or '-'} origin={origin or '-'}\n"
+    with path.open("a", encoding="utf-8") as log:
+        _ = log.write(line)
+        log.flush()
+        os.fsync(log.fileno())
+
+
 def end_absent_record(pending: PendingWorktreeEnd, heads: merged_branch.AdvertisedHeads, *,
                       keep_without_own_work: bool = True, discard: bool = False) -> Ended | Kept:
     from scripts.lib import origin_deletion
@@ -1111,6 +1131,9 @@ def end_absent_record(pending: PendingWorktreeEnd, heads: merged_branch.Advertis
     if reason := protection(snapshot):
         return Kept(path, reason)
     local = tips.local.commit if isinstance(tips.local, merged_branch.PresentTip) else ""
+    if discard:
+        origin = evidence.push_tip.commit if isinstance(evidence.push_tip, merged_branch.PresentTip) else ""
+        record_discard(branch, local, origin)
     if isinstance(evidence.push_tip, merged_branch.PresentTip):
         if merged_branch.local_tip(run, ref) != local:
             return Kept(path, "the local branch changed after the cleanup check")

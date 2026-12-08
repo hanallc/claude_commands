@@ -6316,12 +6316,18 @@ raise SystemExit(2)
                     self.publish(tree, case)
                 _ = (tree / "notes.txt").write_text("unsaved\n")
 
+                local = self.git(tree, "rev-parse", "HEAD").strip()
+                origin = self.git(tree, "ls-remote", "origin", f"refs/heads/{case}").split("\t")[0] or "-"
+
                 result = self.finish_worktree(tree, discard=True)
 
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertEqual(result.stdout, f"finished {tree}: removed the checkout, its build output and "
                                                 + f"branch {case} here and on origin\n")
                 self.assert_ended(tree, case)
+                log = Path(self.environment["WORKTREES_STATE_DIR"]) / worktrees.DISCARD_LOG
+                self.assertRegex(log.read_text(encoding="utf-8"),
+                                 rf"(?m)^\S+ branch={case} local={local} origin={origin}$")
 
     def test_finish_discard_keeps_a_worktree_in_use(self) -> None:
         _ = write_config_fixture(Path(self.environment["CONF_DIR"]) / "build_folders.conf",
