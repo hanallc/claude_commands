@@ -407,12 +407,21 @@ print("still waiting for memory: src/alpha.txt", file=sys.stderr, flush=True)
                                                 for line in lines), lines)
 
     def stub_checkout_messages(self) -> None:
+        common = Path(self.git("rev-parse", "--path-format=absolute", "--git-common-dir"))
+        lock_path = common / "main-push.lock"
+        lock_probe = f'''
+import fcntl
+from pathlib import Path
+with Path({str(lock_path)!r}).open("a") as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+'''
         registry = self.bin / "showrunners.py"
         self.executable(registry, "#!/usr/bin/env python3\nimport sys\n"
+                        + lock_probe
                         + "assert sys.argv[1:] == ['address', 'example']\n"
                         + "print('session:fake-showrunner')\n")
         self.env["MERGE_CHECKPOINT_SHOWRUNNERS"] = str(registry)
-        self.executable(self.bin / "send.py", STUB)
+        self.executable(self.bin / "send.py", STUB + lock_probe)
         self.env["MERGE_CHECKPOINT_SEND"] = str(self.bin / "send.py")
 
     def test_checkout_moves_wait_for_review_publication(self) -> None:
@@ -577,7 +586,8 @@ with open(sys.argv[1], "a") as lock:
                     self.assertEqual(self.showrunner_state(), before_rerun)
                     kept = "showrunner checkout: kept — the checkout has local changes"
                     self.assertEqual(rerun.stdout.splitlines().count(kept), 2)
-                    message = (f"showrunner checkout {self.checkout} kept at {pushed[:7]} (main is {pushed[:7]}): "
+                    message = (f"showrunner checkout {self.checkout} kept at {pushed[:7]} "
+                               f"(the merged tip is {pushed[:7]}): "
                                "the checkout has local changes. Clear the cause; the next merge moves it.")
                     self.assertEqual(self.events("send.py"), [
                         ["--to", "session:fake-showrunner", "--from", "example", "--text", message, "--timeout", "10"],
@@ -2504,7 +2514,8 @@ raise SystemExit(1)
             with self.subTest(edit=edit, send_fails=send_fails):
                 self.stub_checkout_messages()
                 if send_fails:
-                    self.executable(self.bin / "send.py", STUB + 'print("fixture send failed", file=sys.stderr)\n'
+                    sender = self.bin / "send.py"
+                    self.executable(sender, sender.read_text() + 'print("fixture send failed", file=sys.stderr)\n'
                                     + 'raise SystemExit(1)\n')
                 self.push = "validate_and_push"
                 self.production_doc()
@@ -2559,7 +2570,7 @@ subprocess.run(["git", "commit", "-am", "Format alpha"], check=True, timeout=TES
                 reason = ("the checkout has local changes" if edit == "dirty files"
                           else f"the checkout cannot fast-forward to {published}")
                 message = (f"showrunner checkout {self.checkout} kept at {expected_checkout.head[:7]} "
-                           f"(main is {published[:7]}): {reason}. Clear the cause; the next merge moves it.")
+                           f"(the merged tip is {published[:7]}): {reason}. Clear the cause; the next merge moves it.")
                 self.assertEqual(self.events("send.py"), [
                     ["--to", "session:fake-showrunner", "--from", "example", "--text", message, "--timeout", "10"],
                 ])

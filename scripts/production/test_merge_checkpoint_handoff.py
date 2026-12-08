@@ -290,7 +290,7 @@ class MergeCheckpointTests(MergeCheckpointFixture):
     def assert_kept_checkout_messages(self, checkpoint: str, before: str, tip: str) -> None:
         self.assertEqual(self.events("send.py"), [
             ["--to", "session:fake-showrunner", "--from", "example", "--text",
-             f"showrunner checkout {self.checkout} kept at {before[:7]} (main is {tip[:7]}): "
+             f"showrunner checkout {self.checkout} kept at {before[:7]} (the merged tip is {tip[:7]}): "
              + "the checkout has local changes. Clear the cause; the next merge moves it.",
              "--timeout", "10"],
             ["--to", "session:fake-child", "--from", "example", "--text",

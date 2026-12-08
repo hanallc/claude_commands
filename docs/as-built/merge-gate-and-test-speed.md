@@ -709,7 +709,7 @@ The push names the tested commit, with the approved exception for a settings-onl
 After a push, the showrunner checkout fast-forwards only if it is clean and its tip is an ancestor of the pushed commit.
 The update checks HEAD and the old branch tip before it updates the named branch.
 If the checkout cannot fast-forward, it stays in place and the gate reports the reason.
-The gate sends the showrunner one message for each reason per merge run.
+After it releases the main push lock, the gate sends the showrunner one message for each reason per merge run.
 
 **Build holds.** SharedMachine waits before jobs, merging, and promotion while another session's natedev hold applies.
 The gate uses `build_targets.caller_holds_only_own`, so the sole holder runs at once.

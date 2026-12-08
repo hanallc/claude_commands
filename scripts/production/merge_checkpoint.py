@@ -269,6 +269,7 @@ class GateProduction(Production):
     start_tip: str
     shared_gate: bool
     checkout_notice_attempts: set[str] = field(default_factory=set, init=False, repr=False, compare=False)
+    pending_checkout_notices: list[str] = field(default_factory=list, init=False, repr=False, compare=False)
 
 
 def showrunner_checkout(production: ProductionDocument) -> Path:
@@ -601,9 +602,16 @@ def advance_showrunner_checkout(production: GateProduction, tip: str) -> None:
         return
     production.checkout_notice_attempts.add(reason)
     previous = f" at {before[:7]}" if before else ""
-    message = (f"showrunner checkout {checkout} kept{previous} (main is {tip[:7]}): {reason.removesuffix('.')}. "
-               "Clear the cause; the next merge moves it.")
-    send_showrunner_message(production.showrunner.name, production.name, message, "showrunner checkout message")
+    production.pending_checkout_notices.append(
+        f"showrunner checkout {checkout} kept{previous} (the merged tip is {tip[:7]}): {reason.removesuffix('.')}. "
+        + "Clear the cause; the next merge moves it.")
+
+
+def deliver_checkout_notices(production: GateProduction) -> None:
+    notices = tuple(production.pending_checkout_notices)
+    production.pending_checkout_notices.clear()
+    for message in notices:
+        send_showrunner_message(production.showrunner.name, production.name, message, "showrunner checkout message")
 
 
 def fast_forward_showrunner_branch(checkout: Path, branch: str, before: str, tip: str) -> None:
@@ -1694,11 +1702,14 @@ def tested_main_push(production: ProductionDocument, tested_tip: str,
                      retest: Callable[[tuple[str, ...], str], None], *,
                      follow_main: bool = True, checkout_tip: str = "",
                      batch_checkout: BatchGateRun | NoBatchGateRun = NO_BATCH_GATE_RUN) -> Generator[MainPushCandidate]:
-    """Hold the main lock through each retest and publication."""
+    """Hold the main lock through retest and publication. Deliver notices after release."""
     checkout = production.checkout
     expected_tip = checkout_tip or tested_tip
     settings_only_merge = False
-    with main_push_lock.main_push_lock(checkout, "merge_checkpoint.tested_main_push"):
+    with ExitStack() as publication:
+        if isinstance(production, GateProduction):
+            _ = publication.callback(deliver_checkout_notices, production)
+        _ = publication.enter_context(main_push_lock.main_push_lock(checkout, "merge_checkpoint.tested_main_push"))
         published = fetch_gate_base(production, "push")
         if isinstance(batch_checkout, BatchGateRun):
             batch_checkout.published_tip = published
@@ -4130,6 +4141,7 @@ def run_handoff(request: ChildHandoffRequest) -> int:
                 finish_handoff_promotion(request, delivery.merge_head, published)
             else:
                 advance_showrunner_checkout(production, tip)
+                deliver_checkout_notices(production)
         finally:
             record_handoff_publication(request, delivery.merge_head, tip)
         publish_review_after_promotion(request.production, report_unchanged=False)
