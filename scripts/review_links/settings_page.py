@@ -429,7 +429,9 @@ def _settings_slider(identity: str, label: str, *, minimum: Decimal, maximum: De
     slider = setting_controls.slider(identity, label, minimum=minimum, maximum=maximum,
                                      step=step, value=value, live=live, decimals=0, unit=unit)
     if value == live:
-        slider = slider.replace(f'id="{identity}-now">', f'id="{identity}-now" hidden>', 1)
+        slider = (slider.replace(f'id="{identity}-now">', f'id="{identity}-now" hidden>', 1)
+                  .replace('class="setting-slider-tick" aria-hidden="true">',
+                           'class="setting-slider-tick" aria-hidden="true" hidden>', 1))
     return slider
 
 
@@ -614,9 +616,10 @@ THEME_SCRIPT = r'''
 SCRIPT = r'''
 function connectSettingsSlider(root){
  const slider=pageSettingControls.connectSlider(root);
+ const tick=root.querySelector('.setting-slider-tick');
  const caption=root.querySelector('.setting-slider-now');
  const {setValue,setLive}=slider;
- const drawMarks=()=>{caption.hidden=slider.value===slider.live;};
+ const drawMarks=()=>{tick.hidden=caption.hidden=slider.value===slider.live;};
  slider.input.addEventListener('input',drawMarks);
  slider.setValue=value=>{setValue(value);drawMarks();};
  slider.setLive=(value,note)=>{setLive(value,note);drawMarks();};

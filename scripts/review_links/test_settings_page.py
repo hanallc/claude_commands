@@ -44,18 +44,24 @@ UNLOCK_REFRESH_PROBE = b"""<script>
    return {ok:true,json:async()=>({token:'fixture-token'})};
   };
   const input=card.querySelector('input[type=range]'), caption=card.querySelector('.setting-slider-now');
+  const tick=card.querySelector('.setting-slider-tick');
   for(const [value,hidden] of [['12',true],['5',false],['12',true],['5',false]]){
    input.value=value;
    input.dispatchEvent(new Event('input',{bubbles:true}));
    if(caption.hidden!==hidden || !input.getAttribute('aria-describedby').split(' ').includes(caption.id)){
     failures.push('Show the saved value when it differs from the choice.');
    }
+   if([tick,caption].some(mark=>(mark.getClientRects().length===0)!==hidden)){
+    failures.push('Hide the tick and caption when the values match.');
+   }
   }
   go.querySelector('[data-setting-go]').click();
   const saved=new Promise(resolve=>go.addEventListener('setting-saved',resolve,{once:true}));
   go.querySelector('[data-setting-save]').click();
   await saved;
-  if(!caption.hidden || caption.textContent!=='Now 5') failures.push('Hide the saved value after Go saves it.');
+  if(!tick.hidden || !caption.hidden || caption.textContent!=='Now 5'){
+   failures.push('Hide the tick and caption after Go saves the value.');
+  }
   await new Promise(requestAnimationFrame);
   const date=card.querySelector('.unlock-machines time').dateTime;
   if(requested!=='no-store' || date===originalDate || date!=='2026-12-06'){
@@ -353,6 +359,7 @@ class GitHubUnlockCardTests(TestCase):
         assert_shared_switches(self, page)
         card = page.decode()
         self.assertIn('min="1" max="90" step="1" value="12"', card)
+        self.assertIn('class="setting-slider-tick" aria-hidden="true" hidden>', card)
         self.assertIn('id="github-unlock-days-now" hidden>Now 12</span>', card)
         self.assertIn('data-page="settings" data-key="github_unlock_days"', card)
         self.assertIn(f"({UNLOCK_DAYS} days left)", card)
