@@ -714,9 +714,17 @@ class Deployment:
         lock = self._require_account_stack('gate-image') if approve_resources else nullcontext()
         with lock:
             try:
-                return self._register_cpu_gate_image(settings, result, current_tools, approve_resources)
-            finally:
+                registered = self._register_cpu_gate_image(settings, result, current_tools, approve_resources)
+            except Exception:
+                try:
+                    self._print_registered_cpu_images(settings, current_tools)
+                except Exception:
+                    # Keep the registration error if the proof also fails.
+                    pass
+                raise
+            else:
                 self._print_registered_cpu_images(settings, current_tools)
+                return registered
 
     def _register_cpu_gate_image(self, settings: DeploymentSettings, result: Path, current_tools: dict[str, object],
                                  approve_resources: bool) -> bool:
@@ -778,18 +786,27 @@ class Deployment:
             registered = remote.read_record(registration)
             copies[settings.region] = (ledger.text(registered, 'image'), registered.get('tools') == current_tools)
         regions = gate_regions(settings.region)
-        statuses: dict[str, str] = {}
+        statuses: dict[str, str | None] = {}
+        first_error: AwsUnavailable | OSError | ValueError | subprocess.SubprocessError | None = None
         if copies:
             api = self._api(settings)
             for region in regions:
                 if region in copies:
                     image, packages_match = copies[region]
-                    available = cpu_gate_image_available(api.in_region(region), image)
+                    try:
+                        available = cpu_gate_image_available(api.in_region(region), image)
+                    except (AwsUnavailable, OSError, ValueError, subprocess.SubprocessError) as error:
+                        statuses[region] = None
+                        if first_error is None:
+                            first_error = error
+                        continue
                     if not packages_match:
                         statuses[region] = CPU_GATE_PACKAGES_DIFFER
                     elif available:
                         statuses[region] = ''
         print_cpu_gate_images(regions, statuses)
+        if first_error is not None:
+            raise first_error
 
     def _cpu_gate_upload(self, api: AwsCli, built: hana_image.BuiltImage, name: str, revision: str, timeout: int) -> str:
         path = self.directory / 'regional-images.json'
@@ -1394,7 +1411,8 @@ class Deployment:
                     for event in reversed(events):
                         if str(event.get('ResourceStatus', '')).endswith('_FAILED'):
                             failure = event.get('ResourceStatusReason', 'no reason given')
-                            print(f"cloud-gate: {event.get('LogicalResourceId')} {event.get('ResourceStatus')}: {failure}", flush=True)
+                            line = f"{event.get('LogicalResourceId')} {event.get('ResourceStatus')}: {failure}"
+                            print('cloud-gate: ' + self.admin.redact(line), flush=True)
                     raise
         finally:
             if not executed:
@@ -2163,14 +2181,18 @@ class Deployment:
         records = remote.read_record(path) if path.exists() else {}
         saved: dict[tuple[str, str], dict[str, object]] = {}
         saved_cpu: set[tuple[str, str]] = set()
+        pending_copies: list[tuple[tuple[str, str], dict[str, object]]] = []
         for value in records.values():
             record = ledger.mapping(value)
+            live_cpu = record.get('cpu_gate') is True and not record.get('deregistered')
             if not record.get('image'):
+                if registration_reason and live_cpu and record.get('copy_token'):
+                    pending_copies.append(((ledger.text(record, 'region'), ''), record))
                 continue
             key = (ledger.text(record, 'region'), ledger.text(record, 'image'))
             if key not in saved or teardown.recorded_image_name(record):
                 saved[key] = record
-            if record.get('cpu_gate') is True and not record.get('deregistered'):
+            if live_cpu:
                 saved_cpu.add(key)
         active = dict.fromkeys((ledger.text(row, 'region'), ledger.text(row, 'cpu_image'))
                               for row in previous if row.get('cpu_image'))
@@ -2182,9 +2204,9 @@ class Deployment:
             candidates.update(dict.fromkeys(sorted(saved_cpu)))
         retained: dict[str, str] = {}
         refusal = ''
-        for region, image in candidates:
-            key = (region, image)
-            recorded = saved.get(key, {})
+        image_records = [(key, saved.get(key, {})) for key in candidates]
+        for key, recorded in (*image_records, *pending_copies):
+            region, image = key
             identity: dict[str, object] = {'image': image, **recorded}
             if key == source and registered.get('name'):
                 identity['name'] = registered['name']
@@ -2512,11 +2534,13 @@ def cpu_gate_image_available(api: AwsCli, image: str) -> bool:
     return any(copy.get('ImageId') == image and copy.get('State') == 'available' for copy in copies)
 
 
-def print_cpu_gate_images(regions: tuple[str, ...], statuses: Mapping[str, str], *, absent_reason: str = '') -> None:
+def print_cpu_gate_images(regions: tuple[str, ...], statuses: Mapping[str, str | None], *, absent_reason: str = '') -> None:
     available = 0
     for region in regions:
         reason = statuses.get(region, absent_reason or NO_CPU_GATE_REGISTRATION)
-        if reason:
+        if reason is None:
+            print(f'CPU gate image: {region}: unknown')
+        elif reason:
             print(f'CPU gate image: {region}: none ({reason})')
         else:
             available += 1

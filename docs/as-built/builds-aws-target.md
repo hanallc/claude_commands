@@ -1389,6 +1389,7 @@ The AWS Price List provides each regional rate.
 Approved `up` uses the existing regional image copy path for each configured region outside Ohio.
 It keeps the CPU image that a region uses unless the removal list names that image.
 If the registration is missing or the packages differ, `up` checks both the launch record and the saved image records.
+It also checks pending copy requests that have a saved copy token.
 It refuses before it changes AWS resources if the removal list omits a saved CPU image.
 Run the image step or include the old image name in the removal list.
 The scaler policy permits both images until the regional stacks are ready and the launch record names the replacement.
@@ -1398,6 +1399,8 @@ Run the same approved `up` command again if a copy or deletion stops before comp
 Running instances retain their own root volumes during this cleanup.
 Both image steps print the image status of each configured region and the total available.
 `gate-image` counts the Ohio registration and deployed copies only when EC2 reports them as available for the live packages.
+If EC2 cannot read a region's image, `gate-image` reports the region as unknown.
+It prints the total and returns the first error.
 `up` exits with status 1 when any configured region lacks a CPU image for the live packages.
 The launch templates keep the official image for paired trials, GPU trials, and CPU gates without a recorded copy.
 If the package list changes, CPU gates fetch the configured tools until the new image is deployed.

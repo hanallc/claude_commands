@@ -471,6 +471,7 @@ class GateImageAws:
         self.commands: list[list[str]] = []
         self.version: int = 1
         self.gate_changes: list[dict[str, object]] = []
+        self.stack_events: list[dict[str, object]] = []
         self.image_parameter: str = 'ami-old'
         self.region_images: str = ''
         self.manifest: Path = Path()
@@ -535,7 +536,7 @@ class GateImageAws:
                     or self.failure == 'narrow waiter' and len(self.gate_changes) == 2):
                 error = 'fixture stack waiter failure'
         elif operation == 'describe-stack-events':
-            reply = {'StackEvents': []}
+            reply = {'StackEvents': self.stack_events}
         elif operation == 'delete-change-set':
             pass
         elif operation == 'describe-images' and '--image-ids' in args:
@@ -1265,10 +1266,15 @@ sys.exit(7)
 
     def test_remove_gate_image_reads_events_when_the_update_wait_fails(self) -> None:
         subject, fake = self.gate_image_fixture('waiter')
-        with redirect_stdout(StringIO()), self.assertRaisesRegex(aws_target.AwsUnavailable, 'fixture stack waiter failure'):
+        fake.stack_events = [{'LogicalResourceId': 'GateLaunchTemplate', 'ResourceStatus': 'UPDATE_FAILED',
+                              'ResourceStatusReason': 'Image ami-0123456789abcdef0 is unavailable to account 123456789012'}]
+        with (redirect_stdout(StringIO()) as output,
+              self.assertRaisesRegex(aws_target.AwsUnavailable, 'fixture stack waiter failure')):
             _ = subject.remove_images(approve_destroy=True)
         operations = [command[command.index('--region') + 3] for command in fake.commands]
         self.assertEqual(operations[-2:], ['wait', 'describe-stack-events'])
+        self.assertEqual([line for line in output.getvalue().splitlines() if 'UPDATE_FAILED' in line], [
+            'cloud-gate: GateLaunchTemplate UPDATE_FAILED: Image [redacted] is unavailable to account [redacted]'])
         self.assertIn('snap-old', fake.snapshots)
 
     def test_remove_gate_image_keeps_the_selected_image_launchable_when_a_step_fails(self) -> None:
@@ -1623,6 +1629,45 @@ sys.exit(7)
             f'CPU gate image: {europe}: none (no registration: run the image step)',
             'CPU gate images: 1 of 3 regions',
         ])
+
+    def test_gate_image_proof_reports_unreadable_regions_and_raises_the_first_error(self) -> None:
+        subject, _commands = self.gate_fixture()
+        result, name, tools = self.cpu_gate_artifact()
+        east, west, europe = 'us-east-2', 'us-west-2', 'eu-west-1'
+        text_setting(self.root / 'cloud_gate.conf', 'regions', f'{east} {west} {europe}')
+        write_text_atomic(self.state / deploy.CPU_GATE_IMAGE_STATE, json.dumps({
+            'image': 'ami-east', 'name': name, 'tools': tools,
+        }))
+        write_text_atomic(self.state / 'gate-deployment.json', json.dumps({
+            'cpu_gate_packages': tools['packages'],
+            'regions': [{'region': west, 'cpu_image': 'ami-west'}, {'region': europe, 'cpu_image': 'ami-europe'}],
+        }))
+
+        def execute(arguments: Sequence[str], **_options: object) -> subprocess.CompletedProcess[str]:
+            args = list(arguments)
+            region_index = args.index('--region')
+            self.assertEqual(args[region_index + 2:region_index + 4], ['ec2', 'describe-images'])
+            region = args[region_index + 1]
+            if region in (east, west):
+                return subprocess.CompletedProcess(args, 1, '',
+                    'An error occurred (UnauthorizedOperation) when calling the DescribeImages operation: ' + region)
+            self.assertEqual(region, europe)
+            images = {'Images': [{'ImageId': 'ami-europe', 'State': 'available'}]}
+            return subprocess.CompletedProcess(args, 0, json.dumps(images), '')
+
+        api = aws_target.AwsCli('fixture', east, 1, execute=execute)
+        proof = [f'CPU gate image: {east}: unknown', f'CPU gate image: {west}: unknown',
+                 f'CPU gate image: {europe}: available', 'CPU gate images: 1 of 3 regions']
+        with mock.patch.object(subject, '_api', return_value=api):
+            with (redirect_stdout(StringIO()) as output,
+                  self.assertRaisesRegex(aws_target.AwsUnavailable, 'DescribeImages operation: ' + east)):
+                _ = subject.cpu_gate_image(result)
+            self.assertEqual(output.getvalue().splitlines()[-4:], proof)
+            write_text_atomic(result / 'tools.json', '{}')
+            with (redirect_stdout(StringIO()) as output,
+                  self.assertRaisesRegex(deploy.DeploymentRefused, 'Build the CPU gate image with the current revision')):
+                _ = subject.cpu_gate_image(result)
+            self.assertEqual(output.getvalue().splitlines(), proof)
 
     def test_gate_up_prices_replacement_images_before_copy_and_removes_old_images_after_publication(self) -> None:
         west = 'us-west-2'
@@ -3821,6 +3866,22 @@ sys.exit(7)
         self.assertFalse((self.state / 'gate-deployment.json').exists())
         self.assertEqual(commands, [])
 
+    def test_gate_up_refuses_a_pending_cpu_copy_without_registration(self) -> None:
+        subject, commands = self.gate_fixture()
+        west = 'us-west-2'
+        text_setting(self.root / 'cloud_gate.conf', 'regions', f'us-east-2 {west}')
+        images = self.state / 'regional-images.json'
+        write_text_atomic(images, json.dumps({'pending': {'region': west, 'copy_token': 'fixture-token',
+            'cpu_gate': True, 'release': 'nixos-cpu-gate-pending'}}))
+        before = images.read_bytes()
+        with (redirect_stdout(StringIO()) as output,
+              self.assertRaisesRegex(deploy.DeploymentRefused, west + ': no registration.*--image-removal-list')):
+            _ = subject.gate_up(approve_resources=True)
+        self.assertIn(f'kept: nixos-cpu-gate-pending in {west}: not in the image removal list', output.getvalue())
+        self.assertEqual(images.read_bytes(), before)
+        self.assertFalse((self.state / 'gate-deployment.json').exists())
+        self.assertEqual(commands, [])
+
     def test_gate_up_refuses_to_drop_a_cpu_image_without_its_name_on_the_list(self) -> None:
         subject, commands = self.gate_fixture()
         manifest = self.state / 'gate-deployment.json'
@@ -3884,6 +3945,30 @@ sys.exit(7)
             f'CPU gate image: {region}: available', 'CPU gate images: 1 of 1 regions',
         ])
         self.assertEqual(ledger.rows(remote.read_record(manifest), 'regions')[0]['cpu_image'], 'ami-kept')
+        self.assertFalse(any('deregister-image' in args or 'delete-snapshot' in args for args in commands))
+
+    def test_gate_up_reports_a_selected_cpu_copy_without_a_previous_manifest(self) -> None:
+        east, west = 'us-east-2', 'us-west-2'
+        subject, commands = self.gate_fixture(cpu_images=True)
+        text_setting(self.root / 'cloud_gate.conf', 'regions', f'{east} {west}')
+        name = 'nixos-cpu-gate-fixture'
+        subject.image_removal = teardown.ImageRemovalList(frozenset((name,)))
+        network = deploy.RegionalNetwork(west, 'fixture-vpc', [], 'ami-official-west')
+        stack: dict[str, object] = {'region': west, 'image': network.image, 'subnets': []}
+        images = self.state / 'regional-images.json'
+        write_text_atomic(images, json.dumps({'copy': {
+            'region': west, 'image': 'ami-fixture-cpu', 'release': name, 'cpu_gate': True,
+        }}))
+        manifest = self.state / 'gate-deployment.json'
+        self.assertFalse(manifest.exists())
+        with (mock.patch.object(subject, 'regional_network', return_value=network),
+              mock.patch.object(subject, 'regional_gate_stack', return_value=stack),
+              mock.patch.object(subject, '_probe_gate_gpu', return_value=True),
+              redirect_stdout(StringIO()) as output):
+            self.assertTrue(subject.gate_up(approve_resources=True))
+        self.assertEqual([line for line in output.getvalue().splitlines() if f' in {west}:' in line],
+                         [f'kept: {name} in {west}: current CPU gate image'])
+        self.assertEqual(ledger.rows(remote.read_record(manifest), 'regions')[1]['cpu_image'], 'ami-fixture-cpu')
         self.assertFalse(any('deregister-image' in args or 'delete-snapshot' in args for args in commands))
 
     def test_gate_trial_commands_change_only_the_home_stack_type_parameter(self) -> None:

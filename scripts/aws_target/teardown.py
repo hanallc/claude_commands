@@ -681,10 +681,13 @@ def remove_regional_images(api: AwsCli, directory: Path,
                 if approval.allows(name, region):
                     approval.report_kept(name, region, 'outside the home region')
                 continue
-        if isinstance(scope, SupersededCpuImages) and (
-                row.get('cpu_gate') is not True or (region, str(row.get('image', ''))) in scope.keep
-                or region not in replacement_regions):
-            continue
+        if isinstance(scope, SupersededCpuImages):
+            if row.get('cpu_gate') is not True or region not in replacement_regions:
+                continue
+            if (region, str(row.get('image', ''))) in scope.keep:
+                name = saved_image_name(api.in_region(region), row)
+                approval.report_kept(name, region, 'current CPU gate image')
+                continue
         changed = remove_saved_image(api.in_region(region), image_path, images, identity, scope, approval) or changed
     return changed
 
@@ -804,6 +807,7 @@ def remove_saved_image(target: AwsCli, path: Path, images: dict[str, object], id
         row['snapshots'] = list(dict.fromkeys((*snapshots, *image_snapshots(matches))))
         write_text_atomic(path, json.dumps(images) + '\n')
     if isinstance(scope, SupersededCpuImages) and (target.region, image) in scope.keep:
+        approval.report_kept(name, target.region, 'current CPU gate image')
         return False
     if image and row.get('cpu_gate') is True:
         row[CPU_IMAGE_REMOVAL_PENDING] = True
