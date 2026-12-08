@@ -1233,6 +1233,11 @@ def codex_work(assignments: dict[str, str], *, switchable_only: bool = False) ->
     """Find Codex work that can use Claude."""
     text = models_registry.registry_text()
     sections = models_registry.parse_registry(text)
+    if switchable_only and models_registry.roles_configured(text):
+        claude = sections.get("direct.claude", {})
+        return [key for profile, task in models_registry.ROLE_LAUNCH_TASKS.items()
+                if task.startswith("direct.") and claude.get(task.removeprefix("direct."))
+                and assignments.get(key := profile.removesuffix(".model")) == "codex"]
     profiles = {row.key.removesuffix(".model") for row in registry_rows.configuration_rows(text)
                 if row.section == "roles" and row.key.endswith(".model")}
     installed = sections.get("assignments", {})
@@ -1361,7 +1366,10 @@ def switch_to_claude(state: State, note: AgentNote, stamp: str, owner: agent_acc
             state["pending_switch"] = PendingClaudeSwitch(owner, stamp, tuple(on_codex), hold,
                 claude_account, cause, reason, f"{trigger} ({account})")
             _write_state(state)
-        error = edit_registry("agents_set_all_assignments", "claude") if on_codex else None
+        error = None
+        if on_codex:
+            error = (edit_registry("agents_set_worker_assignments", "claude", *on_codex)
+                     if on_codex[0].startswith("worker.") else edit_registry("agents_set_all_assignments", "claude"))
         # The registry, not the exit status, says what moved: one mv writes the whole switch.
         moved = [key for key, family in registry_assignments().items() if key in on_codex and family == "claude"]
         confirmed = True
@@ -1522,9 +1530,11 @@ def switch_back(
     else:
         back = SwitchBack([], [], [], restored_account)
         for key in fallback.moved:
+            editor, arguments = (("agents_set_worker_assignments", ("codex", key)) if key.startswith("worker.")
+                                 else ("agents_set_assignment", (key, "codex")))
             if current.get(key) != "claude":
                 back.kept.append(key)
-            elif error := edit_registry("agents_set_assignment", key, "codex"):
+            elif error := edit_registry(editor, *arguments):
                 failed_keys.append(key)
                 back.failed.append(f"{key} ({error})")
             else:

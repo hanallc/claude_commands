@@ -1205,6 +1205,40 @@ _agents_list_function_from_table() {
 
 agents_set_assignment() { models_registry_edit _agents_set_assignment "$@"; }
 
+# Switch the worker profiles named in the quota record in one write.
+agents_set_worker_assignments() { models_registry_edit _agents_set_worker_assignments "$@"; }
+
+_agents_set_worker_assignments() {
+    local family="$1" index key task current pair tmp_file edits="" saved_codex=""
+    shift
+    for index in "${!_models_role_keys[@]}"; do
+        task="${_models_legacy_tasks[index]}"
+        [[ "$task" == direct.* ]] || continue
+        key="${_models_role_keys[index]}"
+        [[ " $* " == *" ${key%.model} "* ]] || continue
+        current="$(_models_registry_get roles "$key")"
+        [[ -n "$current" && "${current%%:*}" != "$family" ]] || continue
+        task="${task#direct.}"
+        pair="$(_models_registry_get "direct.$family" "$task")"
+        _agents_validate_pair "direct.$task" "$family" "${pair%:}" || return 1
+        [[ "$pair" == *:* ]] || pair+=:
+        edits+="$key=$family:$pair"$'\n'
+        if [[ "$family" == claude ]]; then
+            current="${current#codex:}"
+            current="${current%:}"
+            if [[ "$current" != "$(_models_registry_get direct.codex "$task")" ]]; then
+                saved_codex+="$task=$current"$'\n'
+            fi
+        fi
+    done
+    [[ -n "$edits" ]] || return 0
+    tmp_file="$(mktemp "${MODELS_REGISTRY_PATH}.XXXXXX")"
+    models_registry_text > "$tmp_file"
+    _models_apply_role_edits "$tmp_file" "$edits" || return $?
+    _models_apply_role_edits "$tmp_file" "$saved_codex" direct.codex || return $?
+    models_registry_store "$tmp_file" "set worker assignments to $family"
+}
+
 _agents_set_assignment() {
     local function="$1" family="$2" section line subtask pair tmp_file allowed_families pinned
     local role_edits="" role_only shadowed=" "

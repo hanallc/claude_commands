@@ -249,17 +249,23 @@ merge_branch.claude.model=opus:high
             reader_path = models_registry.registry_path()
             before_snapshot = models_registry.RegistryReadSnapshot(reader_path, preview.before.models)
             after_snapshot = models_registry.RegistryReadSnapshot(reader_path, preview.after.models)
+            workers = ["worker.implement", "worker.test", "worker.fix", "worker.review"]
             with before_snapshot.share():
                 families = tuple(accounts.group_model_families(group) for group in ("producers", "showrunners", "units"))
-                self.assertIn("direct", quota_alert.codex_work(quota_alert.registry_assignments()))
+                self.assertEqual(quota_alert.codex_work(quota_alert.registry_assignments(), switchable_only=True),
+                                 workers if "roles" in installed else ["direct"])
+            for family in ("claude", "codex"):
+                section = f"direct.{family}"
+                self.assertEqual(sections[section], installed[section])
             with after_snapshot.share():
                 self.assertEqual(families, tuple(accounts.group_model_families(group)
                                                 for group in ("producers", "showrunners", "units")))
                 assignments = quota_alert.registry_assignments()
                 self.assertEqual({key for key in quota_alert.codex_work(assignments) if key.startswith("worker.")},
-                                 {"worker.implement", "worker.test", "worker.fix", "worker.review"})
-                self.assertEqual(quota_alert.codex_work(assignments, switchable_only=True), [])
-            for models, section in ((preview.before.models, "design_roles.codex"), (preview.after.models, "roles")):
+                                 set(workers))
+                self.assertEqual(quota_alert.codex_work(assignments, switchable_only=True), workers)
+            before_section = "roles" if "roles" in installed else "design_roles.codex"
+            for models, section in ((preview.before.models, before_section), (preview.after.models, "roles")):
                 markup = accounts_page._role_profiles(models, 1)  # pyright: ignore[reportPrivateUsage]
                 for role in ("designer", "reviewer"):
                     key = f"{section}.{role}" + (".model" if section == "roles" else "")

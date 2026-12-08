@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Literal, cast
 from unittest import mock
 
-from scripts.lib import conf
+from scripts.lib import conf, registry_rows
 from scripts.lib.test_models_registry import write_registry
 from scripts.whoami import quota_alert_test_support as support
 from scripts.whoami import quota_alert, quota_state
@@ -48,6 +48,7 @@ from scripts.lib.process_stop import ProcessLifetime
 from scripts.lint.memory_test_support import write_config_fixture
 
 setUpModule = support.setUpModule
+REAL_EDIT_REGISTRY = quota_alert.edit_registry
 
 
 class WeeklyZeroHardStopTests(support.CodexZeroEpisodeFixture):
@@ -1022,6 +1023,42 @@ always=always-there
 
 
 class QuotaAlertRerunTests(support.CodexRerunFixture):
+    def test_migrated_worker_profiles_switch_to_claude_and_back(self) -> None:
+        checkout = Path(__file__).resolve().parents[2]
+        registry = conf.path("models")
+        self.assertTrue(registry.resolve().is_relative_to(self.root.resolve()))
+        paths = (registry, registry.with_name("cli.conf"))
+        models, cli = (subprocess.check_output(["git", "show", f"93d06844f6:config/{path.name}"],
+                                               cwd=checkout, timeout=TEST_HANG_GUARD_SECS) for path in paths)
+        _ = registry.write_bytes(models)
+        _ = paths[1].write_bytes(cli)
+        original = registry_rows.parse_registry(models.decode())
+        cache = self.root / "models_cache.json"
+        _ = cache.write_text(json.dumps({"models": [
+            {"slug": slug, "visibility": "list"} for slug in original["codex.agents"]]}))
+        (self.root / "synced").touch()
+        owner = self.readings(self.now).selected_account
+        assert isinstance(owner, agent_accounts.KnownCodexAccount)
+        worker_keys = ("worker.implement", "worker.test", "worker.fix", "worker.review")
+        with (mock.patch.dict(os.environ, {"MODELS_CONFIG_PUBLISH": "0", "CODEX_MODELS_CACHE_FILE": str(cache)}),
+              mock.patch.object(quota_alert, "registry_assignments", new=registry_assignments),
+              mock.patch.object(quota_alert, "edit_registry", new=REAL_EDIT_REGISTRY)):
+            self.assertEqual(quota_alert.codex_work(registry_assignments(), switchable_only=True), list(worker_keys))
+            with quota_alert.state_file() as state:
+                moved = quota_alert.switch_to_claude(state, self.note(1), self.now.isoformat(), owner)
+            self.assertEqual(moved, quota_alert.CodexWorkMovedToClaude(owner.label, worker_keys))
+            switched = registry_rows.parse_registry(registry.read_text())
+            expected_roles = {**original["roles"], **{
+                f"{key}.model": f"claude:{original['direct.claude'][task]}"
+                for key, task in zip(worker_keys, ("impl", "test", "fix", "review"), strict=True)}}
+            self.assertEqual(switched, {**original, "roles": expected_roles})
+            later = self.now + timedelta(hours=1)
+            with quota_alert.state_file() as state:
+                _ = quota_alert.switch_back(state, later, self.readings(later, left=100))
+                self.assertIsInstance(state["fallback"], quota_alert.NoCodexQuotaFallback)
+            self.assertEqual(registry.read_bytes(), models)
+            self.assertEqual(paths[1].read_bytes(), cli)
+
     def partially_restore(self) -> None:
         owner = self.readings(self.now).selected_account
         assert isinstance(owner, agent_accounts.KnownCodexAccount)
