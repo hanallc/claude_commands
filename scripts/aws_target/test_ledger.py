@@ -2585,16 +2585,16 @@ class LedgerTests(CostFixture):
                 with self.assertRaises(ledger.ChargeReadError):
                     _ = ledger.CostLedger(self.state).refresh_charges(self.settings, at + offset, failing)
                 self.assertEqual(self.book.read_snapshot().charge_read_notice, delivery)
-                self.assertEqual(active.active(now=at + offset)[69].since, at)
-                self.assertEqual(active.active(now=at + offset)[69].sent_to, sent_to if offset else '')
+                self.assertEqual(active.active(now=at + offset)[71].since, at)
+                self.assertEqual(active.active(now=at + offset)[71].sent_to, sent_to if offset else '')
             self.assertEqual(sender.call_count, 2)
 
             _ = self.book.refresh_charges(self.settings, at + 180, good)
             self.assertEqual(self.book.read_snapshot().charge_read_notice, ledger.NoChargeReadNotice())
-            self.assertNotIn(69, active.active(now=at + 180))
+            self.assertNotIn(71, active.active(now=at + 180))
             with self.assertRaises(ledger.ChargeReadError):
                 _ = self.book.refresh_charges(self.settings, at + 240, failing)
-            self.assertEqual(active.active(now=at + 240)[69].since, at + 240)
+            self.assertEqual(active.active(now=at + 240)[71].since, at + 240)
         commands = [cast(list[str], call.args[0]) for call in sender.call_args_list]
         for command in commands:
             self.assertIn('--once-per-key', command)
@@ -2614,18 +2614,18 @@ class LedgerTests(CostFixture):
             self.book.probe_charges(self.settings, lambda: at, fetch)
         self.assertIs(raised.exception, error)
         send_notice.assert_called_once()
-        self.assertNotIn(69, active.active(now=at))
+        self.assertNotIn(71, active.active(now=at))
 
         with self.assertRaises(ledger.ChargeReadError):
             self.book.probe_charges(self.settings, lambda: at + 60, fetch)
-        self.assertEqual(active.active(now=at + 60)[69].since, at)
+        self.assertEqual(active.active(now=at + 60)[71].since, at)
         status = self.state / 'cost-read-status.json'
         self.assertIs(ledger.mapping(cast(object, json.loads(status.read_bytes())))['failure_streak'], True)
 
         with mock.patch.object(active, 'clear', side_effect=OSError('permission denied')):
             self.book.probe_charges(self.settings, lambda: at + 120, mock.Mock(return_value=()))
         self.assertEqual(self.book.read_snapshot().charge_read_notice, ledger.NoChargeReadNotice())
-        self.assertIn(69, active.active(now=at + 120))
+        self.assertIn(71, active.active(now=at + 120))
         saved_status = ledger.mapping(cast(object, json.loads(status.read_bytes())))
         self.assertIs(saved_status['failure_streak'], False)
         status.unlink()
@@ -2633,7 +2633,7 @@ class LedgerTests(CostFixture):
         self.assertEqual(json.loads(status.read_bytes()), saved_status)
 
         self.book.probe_charges(self.settings, lambda: at + 180, mock.Mock(return_value=()))
-        self.assertNotIn(69, active.active(now=at + 180))
+        self.assertNotIn(71, active.active(now=at + 180))
 
     def test_cost_read_alert_names_the_recipient_after_delivery(self) -> None:
         at = self.start + 60
@@ -2659,7 +2659,7 @@ class LedgerTests(CostFixture):
                                         side_effect=fail_confirmation if retry else write_text_atomic),
                       self.assertRaises(ledger.ChargeReadError)):
                     self.book.probe_charges(self.settings, lambda: at, failure)
-                recorded = active.active(now=at)[69].sent_to
+                recorded = active.active(now=at)[71].sent_to
                 self.assertEqual(sender.call_count, int(allowed))
                 self.assertEqual(recorded, sent_to)
                 if retry:
@@ -2672,7 +2672,7 @@ class LedgerTests(CostFixture):
                           self.assertRaises(ledger.ChargeReadError)):
                         fresh.probe_charges(self.settings, lambda: at + 1, failure)
                     retry_sender.assert_called_once()
-                    self.assertEqual(active.active(now=at + 1)[69].sent_to, recipient)
+                    self.assertEqual(active.active(now=at + 1)[71].sent_to, recipient)
                     self.assertEqual(fresh.read_snapshot().charge_read_notice, ledger.ChargeReadNoticeDelivered(at, recipient))
                 self.book.probe_charges(self.settings, lambda: at + 2, lambda _start, _end, _at, _fee: ())
             at += 60
@@ -2694,7 +2694,7 @@ class LedgerTests(CostFixture):
               mock.patch.object(active, 'record'), self.assertRaises(SystemExit)):
             self.book.probe_charges(self.settings, lambda: at, failure)
         self.assertEqual(self.book.read_snapshot().charge_read_notice, ledger.ChargeReadNoticePending(at))
-        self.assertNotIn(69, active.active(at))
+        self.assertNotIn(71, active.active(at))
 
         skipped = subprocess.CompletedProcess[str]([], 0, 'SKIPPED: the earlier copy has durable acceptance', '')
         with (mock.patch.object(switch, 'allowed', return_value=True),
@@ -2703,7 +2703,7 @@ class LedgerTests(CostFixture):
             self.book.probe_charges(self.settings, lambda: at + 1, failure)
         retry.assert_called_once()
         self.assertEqual(self.book.read_snapshot().charge_read_notice, ledger.ChargeReadNoticeDelivered(at, recipient))
-        self.assertEqual(active.active(at + 1)[69].sent_to, recipient)
+        self.assertEqual(active.active(at + 1)[71].sent_to, recipient)
 
     def test_notice_error_preserves_the_aws_error_and_credential_hold(self) -> None:
         at = self.start + 60
@@ -2765,7 +2765,7 @@ class LedgerTests(CostFixture):
                     saved_holds.append(key_refusal.read(directory))
                     self.assertEqual(book.read_snapshot().charge_read_failures,
                                      [ledger.ChargeReadFailure(at, str(refusal), Decimal('0.01'), Decimal('0.01'))])
-                    self.assertEqual(active.active(now=at)[69].since, at)
+                    self.assertEqual(active.active(now=at)[71].since, at)
                     self.assertEqual(settings.notification_timeout_s, failure_timeout)
                     if read_seconds:
                         elapsed += settings.notification_timeout_s
@@ -2815,11 +2815,11 @@ class LedgerTests(CostFixture):
                         self.assertEqual(state.cost_explorer_request_fees, [])
                         self.assertEqual(state.charge_read_limit_notices, {})
                         self.assertEqual(state.charge_read_failures, [])
-                        self.assertNotIn(69, active.active(now=at))
+                        self.assertNotIn(71, active.active(now=at))
                         continue
                     with self.assertRaises(SystemExit) as stopped:
                         _ = run_case()
-                    self.assertEqual(active.active(now=at)[69].since, at)
+                    self.assertEqual(active.active(now=at)[71].since, at)
                 self.assertEqual(stopped.exception.code, 45)
                 fetch.assert_called_once()
                 failure.assert_called_once()
@@ -3030,7 +3030,7 @@ class LedgerTests(CostFixture):
             run.assert_called_once()
             run.reset_mock()
 
-            _ = (self.root / 'alerts.conf').write_text('off=70\n')
+            _ = (self.root / 'alerts.conf').write_text('off=72\n')
             self.assertTrue(self.book.check_cost_read_overdue(self.settings, now))
             run.assert_not_called()
             (self.root / 'alerts.conf').unlink()
@@ -3656,7 +3656,7 @@ class LedgerTests(CostFixture):
                     self.assertEqual(state.cost_explorer_request_fees, fees)
                     self.assertEqual(state.charge_read_limit_notices, notices)
                     self.assertEqual(state.charge_read_failures, [])
-                    self.assertNotIn(69, active.active(now=at))
+                    self.assertNotIn(71, active.active(now=at))
                     continue
 
                 with (mock.patch.object(aws_target, 'fetch_account_charges', side_effect=fetch) as request,

@@ -57,11 +57,11 @@ class AlertsPageTests(unittest.TestCase):
 
     def test_rows_show_active_degraded_and_working_states(self) -> None:
         active.record(21, SPEND)
-        active.record(69, replace(SPEND, happened="A paid Cost Explorer read failed.", sent_to=""))
+        active.record(71, replace(SPEND, happened="A paid Cost Explorer read failed.", sent_to=""))
         body = alerts_page.render(5_000.0).decode()
         self.assertIn('data-state="red"', self.row(body, 21))
         self.assertIn("AWS spend reached the daily limit: $21 of $20.", body)
-        detail = re.search(r'<tr class="detail" data-detail="69"[^>]*>.*?</tr>', body)
+        detail = re.search(r'<tr class="detail" data-detail="71"[^>]*>.*?</tr>', body)
         assert detail is not None
         self.assertIn('<dt>Sent to</dt><dd>—</dd>', detail.group(0))
         for number in DEGRADED:

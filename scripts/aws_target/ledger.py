@@ -2413,8 +2413,8 @@ def _sent_settled_changes(record: dict[str, object]) -> set[Decimal]:
 # Cost Explorer rows on the Alerts page (scripts/alerts/registry.py).
 COST_READS_ALERT = 25
 SETTLED_CHANGE_ALERT = 26
-COST_READ_FAILED_ALERT = 69
-COST_READ_OVERDUE_ALERT = 70
+COST_READ_FAILED_ALERT = 71
+COST_READ_OVERDUE_ALERT = 72
 
 
 def send_settled_changes(settings: SpendingSettings, changes: Sequence[_UnsentSettledChange]) -> bool:
