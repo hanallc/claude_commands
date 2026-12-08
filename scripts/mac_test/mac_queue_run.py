@@ -35,13 +35,13 @@ import shutil
 import subprocess
 import threading
 import time
-from typing import NoReturn, TextIO, TypedDict, cast
+from typing import BinaryIO, NoReturn, TypedDict, cast
 import uuid
 
 from scripts.build_hold import override_guard
 from scripts.build_hold.owning_session import NoOwningSession, OwningSession, owning_session
 from scripts.build_queue import admission_wire as wire
-from scripts.lib import conf, process_group
+from scripts.lib import build_folders, conf, process_group
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.mac_test import claim_state, eligibility, mac_test
 from scripts.mac_test.mac_transport import (MacPlacement, RemoteRun, RemoteState, placement_value,
@@ -102,7 +102,28 @@ def capture_command(command: list[str], *, capture_stderr: bool) -> tuple[int, s
 
 def run_callback(script: str, phase: str, argv_file: Path, arguments: list[str],
                  environment: dict[str, str], *, interrupt_prepare: bool = False) -> int:
-    with subprocess.Popen([script, phase, str(argv_file), *arguments], env=environment, text=True) as process:
+    paths = [argv_file.parent]
+    source = None
+    if phase == "prepare" and Path(script).name == MAC_RUN_SCRIPT.name and arguments:
+        source = Path(arguments[0]).resolve()
+        paths.append(source)
+    if phase in {"upload", "cleanup"} and Path(script).name == MAC_RUN_SCRIPT.name:
+        try:
+            bundle = argv_file.with_suffix(argv_file.suffix + ".bundle").read_text().rstrip("\n")
+        except FileNotFoundError:
+            pass
+        else:
+            if bundle:
+                paths.append(Path(bundle))
+    with contextlib.ExitStack() as child_scope:
+        if source is None:
+            descriptors = child_scope.enter_context(build_folders.child_publication_descriptors(paths))
+        else:
+            checkout, descriptors = child_scope.enter_context(build_folders.checked_git_child(source, paths))
+            if checkout is not None:
+                environment = {**environment, **checkout.environment(), "GIT_WORK_TREE": str(checkout.work_tree)}
+        process = child_scope.enter_context(subprocess.Popen(
+            [script, phase, str(argv_file), *arguments], env=environment, text=True, pass_fds=descriptors))
         try:
             return process.wait()
         except KeyboardInterrupt:
@@ -132,24 +153,25 @@ class SavedRun(TypedDict):
 
 
 @contextlib.contextmanager
-def run_directory(episode: str) -> Generator[Path]:
+def run_directory(episode: str, *receipts: Path) -> Generator[Path]:
     """Hold this run's state folder. Its lock ends with the process, so a later run finds a run that a signal ended."""
     runs = Path.home() / RUNS
-    runs.mkdir(parents=True, exist_ok=True, mode=0o700)
     starting = runs / (episode + ".new")
-    starting.mkdir(mode=0o700)
-    descriptor = os.open(starting / "lock", os.O_RDWR | os.O_CREAT, 0o600)
-    try:
-        fcntl.flock(descriptor, fcntl.LOCK_EX)
-        directory = runs / episode
-        _ = starting.rename(directory)
+    directory = runs / episode
+    with build_folders.hold_path_changes((starting, directory, *receipts)):
+        runs.mkdir(parents=True, exist_ok=True, mode=0o700)
+        starting.mkdir(mode=0o700)
+        descriptor = os.open(starting / "lock", os.O_RDWR | os.O_CREAT, 0o600)
         try:
-            yield directory
+            fcntl.flock(descriptor, fcntl.LOCK_EX)
+            _ = starting.rename(directory)
+            try:
+                yield directory
+            finally:
+                if not (directory / "run.json").exists():
+                    shutil.rmtree(directory, ignore_errors=True)
         finally:
-            if not (directory / "run.json").exists():
-                shutil.rmtree(directory, ignore_errors=True)
-    finally:
-        os.close(descriptor)
+            os.close(descriptor)
 
 
 def clean_ended_runs(environment: dict[str, str]) -> None:
@@ -158,11 +180,14 @@ def clean_ended_runs(environment: dict[str, str]) -> None:
     for directory in sorted(runs.iterdir()) if runs.is_dir() else []:
         if directory.name.endswith(".new"):
             continue
-        try:
-            descriptor = os.open(directory / "lock", os.O_RDWR)
-        except OSError:
-            continue
-        try:
+        receipt = Path.home() / RECEIPTS / (directory.name + ".json")
+        with contextlib.ExitStack() as held:
+            try:
+                _ = held.enter_context(build_folders.hold_path_changes((directory, receipt)))
+                descriptor = os.open(directory / "lock", os.O_RDWR)
+            except OSError:
+                continue
+            _ = held.callback(os.close, descriptor)
             try:
                 fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
@@ -182,10 +207,8 @@ def clean_ended_runs(environment: dict[str, str]) -> None:
                 if status:
                     print(f"mac queue: cleanup of an ended run failed ({status}); kept {directory}", file=sys.stderr)
                     continue
-            (Path.home() / RECEIPTS / (directory.name + ".json")).unlink(missing_ok=True)
+            receipt.unlink(missing_ok=True)
             shutil.rmtree(directory, ignore_errors=True)
-        finally:
-            os.close(descriptor)
 
 
 def ended_run_callback(saved_script: str) -> Path:
@@ -297,12 +320,12 @@ def shell_session() -> OwningSession | NoOwningSession:
     return OwningSession(session) if session else NoOwningSession()
 
 
-def smoke_session(placement: MacPlacement, command: list[str], ssh: contextlib.ExitStack) -> subprocess.Popen[str]:
+def smoke_session(placement: MacPlacement, command: list[str], ssh: contextlib.ExitStack) -> subprocess.Popen[bytes]:
     """Run the smoke checkout with the SSH input open."""
     work = f"MAC_PLACEMENT={shlex.quote(placement_value(placement))} {shlex.join(command)}"
     process = ssh.enter_context(subprocess.Popen(
         ["ssh", *eligibility.mac_ssh_options(), placement.host, "/bin/zsh -f -c " + shlex.quote(work)],
-        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding="utf-8", errors="replace"))
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE))
     _ = ssh.callback(stop_command, process)
     return process
 
@@ -347,20 +370,21 @@ SmokeResult = (SmokeNotReady | SmokeUploadFailed | SmokeConnectionLost | SmokeFi
                | SmokeInvalidStatus | SmokeStatusReadTimedOut)
 
 
-def read_smoke_ready(output: TextIO, control: TextIO, episode: str, upload: Callable[[], bool]) -> bool:
+def read_smoke_ready(output: BinaryIO, control: BinaryIO, episode: str, upload: Callable[[], bool]) -> bool:
     ready = f"mac_smoke_ready={episode}\n"
     register = f"mac_smoke_register={episode}\n"
     upload_ready = f"mac_smoke_upload={episode}\n"
-    for line in output:
+    for raw in output:
+        line = raw.decode(errors="replace").replace("\r\n", "\n")
         if line == ready:
             return True
         if line == register:
-            _ = control.write("+")
+            _ = control.write(b"+")
             control.flush()
         elif line == upload_ready:
             if not upload():
                 return False
-            _ = control.write("\n")
+            _ = control.write(b"\n")
             control.flush()
         else:
             print(line, end="", flush=True)
@@ -452,17 +476,20 @@ def run_attempt(
     remote = RemoteRun()
     placement = MacPlacement("", episode, "")
     receipts = Path.home() / RECEIPTS
-    receipts.mkdir(parents=True, exist_ok=True, mode=0o700)
     assignment_file = receipts / (episode + ".json")
-    # place-step reads `what` from this file, so the Builds row shows `<owner>: <what>`.
-    _ = assignment_file.write_text(json.dumps({"episode": episode, "pid": pid, "what": args.what}))
-    assignment_file.chmod(0o600)
-    with run_directory(episode) as directory, contextlib.ExitStack() as mirror, contextlib.ExitStack() as ssh:
+    assignment_names = (assignment_file, *(receipts / (assignment_file.name + suffix)
+                                           for suffix in (".wait", ".queued", ".claim-failure")))
+    with (run_directory(episode, *assignment_names) as directory,
+          contextlib.ExitStack() as mirror, contextlib.ExitStack() as ssh):
+        receipts.mkdir(parents=True, exist_ok=True, mode=0o700)
+        # The Builds row uses the description from the placement receipt.
+        _ = assignment_file.write_text(json.dumps({"episode": episode, "pid": pid, "what": args.what}))
+        assignment_file.chmod(0o600)
         argv_file = directory / "argv.json"
         callback_environment = dict(os.environ)
         cleanup_leased = False
         mac_run = args.is_mac_run
-        smoke: subprocess.Popen[str] | None = None
+        smoke: subprocess.Popen[bytes] | None = None
         smoke_ready = False
         upload_failed = False
         smoke_retained = False
@@ -547,7 +574,7 @@ def run_attempt(
                                 upload_file.unlink()
                                 return True
 
-                            smoke_ready = read_smoke_ready(cast(TextIO, smoke.stdout), cast(TextIO, smoke.stdin),
+                            smoke_ready = read_smoke_ready(cast(BinaryIO, smoke.stdout), cast(BinaryIO, smoke.stdin),
                                                            placement.episode, upload)
                             if smoke_ready:
                                 status = 0
@@ -587,12 +614,12 @@ def run_attempt(
                     with contextlib.suppress(BrokenPipeError):
                         if smoke_ready and sys.exception() is None:
                             # Release the copy after local cleanup. EOF alone means the connection ended.
-                            _ = smoke.stdin.write("\n")
+                            _ = smoke.stdin.write(b"\n")
                             smoke.stdin.flush()
                     with contextlib.suppress(BrokenPipeError):
                         smoke.stdin.close()
-                    for line in cast(TextIO, smoke.stdout):
-                        print(line, end="", flush=True)
+                    for raw in cast(BinaryIO, smoke.stdout):
+                        print(raw.decode(errors="replace").replace("\r\n", "\n"), end="", flush=True)
                     smoke_result = read_smoke_result(placement, smoke.wait(), ready=smoke_ready,
                                                      upload_failed=upload_failed)
                     match smoke_result:

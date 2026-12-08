@@ -128,15 +128,13 @@ def running_detached_work(record: staff.StaffSnapshot, *, additional_runs: Seque
 def classify(member: staff.StaffRow | UnrecordedStaff,
              activity: LiveActivity | NoLiveSession, *,
              detached: RunningDetachedWork = NO_DETACHED_WORK) -> SessionState:
-    """Staff exit and pause records take precedence; a start, a background shell or a detached run counts as busy.
-
-    Claude Code writes `shell` when the turn has ended and a background command still runs.
-    """
-    hold = staff_state(member)
-    if hold != "active":
-        return hold
+    """Keep the pause hold and use live activity before the saved exit."""
+    if isinstance(member, staff.StaffRow) and isinstance(member.paused, staff.Paused):
+        return "paused"
     if isinstance(activity, LiveActivity) and activity.status in ("busy", "starting", "shell"):
         return "busy"
+    if isinstance(activity, NoLiveSession) and isinstance(member, staff.StaffRow) and isinstance(member.exited, staff.Exited):
+        return "exited"
     if isinstance(member, staff.StaffRow) and member.id in detached.staff_ids:
         return "busy"
     if isinstance(activity, NoLiveSession):

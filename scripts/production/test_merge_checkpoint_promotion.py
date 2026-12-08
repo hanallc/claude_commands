@@ -128,6 +128,25 @@ class MergeCheckpointTests(MergeCheckpointFixture):
         self.assertEqual(result, promotion.PublishedMain(tip))
         self.assertEqual(self.git("rev-parse", "refs/heads/main", cwd=self.origin), tip)
 
+        with self.subTest(change="live configuration"):
+            self.write(self.checkout, "config/live_settings.conf", "readers=user_zone:aws-page\n")
+            self.write(self.checkout, "config/user_zone.conf", "zone=UTC\n")
+            _ = self.git("add", "config", cwd=self.checkout)
+            _ = self.git("commit", "-m", "Change the zone", cwd=self.checkout)
+            _ = self.git("push", "origin", "production", cwd=self.checkout)
+            target = self.git("rev-parse", "HEAD", cwd=self.checkout)
+            _ = self.git("fetch", "origin", "production", cwd=self.promote)
+
+            def launch(reader: str) -> None:
+                self.assertEqual(reader, "aws-page")
+                self.assertEqual(self.git("rev-parse", "HEAD", cwd=self.promote), target)
+                self.assertEqual((self.promote / "config/user_zone.conf").read_text(), "zone=UTC\n")
+
+            with (mock.patch.dict(os.environ, {**self.env, "CONF_DIR": str(self.promote / "config")}, clear=True),
+                  mock.patch.object(main_publish, "launch_reader", side_effect=launch) as start):
+                promotion.ApprovedPromotion(target).install(self.promote, tip)
+            start.assert_called_once_with("aws-page")
+
     def test_standard_promotion_holds_a_tip_with_a_workflow_and_no_ci_record(self) -> None:
         workflow = ".github/workflows/ci.yml"
         self.write(self.checkout, workflow, "name: CI\n")
@@ -1253,13 +1272,19 @@ with lock.open("a") as held:
         _ = config.write_text("# whole: 1..\nmac_pull_tries=3\n# range: 0..\nmac_pull_retry_seconds=0\n")
         self.env["CONF_DIR"] = str(Path(config).parent)
         self.promotions = str(self.promote) + ", mac " + str(self.root / "mac-installed")
-        self.production_doc()
+        review = Path(self.env["HOME"]) / "rust/hanadocs/change-review/change-review - example.md"
+        self.production_doc(change_review=review)
         self.executable(self.bin / "ssh", STUB.replace('if name == "ssh":\n',
             'if name == "ssh":\n'
             + '    calls = [json.loads(line) for line in (state / "events.jsonl").read_text().splitlines()]\n'
             + '    rc = "128" if sum(row["command"] == "ssh" for row in calls) == 1 else "0"\n'
             + '    (state / "mac-rc").write_text(rc)\n'))
-        result = self.run_checkpoint(self.checkpoint())
+        checkpoint = self.dated_checkpoint("checkpoint(alpha): retry Mac pull\n\n"
+                                           + "Change-Review: Mac pull retries | Promote a checkpoint | "
+                                           + "The Mac checkout has the checkpoint | image 012345abcdef")
+        result = self.run_checkpoint(checkpoint)
+        self.assertEqual([row["Change"] for row in change_review.pending(review)], ["Mac pull retries"],
+                         result.process.stdout + result.process.stderr)
         self.assertEqual(result.process.returncode, 0, result.process.stderr + result.process.stdout)
         calls = self.events("ssh")
         self.assertEqual(len(calls), 2)
