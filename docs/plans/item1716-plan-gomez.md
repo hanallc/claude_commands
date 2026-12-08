@@ -335,29 +335,46 @@ familyplan 19:28 and 20:35 EST Dec 7, from pugsley's phase 3b review: a stopped 
 
 ### Phase 11 — Repair the phase 9 producer review  · status: done
 
-**Depends on:** Phase 9 (38dde6dc7e)
+familyplan 21:29 EST Dec 7, brain review of 38dde6dc7e: "fix these and only these".
 
-familyplan 21:29 EST Dec 7, brain review of 38dde6dc7e: not go yet; one live fault and three fixes, "fix these and only these".
+#### As-built
 
-#### Work Order
-
-**Goal:** Close brain's four Phase 9 findings with no other change.
-
-**Spec:**
-
-1. F1 (blocks, live fault) `scripts/agents/models_config.sh:709-735` `_agents_resolve_task_from_table`: with no `[roles]` section, a resolve in a loaded table now starts `models_registry.py role-profile` for each role task row. `/default_models` with no arguments and `agents_resolve_print` (`progress_history.py:2658`) run two processes; base 0f87c0ce99 runs none. Run the `role-profile` call only when `_models_config_roles_configured` is true. On a file with no `[roles]`, the process count and output must equal base. Add a process-count test for both commands on an installed file.
-2. F2 These routes do not use the one `roles_configured` test: `scripts/production/staff.py:4799`, `scripts/lib/registry_rows.py:213` (`"roles" in parse_registry`), `scripts/agents/models_config.sh:865` and `:1578` (`has_section role_service_tiers`). Use the one function (Python: the one Python function; shell: `_models_config_roles_configured`). impl owns the Python; test owns the shell.
-3. F3 `scripts/lib/registry_rows.py:116-118` `role_row_key`: a wrong setting name reads as an instance (`unit.compact_windw=300000` becomes a model row of instance `compact_windw`). Cause: the old setting-less `[roles]` row reader. No installed file has that form. Remove that reader in this phase; `parse_role_key` then refuses a bad key. Keep only the readers of the sections the live file holds until 6b (the installed sections) plus the role-first `[roles]` form. Add the refusal test for `unit.compact_windw`.
-4. F4 Docs state `[roles]` as live: `docs/as-built/accounts.md:263-264` and `:328-329`, `docs/as-built/shutdown-and-restart.md:579` and `:595-602`, `docs/as-built/agent-registry.md:37-66`. main keeps `[producer_defaults]` and `[compact_windows]` until 6b. State both forms with the condition: the installed sections are live now; the `[roles]` form applies after the 6b publication.
+- With no `[roles]` section, every shell resolve, fresh or from a loaded table, runs the 0f87c0ce99 path: same output, exit status and processes, no `role-profile` call. With `[roles]`, a fresh resolve gets the table and the role profile from one `models_registry.py shell --launch` helper.
+- One roles-configured check: `models_registry.roles_configured` in Python, `_models_config_roles_configured` in Bash.
+- The setting-less `[roles]` row reader is removed. `parse_role_key` refuses a bad setting such as `unit.compact_windw`. A legacy key decoder remains only for saved receipts in `staff.py`.
+- `docs/as-built/accounts.md`, `docs/as-built/agent-registry.md` and `docs/as-built/shutdown-and-restart.md` state the installed sections as live and the `[roles]` form as the form after the 6b publication.
 
 **Files:**
 
-- `scripts/lib/registry_rows.py`, `scripts/lib/models_registry.py`, `scripts/production/staff.py`, `docs/as-built/accounts.md`, `docs/as-built/shutdown-and-restart.md`, `docs/as-built/agent-registry.md`, `scripts/agents/set_model.py` — impl.
-- `scripts/agents/models_config.sh`, `scripts/agents/default_models.sh`, `scripts/agents/test_models_config.sh`, `scripts/lib/test_models_registry.py`, `scripts/agents/test_set_model.py`, `scripts/production/test_staff_operation.py` — test.
+- `scripts/lib/registry_rows.py`, `scripts/lib/models_registry.py`, `scripts/production/staff.py`, `scripts/agents/set_model.py`, `scripts/agents/models_config.sh`, `scripts/agents/default_models.sh` and the three docs — the fixes.
+- `scripts/agents/test_models_config.sh`, `scripts/lib/test_models_registry.py` and the modules whose private fixtures moved to `.model` keys — tests.
+
+**Binds later work:** brain's list of old readers for 6b went to wednesday for its 6b section.
+
+### Phase 12 — Make the preview key equal the written key  · status: done
+
+**Depends on:** Phase 11 (45f70a88e8)
+
+familyplan 22:20 EST Dec 7: brain's go for Phases 9 and 11 (natemerge order 21) with two notes, no block.
+
+#### Work Order
+
+**Goal:** The `set-model` preview names the same registry key that the write uses.
+
+**Spec:**
+
+1. `scripts/agents/set_model.py` `_preview_key` (near 817) removes `.model` when `[roles]` is absent, but the first named row is written as `<key>.model`. Derive the preview key from the same address function the writer uses, so the preview key always equals the written key. A role default on an installed file keeps its installed key, so the 0f87c0ce99 `designer` dry-run JSON and preview ID stay the same.
+2. Tests: a first named row on an installed file previews and writes `<key>.model`; a role default on an installed file previews and writes the installed key; a `[roles]` file previews and writes `<key>.model`.
+3. Note 2 (no old-form `[roles]` row in any test-role registry copy) was checked by the director on Dec 7 22:25 EST: none of the 7979 `models.conf` copies on natedev has a `[roles]` row. No code change.
+
+**Files:**
+
+- `scripts/agents/set_model.py` — impl.
+- `scripts/agents/test_set_model.py` — test.
 
 **Workers:** 2 writers
 
-- `impl` — hub: `scripts/lib/registry_rows.py`. Own the files marked impl.
+- `impl` — hub: `scripts/agents/set_model.py`. Own the files marked impl.
 - `test` — opens as impl. Own the files marked test.
 
-**Acceptance gate:** Installed-format process count and output equal 0f87c0ce99; `unit.compact_windw` is refused; both shell suites and the affected gate pass.
+**Acceptance gate:** The three cases in Spec 2 pass; the installed `designer` dry-run JSON and preview ID equal 0f87c0ce99; the affected gate passes.

@@ -15,7 +15,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
-from typing import Literal, cast
+from typing import cast
 from unittest.mock import patch
 from urllib.parse import urlencode
 from uuid import uuid4
@@ -161,7 +161,7 @@ class ListPageDeliveryTests(ListPageFixture):
     def test_browser_mark_read_receipt_clears_the_unknown_save_line(self) -> None:
         self.file_answered_studio_question()
         with (self.studio_review_server() as origin,
-              patch.object(change_page, "send_to_staff", return_value="sent")):
+              patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed())):
             self.open_studio_review_fixture(origin)
             self.studio_review_check(r"""
  const item=row(1),toggle=item.querySelector('.list-toggle');
@@ -203,7 +203,7 @@ class ListPageDeliveryTests(ListPageFixture):
         source = self.add("Read the linked question", number=2)
         _ = the_list.update(MORTY.id, source.id, {"related_to": (1,)}, source="morty")
         with (self.studio_review_server() as origin,
-              patch.object(change_page, "send_to_staff", return_value="sent")):
+              patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed())):
             self.open_studio_review_fixture(origin)
             self.studio_review_check(r"""
  const detail=await openRow(row(2));
@@ -344,11 +344,11 @@ class ListPageDeliveryTests(ListPageFixture):
         tries = conf.read("review_links").whole("delivery_tries")
         keys: list[str] = []
 
-        def send_pending(_recipient: staff.StaffId, _sender: str, _message: str, *, key: str, **_options: str) -> str:
+        def send_pending(_recipient: staff.StaffId, _sender: str, _message: str, *, key: str, **_options: str) -> change_page.DeliveryOutcome:
             keys.append(key)
             if len(keys) == tries:
                 pending.set()
-            return "pending"
+            return change_page.DeliveryUnconfirmed()
 
         with (patch.object(change_page, "send_to_staff", side_effect=send_pending),
               patch.object(change_page, "review_alert_showrunners", return_value=()),
@@ -377,7 +377,7 @@ class ListPageDeliveryTests(ListPageFixture):
         self.assertEqual(exchange.answer.text, "Use the wide layout.")
         self.assertEqual(len(set(keys)), 1)
         status = change_page.DeliveryStatus(self.root / "reviews")
-        with patch.object(change_page, "send_to_staff", return_value="skipped") as recover:
+        with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed(True)) as recover:
             change_page.recover_question_answers(status)
             change_page.recover_question_answers(status)
         recover.assert_called_once()
@@ -458,7 +458,7 @@ class ListPageDeliveryTests(ListPageFixture):
             for event in ("mousePressed", "mouseReleased"):
                 _ = browser.command("Input.dispatchMouseEvent", {**fields, "type": event}, session)
 
-        with (patch.object(change_page, "send_to_staff", return_value="sent") as send,
+        with (patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as send,
               self.studio_review_server() as origin):
             for number, review in enumerate(reviews, 1):
                 reload_during_undo = number == 2
@@ -770,17 +770,17 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                 recover = False
 
                 def send(recipient: staff.StaffId, _sender: str, message: str, *,
-                         key: str, **_options: bool) -> Literal["pending", "skipped"] | None:
+                         key: str, **_options: bool) -> change_page.DeliveryOutcome:
                     self.assertTrue(message.endswith(words))
                     if not recover:
                         if recipient == OWNER.id and scenario.startswith("owner failed"):
                             raise OSError("The owner is unavailable.")
                         if recipient == OWNER.id or scenario == "both pending":
-                            return "pending"
+                            return change_page.DeliveryUnconfirmed()
                     if (recipient, key) in accepted:
-                        return "skipped"
+                        return change_page.DeliveryConfirmed(True)
                     accepted.append((recipient, key))
-                    return None
+                    return change_page.DeliveryConfirmed()
 
                 alerted = scenario == "owner failed and alerted"
                 with (patch.object(change_page, "send_to_staff", side_effect=send),
@@ -871,7 +871,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
         delivery = review_actions.StudioNoticeDelivery(MORTY.id, item.id, request, status)
         _ = write_config_fixture(conf.path("review_links"), "delivery_tries=1\ndelivery_pause_seconds=0\n")
         with (patch.object(change_page, "studio_alert_targets", return_value=(OWNER.id,)),
-              patch.object(change_page, "send_to_staff", side_effect=[RuntimeError("Offline"), None, "pending"]) as send):
+              patch.object(change_page, "send_to_staff", side_effect=[RuntimeError("Offline"), None, change_page.DeliveryUnconfirmed()]) as send):
             self.assertIsInstance(list_page.deliver_with_outcome(delivery), change_page.FailedDelivery)
             first = the_list.feedback_requests(the_list.load(MORTY.id, item.id))[request]
             self.assertEqual(first.state, "alerted")
@@ -2495,7 +2495,10 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                         ), True)
                         self.studio_wait(failure)
                         send.reset_mock(side_effect=True)
-                    self.studio_click(retry)
+                    # The detail can redraw between the press and the release, so a pointer click can send nothing.
+                    # The element click sends from the enabled button at once.
+                    self.studio_wait(f"{retry}?.matches(':enabled')")
+                    _ = self.studio_evaluate(f"{retry}.click()")
                     self.studio_wait(f'!({retry})')
                     if linked:
                         self.studio_wait(f"{status}?.textContent==='Sent the saved words.' && {visible}")
@@ -2512,7 +2515,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
         delivery = list_page.action_words_request(root, {key: [value] for key, value in fields.items()})
         assert isinstance(delivery, list_page.ListFeedbackDelivery)
         self.assertEqual(delivery.request, fields["request"])
-        with (patch.object(change_page, "send_to_staff", return_value="pending") as pending,
+        with (patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryUnconfirmed()) as pending,
               patch.object(change_page, "alert_delivery_failures") as alert):
             self.assertIsInstance(list_page.deliver_with_outcome(submission), change_page.DeliveryUnconfirmed)
             self.assertIsInstance(list_page.words_delivery_status(delivery), change_page.DeliveryUnconfirmed)

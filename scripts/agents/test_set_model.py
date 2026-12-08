@@ -1036,21 +1036,33 @@ class SetModelTests(unittest.TestCase):
                 self.assertEqual(self.profile_fixture_git("rev-parse", "HEAD"), head)
 
     def test_ad_hoc_preview_keeps_account_selection_for_the_job_start(self) -> None:
-        _ = self.registry.write_text(REGISTRY + conf_fixture.APPROVED_MODEL_PROFILES.replace(":xhigh", ":high"))
-        with (patch.dict(os.environ, {"HOME": str(self.root)}),
-              patch.object(role_map, "is_role_map_host", return_value=False),
-              patch.object(role_map, "ssh_role_map", side_effect=AssertionError("read the account authority"))):
-            before = self.registry.read_text()
-            request = ("astra-designer", "sol", "medium", "--request-id", PROFILE_FIXTURE + "next-job")
-            preview = self.profile_preview(*request, "--dry-run", members=())
-            self.assertTrue(preview["eligible"])
-            self.assertEqual((preview["account"], preview["account_verified"]), ("", False))
-            self.assertEqual((preview["source"], preview["key"]), ("designer.model", "designer.model"))
-            self.assertEqual(self.registry.read_text(), before)
-            submitted = self.profile_preview(*request, "--preview-id", preview["preview_id"], members=())
-        self.assertEqual(submitted, preview)
-        self.assertEqual(models_registry.parse_registry(self.registry.read_text())["roles"]["designer.model"],
-                         "codex:sol:medium")
+        installed = REGISTRY.replace("direct=codex", "direct=codex\ndesign_roles=codex") + (
+            "[design_roles.codex]\ndesigner=astra:high\n")
+        role_first = REGISTRY + conf_fixture.APPROVED_MODEL_PROFILES.replace(":xhigh", ":high")
+        name = "i1716-00e4a339-12-preview-designer"
+        named_key = f"designer.{name}.model"
+        for before, role, member, section, key, source, value in (
+            (installed, "designer", name, "roles", named_key, named_key, "codex:sol:medium"),
+            (installed, "designer", "", "design_roles.codex", "designer", "design_roles.codex.designer", "sol:medium"),
+            (role_first, "astra-designer", "", "roles", "designer.model", "designer.model", "codex:sol:medium"),
+        ):
+            with (self.subTest(section=section, key=key), patch.dict(os.environ, {"HOME": str(self.root)}),
+                  patch.object(role_map, "is_role_map_host", return_value=False),
+                  patch.object(role_map, "ssh_role_map", side_effect=AssertionError("read the account authority"))):
+                _ = self.registry.write_text(before)
+                request = (role, "sol", "medium", "--request-id", PROFILE_FIXTURE + f"next-job-{key}")
+                if member:
+                    request += ("--member", member)
+                preview = self.profile_preview(*request, "--dry-run", members=())
+                self.assertTrue(preview["eligible"])
+                self.assertEqual((preview["account"], preview["account_verified"]), ("", False))
+                self.assertEqual((preview["source"], preview["key"]), (source, key))
+                self.assertEqual(self.registry.read_text(), before)
+                submitted = self.profile_preview(*request, "--preview-id", preview["preview_id"], members=())
+                self.assertEqual(submitted, preview)
+                after = self.registry.read_text()
+                self.assertEqual(registry_rows.changes(before, after),
+                                 [registry_rows.RowChange(section, preview["key"], f"{key}={value}")])
         self.assertEqual(FakeHerdr.calls, [])
 
     def test_checkpoint_rollback_restores_an_override_equal_to_the_default(self) -> None:

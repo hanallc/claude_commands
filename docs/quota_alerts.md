@@ -309,6 +309,7 @@ The refusal notice names the account that refused work and reports the current w
 Its action tells the user where to add credits for that account.
 
 The credits-off notice reports the observed wait or pause.
+The notice names no destination, because a receipt does not record the account.
 A retry checks the current worker and queue state before it sends the notice.
 
 `/quota_refresh` reports the observed account state without sending a notice for a test role.

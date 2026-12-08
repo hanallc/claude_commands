@@ -14880,7 +14880,7 @@ document.body.append(result);
         item = the_list.update(MORTY.id, item.id, {"producer": DWIGHT.id}, source="morty")
         request = self.fields(item, "park", until="delivered", words="Keep the full result.")
         submission = list_page.submit(root, urlencode(request))
-        with patch.object(change_page, "send_to_staff", return_value="pending") as pending:
+        with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryUnconfirmed()) as pending:
             outcome = list_page.deliver_with_outcome(submission)
         self.assertIsInstance(outcome, change_page.DeliveryUnconfirmed)
         saved = the_list.load(MORTY.id, item.id)

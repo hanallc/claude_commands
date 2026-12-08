@@ -20,8 +20,9 @@ CALL_METHODS = frozenset(('call', '_run', 'ec2_dry_run'))
 # Each AWS CLI operation of each module that runs with the scaler credentials (credentials_profile).
 SCALER_CALLS: dict[str, frozenset[tuple[str, str]]] = {
     'aws_cli.py': frozenset(),
-    'aws_target.py': frozenset({('ce', 'get-cost-and-usage'), ('ec2', 'describe-spot-price-history'),
-                                ('ec2', 'get-spot-placement-scores'), ('service-quotas', 'get-service-quota')}),
+    'aws_target.py': frozenset({('ce', 'get-cost-and-usage'), ('ec2', 'describe-images'),
+                                ('ec2', 'describe-spot-price-history'), ('ec2', 'get-spot-placement-scores'),
+                                ('service-quotas', 'get-service-quota')}),
     'cloud_gate.py': frozenset({('configure', 'export-credentials'), ('ec2', 'describe-instances'),
                                 ('ec2', 'describe-spot-price-history'), ('ec2', 'run-instances'),
                                 ('ec2', 'terminate-instances'), ('s3api', 'get-object'),
