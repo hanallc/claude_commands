@@ -1,6 +1,7 @@
 """Use simulated Console verdicts in filing tests."""
 from collections.abc import Generator, Mapping, Sequence
 from contextlib import contextmanager
+from functools import partial
 import json
 from pathlib import Path
 import runpy
@@ -56,6 +57,17 @@ def unavailable_console_rewrite() -> Generator[None]:
 def accepting_console_text() -> Generator[None]:
     """Accept model requests and keep the fast checks active."""
     with patch.object(review, "review_question", new=_accept), unavailable_console_rewrite():
+        yield
+
+
+@contextmanager
+def using_console_reviewer(runner: ConsoleEditingReviewer, guide: Path) -> Generator[None]:
+    """Use the fake runner for the draft review, rewrite, and fact check."""
+    with (patch.object(review, "review_question", new=partial(real_review_question, runner=runner)),
+          patch.object(review, "GUIDE", guide),
+          patch.object(review, "reviewer_environment", return_value=({}, "claude2")),
+          patch.object(review, "reviewer_binary", return_value=review.ResolvedReviewerBinary(Path("claude"))),
+          patch.object(review, "run_process", new=runner)):
         yield
 
 

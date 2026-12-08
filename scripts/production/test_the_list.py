@@ -28,7 +28,7 @@ from urllib.parse import urlencode
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
-from scripts.console_text.test_support import accepting_console_text
+from scripts.console_text.test_support import ConsoleEditingReviewer, accepting_console_text, using_console_reviewer
 from scripts.agents import remote
 from scripts.agents.remote import local_machine
 from scripts.herdr.place import HerdrPlace
@@ -5063,6 +5063,33 @@ the_list.fire_scheduled(timedelta(minutes=2))
             reader.assert_called_once_with(key, reply, console_kind="reply")
             self.assertEqual(the_list.load(MORTY.id, item.id), before)
 
+    def test_list_answer_accepts_a_checked_rewrite_with_crlf_and_outer_whitespace(self) -> None:
+        item = self.add()
+        status = change_page.DeliveryStatus(self.root / "reviews")
+        _ = the_list.ask_question(MORTY.id, item.id, the_list.PageRequest("request", "question", "Which check passed?"), status)
+        before = the_list.load(MORTY.id, item.id)
+        body = "The report is ready.\nThe layout check passed."
+        rewrite = "\r\n" + body.replace("\n", "\r\n") + "\r\n "
+        runner = ConsoleEditingReviewer((
+            {"title": "", "text": rewrite},
+            {"verdict": "send", "title": "", "action": None, "body": rewrite, "questions": [],
+             "failed_rules": [], "preserves_original": True},
+        ))
+        args = ("answer", item.id, "--question", "Q1", "--text")
+        with (patch.dict(os.environ, {"NOTIFY_STATE_DIR": str(self.root / "notify")}),
+              using_console_reviewer(runner, self.root)):
+            failed, _, error = self.command(*args, "Read /tmp/report.txt.")
+            self.assertEqual(failed, 1, error)
+            self.assertIn("The Console check rewrote the draft.", error)
+            for line in body.splitlines():
+                self.assertIn(line, error)
+            self.assertEqual(the_list.load(MORTY.id, item.id), before)
+            self.assertEqual(self.command(*args, body), (0, f"answered {item.id} Q1\n", ""))
+        self.assertEqual(len(runner.prompts), 2)
+        answer = the_list.load(MORTY.id, item.id).questions[0].answer
+        assert answer is not None
+        self.assertEqual(answer.text, body)
+
     def test_answer_refusals_leave_the_record_unchanged(self) -> None:
         item = self.add()
         path = the_list.folder(MORTY.id) / f"{item.id}.md"
@@ -6356,6 +6383,29 @@ the_list.fire_scheduled(timedelta(minutes=2))
         return the_list.mark_read_edit(MORTY.id, item.id, source=the_list.PAGE_SOURCE,
                                        update=the_list.ReadCurrentUpdate.CURRENT,
                                        page_request=the_list.PageRequest(request, "read", ""))
+
+    def test_mark_read_refuses_question_words_without_calling_the_model(self) -> None:
+        key = "question/check-the-layout"
+        exchange = list_exchange.Exchange(list_exchange.Source.STAFF_QUESTION, key, "initial",
+            list_exchange.Direction.QUESTION_TO_NATE, "Which layout fits?", START, RUNNER.id, list_exchange.Nate.USER,
+            list_exchange.ExchangeAnswer("Use the wide layout.", START, list_exchange.AnswerRead.UNREAD))
+        with the_list.lock_exchange_source(key) as source:
+            row = the_list.file_exchanges(source, (exchange,), exchange.question, linked=the_list.NextNumber.AVAILABLE,
+                                          owner=RUNNER.id, members=staff.snapshot())
+        identity = f"L{row.number}"
+        before = the_list.load(row.keeper, identity)
+        request = the_list.PageRequest("read", "read", "Read /tmp/report.txt.")
+        save = Mock()
+        with (patch.object(review, "rewrite_console_text") as rewrite,
+              patch.object(review, "review_question") as reviewer,
+              self.assertRaisesRegex(the_list.ListError, "omit-file-path: /tmp/report.txt")):
+            _ = the_list.mark_read_edit(row.keeper, identity, source=the_list.PAGE_SOURCE, page_request=request,
+                update=the_list.ReadCurrentUpdate.CURRENT,
+                prepare_reply_read=lambda _item: the_list.PreparedReplyRead(START, True, False, save))
+        save.assert_not_called()
+        rewrite.assert_not_called()
+        reviewer.assert_not_called()
+        self.assertEqual(the_list.load(row.keeper, identity), before)
 
     def test_page_mark_read_keeps_a_waiting_item_with_an_unread_answer(self) -> None:
         item = self.add(changes={"state": the_list.ItemState.WORKING, "marks": frozenset({the_list.ItemMark.NEEDS_ME})})

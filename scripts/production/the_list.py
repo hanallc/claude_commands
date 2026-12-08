@@ -9227,7 +9227,7 @@ def mark_read_edit(keeper: staff.StaffId, identity: str, *, source: str,
                     raise ListError("The question has no owner for your words.")
                 if recipient is not ReadCurrentRecipient.CURRENT and item.owner != recipient:
                     raise ListError("The question recipient changed. Check it again before sending.")
-                console_text.require(page_request.words, "list field", refusal=ListError)
+                console_text.require_fast(page_request.words, "list field", refusal=ListError)
         if prepared is not None:
             prepared.save_changes()
             if shown:

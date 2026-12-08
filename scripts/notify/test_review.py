@@ -26,7 +26,9 @@ from collections.abc import Mapping, Sequence
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
+from functools import partial
 from pathlib import Path
+from types import SimpleNamespace
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.transcript_test_support import compressed_copy
 from scripts.lib.file_lock import exclusive
@@ -1223,27 +1225,77 @@ class LocalReviewTests(unittest.TestCase):
                     else:
                         self.assertEqual(outcome, review.QuestionReviewFailed(draft.body, (), (review.RuleFailure(**failure),)))
 
-    def test_console_check_keeps_a_cached_refusal_during_a_model_outage(self) -> None:
+    def test_console_edited_draft_can_file_during_a_model_outage(self) -> None:
         from scripts.console_text import check as console_text
 
-        draft = review.Draft("demo", "0", "", NoActionRequired(), "In phase 4, the panel opens.", False)
+        draft = replace(self.draft, title="", action=NoActionRequired(), body="In phase 4, the panel opens.")
         failure = review.RuleFailureRecord(rule="console-standard-5", quote="phase 4")
         runner = ConsoleEditingReviewer((verdict(draft, "rewrite", failed_rules=[failure]), "timeout", "timeout"))
-        real_review = review.review_question
-
-        def run(key: review.QuestionKey, text: str, *, console_kind: str) -> review.QuestionOutcome:
-            return real_review(key, text, runner=runner, console_kind=console_kind)
-
         key = review.QuestionKey("demo", "panel")
         revised = draft.body + " Both labels fit."
-        with (mock.patch.object(review, "review_question", new=run),
+        with (mock.patch.object(review, "review_question", new=partial(review.review_question, runner=runner)),
               mock.patch.object(review, "run_process", new=runner)):
             self.assertEqual(console_text.check(draft.body, "reply", key=key),
                              review.QuestionReviewFailed(draft.body, (), (review.RuleFailure(**failure),)))
             self.assertEqual(console_text.check(revised, "reply", key=key),
-                             review.QuestionReviewFailed(revised, (), (review.RuleFailure(**failure),),
-                                                         model_unavailable=True))
+                             review.QuestionReviewUnavailable(revised, "timeout"))
         self.assertEqual(len(runner.prompts), 3)
+
+    def test_console_does_not_reopen_a_passed_sentence_after_a_refusal(self) -> None:
+        from scripts.console_text import check as console_text
+
+        first = replace(self.draft, title="", action=NoActionRequired(), body="The report is ready.")
+        second = replace(first, body=first.body + "\nPhase 4 is complete.")
+        third = replace(second, body=second.body + "\nThe panel opens.")
+        passed = review.RuleFailureRecord(rule="console-standard-5", quote=first.body)
+        failed = review.RuleFailureRecord(rule="console-standard-5", quote="Phase 4")
+        runner = ConsoleEditingReviewer((verdict(first), verdict(second, "rewrite", failed_rules=[failed]), "timeout",
+                                         verdict(third, "rewrite", failed_rules=[passed, failed]), "timeout"))
+        key = review.QuestionKey("demo", "panel")
+        with (mock.patch.object(review, "review_question", new=partial(review.review_question, runner=runner)),
+              mock.patch.object(review, "run_process", new=runner)):
+            self.assertEqual(console_text.check(first.body, "reply", key=key), review.QuestionAccepted(first.body))
+            for draft in (second, third):
+                self.assertEqual(console_text.check(draft.body, "reply", key=key),
+                                 review.QuestionReviewFailed(draft.body, (), (review.RuleFailure(**failed),)))
+        self.assertEqual(len(runner.prompts), 5)
+
+    def test_console_rule_five_rewrite_keeps_the_name_and_passes_on_resend(self) -> None:
+        from scripts.console_text import check as console_text
+
+        draft = replace(self.draft, title="", action=NoActionRequired(), body="RecordStore saved the report.")
+        revised = replace(draft, body="The file store, RecordStore, saved the report.")
+        failure = review.RuleFailureRecord(rule="console-standard-5", quote="RecordStore")
+        runner = ConsoleEditingReviewer((verdict(draft, "rewrite", failed_rules=[failure]),
+                                         {"title": "", "text": revised.body},
+                                         verdict(revised) | {"preserves_original": True}))
+        key = review.QuestionKey("demo", "report")
+        with (mock.patch.object(review, "review_question", new=partial(review.review_question, runner=runner)),
+              mock.patch.object(review, "run_process", new=runner)):
+            outcome = console_text.check(draft.body, "reply", key=key)
+            assert isinstance(outcome, review.QuestionRewriteSuggested)
+            self.assertEqual(outcome.checked_rewrite.text, revised.body)
+            self.assertIn(draft.body, runner.prompts[2])
+            self.assertIn(revised.body, runner.prompts[2])
+            self.assertEqual(console_text.check(revised.body, "reply", key=key), review.QuestionAccepted(revised.body))
+        self.assertEqual(len(runner.prompts), 3)
+
+    def test_console_rewrite_approval_ends_at_local_midnight(self) -> None:
+        context = review.QuestionReview(review.QuestionKey("demo", "report"), "reply")
+        original = review.ConsoleDraft("Phase 4 ends tomorrow.")
+        draft = review.ConsoleDraft("The report is due tomorrow.")
+        zone = ZoneInfo("America/New_York")
+        moment = datetime(2026, 12, 4, 23, 59, tzinfo=zone)
+
+        def local_now(_zone: ZoneInfo) -> datetime:
+            return moment
+
+        with (mock.patch.object(review, "user_zone", return_value=zone),
+              mock.patch.object(review, "datetime", new=SimpleNamespace(now=local_now))):
+            self.assertTrue(review.save_approved_console_rewrite(context, draft, original=original))
+            self.assertTrue(review.accept_approved_console_rewrite(context, draft))
+            moment += timedelta(minutes=1)
+            self.assertFalse(review.accept_approved_console_rewrite(context, draft))
 
     def test_console_require_suggests_rewrites_for_the_logged_list_825_drafts(self) -> None:
         from scripts.console_text import check as console_text

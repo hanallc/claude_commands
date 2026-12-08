@@ -2253,7 +2253,8 @@ def ask(production: QuestionScope, text: str, parts: QuestionParts, unit: str, r
         key = review.QuestionKey(production.name, text, title_change=outgoing.title_change)
     # The review can take a minute, so it runs before the lock: `questions` is not held up by it.
     accepted = review_open_question(key, QuestionForReview(text, "", question, rank),
-                                    prepare_rewrite=lambda draft: _prepare_ask_rewrite(draft, parts))
+                                    prepare_rewrite=lambda draft: _prepare_ask_rewrite(draft, parts),
+                                    keep_title=True)
     if isinstance(accepted, HeldRegistrationQuestion):
         retry = ""
         if isinstance(outgoing, QuestionFromStaff):
@@ -3088,14 +3089,14 @@ def _prepare_state_question_rewrite(draft: review.ConsoleDraft, original_title: 
 
 
 def review_open_question(key: review.QuestionKey, item: QuestionForReview, *,
-                         prepare_rewrite: console_text.RewritePreparation
+                         prepare_rewrite: console_text.RewritePreparation, keep_title: bool = False
                          ) -> AcceptedQuestion | HeldRegistrationQuestion:
     # Import the reviewer only when the command files a full question.
     from scripts.console_text import check as console_text
     from scripts.notify import review
 
     outcome = console_text.check(item.question, "question", key=key, title=item.text,
-                                 prepare_rewrite=prepare_rewrite)
+                                 prepare_rewrite=prepare_rewrite, keep_title=keep_title)
     if isinstance(outcome, review.QuestionAccepted):
         return ReviewedQuestion(item.text, outcome.question)
     if isinstance(outcome, review.QuestionReviewUnavailable):
@@ -3168,19 +3169,10 @@ def replace_outstanding(production: Production, outstanding: Path, replacement: 
         if item.text not in items_by_text:
             items_by_text[item.text] = item
     legacy = _legacy_questions_to_keep(production, outstanding, identities, ())
-    legacy_bodies = {(entry["text"], entry["question"]) for entry in legacy if "question" in entry}
     occupied_titles = {_question_lookup_title(record.item["text"]) for record in records}
     occupied_titles.update(_question_lookup_title(entry["text"]) for entry in legacy)
-    legacy_references: set[str] = set()
     # Validate the selected entries before starting any review.
     for item in items_by_text.values():
-        if isinstance(item, QuestionForReview) and _question_lookup_title(item.text) in occupied_titles:
-            existing = previous.get(item.text)
-            if existing is None and (item.text, item.question) in legacy_bodies:
-                legacy_references.add(item.text)
-                continue
-            if existing is None or isinstance(existing, OutstandingReminder) or existing.question != item.question:
-                raise RegistrationFailure("questions", f"{item.text!r} belongs to another open item.")
         if item.text not in previous and isinstance(item, OpenQuestionWithoutText):
             raise RegistrationFailure("questions", f"{item.text}: a new question needs its full text in `question`")
     # Name stored title problems without blocking the replacement.
@@ -3188,7 +3180,7 @@ def replace_outstanding(production: Production, outstanding: Path, replacement: 
     for text in items_by_text:
         checked = check_question_title(text)
         if isinstance(checked, RefusedQuestionTitle):
-            if text in previous or text in legacy_references:
+            if text in previous:
                 report("questions", "reword", f"{text}: {checked.reason}")
             else:
                 refused.append(f"{text}: {checked.reason}")
@@ -3196,8 +3188,6 @@ def replace_outstanding(production: Production, outstanding: Path, replacement: 
         raise RegistrationFailure("questions", "; ".join(refused))
     submitted_titles = Counter(_question_lookup_title(title) for title in items_by_text)
     for item in items_by_text.values():
-        if item.text in legacy_references:
-            continue
         entry = OutstandingItem(since=previous[item.text].since.strftime("%Y-%m-%dT%H:%M")
                                 if item.text in previous else since, text=item.text)
         if item.after:

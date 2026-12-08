@@ -128,7 +128,7 @@ def fast_check(text: str, kind: Kind) -> tuple[review.RuleFailure, ...]:
 
 def check(text: str, kind: Kind, *, key: review.QuestionKey | None = None,
           title: str = "", caption_layout: review.CaptionLayout | None = None,
-          prepare_rewrite: RewritePreparation = "as written") -> review.QuestionOutcome:
+          prepare_rewrite: RewritePreparation = "as written", keep_title: bool = False) -> review.QuestionOutcome:
     """Check a prepared draft and suggest one verified rewrite on failure.
 
     A filing path can supply a function that raises ValueError for a rewrite it cannot file.
@@ -137,7 +137,7 @@ def check(text: str, kind: Kind, *, key: review.QuestionKey | None = None,
     context = review.QuestionReview(key or review.QuestionKey(kind, ""), kind, caption_layout)
     result = _check_draft(draft, kind, context, key)
     if isinstance(result, (review.QuestionAwaitingFacts, review.QuestionReviewFailed)):
-        return _check_rewrite(draft, kind, context, result, prepare_rewrite)
+        return _check_rewrite(draft, kind, context, result, prepare_rewrite, keep_title=keep_title)
     return result
 
 
@@ -184,10 +184,10 @@ type HeldDraft = review.QuestionReviewFailed | review.QuestionAwaitingFacts
 
 
 def _check_rewrite(draft: review.ConsoleDraft, kind: Kind, context: review.QuestionReview,
-                   held: HeldDraft, prepare_rewrite: RewritePreparation) -> HeldDraft:
+                   held: HeldDraft, prepare_rewrite: RewritePreparation, *, keep_title: bool) -> HeldDraft:
     if isinstance(held, review.QuestionReviewFailed) and not held.failures:
         return held
-    rewritten = review.rewrite_console_text(context, draft, held)
+    rewritten = review.rewrite_console_text(context, draft, held, keep_title=keep_title)
     if rewritten == "no rewrite":
         return held
     if prepare_rewrite != "as written":
@@ -237,7 +237,7 @@ def format_console_refusal(held_drafts: Sequence[HeldDraft], *, finding_hint: st
 
 def require(text: str | Sequence[str], kind: Kind, *, identity: str | review.QuestionKey = "", title: str = "",
             refusal: type[Exception] = ValueError, caption_layout: review.CaptionLayout | None = None,
-            prepare_rewrite: RewritePreparation = "as written") -> None:
+            prepare_rewrite: RewritePreparation = "as written", keep_title: bool = False) -> None:
     """Refuse a failed draft. Use a sequence for separate fields that need only the fast check."""
     if isinstance(identity, str):
         key = review.QuestionKey(f"{kind}/{identity}", "") if identity else None
@@ -255,10 +255,19 @@ def require(text: str | Sequence[str], kind: Kind, *, identity: str | review.Que
             held_drafts.append((draft, result))
     for index, (draft, held) in enumerate(held_drafts):
         if held.failures or isinstance(held, review.QuestionAwaitingFacts):
-            held_drafts[index] = draft, _check_rewrite(draft, kind, context, held, prepare_rewrite)
+            held_drafts[index] = draft, _check_rewrite(draft, kind, context, held, prepare_rewrite,
+                                                       keep_title=keep_title)
             break
     message = format_console_refusal(tuple(held for _, held in held_drafts))
     if message.findings or message.rewrite_block:
+        raise refusal(f"Revise the {kind} draft. {message}")
+
+
+def require_fast(text: str, kind: Kind, *, refusal: type[Exception]) -> None:
+    """Check text without the model or the approval cache."""
+    failures = fast_check(text, kind)
+    if failures:
+        message = format_console_refusal((review.QuestionReviewFailed(text, (), failures),))
         raise refusal(f"Revise the {kind} draft. {message}")
 
 

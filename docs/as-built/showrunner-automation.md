@@ -1041,10 +1041,10 @@ New answers mark the navigation entry until the user visits the page.
   A missing `open_for_user` key preserves the existing items.
   A new question requires its full text.
   When a title occurs more than once, the command uses its first entry.
-  If that entry supplies a body for an open question, the body must match the stored body.
+  For an open question or a reminder, the command keeps the stored fields.
   A rewrite needs a title free of conflicts with open items, sibling entries, and other rewrites in the submission.
   The title check includes the legacy questions that the list writer keeps.
-  An exact title and body reference a legacy question without another review.
+  A submitted question without a live record needs review, even if its title and body match a legacy entry.
   The command ignores outer whitespace when it checks for title conflicts in rewrites and resends.
   The `questions` command uses the same fast check and model review as `ask`.
 
@@ -1057,7 +1057,7 @@ New answers mark the navigation entry until the user visits the page.
   This applies to drafts with or without parts and to results that hold the draft.
   A change to the draft, including spaces between parts, requires a new draft verdict.
   The cache reuses independent verdicts for unchanged parts with the same rules, date, and time zone.
-  The check keeps passed question sentences across edits.
+  The check keeps passed sentences across edits.
   After a refusal, the check can keep earlier findings that still match sentences that need review.
   The rewrite request includes those findings. An accepted draft clears the findings for later drafts.
   On each save, the cache removes verdicts more than seven days old and verdicts without a valid save time.
@@ -1066,22 +1066,25 @@ New answers mark the navigation entry until the user visits the page.
   The review allows at most three questions for missing facts across all verdicts.
   The filing command returns the failed rules and quotes to the writer. The hold keeps the draft.
   After a code or model rule fails, the check asks for one rewrite that preserves the draft's facts, names, numbers, and choices.
+  The rewrite keeps the `ask` title and the proposal file stem exact.
+  A finding in one of those fields gives the original refusal without a rewrite.
   The check runs the code rules again. It sends the original draft and the entire rewrite to the model.
   The model must confirm that the rewrite preserves every fact, number, name, and choice in a valid verdict.
   List fields and efficiency candidates use the model only to compare the facts in the two drafts.
   If the rewrite passes, the refusal shows it and asks the writer to send it again only if it is clear and accurate.
   The registration command prints the rewrite verbatim after its report line.
   The writer can also send their own corrected text.
-  The cache accepts the checked rewrite for the request without a model call for seven days.
-  A rewrite with a revised question title uses the key for that title.
+  The cache accepts the checked rewrite for the request without a model call on the same local date.
+  A rewrite with a revised `questions` title uses the key for that title.
   The filing command prepares the rewrite with the same field rules it uses for submitted drafts.
   Image answers trim outer whitespace. The file checker converts line endings to LF.
   If the command cannot file the prepared fields, it shows the original refusal.
-  The approval key uses the exact prepared title and body.
+  The approval key uses the exact title. It converts CRLF to LF and removes outer whitespace from the full draft.
   If a lock or write fails during cleanup, the check reports the error and accepts the approved draft.
   An edit to the rewrite follows the normal check.
-  If the rewrite fails or the model is unavailable, the refusal shows the original findings.
-  If the check detects a model outage, it skips the rewrite call.
+  If the rewrite fails or its model is unavailable, the refusal shows the original findings.
+  If the initial model check is unavailable, filing records that result. A cached verdict for an unchanged part can still hold the draft.
+  Mark read checks the words for a question under the List write lock. That check uses only the fast rules.
   A quote that differs from the draft keeps the draft on hold.
   A quote can join lines from several parts with `; ` or a line break. Each piece must be in the draft.
   If the model is unavailable, `ask` records the reason.
