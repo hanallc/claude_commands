@@ -15,7 +15,7 @@ from scripts.review_links import change_page, console_tune, page_frame, page_ver
 
 PAGE_PATH = f"/{change_page.CONSOLE_FOLDER}/alerts.html"
 # These alerts keep the on/off setting that nate set before the page: (file, key). Every other switch is in alerts.conf.
-OWN_SETTINGS = {1: ("build_targets", "notices.mac"), 18: ("gate", "nightly_result_push")}
+OWN_SETTINGS = {18: ("gate", "nightly_result_push")}
 # The class of the Notice text in an open row.
 QUOTE = ' class="quote"'
 

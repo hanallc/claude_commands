@@ -514,8 +514,9 @@ class PromoteShowrunnerTests(unittest.TestCase):
                         cwd: Path, _selected: accounts.ClaudeLaunchAccount,
                         *, identity: add_showrunner.ShowrunnerLaunch,
                         before_prompt: Callable[[herdr.SessionTranscript], object],
-                        configuration: models_registry.LaunchModelConfiguration) -> herdr.PromptSubmitted:
-            _ = configuration
+                        configuration: models_registry.LaunchModelConfiguration,
+                        profile: models_registry.ResolvedProfile | None) -> herdr.PromptSubmitted:
+            _ = configuration, profile
             self.assertEqual((resume, cwd), (SESSION, self.worktree))
             self.assertEqual(identity.session_id, SESSION)
             _ = before_prompt(herdr.SessionTranscript(_selected.dir, SESSION))

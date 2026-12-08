@@ -1166,7 +1166,7 @@ def refuse_running_children(production_name: str, record: staff.StaffSnapshot) -
         if failures:
             raise OSError("; ".join(failures))
         for child in discovered:
-            if child["name"] not in children or not child["socket"]:
+            if child["name"] not in children or not showrunners.running_for_wrap(child, record):
                 continue
             lines = Path(child["doc"]).read_text(encoding="utf-8").splitlines()
             try:

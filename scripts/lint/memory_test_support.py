@@ -1,6 +1,8 @@
 """Private memory readings for tests that use the admission gate."""
 from __future__ import annotations
 
+from collections.abc import Generator
+from contextlib import contextmanager
 from enum import Enum
 import os
 import re
@@ -10,6 +12,7 @@ import time
 from functools import cache, lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING
+from unittest import mock
 
 from scripts.build_hold.override_guard import require_checkout
 from scripts.lib import build_folders, conf, conf_fixture, conf_reads
@@ -100,6 +103,18 @@ def write_config_fixture(path: Path, overrides: str = "", *, template: str | Non
     # A fixture service can read the file at any time, so a reader sees the old file or the new one.
     atomic_sample(path, text)
     return len(text)
+
+
+@contextmanager
+def mac_on_configuration(overrides: str = "") -> Generator[Path]:
+    """Use a private copy of the configuration folder with the Mac target on and the given settings."""
+    # The live switch changes when the Mac is away, so a test that needs the Mac sets its own switch.
+    with tempfile.TemporaryDirectory() as directory:
+        folder = Path(directory)
+        _ = shutil.copytree(conf.directory(), folder, dirs_exist_ok=True)
+        _ = write_config_fixture(folder / "build_targets.conf", "enabled.mac=on\n" + overrides)
+        with mock.patch.dict(os.environ, {"CONF_DIR": str(folder)}):
+            yield folder
 
 
 def write_main_checkout_fixture(directory: Path, word: str, checkout: Path) -> None:

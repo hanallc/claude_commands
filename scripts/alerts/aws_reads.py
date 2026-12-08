@@ -15,7 +15,7 @@ from scripts.lib.file_lock import exclusive
 from scripts.message import send_budget, send_result
 from scripts.message.session_send import send_argv
 
-AWS_PAGE_READ_ALERT = 68
+AWS_PAGE_READ_ALERT = 69
 
 
 class OutageState(TypedDict):

@@ -37,7 +37,7 @@ from unittest import mock
 from urllib.parse import parse_qs, urlsplit
 from uuid import UUID
 
-from scripts.aws_target import cloud_gate, deploy, gpu_size_trial as trial, hana_placement_adapter, ledger, machines
+from scripts.aws_target import cloud_gate, deploy, gpu_size_trial as trial, hana_placement_adapter, ledger, machines, run_cost
 from scripts.aws_target.test_machines import machine_entries
 from scripts.aws_target.aws_target import AwsCli, AwsUnavailable, largest_gate_vcpus
 from scripts.aws_target.controller_lock import control_lock
@@ -2218,6 +2218,7 @@ class FakeGpuAws:
         self.launch_timeout = False
         self.launch_seconds = 60
         self.launch_time: str | None = None
+        self.launch_state: ledger.InstanceState | None = None
         self.described_launch_times: list[str | None] = []
         self.launch_error = ''
         self.launch_errors: dict[tuple[str, str] | tuple[str, str, str], str] = {}
@@ -2570,6 +2571,8 @@ class FakeGpuAws:
                                           'Placement': {'AvailabilityZone': zone}}
             if self.launch_time is not None:
                 launched['LaunchTime'] = self.launch_time
+            if self.launch_state is not None:
+                launched['State'] = {'Name': self.launch_state}
             reply = {'Instances': [launched]}
             self.now += self.launch_seconds
         elif operation == 'terminate-instances':
@@ -2935,6 +2938,7 @@ gpu_size_trial_lifetime_minutes=60
         self.fake.on_put = update_price
         cases = (
             ('AWS launch time', zone, price),
+            ('terminated while pending', zone, price),
             ('first describe has the launch time', zone, price),
             ('later describe has the launch time', zone, price),
             ('AWS omits the launch time', zone, price),
@@ -2948,13 +2952,23 @@ gpu_size_trial_lifetime_minutes=60
         for case, launched_zone, launched_price in cases:
             with self.subTest(case=case):
                 failed_write = False
+                running_reads: list[int] = []
+
+                def track_runtime(_region: str, instance_id: str) -> None:
+                    if self.fake.instances[instance_id] == 'running':
+                        if case == 'terminated while pending':
+                            self.fake.instances[instance_id] = 'pending'
+                        else:
+                            running_reads.append(int(self.fake.clock()))
+
+                self.fake.on_instance_read = track_runtime
                 self.fake.zone_prices[region, size] = {region + 'a': Decimal(other_price), zone: Decimal(price)}
                 self.fake.subnet_zones['subnet-' + zone] = launched_zone
                 instance = f'i-fixture-{len(self.fake.launches) + 1}'
                 launched_at = self.fake.clock() + 2.5
                 aws_time = datetime.fromtimestamp(launched_at, UTC).isoformat()
                 later_aws_time = datetime.fromtimestamp(launched_at + 1, UTC).isoformat()
-                self.fake.launch_time = aws_time if case in ('AWS launch time', 'report write fails') else None
+                self.fake.launch_time = aws_time if case in ('AWS launch time', 'report write fails', 'terminated while pending') else None
                 self.fake.described_launch_times = []
                 if case in ('AWS launch time', 'first describe has the launch time'):
                     first_describe_time = later_aws_time if case == 'AWS launch time' else aws_time
@@ -2981,11 +2995,18 @@ gpu_size_trial_lifetime_minutes=60
                     expected['instance'] = instance
                     expected['instance_type'] = size
                 if case in ('AWS launch time', 'first describe has the launch time', 'later describe has the launch time',
-                            'describe time write retries'):
+                            'describe time write retries', 'terminated while pending'):
                     expected['launched_at'] = launched_at
                 if launched_price:
                     expected['spot_price'] = {'usd_per_hour': launched_price, 'zone': launched_zone}
                 self.assertEqual(trial.read_json(box / 'launch.json'), expected)
+                booking, = self.book.gate_claim_reservations(attempt)
+                assert isinstance(booking.state, ledger.GateTerminated)
+                self.assertEqual(booking.termination_observed_at, booking.state.at)
+                if case == 'terminated while pending':
+                    self.assertIsNone(booking.running_started_at)
+                else:
+                    self.assertEqual(booking.running_started_at, running_reads[0])
                 self.assertEqual(self.fake.events[start:].count('describe-spot-price-history'), 2)
                 self.assertEqual(sum(index >= start for index in self.fake.discoveries), 2)
 
@@ -7416,6 +7437,61 @@ with CostLedger(Path(state)).gpu_input_uploads(region, key, trial=Path(folder).n
                 if expensive == self.fake.types:
                     self.assertEqual(self.fake.put_keys[upload_start:], [])
 
+    def test_comparison_uses_guest_boot_when_the_state_read_fails(self) -> None:
+        starts: dict[str, int] = {}
+        reads: dict[str, int] = {}
+        ended_at: dict[str, int] = {}
+        original_results = self.fake.results
+
+        def configure_launch(_attempt: str) -> None:
+            self.fake.launch_state = 'running' if self.fake.launches else 'pending'
+
+        def publish_result(attempt: str, size: str) -> None:
+            original_results(attempt, size)
+            starts[attempt] = int(self.fake.clock())
+            key = trial.GPU_TRIAL_ARTIFACT_PREFIX + attempt + '/finished.json'
+            self.fake.objects[key] = json.dumps({
+                'status': 'complete', 'setup': {'boot': starts[attempt] + 5}, 'finished': starts[attempt] + 30.5,
+            }).encode()
+
+        def read_state(_region: str, instance: str) -> None:
+            self.assertEqual(self.fake.instances[instance], 'terminated')
+            reads[instance] = reads.get(instance, 0) + 1
+            if instance == 'i-fixture-1' and reads[instance] == 1:
+                raise subprocess.TimeoutExpired('describe-instances', 1)
+            self.fake.pause(25)
+            ended_at[instance] = int(self.fake.clock())
+
+        self.fake.on_launch = configure_launch
+        self.fake.on_instance_read = read_state
+        with (mock.patch.object(self.fake, 'results', side_effect=publish_result),
+              redirect_stderr(StringIO()) as errors):
+            self.execute()
+
+        self.assertIn('describe-instances: GpuAwsTimeout', errors.getvalue())
+        self.assertEqual(reads, {'i-fixture-1': 2, 'i-fixture-2': 1})
+        rows = self.book.read_snapshot().gate_reservations
+        self.assertEqual(len(rows), len(self.fake.types))
+        day = datetime.fromtimestamp(min(starts.values()), UTC).replace(hour=0, minute=0, second=0)
+        hours = run_cost.box_hours(self.book, day, day + timedelta(days=1), self.fake.region, 'm7a.4xlarge')
+        for booking in rows:
+            assert isinstance(booking.state, ledger.GateTerminated)
+            instance = booking.state.instance_id
+            box = self.folder / 'boxes' / booking.instance_type
+            self.assertEqual(trial.read_json(box / 'result.json')['status'], 'complete')
+            launch_at = starts[booking.attempt]
+            self.assertEqual(booking.guest_boot_at, launch_at + 5)
+            if instance == 'i-fixture-1':
+                self.assertIsNone(booking.running_started_at)
+                start = launch_at + 5
+            else:
+                start = launch_at + self.fake.launch_seconds
+                self.assertEqual(booking.running_started_at, start)
+            self.assertEqual(booking.termination_observed_at, ended_at[instance])
+            duration = ended_at[instance] - start
+            self.assertGreater(duration, 0)
+            self.assertEqual(hours[booking.instance_type, booking.region, day.date().isoformat()], Decimal(duration) / 3600)
+
     def test_results_and_resolution_precede_next_launch(self) -> None:
         override_fixture_settings(conf.path('cloud_gate'), 'gpu_size_trial_gp3_usd_per_gib_month_by_region='
                                   + json.dumps({self.fake.region: 0.12}))
@@ -7674,7 +7750,8 @@ with CostLedger(Path(state)).gpu_input_uploads(region, key, trial=Path(folder).n
 
         with mock.patch.object(self.worker.gates, 'pause', side_effect=publish) as pause:
             self.worker.collect(self.folder, box, request,
-                                {'bucket': 'fixture-bucket', 'bucket_region': self.fake.region}, 10)
+                                {'bucket': 'fixture-bucket', 'bucket_region': self.fake.region}, 10,
+                                instance='i-fixture')
 
         self.assertEqual(trial.read_json(box / 'result.json')['status'], 'complete')
         pause.assert_called_once_with(7)

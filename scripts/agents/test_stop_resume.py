@@ -36,6 +36,7 @@ from threading import Barrier, Event, Lock, Thread, local
 from typing import Literal, Never, cast, final, override
 from unittest.mock import Mock, call, patch
 from urllib.parse import parse_qs
+from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from scripts.accounts import accounts, moves, role_map, worker_names
@@ -627,9 +628,9 @@ class StopResumeTests(unittest.TestCase):
                     self.assertEqual(len(world.arguments), 2)
                     for argument in ("--resume", "resume", old_identity):
                         self.assertNotIn(argument, world.arguments[1])
+                    publication = pane_record.read("agents")
                     self.assertEqual(staff.initial_snapshot().rows, (replace(old_row,
                         current_session=staff.native_id(new_identity), home=staff.SessionHome(homes[configured])),))
-                    publication = pane_record.read("agents")
                     self.assertNotIn(old_pane, publication)
                     self.assertEqual(publication[world.pane].get("staff_id"), old_row.id)
                     self.assertTrue(publication[world.pane].get("producer_binding", False))
@@ -715,6 +716,26 @@ class StopResumeTests(unittest.TestCase):
                 self.assertEqual(resume_dwight(), stop_resume.ResumeFailed("dwight", reason))
             self.assertEqual(world.arguments, [])
             self.assertEqual(staff.initial_snapshot().rows, ())
+
+    def test_restart_gives_a_live_producer_the_launch_request(self) -> None:
+        with producer_first_fixture("claude") as world:
+            name = "fixture-i1716-restart-5-producer"
+            machine = remote.local_machine()
+            row = fixture_member("producer", name=name, runtime_id=world.identity,
+                                 doc=staff.LiveDoc(machine, world.folder),
+                                 worktree=staff.PresentWorktree(machine, world.folder))
+            with patch.object(herdr, "launch_prepared_agent", return_value=herdr.AgentLaunched(
+                    world.pane, herdr.PromptSubmissionNotRequired())) as launch:
+                pane = restart.start_row(row, staff.initial_snapshot(), world.case.client,
+                                         worker_scope=restart.WorkerRestartScope.SELECTED_ROWS)
+            self.assertEqual(pane, world.pane)
+            launch.assert_called_once()
+            child = cast(herdr.PreparedAgentEnvironment, launch.call_args.args[2])
+            request = cast(dict[str, str], json.loads(child.env[pane_launch.producer_launch_request_key(row.id)]))
+            self.assertEqual(request, {
+                "member": row.id, "session": row.current_session, "kind": "claude",
+                "folder": str(world.folder), "home": str(world.home),
+            })
 
     def test_producer_first_publication_uses_the_selected_launch_configuration(self) -> None:
         with producer_first_fixture("claude") as world:
@@ -6696,11 +6717,11 @@ class StopResumeTests(unittest.TestCase):
         self.start.assert_not_called()
         self.kill.assert_not_called()
 
-    def _code_mode_move_director(self) -> staff.StaffRow:
+    def _code_mode_move_director(self, name: str = "alpha") -> staff.StaffRow:
         _ = subprocess.run(["git", "init", "-q", str(self.root)], check=True, capture_output=True)
         document = self.root / "production.md"
         _ = document.write_text("# Fixture production\n", encoding="utf-8")
-        row = fixture_member("showrunner", name="alpha", runtime_id=self.entry["session_id"],
+        row = fixture_member("showrunner", name=name, runtime_id=self.entry["session_id"],
                              doc=staff.LiveDoc(remote.local_machine(), document))
         _ = staff.set_home(row.id, staff.SessionHome(self.root / ".claude3"))
         return staff.set_code_mode(row.id)
@@ -6721,6 +6742,98 @@ class StopResumeTests(unittest.TestCase):
         with self.subTest(case="paused unit with a stopped unbound replacement"), ExitStack() as scope:
             case = set_up_fixture(scope.callback, StopResumeTests())
             case.check_paused_move_starts_takeover()
+        for state in ("source current", "source advanced", "successor current", "successor advanced",
+                      "legacy opening with a recorded owner"):
+            with self.subTest(state=state), ExitStack() as scope:
+                case = set_up_fixture(scope.callback, StopResumeTests())
+                case.check_recorded_takeover(state)
+
+    def check_recorded_takeover(self, state: str) -> None:
+        prefix = f"i1716-{uuid4().hex[:8]}-1"
+        row = self._code_mode_move_director(f"{prefix}-director")
+        began = datetime.now(timezone.utc)
+        host = remote.local_machine()
+        legacy_opening = state == "legacy opening with a recorded owner"
+        source = row if legacy_opening else staff.publish_owner(
+            row, row.current_session, "claude", host, started_at=began)
+        replacement = staff.native_id(fixture_runtime_id(f"{prefix}-takeover"))
+        home = self.root / ".claude3"
+        opening = stop_resume.code_mode_opening(source, staff.initial_snapshot(), self.root, home,
+                                                code_mode.CodeModeSwitch(home / "source.jsonl"))
+        transcript = herdr.SessionTranscript(home, replacement)
+        if state in ("source current", "source advanced") or legacy_opening:
+            with (patch.object(staff, "update_current_session", side_effect=InterruptedError("before staff binding")),
+                  self.assertRaises(InterruptedError)):
+                _ = opening.before_prompt(transcript)
+        else:
+            _ = opening.before_prompt(transcript)
+        current = staff.by_id(row.id)
+        assert current is not None
+        if state in ("source advanced", "successor advanced"):
+            snapshot = staff.snapshot()
+            assert isinstance(current.ownership, staff.RecordedOwnership)
+            current = replace(current, ownership=replace(current.ownership, generation=current.ownership.generation + 1))
+            atomic_file.write_text_atomic(self.root / "staff.json", replace(
+                snapshot, rows=tuple(current if member.id == current.id else member for member in snapshot.rows)).encode())
+        elif legacy_opening:
+            current = staff.publish_owner(current, current.current_session, "claude", host, started_at=began)
+        pending = stop_resume.pending_director_opening(current)
+        assert isinstance(pending, code_mode.PendingDirectorOpening)
+        pane = self.entry["pane_id"]
+        live = herdr.LiveConversation("claude", (456,))
+        with (patch.object(herdr, "herdr_place_of", return_value=herdr.HerdrPlace("agents", pane)),
+              patch.object(self.client, "composer", return_value=herdr.ComposerInput(""))):
+            if state in ("source current", "successor current"):
+                self.assertEqual(stop_resume.confirm_director_opening(current, pending, live, self.client), pane)
+                self.assertEqual([(target, prompt.text) for target, prompt in self.client.prompts], [(pane, opening.text)])
+            else:
+                reason = "owner observation was not supplied" if legacy_opening else "owner changed"
+                with self.assertRaisesRegex(staff.StaffRefused, reason):
+                    _ = stop_resume.confirm_director_opening(current, pending, live, self.client)
+                self.assertEqual(self.client.prompts, [])
+        if state == "source current":
+            ownership = source.ownership
+            assert isinstance(ownership, staff.RecordedOwnership)
+            current = replace(source, current_session=replacement, home=staff.SessionHome(home),
+                              ownership=replace(ownership, generation=ownership.generation + 1))
+        self.assertEqual(staff.by_id(row.id), current)
+
+    def test_confirm_admitted_director_opening_recovers_only_recorded_test_ownership(self) -> None:
+        prefix = f"i1716-{uuid4().hex[:8]}-1"
+        pane = self.entry["pane_id"]
+        home = self.root / ".claude3"
+        host = remote.local_machine()
+        for name, recorded in (("legacy-director", False), (f"{prefix}-director", True)):
+            with (self.subTest(name=name),
+                  patch.dict(os.environ, {"STAFF_FILE": str(self.root / f"{name}.json")})):
+                self.client.prompts.clear()
+                source = self._code_mode_move_director(name)
+                if recorded:
+                    source = staff.publish_owner(source, source.current_session, "claude", host,
+                                                 started_at=datetime.now(timezone.utc))
+                successor = staff.native_id(fixture_runtime_id(f"{name}-takeover"))
+                opening = stop_resume.code_mode_opening(source, staff.initial_snapshot(), self.root, home,
+                                                        code_mode.CodeModeSwitch(home / "source.jsonl"))
+                _ = opening.before_prompt(herdr.SessionTranscript(home, successor))
+                admitted = staff.by_id(source.id)
+                assert admitted is not None
+                self.assertEqual(admitted.current_session, successor)
+                pending = stop_resume.pending_director_opening(admitted)
+                assert isinstance(pending, code_mode.PendingDirectorOpening)
+                with (patch.object(herdr, "herdr_place_of", return_value=herdr.HerdrPlace("agents", pane)),
+                      patch.object(self.client, "composer", return_value=herdr.ComposerInput("")),
+                      patch.object(staff, "update_current_session", wraps=staff.update_current_session) as update):
+                    live = herdr.LiveConversation("claude", (456,))
+                    self.assertEqual(stop_resume.confirm_director_opening(admitted, pending, live, self.client), pane)
+                if recorded:
+                    update.assert_called_once_with(source.current_session, successor,
+                        home=staff.SessionHome(home), expected_owner=source,
+                        owner_start=staff.NativeOwnerStart("claude", host, pending.since), recover_committed=True)
+                else:
+                    update.assert_not_called()
+                    self.assertEqual(admitted.ownership, staff.LegacyOwnership())
+                self.assertEqual(staff.by_id(source.id), admitted)
+                self.assertEqual([(target, prompt.text) for target, prompt in self.client.prompts], [(pane, opening.text)])
 
     def check_paused_move_starts_takeover(self) -> None:
         _ = subprocess.run(["git", "init", "-q", str(self.root)], check=True, capture_output=True)
@@ -7709,6 +7822,8 @@ class StopResumeTests(unittest.TestCase):
                 self.process.side_effect = [sessions.LiveSessionProcess(456), sessions.SessionNotLive()]
                 if family == "codex":
                     set_producer_profile("codex:gpt-test:high")
+                    registry = self.root / "configuration/models.conf"
+                    _ = write_registry(registry, {"roles": {"producer.own-codex": "claude:opus:high"}}, update=True)
                     _ = fixture_member("producer", name="own-codex", runtime_id=identity,
                                        backend=staff.CodexBackend(self.root / f".{source}"))
                     entry = self.entry.copy()

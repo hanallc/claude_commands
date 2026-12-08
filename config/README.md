@@ -734,8 +734,8 @@ The Build limits table shows one row for each repository in this list.
 `enabled.<target>` controls new work on one target.
 `lanes.<target>.<repository>` sets the concurrent run limit.
 A missing lane or zero disables new work for that repository.
-The value `unlimited` permits any count.
-The native Mac, Mac Linux, and Hana AWS lanes accept zero or one.
+Each lane is 0 or a positive whole number.
+The native Mac and Mac Linux lanes accept zero or one.
 The Mac Linux lane and native Mac lane use separate claims.
 `lanes.natedev.hana.gpu_tests` limits the local Hana test steps.
 `lanes.exempt_unit` permits one unit to exceed a positive local run limit.
@@ -750,8 +750,7 @@ The Hana gpu-gate wrapper uses the same rule.
 `gpu_test_targets` lists the targets that Verify can use with `--gpu-tests only`.
 Verify keeps the routing order from `targets`. Separate entries with spaces.
 
-`notices.<machine>` controls the phone push when that machine does not answer.
-Set `notices.mac=off` to disable the Mac push.
+`enabled.<machine>` is the one switch for a machine. Off: the queue sends it no work, and no watch sends a message about it. On: a machine that does not answer is an error, and the machine watch reports it.
 The allowed values are `on` and `off`.
 The default is `on`.
 `off` stops a new push only. A push that was already sent can repeat until its alert clears.

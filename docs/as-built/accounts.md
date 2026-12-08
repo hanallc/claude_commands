@@ -1132,6 +1132,9 @@ The Claude Stop dispatcher repeats the check if startup ran before staff bound t
 `staff.record_start()` checks the process generation and clears an older exit for the current session under the row lock.
 A resume in the current pane clears the exit before exec and restores it if exec fails.
 A confirmed producer resume or bulk restart also clears the producer's exit.
+An active producer records a dated start from a native hook only when its staff name starts with `i1716-`.
+The Claude takeover checks the saved owner generation only for a test director.
+For a live director, confirmation updates the staff row only when the current session changes.
 
 A live member has one flat account pin in `groups.json` under `member_pins`.
 The pin uses the staff ID and the current group selection.
@@ -1425,6 +1428,6 @@ A closed bug and the same fault again start a new hold. The new bug is related t
 A bug that cannot be read starts a new hold, and the new bug has no relation.
 An expired or missing login whose renewal probe failed has the cause kind `signed out`, so it is a hand step and not a fault.
 Its step says `Run <label> login in a terminal.`
-A note that names the Mac makes no fault while `mac_idle.mac_off_on_purpose()` is true.
+A note that names the Mac makes no fault while `mac_test.machine_switched_off("mac")` is true.
 `account_faults.active()` gives the faults whose last time equals `checked`, for the Accounts page Active faults dialog.
 The page reads only this file and the List titles. It does not read the Mac setting.

@@ -10,10 +10,12 @@ import sys
 import warnings
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
+from datetime import datetime, timezone
 from functools import partial
 from pathlib import Path
 from typing import Literal, cast
 from unittest import mock
+from uuid import uuid4
 
 from scripts.agents import worker_lifecycle
 from scripts.herdr import pane_launch
@@ -29,7 +31,7 @@ from scripts.production.staff_test_support import (
     production_membership, unit_membership, recorded_showrunner, transcript_fixture,
 )
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
-from scripts.agents import stop_resume
+from scripts.agents import remote, stop_resume
 
 
 def record_destination_stop(identities: list[str], identity: str) -> worker_admission.DestinationStopped:
@@ -209,6 +211,34 @@ class WorkerAdmissionTests(StaffTestCase):
         self.assertEqual(staff.by_current_session(thread), result.row)
         self.assertEqual(staff.by_id(sibling.id), sibling)
         self.assertEqual(staff.by_id(unit.id), unit)
+
+        for background_start in (False, True):
+            with self.subTest(recorded_owner=True, background_start=background_start):
+                prefix = f"i1716-{uuid4().hex[:8]}-1"
+                runner = fixture_member("showrunner", name=f"{prefix}-showrunner")
+                parent = fixture_member("unit", name=f"{prefix}-unit-director", parent=runner.id)
+                worker = fixture_worker(f"{prefix}-worker", parent.id)
+                host = remote.local_machine()
+                family = "claude" if background_start else "codex"
+                owner = staff.publish_owner(worker, worker.current_session, family, host,
+                                            started_at=datetime.now(timezone.utc))
+                allowed = worker_admission.admit(worker.name, self.root, reference=worker.id)
+                native = staff.native_id(fixture_runtime_id(f"{prefix}-replacement"))
+                pid = os.getpid()
+                registry = Path(os.environ["NOTIFIER_SESSIONS_DIR"]) / f"{pid}.json"
+                write_text_atomic(registry, json.dumps({"pid": pid, "sessionId": native, "name": worker.name,
+                    "messagingSocketPath": "", "procStart": sessions.process_start(pid), "updatedAt": 1}))
+                if background_start:
+                    result = worker_admission.switch_worker(allowed, "claude",
+                        start=lambda handoff: staff.runtime_id(pid),
+                        dispatch=worker_admission.DispatchOwner.TURN_SUBMISSION,
+                        cleanup=lambda session: worker_admission.NoDestinationToStop())
+                else:
+                    result = worker_admission.publish(allowed, native)
+                self.assertEqual(result.row, replace(owner, current_session=native,
+                    ownership=staff.RecordedOwnership(2, "claude", host)))
+                self.assertEqual(staff.by_id(worker.id), result.row)
+                self.assertEqual(staff.by_id(parent.id), parent)
 
 
 class FamilyHandoffTests(StaffTestCase):

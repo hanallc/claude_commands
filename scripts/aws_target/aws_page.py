@@ -975,7 +975,7 @@ def _image_scopes(directory: Path, regions: tuple[str, ...], home_region: str) -
                 registered[region].add(image)
                 if not current[region]:
                     current[region].add(image)
-    # Keep the saved image IDs that the removal command protects in the home region.
+    # Read saved image IDs from the former Hana deployment.
     image = hana.get('image')
     if isinstance(image, str) and image:
         registered[home_region].add(image)

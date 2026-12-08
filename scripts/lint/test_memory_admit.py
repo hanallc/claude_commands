@@ -6233,7 +6233,7 @@ class StrictTargetLineTests(unittest.TestCase):
         policy = admission_policy_fixture()
         limits = policy.repository_runs
         policy = replace(policy, repository_runs=replace(limits,
-            by_machine_and_repository={**limits.by_machine_and_repository, "natedev.other": None}))
+            by_machine_and_repository={**limits.by_machine_and_repository, "natedev.other": 99}))
         for head_uses_gpu in (False, True):
             with (self.subTest(head_uses_gpu=head_uses_gpu),
                   patch.object(gate, "GPU_WAIT_MAY_PASS", head_uses_gpu, create=True),
@@ -7048,13 +7048,17 @@ class ConfiguredAdmissionPolicyTests(MemoryQueueFixture):
         registry = self.config.with_name("build_targets.conf")
         for limit in (0, 2, 3):
             _ = write_config_fixture(registry,
-                f"lanes.natedev.claude_commands={limit}\nlanes.natedev.hana=unlimited\nlanes.exempt_unit=natemerge\n")
+                f"lanes.natedev.claude_commands={limit}\nlanes.natedev.hana=99\nlanes.exempt_unit=natemerge\n")
             runs = admission_records.read_memory_config().policy.repository_runs
             self.assertEqual(runs.for_step("natedev", "claude_commands", "gate"),
                              admission_records.RepositoryRunLimit(limit))
             self.assertEqual(runs.for_repository("natedev", "claude_commands"),
                              admission_records.RepositoryRunLimit(limit))
-            self.assertEqual(runs.for_repository("natedev", "hana"), admission_records.NoRepositoryRunLimit())
+            self.assertEqual(runs.for_repository("natedev", "hana"), admission_records.RepositoryRunLimit(99))
+            # A repository with no lane row counts as 0, never as unlimited: each step waits.
+            for step in ("gate", "check", "build"):
+                self.assertEqual(runs.for_step("natedev", "no-row", step), admission_records.RepositoryRunLimit(0))
+            self.assertTrue(runs.missing_local_lane("no-row"))
             self.assertEqual(runs.for_step("natedev", "claude_commands", "check"),
                              admission_records.RepositoryRunLimit(0) if limit == 0 else admission_records.NoRepositoryRunLimit())
             self.assertEqual(runs.exempt_unit, "natemerge")

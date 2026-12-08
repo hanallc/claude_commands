@@ -2466,7 +2466,10 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                     if source is not None:
                         self.open_studio_review_fixture(origin)
                         source_row = f"""document.querySelector('[data-number="{source.number}"]')"""
-                        self.studio_click(f'{source_row}.querySelector(".list-toggle")')
+                        # The Closed rows can arrive between the press and the release and redraw the table,
+                        # so a pointer click can open nothing. The element click opens the row at once.
+                        self.studio_wait(f'Boolean({source_row}?.querySelector(".list-toggle"))')
+                        _ = self.studio_evaluate(f'{source_row}.querySelector(".list-toggle").click()')
                         link = f"""recordDetails({source_row})?.querySelector('[data-list-linked-card]')"""
                         self.studio_wait(link)
                         self.studio_click(link)
