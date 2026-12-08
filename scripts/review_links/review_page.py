@@ -45,8 +45,9 @@ DELIVERY_RESULT_HEADER = 'X-Review-Delivery-Result'
 SAVE_FAILURE_PATH = '/console/review-save-failure'
 DELIVERY_RETRY_PATH = '/console/review-delivery-retry'
 SAVE_ATTEMPT_HEADER = 'X-Review-Save-Attempt'
-NEW_ITEM_PATH = '/console/review/new-item'
+NEW_ITEM_PATH = new_item_dialog.STUDIO_NEW_ITEM_PATH
 ATTACHMENT_PATH = '/console/review/attachment'
+SAVED_ATTACHMENT_PATH = '/console/attachment'
 ASK_FOLLOW_UP_LABEL = 'Ask a follow-up'
 HEADERS = ('Id', 'Type', 'Owner', 'Item', 'State', 'Age')
 CARD_COLUMNS = ('<colgroup><col style="width:17%"><col style="width:13%"><col style="width:14%">'
@@ -393,12 +394,19 @@ class ReviewSnapshot:
         return ""
 
     def linked_card(self, root: Path, key: str, *, view: ReviewBodyView = ReviewBodyView.CARD,
-                    legacy: str = '') -> bytes:
+                    legacy: str = '', allow_shown_id: bool = False) -> bytes:
         """Serve an active or completed card."""
         item = self.records.get(key)
+        if item is None and allow_shown_id:
+            found = records_with_shown_id(self.records.values(), key)
+            if len(found) > 1:
+                raise LookupError('This item is not in the current snapshot.')
+            if found:
+                item = found[0]
+                key = item.key
         assets: dict[str, str] = {}
         if item is None:
-            item = completed_item(root, key, self.members, legacy=legacy)
+            item = completed_item(root, key, self.members, legacy=legacy, allow_shown_id=allow_shown_id)
             if item is None:
                 raise LookupError('This item is not in the current snapshot.')
             item = review_items.normalize_times(item, self.zone)
@@ -586,7 +594,7 @@ def submission_assets(key: str, origin: new_item_dialog.ReviewSubmission) -> str
 
 
 def attachment_url(key: str, image: new_item_dialog.ImageReference) -> str:
-    return html.escape(ATTACHMENT_PATH+'?'+urlencode({'key': key, 'id': image.id}), quote=True)
+    return html.escape(SAVED_ATTACHMENT_PATH+'?'+urlencode({'key': key, 'id': image.id}), quote=True)
 
 
 def submission_screenshot(key: str, title: str) -> str:
@@ -748,6 +756,12 @@ def linked_review_keys(item: the_list.ListItem) -> tuple[str, ...]:
 
 def review_detail_keys(item: the_list.ListItem, *, change_keys: frozenset[str] = NO_LINKED_CHANGE_KEYS) -> tuple[str, ...]:
     keys = tuple(key for key in linked_review_keys(item) if key not in change_keys)
+    native = item.native_question
+    if isinstance(native, the_list.NativeQuestionItem):
+        question_key = (native.source_key if native.kind is the_list.QuestionItemKind.TO_NATE
+                        else the_list.original_question_link(item))
+        if question_key and question_key not in change_keys and question_key not in keys:
+            keys = (*keys, question_key)
     report = item.report
     if isinstance(report, the_list.ListReport) and report.evidence_key not in change_keys and report.evidence_key not in keys:
         return (*keys, report.evidence_key)
@@ -1573,13 +1587,24 @@ def legacy_completed_item(root: Path, path: str, query: str, members: staff.Staf
     return card_url(item.key) if item is not None else ''
 
 
-def completed_item(root: Path, reference: str, members: staff.StaffSnapshot, *, legacy: str) -> ReviewItem | None:
+def records_with_shown_id(items: Iterable[ReviewItem], reference: str) -> list[ReviewItem]:
+    shown_id = reference.casefold()
+    return [item for item in items if item.id.casefold() == shown_id]
+
+
+def completed_item(root: Path, reference: str, members: staff.StaffSnapshot, *, legacy: str,
+                   allow_shown_id: bool = False) -> ReviewItem | None:
     kinds = {'change': (ReviewType.CHANGE,), 'investigation': review_items.INVESTIGATION_TYPES}.get(legacy, TYPES)
     items = review_items.read(root, members=members, kinds=kinds, show=ReviewState.DONE)
     exact = next((item for item in items if item.key == reference), None)
-    if exact is not None or not legacy:
+    if exact is not None:
         return exact
-    matches = [item for item in items if reference in (item.id, item.id.rsplit('/', 1)[-1])]
+    if allow_shown_id:
+        matches = records_with_shown_id(items, reference)
+    elif legacy:
+        matches = [item for item in items if reference in (item.id, item.id.rsplit('/', 1)[-1])]
+    else:
+        return None
     return matches[0] if len(matches) == 1 else None
 
 
@@ -2319,9 +2344,10 @@ def details(item: ReviewItem, inputs: ReviewBodyInputs, *,
         age_label = f'{age // 1440} d' if age >= 1440 else f'{age // 60} h' if age >= 60 else f'{age} min'
         state = linked_change_state(item)
         tone = ' change-open' if state is ReviewState.OPEN else ''
+        waiting = waiting_reason_html(item.waiting_why) if state is ReviewState.WAITING else ''
         meta = (f'<div class="review-box-meta"><span>{html.escape(item.id)}</span><span>Change</span>'
                 + names.html(item.owner, owner) + f'<span class="list-state{tone}">{state}</span>'
-                + f'<time datetime="{item.times.filed.isoformat()}">{age_label}</time></div>')
+                + f'<time datetime="{item.times.filed.isoformat()}">{age_label}</time>' + waiting + '</div>')
         log = record_table.log_panel(log_id, log_html(item, inputs, owner))
         return ('<div class="studio-change-card">' + meta + '<div data-review-body>' + body + '</div>'
                 + log + footer + exchange + actions + '</div>')
@@ -2846,7 +2872,16 @@ color:var(--ink);border:1px solid var(--line);border-radius:8px;resize:vertical}
 background:var(--card);color:var(--ink)}.review-actions .primary{background:var(--accent);color:#fff;border-color:var(--accent);font-weight:600}
 '''
 
-STYLE = '<style>' + QUESTION_COLOR_RULE + SUBMISSION_EVIDENCE_STYLE + REVIEW_FORM_STYLE + item_links.NUMBER_STYLE + '''
+WAITING_REASON_START = '<span class="review-waiting-why">Waiting reason: '
+WAITING_REASON_END = '</span>'
+WAITING_REASON_STYLE = '.review-waiting-why{display:block;color:var(--ink-3);font-size:.85em}'
+
+
+def waiting_reason_html(reason: str) -> str:
+    return WAITING_REASON_START + html.escape(reason) + WAITING_REASON_END if reason else ''
+
+
+STYLE = '<style>' + QUESTION_COLOR_RULE + SUBMISSION_EVIDENCE_STYLE + REVIEW_FORM_STYLE + item_links.NUMBER_STYLE + WAITING_REASON_STYLE + '''
 main:has(>[data-review]){max-width:1124px}
 [data-review]{display:flex;flex-wrap:wrap;align-items:center}
 [data-review]>:is(.page-title,.page-heading,.review-queue){flex:0 0 100%;min-width:0}
@@ -2854,7 +2889,6 @@ main:has(>[data-review]){max-width:1124px}
 [data-review]>.page-top>.page-status{margin:0;min-width:0}
 [data-review]>.page-top>.record-filter-words{margin:0}
 .review-title{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.review-waiting-why{display:block;color:var(--ink-3);font-size:.85em}
 [data-review] .record-filter-row{margin-bottom:12px}
 [data-review] .list-filters:has(>[data-clear-linked-reviews][hidden]){display:none}
 [data-review] .record-filter-row>div{gap:8px}
@@ -3112,7 +3146,8 @@ function updateHandoffAges(root=document){
 const reviewUrgency=entry=>({user:'Important',blocks:'Blocks work',soon:'Due soon',later:'Later'})[entry.urgency] || '';
 const newAnswerMarkup=''' + json.dumps(question_path.NEW_ANSWER_HTML) + r''';
 const reviewWaiting=entry=>entry.state==='Waiting' && entry.waitingWhy
- ? '<span class="review-waiting-why">'+escapeText(entry.waitingWhy)+'</span>' : '';
+ ? ''' + json.dumps(WAITING_REASON_START) + r'''+escapeText(entry.waitingWhy)
+  +''' + json.dumps(WAITING_REASON_END) + r''' : '';
 function reviewCardSummary(entry,titleLimit,icon){
  const node=document.createElement('tbody'),panel=detailId(entry.key);
  node.tabIndex=-1;

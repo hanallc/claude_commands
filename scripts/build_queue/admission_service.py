@@ -2363,7 +2363,7 @@ def hana_cpu_request(request: wire.PlacementRequest) -> bool:
     return isinstance(cargo, GpuCargoCommand) and cargo.standard_spot
 
 
-def hana_gpu_capacity(region: PinValue, grants: Mapping[str, PinValue], slots: int | None,
+def hana_gpu_capacity(region: PinValue, grants: Mapping[str, PinValue], slots: int,
                       evidence: placement.HostEvidence | placement.EvidenceNeeded, *,
                       earlier_grant_ids: Iterable[str] = (), test_slots: int | None = None,
                       cpu_grants: Collection[str] = ()) -> placement.HostEligibility:
@@ -2382,7 +2382,7 @@ def hana_gpu_capacity(region: PinValue, grants: Mapping[str, PinValue], slots: i
     jobs = dict(evidence.claim_jobs) if isinstance(evidence, HanaGpuLaneEvidence) else {}
     for claim_id in jobs:
         _ = claims.setdefault(claim_id, UNPINNED)
-    if slots is not None and len(claims) >= slots:
+    if len(claims) >= slots:
         return placement.TemporaryExclusion(placement.HANA_GPU_RUN_LIMIT_WAIT)
     if test_slots is not None:
         test_claims = count_hana_gpu_test_claims(jobs.values())
@@ -3848,7 +3848,7 @@ class AdmissionServer:
             lineage = build_targets.read_caller_lineage(self.proc.path, owner.pid, owner.start_time)
             blocking = build_targets.blocking_hold(holds, own_keys[session], lineage)
             if isinstance(blocking, build_hold.Holder):
-                reasons[episode] = records.HomeHeld(blocking.name, blocking.purpose)
+                reasons[episode] = records.HomeHeld(blocking.name, blocking.purpose, blocking.words)
         return reasons
 
     def _ordered_waiters(self) -> list[tuple[Path, records.RankedWaiter]]:
@@ -5492,7 +5492,7 @@ class AdmissionServer:
         configuration = self.configuration
         if isinstance(configuration, gate.UsableAdmissionConfiguration):
             limit = configuration.cloud_gate_lane_count
-            if limit is not None and slots_used >= limit:
+            if slots_used >= limit:
                 return records.AwsGateLimitReached(slots_used, limit)
         return records.NoAwsGateRefusal()
 
@@ -5539,7 +5539,7 @@ class AdmissionServer:
             size = group.size if isinstance(group, status_wire.CloudGroup) else 1
             if not blocked:
                 if ((disconnected is None or order < disconnected) and len(members) == size
-                        and (slots is None or used + size <= slots)):
+                        and used + size <= slots):
                     self._admit(members, config, configuration.peak_history_share_percent,
                                 cargo_folder=placement.NoCargoFolder(), verify_slots={}, slots_used=used)
                     used += size
@@ -5958,7 +5958,8 @@ class AdmissionServer:
             targets = tuple(dict.fromkeys(item.destination.target for item in candidates
                 if item.destination.provider != "local" and not isinstance(item.eligibility, placement.FixedExclusion)))
             reason = held_reasons.get(owner, records.ReadyForAdmission())
-            if request is not None and self._local_placement_eligibility(request) == placement.TemporaryExclusion("blocked"):
+            if (request is not None and not isinstance(reason, records.HomeHeld)
+                    and self._local_placement_eligibility(request) == placement.TemporaryExclusion("blocked")):
                 holder = self.local_hold_holders.get(request.episode)
                 reason = records.HomeHeld(holder.unit if isinstance(holder, placement.ResourceHolderUnit) else "", "")
             visible.append(records.WaitingStep(row["pid"], row.get("session_id", ""), row.get("session_name", ""),

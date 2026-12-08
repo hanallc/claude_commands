@@ -629,7 +629,7 @@ def blocker_fields(blocker: Blocker) -> dict[str, str]:
 class UsableAdmissionConfiguration:
     config: MemoryConfig
     cloud_gate_lane: target_config.LaneLimit | target_config.MissingLane
-    hana_gpu_lane_count: int | None
+    hana_gpu_lane_count: int
     cloud_gate_stale_pushes: int
     progress_profile_rank: int
     peak_history_share_percent: int
@@ -637,7 +637,7 @@ class UsableAdmissionConfiguration:
     remote_start_hold_seconds: int
 
     @property
-    def cloud_gate_lane_count(self) -> int | None:
+    def cloud_gate_lane_count(self) -> int:
         lane = self.cloud_gate_lane
         return 0 if isinstance(lane, target_config.MissingLane) else target_config.lane_count(lane)
 
@@ -2474,7 +2474,7 @@ def admission_walk(inputs: QueueInputs, ordered: list[tuple[Path, RankedWaiter]]
         gpu_step = gpu.holds(row.get("repository_name", ""), row.get("step", ""))
         gpu_key, gpu_limit = gpu.count_key(repository), gpu.limit(repository)
         gpu_wait = (GpuSlotWait(gpu_used[gpu_key], gpu_limit)
-                    if gpu_step and gpu_limit is not None and gpu_used[gpu_key] >= gpu_limit
+                    if gpu_step and gpu_used[gpu_key] >= gpu_limit
                     else GpuSlotFree())
         order_hold: NoOrderHold | HeldBehindHead = NoOrderHold()
         ahead = first_held_other_than_gpu if GPU_WAIT_MAY_PASS and not gpu_step else first_held
