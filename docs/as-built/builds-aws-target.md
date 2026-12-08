@@ -218,6 +218,23 @@ Systemd restarts the service with the new code.
 The supervisor continues after a failed or timed-out child.
 It releases all child-owned locks when the child exits.
 
+### CPU gate image alert
+
+The account tick starts the image check in a separate process while an AWS target is on.
+The process uses the scaler profile to read self-owned images in each `cloud_gate.conf` gate region.
+Each region needs one available image with the description for the configured packages and the host's locked nixpkgs revision.
+An absent image or a failed AWS read sends one urgent `RED ALERT` to bob.
+The alert names the failed regions and tells bob to run the CPU gate image step.
+
+`cpu_gate_image_check_interval_s` sets the check interval to 300 seconds.
+`cpu_gate_image_alert_repeat_s` sets the repeat interval to 900 seconds while any region fails.
+When every region passes again, bob gets one plain recovery message.
+The AWS target state file `cpu-gate-image-alert.json` records the last check and alert times.
+To silence messages, add alert 68 to `off` in `alerts.conf`.
+
+Run `scripts/lib/py scripts/aws_target/aws_target.py cpu-gate-image-preview` to print the current result.
+The preview sends no message and saves no alert state.
+
 Every AWS launch uses a one-time Spot request that terminates its box. `test_one_time_spot.py` checks the gate template and the launch calls.
 
 Fixtures in `scripts/aws_target/fixtures/` supply settings for `aws_target` tests.
