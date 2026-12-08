@@ -46,6 +46,8 @@ P = ParamSpec('P')
 
 # Reuse fake calls. The source check identifies uncovered call sites.
 SCENARIOS = {
+    'test_aws_target.CpuGateImageAlertTests': (
+        'test_missing_image_alert_waits_for_configured_check_and_repeat_intervals',),
     'test_aws_target.SpotPlacementTests': (
         'test_refusals_pause_growth_until_the_next_hour_and_keep_partial_scores',),
     'test_measurement.MeasurementTests': (
@@ -77,6 +79,7 @@ SCENARIOS = {
         'test_scaler_key_cleans_stale_and_unconfirmed_keys',
         'test_remove_gate_image_switches_to_the_official_image_before_deleting_the_gate_image',
         'test_remove_gate_image_reads_events_when_the_update_wait_fails',
+        'test_remove_hana_snapshots_checks_both_before_deletion',
     ),
     'test_cloud_gate.CloudGateTests': (
         'test_expired_pending_sweep_searches_both_regions',

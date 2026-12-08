@@ -270,6 +270,14 @@ Keep `RegionFloor` in place until the retirement command passes and its storage 
 The command reports account-owned snapshots, volumes, log groups, and general-purpose buckets.
 The regional stacks use public NixOS images. Leave those images in place.
 
+## Remove the old Hana snapshots
+
+1. Run `scripts/lib/py scripts/aws_target/deploy.py remove-hana-snapshots` in a terminal.
+2. Enter the admin passphrase to list the two Ohio snapshots and their image references.
+3. Run the same command with `--approve-destroy` when neither snapshot has an image reference.
+
+The approved command checks both snapshots again before it deletes either one.
+
 ## Foundation maintenance
 
 `prepare` validates the retained deployment inputs and records the foundation plan.
