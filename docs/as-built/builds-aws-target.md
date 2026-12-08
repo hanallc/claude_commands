@@ -691,7 +691,8 @@ The result, error code and reason identify a cause.
 The watch replaces quoted values in the reason with `<word>`.
 
 `aws-launch-problems.json` saves the journal position, open causes, clear times and pending notices.
-The watch checks the journal inode, size, and up to 4 KiB before the saved position.
+The watch checks the journal inode and size.
+It hashes up to `launch_watch.anchor_bytes` bytes before the saved position.
 If the inode changes, the size decreases, or the bytes differ, the watch reads from the start and counts unseen row occurrences.
 The journal is append-only. The watch assumes that older rows stay fixed.
 Each open cause holds the count, first and last time, steps, a sample row, its unit when available and any mark.

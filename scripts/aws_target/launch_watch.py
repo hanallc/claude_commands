@@ -37,7 +37,6 @@ JOURNAL = "cloud-gate-launches.jsonl"
 PROBLEMS = "aws-launch-problems.json"
 PROBLEMS_LOCK = "aws-launch-problems.lock"
 SEND_LOCK = "aws-launch-notices.lock"
-ANCHOR_BYTES = 4096
 EMPTY_ANCHOR = hashlib.sha256().hexdigest()
 QUOTED_VALUE = re.compile(r"""(?<!\w)'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*" """, re.VERBOSE)
 INTERRUPTIONS = re.compile(r"^Spot interruption on \d+ attempts;\s*")
@@ -110,13 +109,14 @@ def _redact(value: object) -> object:
     return value
 
 
-def _anchor(descriptor: int, end: int) -> str:
-    size = min(ANCHOR_BYTES, end)
+def _anchor(descriptor: int, end: int, anchor_bytes: int) -> str:
+    size = min(anchor_bytes, end)
     return hashlib.sha256(os.pread(descriptor, size, end - size)).hexdigest()
 
 
 @contextmanager
-def _read_launches(path: Path, saved: JournalPosition) -> Generator[tuple[JournalPosition, Iterator[dict[str, object]], bool]]:
+def _read_launches(path: Path, saved: JournalPosition,
+                   anchor_bytes: int) -> Generator[tuple[JournalPosition, Iterator[dict[str, object]], bool]]:
     try:
         journal = path.open("rb")
     except FileNotFoundError:
@@ -127,12 +127,12 @@ def _read_launches(path: Path, saved: JournalPosition) -> Generator[tuple[Journa
         fcntl.flock(descriptor, fcntl.LOCK_SH)
         opened = os.fstat(descriptor)
         end = store.last_whole_row_end(journal)
-        anchor = _anchor(descriptor, end)
+        anchor = _anchor(descriptor, end, anchor_bytes)
         offset = saved["offset"]
         same_file = (saved["device"], saved["inode"]) == (opened.st_dev, opened.st_ino)
         start = 0
         if same_file and 0 < offset <= end and opened.st_size >= saved.get("size", offset):
-            previous = anchor if offset == end else _anchor(descriptor, offset)
+            previous = anchor if offset == end else _anchor(descriptor, offset, anchor_bytes)
             if previous == saved.get("anchor"):
                 start = offset
         current = JournalPosition(device=opened.st_dev, inode=opened.st_ino, offset=end,
@@ -248,8 +248,9 @@ def watch_once(directory: Path, *, send: Callable[[str, str, str], bool] | None 
             return
         state = read_state(directory)
         capacity_codes = settings.value("capacity_codes", lambda value: frozenset(code.strip() for code in value.split(",")))
+        anchor_bytes = settings.value("anchor_bytes", conf.positive_whole)
         notify = switch.allowed(ALERT)
-        with _read_launches(directory / JOURNAL, state["journal"]) as (position, rows, rewind):
+        with _read_launches(directory / JOURNAL, state["journal"], anchor_bytes) as (position, rows, rewind):
             replay = Counter[str]() if rewind else None
             for row in rows:
                 _record_cause(state, row, capacity_codes, notify, replay)

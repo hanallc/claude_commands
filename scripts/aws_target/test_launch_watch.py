@@ -157,16 +157,17 @@ class LaunchWatchTests(unittest.TestCase):
         self.assertEqual((updated["count"], updated["last_at"]), (2, 110))
         self.assertEqual(len(self.journal.notices), 1)
 
-    def test_refill_changes_the_window_at_the_same_offset(self) -> None:
+    def test_refill_checks_the_configured_window_at_the_same_offset(self) -> None:
+        _ = write_config_fixture(self.journal.config / "launch_watch.conf", "anchor_bytes=8192\n")
         journal = self.journal.directory / launch_watch.JOURNAL
-        prefix = json.dumps({"time": 100, "result": "launched", "evidence": "x" * 5000}).encode() + b"\n"
-        tail = json.dumps({"time": 110, "result": "launched"}).encode().ljust(500, b" ") + b"\n"
+        prefix = json.dumps({"time": 100, "result": "launched"}).encode().ljust(500, b" ") + b"\n"
+        tail = json.dumps({"time": 110, "result": "launched", "evidence": "x" * 5000}).encode() + b"\n"
         _ = journal.write_bytes(prefix + tail)
         self.journal.watch()
         self.assertEqual(self.journal.notices, [])
 
-        refusal = json.dumps(suite_refusal("merge-gate", 110)).encode().ljust(500, b" ") + b"\n"
-        _ = journal.write_bytes(prefix + refusal)
+        refusal = json.dumps(suite_refusal("merge-gate", 100)).encode().ljust(500, b" ") + b"\n"
+        _ = journal.write_bytes(refusal + tail)
         self.journal.watch()
         self.journal.watch()
         cause, = self.journal.causes().values()
