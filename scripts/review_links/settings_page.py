@@ -439,7 +439,7 @@ def unlock_card() -> str:
                        for reading in github_unlock.read_all(now))
     return ('<section class="settings-group" id="github-unlock"><div class="settings-row settings-columns">'
             + '<div><strong class="setting-title">GitHub unlock</strong>'
-            + '<p id="github-unlock-help" class="setting-help">How long one github-warmup keeps GitHub unlocked on each machine.</p></div>'
+            + '<p id="github-unlock-help" class="setting-help">Days GitHub stays unlocked after github-warmup.</p></div>'
             + '<div class="unlock-control">'
             + setting_controls.slider("github-unlock-days", "Days", minimum=setting.minimum, maximum=setting.maximum,
                                       step=setting.step, value=live, live=live, decimals=0).replace(
@@ -449,12 +449,9 @@ def unlock_card() -> str:
                                          key=github_unlock.UNLOCK_DAYS_KEY)
             + f'</div></div><ul class="unlock-machines">{machines}</ul>'
             + '<div class="unlock-notes">'
-            + '<p class="unlock-note">Each machine uses the new time at its next relock check, '
-            + 'a few minutes later. A Go does not need github-warmup. '
-            + 'A machine that is locked stays locked until you run github-warmup on it.</p>'
-            + '<p class="unlock-note">One day before a machine locks, the Accounts page shows a warning on its '
-            + 'GitHub unlock row. When a machine locks, your phone gets a message that names the machine '
-            + 'and tells you to run github-warmup in a terminal there.</p></div></section>')
+            + '<p class="unlock-note">Go applies within minutes without github-warmup, '
+            + 'and locked machines need it to unlock. The Accounts page warns one day before a lock, '
+            + 'and your phone gets a message when the machine locks.</p></div></section>')
 
 
 def render(root: Path, config: conf.ConfigRead, token: str) -> bytes:
