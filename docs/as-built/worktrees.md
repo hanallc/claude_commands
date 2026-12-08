@@ -52,6 +52,7 @@ A rerun after a stop continues from the first part that is still present.
 | 4 | The checkout has uncommitted work or ignored files that only it holds. | The producer and the showrunner decide. To drop the work, run `finish --discard`. |
 
 `worktrees.py finish --discard <path>` drops the work: it skips the check of uncommitted files and the check that the branch is on main.
+Before it deletes a branch, it writes one line to `discarded.log` in the worktrees state folder: the time, the branch, the local commit and the origin commit. Use these commit ids to make the branch again.
 It removes the checkout with `git worktree remove --force`, then the build output, the origin branch and the local branch.
 All other checks stay: staff use, processes, output locks and other worktrees on the branch.
 Only the producer and the showrunner decide to drop work.
