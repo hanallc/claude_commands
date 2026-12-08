@@ -1052,17 +1052,25 @@ def director_retry_unit(identity: StaffId) -> str:
     return f"director-group-recovery-{sys.platform}-{digest}"
 
 
-def _director_retry_command(identity: StaffId) -> list[str]:
+def _director_recovery_command(*arguments: str) -> list[str]:
     shutdown = Path(__file__).resolve().parents[1] / "agents/shutdown.py"
-    return [sys.executable, str(shutdown), "_recover-director-groups", str(identity)]
+    return [sys.executable, str(shutdown), *arguments]
+
+
+def _arm_director_timer(unit: str, command: list[str]) -> bool:
+    if _timer_active(unit):
+        return True
+    return _launch_timer(unit, ProducerReleaseTime(time() + 30), command,
+                         report_failure=False) or _timer_active(unit)
+
+
+def arm_director_group_scan() -> None:
+    if not _arm_director_timer(f"director-group-scan-{sys.platform}", _director_recovery_command("_scan-director-groups")):
+        raise OSError("cannot start the director group scan timer")
 
 
 def arm_director_group_retry(identity: StaffId) -> None:
-    unit = director_retry_unit(identity)
-    if _timer_active(unit):
-        return
-    if not _launch_timer(unit, ProducerReleaseTime(time() + 30), _director_retry_command(identity),
-                         report_failure=False) and not _timer_active(unit):
+    if not _arm_director_timer(director_retry_unit(identity), _director_recovery_command("_recover-director-groups", identity)):
         raise OSError(f"cannot start the group retry timer for staff ID {identity}")
 
 
@@ -1072,7 +1080,7 @@ def stop_director_group_retry(identity: StaffId) -> None:
 
 def start_director_batch_release(identity: StaffId) -> None:
     arm_director_group_retry(identity)
-    _start_release(_director_retry_command(identity))
+    _start_release(_director_recovery_command("_recover-director-groups", identity))
 
 
 def start_legacy_review_release(session: str) -> None:
@@ -1214,17 +1222,48 @@ def director_batch_owner(key: BatchRecipientKey) -> StaffId | NoDirectorBatchOwn
         return _read_state(key.state_path).director_owner
 
 
-def saved_director_batch_owners() -> dict[str, StaffId]:
-    owners: list[tuple[float, str, StaffId]] = []
-    for path in sorted(_batch_directory().glob(f"{DIRECTOR_BATCH_PREFIX}*.json")):
+class DirectorBatchScanIncomplete(OSError):
+    """The scan cannot prove the order or completion of saved groups."""
+
+
+@dataclass(frozen=True)
+class DirectorBatchScan:
+    groups: dict[str, StaffId | NoDirectorBatchOwner]
+    unreadable: tuple[Path, ...] = ()
+    directory_error: OSError | None = None
+
+    def require_complete(self) -> None:
+        if self.directory_error is not None:
+            raise DirectorBatchScanIncomplete(str(self.directory_error)) from self.directory_error
+        if self.unreadable:
+            raise DirectorBatchScanIncomplete(f"cannot read director group {self.unreadable[0]}")
+
+    def conversations_for(self, identity: StaffId, current: str = "") -> tuple[str, ...]:
+        return tuple(session for session, owner in self.groups.items()
+                     if owner == identity or (session == current and isinstance(owner, NoDirectorBatchOwner)))
+
+
+def scan_director_batches() -> DirectorBatchScan:
+    try:
+        paths = sorted(_batch_directory().iterdir())
+    except FileNotFoundError:
+        return DirectorBatchScan({})
+    except OSError as error:
+        return DirectorBatchScan({}, directory_error=error)
+    groups: list[tuple[float, str, StaffId | NoDirectorBatchOwner]] = []
+    unreadable: list[Path] = []
+    for path in paths:
+        if not path.name.startswith(DIRECTOR_BATCH_PREFIX) or path.suffix != ".json":
+            continue
         try:
             state = _read_state(path)
         except (OSError, ValueError, TypeError, KeyError, AttributeError):
+            unreadable.append(path)
             continue
-        if not isinstance(state.director_owner, NoDirectorBatchOwner) and state.saved:
-            owners.append((min(item.sent for item in state.saved),
+        if state.saved:
+            groups.append((min(item.sent for item in state.saved),
                            path.stem.removeprefix(DIRECTOR_BATCH_PREFIX), state.director_owner))
-    return {session: owner for _, session, owner in sorted(owners)}
+    return DirectorBatchScan({session: owner for _, session, owner in sorted(groups)}, tuple(unreadable))
 
 
 def director_batch_needs_retry(session: str) -> bool:
@@ -1360,8 +1399,9 @@ def complete_pause_transfers(files: PauseFiles, resume_key: str, at: float, dire
 
 
 def pause_batch_keys(identity: StaffId) -> tuple[BatchRecipientKey, ...]:
-    directors = (BatchRecipientKey.director(session)
-                 for session, owner in saved_director_batch_owners().items() if owner == identity)
+    scan = scan_director_batches()
+    scan.require_complete()
+    directors = (BatchRecipientKey.director(session) for session in scan.conversations_for(identity))
     return (BatchRecipientKey(str(identity)), *directors)
 
 

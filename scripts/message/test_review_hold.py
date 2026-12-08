@@ -74,12 +74,15 @@ else:
             _ = target.write_text(script, encoding="utf-8")
             target.chmod(0o755)
 
-    def callbacks(self) -> list[TimerCallback]:
+    def callbacks(self, *, include_scan: bool = False) -> list[TimerCallback]:
         log = (self.root / "producer-timers").read_text(encoding="utf-8")
         callbacks: list[TimerCallback] = []
         for line in log.splitlines():
             args = cast(list[str], json.loads(line))
-            action = next((arg for arg in args if arg in ("release-producer-batch", "_recover-director-groups")), "")
+            actions = {"release-producer-batch", "_recover-director-groups"}
+            if include_scan:
+                actions.add("_scan-director-groups")
+            action = next((arg for arg in args if arg in actions), "")
             if args[0] == "systemd-run" and action:
                 unit = next(arg.removeprefix("--unit=") for arg in args if arg.startswith("--unit="))
                 callbacks.append(TimerCallback(args, unit, args[args.index(action):]))
@@ -88,8 +91,8 @@ else:
     def stop(self, callback: TimerCallback) -> None:
         (self.root / f"{callback.unit}.timer").unlink(missing_ok=True)
 
-    def active_callbacks(self) -> list[TimerCallback]:
-        active = {callback.unit: callback for callback in self.callbacks()
+    def active_callbacks(self, *, include_scan: bool = False) -> list[TimerCallback]:
+        active = {callback.unit: callback for callback in self.callbacks(include_scan=include_scan)
                   if (self.root / f"{callback.unit}.timer").is_file()}
         return list(active.values())
 

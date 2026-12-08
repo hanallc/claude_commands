@@ -7544,27 +7544,17 @@ def release_retired_director_groups(row: staff.StaffRow) -> None:
     """Move unread groups after staff removal, before retirement drops its journal."""
     current = str(row.current_session)
     path = queue_path(staff_queue_key(row.id))
-    conversations = [session for session, owner in review_hold.saved_director_batch_owners().items()
-                     if owner == row.id]
-    if not conversations and not review_hold.director_batch_needs_retry(current) and not path.exists():
+    scan = review_hold.scan_director_batches()
+    conversations = scan.conversations_for(row.id, current)
+    if not (conversations or scan.unreadable or scan.directory_error is not None or path.exists()):
         return
     review_hold.arm_director_group_retry(row.id)
     with review_hold.try_director_release_locks(), review_hold.pause_lock(row.id, timeout=0):
+        scan = review_hold.scan_director_batches()
+        scan.require_complete()
         if staff.authority_snapshot().by_id(row.id) is not None:
             raise ValueError("the director has not retired")
-        with locked():
-            queued = _read_queue_rows(path)
-            if any(isinstance(entry, QueueRowNeedsInspection) for entry in queued):
-                raise DirectorBatchQueueUnreadable(f"could not read group queue {path}")
-        for entry in queued:
-            if not isinstance(entry, ReadableQueueRow):
-                continue
-            message = entry.message
-            receipt = message["key"]
-            if (receipt is None or not receipt.startswith("producer-batch:") or not queued_once(message)
-                    or message["from"] != "send.py" or message["summary"] != "Grouped messages"
-                    or not message.get("review_batch")):
-                continue
+        for receipt, message in retired_director_mailbox(row.id):
             result = deliver_to_retirement_supervisor(row, f"retired-director:{row.id}:{receipt}", message["text"])
             if result.outcome != "sent" and not (result.outcome == "skipped" and is_once_accepted_skip(result.detail)):
                 raise OSError(result.detail)
@@ -7573,12 +7563,35 @@ def release_retired_director_groups(row: staff.StaffRow) -> None:
                 _rewrite_queue(path, [saved for saved in _read_queue_rows(path)
                                       if not is_director_queue_entry(saved, receipt)])
                 sync_folder(path.parent)
-        if current not in conversations:
-            conversations.append(current)
-        for session in conversations:
+        for session in scan.conversations_for(row.id, current):
             result = release_director_batch(session, force=True, retired=row, schedule=False)
             if result.outcome not in ("sent", "skipped"):
                 raise OSError(result.detail)
+        if retired_director_groups_pending(row.id, current):
+            raise OSError("the retired director still has saved groups")
+
+
+def retired_director_mailbox(identity: staff.StaffId) -> list[tuple[str, QueuedMessage]]:
+    path = queue_path(staff_queue_key(identity))
+    with locked():
+        queued = _read_queue_rows(path)
+    groups: list[tuple[str, QueuedMessage]] = []
+    for entry in queued:
+        if isinstance(entry, QueueRowNeedsInspection):
+            raise DirectorBatchQueueUnreadable(f"could not read group queue {path}")
+        if isinstance(entry, ReadableQueueRow):
+            receipt = entry.message["key"]
+            if (receipt is not None and receipt.startswith("producer-batch:") and queued_once(entry.message)
+                    and entry.message["from"] == "send.py" and entry.message["summary"] == "Grouped messages"
+                    and entry.message.get("review_batch")):
+                groups.append((receipt, entry.message))
+    return groups
+
+
+def retired_director_groups_pending(identity: staff.StaffId, current: str = "") -> bool:
+    scan = review_hold.scan_director_batches()
+    scan.require_complete()
+    return bool(scan.conversations_for(identity, current) or retired_director_mailbox(identity))
 
 
 def release_director_batch(session: str, *, force: bool = False, stopped: bool = False,
@@ -7592,6 +7605,7 @@ def release_director_batch(session: str, *, force: bool = False, stopped: bool =
             return released
         with review_hold.try_director_release_locks(), ExitStack() as locks:
             operation_deadline.check()
+            review_hold.scan_director_batches().require_complete()
             membership = staff.authority_snapshot()
             owner = review_hold.director_batch_owner(key)
             if retired is not None:
@@ -7694,22 +7708,24 @@ def release_director_batch(session: str, *, force: bool = False, stopped: bool =
                     released = result
     except DirectorFallbackUnconfirmed as error:
         return Result("pending", str(error))
-    except (staff.StaffUnreadable, DirectorBatchQueueUnreadable) as error:
+    except (staff.StaffUnreadable, DirectorBatchQueueUnreadable, review_hold.DirectorBatchScanIncomplete) as error:
         return Result("retry", str(error))
     except (OSError, ValueError, TypeError, KeyError, AttributeError, staff.StaffRefused) as error:
         return Result("failed", str(error))
 
 
 def director_group_sessions(session: str, *, timer: bool = False) -> tuple[str, ...]:
-    owners = review_hold.saved_director_batch_owners()
-    if not owners:
+    scan = review_hold.scan_director_batches()
+    scan.require_complete()
+    if not scan.groups:
         return (session,)
     membership = staff.authority_snapshot()
-    owner = owners.get(session) if timer else None
-    row = membership.by_id(owner) if owner is not None else membership.by_current_session(session)
+    owner = scan.groups.get(session) if timer else None
+    row = (membership.by_current_session(session) if owner is None or isinstance(owner, review_hold.NoDirectorBatchOwner)
+           else membership.by_id(owner))
     if row is None or row.kind not in ("unit", "showrunner") or row.awaits_legacy_removal:
         return (session,) if timer else ()
-    conversations = tuple(conversation for conversation, owner in owners.items() if owner == row.id)
+    conversations = scan.conversations_for(row.id, session)
     return conversations if session in conversations else (*conversations, session)
 
 
@@ -7738,13 +7754,14 @@ def recover_director_groups(row: staff.StaffRow) -> Result:
     if row.kind not in ("unit", "showrunner") or row.awaits_legacy_removal:
         return Result("retry", "the director who owns the group is uncertain")
     current = str(row.current_session)
-    saved = review_hold.saved_director_batch_owners()
-    conversations = tuple(session for session, owner in saved.items() if owner == row.id)
-    if current not in conversations and current not in saved:
-        conversations = (*conversations, current)
+    scan = review_hold.scan_director_batches()
+    scan.require_complete()
+    conversations = scan.conversations_for(row.id, current)
     result = release_director_conversations(conversations, schedule=False)
-    if result.outcome in ("sent", "queued", "kept", "skipped") and row.id not in review_hold.saved_director_batch_owners().values():
-        if current not in conversations or not review_hold.director_batch_needs_retry(current):
+    if result.outcome in ("sent", "queued", "kept", "skipped"):
+        scan = review_hold.scan_director_batches()
+        scan.require_complete()
+        if not scan.conversations_for(row.id, current):
             review_hold.stop_director_group_retry(row.id)
     return result
 
@@ -7752,6 +7769,9 @@ def recover_director_groups(row: staff.StaffRow) -> Result:
 def release_director_batch_for_lifecycle(session: str, *, stopped: bool = False) -> None:
     try:
         conversations = director_group_sessions(session) or (session,)
+    except review_hold.DirectorBatchScanIncomplete as error:
+        print(f"director group for {session}: {one_line(str(error))}", file=sys.stderr)
+        return
     except (OSError, ValueError, staff.StaffRefused) as error:
         print(f"director group for {session}: {one_line(str(error))}", file=sys.stderr)
         conversations = (session,)

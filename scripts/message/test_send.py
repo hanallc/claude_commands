@@ -38,7 +38,7 @@ from functools import partial
 from pathlib import Path
 from threading import Barrier, Event
 from types import SimpleNamespace
-from typing import Literal, TextIO, cast, final, override
+from typing import Iterator, Literal, TextIO, cast, final, override
 from unittest import mock
 
 from scripts.lib.py_floor_test_support import interpreter_cache_environment
@@ -3978,6 +3978,9 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
             urgent=False, wait=review_hold.BatchWait.DIRECTOR, director_owner=row.id)
         batch = review_hold.reserve_producer_batch(old_key, at.timestamp(), force=True)
         assert isinstance(batch, review_hold.ReservedMessageBatch)
+        new_key = review_hold.BatchRecipientKey.director(current)
+        newer = review_hold.reserve_producer_batch(new_key, at.timestamp(), force=True)
+        assert isinstance(newer, review_hold.ReservedMessageBatch)
         timers = FakeProducerTimers(self.root)
         hook = Path(__file__).resolve().parents[1] / "hooks/session-start-review-hold.py"
         main = cast(Callable[[], None], runpy.run_path(str(hook))["main"])
@@ -3999,15 +4002,28 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
                 self.assertEqual(review_hold.reserved_batch(old_key), batch)
             finally:
                 refusal.unlink()
-            for fault in ("lock", "receipt"):
+            for fault in ("lock", "receipt", "batch", "directory"):
                 with self.subTest(fault=fault), ExitStack() as fault_context:
                     for callback in timers.active_callbacks():
                         timers.stop(callback)
                     if fault == "lock":
                         self.assertTrue(fault_context.enter_context(review_hold.try_pause_lock(staff.StaffId(old_key.value))))
-                    else:
+                    elif fault == "receipt":
                         _ = receipts.write_bytes(b"{truncated")
                         _ = fault_context.callback(receipts.write_bytes, saved)
+                    elif fault == "batch":
+                        before = old_key.state_path.read_bytes()
+                        _ = old_key.state_path.write_bytes(b"{truncated")
+                        _ = fault_context.callback(old_key.state_path.write_bytes, before)
+                    else:
+                        iterdir = Path.iterdir
+
+                        def unreadable(path: Path) -> Iterator[Path]:
+                            if path == old_key.state_path.parent:
+                                raise PermissionError("the batch directory is unreadable")
+                            yield from iterdir(path)
+
+                        _ = fault_context.enter_context(mock.patch.object(Path, "iterdir", unreadable))
                     with mock.patch.object(review_hold, "_start_release") as launch:
                         for _start in range(2):
                             with mock.patch("sys.stdin", io.StringIO(payload)):
@@ -4025,9 +4041,66 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
             self.assertEqual(shutdown.main(callback.callback), 0)
         old, new = self.relayed
         self.assertEqual(old.key, batch.receipt)
+        self.assertEqual(new.key, newer.receipt)
         self.assertIn("Old report before reboot.", old.text)
         self.assertIn("New report before reboot.", new.text)
         self.assertEqual(timers.active_callbacks(), [])
+
+    def test_unrelated_session_start_recovers_a_retired_directors_mailbox(self) -> None:
+        _ = self.director_batch()
+        self.session("supervisor", "Supervisor", listen=True)
+        supervisor = replace(self.staff_rows["supervisor"], kind="showrunner", unit_type=staff.NotUnit())
+        self.staff_rows["supervisor"] = supervisor
+        checkout = self.root / "retired"
+        row = replace(self.staff_rows["recipient"], parent=staff.ReportsTo(supervisor.id),
+                      worktree=staff.PresentWorktree(send.machine(), checkout))
+        self.staff_rows["recipient"] = row
+        self.assertEqual(self.send_director("Report in the retired director's mailbox.").outcome, "kept")
+        self.assertEqual(send.release_director_batch("recipient", stopped=True).outcome, "queued")
+        queue = send.queue_path(send.staff_queue_key(row.id))
+        original, = send.read_queue(queue)
+        self.assertFalse(review_hold.director_batch_needs_retry("recipient"))
+        del self.staff_rows["recipient"]
+        token = "fixture-retirement"
+        with mock.patch.dict(os.environ, {"SHUTDOWN_STATE_DIR": str(self.root / "shutdown")}):
+            journal = shutdown.retirement_journal(row)
+            journal.parent.mkdir(parents=True)
+            _ = journal.write_text(json.dumps({"completed_row": row.to_json(), "cleanup_token": token,
+                "session": row.current_session, "worktree": str(checkout), "checkout": str(checkout),
+                "branch": "retired", "pane_id": "", "pane_session": ""}))
+            claim = staff.RetirementCheckoutClaim(token, send.machine(), checkout, checkout)
+            authority = staff.StaffSnapshot(tuple(self.staff_rows.values()), retirement_cleanup={row.id: claim})
+            timers = FakeProducerTimers(self.root)
+            for callback in timers.active_callbacks(include_scan=True):
+                timers.stop(callback)
+            hook = Path(__file__).resolve().parents[1] / "hooks/session-start-review-hold.py"
+            start = cast(Callable[[], None], runpy.run_path(str(hook))["main"])
+            with mock.patch.object(staff, "authority_snapshot", return_value=authority):
+                for _start in range(2):
+                    with mock.patch("sys.stdin", io.StringIO('{"session_id":"fixture","source":"startup"}')):
+                        start()
+                scanning = timers.active_callbacks(include_scan=True)
+                self.assertEqual([timer.callback for timer in scanning], [["_scan-director-groups"]])
+                scanner, = scanning
+                refusal = self.root / "refuse-producer-timer"
+                refusal.touch()
+                try:
+                    self.assertNotEqual(shutdown.main(scanner.callback), 0)
+                    self.assertEqual(timers.active_callbacks(include_scan=True), [scanner])
+                finally:
+                    refusal.unlink()
+                self.assertEqual(shutdown.main(scanner.callback), 0)
+                retry, = timers.active_callbacks()
+                self.assertEqual(retry.callback, ["_recover-director-groups", row.id])
+                self.assertEqual(shutdown.main(retry.callback), 0)
+                self.assertEqual(shutdown.main(retry.callback), 0)
+                self.assertEqual(shutdown.main(scanner.callback), 0)
+                self.assertEqual(timers.active_callbacks(include_scan=True), [scanner])
+            self.assertTrue(journal.exists())
+        delivered, = self.relayed
+        self.assertEqual(delivered.key, f"retired-director:{row.id}:{original['key']}")
+        self.assertEqual(delivered.text, original["text"])
+        self.assertEqual(send.read_queue(queue), [])
 
     def test_director_group_release_uses_the_original_conversation_after_retirement(self) -> None:
         _ = self.director_batch()
