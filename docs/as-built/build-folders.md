@@ -348,6 +348,7 @@ Retirement submits the same repository sweep after it confirms the primary check
 Both triggers assess the repository's build folders and registered worktrees.
 The borrower check can read Git metadata outside the repository.
 The push and retirement wait only for submission. A sweep failure stays separate from the push or retirement result.
+Only one unused-folder sweep runs at a time. Each run except `--dry-run` holds `unused-folders.lock` in the lint sweep state folder. A second sweep prints one line and stops before its first check.
 The nightly sweep uses both hosts and all managed repositories. When the Mac is off by its switch (`enabled.mac=off`), the sweep prints one line and skips it. That is not a failure, so no alert goes out.
 With `removal.mode=report`, the sweep publishes the list and keeps every folder.
 The sweep sends bob one keyed notice per folder that needs a person. It sends notices in report mode too.
@@ -391,6 +392,8 @@ The same sweep lists finished worktrees. It applies the rule of `make_worktree.s
 A worktree is finished when all of these are true:
 
 1. It is not a unit home in staff, and it belongs to the unit.
+   It is not a merge checkpoint's gate checkout: its Git directory has no `checkpoint-gate-owner` file.
+   No process holds the `<worktree>.lock` file beside it.
 2. HEAD is on `origin/main`, and the worktree is clean, untracked files included.
    It holds no ignored file except `__pycache__`, `.pytest_cache` and `.direnv` folders and the `target` link.
 3. No process has its working folder in it.
@@ -404,8 +407,9 @@ Report mode lists each finished worktree with the reason `finished worktree` and
 Remove mode checks each one again and runs `git worktree remove`, which refuses a changed worktree. It keeps the branch.
 The build log records each removal with the cause `finished worktree`. The next sweep then finds the worktree's build output finished.
 
-The sweep lists idle numbered copies for review in both modes.
-Only `removal.mode=remove` uses the numbered copy claim to check and remove them.
+Report mode prints `kept for a manual removal list: <copy> (sweep, <reason>)` for each idle numbered copy and puts it on the manual list.
+Remove mode prints `listed for removal: <copy> (sweep, <reason>)` instead, with no manual row. It then uses the numbered copy claim to check and remove the copy.
+A copy gets one verdict: never "kept" and also removed.
 
 Use `build_copies.unused_build_folders` to list free numbered copies.
 The inventory also lists gone unit folders when all their numbered copies are free and the unit folder holds no other file.
