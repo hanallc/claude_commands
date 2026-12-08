@@ -23,7 +23,7 @@ from typing import Literal, NotRequired, TypedDict, cast
 from scripts.whoami.agent_accounts import AccountSourceUnspecified, ClaudeDirectorySource, CodexHomeSource, KnownUsageLogin, NoWeeklyReadSkip, Quota, Report, StaleTokenSkip, UsageReadOutcome, UsageReadClaim, UsageReadHeld
 from scripts.whoami.agent_accounts import FABLE_WEEKLY_QUOTA_LABEL, LoginEndUnknown, login_end_from_iso, login_end_iso
 from scripts.whoami.agent_accounts import ClaudeCreditAmountUnavailable, ClaudeCreditUsage, ClaudeProviderCreditUse, NoClaudeCreditReading, claude_usd_number
-from scripts.whoami.agent_accounts import ClaudeCreditsCanPay, decode_claude_reset_count
+from scripts.whoami.agent_accounts import ClaudeCreditsCanPay, ClaudeResetCounts, decode_claude_reset_count
 from scripts.whoami.note_file import canonical_label
 
 
@@ -234,10 +234,9 @@ def recent_timer_usage(signature: str, now: datetime) -> RecentTimerUsage | Time
             if report.tool == "Claude":
                 if (claude_credits := _claude_credits(entry["usage"].get("claude_credits"))) is not None:
                     report.claude_credits = stored_claude_credit_usage(claude_credits)
-                if isinstance(weekly_count := decode_claude_reset_count(entry["usage"].get("weekly_reset_count")), int):
-                    report.limit_reset_count = weekly_count
-                if isinstance(fable_count := decode_claude_reset_count(entry["usage"].get("fable_reset_count")), int):
-                    report.fable_reset_count = fable_count
+                report.claude_reset_counts = ClaudeResetCounts(
+                    weekly=decode_claude_reset_count(entry["usage"].get("weekly_reset_count")),
+                    fable=decode_claude_reset_count(entry["usage"].get("fable_reset_count")))
             reports.append(report)
         return RecentTimerUsage(reports, at)
     except (OSError, ValueError, TypeError, KeyError, OverflowError):
@@ -383,11 +382,11 @@ def _merge_claude_usage_details(usage: StoredUsage, report: Report, at: datetime
     # Credits and reset grants share the same response and observation time.
     if not _merge_claude_credits(usage, report, at):
         return False
-    if isinstance(weekly_count := decode_claude_reset_count(report.limit_reset_count), int):
+    if isinstance(weekly_count := decode_claude_reset_count(report.claude_reset_counts.weekly), int):
         usage["weekly_reset_count"] = weekly_count
     else:
         _ = usage.pop("weekly_reset_count", None)
-    if isinstance(fable_count := decode_claude_reset_count(report.fable_reset_count), int):
+    if isinstance(fable_count := decode_claude_reset_count(report.claude_reset_counts.fable), int):
         usage["fable_reset_count"] = fable_count
     else:
         _ = usage.pop("fable_reset_count", None)

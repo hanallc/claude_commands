@@ -268,9 +268,9 @@ class SharedUsageReadTests(unittest.TestCase):
                 {"type": "full", "resets_left": 2},
                 {"type": "weekly", "resets_left": 8},
                 {"type": "full", "gives_back_weekly": False, "resets_left": 7},
-                {"type": "other", "gives_back_weekly": True, "resets_left": 6},
                 {"type": "full", "gives_back_weekly": True, "resets_left": 1},
             ]}}, (8, 10)),
+            ({"cedar_ember": {"grants": [{"resets_left": 2}]}}, (None, None)),
             ({"cedar_ember": {"grants": [
                 {"type": "weekly", "resets_left": 2},
                 {"type": "weekly", "resets_left": "4"},
@@ -298,10 +298,23 @@ class SharedUsageReadTests(unittest.TestCase):
                 with patch.object(urllib.request, "urlopen", return_value=io.BytesIO(json.dumps(payload).encode())) as request:
                     report = self.read()
                 request.assert_called_once()
-                self.assertEqual((report.limit_reset_count, report.fable_reset_count), expected)
+                weekly, fable = expected
+                unavailable = agent_accounts.ClaudeResetCountUnavailable.UNAVAILABLE
+                self.assertEqual(report.claude_reset_counts, agent_accounts.ClaudeResetCounts(
+                    weekly=unavailable if weekly is None else weekly, fable=unavailable if fable is None else fable))
+                self.assertIsNone(report.limit_reset_count)
                 self.assertEqual(report.weekly_remaining, 75)
                 stored, = usage_store.load().values()
                 self.assertEqual((stored.get("weekly_reset_count"), stored.get("fable_reset_count")), expected)
+
+    def test_claude_reset_counts_require_a_recognized_type_for_every_grant(self) -> None:
+        known = [{"type": "weekly", "resets_left": 3}, {"type": "full", "resets_left": 5}]
+        for grant in (None, {"resets_left": 2}, {"type": 0}, {"type": ""}, {"type": "other"}):
+            with self.subTest(grant=grant):
+                usage = {"cedar_ember": {"grants": [*known, grant]}}
+                self.assertEqual(agent_accounts.claude_reset_counts(usage), agent_accounts.ClaudeResetCounts())
+        empty = agent_accounts.claude_reset_counts({"cedar_ember": {"grants": []}})
+        self.assertEqual(empty, agent_accounts.ClaudeResetCounts(weekly=0, fable=0))
 
     def test_claude_reset_counts_name_each_unavailable_count(self) -> None:
         unavailable = agent_accounts.ClaudeResetCountUnavailable.UNAVAILABLE

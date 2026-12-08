@@ -879,8 +879,10 @@ A dash indicates an unavailable count. A zero indicates a known count of zero.
 The Claude usage request includes `cedar_ember=1`.
 The reader sums `resets_left` for grants of type `weekly` to get the normal count.
 It sums `resets_left` for grants of type `full` to get the Fable count.
-An invalid grant or stored count makes only the count for that type unavailable.
-The reader saves both counts with the usage reading.
+A grant without a recognized type makes both counts unavailable.
+An empty grant list gives two zero counts.
+An invalid count for a recognized type makes only that count unavailable.
+The usage report carries both counts. The store omits each unavailable count.
 Older readings contain only the Fable count.
 The Enabled column has a switch for each numbered Claude or Codex account.
 The Claude switch changes `claude_credit_accounts` in `config/accounts.conf`.

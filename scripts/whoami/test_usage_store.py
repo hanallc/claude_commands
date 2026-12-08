@@ -77,22 +77,28 @@ class UsageStoreTests(unittest.TestCase):
     def test_claude_reset_counts_survive_timer_reuse_and_a_failed_read(self) -> None:
         login = "fixture@example.invalid"
         credits = agent_accounts.ClaudeCreditUsage(agent_accounts.ClaudeProviderCreditUse.UNKNOWN)
-        for minutes, counts in enumerate(((2, 3), (0, 1), (1, 0), (None, None))):
+        counts_type = agent_accounts.ClaudeResetCounts
+        for minutes, counts in enumerate((counts_type(weekly=2, fable=3), counts_type(weekly=0, fable=1),
+                                          counts_type(weekly=1, fable=0), counts_type(fable=1),
+                                          counts_type(weekly=0), counts_type())):
             with self.subTest(counts=counts):
-                weekly, fable = counts
                 at = READ + timedelta(minutes=2 * minutes)
-                report = Report("Claude", email=login, claude_credits=credits,
-                                limit_reset_count=weekly, fable_reset_count=fable)
+                report = Report("Claude", email=login, claude_credits=credits, claude_reset_counts=counts)
                 usage_store.save([report], at)
                 usage_store.save_timer_usage("selection", [report], at)
                 recent = usage_store.recent_timer_usage("selection", at + timedelta(minutes=1))
                 assert isinstance(recent, usage_store.RecentTimerUsage)
-                self.assertEqual(recent.reports[0].limit_reset_count, weekly)
-                self.assertEqual(recent.reports[0].fable_reset_count, fable)
+                self.assertEqual(recent.reports[0].claude_reset_counts, counts)
+                self.assertIsNone(recent.reports[0].limit_reset_count)
                 usage_store.save([Report("Claude", email=login)], at + timedelta(minutes=1))
                 stored = usage_store.load()[login]
-                self.assertEqual(stored.get("weekly_reset_count"), weekly)
-                self.assertEqual(stored.get("fable_reset_count"), fable)
+                saved_json = usage_store.store_file().read_text(encoding="utf-8")
+                timer_json = usage_store.timer_file().read_text(encoding="utf-8")
+                for key, count in (("weekly_reset_count", counts.weekly), ("fable_reset_count", counts.fable)):
+                    known = isinstance(count, int)
+                    self.assertEqual(stored.get(key), count if known else None)
+                    self.assertEqual(f'"{key}"' in saved_json, known)
+                    self.assertEqual(f'"{key}"' in timer_json, known)
 
     def test_old_claude_credit_readings_have_unknown_payment_state(self) -> None:
         login = "fixture@example.invalid"
@@ -126,7 +132,9 @@ class UsageStoreTests(unittest.TestCase):
                 expected = (weekly if weekly >= 0 else None, fable if fable >= 0 else None)
                 stored = usage_store.load()[login]
                 self.assertEqual((stored.get("weekly_reset_count"), stored.get("fable_reset_count")), expected)
-                self.assertEqual((recent.reports[0].limit_reset_count, recent.reports[0].fable_reset_count), expected)
+                unavailable = agent_accounts.ClaudeResetCountUnavailable.UNAVAILABLE
+                self.assertEqual(recent.reports[0].claude_reset_counts, agent_accounts.ClaudeResetCounts(
+                    weekly=weekly if weekly >= 0 else unavailable, fable=fable if fable >= 0 else unavailable))
 
     def test_login_end_round_trips_through_the_store_and_timer_and_clears_when_unknown(self) -> None:
         end = agent_accounts.LoginEndKnown(RESETS.astimezone(timezone(timedelta(hours=2))))

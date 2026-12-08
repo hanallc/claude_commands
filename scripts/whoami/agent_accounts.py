@@ -472,6 +472,19 @@ class NoFableQuota:
     """The usage response has no readable Fable window."""
 
 
+class ClaudeResetCountUnavailable(Enum):
+    UNAVAILABLE = "unavailable"
+
+
+ClaudeResetCount = int | ClaudeResetCountUnavailable
+
+
+@dataclass(frozen=True, kw_only=True)
+class ClaudeResetCounts:
+    weekly: ClaudeResetCount = ClaudeResetCountUnavailable.UNAVAILABLE
+    fable: ClaudeResetCount = ClaudeResetCountUnavailable.UNAVAILABLE
+
+
 def usage_store_warning_line(warning: UsageStoreWarning) -> str:
     if isinstance(warning, UsageClaimFailed):
         return f"usage store: could not claim the read; {warning.reason}; read without a hold"
@@ -489,8 +502,9 @@ class Report:
     weekly_fable: Quota | NoFableQuota = field(default_factory=NoFableQuota, kw_only=True)
     problem: str | None = None
     quota_problem: str | None = None
+    claude_reset_counts: ClaudeResetCounts = field(default_factory=ClaudeResetCounts, kw_only=True)
+    # Codex reset credits.
     limit_reset_count: int | None = None
-    fable_reset_count: int | None = field(default=None, kw_only=True)
     limit_reset_expirations: list[datetime] = field(default_factory=list)
     # The 5-hour window, kept out of `quotas`, which hold the weekly ones.
     five_hour: Quota | None = None
@@ -1022,19 +1036,6 @@ def claude_credit_usage(usage: Mapping[str, object]) -> ClaudeCreditUsage:
                              credits_can_pay=ClaudeCreditsCanPay.decode(extra.get("credits_can_pay")))
 
 
-class ClaudeResetCountUnavailable(Enum):
-    UNAVAILABLE = "unavailable"
-
-
-ClaudeResetCount = int | ClaudeResetCountUnavailable
-
-
-@dataclass(frozen=True, kw_only=True)
-class ClaudeResetCounts:
-    weekly: ClaudeResetCount
-    fable: ClaudeResetCount
-
-
 def decode_claude_reset_count(value: object) -> ClaudeResetCount:
     return value if type(value) is int and value >= 0 else ClaudeResetCountUnavailable.UNAVAILABLE
 
@@ -1043,15 +1044,15 @@ def claude_reset_counts(usage: Mapping[str, object]) -> ClaudeResetCounts:
     """Read the normal and Fable reset counts from the grant types."""
     program = _claude_fields(usage.get("cedar_ember"))
     grants = program.get("grants")
-    unavailable = ClaudeResetCountUnavailable.UNAVAILABLE
     if not isinstance(grants, list):
-        return ClaudeResetCounts(weekly=unavailable, fable=unavailable)
+        return ClaudeResetCounts()
+    unavailable = ClaudeResetCountUnavailable.UNAVAILABLE
     counts: dict[str, ClaudeResetCount] = {"weekly": 0, "full": 0}
     for grant in cast(list[object], grants):
         fields = _claude_fields(grant)
         kind = fields.get("type")
         if not isinstance(kind, str) or kind not in counts:
-            continue
+            return ClaudeResetCounts()
         total = counts[kind]
         count = decode_claude_reset_count(fields.get("resets_left"))
         counts[kind] = total + count if isinstance(total, int) and isinstance(count, int) else unavailable
@@ -1219,9 +1220,7 @@ def claude_live(config_dir: Path | NumberedAccount | None = None, *, use_disk_id
         report.five_hour = five_hour
         report.weekly_fable = weekly_fable
         report.claude_credits = claude_credit_usage(usage)
-        counts = claude_reset_counts(usage)
-        report.limit_reset_count = counts.weekly if isinstance(counts.weekly, int) else None
-        report.fable_reset_count = counts.fable if isinstance(counts.fable, int) else None
+        report.claude_reset_counts = claude_reset_counts(usage)
         if any(quota.label == "Weekly" and quota.remaining_percent is not None for quota in report.quotas):
             report.usage_read_outcome = UsageReadOutcome.OK
         if not any(quota.label == "Weekly" for quota in report.quotas):
