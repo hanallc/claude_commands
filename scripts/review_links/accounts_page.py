@@ -107,12 +107,17 @@ class UnreadableQuotaState(ValueError):
     """The clear records could not be read or parsed."""
 
 
-def quota_alert_settings() -> QuotaAlertSettings:
-    settings = conf.read("review_links")
+def _quota_thresholds(settings: conf.ConfigRead) -> tuple[int, int]:
     warning = settings.whole("accounts_quota_warning_percent")
     urgent = settings.whole("accounts_quota_urgent_percent")
     if warning <= urgent:
         raise InvalidQuotaThresholds("accounts_quota_warning_percent must be greater than accounts_quota_urgent_percent.")
+    return warning, urgent
+
+
+def quota_alert_settings() -> QuotaAlertSettings:
+    settings = conf.read("review_links")
+    warning, urgent = _quota_thresholds(settings)
     return QuotaAlertSettings(warning, urgent, settings.whole("accounts_quota_same_window_seconds"))
 
 
@@ -884,12 +889,26 @@ def _shown_fable_left(row: accounts.StatusRow, measured_left: float, inputs: acc
     return round(estimated, 1)
 
 
-def _left_spans(spans: list[accounts.BoardSpan], weekly_left: float | None) -> list[accounts.BoardSpan]:
-    """Show the weekly percent left with one decimal place."""
-    if weekly_left is None:
-        return spans
-    first: accounts.BoardSpan = {**spans[0], "text": f"{weekly_left:.1f}%"}
-    return [first, *spans[1:]]
+def _quota_percent_span(text: str, left: float, tone: accounts.BoardTone, thresholds: tuple[int, int] | None,
+                        *, dim_title: str = "") -> str:
+    css = f"{tone} fable-dim" if dim_title else tone
+    title = f' title="{dim_title}"' if dim_title else ""
+    style = ""
+    if thresholds is not None:
+        warning, urgent = thresholds
+        if left < urgent:
+            token, token_tone = "--error", "error"
+        elif left <= warning:
+            token, token_tone = "--warning", "warning"
+        elif left >= 25:
+            token, token_tone = "--room", "success"
+        else:
+            green = 100 * (left - warning) / (25 - warning)
+            return (f'<span class="{css}"{title} style="color:color-mix(in srgb,var(--room) {green:.8g}%,'
+                    f'var(--warning))">{text}</span>')
+        if token_tone != tone:
+            style = f' style="color:var({token})"'
+    return f'<span class="{css}"{title}{style}>{text}</span>'
 
 
 FABLE_DIM_LEFT_KEY = "accounts_fable_dim_left_percent"
@@ -901,7 +920,12 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
                     colors: Mapping[str, str],
                     role_arrivals: Sequence[run_out.RoleArrival]) -> str:
     settings = conf.read("accounts")
-    fable_dim_left = conf.read("review_links").whole(FABLE_DIM_LEFT_KEY)
+    page_settings = conf.read("review_links")
+    fable_dim_left = page_settings.whole(FABLE_DIM_LEFT_KEY)
+    try:
+        thresholds = _quota_thresholds(page_settings)
+    except (InvalidQuotaThresholds, conf.Unusable):
+        thresholds = None
     now = reading.checked_at
     rate_inputs = accounts.read_account_usage_rate_inputs(reading.rows, now, account_config=settings,
                                                          role_arrivals=role_arrivals)
@@ -924,11 +948,11 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
         shown_fable = _shown_fable_left(row, fable, rate_inputs) if fable is not None else None
         fable_left = f"{shown_fable}%" if shown_fable is not None else "—"
         fable_text = "" if row.tool == "codex" else DASH
-        if fable is not None:
+        if fable is not None and shown_fable is not None:
             fable_tone = "success" if fable > 0 else "error" if fable == 0 else "default"
             dim = (isinstance(row.weekly_left_percent, (int, float)) and row.weekly_left_percent <= fable_dim_left)
-            fable_text = (f'<span class="{fable_tone} fable-dim" title="{FABLE_DIM_TITLE.format(limit=fable_dim_left)}">'
-                          if dim else f'<span class="{fable_tone}">') + f'{fable_left}</span>'
+            fable_text = _quota_percent_span(fable_left, shown_fable, fable_tone, thresholds,
+                                            dim_title=FABLE_DIM_TITLE.format(limit=fable_dim_left) if dim else "")
         reset_count = row.limit_reset_count if isinstance(row.limit_reset_count, int) else None
         reset_count_text = DASH if reset_count is None else str(reset_count)
         fable_count = row.fable_reset_count if row.tool == "claude" and isinstance(row.fable_reset_count, int) else None
@@ -965,8 +989,12 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
                 empty = run_out.weekly_run_out(forecast, reset, current, now)
         empty_text = _empty_cell(empty, reading.zone, now, tone=left_tone, title=empty_title)
         rate_text = f"{rate:.1f}{rate_unit}" if rate is not None else _forecast_dash("No usage rate is available.")
-        left_spans = _left_spans(cells["left"], weekly_left)
-        left = _spans(left_spans)
+        if weekly_left is None:
+            weekly_text = "".join(span["text"] for span in cells["left"])
+            left = _spans(cells["left"])
+        else:
+            weekly_text = f"{weekly_left:.1f}%"
+            left = _quota_percent_span(weekly_text, round(weekly_left, 1), left_tone, thresholds)
         if alert := alerts.get(label):
             left = _quota_button(label, alert) + left
         rate_title = _usage_rate_title(forecast, reading.zone)
@@ -1002,7 +1030,7 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
         if row.tool == "claude":
             color = accounts.account_color(labels[label].get("color", ""))
             weekly_reset = row.resets_at if isinstance(row.resets_at, datetime) and row.resets_at > now else None
-            targets.append((label, "".join(span["text"] for span in left_spans),
+            targets.append((label, weekly_text,
                             color.css if isinstance(color, accounts.AccountColor) else "", left_tone,
                             fable_left,
                             accounts.weekly_left_tone(fable) if fable is not None else "default",

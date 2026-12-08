@@ -1775,11 +1775,14 @@ The sort and move dialog use the shown percent.
 It is empty for Codex accounts. It shows a dash for a Claude account when the cache has no current Fable window.
 The cell is dim, at 40% opacity, when the account's weekly **left** is `accounts_fable_dim_left_percent` or less (List 1055).
 The key is in `config/review_links.conf` and starts at 1. The dim cell's title names the limit.
+Both quota columns use the percentage they show to select the color (List 2571).
+They show red below `accounts_quota_urgent_percent` and yellow from that value through `accounts_quota_warning_percent`.
+Above the warning value, the color blends from yellow to green at 25%. Higher values use green.
 The role swatch column is between **role** and **next**.
 At desktop widths, the Accounts card can extend to the right of the main column.
 The **role** and **credits** cells can wrap to keep **enabled** visible.
 On a phone, the table scrolls inside the card.
-The **empty at** forecast uses the **left** percentage color from the same row.
+The **empty at** forecast uses the measured weekly quota to select its color.
 **used / hour** and **empty at** show dashes on an idle account.
 The values return when a reading is in or after the start second of the earliest session still running on the account.
 Standalone Codex processes count when the page can verify their process and account.

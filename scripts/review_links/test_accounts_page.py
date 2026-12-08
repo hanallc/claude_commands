@@ -1560,19 +1560,56 @@ fetch('/results',{method:'POST',body:JSON.stringify(failures)});
         self.assertEqual(cells["claude2"], '<span class="success">40%</span>')
         self.assertEqual(cells["claude3"], '<span class="next-muted">—</span>')
 
-    def test_fable_left_is_green_above_zero_and_red_at_zero(self) -> None:
+    def test_quota_columns_use_the_configured_color_bands(self) -> None:
+        _ = write_config_fixture(conf.path("accounts"), "rate.lookback_minutes=60\n")
+        reset = AT + timedelta(days=2)
+        records = [
+            ("claude1", age, left)
+            for age, left in ((60, 12), (50, 12), (40, 11), (30, 11), (20, 11), (15, 10), (5, 10))
+        ] + [("claude2", age, 6) for age in range(60, 0, -5)]
+        _ = run_out.READINGS_LOG.write_text("".join(json.dumps({
+            "account": label, "at": (AT - timedelta(minutes=age)).isoformat(),
+            "fable_remaining": left, "fable_reset": reset.isoformat(),
+        }) + "\n" for label, age, left in records), encoding="utf-8")
         reading = replace(sort_reading(), rows=(
-            replace(status_row("claude1"), fable_left_percent=1),
-            replace(status_row("claude2"), fable_left_percent=0),
-            status_row("claude3"),
+            replace(status_row("claude1"), weekly_left_percent=9.5, fable_left_percent=10,
+                    fable_observation_time=accounts.FableObservationTime(AT, reset)),
+            replace(status_row("claude2"), weekly_left_percent=5, fable_left_percent=5,
+                    fable_observation_time=accounts.FableObservationTime(AT, reset)),
+            replace(status_row("claude3"), weekly_left_percent=3, fable_left_percent=3),
+            replace(status_row("claude4"), weekly_left_percent=40, fable_left_percent=40),
+            replace(status_row("claude5"), weekly_left_percent=12, fable_left_percent=12),
+            replace(status_row("claude6"), weekly_left_percent=10, fable_left_percent=10),
+            replace(status_row("claude7"), fable_left_percent=0),
+            status_row("claude8"),
         ))
-        page = accounts_page.board(reading)
-        for label, value in (("claude1", '<span class="success">1%</span>'),
-                             ("claude2", '<span class="error">0%</span>'),
-                             ("claude3", '<span class="next-muted">—</span>')):
-            with self.subTest(label=label):
+        yellow, red, green = "var(--warning)", "var(--error)", "var(--room)"
+        class_colors = {"warning": yellow, "error": red, "success": green}
+        for warning, urgent, colors in (
+            (10, 5, (yellow, yellow, red, green, "color-mix(in srgb,var(--room) 13.333333%,var(--warning))", yellow)),
+            (9, 2, ("color-mix(in srgb,var(--room) 3.125%,var(--warning))", yellow, yellow, green,
+                    "color-mix(in srgb,var(--room) 18.75%,var(--warning))",
+                    "color-mix(in srgb,var(--room) 6.25%,var(--warning))")),
+        ):
+            _ = write_config_fixture(conf.path("review_links"),
+                f"accounts_quota_warning_percent={warning}\naccounts_quota_urgent_percent={urgent}\n")
+            page = accounts_page.board(reading)
+            for index, (percent_texts, color) in enumerate(zip((
+                ("9.5%", "9.5%"), ("5.0%", "5.0%"), ("3.0%", "3%"), ("40.0%", "40%"),
+                ("12.0%", "12%"), ("10.0%", "10%"),
+            ), colors, strict=True), start=1):
+                row = page.split(f'data-account-row="claude{index}">', 1)[1].split("</tr>", 1)[0]
+                cells = [match[1] for match in re.finditer(r"<td[^>]*>(.*?)</td>", row)][3:5]
+                for column, (cell, text) in enumerate(zip(cells, percent_texts, strict=True)):
+                    with self.subTest(warning=warning, urgent=urgent, label=index, column=column):
+                        span = re.fullmatch(r'<span class="([^"]+)"(?: style="color:([^"]+)")?>([^<]+)</span>', cell)
+                        assert span is not None, cell
+                        self.assertEqual(span[3], text)
+                        self.assertEqual(span[2] or class_colors[span[1]], color)
+            for label, expected in (("claude7", '<span class="error">0%</span>'),
+                                    ("claude8", '<span class="next-muted">—</span>')):
                 row = page.split(f'data-account-row="{label}">', 1)[1].split("</tr>", 1)[0]
-                self.assertEqual(re.findall(r"<td[^>]*>(.*?)</td>", row)[4], value)
+                self.assertEqual(re.findall(r"<td[^>]*>(.*?)</td>", row)[4], expected)
 
     def test_page_shows_token_states_and_renewal_steps_below_models(self) -> None:
         notes = self.review_root.parent / "agents"
