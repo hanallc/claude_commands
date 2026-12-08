@@ -456,7 +456,7 @@ def termination_observations(reply: dict[str, object], at: int) -> dict[str, led
 
 
 def record_gate_runtime(book: ledger.CostLedger, attempt: str, instance: str,
-                        observation: ledger.GateRuntimeObservation) -> None:
+                        observation: ledger.GateRuntimeObservation | ledger.GateGuestRuntime) -> None:
     try:
         book.record_gate_runtime(attempt, instance, observation)
     except (OSError, ValueError) as error:

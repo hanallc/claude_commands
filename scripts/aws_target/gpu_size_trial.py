@@ -4820,17 +4820,12 @@ class GpuTrialWorker:
             temporary.unlink(missing_ok=True)
 
     def collect(self, folder: Path, box: Path, request: dict[str, object], online: dict[str, object],
-                poll_seconds: int, *, api: AwsCli, instance: str) -> None:
+                poll_seconds: int, *, instance: str) -> None:
         prefix = GPU_TRIAL_ARTIFACT_PREFIX + ledger.text(request, 'attempt')
         bucket = gpu_result_bucket_name(online)
         stop_at = ledger.instant(request, 'stop_at')
         while True:
-            remaining = stop_at - self.gates.clock()
-            final_check = remaining <= 0
-            if not final_check:
-                # The GPU AWS executor records the instance state from this reply.
-                with suppress(AwsUnavailable, ValueError):
-                    _ = api.call('describe-instances', '--instance-ids', instance, timeout_s=min(api.timeout_s, remaining))
+            final_check = self.gates.clock() >= stop_at
             finished = self.download_result(bucket, prefix + '/finished.json', box / 'finished.json')
             if not finished:
                 progress = self.read_gpu_progress(bucket, prefix + '/progress.json', box / 'progress.json')
@@ -4856,11 +4851,31 @@ class GpuTrialWorker:
             remaining = stop_at - self.gates.clock()
             if remaining > 0:
                 self.gates.pause(min(poll_seconds, remaining))
-        if finished and read_json(box / 'finished.json').get('status') == 'complete' and not all(
-                (box / ('result-' + str(number) + '.tar.gz')).is_file() for number in (1, 2)):
-            raise ValueError('The completed box has missing result files')
-        cloud_gate.save(box / 'result.json', read_json(box / 'finished.json') if finished
-                        else {'status': 'incomplete', 'reason': 'The box reached its early stop time'})
+        result: dict[str, object]
+        if finished:
+            result = read_json(box / 'finished.json')
+            if result.get('status') == 'complete' and not all(
+                    (box / ('result-' + str(number) + '.tar.gz')).is_file() for number in (1, 2)):
+                raise ValueError('The completed box has missing result files')
+            self.record_comparison_runtime(request, result, instance)
+        else:
+            result = {'status': 'incomplete', 'reason': 'The box reached its early stop time'}
+        cloud_gate.save(box / 'result.json', result)
+
+    def record_comparison_runtime(self, request: dict[str, object], result: dict[str, object], instance: str) -> None:
+        try:
+            boot_at = ledger.instant(ledger.mapping(result.get('setup')), 'boot')
+            requested_at = ledger.instant(request, 'started')
+        except ledger.LedgerUnavailable:
+            return
+        now = self.gates.clock()
+        if not requested_at <= boot_at <= now:
+            return
+        finished = result.get('finished')
+        last_seen_at = (int(finished) if isinstance(finished, (int, float)) and not isinstance(finished, bool)
+                        and boot_at <= finished <= now else boot_at)
+        cloud_gate.record_gate_runtime(self.gates.book, ledger.text(request, 'attempt'), instance,
+                                      ledger.GateGuestRuntime(boot_at, last_seen_at))
 
     def read_gpu_progress(self, bucket: str, key: str,
                           path: Path) -> NoGpuProgress | GpuProgressRecord | GpuProgressReadFailure:
@@ -5662,7 +5677,7 @@ class GpuTrialWorker:
                         save_hana_capacity_round(folder, online, 'launched', self.gates.clock())
                         self.collect_nextest(box, request, online, poll_seconds, instance=instance)
                     else:
-                        self.collect(folder, box, request, online, poll_seconds, api=api, instance=instance)
+                        self.collect(folder, box, request, online, poll_seconds, instance=instance)
             except (HanaGpuOfferChanged, HanaOfferChanged, HanaSpotVcpuLookupFailure) as error:
                 first_error = error
                 if isinstance(error, HanaGpuOfferChanged):

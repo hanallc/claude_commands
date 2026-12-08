@@ -308,6 +308,12 @@ class GateRuntimeObservation:
 
 
 @dataclass(frozen=True)
+class GateGuestRuntime:
+    boot_at: int
+    last_seen_at: int
+
+
+@dataclass(frozen=True)
 class GateReservation:
     attempt: str
     at: int
@@ -332,8 +338,13 @@ class GateReservation:
     termination_observed_at: int | None = None
     termination_reason_code: str = ''
     instance_last_seen_at: int | None = None
+    guest_boot_at: int | None = None
 
-    def with_runtime_observation(self, observation: GateRuntimeObservation) -> GateReservation:
+    def with_runtime_observation(self, observation: GateRuntimeObservation | GateGuestRuntime) -> GateReservation:
+        if isinstance(observation, GateGuestRuntime):
+            boot_at = observation.boot_at if self.guest_boot_at is None else min(self.guest_boot_at, observation.boot_at)
+            last_seen_at = max(self.instance_last_seen_at or 0, observation.last_seen_at)
+            return replace(self, guest_boot_at=boot_at, instance_last_seen_at=last_seen_at)
         start = self.running_started_at
         end = self.termination_observed_at
         at = observation.at
@@ -1513,7 +1524,8 @@ def _decode(row: dict[str, object], *, reuse: _LedgerRows | None = None) -> Ledg
             running_started_at=instant(item, 'running_started_at') if 'running_started_at' in item else None,
             termination_observed_at=instant(item, 'termination_observed_at') if 'termination_observed_at' in item else None,
             termination_reason_code=text(item, 'termination_reason_code') if 'termination_reason_code' in item else '',
-            instance_last_seen_at=instant(item, 'instance_last_seen_at') if 'instance_last_seen_at' in item else None)
+            instance_last_seen_at=instant(item, 'instance_last_seen_at') if 'instance_last_seen_at' in item else None,
+            guest_boot_at=instant(item, 'guest_boot_at') if 'guest_boot_at' in item else None)
         evidence.gate_reservations.append(reservation)
         if reuse is not None:
             reservations[attempt] = (signature, reservation)
@@ -1659,6 +1671,7 @@ def _encode(state: LedgerEvidence) -> dict[str, object]:
              **({'termination_observed_at': r.termination_observed_at} if r.termination_observed_at is not None else {}),
              **({'termination_reason_code': r.termination_reason_code} if r.termination_reason_code else {}),
              **({'instance_last_seen_at': r.instance_last_seen_at} if r.instance_last_seen_at is not None else {}),
+             **({'guest_boot_at': r.guest_boot_at} if r.guest_boot_at is not None else {}),
              **({'gpu_bundle_transfer': {'size_bytes': r.gpu_bundle_transfer.size_bytes, 'usd': str(r.gpu_bundle_transfer.usd)}}
                 if isinstance(r.gpu_bundle_transfer, GpuBundleTransfer) else {}),
              **({'placement_claim': r.placement_claim} if r.placement_claim else {}),
@@ -3920,7 +3933,8 @@ class CostLedger:
             state.gate_quota_refusals.append(GateQuotaRefusal(pool, state.live_gate_vcpus(now).get(pool, 0), at))
             self._save(state)
 
-    def record_gate_runtime(self, attempt: str, instance: str, observation: GateRuntimeObservation) -> None:
+    def record_gate_runtime(self, attempt: str, instance: str,
+                            observation: GateRuntimeObservation | GateGuestRuntime) -> None:
         """Record the runtime evidence for the selected instance."""
         with self._locked() as state:
             for index, booking in enumerate(state.gate_reservations):
@@ -3956,6 +3970,7 @@ class CostLedger:
             termination_observed_at = outcome.at if isinstance(outcome, GateTerminated) else None
             running_started_at: int | None = None
             instance_last_seen_at: int | None = None
+            guest_boot_at: int | None = None
             termination_reason_code = ''
             if isinstance(cleanup, GateCleanupTargets):
                 if (booking is None or not isinstance(booking.cleanup, GateCleanupPending)
@@ -3978,6 +3993,7 @@ class CostLedger:
                         booking = booking.with_runtime_observation(observation)
                     running_started_at = booking.running_started_at
                     instance_last_seen_at = booking.instance_last_seen_at
+                    guest_boot_at = booking.guest_boot_at
                     termination_reason_code = booking.termination_reason_code
                     if booking.termination_observed_at is not None:
                         termination_observed_at = booking.termination_observed_at
@@ -3997,6 +4013,7 @@ class CostLedger:
                                                termination_observed_at=termination_observed_at,
                                                termination_reason_code=termination_reason_code,
                                                instance_last_seen_at=instance_last_seen_at,
+                                               guest_boot_at=guest_boot_at,
                                                cleanup=GATE_CLEANUP_NOT_STARTED)
                                        if row.attempt == attempt else row for row in state.gate_reservations]
             if (isinstance(outcome, GateRunning) and booking is not None

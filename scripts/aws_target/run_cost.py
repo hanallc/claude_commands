@@ -268,6 +268,8 @@ def counted_gate_running_interval(reservation: ledger.GateReservation) -> tuple[
         # Older records contain only the interval used to price the gate.
         return reservation.at, reservation.state.at
     start = reservation.running_started_at
+    if start is None:
+        start = reservation.guest_boot_at
     return (start, end) if start is not None else None
 
 
