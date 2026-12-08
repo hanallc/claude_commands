@@ -6179,11 +6179,38 @@ raise SystemExit(2)
         self.assert_ended(tree, branch)
         self.assertFalse(path.exists())
 
-    def finish_worktree(self, tree: Path, *, directories: tuple[Path, ...] = ()) -> subprocess.CompletedProcess[str]:
+    def test_end_landed_ends_an_absent_record_with_no_work_of_its_own(self) -> None:
+        # The keep for a tree with no commit of its own protects a tree in use. A gone tree has no user.
+        for reason in ("no-commit", "target-merge-only"):
+            with self.subTest(reason=reason):
+                if reason != "no-commit":
+                    self.setUp()
+                _ = write_config_fixture(Path(self.environment["CONF_DIR"]) / "build_folders.conf",
+                                         f"roots.workspace={self.trees}\n")
+                tree = self.trees / reason
+                self.make(tree, reason)
+                if reason == "target-merge-only":
+                    _ = self.commit(self.merge_tree, "target.txt", "new target work\n")
+                    self.publish(self.merge_tree, "integration")
+                    _ = self.git(self.merge_tree, "push", "origin", "integration:main")
+                    _ = self.git(tree, "fetch", "origin", "integration")
+                    _ = self.git(tree, "merge", "--no-ff", "origin/integration", "-m", "Merge the target")
+                    self.publish(tree, reason)
+                    self.land(reason)
+                    _ = self.git(self.merge_tree, "push", "origin", "integration:main")
+                _ = self.git(self.repository, "worktree", "remove", str(tree))
+
+                self.assertEqual(self.finish_landed(), [{"kind": "Ended", "path": str(tree), "detail": reason}])
+
+                self.assert_ended(tree, reason)
+
+    def finish_worktree(self, tree: Path, *, directories: tuple[Path, ...] = (),
+                        discard: bool = False) -> subprocess.CompletedProcess[str]:
         """Run worktrees.py finish with a fixed process scan."""
         scan = finished_worktrees.ProcessDirectoriesRead(directories)
         with patch.object(finished_worktrees, "process_directories", lambda: scan):
-            return self.command(self.repository, [sys.executable, str(WORKTREES), "finish", str(tree)])
+            return self.command(self.repository, [sys.executable, str(WORKTREES), "finish", str(tree),
+                                                  *(("--discard",) if discard else ())])
 
     def on_main(self, tree: Path, branch: str) -> str:
         tip = self.commit(tree, "code.txt", f"{branch}\n")
@@ -6262,7 +6289,8 @@ raise SystemExit(2)
                 result = self.finish_worktree(tree, directories=(tree / "src",) if case == "in-use" else ())
 
                 expected = {
-                    "uncommitted": (4, f"{tree} kept: dirty worktree: ?? notes.txt. Ask nate what to do with this work."),
+                    "uncommitted": (4, f"{tree} kept: dirty worktree: ?? notes.txt. The producer and the showrunner decide; "
+                                       + "finish --discard drops the work and both branches."),
                     "pushed": (3, f"{tree} kept: the branch is on origin and not on main: "
                                   + f"{case}: work has not reached main (local, origin): {tip}. Send this line to bob."),
                     "local": (1, f"{tree} kept: {case}: work has not reached main (local): {tip}"),
@@ -6271,6 +6299,50 @@ raise SystemExit(2)
                 self.assertEqual((result.returncode, result.stdout), (expected[0], expected[1] + "\n"), result.stderr)
                 self.assertEqual(self.repository_state(), before)
                 self.assertTrue(tree.is_dir())
+
+    def test_finish_discard_drops_the_work_and_both_branches(self) -> None:
+        for case in ("uncommitted", "pushed"):
+            with self.subTest(case=case):
+                if case != "uncommitted":
+                    self.setUp()
+                _ = write_config_fixture(Path(self.environment["CONF_DIR"]) / "build_folders.conf",
+                                         f"roots.workspace={self.trees}\n")
+                tree = self.trees / case
+                self.make(tree, case)
+                if case == "uncommitted":
+                    _ = self.on_main(tree, case)
+                else:
+                    _ = self.commit(tree, "work.txt", "work\n")
+                    self.publish(tree, case)
+                _ = (tree / "notes.txt").write_text("unsaved\n")
+
+                local = self.git(tree, "rev-parse", "HEAD").strip()
+                origin = self.git(tree, "ls-remote", "origin", f"refs/heads/{case}").split("\t")[0] or "-"
+
+                result = self.finish_worktree(tree, discard=True)
+
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(result.stdout, f"finished {tree}: removed the checkout, its build output and "
+                                                + f"branch {case} here and on origin\n")
+                self.assert_ended(tree, case)
+                log = Path(self.environment["WORKTREES_STATE_DIR"]) / worktrees.DISCARD_LOG
+                self.assertRegex(log.read_text(encoding="utf-8"),
+                                 rf"(?m)^\S+ branch={case} local={local} origin={origin}$")
+
+    def test_finish_discard_keeps_a_worktree_in_use(self) -> None:
+        _ = write_config_fixture(Path(self.environment["CONF_DIR"]) / "build_folders.conf",
+                                 f"roots.workspace={self.trees}\n")
+        tree = self.trees / "in-use"
+        self.make(tree, "in-use")
+        _ = (tree / "notes.txt").write_text("unsaved\n")
+        before = self.repository_state()
+
+        result = self.finish_worktree(tree, directories=(tree,), discard=True)
+
+        self.assertEqual((result.returncode, result.stdout), (1, f"{tree} kept: a process works in the checkout\n"),
+                         result.stderr)
+        self.assertEqual(self.repository_state(), before)
+        self.assertTrue((tree / "notes.txt").is_file())
 
     def landed_on_main_for_another_merge_branch(self) -> tuple[Path, str, Path, worktree_records.WorktreeRecord, str]:
         tree, branch = self.trees / "other-production", "other-production"

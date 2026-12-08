@@ -34,8 +34,8 @@ from scripts.build_hold import owning_session as session_owner
 from scripts.build_hold.owning_session import NoOwningSession, OwningSession
 from scripts.build_hold import override_guard
 from scripts.mac_test import claim_state
+from scripts.mac_test.eligibility import local_command_eligibility
 from scripts.build_targets.execution_transport import HanaGpuNextestTransport, SshCommandTransport
-from scripts.build_targets.local_eligibility import local_command_eligibility as local_command_eligibility
 from scripts.lib import cancellation, conf, process_lineage
 from scripts.lib.display_text import display_field
 from scripts.lib.process_lineage import (

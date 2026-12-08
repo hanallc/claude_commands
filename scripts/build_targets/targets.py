@@ -14,7 +14,6 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from scripts.build_targets import target_config
-from scripts.build_targets.local_eligibility import local_command_eligibility as local_command_eligibility
 from scripts.build_targets.target_config import (
     AnyEligibleTarget as AnyEligibleTarget,
     LocalRequired as LocalRequired,
@@ -29,11 +28,12 @@ from scripts.build_targets.target_config import (
     Target as Target,
     read_targets as read_targets,
 )
+from scripts.mac_test import eligibility
 from scripts.production import hold_words
 
 
 if TYPE_CHECKING:
-    from scripts.mac_test import eligibility, mac_test
+    from scripts.mac_test import mac_test
 
 
 @dataclass(frozen=True)
@@ -177,10 +177,9 @@ def target_eligibility(
     repo_root: Path, package: str, routing: Routing
 ) -> tuple[EligibleTarget | ExcludedTarget, ...]:
     """Keep configured order while excluding Mac targets the test cannot use."""
-
     configured = read_targets()
     if all(target.platform == "linux" for target in configured):
-        return tuple(local_command_eligibility(target, repo_root) if isinstance(target, LocalTarget)
+        return tuple(eligibility.local_command_eligibility(target, repo_root) if isinstance(target, LocalTarget)
                      else EligibleTarget(target) for target in configured)
     return mac_policy_eligibility(repo_root, package, routing, configured)
 
@@ -189,14 +188,12 @@ def mac_policy_eligibility(
     repo_root: Path, package: str, routing: Routing, configured: tuple[Target, ...]
 ) -> tuple[EligibleTarget | ExcludedTarget, ...]:
     """Read repository policy when a configured target uses macOS."""
-    from scripts.mac_test import eligibility
-
     results: list[EligibleTarget | ExcludedTarget] = []
     repository = eligibility.repository_identity(repo_root)
     registry = target_config.read_registry()
     for target in configured:
         if isinstance(target, LocalTarget):
-            results.append(local_command_eligibility(target, repo_root))
+            results.append(eligibility.local_command_eligibility(target, repo_root))
         elif target.platform == "linux":
             results.append(EligibleTarget(target))
         elif isinstance(routing, LocalRequired):
@@ -263,7 +260,7 @@ def status_claims(target: SshTarget, claims: tuple[mac_test.HeldClaim, ...]) -> 
 
     A guest claim is in the Mac claim folder (eligibility.MAC_LINUX_CLAIM_TARGET), but status names it under mac-linux.
     """
-    from scripts.mac_test import eligibility, mac_test
+    from scripts.mac_test import mac_test
 
     if target.name == eligibility.MAC_LINUX_TARGET:
         guest = mac_test.read_claims(mac_test.state_paths(eligibility.MAC_LINUX_CLAIM_TARGET))
@@ -303,7 +300,7 @@ def ssh_target_state(target: SshTarget) -> TargetState:
 def ssh_target_snapshot(target: SshTarget) -> TargetSnapshot:
     """Read remote claim, block and backoff records once, without probing the target."""
     from scripts.build_hold import build_hold
-    from scripts.mac_test import eligibility, mac_test
+    from scripts.mac_test import mac_test
 
     claims: tuple[mac_test.HeldClaim, ...] = ()
     backoff: eligibility.BackoffState = eligibility.NO_BACKOFF
@@ -342,8 +339,6 @@ def ssh_target_snapshot(target: SshTarget) -> TargetSnapshot:
 
 def target_snapshots() -> tuple[TargetSnapshot, ...]:
     """Read coordination evidence once for one page reading."""
-    from scripts.mac_test import eligibility
-
     return tuple(TargetSnapshot(target, local_hold_states(), (), eligibility.NO_BACKOFF)
                  if isinstance(target, LocalTarget) else ssh_target_snapshot(target)
                  for target in read_targets())
