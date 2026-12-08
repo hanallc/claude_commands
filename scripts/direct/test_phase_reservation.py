@@ -2363,12 +2363,16 @@ class HeldForTicketTests(unittest.TestCase):
     def test_profile_switch_retries_a_saved_berth_binding_before_releasing_work(self) -> None:
         from scripts.accounts import accounts, moves
         from scripts.agents import restart, stop_resume
-        from scripts.agents.test_stop_resume import ProfileSwitchPeer
+        from scripts.agents.test_stop_resume import ProfileSwitchPeer, profile_switch_configuration
         from scripts.herdr import herdr, pane_launch
         from scripts.lib import models_registry
 
+        config = self.root / "switch-config"
+        profile_switch_configuration().copy_to(config)
         staff_file = self.root / "staff.json"
-        _ = self.enterContext(isolated_staff_file(staff_file, {"SHUTDOWN_STATE_DIR": str(self.root / "shutdown")}))
+        _ = self.enterContext(isolated_staff_file(staff_file, {
+            "CONF_DIR": str(config), "SHUTDOWN_STATE_DIR": str(self.root / "shutdown"),
+        }))
         _ = self.enterContext(mock.patch.object(staff, "is_owner", return_value=True))
         _ = staff_file.write_text(json.dumps({"schema": 2, "rows": []}))
         parent = fixture_member("showrunner", name="i1716-gomez-3-berth-parent")

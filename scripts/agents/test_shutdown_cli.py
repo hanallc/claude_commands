@@ -377,7 +377,8 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         from scripts.lib.conf_fixture import APPROVED_MODEL_PROFILES
         from scripts.lib.fixture_test_support import set_up_fixture
 
-        fixture = set_up_fixture(self.addCleanup, test_stop_resume.StopResumeTests())
+        configuration = test_stop_resume.profile_switch_configuration()
+        fixture = set_up_fixture(self.addCleanup, test_stop_resume.StopResumeTests(configuration=configuration))
         machine = remote.local_machine()
         name = "i1716-gomez-8-cli-open-switch"
         member = fixture_member("producer", name=name, worktree=staff.PresentWorktree(machine, fixture.root))

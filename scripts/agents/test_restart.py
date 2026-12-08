@@ -124,6 +124,43 @@ class ProfileSwitchPaneTests(unittest.TestCase):
                     _ = restart.start_profile_destination(bound, pane.pane, client, started_at=now)
                 start.assert_not_called()
 
+    def test_profile_switch_does_not_resume_a_native_id_owned_by_another_member(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            client = herdr.Herdr("fixture")
+            pane = restart.ProfileSwitchPane(client.session, "w1:p1", "terminal-1")
+            native = staff.native_id(fixture_runtime_id("saved-native"))
+            member = staff.StaffRow(staff.StaffId(fixture_runtime_id("member")), "producer", "member", staff.STAFF_ROOT,
+                                    current_session=staff.native_id(fixture_runtime_id("member-native")))
+            conflict = replace(member, id=staff.StaffId(fixture_runtime_id("other")), name="other", current_session=native)
+            launch = restart.ProfileSwitchLaunch(member, models_registry.LaunchSettings("codex", "gpt-test", "high", ""),
+                accounts.CodexWorkersAccount("codex1", root / ".codex1"), root, "fixture", "switch", {}, ("resume", native),
+                restart.DirectorSwitchAdmission())
+            with (patch.object(staff, "authority_snapshot", return_value=staff.StaffSnapshot((member, conflict))),
+                  patch.object(client, "command_terminal", return_value=pane.terminal),
+                  patch.object(client, "pane_activity", return_value=herdr.PaneAtShell()),
+                  patch.object(herdr, "prepare_session_environment", return_value=herdr.PreparedAgentEnvironment(root, {})),
+                  patch.object(herdr, "launch_prepared_agent") as start):
+                for saved in (restart.SavedProfileDestination(pane, native), restart.ProfileSourceRecovery(pane, native)):
+                    with self.subTest(saved=saved), self.assertRaisesRegex(ValueError, "belongs to another member"):
+                        _ = restart.start_profile_destination(replace(launch, start=saved), pane.pane, client,
+                                                              started_at=datetime.now(timezone.utc))
+                start.assert_not_called()
+
+    def test_codex_switch_checks_the_saved_terminal_before_each_start_attempt(self) -> None:
+        client = herdr.Herdr("fixture")
+        busy = subprocess.CompletedProcess(["herdr"], 1, "",
+            '{"error":{"code":"agent_pane_busy","message":"the shell is busy"}}')
+        with (patch.object(herdr, "reboot_lock", return_value=nullcontext()),
+              patch.object(time, "sleep"),
+              patch.object(client, "command_terminal", side_effect=("saved", "replacement")) as terminal,
+              patch.object(client, "start_command", return_value=busy) as start):
+            with self.assertRaisesRegex(herdr_types.HerdrFailure, "the switch terminal changed"):
+                _ = client.start_agent("fixture", "w1:p1", "codex", [], herdr.NoOpeningPrompt(), 1000,
+                                       codex_switch_terminal="saved")
+        self.assertEqual(terminal.call_args_list, [call("w1:p1"), call("w1:p1")])
+        start.assert_called_once()
+
     def test_profile_switch_checks_saved_session_and_terminal_before_launch(self) -> None:
         client = herdr.Herdr("fixture")
         for session, terminal, reason in (("other", "terminal-1", "Herdr session"),

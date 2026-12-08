@@ -1184,9 +1184,19 @@ class SetModelTests(unittest.TestCase):
         self.check_worker_group_switch_claims(roll_back=False, legacy_progress=True)
 
     def test_worker_switch_retries_after_a_pause_between_stop_and_export(self) -> None:
-        from scripts.accounts.test_accounts import PaneWorkerMoveTests
+        from scripts.accounts import test_accounts
+        from scripts.lint import memory_test_support
 
-        fixture = set_up_fixture(self.addCleanup, PaneWorkerMoveTests())
+        config = self.root / "switch-config"
+        test_stop_resume.profile_switch_configuration().copy_to(config)
+
+        def copy_private_accounts(_source: Path, destination: Path) -> Path:
+            return memory_test_support.copy_config_file_fixture(config / "accounts.conf", destination)
+
+        with (patch.object(memory_test_support, "_CONFIG_ROOT", config),
+              patch.object(test_accounts, "copy_config_file_fixture", side_effect=copy_private_accounts)):
+            fixture = set_up_fixture(self.addCleanup, test_accounts.PaneWorkerMoveTests())
+            _ = write_config_fixture(fixture.root / "conf/set_model.conf")
         machine = remote.local_machine()
         at = datetime.now(timezone.utc)
         worker = fixture.worker("i1716-gomez-14-pause-before-export", live=False)
@@ -1197,7 +1207,6 @@ class SetModelTests(unittest.TestCase):
         _ = write_registry(registry, {"roles": {"worker.implement.model": "claude:opus:high"}},
                            base_text=registry.read_text() + conf_fixture.APPROVED_MODEL_PROFILES)
         self.write_cache("gpt-test")
-        _ = write_config_fixture(fixture.root / "conf/set_model.conf")
         role_map.write_role_map(role_map.RoleMapChange("workers", "codex2", "Fixture pool.", at.isoformat()))
         role_map.write_role_map(role_map.RoleMapChange("showrunners", "claude1", "Fixture pool.", at.isoformat()))
         scope = set_model.ProfileMoveScope("workers")

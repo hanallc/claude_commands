@@ -139,11 +139,17 @@ class ProfileSwitchPane:
         if terminal != self.terminal:
             raise ValueError("the terminal does not match the saved switch")
 
-    def observe(self, client: herdr.Herdr, family: staff.NativeFamily) -> herdr.ForegroundLaunch:
+    def observe(self, client: herdr.Herdr, family: staff.NativeFamily, *, native: str = "") -> herdr.ForegroundLaunch:
         self.verify(client)
         foreground = client.foreground_launch(self.pane, family)
         self.verify(client)
+        if native and foreground.process.current_identity != native:
+            raise ValueError("the destination native ID does not match the saved switch")
         return foreground
+
+
+class UnreservedProfileStart(Enum):
+    UNRESERVED = "unreserved"
 
 
 @dataclass(frozen=True)
@@ -165,7 +171,7 @@ class ProfileSourceRecovery:
     native: str
 
 
-type ProfileStart = NewProfileDestination | SavedProfileDestination | ProfileSourceRecovery
+type ProfileStart = UnreservedProfileStart | NewProfileDestination | SavedProfileDestination | ProfileSourceRecovery
 
 
 @dataclass(frozen=True)
@@ -179,7 +185,7 @@ class ProfileSwitchLaunch:
     environment: dict[str, str]
     arguments: tuple[str, ...]
     admission: worker_admission.WorkerStartAllowed | DirectorSwitchAdmission
-    start: ProfileStart | None = None
+    start: ProfileStart = UnreservedProfileStart.UNRESERVED
 
     @property
     def home(self) -> staff.SessionHome:
@@ -395,7 +401,7 @@ def start_profile_destination(launch: ProfileSwitchLaunch, pane: str, client: he
     from scripts.agents import remote
 
     start = launch.start
-    if start is None or start.pane.pane != pane:
+    if isinstance(start, UnreservedProfileStart) or start.pane.pane != pane:
         raise ValueError("the launch pane does not match the saved switch")
     start.pane.verify(client)
     arguments = launch.arguments
@@ -414,7 +420,12 @@ def start_profile_destination(launch: ProfileSwitchLaunch, pane: str, client: he
         configured = member_launch.ConfiguredLaunch(accounts.numbered_account_label(launch.account.label, launch.settings.kind),
             member_launch.ModelId(launch.settings.model), member_launch.Effort(launch.settings.effort), launch.home.path)
         start.pane.verify(client)
-        started = herdr.launch_prepared_agent(client.session, herdr.ExistingPane(pane, start.pane.terminal), environment,
+        if isinstance(start, (SavedProfileDestination, ProfileSourceRecovery)):
+            current = staff.authority_snapshot()
+            if any(row.id != launch.member.id and start.native in (row.id, row.current_session)
+                   for row in current.rows if not row.awaits_legacy_removal):
+                raise ValueError(f"{start.native}: the native conversation belongs to another member")
+        started = herdr.launch_prepared_agent(client.session, herdr.ProfileSwitchPaneLaunch(pane, start.pane.terminal), environment,
             launch.settings.kind, list(arguments), herdr.NoOpeningPrompt(),
             int(conf.read("shutdown").number("start_seconds") * 1000), agent=launch.member.id, client=client,
             configured=configured)
@@ -424,7 +435,8 @@ def start_profile_destination(launch: ProfileSwitchLaunch, pane: str, client: he
             raise ValueError(started.outcome.reason)
         if started.pane != pane:
             raise ValueError("the launch pane does not match the saved switch")
-    native = start.pane.observe(client, launch.settings.kind)
+    expected = "" if isinstance(start, NewProfileDestination) else start.native
+    native = start.pane.observe(client, launch.settings.kind, native=expected)
     identity = staff.native_id(native.process.current_identity)
     if isinstance(start, NewProfileDestination):
         if launch.settings.kind == "codex":
@@ -436,8 +448,6 @@ def start_profile_destination(launch: ProfileSwitchLaunch, pane: str, client: he
         if not proved:
             raise ValueError("the destination process does not match this switch launch")
         start.record_start(identity)
-    elif identity != start.native:
-        raise ValueError("the destination native ID does not match the saved switch")
     try:
         pane_record.verify_native_profile(launch.settings, native.arguments, native.process.environment, launch.home.path)
         if _switch_permissions(native.arguments) != _switch_permissions(launch.arguments):
@@ -544,7 +554,7 @@ def resume_profile_work(launch: ProfileSwitchLaunch, published: staff.StaffRow, 
         f"{command}\n{run}Check build, push and acceptance receipts before issuing work.\n" +
         "Use the saved dispatch and message IDs. Continue the last unfinished authorized work.")
     timeout = conf.read("shutdown").number("start_seconds")
-    if launch.start is None or launch.start.pane.pane != pane:
+    if isinstance(launch.start, UnreservedProfileStart) or launch.start.pane.pane != pane:
         raise ValueError("the continuation pane does not match the saved switch")
     saved_pane = launch.start.pane
     if launch.settings.kind == "codex":

@@ -1560,24 +1560,24 @@ def _matches_profile_source(row: StaffRow | None, source: StaffRow, session: str
 
 def _legacy_destination_owner(journal: ProfileSwitchJournal, current: StaffRow, family: staff.NativeFamily) -> bool:
     source, owner = journal.source.ownership, current.ownership
-    return (bool(journal.destination) and current.current_session == journal.destination
-            and isinstance(source, staff.RecordedOwnership) and isinstance(owner, staff.RecordedOwnership)
+    return (bool(journal.destination) and current.id == journal.source.id and current.current_session == journal.destination
+            and isinstance(source, staff.RecordedOwnership) and source.fenced and isinstance(owner, staff.RecordedOwnership)
             and owner.generation == source.generation + 1 and owner.family == family
             and staff.OwnerReceipt(current.id, staff.StaffId(journal.destination), family, owner.host,
                                    journal.started) in current.owner_receipts)
 
 
-def _saved_switch_pane(journal: ProfileSwitchJournal, client: herdr.Herdr, family: staff.NativeFamily,
-                       *, legacy_owner: bool) -> ProfileSwitchPane:
+def saved_switch_pane(journal: ProfileSwitchJournal, current: StaffRow, family: staff.NativeFamily, *,
+                      legacy_client: herdr.Herdr | None = None) -> ProfileSwitchPane:
     from scripts.agents import restart
 
     if journal.version and journal.pane and journal.herdr_session and journal.terminal_id:
         return restart.ProfileSwitchPane(journal.herdr_session, journal.pane, journal.terminal_id)
-    if journal.version or not legacy_owner or not journal.pane:
+    if (journal.version or legacy_client is None or not journal.pane
+            or not _legacy_destination_owner(journal, current, family)):
         raise ValueError("the switch has no proved destination pane")
-    pane = restart.ProfileSwitchPane(client.session, journal.pane, client.command_terminal(journal.pane))
-    if pane.observe(client, family).process.current_identity != journal.destination:
-        raise ValueError("the legacy destination does not match the member's native ID")
+    pane = restart.ProfileSwitchPane(legacy_client.session, journal.pane, legacy_client.command_terminal(journal.pane))
+    _ = pane.observe(legacy_client, family, native=journal.destination)
     return pane
 
 
@@ -1848,8 +1848,7 @@ def _start_profile_switch(row: StaffRow, record: StaffSnapshot, source: StaffRow
                 journal = bound
 
         try:
-            saved_pane = _saved_switch_pane(journal, client, settings.kind,
-                legacy_owner=_legacy_destination_owner(journal, current, settings.kind))
+            saved_pane = saved_switch_pane(journal, current, settings.kind, legacy_client=client)
             if not journal.version:
                 journal = replace(journal, version=1, herdr_session=saved_pane.session, terminal_id=saved_pane.terminal)
                 journal.save(path)
@@ -1930,6 +1929,9 @@ def _recover_profile_source(record: StaffSnapshot, original: models_registry.Lau
     current = staff.authority_snapshot().by_id(source.id)
     if current is None or current.current_session not in (source.current_session, journal.destination):
         return ProfileSwitchPending("the original profile owner changed")
+    if (not journal.version and current.current_session != source.current_session
+            and not _legacy_destination_owner(journal, current, failed_family)):
+        return ProfileSwitchPending("the legacy successor has no ownership receipt")
     if journal.step is not ProfileSwitchStep.ROLLBACK_RESERVED:
         expected = source if current.current_session == source.current_session else current
         journal = replace(journal, step=ProfileSwitchStep.ROLLBACK_RESERVED, rollback_owner=expected)
@@ -1946,8 +1948,7 @@ def _recover_profile_source(record: StaffSnapshot, original: models_registry.Lau
             if owner is not None and owner.id != source.id:
                 return ProfileSwitchPending("the failed destination belongs to another member")
             try:
-                saved_pane = _saved_switch_pane(journal, client, failed_family,
-                    legacy_owner=_legacy_destination_owner(journal, current, failed_family))
+                saved_pane = saved_switch_pane(journal, current, failed_family, legacy_client=client)
                 foreground = saved_pane.observe(client, failed_family)
                 if foreground.process.current_identity != journal.destination:
                     return ProfileSwitchPending(ROLLBACK_PANE_MISMATCH)

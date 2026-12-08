@@ -96,6 +96,7 @@ PROFILE_SWITCH_TESTS = frozenset({
     "test_profile_destination_requires_director_permissions_and_the_visible_profile",
     "test_profile_switch_rollback_checks_terminal_and_foreground_before_each_signal",
     "test_profile_switch_rollback_leaves_a_replacement_in_the_saved_pane",
+    "test_profile_switch_rollback_requires_the_legacy_successor_receipt",
     "test_profile_switch_source_stop_has_no_fallback_when_staff_lookup_misses",
     "test_retry_exports_a_proved_switch_without_a_revision",
     "test_retry_exports_a_reserved_switch_without_a_revision",
@@ -153,8 +154,9 @@ class ProfileSwitchPeer:
                                                       {f"members/{member}.json": data})
         self.revisions[operation] = state_backup_peer.VerifiedRecovery(revision, scope, self.root / "peer-run", ())
 
-    def observe(self, pane: str, destination: staff.StaffId, proof: staff.NativeOwnerStart) -> staff.SessionHome:
-        return self.homes[pane, destination, proof]
+    def observe(self, journal: stop_resume.ProfileSwitchJournal, _row: staff.StaffRow, destination: staff.StaffId,
+                proof: staff.NativeOwnerStart) -> staff.SessionHome:
+        return self.homes[journal.pane, destination, proof]
 
     def recovery(self, operation: str, *, same_host: bool) -> state_backup_peer.VerifiedRecovery:
         assert same_host
@@ -291,8 +293,8 @@ class ProfileSwitchRevision:
             return restart.ProvedSwitchDestination(destination, pane,
                 staff.NativeOwnerStart(launch.settings.kind, remote.local_machine(), started_at))
 
-        def account_home(pane: str, destination: staff.StaffId, family: staff.NativeFamily) -> str:
-            observed, observed_family, home = self.foreground[pane]
+        def account_home(pane: restart.ProfileSwitchPane, destination: staff.StaffId, family: staff.NativeFamily) -> str:
+            observed, observed_family, home = self.foreground[pane.pane]
             self.case.assertEqual((destination, family), (observed, observed_family))
             return str(home)
 
@@ -520,6 +522,9 @@ def write_profile_switch_configuration(configuration: Path) -> None:
     configuration.mkdir()
     for name, settings in TEST_CONFIG_DEFAULTS.items():
         _ = (configuration / name).write_text(settings)
+    copies = TEST_CONFIG_DEFAULTS["copies.conf"].replace("git_timeout_seconds=30", "# range: 5e-324..\ngit_timeout_seconds=30")
+    _ = (configuration / "copies.conf").write_text(copies)
+    _ = (configuration / "script_prompts.conf").write_text("# whole: 1..\nmax_records=4096\n")
     _ = (configuration / "shutdown.conf").write_text("""\
 # whole: 1..300
 stop_grace_seconds=2
@@ -3368,8 +3373,9 @@ class StopResumeTests(unittest.TestCase):
         self.assertEqual(command[-7:], [program, "-C", folder, "-c", 'projects={' + json.dumps(folder)
             + '={trust_level="trusted"}}', "resume", "thread"])
 
-    def __init__(self, methodName: str = "runTest") -> None:
+    def __init__(self, methodName: str = "runTest", *, configuration: FixtureConfiguration | None = None) -> None:
         super().__init__(methodName)
+        self.configuration = configuration
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         with patch.dict(os.environ, {"STAFF_FILE": str(self.root / "staff.json")}):
             self.entry = pane_record.launch("w1:p2", "019b3a40-4250-7000-8000-000000000102", str(self.root),
@@ -3396,7 +3402,9 @@ class StopResumeTests(unittest.TestCase):
     @override
     def setUp(self) -> None:
         configuration = self.root / "configuration"
-        if self.id().rsplit(".", 1)[-1] in PROFILE_SWITCH_TESTS:
+        if self.configuration is not None:
+            self.configuration.copy_to(configuration)
+        elif self.id().rsplit(".", 1)[-1] in PROFILE_SWITCH_TESTS:
             profile_switch_configuration().copy_to(configuration)
         elif write_config_fixture is WRITE_CONFIG_FIXTURE and write_machine_config is WRITE_MACHINE_CONFIG:
             stop_resume_configuration().copy_to(configuration)
@@ -5095,6 +5103,37 @@ class StopResumeTests(unittest.TestCase):
             "the rollback destination does not match the saved pane and native ID: the switch has no proved destination pane"))
         observe.assert_not_called()
         stop.assert_not_called()
+
+    def test_profile_switch_rollback_requires_the_legacy_successor_receipt(self) -> None:
+        machine = remote.local_machine()
+        member = fixture_member("producer", name="i1716-gomez-8-rollback-receipt",
+                                worktree=staff.PresentWorktree(machine, self.root))
+        member = staff.set_home(member.id, staff.SessionHome(self.root / ".claude3"))
+        at = datetime.now(timezone.utc)
+        source = staff.fence_switch_owner(staff.publish_owner(member, member.current_session, "claude", machine, started_at=at))
+        original = models_registry.LaunchSettings("claude", "opus", "high", "")
+        target = models_registry.LaunchSettings("codex", "gpt-test", "high", "")
+        destination = staff.native_id(fixture_runtime_id(member.name + "-destination"))
+        current = staff.publish_switch_owner(source, destination,
+            staff.NativeOwnerStart("codex", machine, at + timedelta(seconds=1)), home=staff.SessionHome(self.root / ".codex1"))
+        operation = sha256(member.name.encode()).hexdigest()[:32]
+        path = shutdown_state_root() / "profile-switches" / moves.native_row_key(operation) / moves.native_row_key(member.id)
+        journal = stop_resume.ProfileSwitchJournal(source, at, stop_resume.ProfileSwitchStep.ROLLBACK_RESERVED,
+            pane="w1:p6", destination=destination, rollback_owner=current, version=0)
+        journal.save(path)
+
+        with (patch.object(staff, "fence_switch_owner") as fence,
+              patch.object(herdr, "read_conversation") as read,
+              patch.object(restart, "start_profile_destination") as start):
+            result = stop_resume.switch_profile(current, staff.authority_snapshot(), target, "codex1", operation,
+                "fixture revision", original, publish_profile=lambda: self.fail("Rollback published a profile."),
+                verify_profile=lambda: self.fail("Rollback checked the source profile."),
+                restore_profile=lambda: self.fail("Rollback restored the source profile."))
+        self.assertEqual(result, stop_resume.ProfileSwitchPending("the legacy successor has no ownership receipt"))
+        self.assertEqual(staff.authority_snapshot().by_id(member.id), current)
+        self.assertEqual(stop_resume.ProfileSwitchJournal.read(path, member), journal)
+        for action in (fence, read, start):
+            action.assert_not_called()
 
     def test_profile_switch_rollback_checks_terminal_and_foreground_before_each_signal(self) -> None:
         identity = staff.native_id(fixture_runtime_id("destination"))
