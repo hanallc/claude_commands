@@ -177,6 +177,15 @@ gomez's switch review found three blockers in `restore_for_switch`. Fix them in 
 
 **As built:** on branch `pugsley-w3e` (`fdd9b5f2df`) from Phase 3d (`1da85aa796`). No production inbox writer exists since `ce529466f2`; the import keeps the inbox lock. `export_for_switch` returns at once for live rows and unknown IDs, refuses a test worker whose unit director is live, and accepts a rolled-back group member on retry. Export reads and stages on the member host; fence and owner writes go through the staff authority route, so the caller needs no host check. Each source host has its own test-role archive sequence.
 
+### Phase 3f — Switch export cleanup  · status: todo
+
+**Depends on:** Phase 3e (`fdd9b5f2df`). Branch `pugsley-w3f`. brain's repairs for the joined gomez tip.
+
+1. Remove the dead inbox export and import: no production inbox writer remains.
+2. `export_for_switch` returns at once only when no member is a test role, and refuses a group that mixes test and other members.
+3. `export_for_switch` and `restore_for_switch` both run on the member host; a host-change test covers the Mac half.
+4. A test covers a failure between the fence and the staging.
+
 ### Phase 4 — Resolve console owners and attribute usage  · status: done
 
 **As built:** on branch `pugsley-w4` (`b52d1ef39c`) from `32f2ce4370`. All new owner paths are for test roles; live console routes and the live usage report behave as on main.
