@@ -668,6 +668,15 @@ def _admit_member_move(member: staff.StaffId, claims: MemberMoveClaims, request:
     return claim
 
 
+def replace_admitted_member_move_request(member: staff.StaffId, claim: MemberMoveClaim, request: MemberMoveRequest) -> None:
+    """Replace the request on the expected admitted claim."""
+    with claim_lock():
+        claims = read_member_move_claims(member)
+        if claims.admitted != claim:
+            raise ValueError("the deferred profile switch claim changed")
+        _write_member_move_claims(member, replace(claims, admitted=replace(claim, request=request)))
+
+
 def record_member_move_continuation(member: staff.StaffId, claim: MemberMoveClaim, prompt: str) -> MemberMoveClaim:
     """Save the exact prompt that recovery must check before sending."""
     with claim_lock():
@@ -752,6 +761,23 @@ class ProfileMoveTarget:
     remove_override: bool = False
 
 
+def profile_submission_inputs(scope: ProfileMoveScope, target: ProfileMoveTarget) -> str:
+    """Encode the scope and target saved with a move submission."""
+    return json.dumps((scope.role, scope.member, target.model, target.effort, target.account, target.remove_override))
+
+
+def is_test_profile_member(row: staff.StaffRow, kind: str) -> bool:
+    """Identify a continuing test role that can use the Accounts form."""
+    return (row.kind == kind and not row.awaits_legacy_removal and development_roles.is_test_role(row.name)
+            and (row.kind != "worker" or isinstance(row.role, staff.KnownWorkerRole)
+                 and row.role.value in ("impl", "test", "fix", "review")))
+
+
+def profile_preview_digest(preview_id: str) -> str:
+    """Get the digest from an operator preview ID."""
+    return preview_id.rsplit(":", 1)[-1]
+
+
 class PreviewProfile(TypedDict):
     family: str
     model: str
@@ -825,18 +851,26 @@ def _profile_submission_path(request_id: str) -> Path:
     return store_file().parent / "profile-move-requests" / f"{key}.json"
 
 
-def read_profile_submission(request_id: str, inputs: str, preview_id: str) -> ProfileSubmission | None:
+def read_profile_submission(request_id: str, inputs: str, preview_id: str, *, form: bool = False
+                            ) -> ProfileSubmission | None:
     """Find a saved submission and check that its request binds the same inputs."""
     fields = _read_stop_document(_profile_submission_path(request_id))
     if not fields:
         return None
-    saved_id, saved_inputs, saved_preview_id = fields.get("request_id"), fields.get("inputs"), fields.get("preview_id")
-    if (saved_id, saved_inputs, saved_preview_id) != (request_id, inputs, preview_id):
+    saved = _decode_profile_submission(fields)
+    saved_id = profile_preview_digest(saved.preview_id) if form else saved.preview_id
+    if (saved.request_id, saved.inputs, saved_id) != (request_id, inputs, preview_id):
         raise ValueError("the request ID already belongs to a different submission or preview")
+    return saved
+
+
+def _decode_profile_submission(fields: dict[str, object]) -> ProfileSubmission:
+    saved_id, saved_inputs, saved_preview_id = fields.get("request_id"), fields.get("inputs"), fields.get("preview_id")
     operation, preview, result = fields.get("operation_id"), fields.get("preview"), fields.get("result", "")
     progress = fields.get("progress", "")
     pid, start = fields.get("pid"), fields.get("start")
-    if (not isinstance(operation, str) or not re.fullmatch(r"[a-f0-9]{32}", operation)
+    if (not isinstance(saved_id, str) or not isinstance(saved_inputs, str) or not isinstance(saved_preview_id, str)
+            or not isinstance(operation, str) or not re.fullmatch(r"[a-f0-9]{32}", operation)
             or not isinstance(preview, str) or not isinstance(result, str) or not isinstance(progress, str)):
         raise ValueError("invalid profile move submission")
     if type(pid) is int and isinstance(start, str):
@@ -845,7 +879,62 @@ def read_profile_submission(request_id: str, inputs: str, preview_id: str) -> Pr
         owner = None
     else:
         raise ValueError("invalid profile move owner")
-    return ProfileSubmission(request_id, inputs, preview_id, operation, preview, result, owner, progress)
+    return ProfileSubmission(saved_id, saved_inputs, saved_preview_id, operation, preview, result, owner, progress)
+
+
+def profile_submissions() -> Generator[ProfileSubmission]:
+    """Read available move records in modification order."""
+    records: list[tuple[int, ProfileSubmission]] = []
+    for path in _profile_submission_path("").parent.glob("*.json"):
+        try:
+            modified = path.stat().st_mtime_ns
+            saved = _decode_profile_submission(_read_stop_document(path))
+            if path == _profile_submission_path(saved.request_id):
+                records.append((modified, saved))
+        except (OSError, ValueError, RecursionError) as error:
+            print(f"Accounts move record {path}: {error}", file=sys.stderr)
+    yield from (saved for _, saved in sorted(records, key=lambda record: record[0]))
+
+
+def _profile_publication_path(request_id: str) -> Path:
+    path = _profile_submission_path(request_id)
+    return path.parent.with_name("profile-move-publications") / path.name
+
+
+def save_profile_publication(submission: ProfileSubmission, commit: str) -> None:
+    """Save the original request and its shared registry commit."""
+    path = _profile_publication_path(submission.request_id)
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    document = dict(request_id=submission.request_id, inputs=submission.inputs, preview_id=submission.preview_id,
+                    operation_id=submission.operation_id, preview=submission.preview, commit=commit)
+    write_text_atomic(path, json.dumps(document), new_file_mode=0o600)
+
+
+def read_peer_profile_publication(filename: str) -> str:
+    """Read a published move record from the other listener."""
+    command = f'cat "$HOME/.local/state/accounts/profile-move-publications/"{shlex.quote(filename)}'
+    result = subprocess.run(["ssh", "-o", "BatchMode=yes", machines.other_machine(), command],
+                            capture_output=True, text=True, timeout=5, check=False)
+    return result.stdout if result.returncode == 0 else ""
+
+
+def read_profile_publication(request_id: str, inputs: str, preview_id: str) -> tuple[ProfileSubmission, str] | None:
+    """Read the publication record for this exact submission."""
+    path = _profile_publication_path(request_id)
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        text = read_peer_profile_publication(path.name)
+    if not text:
+        return None
+    fields = _json_object(cast(object, json.loads(text)))
+    saved = _decode_profile_submission(fields)
+    commit = fields.get("commit")
+    if (saved.request_id, saved.inputs, saved.preview_id) != (request_id, inputs, preview_id):
+        return None
+    if not isinstance(commit, str) or not re.fullmatch(r"[a-f0-9]{40,64}", commit):
+        raise ValueError("invalid profile move publication commit")
+    return saved, commit
 
 
 def find_open_profile_submission(operation: str, inputs: str) -> ProfileSubmission | None:
@@ -872,15 +961,16 @@ def _write_profile_submission(saved: ProfileSubmission) -> None:
 
 
 @contextmanager
-def claim_profile_submission(request_id: str, inputs: str, preview_id: str, preview: str
+def claim_profile_submission(request_id: str, inputs: str, preview_id: str, preview: str, *, operation_id: str = "",
+                             form: bool = False
                              ) -> Generator[ProfileSubmission]:
     """Claim one submission and release the filesystem lock before executing it."""
     path = _profile_submission_path(request_id)
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with claim_lock():
-        saved = read_profile_submission(request_id, inputs, preview_id)
+        saved = read_profile_submission(request_id, inputs, preview_id, form=form)
         if saved is None:
-            saved = ProfileSubmission(request_id, inputs, preview_id, uuid4().hex, preview)
+            saved = ProfileSubmission(request_id, inputs, preview_id, operation_id or uuid4().hex, preview)
         if not saved.result:
             if saved.owner is not None and _claim_owner_is_live(saved.owner):
                 raise ValueError("the profile move request is in progress")
@@ -891,7 +981,7 @@ def claim_profile_submission(request_id: str, inputs: str, preview_id: str, prev
     finally:
         if saved.owner is not None:
             with claim_lock():
-                current = read_profile_submission(request_id, inputs, preview_id)
+                current = read_profile_submission(request_id, inputs, saved.preview_id)
                 if current is not None and current.owner == saved.owner:
                     _write_profile_submission(replace(current, owner=None))
 
@@ -1814,6 +1904,27 @@ def native_group_claim(development_member: staff.StaffId, identity: str) -> Memb
     return NoAdmittedMemberMove.NONE
 
 
+def member_move_claim(member: staff.StaffId, identity: str) -> MemberMoveClaim | NoAdmittedMemberMove:
+    claim = read_member_move_claims(member).admitted
+    if isinstance(claim, MemberMoveClaim) and move_claim_matches_member(claim.request, member, identity):
+        return claim
+    return NoAdmittedMemberMove.NONE
+
+
+def has_native_group_claim(identity: str) -> bool:
+    """Find an admitted native claim after its staff row is gone."""
+    with claim_lock():
+        for path in member_move_claim_folder().glob("native-*"):
+            try:
+                claim = _read_member_move_claims(path).admitted
+            except (OSError, ValueError):
+                continue
+            if (isinstance(claim, MemberMoveClaim) and isinstance(claim.request.driver, NativeGroupMove)
+                    and claim.request.driver.identity == identity):
+                return True
+    return False
+
+
 def reserve_group_resume(member: staff.StaffId, claim: MemberMoveClaim) -> MemberMoveClaim:
     """Fence the start against a hand move that took the group claim."""
     with claim_lock():
@@ -1831,7 +1942,8 @@ def supersede_group_member_move(member: staff.StaffId, identity: str) -> MemberM
         try:
             claims = read_member_move_claims(member)
             claim = claims.admitted
-            if isinstance(claim, MemberMoveClaim) and _move_claim_matches_member(claim.request, member, identity):
+            if (isinstance(claim, MemberMoveClaim) and claim.request.driver is not ProfileFamilyMove.SWITCH
+                    and move_claim_matches_member(claim.request, member, identity)):
                 request = claim.request
                 receipt = GroupMemberAdmission(member, identity, request.account)
                 with suppress(OSError, ValueError, RecursionError):
@@ -1855,8 +1967,8 @@ def supersede_group_member_move(member: staff.StaffId, identity: str) -> MemberM
             return NoPendingMemberMove.NONE
 
 
-def _move_claim_matches_member(request: MemberMoveRequest, member: staff.StaffId, identity: str) -> bool:
-    return request.driver is PaneWorkerMove.PANE or request.driver == NativeGroupMove(member, identity)
+def move_claim_matches_member(request: MemberMoveRequest, member: staff.StaffId, identity: str) -> bool:
+    return not isinstance(request.driver, NativeGroupMove) or request.driver == NativeGroupMove(member, identity)
 
 
 def _retained_move_matches(request: MemberMoveRequest, member: staff.StaffId, identity: str) -> bool:

@@ -511,7 +511,7 @@ ACCOUNT_COLUMNS = tuple(
     for heading, align in (
         ("", "left"), ("account", "left"), ("", "left"), ("left", "right"), ("Fable left", "right"),
         ("used / hour", "right"), ("empty at", "right"), ("role", "left"), ("", "left"), ("next", "left"),
-        ("weekly reset", "right"), ("resets", "right"), ("credits", "right"), ("enabled", "left"),
+        ("weekly reset", "right"), ("resets", "right"), ("Fable resets", "right"), ("credits", "right"), ("enabled", "left"),
     )
 )
 ROLE_COUNT_COLUMNS = ("busy", "idle", "total")
@@ -592,7 +592,7 @@ BUSY_LINE_LABEL_HOURS = 3
 # The statusline.conf key of the codex pair row tint, and the strength of that tint over the card.
 PAIR_TINT_KEY = "background.codex-pair"
 PAIR_TINT_PERCENT = 12
-ACCOUNT_DETAIL_COLUMNS = "1,0,2,3,4,5,6,10,11,12,13"
+ACCOUNT_DETAIL_COLUMNS = "1,0,2,3,4,5,6,10,11,12,13,14"
 DASH = '<span class="next-muted">—</span>'
 
 
@@ -931,6 +931,8 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
                           if dim else f'<span class="{fable_tone}">') + f'{fable_left}</span>'
         reset_count = row.limit_reset_count if isinstance(row.limit_reset_count, int) else None
         reset_count_text = DASH if reset_count is None else str(reset_count)
+        fable_count = row.fable_reset_count if row.tool == "claude" and isinstance(row.fable_reset_count, int) else None
+        fable_count_text = DASH if fable_count is None else str(fable_count)
         current, reset = accounts.weekly_rate_reading(row)
         empty_title = ""
         if (row.tool == "codex" and row.use_credits and row.weekly_left_percent == 0
@@ -992,6 +994,7 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
             "Fable left": shown_fable, "used / hour": rate,
             "empty at": empty.at.timestamp() if isinstance(empty, run_out.RunOutAt) else None,
             "resets": reset.timestamp() if isinstance(reset, datetime) else None, "reset count": reset_count,
+            "Fable resets": fable_count,
             "credits": float("inf") if credit_sort == "unlimited" else
             credit_sort if isinstance(credit_sort, (int, float)) else None,
             "enabled": 1 if credit_use else None,
@@ -1018,9 +1021,8 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
                    else _spans(cells["enabled"]))
         reset_span_attributes = reset_attributes.get(label, ' class="weekly-reset-unknown"')
         reset_text = f'<span{reset_span_attributes}>{_spans(cells["resets"])}</span>'
-        account_end = (_cell(reset_text, "right")
-                       + _cell(reset_count_text, "right") + _cell(credits, "right", title=credit_title)
-                       + _cell(enabled))
+        account_end = (_cell(reset_text, "right") + _cell(reset_count_text, "right") + _cell(fable_count_text, "right")
+                       + _cell(credits, "right", title=credit_title) + _cell(enabled))
         for index, line in enumerate(_shown_lines(lines)):
             spans = line["cells"]["roles"]
             visible_role = [span for span in spans if span["text"] != " ✓"] if spans[0]["text"] != "spare" else []
@@ -1032,7 +1034,7 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
                            + _cell("") + _cell("", "right") * 4)
                         + _cell(_spans(visible_role)) + _cell(_swatch(visible_role))
                         + _cell(_tip_target(f"pair-auto-{label}", "next-muted", "", "auto", pair_text) if paired else _next_cell(line, move, labels, reading.zone), "left next-cell")
-                        + (account_end if index == 0 else _cell("", "right") * 3 + _cell("")) + "</tr>")
+                        + (account_end if index == 0 else _cell("", "right") * 4 + _cell("")) + "</tr>")
             values.append({**account_values, "role": role.casefold() or None, "next": _next_sort_value(move)})
             labels_in_row_order.append(label)
     steps = "".join(f"<li>{html.escape(note.removeprefix('* '))}</li>" for note in reading.hand_steps)
@@ -2155,7 +2157,8 @@ def _role_profiles(registry: str, revision: int | NextJobProfileRevision) -> str
 
 
 def page(*, document_jobs: DocumentJobSessions | DocumentJobDisplay = DocumentJobDisplay.LIVE_ROLES,
-         profile_revision: int | NextJobProfileRevision = NextJobProfileRevision.UNVERSIONED) -> bytes:
+         profile_revision: int | NextJobProfileRevision = NextJobProfileRevision.UNVERSIONED,
+         serve_move_form: bool = False) -> bytes:
     """Read the stored accounts status, then render the page."""
     try:
         snapshot = models_registry.RegistryReadSnapshot.read()
@@ -2190,6 +2193,7 @@ def page(*, document_jobs: DocumentJobSessions | DocumentJobDisplay = DocumentJo
     stop_timeout = request_timeout + conf.read("accounts").whole("group_stop_drain_seconds")
     retry_failure = html.escape(move_failure_text(moves.MoveFailureKind.OTHER), quote=True)
     retry_refusals = html.escape(json.dumps([reason.value for reason in moves.MoveRetryRefusal]), quote=True)
+    endpoint = ' data-accounts-move-endpoint' if serve_move_form else ''
     return ('<!doctype html><html lang="en"><head><meta charset="utf-8">'
             + '<meta name="viewport" content="width=device-width,initial-scale=1"><title>Accounts</title>'
             + f'{STYLE}</head><body><main data-refresh-seconds="{refresh_seconds}"'
@@ -2197,7 +2201,7 @@ def page(*, document_jobs: DocumentJobSessions | DocumentJobDisplay = DocumentJo
             + f' data-request-timeout-seconds="{request_timeout}" data-stop-timeout-seconds="{stop_timeout}"'
             + f' data-retry-failure="{retry_failure}" data-retry-refusals="{retry_refusals}">'
             + page_frame.title("Accounts", "accounts", SCRIPT_VERSION)
-            + f'<div data-accounts>{body}</div></main>' + POPUP + move_dialog + QUOTA_PANEL
+            + f'<div data-accounts{endpoint}>{body}</div></main>' + POPUP + move_dialog + QUOTA_PANEL
             + moves_dialog(history, reading.zone, retryable=retryable) + active_faults(reading)
             + '<div class="model-tooltip" hidden aria-hidden="true"></div>'
             + f"<script>{SCRIPT}</script></body></html>").encode()
@@ -2351,12 +2355,15 @@ th.right .sort-arrow{left:auto;right:calc(100% + var(--sort-arrow-gap))}
 th[aria-sort=ascending] .sort-arrow,th[aria-sort=descending] .sort-arrow{visibility:visible}
 @media(min-width:1124px){
  .card[data-sort-table=accounts]{width:max-content;max-width:calc(100% + (100vw - 1124px) / 2)}
- .accounts-table{--column-gap:clamp(.625rem,2vw - .875rem,.85rem)}
+ .accounts-table{--column-gap:clamp(.4375rem,3.6vw - 2.25rem,.85rem)}
  /* Let the role and credits cells wrap at desktop widths. */
  .accounts-table td:is(:nth-child(8),:nth-last-child(2)){white-space:normal}
  .accounts-table .sort-arrow{--sort-arrow-gap:1px;width:auto;font-size:.75rem}
  .accounts-table th:last-child .sort-label{display:inline-flex;align-items:center;gap:.25em}
  .accounts-table th:last-child .sort-arrow{position:static;transform:none}
+}
+@media(1124px <= width < 1280px){
+ .accounts-table th[data-account-sort="Fable resets"]{white-space:normal}
 }
 .left{text-align:left}.right{text-align:right}
 tbody tr td{border-top:1px solid var(--line)}
@@ -2787,7 +2794,20 @@ const moveSubmit=moveForm.querySelector('[data-move-submit]'), moveCancel=moveFo
 const movePercent=moveForm.elements.namedItem('percent');
 const moveAddOverride=moveForm.querySelector('[data-move-add-override]');
 const moveFields=moveForm.querySelector('[data-move-fields]');
-const moveAdapter=moveFields ? window.accountsMoveAdapter : undefined;
+const servedMoveForm=moveFields && view.hasAttribute('data-accounts-move-endpoint');
+async function requestMove(action,fields){
+ const response=await fetch(location.pathname,{method:'POST',signal:pageRequestSignal(),
+  headers:{'Content-Type':'application/json'},body:JSON.stringify({action,...fields})});
+ const result=await response.json();
+ if(!response.ok) throw Object.assign(new Error(result.reason),{reason:result.reason,refused:result.state==='refused'});
+ return result;
+}
+const moveEndpoint=servedMoveForm ? {
+ members:[],accounts:[],profiles:[],ready:false,
+ preview_move:fields=>requestMove('preview',fields),
+ apply_move:fields=>requestMove('submit',fields),
+} : null;
+const moveAdapter=moveEndpoint ?? (moveFields ? window.accountsMoveAdapter : undefined);
 const moveMember=moveFields?.querySelector('[data-move-member]');
 const moveProfile=moveFields?.querySelector('[data-move-profile]');
 const moveRemove=moveFields?.querySelector('[data-move-remove]');
@@ -2800,6 +2820,7 @@ if(moveAdapter) new ResizeObserver(updateMoveScrollCue).observe(movePreviewRows)
 const moveRequests=new Map();
 const moveReceipts=new Map((moveAdapter?.receipts ?? []).map(receipt=>[receipt.operation_id,receipt]));
 let moveDraft=null, movePreviewRequest=0, moveAccountChosen=false, movePreviewTiming='';
+let moveDataRequest=0;
 // The open dialog's targets and the group's saved reset entry.
 let moveButton=null, moveSaving=false, moveTargets=[], moveSaved={target:'',reset:'',resetText:''};
 const pendingMoves=new Set();
@@ -3023,7 +3044,7 @@ function showLoginReadError(){
 }
 async function refresh(supersede=false,current=()=>true,pauseForTyping=()=>{}) {
   const request = ++newestRequest;
-  const response = await fetch(location.pathname, {cache: 'no-store'});
+  const response = await fetch(servedMoveForm ? location.pathname+'?view=move-form' : location.pathname, {cache: 'no-store'});
   if (!response.ok) throw new Error('HTTP ' + response.status);
   const markup = await response.text();
   const pause = pauseForTyping();
@@ -3233,31 +3254,49 @@ function findProfileEntry({moveProfileEntry,moveGroup,moveProfileKey,moveSelecte
   dataset.moveProfileEntry===moveProfileEntry && dataset.moveGroup===moveGroup &&
   dataset.moveProfileKey===moveProfileKey && dataset.moveSelectedMember===moveSelectedMember);
 }
+function pendingRemoval(receipts){
+ return receipts?.some(receipt=>receipt.target?.remove_override && receiptState(receipt)==='pending');
+}
 function renderMemberProfiles(){
  const section=view.querySelector('[data-member-profiles]');
- if(!moveAdapter || !section) return;
+ if(!moveAdapter || !section || (moveEndpoint && !moveEndpoint.ready)) return;
+ const card=section.closest('.role-profiles');
+ const restore=card.contains(document.activeElement) ? keepMoveFocus() : null;
  const history=moveHistoryByMember();
  const states=new Map([...history].map(([id,receipts])=>[id,receiptState(receipts.at(-1))]));
- section.closest('.role-profiles').hidden=false;
- for(const row of view.querySelectorAll('[data-job-profile]')){
-  row.querySelector('[data-move-profile-key]').hidden=false;
-  const published=Number(row.dataset.jobRevision);
-  const saved=[...moveReceipts.values()].filter(member=>
-   member.profile_key===row.dataset.jobProfile && receiptState(member)==='saved' &&
-   Number.isSafeInteger(member.revision) && member.revision>published)
-   .reduce((latest,member)=>!latest || member.revision>latest.revision ? member : latest,null);
-  if(saved){
-   const setting=row.querySelector('[data-job-setting]');
-   setting.textContent=saved.desired_profile;setting.title=saved.source;
+ card.hidden=false;
+ if(moveEndpoint){
+  for(const role of ['designer','reviewer']){
+   const defaultRow=view.querySelector(`[data-job-profile="${role}"]`);
+   defaultRow.parentElement.querySelectorAll(`[data-named-job-role="${role}"]`).forEach(row=>row.remove());
+   let previous=defaultRow;
+   for(const job of moveEndpoint.members.filter(member=>member.group===role && member.editable)){
+    const row=defaultRow.cloneNode(true);
+    row.dataset.namedJobRole=role;
+    row.dataset.jobProfile=job.profile_key;
+    row.querySelector('strong').textContent=job.name;
+    const button=row.querySelector('[data-move-profile-key]');
+    button.dataset.moveProfileKey=job.profile_key;
+    if(pendingRemoval(history.get(job.id))){
+     button.dataset.moveProfileEntry='remove';button.textContent='Retry removal';
+    }
+    previous.after(row);previous=row;
+   }
   }
+ }
+ for(const row of view.querySelectorAll('[data-job-profile]')){
   const job=moveAdapter.members.find(member=>member.profile_key===row.dataset.jobProfile);
+  row.querySelector('[data-move-profile-key]').hidden=Boolean(moveEndpoint && !job?.editable);
+  if(moveEndpoint && job){
+   const setting=row.querySelector('[data-job-setting]');
+   setting.textContent=job.profile;setting.title=job.source;
+  }
   const state=states.get(job?.id);
   row.querySelector('[data-move-member-mark]')?.remove();
   if(state) row.append(memberMoveMark(job.id,state));
  }
- const members=moveAdapter.members.filter(member=>!member.profile_key).map(effectiveMoveMember);
+ const members=moveAdapter.members.filter(member=>!member.profile_key);
  section.hidden=!members.length;
- const restore=section.contains(document.activeElement) ? keepMoveFocus() : null;
  const launcher=section.contains(moveButton) ? moveButton : null;
  const groups=document.createElement('ul');
  groups.dataset.moveProfileGroups='';
@@ -3275,8 +3314,9 @@ function renderMemberProfiles(){
   if(!member.override && !state) continue;
   const row=document.createElement('p');
   row.append(member.name+' · '+member.group+' · '+member.profile);
-  if(member.override) row.append(profileEntry('Change',member.group,'change',member.id),
-   profileEntry('Remove',member.group,'remove',member.id));
+  const retry=pendingRemoval(history.get(member.id));
+  if(member.override) row.append(profileEntry('Change',member.group,'change',member.id));
+  if(member.override || retry) row.append(profileEntry(retry ? 'Retry removal' : 'Remove',member.group,'remove',member.id));
   if(state) row.append(memberMoveMark(member.id,state));
   section.append(row);
  }
@@ -3293,17 +3333,7 @@ function memberMoveMark(id,state){
 }
 function moveMemberForSelection(){
  const key=moveButton.dataset.moveProfileKey;
- const member=moveAdapter.members.find(member=>key ? member.profile_key===key : member.id===moveMember.value);
- return member && effectiveMoveMember(member);
-}
-function effectiveMoveMember(member){
- const proved=[...moveReceipts.values()].findLast(receipt=>receipt.member_id===member.id &&
-  receipt.scope?.member===member.id && receiptState(receipt)==='proved' &&
-  (receipt.target?.profile || receipt.target?.remove_override));
- if(!proved || member.revision===proved.revision ||
-    (Number.isSafeInteger(member.revision) && Number.isSafeInteger(proved.revision) &&
-     member.revision>proved.revision)) return member;
- return {...member,profile:proved.desired_profile,source:proved.source,override:!proved.target.remove_override};
+ return moveAdapter.members.find(member=>key ? member.profile_key===key : member.id===moveMember.value);
 }
 function configureMoveFields(button,group){
  moveSubmit.textContent='Save';
@@ -3333,7 +3363,9 @@ function updateMoveAccounts(){
  const source=member?.account ?? moveAccount;
  const currentFamily=moveAdapter.accounts.find(account=>account.label===source)?.family;
  const family=moveProfile.value.split(':')[0] || member?.profile.split(':')[0] || currentFamily;
- const eligible=moveAdapter.accounts.filter(account=>account.family===family && account.label!==source);
+ const retry=moveHistoryByMember().get(member?.id)?.some(receipt=>receiptState(receipt)==='pending' &&
+  receipt.target?.account===source && (!moveProfile.value || receipt.target.profile===moveProfile.value));
+ const eligible=moveAdapter.accounts.filter(account=>account.family===family && (account.label!==source || retry));
  const choices=eligible.map(account=>moveTargets.find(([label])=>label===account.label)
   ?? [account.label,'','','default','','default','','']);
  if(target && !moveMember.value && !moveProfile.value && !moveProfileEntry &&
@@ -3352,6 +3384,7 @@ function moveSelection(){
  const {moveGroup:group,moveProfileEntry,moveProfileKey}=moveButton.dataset;
  const member=moveMember.value, profile=moveProfile.value, remove_override=moveRemove.checked;
  const account=moveProfileKey ? '' : moveChoices.querySelector(':checked')?.value ?? '';
+ if(moveEndpoint && !moveProfileKey && !member && !moveProfileEntry && moveFields.hidden) return null;
  const scope=moveProfileKey ? {profile_key:moveProfileKey} : member ? {group,member} : {group};
  const shared=Boolean(moveProfileEntry || member || profile || remove_override || (account && moveTiming()==='now'));
  if(!shared) return null;
@@ -3361,17 +3394,19 @@ function moveSelection(){
   if(account) target.account=account;
   if(profile) target.profile=profile;
  }
- return {scope,target,key:JSON.stringify([scope,target]),
-  ready:(!moveProfileEntry || moveProfileKey || member) && Object.keys(target).length>0};
+ const selected=moveProfileKey || member || (!moveEndpoint && !moveProfileEntry);
+ return {scope,target,key:JSON.stringify([scope,target]),ready:Boolean(selected) && Object.keys(target).length>0};
 }
 function moveTiming(){
  return moveWhen.querySelector('input[name=when]:checked')?.value ?? '';
 }
 function moveProfileSource(source){
  if(!source) return '';
+ if(source.endsWith('.model')) source=source.slice(0,-6);
  const defaults={producer:'Producer default',producer_defaults:'Producer default',unit:'Unit director default',
   showrunner:'Showrunner default',worker:'Worker default','worker.impl':'Implementer default',
   'worker.test':'Tester default','worker.fix':'Repair worker default','worker.review':'Reviewer default',
+  designer:'Designer default',reviewer:'Reviewer default','worker.implement':'Implementer default',
   'roles.designer':'Designer default','roles.reviewer':'Reviewer default',
   'design_roles.codex.designer':'Designer default','design_roles.codex.reviewer':'Reviewer default'};
  if(Object.hasOwn(defaults,source)) return defaults[source];
@@ -3457,9 +3492,10 @@ async function previewMove(){
 function refreshMoveSelection(){
  if(!moveDialog.hasAttribute('data-shared-move')) return;
  const member=moveMemberForSelection();
+ const canRemove=member?.override || pendingRemoval(moveHistoryByMember().get(member?.id));
  moveFields.querySelector('[data-move-member-text]').textContent=moveMember.selectedOptions[0]?.textContent ?? '';
- moveRemove.closest('[data-move-remove-row]').hidden=!member?.override;
- if(!member?.override) moveRemove.checked=false;
+ moveRemove.closest('[data-move-remove-row]').hidden=!canRemove;
+ if(!canRemove) moveRemove.checked=false;
  moveProfile.disabled=moveRemove.checked;
  moveFields.querySelector('[data-move-profile-label]').hidden=moveRemove.checked;
  moveFields.querySelector('[data-move-inherited]').hidden=!moveRemove.checked;
@@ -3470,7 +3506,7 @@ function refreshMoveSelection(){
  void previewMove();
 }
 function receiptState(member){
- if(member.next_job && member.state==='saved') return 'saved';
+ if(member.state==='saved') return 'saved';
  const proof=member.proof;
  if(member.state==='proved' && proof && member.desired_profile && member.desired_account &&
     member.revision!=null && proof.profile===member.desired_profile &&
@@ -3526,18 +3562,39 @@ function renderMoveReceipts(board=view){
  restore?.();
 }
 async function readMoveReceipts(){
- if(!moveAdapter?.read_move) return;
- await Promise.all([...moveReceipts].map(async ([id,member])=>{
-  if(!outstandingReceipt(member)) return;
+ if(moveEndpoint){
+  const request=++moveDataRequest;
   try{
-   const reading=await moveAdapter.read_move(id);
-   if(reading?.operation_id===id && reading.member_id===member.member_id && moveReceipts.get(id)===member){
-    moveReceipts.set(id,moveReceiptUpdate(member,reading));
+   const response=await fetch(location.pathname+'?view=move-data',{cache:'no-store',signal:pageRequestSignal()});
+   if(!response.ok) return;
+   const {members,accounts,profiles,receipts}=await response.json();
+   if(request!==moveDataRequest || moveButton || moveSaving) return;
+   Object.assign(moveEndpoint,{members,accounts,profiles,ready:true});
+   moveReceipts.clear();
+   for(const receipt of receipts){
+    moveReceipts.set(receipt.operation_id,receipt);
+    if(receipt.state==='pending' && receipt.scope && receipt.target){
+     const key=JSON.stringify([receipt.scope,receipt.target]);
+     moveRequests.set(key,{key,scope:receipt.scope,target:receipt.target,request_id:receipt.request_id,
+      preview_id:receipt.preview_id,members:[receipt],accepted:true});
+    }
    }
   }catch{
-   // Preserve the last result when a receipt is unavailable.
+   return;
   }
- }));
+ }else if(moveAdapter?.read_move){
+  await Promise.all([...moveReceipts].map(async ([id,member])=>{
+   if(!outstandingReceipt(member)) return;
+   try{
+    const reading=await moveAdapter.read_move(id);
+    if(reading?.operation_id===id && reading.member_id===member.member_id && moveReceipts.get(id)===member){
+     moveReceipts.set(id,moveReceiptUpdate(member,reading));
+    }
+   }catch{
+    // Preserve the last result when a receipt is unavailable.
+   }
+  }));
+ }
  for(const [key,draft] of moveRequests){
   const receipts=[...moveReceipts.values()].filter(member=>member.request_id===draft.request_id);
   if(draft.accepted && receipts.length && !receipts.some(outstandingReceipt)) moveRequests.delete(key);
@@ -3779,8 +3836,9 @@ async function submitSharedMove(){
  const controls=[...moveForm.querySelectorAll('fieldset:not(:disabled),button:not(:disabled)')];
  for(const control of controls) control.disabled=true;
  let accepted=false, reason='';
+ let refused=false;
  try{
-  const result=await moveAdapter.apply_move({preview_id,request_id});
+  const result=await moveAdapter.apply_move({scope,target,preview_id,request_id});
   const members=result.members ?? [];
   const receipts=members.filter(member=>member.operation_id).map(member=>{
    const previous=moveReceipts.get(member.operation_id);
@@ -3800,13 +3858,18 @@ async function submitSharedMove(){
   if(!receipts.some(outstandingReceipt)) moveRequests.delete(key);
   accepted=true;
  }catch(error){
-  reason=error?.reason ?? '';
+  reason=error?.reason || (moveEndpoint ? 'The move result is unavailable. Try again.' : '');
+  if(error?.refused){
+   moveRequests.delete(key);moveDraft=null;movePreview.hidden=true;refused=true;
+  }
  }finally{
   for(const control of controls) control.disabled=false;
+  if(refused) moveSubmit.disabled=true;
   moveSaving=false;moveForm.removeAttribute('aria-busy');
   if(accepted){
    closeMoveDialog();
-   void readMoveReceipts();void updates.refresh(true);
+   if(!moveEndpoint) void readMoveReceipts();
+   void updates.refresh(true);
   }
   else{
    moveError.textContent=reason;moveError.hidden=!reason;
@@ -3913,7 +3976,7 @@ quotaClear.addEventListener('click',async()=>{
  }
 });
 renderMemberProfiles();
-if(moveReceipts.size){renderMoveReceipts();void readMoveReceipts();}
+if(moveEndpoint || moveReceipts.size){renderMoveReceipts();void readMoveReceipts();}
 for(const name of ['resize','scroll']) addEventListener(name,()=>closeQuota(false),{passive:true});
 for(const name of ['resize','scroll']) addEventListener(name,positionMoveDialog,{passive:true});
 })();"""

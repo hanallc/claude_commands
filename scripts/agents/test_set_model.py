@@ -19,8 +19,9 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import ClassVar, cast, override
 from unittest.mock import patch
+from uuid import uuid4
 
-from scripts.accounts import accounts, moves, role_map, worker_names
+from scripts.accounts import accounts, moves, role_map, unit_watchdog, worker_names
 from scripts.backup import state_backup, state_backup_peer
 from scripts.agents import member_launch, pane_record, remote, restart, set_model, shutdown, stop_resume, test_stop_resume, worker_lifecycle
 from scripts.agents.stop_results import shutdown_state_root
@@ -29,7 +30,7 @@ from scripts.lib import conf_fixture, models_registry, registry_rows
 from scripts.lib.fixture_test_support import set_up_fixture
 from scripts.lib.test_models_registry import write_registry
 from scripts.lint.memory_test_support import write_config_fixture
-from scripts.message import codex_daemon
+from scripts.message import codex_daemon, sessions
 from scripts.production import session_staff, staff, unit_lookup
 from scripts.production.staff_test_support import fixture_member, fixture_runtime_id
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
@@ -576,6 +577,22 @@ class SetModelTests(unittest.TestCase):
         self.assertEqual((code, out), (1, ""))
         self.assertIn("role default: local save failed: fixture save failure", err)
 
+    def test_active_document_job_keeps_its_profile(self) -> None:
+        name = f"i1716-{uuid4().hex[:8]}-designer"
+        parent = staff.StaffId(fixture_runtime_id("profile-parent"))
+        native = staff.StaffId(fixture_runtime_id(name))
+        row = staff.StaffRow(native, "worker", name, staff.ReportsTo(parent), current_session=native,
+            ownership=staff.RecordedOwnership(1, "codex", "natedev"),
+            job_binding=staff.DocumentJobBinding("fixture-job", "designer", 1))
+        before = self.registry.read_bytes()
+        with patch.object(staff, "initial_snapshot", return_value=staff.StaffSnapshot((row,))):
+            with self.assertRaisesRegex(ValueError, "active document job keeps its saved profile\n" +
+                "The job receipt records the model, effort, and account for this launch"):
+                _ = set_model.preview_move(set_model.ProfileMoveScope("workers", row.name),
+                                           set_model.ProfileMoveTarget("opus", "high", "", False), "job-model-change")
+        self.assertEqual(self.registry.read_bytes(), before)
+        self.assertEqual(FakeHerdr.calls, [])
+
     def test_role_defaults_reach_their_launch_readers(self) -> None:
         for role, model, section, key, kind, slug in (
             ("directors", "fable", "production", "director", "claude", "fable"),
@@ -614,7 +631,7 @@ class SetModelTests(unittest.TestCase):
                 _ = self.registry.write_text(migrated)
                 code, out, err = self.invoke(role, "sol", "high")
                 self.assertEqual((code, out), (2, ""))
-                self.assertIn("'production' runs only on claude", err)
+                self.assertIn("units and showrunners start only on Claude until the pilot ends", err)
                 self.assertEqual(self.registry.read_text(), migrated)
 
     def test_migrated_launch_ignores_old_codex_director_defaults(self) -> None:
@@ -623,7 +640,7 @@ class SetModelTests(unittest.TestCase):
         for role in ("director", "showrunner"):
             with self.subTest(role=role):
                 self.assertEqual(models_registry.launch_settings("production", role).kind, "claude")
-                with self.assertRaisesRegex(ValueError, "'production' runs only on claude"):
+                with self.assertRaisesRegex(ValueError, "units and showrunners start only on Claude until the pilot ends"):
                     _ = models_registry.launch_settings("production", role, "codex")
 
     def test_migrated_set_model_workers_updates_held_design_defaults(self) -> None:
@@ -1169,6 +1186,75 @@ class SetModelTests(unittest.TestCase):
         assert isinstance(owner, staff.StaffOwner), owner
         self.assertEqual((owner.native_session, owner.family, owner.generation), (member.current_session, "claude", 2))
         self.assertEqual(registry_rows.values(self.registry.read_text())[("roles", key)], "claude:fable:high")
+
+    def test_next_set_model_completes_the_switch_claim_after_host_loss(self) -> None:
+        fixture = test_stop_resume.StopResumeTests()
+        _ = self.enterContext(patch.object(moves, "store_file", return_value=fixture.root / "moves.jsonl"))
+        _ = set_up_fixture(self.addCleanup, fixture)
+        machine = remote.local_machine()
+        member = fixture_member("producer", name="i1716-gomez-8-switch-host-loss",
+                                worktree=staff.PresentWorktree(machine, fixture.root))
+        member = staff.set_home(member.id, staff.SessionHome(fixture.root / ".claude3"))
+        started = datetime.now(timezone.utc)
+        member = staff.publish_owner(member, member.current_session, "claude", machine, started_at=started)
+        owner = staff.resolve_owner(staff.snapshot(), member.id)
+        assert isinstance(owner, staff.StaffOwner), owner
+        destination = staff.native_id(fixture_runtime_id(member.name + "-destination"))
+        profiles = REGISTRY.replace("sol=gpt-6.1-sol", "sol=gpt-6.2-sol") + conf_fixture.APPROVED_MODEL_PROFILES
+        _ = write_registry(self.registry, base_text=profiles)
+        fixture.select_launch_account("workers", "codex1")
+        account = accounts.CodexWorkersAccount("codex1", fixture.root / ".codex1")
+        watchdog = unit_watchdog._restart  # pyright: ignore[reportPrivateUsage]
+
+        def proved_start(launch: restart.ProfileSwitchLaunch, pane: str, _client: herdr.Herdr, *,
+                         started_at: datetime) -> restart.ProvedSwitchDestination:
+            self.assertEqual((launch.settings.kind, launch.home), ("codex", staff.SessionHome(account.home)))
+            self.assertIn("gpt-6.2-sol", launch.arguments)
+            return restart.ProvedSwitchDestination(destination, pane, staff.NativeOwnerStart("codex", machine, started_at))
+
+        arguments = ("producers", "sol", "high")
+        output = io.StringIO()
+        with (patch.object(accounts, "check_profile_switch_account", return_value=account),
+              patch.object(stop_resume, "stop", return_value=stop_resume.NotRunning(member.current_session)) as stop,
+              patch.object(herdr, "read_conversation", return_value=herdr.StoppedConversation()),
+              patch.object(state_backup_peer, "preflight_for_switch", return_value=None),
+              patch.object(state_backup_peer, "export_for_switch", return_value=None),
+              patch.object(state_backup_peer, "restore_for_switch", return_value=None),
+              patch.object(restart, "profile_switch_pane", return_value="w1:p6"),
+              patch.object(restart, "start_profile_destination", side_effect=proved_start) as start,
+              patch.object(restart, "resume_profile_work", return_value=herdr.PromptSubmitted(started)) as resume_work,
+              redirect_stdout(output)):
+            with (patch.object(restart, "export_profile_work", side_effect=SystemExit("Fixture member host stopped.")),
+                  self.assertRaisesRegex(SystemExit, "Fixture member host stopped")):
+                _ = set_model.run(*arguments, member=member.name, account="codex1")
+            claim = moves.read_member_move_claims(member.id).admitted
+            assert isinstance(claim, moves.MemberMoveClaim), claim
+            self.assertIs(claim.request.driver, moves.ProfileFamilyMove.SWITCH)
+
+            with (patch.object(unit_watchdog, "local_machine", return_value=machine),
+                  patch.object(sessions, "session_liveness", return_value=sessions.SessionNotLive()),
+                  patch.object(stop_resume, "resume") as resume,
+                  patch.object(stop_resume, "move_sessions") as move_sessions):
+                self.assertEqual(watchdog("codex1", member.current_session, member.id, owner.generation),
+                                 unit_watchdog.RecoveryPending())
+            resume.assert_not_called()
+            move_sessions.assert_not_called()
+            stop.assert_not_called()
+            start.assert_not_called()
+            resume_work.assert_not_called()
+            self.assertEqual(moves.read_member_move_claims(member.id).admitted, claim)
+
+            code = set_model.run(*arguments, member=member.name, account="codex1")
+
+        self.assertEqual(code, 0, output.getvalue())
+        report = cast(set_model.ModelPreview, json.loads(output.getvalue()))
+        self.assertEqual((report.get("status"), report.get("operation_id")), ("confirmed", claim.request.operation))
+        self.assertIs(moves.read_member_move_claims(member.id).admitted, moves.NoAdmittedMemberMove.NONE)
+        moved = staff.resolve_owner(staff.authority_snapshot(), member.id)
+        assert isinstance(moved, staff.StaffOwner), moved
+        self.assertEqual((moved.native_session, moved.family, moved.generation), (destination, "codex", owner.generation + 1))
+        start.assert_called_once()
+        resume_work.assert_called_once()
 
     def test_worker_group_retains_all_switch_claims_until_the_group_succeeds(self) -> None:
         self.check_worker_group_switch_claims(roll_back=False)
@@ -2087,9 +2173,10 @@ class AccountProfileRetryTests(unittest.TestCase):
     def test_retry_finishes_the_peer_claim_without_moving_the_worker_again(self) -> None:
         from scripts.accounts.test_accounts import PaneWorkerMoveTests
         from scripts.accounts.test_moves import ProfileWorkerGroupTests, WorkerGroupAdmissionTests
+        from scripts.herdr.test_worker_panes import PaneWorld
 
         fixture = set_up_fixture(self.addCleanup, PaneWorkerMoveTests())
-        _ = self.enterContext(fixture.world.process_starts())
+        _ = self.enterContext(cast(PaneWorld, cast(object, fixture.world)).process_starts())
         worker = fixture.worker("i1716-gomez-2-account-peer-retry")
         fixture.dispatch(worker)
         _ = ProfileWorkerGroupTests.profile_registry(fixture, "claude")

@@ -4373,7 +4373,8 @@ class AnswerSourceTests(unittest.TestCase):
         cases = (((), ASKER.id), *(((ReviewLog(READ, "nate", words),), OWNER.id) for words in (
             "approve: Continue.", "decline: Stop.", "Superseded followup: Which route?",
             "User chose approve before the answer; superseded the previous wait.",
-            "Review C1: works superseded the question Q1 before the answer arrived.")))
+            "Review C1: works superseded the question Q1 before the answer arrived.",
+            "Change review #2290: works superseded the question before the answer arrived.")))
         for number, (events, author) in enumerate(cases, 1):
             with self.subTest(events=events, author=author):
                 name, request = f"tagged-initial-{number}", f"request-123456789{number}"

@@ -37,10 +37,6 @@ from uuid import uuid4
 
 SCRIPTS = Path(__file__).resolve().parents[1]
 
-from scripts.agents.shutdown_record import (
-    ProfileSwitchJournal as ProfileSwitchJournal,
-    ProfileSwitchStep as ProfileSwitchStep,
-)
 from scripts.herdr import herdr
 from scripts.herdr import herdr_types
 from scripts.accounts import accounts, moves, role_map
@@ -55,6 +51,11 @@ from scripts.lib.transcripts import open_transcript, transcript_paths
 from scripts.message import session_records, session_send
 from scripts.agents import code_mode, member_account, member_launch, pane_record, producer_creation, remote, shutdown_record, worker_lifecycle
 from scripts.agents.launch_names import LaunchNames, LaunchNamesNotRead
+from scripts.agents.profile_switch_journal import (
+    NoProfileRollbackFence as NoProfileRollbackFence,
+    ProfileSwitchJournal as ProfileSwitchJournal,
+    ProfileSwitchStep as ProfileSwitchStep,
+)
 from scripts.herdr import pane_launch
 from scripts.production import development_roles, staff
 from scripts.production.development_roles import is_test_role
@@ -1470,29 +1471,29 @@ def _admit_profile_switch(row: StaffRow, request: moves.MemberMoveRequest) -> mo
 def _recover_deferred_profile_switch(row: StaffRow, previous_operation: str, request: moves.MemberMoveRequest,
                                      path: Path) -> None:
     claim = moves.read_member_move_claims(row.id).admitted
-    if not isinstance(claim, moves.MemberMoveClaim) or claim.request != replace(request, operation=previous_operation):
+    if not isinstance(claim, moves.MemberMoveClaim):
         return
     previous_path = _profile_switch_path(previous_operation, row.id)
-    if not previous_path.is_file():
-        raise ValueError("the admitted profile switch has no journal")
-    journal = ProfileSwitchJournal.read(previous_path, row)
-    if journal.exported or journal.step not in (ProfileSwitchStep.ADMITTED, ProfileSwitchStep.FENCED, ProfileSwitchStep.STOPPED):
-        raise ValueError("the deferred profile switch passed the export boundary")
-    journal.save(path)
-    try:
-        work = previous_path.with_suffix(".work.json").read_text(encoding="utf-8")
-    except FileNotFoundError:
-        if journal.step is not ProfileSwitchStep.ADMITTED:
-            raise
-    else:
-        write_text_atomic(path.with_suffix(".work.json"), work, new_file_mode=0o600)
-    # The new journal must exist before the claim refers to it.
-    with moves.claim_lock():
-        claims = moves.read_member_move_claims(row.id)
-        if claims.admitted != claim:
-            raise ValueError("the deferred profile switch claim changed")
-        updated = replace(claims, admitted=replace(claim, request=request))
-        moves._write_member_move_claims(row.id, updated)  # pyright: ignore[reportPrivateUsage]
+    previous_work = previous_path.with_suffix(".work.json")
+    if claim.request != request:
+        if claim.request != replace(request, operation=previous_operation):
+            return
+        if not previous_path.is_file():
+            raise ValueError("the admitted profile switch has no journal")
+        journal = ProfileSwitchJournal.read(previous_path, row)
+        if journal.exported or journal.step not in (ProfileSwitchStep.ADMITTED, ProfileSwitchStep.FENCED, ProfileSwitchStep.STOPPED):
+            raise ValueError("the deferred profile switch passed the export boundary")
+        journal.save(path)
+        try:
+            work = previous_work.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            if journal.step is not ProfileSwitchStep.ADMITTED:
+                raise
+        else:
+            write_text_atomic(path.with_suffix(".work.json"), work, new_file_mode=0o600)
+        moves.replace_admitted_member_move_request(row.id, claim, request)
+    previous_work.unlink(missing_ok=True)
+    previous_path.unlink(missing_ok=True)
 
 
 def switch_profile(row: StaffRow, record: StaffSnapshot, settings: models_registry.LaunchSettings, account: str,
@@ -1862,6 +1863,8 @@ def _stop_recorded(session: str, kind: str = "", *,
     except (OSError, ValueError):
         record = staff.StaffSnapshot(())
     row = _stop_staff_row(record, session)
+    if row is not None and development_roles.is_test_role(row.name) and isinstance(row.job_binding, staff.DocumentJobBinding):
+        return stop_document_job(record, row)
     before = None
     if row is not None and row.kind == "worker":
         worker = session_staff.worker_backend(record, row.id)
@@ -1897,6 +1900,39 @@ def _stop_recorded(session: str, kind: str = "", *,
         except (OSError, ValueError) as error:
             print(f"{result.session_id}: stop note anomaly: {error}", file=sys.stderr)
     return result
+
+
+def request_document_job_stop(active: staff.ActiveDocumentJob) -> None:
+    """Record a stop request without waiting for the pane."""
+    from scripts.astra import astra_work
+
+    request = astra_work.document_job_stop_path(active.binding.job_id)
+    request.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    write_text_atomic(request, active.owner.native_session + "\n", new_file_mode=0o600)
+
+
+def stop_document_job(record: StaffSnapshot, row: StaffRow) -> StopResult:
+    """Finish a fresh job without saving a worker resume."""
+    from scripts.astra import astra_work
+    from scripts.production import document_job
+
+    active = staff.resolve_document_job(record, row.current_session)
+    if not isinstance(active, staff.ActiveDocumentJob):
+        return StopFailed(row.current_session, "the document job owner is unproved")
+    try:
+        folder = astra_work.job_folder(active.binding.job_id)
+        pointer = folder.parent / "pending" / active.binding.job_id
+        if pointer.is_file():
+            folder = Path(pointer.read_text(encoding="utf-8").strip())
+            if not folder.is_absolute() or folder.resolve() != folder:
+                raise ValueError("The saved document job folder is not canonical.")
+        saved = document_job.recover_document_job(folder, stopping=active)
+    except (OSError, ValueError, staff.StaffRefused, herdr_types.HerdrFailure) as error:
+        return StopFailed(row.current_session, str(error))
+    if (isinstance(saved.outcome, astra_work.DocumentJobOutcome) and saved.outcome.cleaned
+            and isinstance(saved.launch, astra_work.DocumentJobClient)):
+        return Stopped(row.current_session, saved.launch.pid)
+    return StopFailed(row.current_session, "the document job cleanup is pending")
 
 
 def _stop_backend(identity: str) -> Literal["claude", "codex", ""]:
@@ -2750,6 +2786,9 @@ def _resume_from_names(session: str, names: LaunchNames, *, why: str, to: str | 
         return ResumeFailed(session, f"ambiguous name; candidates: {candidates}")
     if matches:
         member = matches[0]
+        if development_roles.is_test_role(member.name) and isinstance(member.job_binding, staff.DocumentJobBinding):
+            return ResumeFailed(session, "a fresh document job cannot resume as a continuing worker\n" +
+                                "A continuing worker does not use the saved job brief and access rules.")
         if isinstance(member.worktree, staff.RemovedWorktree):
             return ResumeFailed(session, f"{member.name} is retired. Use agents retire {member.id} to remove the record.")
         machine = member_machine(member)

@@ -5708,6 +5708,9 @@ def worktree_locked(path: Path) -> bool:
         return False
 
 
+UNUSED_FOLDER_SWEEP_LOCK = "unused-folders.lock"
+
+
 def sweep_unused_folders(dry_run: bool, *, now: float, lint_settings: conf.ConfigRead,
                          scope: finished_output.SweepScope = finished_output.ALL_SWEEP_FOLDERS) -> int:
     """List expired build folders, finished worktree output and finished worktrees for review.
@@ -5715,16 +5718,29 @@ def sweep_unused_folders(dry_run: bool, *, now: float, lint_settings: conf.Confi
     Output is finished at once when its worktree is removed. Other folders expire by their use stamp.
     With removal.mode=remove, remove free finished output, finished worktrees, and idle numbered copies.
     """
+    from scripts.lint import tmp_sweep
+
     _ = lint_settings
-    notices = SweepNotices()
-    token = SWEEP_NOTICES.set(NoSweepNotices() if dry_run else notices)
-    try:
-        status = assess_unused_folders(dry_run, now, scope, notices)
+    with ExitStack() as held:
         if not dry_run:
-            notices.publish()
-        return status
-    finally:
-        SWEEP_NOTICES.reset(token)
+            lock_path = tmp_sweep.state_dir() / UNUSED_FOLDER_SWEEP_LOCK
+            lock_path.parent.mkdir(parents=True, exist_ok=True)
+            lock = held.enter_context(lock_path.open("a"))
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                # Two sweeps judge the same folders at one time; the second stops before its first check.
+                print("lint sweep: another unused-folder sweep runs; this sweep stops")
+                return 0
+        notices = SweepNotices()
+        token = SWEEP_NOTICES.set(NoSweepNotices() if dry_run else notices)
+        try:
+            status = assess_unused_folders(dry_run, now, scope, notices)
+            if not dry_run:
+                notices.publish()
+            return status
+        finally:
+            SWEEP_NOTICES.reset(token)
 
 
 def assess_unused_folders(dry_run: bool, now: float, scope: finished_output.SweepScope,
@@ -5733,8 +5749,10 @@ def assess_unused_folders(dry_run: bool, now: float, scope: finished_output.Swee
     settings = conf.read_or_repository("build_folders")
     cutoff = now - settings.whole("folders.unused_days") * 86400
     plan = removal_guard.ListMode.PRINT_ONLY if dry_run else removal_guard.RemovalList(removal_guard.Tool.BUILD)
+    remove_copies = not dry_run and settings.text("removal.mode") == "remove"
     finished = (finished_output.finished_build_folders(
-        root, plan, cutoff, scope=scope, on_assess=notices.observed.add, on_failure=notices.record_failure)
+        root, plan, cutoff, scope=scope, on_assess=notices.observed.add, on_failure=notices.record_failure,
+        remove_copies=remove_copies)
                 if removal_guard.is_real_directory(root)
                 else finished_output.FinishedBuildFolders())
     worktree_rows = (finished_worktree_rows(plan) if isinstance(scope, finished_output.AllSweepFolders)

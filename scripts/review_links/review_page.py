@@ -2382,7 +2382,7 @@ def details(item: ReviewItem, inputs: ReviewBodyInputs, *,
         state = linked_change_state(item)
         tone = ' change-open' if state is ReviewState.OPEN else ''
         waiting = waiting_reason_html(item.waiting_why) if state is ReviewState.WAITING else ''
-        meta = (f'<div class="review-box-meta"><span>{html.escape(item.id)}</span><span>Change</span>'
+        meta = ('<div class="review-box-meta"><span>Change</span>'
                 + names.html(item.owner, owner) + f'<span class="list-state{tone}">{state}</span>'
                 + f'<time datetime="{item.times.filed.isoformat()}">{age_label}</time>' + waiting + '</div>')
         log = record_table.log_panel(log_id, log_html(item, inputs, owner))
@@ -4067,7 +4067,9 @@ function savedEntry(key,result){
  if(result.type) entry.type=result.type;
 }
 function snapshotPrecedesSave(entry,result){
- return entry?.state===result.previousState && entry.updated===result.updated &&
+ if(!entry) return false;
+ if(Date.parse(entry.updated)<Date.parse(result.updated)) return true;
+ return entry.state===result.previousState && entry.updated===result.updated &&
   (result.previousUnreadAnswer===undefined || entry.unreadAnswer===result.previousUnreadAnswer);
 }
 function storeSavedVerdicts(){

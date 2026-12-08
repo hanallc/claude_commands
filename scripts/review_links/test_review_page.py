@@ -3152,7 +3152,7 @@ function installCardTransport(view){
         lines = ledger.read_text().splitlines()
         self.assertTrue(lines[2].endswith(' — proposed'))
         self.assertEqual([(event.words, event.who) for event in efficiency_reviews.read(ledger)['E3'].log],
-                         [('moved to List item 3', 'nate'), ('Approve: List item 3 assigned to ledger-owner', 'nate')])
+                         [('moved to List item 3', 'nate'), ('Approve: #3 assigned to ledger-owner', 'nate')])
         self.assertIs(efficiency_reviews.read(ledger)['E3'].mark, review_events.ReviewMark.DONE)
         with patch.object(review_link, 'review_root', return_value=self.root), redirect_stdout(io.StringIO()) as output:
             self.assertEqual(decision_items.move('efficiency', write=True), 0)
@@ -3163,7 +3163,7 @@ function installCardTransport(view){
         _ = the_list.close(keeper.id, 'L1', 'Not now.', source=the_list.PAGE_SOURCE)
         self.assertTrue(ledger.read_text().splitlines()[0].endswith(' — declined'))
         self.assertEqual([event.words for event in efficiency_reviews.read(ledger)['E1'].log],
-                         ['moved to List item 1', 'Decline: List item 1 closed'])
+                         ['moved to List item 1', 'Decline: #1 closed'])
         done = the_list.load(keeper.id, 'L1')
         self.assertEqual((done.state, done.closing_words), (the_list.ItemState.CLOSED, 'Not now.'))
 
@@ -3185,7 +3185,7 @@ function installCardTransport(view){
             self.assertEqual((result.returncode, result.stderr), (0, ''), result.stderr)
             self.assertEqual(ledger.read_text().splitlines()[3], '- 2026-11-04 tests: Shorter checks — declined')
             self.assertEqual([event.words for event in efficiency_reviews.read(ledger)['E4'].log],
-                             ['moved to List item 4', 'Decline: List item 4 closed'])
+                             ['moved to List item 4', 'Decline: #4 closed'])
 
     def test_proposals_become_untagged_list_items_that_close_as_declined_or_assign_as_approved(self) -> None:
         keeper = fixture_member("producer", name="morty")
@@ -3230,13 +3230,13 @@ function installCardTransport(view){
         issue = Issue(folder / 'Fewer checks.md', issue_store.frontmatter(folder / 'Fewer checks.md'))
         self.assertIsInstance(proposal_issue.proposal_progress(issue), proposal_issue.InProgress)
         self.assertEqual(issue.value('unit'), self.fixture.unit.id)
-        self.assertIn('Approve: List item 1 assigned to', proposal_issue.review_log(issue)[-1].words)
+        self.assertIn('Approve: #1 assigned to', proposal_issue.review_log(issue)[-1].words)
         self.assertIs(the_list.load(keeper.id, 'L1').state, the_list.ItemState.NEW)
         _ = the_list.close(keeper.id, 'L4', 'Not now.', source=the_list.PAGE_SOURCE)
         logs_issue = Issue(folder / 'Tidy logs.md', issue_store.frontmatter(folder / 'Tidy logs.md'))
         self.assertIsInstance(proposal_issue.decision_answer(logs_issue), proposal_issue.DeclinedDecision)
         self.assertEqual(logs_issue.value('style_answer_words'), 'Not now.')
-        self.assertEqual(proposal_issue.review_log(logs_issue)[-1].words, 'Decline: List item 4 closed')
+        self.assertEqual(proposal_issue.review_log(logs_issue)[-1].words, 'Decline: #4 closed')
         later_issue = folder / 'Some later idea.md'
         _ = later_issue.write_text(later_issue.read_text().replace('status: open', 'status: closed', 1))
         with patch.object(review_link, 'review_root', return_value=self.root), redirect_stdout(io.StringIO()) as output:
@@ -5571,6 +5571,54 @@ STEPS
 """
         self.assertEqual(self.firefox_probe_results(snapshot_probe_page(
             page, {'initial': initial, 'fresh': fresh}, steps)), [[]])
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_answer_survives_an_older_index(self) -> None:
+        key = self.question()
+        question = next(item for item in review_items.read(self.root) if item.key == key)
+        question = replace(question, key='change-1')
+        page, initial = self.browser_snapshot([question])
+        older = replace(question, times=replace(question.times, updated=question.times.updated + timedelta(seconds=1)))
+        current = replace(question, times=replace(question.times, updated=question.times.updated + timedelta(seconds=2)))
+        _, stale = self.browser_snapshot([older])
+        _, card = self.browser_snapshot([current])
+        _, fresh = self.browser_snapshot([])
+        page = re.sub(r'data-refresh-seconds="[^"]+"', 'data-refresh-seconds="0"', page, count=1)
+        steps = r"""
+ const content=document.querySelector('[data-review]'),fixtureFetch=window.fetch;
+ const pendingIndex=Promise.withResolvers();
+ let indexRequested=false;
+ window.fetch=async(url,options={})=>{
+  if(options.method==='POST'){
+   shown='stale';
+   return Response.json({answer:'Use the wide layout.',words_saved:true,state:'Done',detail_closed:true,
+    version:snapshots.fresh.version});
+  }
+  const query=new URL(url,location.href).searchParams;
+  if(query.has('body')) return new Response(snapshots.card.bodies[query.get('body')],
+   {headers:{'X-Review-Version':snapshots.card.version}});
+  if(query.has('index') && shown==='stale'){
+   indexRequested=true;return pendingIndex.promise;
+  }
+  return fixtureFetch(url,options);
+ };
+ row(1).querySelector('.list-toggle').click();
+ const form=await readyReviewCard(row(1));
+ const updated=JSON.parse(snapshots.card.index).index.r[0][8];
+ check(row(1).dataset.updated===updated,'The open card has the later question revision.');
+ check(content.dataset.version===snapshots.initial.version,'The index still shows the initial snapshot.');
+ form.elements.feedback.value='Use the wide layout.';
+ form.requestSubmit(form.querySelector('[value="answer"]'));
+ await until(()=>indexRequested && !row(1),'the refresh after the question leaves');
+ pendingIndex.resolve(new Response(snapshots.stale.index));
+ await until(()=>content.dataset.version===snapshots.stale.version,'the delayed index');
+ check(!row(1),'The delayed index must keep the answered question out.');
+ refresh();
+ await until(()=>content.dataset.version===snapshots.fresh.version,'the index that confirms the answer');
+ check(!row(1),'The confirmed index keeps the answered question out.');
+"""
+        self.assertEqual(self.firefox_probe_results(snapshot_probe_page(
+            page, {'initial': initial, 'stale': stale, 'card': card, 'fresh': fresh}, steps)), [[]])
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_browser_loads_the_new_card_before_or_after_the_index(self) -> None:

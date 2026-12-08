@@ -24,6 +24,7 @@
     "max_runs.natedev.hana": 51
   },
   "build_folders": {
+    "removal.mode": 120,
     "roots.gate.mac-linux": 105
   },
   "build_targets": {

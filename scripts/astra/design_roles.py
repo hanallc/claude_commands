@@ -45,7 +45,7 @@ from scripts.production import staff
 ROOT = Path(__file__).resolve().parents[2]
 Role = Literal['designer', 'reviewer']
 DESIGNER_SANDBOX = 'danger-full-access'
-PRIVATE_DESIGN_ROOT_ENV = 'HELD_DESIGN_TEST_ROOT'
+PRIVATE_DESIGN_ROOT_ENV = 'HELD_DESIGN_FIXTURE_STATE_ROOT'
 PRIVATE_START_CLAIM = 'private-pane-start'
 DESIGN_GENERATION_ENV = 'DESIGN_BINDING_GENERATION'
 
@@ -914,13 +914,18 @@ def _pane_recovery_idle(lifecycle: HeldWorker, claim: staff.DesignWorkerClaim) -
         raise RoleRefused('role is busy; finish its turn first')
 
 
+def designer_instructions() -> str:
+    """Read the guide shared by held roles and fresh jobs."""
+    return (ROOT / 'config/design_roles/designer.md').read_text(encoding='utf-8')
+
+
 def _prompt(design: HeldDesign, role: Role, text: str) -> tuple[Path, Path]:
     directory = design_directory(design.placement.design_id)
     token = f'{datetime.now(UTC):%Y%m%dT%H%M%S%fZ}-{uuid4()}'
     reply = directory / 'replies' / f'{role}-{token}.md'
     prompt = directory / 'prompts' / f'{role}-{token}.md'
     if role == 'designer':
-        instructions = (ROOT / 'config/design_roles/designer.md').read_text(encoding='utf-8')
+        instructions = designer_instructions()
         instructions += '\nUse apply_patch for all repository edits. Edit only the bound output paths.\n'
     else:
         review_prompt = cast(Callable[[Path, str], str],

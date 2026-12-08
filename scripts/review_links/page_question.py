@@ -85,7 +85,7 @@ def ask(store: QuestionStore, target: change_page.QuestionDeliveryTarget,
 def open_question_html(question: question_record.Question, *, asked_time_html: str = "", failed: bool = False) -> str:
     waiting = "" if failed else " — waiting for an answer"
     return (f'<section class="page-question" data-question="{html.escape(question.question_id, quote=True)}">'
-            + f'<h3>Question {html.escape(question.question_id)}{waiting}</h3>'
+            + f'<h3>Question{waiting}</h3>'
             + asked_time_html + f'<p>{html.escape(question.words)}</p>'
             + change_page.question_failure_html(failed) + '</section>')
 
@@ -93,7 +93,7 @@ def open_question_html(question: question_record.Question, *, asked_time_html: s
 def answered_question_html(question: question_record.Question, answer: question_record.Answer, *,
                            asked_time_html: str = "", answer_time_html: str = "", answer_mark_html: str = "") -> str:
     return (f'<section class="page-question" data-question="{html.escape(question.question_id, quote=True)}">'
-            + f'<h3>Question {html.escape(question.question_id)}</h3>'
+            + '<h3>Question</h3>'
             + asked_time_html + f'<p>{html.escape(question.words)}</p>'
             + '<h3>Answer' + answer_mark_html + '</h3>'
             + answer_time_html + f'<p>{html.escape(answer.text)}</p></section>')

@@ -57,6 +57,16 @@ class NextMovesTests(unittest.TestCase):
         self.assertEqual(next_moves.decode_next_moves(document), (legacy,))
         self.assertEqual(legacy.fallback_targets, ())
 
+    def test_recovery_uses_the_first_scheduled_move_in_the_saved_family(self) -> None:
+        claude = next_moves.ClaudeGroupMove("unit", "units", 0, 0, "claude2", NOW)
+        codex = next_moves.WorkersMove("codex", 0, next_moves.CodexWorkersTarget("codex2"), NOW)
+        switch = next_moves.WorkersMove("switch", 0, next_moves.WorkersToClaude(), NOW)
+        queue = next_moves.decode_next_moves(next_moves.encode_next_moves((claude, switch, codex)))
+        self.assertTrue(next_moves.has_same_family_move(queue, "units", "claude"))
+        self.assertFalse(next_moves.has_same_family_move(queue, "workers", "claude"))
+        self.assertFalse(next_moves.has_same_family_move(queue, "workers", "codex"))
+        self.assertTrue(next_moves.has_same_family_move((claude, codex, switch), "workers", "codex"))
+
     def test_legacy_log_defaults_to_all_models_and_fable_round_trips(self) -> None:
         legacy = {"id": "old", "group": "units", "at_percent": 7, "to": "claude2", "added_at": NOW.isoformat()}
         old, = next_moves.decode_next_moves(json.dumps([legacy]))
