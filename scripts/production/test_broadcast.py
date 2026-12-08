@@ -136,7 +136,8 @@ class BroadcastTests(unittest.TestCase):
             + "names.load_names = lambda: fixture_names()\n"
             + "broadcast.SEND = Path(os.environ.get('BROADCAST_SEND') or os.environ['SAFE_PEER_SEND'])\n"
             + "roster.machine_name = lambda: 'mac'\n"
-            + "roster.roster = lambda environment, scope, **kwargs: roster.RosterSnapshot.decode(os.environ['SSH_SNAPSHOT']).result\n"
+            + "if 'STAFF_FILE' not in os.environ: broadcast.staff.initial_snapshot = lambda: broadcast.staff.StaffSnapshot(())\n"
+            + "roster.roster = lambda environment, scope, **kwargs: roster.RosterSnapshot.decode(os.environ.get('SSH_DELIVERY_SNAPSHOT', os.environ['SSH_SNAPSHOT'])).result\n"
             + "raise SystemExit(broadcast.main(arguments[index + 1:]))\n",
             encoding="utf-8",
         )
@@ -425,7 +426,8 @@ class BroadcastTests(unittest.TestCase):
                     *flags, "--all", "Review update.", here=False, KEPT_FOR=kept, RELAY_UNCONFIRMED=unconfirmed,
                 )
                 self.assertEqual((result, errors), (expected_exit, ""), output)
-                self.assertRegex(output.splitlines()[-2], rf"^{sent_count} sent in \d+ s$")
+                kept_summary = "" if flags else ", 2 kept for later delivery"
+                self.assertRegex(output.splitlines()[-2], rf"^{sent_count} sent{kept_summary} in \d+ s$")
                 if not flags:
                     self.assertRegex(output, r"\[session:id-hana\] - kept: in a review")
                     self.assertIn("mac: session:mac-claude - kept: in a review", output)
@@ -1411,6 +1413,37 @@ class BroadcastTests(unittest.TestCase):
         self.assertCountEqual([command[1] for command in self.sends()], ["session:id-trunk", "session:recovered"])
         self.assertEqual([command[1] for command in self.peer_sends()], ["session:peer-fps"])
         self.assertEqual(sum("roster.py" in call[-1] for call in self.ssh_calls()), 2)
+
+    def test_production_keeps_local_delivery_when_only_the_peer_cannot_read_staff(self) -> None:
+        self.peer_rows = [replace(self.rows[2], machine="mac", name="fps", director=roster.DirectsUnit("fps"),
+                                  session=roster.ClaudeSession("peer-fps"),
+                                  reach=roster.Messageable("session:peer-fps"))]
+        unreadable = roster.RosterSnapshot(roster.Roster([], ["staff membership: natedev not reached"])).encode()
+
+        result, output, errors = self.run_main(
+            "--production", "hana", "--units", "rule", here=False, SSH_DELIVERY_SNAPSHOT=unreadable,
+            KEPT_FOR="session:id-trunk")
+
+        self.assertEqual(result, 1, output + errors)
+        self.assertEqual([command[1] for command in self.sends()], ["session:id-trunk"])
+        self.assertEqual(self.peer_sends(), [])
+        self.assertIn("mac: show · fps · unit director [session:peer-fps] - NOT sent: staff membership", output)
+        self.assertIn("0 sent, 1 kept for later delivery", output)
+
+    def test_production_uses_staff_to_name_units_missing_from_the_peer_roster(self) -> None:
+        owner = staff.StaffRow(staff.StaffId("runner"), "showrunner", "hana", staff.StaffRoot(),
+                               current_session=staff.StaffId("id-hana"))
+        unit = staff.StaffRow(staff.StaffId("unit"), "unit", "fps", staff.ReportsTo(owner.id),
+                              current_session=staff.StaffId("peer-fps"),
+                              ownership=staff.RecordedOwnership(1, "claude", "mac"))
+        self.peer_problems = ["staff membership: natedev not reached"]
+        with patch.object(staff, "initial_snapshot", return_value=staff.StaffSnapshot((owner, unit))):
+            result, output, errors = self.run_main("--production", "hana", "--units", "rule", here=False)
+        self.assertEqual(result, 1, output + errors)
+        self.assertEqual([command[1] for command in self.sends()], ["session:id-trunk"])
+        self.assertEqual(self.peer_sends(), [])
+        self.assertIn("mac: fps [session:", output)
+        self.assertIn(" - NOT sent: staff membership: natedev not reached", output)
 
     def test_production_sends_nothing_when_a_record_stays_unreadable(self) -> None:
         problem = roster.UnreadableSessionRecordProblem("Claude session records: cannot read /peer/2.json")
