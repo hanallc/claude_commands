@@ -229,8 +229,12 @@ The alert names the failed regions and tells bob to run the CPU gate image step.
 `cpu_gate_image_check_interval_s` sets the check interval to 300 seconds.
 `cpu_gate_image_alert_repeat_s` sets the repeat interval to 900 seconds while any region fails.
 When every region passes again, bob gets one plain recovery message.
-The AWS target state file `cpu-gate-image-alert.json` records the last check and alert times.
-To silence messages, add alert 68 to `off` in `alerts.conf`.
+The AWS target state file `cpu-gate-image-alert.json` records the last check, last alert, and first failure times.
+The AWS section of the Alerts page shows alert 68, `CPU gate images unavailable`.
+The row shows the configured intervals and turns red while a region fails.
+Open the row to see the failed regions, their reasons, and the date and time of the first failure.
+Use the row's switch to silence messages. The row still shows the current state.
+The row returns to green when all regions pass.
 
 Run `scripts/lib/py scripts/aws_target/aws_target.py cpu-gate-image-preview` to print the current result.
 The preview sends no message and saves no alert state.

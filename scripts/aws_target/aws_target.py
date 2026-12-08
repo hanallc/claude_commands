@@ -30,7 +30,7 @@ from time import monotonic
 from typing import cast, final
 from uuid import uuid4
 
-from scripts.alerts import switch
+from scripts.alerts import active, switch
 from scripts.aws_target import key_refusal, ledger, machines, measurement, price_days, quota_requests, run_cost
 from scripts.aws_target.aws_cli import KEY_REFUSED_CODES, aws_error_code
 from scripts.aws_target.aws_cli import AwsCli as AwsCli, AwsExecutor as AwsExecutor, AwsUnavailable as AwsUnavailable, execute_command as execute_command
@@ -59,12 +59,13 @@ SNAPSHOT_ERROR_PATTERNS = (
 SNAPSHOT_DUMP_LINE = re.compile(
     r'(?i)^(?:(?:request|response|headers?)\b|'
     + r'(?:[a-z0-9]+(?:-[a-z0-9]+)+|authorization|host|date|connection|cookie)\s*:|[{\[<])')
-# The Billed hours gap and Snapshot failed rows on the Alerts page (scripts/alerts/registry.py).
+# The alert numbers match scripts/alerts/registry.py.
 HOURS_GAP_ALERT = 24
 SNAPSHOT_FAILED_ALERT = 27
 CPU_GATE_IMAGE_ALERT = 68
 BOB_RECIPIENT = 'staff:a898cb38-dbac-4751-b72b-d0b14ab9c38d'
 CPU_GATE_IMAGE_ALERT_STATE = 'cpu-gate-image-alert.json'
+CPU_GATE_IMAGE_ACTION = 'Run the CPU gate image step.'
 PRICE_READ_ACTION_KEY = 'aws-price-read'
 
 
@@ -442,7 +443,7 @@ def cpu_gate_image_check(configuration: conf.ConfigRead, *,
 def cpu_gate_image_alert_text(failures: dict[str, str]) -> str:
     return '\n'.join(('RED ALERT: CPU gate images are unavailable.',
                       *(f'{region}: {reason}' for region, reason in failures.items()),
-                      'Gate boxes download their tools at each start. Run the CPU gate image step.'))
+                      f'Gate boxes download their tools at each start. {CPU_GATE_IMAGE_ACTION}'))
 
 
 def read_cpu_gate_image_alert_state(path: Path) -> dict[str, int]:
@@ -472,29 +473,42 @@ def cpu_gate_image_alert_tick(settings_path: Path, directory: Path, *, execute: 
         if not cpu_gate_image_check_due(configuration, state, now):
             return
         state['last_check'] = now
-        write_text_atomic(path, json.dumps(state) + '\n')
+        saved_state = json.dumps(state) + '\n'
+        write_text_atomic(path, saved_state)
         count, failures = cpu_gate_image_check(configuration, execute=execute)
-        if not switch.allowed(CPU_GATE_IMAGE_ALERT):
-            return
         last_send = state.get('last_send')
         if failures:
+            since = state.setdefault('fault_since', now)
             repeat = configuration.whole('cpu_gate_image_alert_repeat_s')
-            if last_send is not None and 0 <= now - last_send < repeat:
-                return
+            send_due = last_send is None or not 0 <= now - last_send < repeat
             message = cpu_gate_image_alert_text(failures)
-        elif last_send is not None:
+        else:
+            since = None
+            _ = state.pop('fault_since', None)
+            send_due = last_send is not None
             message = f'CPU gate images are in all {count} gate regions again.'
-        else:
-            return
-        if not send_bob('AWS CPU gate image check', message, configuration.number('snapshot_notification_timeout_s'),
+        if send_due and switch.allowed(CPU_GATE_IMAGE_ALERT):
+            if send_bob('AWS CPU gate image check', message, configuration.number('snapshot_notification_timeout_s'),
                         urgent=bool(failures)):
-            print('aws_target: CPU gate image notice remains pending', file=sys.stderr)
-            return
-        if failures:
-            state['last_send'] = int(clock())
-        else:
-            del state['last_send']
-        write_text_atomic(path, json.dumps(state) + '\n')
+                if failures:
+                    state['last_send'] = int(clock())
+                else:
+                    del state['last_send']
+            else:
+                print('aws_target: CPU gate image notice remains pending', file=sys.stderr)
+        updated_state = json.dumps(state) + '\n'
+        if updated_state != saved_state:
+            write_text_atomic(path, updated_state)
+        try:
+            if since is None:
+                active.clear(CPU_GATE_IMAGE_ALERT)
+            else:
+                active.record(CPU_GATE_IMAGE_ALERT, active.ActiveAlert(
+                    happened='\n'.join(f'{region}: {reason}' for region, reason in failures.items()),
+                    since=since, action=CPU_GATE_IMAGE_ACTION, notice=message,
+                    sent_to='bob' if 'last_send' in state else '—', clears='All gate regions have current images.'))
+        except OSError as error:
+            print(f'aws_target: could not update the Alerts page state ({type(error).__name__})', file=sys.stderr)
 
 
 def hours_gap_notices(settings_path: Path, directory: Path, *, clock: Callable[[], float] = time.time) -> int:

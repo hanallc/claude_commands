@@ -17,7 +17,7 @@ from typing import cast, override
 import unittest
 from unittest import mock
 
-from scripts.alerts import switch
+from scripts.alerts import active, switch
 from scripts.aws_target import aws_target, aws_trial, deploy, ledger, plan_identity, price_days, run_cost, spot_table
 from scripts.aws_target.aws_cli import AwsUnavailable, aws_error_code
 from scripts.aws_target.test_machines import machine_entries
@@ -312,6 +312,8 @@ class CpuGateImageAlertTests(AwsSettingsFixture):
         self.reads = []
         self.images = {'us-east-2': 'available', 'eu-west-1': 'pending'}
         self.notices = []
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
+            'XDG_STATE_HOME': str(self.root / 'xdg-state')})))
         self.configure_gate('regions=us-east-2 eu-west-1\npackages=git jq')
         self.configure('cpu_gate_image_check_interval_s=10\ncpu_gate_image_alert_repeat_s=30')
         revision = 'fixture-revision'
@@ -355,6 +357,11 @@ class CpuGateImageAlertTests(AwsSettingsFixture):
         notice = ('AWS CPU gate image check', message, 120, True)
         self.assertCountEqual(self.reads, self.images)
         self.assertEqual(self.notices, [notice])
+        number = aws_target.CPU_GATE_IMAGE_ALERT
+        self.assertEqual(active.active()[number], active.ActiveAlert(
+            happened='eu-west-1: no available image for the live package list', since=self.now,
+            action='Run the CPU gate image step.', notice=message, sent_to='bob',
+            clears='All gate regions have current images.'))
         self.tick(9)
         self.assertEqual(len(self.reads), 2)
         self.tick(1)
@@ -362,12 +369,14 @@ class CpuGateImageAlertTests(AwsSettingsFixture):
         self.assertEqual(self.notices, [notice])
         self.tick(20)
         self.assertEqual(self.notices, [notice, notice])
+        self.assertEqual(active.active()[number].since, self.now - 30)
 
     def test_recovery_sends_one_plain_message(self) -> None:
         self.tick()
         self.notices.clear()
         self.images['eu-west-1'] = 'available'
         self.tick(10)
+        self.assertEqual(active.active(), {})
         self.tick(10)
         self.assertEqual(self.notices, [('AWS CPU gate image check',
             'CPU gate images are in all 2 gate regions again.', 120, False)])
@@ -381,11 +390,17 @@ class CpuGateImageAlertTests(AwsSettingsFixture):
         self.assertIn('eu-west-1: read failed (An error occurred (UnauthorizedOperation)', message)
         self.assertNotIn('ami-deadbeef', message)
         self.assertNotIn('123456789012', message)
+        self.assertEqual(active.active()[aws_target.CPU_GATE_IMAGE_ALERT].notice, message)
 
     def test_switch_off_silences_the_alert(self) -> None:
         _ = (self.root / 'alerts.conf').write_text(f'off={aws_target.CPU_GATE_IMAGE_ALERT}\n')
         self.tick()
         self.assertCountEqual(self.reads, self.images)
+        self.assertEqual(self.notices, [])
+        self.assertEqual(active.active()[aws_target.CPU_GATE_IMAGE_ALERT].sent_to, '—')
+        self.images['eu-west-1'] = 'available'
+        self.tick(10)
+        self.assertEqual(active.active(), {})
         self.assertEqual(self.notices, [])
 
     def test_controller_tick_starts_the_check_when_due(self) -> None:
