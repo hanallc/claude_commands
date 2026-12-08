@@ -21,6 +21,7 @@ from scripts.production.staff_test_support import fixture_member
 from scripts.review_links import change_page, console, list_page, review_actions, review_items, review_page, test_review_page
 from scripts.review_links import question_record
 from scripts.review_links.browser_test_support import firefox_until_complete
+from scripts.review_links.page_frame import STUDIO_PAGE_PATH
 
 
 CHIP_PROBE_SCRIPT = r"""
@@ -450,11 +451,23 @@ class ReviewRepairsTests(unittest.TestCase):
         self.assertEqual(len(results),1,'The Review probe must post one result.')
         return results[0]
 
+    def assert_investigation_on_studio(self, report: investigation.Investigation) -> None:
+        snapshot = review_page.build_snapshot(self.case.root)
+        key = review_items.investigation_record_key(report)
+        self.assertNotIn(key, {entry['key'] for entry in snapshot.entries})
+        with self.assertRaises(review_page.OpenStudioReport) as redirect:
+            _ = snapshot.linked_card(self.case.root, key)
+        place = urlsplit(redirect.exception.url)
+        self.assertEqual(place.path, STUDIO_PAGE_PATH)
+        self.assertEqual(parse_qs(place.query), {'report': [key]})
+        self.assertIn(report.title.encode(), snapshot.studio_report(self.case.root, key))
+
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_owner_chips_count_reset_restore_and_refresh(self) -> None:
         _ = self.case.question('Which layout should we use?')
         _ = self.case.question('Which color should we use?')
-        waiting = self.case.investigation(False)
+        self.assert_investigation_on_studio(self.case.investigation(False))
+        waiting = self.case.investigation(False, kind=investigation.InvestigationKind.BUG)
         setup = """<script>
 const nativeFetch=fetch;
 window.fetch=(url,options)=>{
@@ -488,7 +501,7 @@ window.fetch=(url,options)=>{
   ownerChip(PAGE_OWNER)?.click();
   check(pressed(PAGE_OWNER) && count('')==='1' && address().get('owner')===PAGE_OWNER,
    'An Owner chip sets the address and leaves the All count unchanged.');
-  await navigate({owner:UNIT_OWNER,type:'investigation',show:'open'});
+  await navigate({owner:UNIT_OWNER,type:'investigations',show:'open'});
   check(pressed(UNIT_OWNER) && address().get('owner')===UNIT_OWNER,'The address restores the Owner chip.');
   check(pressed(UNIT_OWNER) && !ownerChip(UNIT_OWNER)?.hidden && count(UNIT_OWNER)==='0' && count('')==='0',
    'The selected owner stays visible with zero in another Show.');
@@ -512,14 +525,15 @@ window.fetch=(url,options)=>{
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_legacy_source_owner_does_not_limit_owner_chip_counts(self) -> None:
-        first = self.case.legacy_investigation()
+        self.assert_investigation_on_studio(self.case.legacy_investigation())
+        first = self.case.legacy_investigation(kind=investigation.InvestigationKind.BUG)
         owner = fixture_member('showrunner', name='second-owner')
         second = investigation.file(
             owner.id, 'Why did the second gate stop?', 'Read the log.',
-            waiting_why='The owner must complete the investigation.')
+            waiting_why='The owner must check the bug.', kind=investigation.InvestigationKind.BUG)
         with patch.object(the_list, 'file_exchanges', side_effect=OSError('The List save failed.')):
             _ = investigation.answer(second.owner, second.id, 'The repair is ready.')
-        _ = self.case.investigation(False)
+        _ = self.case.investigation(False, kind=investigation.InvestigationKind.BUG)
         probe = r'''
 (()=>{
  const failures=[],check=(ok,label)=>{if(!ok) failures.push(label);};
@@ -541,7 +555,8 @@ window.fetch=(url,options)=>{
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_refresh_keeps_the_selected_owner_and_focus_without_matches(self) -> None:
         without_owner = test_review_page.browser_markup(self.case.root)
-        ready = self.case.legacy_investigation()
+        self.assert_investigation_on_studio(self.case.legacy_investigation())
+        ready = self.case.legacy_investigation(kind=investigation.InvestigationKind.BUG)
         before = test_review_page.browser_markup(self.case.root)
         key = f'investigation/{ready.owner}/{ready.id}'
         until = datetime.now(user_zone()) + timedelta(days=1)
@@ -572,7 +587,7 @@ window.fetch=(url,options)=>options?.method==='POST' ? nativeFetch(url,options) 
  check(document.activeElement===replacement,'Refresh keeps focus on the selected Owner.');
  await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
 })();'''
-        place = '/#'+urlencode({'owner':ready.owner, 'show':'open', 'type':'investigation'})
+        place = '/#'+urlencode({'owner':ready.owner, 'show':'open', 'type':'investigations'})
         for reason, fresh in (('owner absent', without_owner), ('last row deferred', with_hidden_owner)):
             with self.subTest(reason=reason):
                 script = setup.replace('FRESH', json.dumps(fresh).replace('</', '<\\/'))
@@ -582,12 +597,13 @@ window.fetch=(url,options)=>options?.method==='POST' ? nativeFetch(url,options) 
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_refresh_focuses_selected_owner_when_another_chip_disappears(self) -> None:
-        selected = self.case.legacy_investigation()
+        self.assert_investigation_on_studio(self.case.legacy_investigation())
+        selected = self.case.legacy_investigation(kind=investigation.InvestigationKind.BUG)
         fresh = test_review_page.browser_markup(self.case.root)
         other = fixture_member('showrunner', name='second-owner')
         _ = investigation.file(
             other.id, 'Why did the second gate stop?', 'Read the log.',
-            waiting_why='The owner must complete the investigation.')
+            waiting_why='The owner must check the bug.', kind=investigation.InvestigationKind.BUG)
         setup = r"""<script>
 const nativeFetch=fetch;
 window.fetch=(url,options)=>options?.method==='POST' ? nativeFetch(url,options) :
@@ -611,14 +627,15 @@ window.fetch=(url,options)=>options?.method==='POST' ? nativeFetch(url,options) 
   'Expected focus on the pressed Owner chip, got '+(document.activeElement.id || document.activeElement.tagName)+'.');
  await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
 })();'''.replace('SELECTED', json.dumps(str(selected.owner))).replace('OTHER', json.dumps(str(other.id)))
-        place = '/#'+urlencode({'owner':selected.owner, 'show':'open', 'type':'investigation'})
+        place = '/#'+urlencode({'owner':selected.owner, 'show':'open', 'type':'investigations'})
         self.assertEqual(self.browser(markup, probe, place), [])
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_index_refresh_and_owner_constraints(self) -> None:
         questions = [self.case.question(title) for title in ('Which layout should the page use?', 'How wide is the card?')]
-        ready = self.case.legacy_investigation()
-        _ = self.case.investigation(False)
+        self.assert_investigation_on_studio(self.case.legacy_investigation())
+        ready = self.case.legacy_investigation(kind=investigation.InvestigationKind.BUG)
+        _ = self.case.investigation(False, kind=investigation.InvestigationKind.BUG)
         setup = '''<script>const nativeFetch=fetch;window.setInterval=()=>0;
 window.fetch=(url,options={})=>nativeFetch(options.method==='POST'?'/action':'/fresh'+new URL(url,location.href).search,options);
 </script>'''
@@ -687,7 +704,7 @@ window.fetch=(url,options={})=>nativeFetch(options.method==='POST'?'/action':'/f
    visibleOwners()[1].dataset.ownerName==='page-owner' &&
    !new URLSearchParams(location.hash.slice(1)).get('owner'),
    'F007: an owner without the selected type resets to All and hides its chip');
-  await show('open');type('investigation');chooseOwner(UNIT_OWNER);search('no matching title');
+  await show('open');await type('investigations');chooseOwner(UNIT_OWNER);search('no matching title');
   const owner=ownerChip(UNIT_OWNER);
   owner.focus();
   await refresh();
@@ -708,9 +725,15 @@ window.fetch=(url,options={})=>nativeFetch(options.method==='POST'?'/action':'/f
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_showrunner_check_stays_out_of_open_after_refresh_and_returns_only_for_a_problem(self) -> None:
         decisions = self.case.decisions()
+        snapshot = review_page.build_snapshot(self.case.root)
+        for key in decisions:
+            destination = STUDIO_PAGE_PATH + '?' + urlencode({'report': key})
+            self.case.assert_studio_report(snapshot, key, destination)
+            self.assertIn(snapshot.records[key].title.encode(), snapshot.studio_report(self.case.root, key))
         question = self.case.question()
-        ready = self.case.legacy_investigation()
-        completed = self.case.legacy_investigation()
+        self.assert_investigation_on_studio(self.case.legacy_investigation())
+        ready = self.case.legacy_investigation(kind=investigation.InvestigationKind.BUG)
+        completed = self.case.legacy_investigation(kind=investigation.InvestigationKind.BUG)
         markup = review_page.render(self.case.root).decode()
         setup = '''<script>const nativeFetch=fetch;window.setInterval=()=>0;
 let allowReviewRefresh=Promise.resolve();
@@ -776,7 +799,6 @@ window.fetch=async(url,options={})=>{
    const openBeforeAsk=count('open');
    await save(asking,'question');
    check(count('open')===openBeforeAsk-1,'F021: Ask question reduces the Open count for '+key);
-   if(STAYS_OPEN.includes(key)) asked().querySelector('.list-toggle').click();
    check(!asked() || asked().hidden,'F021: Ask question leaves Open for '+key);
    for(let pass=0;pass<2;pass++){
     await refresh();check(!asked() || asked().hidden,'F021: the sent request stays out of Open after refresh for '+key);
@@ -856,20 +878,23 @@ window.fetch=async(url,options={})=>{
    check(open===openBeforeRead-1 && all===allBeforeRead-1,
     'F010: refresh keeps completed work out of the counts.');
   }
+  for(const key of STUDIO_KEYS){
+   check(!document.querySelector('[data-key="'+key+'"]'),'Review excludes the Studio report '+key);
+  }
   const keys=QUESTION_KEYS;
   for(const key of keys) await ask(key);
-  location.hash=new URLSearchParams({owner:UNIT_OWNER,show:'open',type:'investigation'});
+  location.hash=new URLSearchParams({owner:UNIT_OWNER,show:'open',type:'investigations'});
   await new Promise(resolve=>addEventListener('hashchange',resolve,{once:true}));
-  const investigation=()=>document.querySelector('[data-key="'+keys.at(-1)+'"]');
+  const bug=()=>document.querySelector('[data-key="'+keys.at(-1)+'"]');
   const selectedOwner=()=>pressedChip('owner');
-  check(selectedOwner()===ownerChip(UNIT_OWNER),'The investigation owner starts selected.');
-  investigation().querySelector('.list-toggle').click();
-  await readyReviewCard(investigation());
-  const latest=()=>recordDetails(investigation())?.textContent.includes('The owner checked the next case.');
+  check(selectedOwner()===ownerChip(UNIT_OWNER),'The Bug owner starts selected.');
+  bug().querySelector('.list-toggle').click();
+  await readyReviewCard(bug());
+  const latest=()=>recordDetails(bug())?.textContent.includes('The owner checked the next case.');
   const deadline=performance.now()+8000;
   while(!latest() && performance.now()<deadline) await new Promise(resolve=>requestAnimationFrame(resolve));
   check(latest(),'The row shows the current answer before marking it read.');
-  await save(await readyReviewCard(investigation()),'read');
+  await save(await readyReviewCard(bug()),'read');
   await refresh();
   check(selectedOwner().dataset.filterValue===ownerValue(UNIT_OWNER) && selectedOwner().textContent===UNIT_NAME+' 0' &&
     ownerChip('').textContent==='All 0' && counts()[0]===0,
@@ -878,13 +903,13 @@ window.fetch=async(url,options={})=>{
   await show('all');
   check(ownerChip('').textContent==='All 0' && counts().every(count=>count===0) &&
     !document.querySelector('[data-list-item]:not([hidden])'),
-   'All excludes the completed investigation from the rows and counts.');
+   'All excludes the completed Bug from the rows and counts.');
  }catch(error){failures.push(String(error));}
  await nativeFetch('/results',{method:'POST',body:JSON.stringify(failures)});
 })();'''
-        probe = probe.replace('QUESTION_KEYS',json.dumps([question,*decisions,f'investigation/{ready.owner}/{ready.id}']))
-        probe = probe.replace('COMPLETED_KEY', json.dumps(f'investigation/{completed.owner}/{completed.id}'))
-        probe = probe.replace('STAYS_OPEN', json.dumps([decisions[0]]))
+        probe = probe.replace('QUESTION_KEYS', json.dumps([question, review_items.investigation_record_key(ready)]))
+        probe = probe.replace('COMPLETED_KEY', json.dumps(review_items.investigation_record_key(completed)))
+        probe = probe.replace('STUDIO_KEYS', json.dumps(decisions))
         probe = probe.replace('UNIT_OWNER', json.dumps(str(ready.owner))).replace(
             'UNIT_NAME', json.dumps(review_items.name(ready.owner, staff.snapshot())))
         self.assertEqual(self.browser(markup,probe),[])
@@ -892,13 +917,18 @@ window.fetch=async(url,options={})=>{
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_legacy_list_count_links_keep_the_review_owner(self) -> None:
         question_key = self.case.question()
-        ready = self.case.legacy_investigation()
-        _ = self.case.investigation(False)
-        read = self.case.legacy_investigation()
+        self.assert_investigation_on_studio(self.case.legacy_investigation())
+        ready = self.case.legacy_investigation(kind=investigation.InvestigationKind.BUG)
+        _ = self.case.investigation(False, kind=investigation.InvestigationKind.BUG)
+        report = self.case.legacy_investigation()
+        read_report = investigation.mark_read(report.owner, report.id)
+        self.assert_investigation_on_studio(read_report)
+        read = self.case.legacy_investigation(kind=investigation.InvestigationKind.BUG)
         _ = investigation.mark_read(read.owner, read.id)
         members = staff.snapshot()
         owner = next(row for row in members.rows if row.name == 'page-owner')
-        _ = investigation.file(owner.id, 'Another owner', 'Read its log.', waiting_why='The owner must complete the investigation.')
+        _ = investigation.file(owner.id, 'Another owner', 'Read its log.',
+                               waiting_why='The owner must check the bug.', kind=investigation.InvestigationKind.BUG)
         markup = console.render(console.read_pages(),console.read_rebuilds()).decode()
         probe = r'''
 (async()=>{
@@ -949,7 +979,7 @@ window.fetch=async(url,options={})=>{
    check(visible.length===entry.count && visible.every(row=>row.dataset.type===entry.type),'F012: legacy records '+entry.url);
    if(entry.owner) check(pressedChip('owner',page).dataset.filterValue===ownerValue(entry.owner) &&
     visible.every(row=>row.dataset.sourceOwner===entry.owner),'F012: the legacy link keeps its owner.');
-   if(entry.type==='investigation') check(showCount('Done',page)==='0' && !page.querySelector('[data-state="Done"]'),
+   if(entry.type==='bug') check(showCount('Done',page)==='0' && !page.querySelector('[data-state="Done"]'),
     'F012: the legacy link shows only active states.');
    if(entry.item){
     const item=page.querySelector('[data-list-item][data-key="'+entry.item+'"]');
@@ -968,13 +998,13 @@ window.fetch=async(url,options={})=>{
                  {'url':'/console/changes.html?type=questions#'+urlencode({'showrunner':'page-owner','row':question_key}),
                   'show':'open','count':1,'type':'question','item':question_key}]
         cases.extend({'url':'/console/investigations.html#'+urlencode({'owner':ready.owner,'show':old}),
-                      'show':new,'count':count,'type':'investigation','item':'','owner':str(ready.owner)}
+                      'show':new,'count':count,'type':'bug','item':'','owner':str(ready.owner)}
                      for old,new,count in (('not-read','open',1),('answer ready','open',1),
                                            ('open','open',1),('read','open',1),('all','all',2)))
         cases.extend(({'url':'/console/investigations.html#'+urlencode({'owner':owner.id,'show':'all'}),
-                       'show':'all','count':1,'type':'investigation','item':'','owner':str(owner.id)},
+                       'show':'all','count':1,'type':'bug','item':'','owner':str(owner.id)},
                       {'url':'/console/investigations.html#'+urlencode({'owner':ready.owner}),
-                       'show':'open','count':1,'type':'investigation','item':'','owner':str(ready.owner)},
+                       'show':'open','count':1,'type':'bug','item':'','owner':str(ready.owner)},
                       {'url':'/console/changes.html?'+urlencode({'type':'changes','showrunner':'page-owner','row':'page-owner/C2'}),
                        'type':'change','item':'page-owner/C2'},
                       {'url':'/console/questions.html#'+urlencode({'showrunner':'page-owner','row':question_key}),

@@ -809,6 +809,16 @@ Disks uses the shared step tooltip fields.
 
 ### Review page
 
+Review omits investigations, proposals, and efficiencies from the table and badge.
+Their old Review card links open the Studio item.
+This rule includes investigations with an Enhancement or Task List item.
+Studio lists active reports without a List item above the List.
+Select a report title to read its native record.
+Use the actions on the Studio report page to respond.
+When New item saves a report from Review, Review shows a link to Studio.
+If New item reports a missing List row or attachment, its confirmation links to Studio when the receipt names Studio.
+The reply relay and List detail still read the native records.
+
 Select a Review row to show its detail and actions below the summary.
 A refresh updates the table and the open row at once; there is no **Show updates** step.
 Review and The List use the shared `record_table` function `preserveRecordRowTop` around each refresh, detail load, and save result.
@@ -819,8 +829,8 @@ The open row keeps edits made during a save, including the field selection.
 A save response from before the row closed cannot replace the reopened detail.
 The draft stays editable during the refresh and stays in the new detail.
 The next open shows the latest detail.
-A question or feedback on a change or a proposal keeps its row open, and the row shows its own saved result immediately.
-A Tell that completes a proposal keeps the completed result in its open row.
+A question or feedback on a change keeps its row open.
+The row shows the saved result immediately.
 Every other save fades the row out during the save and closes it.
 If the response has no detail, the page requests the detail immediately.
 A confirmed action that closes the item closes the row, even if the detail cannot refresh.

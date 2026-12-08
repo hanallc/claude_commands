@@ -65,7 +65,7 @@ from scripts.for_you.action import ActionListItem, ActionStore, NoActionListItem
 from scripts.message import send_result, session_send
 from scripts.review_links.test_for_you import comparison_cache_details
 from scripts.review_links.test_page_question import question_outcome
-from scripts.review_links.browser_test_support import Chrome, Firefox, MarionetteFirefox, browser_stall_text, shared_chrome
+from scripts.review_links.browser_test_support import Chrome, Firefox, MarionetteFirefox, browser_stall_text, firefox_probe_results, shared_chrome
 from scripts.review_links.server_test_support import started_review_server
 from scripts.review_links.setting_controls_test_support import (
     MODEL_CONFIG_FIXTURE, copy_console_config_fixture, write_model_config_fixture,
@@ -8131,6 +8131,8 @@ addEventListener('DOMContentLoaded', async () => {
                     self.assertEqual(repeated, saved | {"version": repeated["version"]})
                     self.assertEqual(saved['reply_owner'], owner.id)
                     fields = {'id', 'key', 'version', 'reply_owner'}
+                    if kind in (new_item_dialog.SubmissionKind.INVESTIGATION, new_item_dialog.SubmissionKind.PROPOSAL):
+                        fields.add('studio_report')
                     if kind in (new_item_dialog.SubmissionKind.BUG, new_item_dialog.SubmissionKind.INVESTIGATION):
                         fields.update(('list_number', 'list_owner', 'list_producer', 'list_url'))
                         self.assertEqual((saved['list_owner'], saved['list_producer']), (owner.name, owner.name))
@@ -8271,7 +8273,151 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertEqual(review_items.source_path(rebuilt.records[key]).parent, native.resolve())
             with patch.object(cache, 'get', return_value=rebuilt):
                 card = self.request(review_page.PAGE_PATH+'?'+urlencode({'body': key}))
-            self.assertEqual(card.status, 200)
+            destination = studio_page.PAGE_PATH + '?' + urlencode({'report': key})
+            self.assertEqual((card.status, card.headers.get('location')), (303, destination))
+            self.assertEqual(cast(dict[str, str], json.loads(response.body))['studio_report'], destination)
+            case.assert_studio_report(cache.get(), key, destination)
+            case.assert_studio_report(rebuilt, key, destination)
+            report = self.request(destination)
+            self.assertEqual(report.status, 200)
+            self.assertIn(request.words.encode(), report.body)
+            self.assertIn(b'<title>Studio</title>', report.body)
+
+    def test_review_report_card_routes_open_studio(self) -> None:
+        case = self.review_fixture()
+        proposal, efficiency = case.decisions()
+        native = case.legacy_investigation()
+        investigation_key = review_items.investigation_record_key(native)
+        active = review_page.build_snapshot(case.root)
+        _ = investigation.mark_read(native.owner, native.id)
+        done = review_page.build_snapshot(case.root)
+        self.assertNotIn(investigation_key, done.records)
+        cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
+        self.addCleanup(cache.close)
+        with patch.object(self.server, 'review_cache', cache):
+            for snapshot in (active, done):
+                with patch.object(cache, 'get', return_value=snapshot):
+                    for key in (investigation_key, proposal, efficiency):
+                        with self.subTest(key=key, retained=key in snapshot.records):
+                            destination = studio_page.PAGE_PATH + '?' + urlencode({'report': key})
+                            for extra in ({}, {'from': 'studio-question'}, {'version': 'stale', 'index': '1'}):
+                                query = urlencode({'body': key, 'view': 'card', **extra})
+                                response = self.request(review_page.PAGE_PATH + '?' + query)
+                                expected = destination + '&view=linked-card' if 'from' in extra else destination
+                                self.assertEqual((response.status, response.headers.get('location')), (303, expected))
+                            report = self.request(destination)
+                            self.assertEqual(report.status, 200, report.body)
+                            self.assertIn(b'<title>Studio</title>', report.body)
+            legacy = self.request('/console/investigations.html?' + urlencode({'item': active.records[investigation_key].id}))
+            self.assertEqual((legacy.status, legacy.headers.get('location')),
+                             (303, studio_page.PAGE_PATH + '?' + urlencode({'report': investigation_key})))
+
+    def test_review_links_for_enhancements_and_tasks_open_studio(self) -> None:
+        case = self.review_fixture()
+        owner = case.fixture.unit.id
+        members = staff.snapshot()
+        for purpose, kind in ((investigation.InvestigationPurpose.ENHANCEMENT, the_list.ReportKind.ENHANCEMENT),
+                              (investigation.InvestigationPurpose.TASK, the_list.ReportKind.TASK)):
+            with self.subTest(kind=kind):
+                words = f'Read the {kind} report.'
+                with investigation.file_for_list(purpose):
+                    native = investigation.file(owner, f'Check the {kind}', words,
+                                                waiting_why='The owner checks the report.')
+                path, = (path for path in investigation.review_record_paths(owner) if path.stem == native.id)
+                filed = investigation.file_on_list(path, lambda current: the_list.file_investigation_report(
+                    current, kind, members, route=review_submissions.NoListFiling(),
+                    reservation=the_list.NextNumber.AVAILABLE, source='nate'))
+                destination = filed.list_destination
+                assert isinstance(destination, investigation.ListDestination)
+                key = review_items.investigation_record_key(native)
+                cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
+                self.addCleanup(cache.close)
+                snapshot = cache.get()
+                url = review_page.filed_item_target(destination, snapshot.item_targets).studio_url()
+                self.assertTrue(review_items.on_list(snapshot.records[key]))
+                row = the_list.load(destination.keeper, f'L{destination.number}')
+                self.assertEqual(row.report, the_list.ListReport(kind, key, words))
+                with patch.object(self.server, 'review_cache', cache):
+                    for query in ({'body': key}, {'body': key, 'view': 'card'},
+                                  {'body': key, 'view': 'card', 'index': '1'}):
+                        reply = self.request(review_page.PAGE_PATH + '?' + urlencode(query))
+                        self.assertEqual((reply.status, reply.headers.get('location')), (303, url))
+                    linked = self.request(review_page.card_url(key, studio_question=True))
+                    linked_url = studio_page.PAGE_PATH + '?' + urlencode({'report': key, 'view': 'linked-card'})
+                    self.assertEqual((linked.status, linked.headers.get('location')), (303, linked_url))
+                    self.assertIn(words.encode(), self.request(linked_url).body)
+                    studio_card = self.request(list_page.STUDIO_CARD_PATH + '?' + urlencode({'body': key}))
+                    self.assertEqual(studio_card.status, 200)
+                    self.assertIn(words.encode(), studio_card.body)
+                    self.assertIn(words.encode(), self.studio_detail(destination.keeper, row).body)
+                self.assertEqual(the_list.load(destination.keeper, row.id), row)
+
+    def test_studio_lists_new_reports_without_list_items(self) -> None:
+        case = self.review_fixture()
+        folder = case.fixture.temporary
+        proposals = folder / 'proposals'
+        proposals.mkdir()
+        producer_doc = folder / 'producer.md'
+        _ = producer_doc.write_text(f'# Producer\n- **Proposals:** {proposals}\n')
+        owner = fixture_member('producer', name='report-owner', doc=staff.LiveDoc(local_machine(), producer_doc))
+        ledger = folder / 'efficiency.md'
+        _ = ledger.write_text('- 2026-11-01 tests: Faster checks — proposed\n')
+        production = case.fixture.production
+        _ = production.write_text(production.read_text() + f'- **Efficiency ledger:** {ledger}\n')
+        cache = serve.ConsoleReviewSnapshotCache(case.root, start_worker=False)
+        self.addCleanup(cache.close)
+        proposal = case.submission_request(new_item_dialog.SubmissionKind.PROPOSAL, owner.id)
+        with (patch.object(self.server, 'root', case.root), patch.object(self.server, 'review_cache', cache),
+              patch.object(self.server, 'delivery_status', case.status), patch.object(change_page, 'send_to_staff')):
+            before = self.request(studio_page.PAGE_PATH)
+            self.assertEqual(before.status, 200)
+            self.assertNotIn(b'>Check the proposal record.</a>', before.body)
+            response = self.new_item_http(self.new_item_body(proposal), finished=True)
+            self.assertEqual(response.status, 200, response.body)
+            receipt = cast(dict[str, str], json.loads(response.body))
+            self.assertNotIn('list_number', receipt)
+            studio = self.request(studio_page.PAGE_PATH)
+            self.assertEqual(studio.status, 200)
+            self.assertNotEqual(studio.headers['etag'], before.headers['etag'])
+            self.assertIn(b'Reports without a List item', studio.body)
+            for destination in (receipt['studio_report'],
+                                studio_page.PAGE_PATH + '?' + urlencode({'report': f'efficiency/{ledger}/0'})):
+                link = f'href="{html.escape(destination, quote=True)}"'.encode()
+                self.assertIn(link, studio.body)
+                self.assertEqual(self.request(destination).status, 200)
+            self.assertNotIn(receipt['key'].encode(), cache.get().index_response())
+            self.assertEqual(the_list.records(owner.id), [])
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for Studio.")
+    def test_browser_studio_report_preserves_efficiency_actions(self) -> None:
+        case = self.review_fixture()
+        _, key = case.decisions()
+        cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
+        self.addCleanup(cache.close)
+        url = studio_page.PAGE_PATH + '?' + urlencode({'report': key})
+        with patch.object(self.server, 'review_cache', cache):
+            report = self.request(url)
+        self.assertEqual(report.status, 200)
+        probe = br"""<script>
+const failures = [];
+const form = document.querySelector('form[data-review-form]');
+if (!form || form.elements.row.value !== __KEY__) failures.push('The action form is missing.');
+if (form?.closest('[data-review-card]')?.dataset.actionPath !== '/console/review.html')
+ failures.push('Studio does not use the shared action endpoint.');
+for (const [value, label] of [['approve','Approve'], ['decline','Decline'],
+                             ['feedback','Send feedback'], ['question','Ask question']]) {
+ const button = form?.querySelector('button[name="outcome"][value="'+value+'"]');
+ if (!button?.getClientRects().length || !button.textContent.includes(label))
+  failures.push(label + ' is missing.');
+}
+const later = form?.querySelector('[data-later-toggle]');
+later?.click();
+if (form?.querySelector('[data-later-menu]')?.hidden !== false) failures.push('Later does not open.');
+for (const error of window.consoleScriptErrors || []) failures.push(error.message);
+void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
+</script>"""
+        script = probe.replace(b"__KEY__", json.dumps(key).encode())
+        self.assertEqual(firefox_probe_results(report.body.replace(b"</body>", script + b"</body>")), [[]])
 
     def request(self, path: str, *, method: str = "GET", headers: Mapping[str, str] | None = None) -> HttpReply:
         connection = HTTPConnection("127.0.0.1", self.port, timeout=TEST_HANG_GUARD_SECS)
@@ -13144,17 +13290,17 @@ addEventListener('DOMContentLoaded', async () => {
         answer, = (entry.what for entry in first.log if isinstance(entry.what, the_list.ReturnedAnswer))
         self.assertEqual(answer.words, words)
         snapshot = review_page.build_snapshot(case.root)
-        self.assertIn(key, {row["key"] for row in snapshot.entries})
+        self.assertNotIn(key, {row["key"] for row in snapshot.entries})
         self.assertTrue(snapshot.records[key].unread_answer)
-        self.assertIn(words.encode(), snapshot.body(key))
+        self.assertIn(words.encode(), test_review_page.retained_body(snapshot, key))
 
         self.assertFalse(change_page.answer_item(reply, words, origin.reply_token, case.status))
         self.assertEqual(the_list.confirmed_exchanges(exchange.source_key, destination, (exchange,)), {exchange})
         self.assertEqual(the_list.load(keeper.id, item.id), first)
         snapshot = review_page.build_snapshot(case.root)
-        self.assertIn(key, {row["key"] for row in snapshot.entries})
+        self.assertNotIn(key, {row["key"] for row in snapshot.entries})
         self.assertFalse(snapshot.records[key].unread_answer)
-        self.assertNotIn(words.encode(), snapshot.body(key))
+        self.assertNotIn(words.encode(), test_review_page.retained_body(snapshot, key))
 
     def test_review_waits_for_directory_sync_and_list_commit_before_feature_closeout(self) -> None:
         case = self.review_fixture(changes=1, feature_project=True)
@@ -13768,7 +13914,8 @@ addEventListener('DOMContentLoaded', async () => {
         with patch.object(self.server, 'review_cache', cache), patch.object(
                 serve, 'tailscale_ip', return_value='127.0.0.1'), patch.object(
                 review_actions, 'decision_action', return_value=(change_page.NoMessageDelivery(), 'approved')) as action:
-            first = self.request(review_page.card_url(proposal))
+            studio = studio_page.PAGE_PATH + '?' + urlencode({'report': proposal, 'view': 'linked-card'})
+            first = self.request(studio)
             self.assertEqual(first.status, 200)
             _ = path.write_text(path.read_text().replace('Run fewer checks.', 'Run a different check.'))
             status, reply = self.post(review_page.PAGE_PATH, request)
@@ -13778,14 +13925,13 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertEqual(fresh.records[proposal].state, previous.records[proposal].state)
             revision = review_page.record_revision(fresh.records[proposal], fresh.assets)
             self.assertNotIn(revision.encode(), first.body)
-            card = self.request(review_page.card_url(proposal))
+            card = self.request(studio)
             self.assertEqual(card.status, 200)
             self.assertIn(b'Run a different check.', card.body)
             self.assertIn(f'name="revision" value="{revision}"'.encode(), card.body)
             table_body = self.request(review_page.PAGE_PATH + '?' + urlencode({'body': proposal, 'version': fresh.version}))
-            self.assertEqual(table_body.status, 200)
-            self.assertIn(b'Run a different check.', table_body.body)
-            self.assertIn(f'name="revision" value="{revision}"'.encode(), table_body.body)
+            self.assertEqual(table_body.status, 303)
+            self.assertEqual(table_body.headers.get('location'), studio_page.PAGE_PATH + '?' + urlencode({'report': proposal}))
             status, reply = self.post(review_page.PAGE_PATH, case.card_body(fresh, proposal, 'approve'))
             self.assertEqual(status, 200, reply)
             action.assert_called_once()
@@ -14056,11 +14202,11 @@ addEventListener('DOMContentLoaded', async () => {
                 cache.publish_delivery_result(key)
                 current = cache.get()
                 self.assertIn('Question not delivered.', current.assets['question-delivery:'+key])
-                self.assertIn(b'data-question-delivery-failed', current.body(key))
+                self.assertIn(b'data-question-delivery-failed', test_review_page.retained_body(current, key))
                 if key == investigation_key:
                     question = case.status.slots(saved.delivery.page, saved.delivery.row).question
                     assert isinstance(question, change_page.OpenQuestion)
-                    self.assertIn(investigation_key, {entry["key"] for entry in current.entries})
+                    self.assertNotIn(investigation_key, {entry["key"] for entry in current.entries})
                     _ = investigation.answer(report.owner, report.id, 'The smoke checks passed.',
                                              question_id=question.question_id)
                     cache.publish_delivery_result(investigation_key)
@@ -19668,11 +19814,14 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         from scripts.accounts.test_accounts import PaneWorkerMoveTests
         from scripts.accounts.test_moves import ProfileWorkerGroupTests, WorkerGroupAdmissionTests
         from scripts.agents import restart
+        from scripts.herdr.test_worker_panes import PaneWorld
         from scripts.lib.fixture_test_support import set_up_fixture
         from scripts.review_links.test_accounts_page import status_row
 
         fixture = set_up_fixture(self.addCleanup, PaneWorkerMoveTests())
-        _ = self.enterContext(fixture.world.process_starts())
+        world = cast(object, fixture.world)
+        assert isinstance(world, PaneWorld)
+        _ = self.enterContext(world.process_starts())
         prefix = f"i1716-{uuid4().hex[:12]}-5"
         worker = fixture.worker(prefix + "-worker")
         fixture.dispatch(worker)
@@ -19766,13 +19915,16 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         from scripts.accounts.test_moves import ProfileWorkerGroupTests, WorkerGroupAdmissionTests
         from scripts.agents import restart, set_model
         from scripts.herdr import herdr
+        from scripts.herdr.test_worker_panes import PaneWorld
         from scripts.lib.fixture_test_support import set_up_fixture
         from scripts.message import codex_daemon
         from scripts.production import session_staff, unit_lookup
         from scripts.review_links.test_accounts_page import status_row
 
         fixture = set_up_fixture(self.addCleanup, PaneWorkerMoveTests())
-        _ = self.enterContext(fixture.world.process_starts())
+        world = cast(object, fixture.world)
+        assert isinstance(world, PaneWorld)
+        _ = self.enterContext(world.process_starts())
         prefix = f"i1716-{uuid4().hex[:12]}-5"
         worker = fixture.worker(prefix + "-worker")
         fixture.dispatch(worker)

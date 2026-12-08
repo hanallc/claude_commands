@@ -54,9 +54,18 @@ CARD_COLUMNS = ('<colgroup><col style="width:17%"><col style="width:13%"><col st
                 '<col style="width:37%"><col style="width:12%"><col style="width:7%"></colgroup>')
 TYPES = tuple(ReviewType)
 WIRE_TYPES = tuple(kind for kind in TYPES if kind != ReviewType.RESPONSE)
+LEGACY_ITEM_TYPES = {'change': (ReviewType.CHANGE,), 'investigation': review_items.INVESTIGATION_TYPES}
+
+
+def shows_on_review(record: ReviewType | ReviewItem) -> bool:
+    kind = record.type if isinstance(record, ReviewItem) else record
+    return kind not in (ReviewType.INVESTIGATION, ReviewType.PROPOSAL, ReviewType.EFFICIENCY)
+
+
 TYPE_CHIPS = (ReviewType.FOR_YOU,
               *(kind for kind in TYPES
-                if kind not in (*review_items.QUESTION_TYPES, ReviewType.FOR_YOU, ReviewType.BUG, ReviewType.CHANGE)))
+                if shows_on_review(kind)
+                and kind not in (*review_items.QUESTION_TYPES, ReviewType.FOR_YOU, ReviewType.BUG, ReviewType.CHANGE)))
 ICONS = {ReviewType.QUESTION: 'circle-help', ReviewType.CHANGE: 'diff', ReviewType.INVESTIGATION: 'microscope',
          ReviewType.PROPOSAL: 'lamp', ReviewType.EFFICIENCY: 'zap', ReviewType.BUG: 'bug', ReviewType.RESPONSE: 'inbox',
          ReviewType.FOR_YOU: 'inbox'}
@@ -80,6 +89,23 @@ class ReviewBodyView(Enum):
     CARD = 'card'
     STUDIO_QUESTION = 'studio-question'
     STUDIO_INLINE = 'studio-inline'
+
+
+class StudioReportView(Enum):
+    PAGE = 'page'
+    LINKED_CARD = 'linked-card'
+
+
+class CardSurface(Enum):
+    REVIEW = 'review'
+    STUDIO_LINKED = 'studio-linked'
+    STUDIO_REPORT = 'studio-report'
+
+
+class OpenStudioReport(Exception):
+    def __init__(self, url: str):
+        super().__init__(url)
+        self.url: str = url
 
 
 class NoStudioQuestion(Enum):
@@ -180,7 +206,7 @@ def _matches_feedback_retry(item: ReviewItem, assets: Mapping[str, str], revisio
 
 
 def listed_in_review(item: ReviewItem) -> bool:
-    return item.type != ReviewType.CHANGE and not review_items.on_list(item)
+    return shows_on_review(item) and item.type != ReviewType.CHANGE and not review_items.on_list(item)
 
 
 def filter_index(records: list[ReviewItem], members: staff.StaffSnapshot) -> list[ReviewIndexEntry]:
@@ -357,6 +383,8 @@ class ReviewSnapshot:
         item = self.records.get(key)
         if item is None:
             raise LookupError('This item is not in the current snapshot.')
+        if not shows_on_review(item):
+            raise OpenStudioReport(studio_report_url(item, targets=self.item_targets))
         if view is ReviewBodyView.STUDIO_INLINE:
             if not studio_question_open(item):
                 raise LookupError('This question is no longer open.')
@@ -381,7 +409,7 @@ class ReviewSnapshot:
         return body + f'<script type="application/json" data-review-summary>{summary}</script>'.encode()
 
     def filed_item_url(self, root: Path, key: str, *, include_done: bool = False, allow_shown_id: bool = False) -> str:
-        """Find the Studio item that replaced a standalone Review card."""
+        """Find the Studio location for a Review link."""
         item = self.records.get(key)
         if item is None:
             def matches(record: ReviewItem) -> bool:
@@ -392,13 +420,16 @@ class ReviewSnapshot:
                                                                 show=ReviewState.DONE) if matches(record)]
             if len(found) == 1:
                 item = found[0]
-        if item is not None and isinstance(handoff := item.exchange_handoff, review_items.FiledReviewExchange):
-            if handoff.hides_card:
+        if item is not None:
+            if not shows_on_review(item):
+                return studio_report_url(item, targets=self.item_targets)
+            if isinstance(handoff := item.exchange_handoff, review_items.FiledReviewExchange) and handoff.hides_card:
                 return filed_item_target(handoff.destination, self.item_targets).studio_url()
         return ""
 
     def linked_card(self, root: Path, key: str, *, view: ReviewBodyView = ReviewBodyView.CARD,
-                    legacy: str = '', allow_shown_id: bool = False) -> bytes:
+                    legacy: str = '', allow_shown_id: bool = False,
+                    surface: CardSurface = CardSurface.REVIEW) -> bytes:
         """Serve an active or completed card."""
         item = self.records.get(key)
         if item is None and allow_shown_id:
@@ -407,33 +438,66 @@ class ReviewSnapshot:
                 raise LookupError('This item is not in the current snapshot.')
             if found:
                 item = found[0]
-                key = item.key
-        assets: dict[str, str] = {}
+        if item is None and legacy:
+            item = legacy_item(self.records.values(), key, legacy)
+        retained = item is not None
         if item is None:
             item = completed_item(root, key, self.members, legacy=legacy, allow_shown_id=allow_shown_id)
             if item is None:
                 raise LookupError('This item is not in the current snapshot.')
+        studio_card = surface is CardSurface.STUDIO_LINKED
+        if not studio_card and not shows_on_review(item):
+            if view is ReviewBodyView.STUDIO_QUESTION:
+                raise OpenStudioReport(studio_report_url(item, view=StudioReportView.LINKED_CARD))
+            raise OpenStudioReport(studio_report_url(item, targets=self.item_targets))
+        assets: dict[str, str] = {}
+        if not retained:
             item = review_items.normalize_times(item, self.zone)
             retain_asset(item, assets)
         else:
             if view is not ReviewBodyView.STUDIO_QUESTION:
-                return self.body(key, view=view)
+                return self.body(item.key, view=view)
             path = review_items.source_path(item)
             if self.source_stamps.get(path) == source_stamp(path):
-                return self.body(key, view=view)
-            # A Studio card can refresh before the background snapshot reads this change.
-            sources = ReviewSourceStamps(review_save_bug.file_source_failure)
-            try:
-                item = review_items.read_current(root, item, self.members, sources=sources)
-            except (FileNotFoundError, review_items.ReviewRecordMissing) as error:
-                raise LookupError('This item is no longer on the list.') from error
-            item = review_items.normalize_times(item, self.zone)
-            assets = retain_record_assets(item, change_page.DeliveryStatus(root), sources)
+                if not studio_card:
+                    return self.body(item.key, view=view)
+                assets = self.assets
+            else:
+                # A Studio card can refresh before the background snapshot reads this change.
+                sources = ReviewSourceStamps(review_save_bug.file_source_failure)
+                try:
+                    item = review_items.read_current(root, item, self.members, sources=sources)
+                except (FileNotFoundError, review_items.ReviewRecordMissing) as error:
+                    raise LookupError('This item is no longer on the list.') from error
+                if not studio_card and not shows_on_review(item):
+                    raise OpenStudioReport(studio_report_url(item, view=StudioReportView.LINKED_CARD))
+                item = review_items.normalize_times(item, self.zone)
+                assets = retain_record_assets(item, change_page.DeliveryStatus(root), sources)
         body = self.render_body(item, assets, view=view)
         if view is ReviewBodyView.TABLE:
             return body
         entry = card_entry(item, self.members, self.names, self.zone)
-        return render_card(self, entry, body.decode(), waiting_why=item.waiting_why)
+        card_surface = CardSurface.REVIEW if shows_on_review(item) else surface
+        return render_card(self, entry, body.decode(), waiting_why=item.waiting_why, surface=card_surface)
+
+    def studio_report(self, root: Path, key: str, *, view: StudioReportView = StudioReportView.PAGE) -> bytes:
+        """Show the native report on Studio before a List item exists."""
+        if view is StudioReportView.LINKED_CARD:
+            return self.linked_card(root, key, view=ReviewBodyView.STUDIO_QUESTION, surface=CardSurface.STUDIO_LINKED)
+        item = self.records.get(key)
+        assets = self.assets
+        if item is None:
+            item = completed_item(root, key, self.members, legacy='')
+            if item is None or shows_on_review(item):
+                raise LookupError('The report is unavailable.')
+            assets = retain_record_assets(item, change_page.DeliveryStatus(root), ReviewSourceStamps())
+        if shows_on_review(item):
+            raise LookupError('The report is unavailable.')
+        if isinstance(destination := studio_report_destination(item), investigation.ListDestination):
+            raise OpenStudioReport(filed_item_target(destination, self.item_targets).studio_url())
+        body = self.render_body(item, assets, view=ReviewBodyView.CARD)
+        entry = card_entry(item, self.members, self.names, self.zone)
+        return render_card(self, entry, body.decode(), waiting_why=item.waiting_why, surface=CardSurface.STUDIO_REPORT)
 
     def render_body(self, item: ReviewItem, assets: Mapping[str, str], *,
                     view: ReviewBodyView = ReviewBodyView.TABLE,
@@ -447,6 +511,28 @@ class ReviewSnapshot:
             except Exception as error:
                 review_items.ReviewSourceStamps(review_save_bug.file_source_failure).skipped(review_items.source_path(item), item.id, error)
         return body
+
+
+def studio_unfiled_reports(records: Mapping[str, ReviewItem], names: staff_names.StaffNames) -> bytes:
+    """Render native reports that have no List row."""
+    reports = sorted(
+        (item for item in records.values() if not shows_on_review(item) and item.state != ReviewState.DONE
+         and isinstance(studio_report_destination(item), investigation.NoListDestination)),
+        key=lambda item: item.times.updated, reverse=True)
+    if not reports:
+        return b''
+    rows: list[str] = []
+    for report in reports:
+        url = html.escape(studio_report_url(report), quote=True)
+        kind = report.type.value.capitalize()
+        owner = names.html(report.owner, owner_name(report, names.members))
+        title = html.escape(report.title)
+        rows.append(f'<li><span class="link-item"><a class="item-link-label" href="{url}">{title}</a></span>'
+                    + f'<span>{kind}</span><span>{owner}</span>'
+                    + f'<span><span class="list-state">{report.state}</span></span></li>')
+    return ('<section id="unfiled-reports" class="item-links" aria-labelledby="unfiled-reports-heading">'
+            + '<h2 id="unfiled-reports-heading">Reports without a List item</h2>'
+            + '<ul class="link-table">' + ''.join(rows) + '</ul></section>').encode()
 
 
 def list_destination(item: ReviewItem) -> investigation.ListDestination | investigation.NoListDestination:
@@ -487,6 +573,25 @@ def refresh_card_owner(root: Path, snapshot: ReviewSnapshot, key: str) -> Review
 
 def report_url(destination: investigation.ListDestination) -> str:
     return page_frame.STUDIO_PAGE_PATH + page_frame.list_item_fragment(destination.keeper, destination.number)
+
+
+def studio_report_url(item: ReviewItem, *, view: StudioReportView = StudioReportView.PAGE,
+                      targets: Mapping[int, item_links.ItemLinkTarget] = item_links.NO_ITEM_TARGETS) -> str:
+    if view is StudioReportView.LINKED_CARD:
+        return page_frame.STUDIO_PAGE_PATH + '?' + urlencode({'report': item.key, 'view': view.value})
+    destination = studio_report_destination(item)
+    if isinstance(destination, investigation.ListDestination):
+        return filed_item_target(destination, targets).studio_url()
+    return page_frame.STUDIO_PAGE_PATH + '?' + urlencode({'report': item.key})
+
+
+def studio_report_destination(item: ReviewItem) -> investigation.ListDestination | investigation.NoListDestination:
+    destination = list_destination(item)
+    if isinstance(destination, investigation.NoListDestination):
+        handoff = item.exchange_handoff
+        if isinstance(handoff, review_items.FiledReviewExchange) and handoff.hides_card:
+            return handoff.destination
+    return destination
 
 
 def filed_item_target(destination: investigation.ListDestination,
@@ -1125,11 +1230,15 @@ class ReviewSave:
 
 @dataclass(frozen=True)
 class PublishedSubmission:
-    """A native Send in the current Review index."""
+    """A native Send retained in the current snapshot."""
     saved: review_submissions.SavedSubmission
-    key: str
+    item: ReviewItem
     version: str
     members: staff.StaffSnapshot
+
+    @property
+    def key(self) -> str:
+        return self.item.key
 
 
 @dataclass
@@ -1271,7 +1380,7 @@ class ReviewSnapshotCache:
             try:
                 updated, item = self.publish_record(current, key)
                 version = updated.version
-                if not isinstance(item, ReviewItem) or review_items.on_list(item):
+                if not isinstance(item, ReviewItem) or not shows_on_review(item) or review_items.on_list(item):
                     detail = ClosedReviewDetail()
                 elif fields['outcome'][0] not in ('question', 'feedback', 'validate'):
                     detail = ClosedReviewDetail()
@@ -1395,7 +1504,7 @@ class ReviewSnapshotCache:
                                           replaced_key=previous_key)
             finally:
                 self.invalidate()
-            return PublishedSubmission(saved, item.key, fresh.version, members)
+            return PublishedSubmission(saved, item, fresh.version, members)
 
     def attach_page_screenshot(self, saved: review_submissions.SavedSubmission, image: bytes) -> bool:
         """Add the screenshot to the native record and refresh its Review card."""
@@ -1621,7 +1730,9 @@ def legacy_completed_item(root: Path, path: str, query: str, members: staff.Staf
     if owner and '/' not in reference:
         reference = owner + '/' + reference
     item = completed_item(root, reference, members, legacy=legacy)
-    return card_url(item.key) if item is not None else ''
+    if item is None:
+        return ''
+    return card_url(item.key) if shows_on_review(item) else studio_report_url(item)
 
 
 def records_with_shown_id(items: Iterable[ReviewItem], reference: str) -> list[ReviewItem]:
@@ -1631,17 +1742,20 @@ def records_with_shown_id(items: Iterable[ReviewItem], reference: str) -> list[R
 
 def completed_item(root: Path, reference: str, members: staff.StaffSnapshot, *, legacy: str,
                    allow_shown_id: bool = False) -> ReviewItem | None:
-    kinds = {'change': (ReviewType.CHANGE,), 'investigation': review_items.INVESTIGATION_TYPES}.get(legacy, TYPES)
+    kinds = LEGACY_ITEM_TYPES.get(legacy, TYPES)
     items = review_items.read(root, members=members, kinds=kinds, show=ReviewState.DONE)
     exact = next((item for item in items if item.key == reference), None)
     if exact is not None:
         return exact
     if allow_shown_id:
         matches = records_with_shown_id(items, reference)
-    elif legacy:
-        matches = [item for item in items if reference in (item.id, item.id.rsplit('/', 1)[-1])]
-    else:
-        return None
+        return matches[0] if len(matches) == 1 else None
+    return legacy_item(items, reference, legacy) if legacy else None
+
+
+def legacy_item(items: Iterable[ReviewItem], reference: str, legacy: str) -> ReviewItem | None:
+    kinds = LEGACY_ITEM_TYPES.get(legacy, TYPES)
+    matches = [item for item in items if item.type in kinds and reference in (item.id, item.id.rsplit('/', 1)[-1])]
     return matches[0] if len(matches) == 1 else None
 
 
@@ -2410,16 +2524,21 @@ def render(root: Path, *, show: str = 'open') -> bytes:
     return build_snapshot(root).render(show=show)
 
 
-def render_card(snapshot: ReviewSnapshot, entry: ReviewIndexEntry, body: str, *, waiting_why: str) -> bytes:
-    """Serve one expanded Review card with its own document styles."""
+def render_card(snapshot: ReviewSnapshot, entry: ReviewIndexEntry, body: str, *, waiting_why: str,
+                surface: CardSurface = CardSurface.REVIEW) -> bytes:
+    """Serve one expanded card with its document styles."""
     if entry['state'] == ReviewState.WAITING and waiting_why:
         entry = {**entry, 'waitingWhy': waiting_why}
     settings = json.dumps({'entry': entry, 'titleText': change_page.CODE_SPAN.sub(r"\1", entry['title']),
                            'zone': snapshot.zone.key, 'later': dict(snapshot.later),
                            'requestTimeoutSeconds': snapshot.request_timeout_seconds,
                            'typingQuietSeconds': page_frame.typing_quiet_seconds()})
+    studio_card = surface is not CardSurface.REVIEW
+    action_path = f' data-action-path="{PAGE_PATH}"' if studio_card else ''
+    back = (f'<a data-studio-report-back href="{page_frame.STUDIO_PAGE_PATH}#unfiled-reports">Back to Studio</a>'
+            if surface is CardSurface.STUDIO_REPORT else '')
     content = (record_table.STYLE + record_table.DATE_TIME_STYLE + STYLE + CARD_VIEW_STYLE
-               + f'<div data-review-card {snapshot.card_motion.attributes()}>'
+               + f'<div data-review-card {snapshot.card_motion.attributes()}{action_path}>' + back
                + '<div class="review-card-status" data-review-card-updates>'
                + '<span role="status" data-review-card-notice></span>'
                + '<button type="button" data-show-record-updates hidden>Show updates</button></div></div>'
@@ -2429,7 +2548,7 @@ def render_card(snapshot: ReviewSnapshot, entry: ReviewIndexEntry, body: str, *,
                + page_frame.CARD_SUBMIT_SCRIPT + page_frame.SAVE_TIMEOUT_SCRIPT + page_frame.TYPING_QUIET_SCRIPT
                + record_table.DETAIL_SCRIPT + REVIEW_CARD_SCRIPT + CARD_VIEW_SCRIPT
                + page_frame.LIST_ITEM_DIALOG_SCRIPT + '</script>')
-    return change_page.document(content, 'Review card')
+    return change_page.document(content, 'Studio' if studio_card else 'Review card')
 
 
 def render_shell(snapshot: ReviewSnapshot, index: str, started: float, read_at: float) -> bytes:
@@ -2997,6 +3116,7 @@ list-style:none;padding:0;margin:0}
 
 CARD_VIEW_STYLE = '''<style>
 :root:has([data-review-card]){overflow:hidden;scrollbar-gutter:auto}
+:root:has([data-studio-report-back]){overflow:auto}
 :root[data-send-undo-space]:has([data-review-card]){padding-bottom:0;scroll-padding-bottom:auto}
 :root:not(.layout-measuring) main:has(>[data-review-card]){max-width:none;padding:0}
 .review-box{position:relative;box-sizing:border-box;display:flex;flex-direction:column;max-height:calc(100dvh - var(--send-undo-space,0px));padding:24px;background:var(--card)}
@@ -3609,6 +3729,7 @@ CARD_VIEW_SCRIPT = r'''(() => {
 const frame=window.frameElement;
 const card=document.querySelector('[data-review-card]'),updates=card.querySelector('[data-review-card-updates]');
 const notice=updates.querySelector('[data-review-card-notice]'),showUpdates=updates.querySelector('[data-show-record-updates]');
+const studioBack=card.querySelector('[data-studio-report-back]');
 function report(text){
  setReviewDraftMessage(card.firstElementChild?.dataset.key,text);
  showActionFailure(notice,text);
@@ -3664,12 +3785,18 @@ function mountCard(page,replaceCard=false){
  Object.assign(row.dataset,{listItem:'',key:entry.key,state:entry.state,type:entry.type});
  const type=entry.type==='for-you' ? 'For you' : entry.type[0].toUpperCase()+entry.type.slice(1);
  const state=reviewShownState(entry),urgency=reviewUrgency(entry);
- row.innerHTML='<header class="review-box-header"><h1>'+escapeText(entry.title)+'</h1><div class="review-box-meta">'
+ row.innerHTML='<header class="review-box-header"><div class="review-box-meta">'
   +'<span>'+escapeText(entry.id)+'</span><span>'+type+'</span><span>'+colored(entry.ownerName,entry.ownerHtml)+'</span>'
   +'<span class="list-state '+(state==='Open' ? 'warning' : 'muted')+'">'+state+'</span>'
   +(entry.filed ? '<time datetime="'+new Date(entry.filed*1000).toISOString()+'">'+reviewAge(entry.filed*1000)+'</time>' : '')
   +reviewWaiting(entry)+(entry.unreadAnswer ? newAnswerMarkup : '')+(urgency ? '<span>'+escapeText(urgency)+'</span>' : '')+'</div></header>'
-  +'<div class="review-box-scroll" role="region" aria-label="Review details" tabindex="0"><div data-review-detail></div></div>';
+  +'<div class="review-box-scroll" role="region" aria-label="'+(studioBack ? 'Report details' : 'Review details')
+  +'" tabindex="0"><div data-review-detail></div></div>';
+ const header=row.querySelector('.review-box-header');
+ const heading=document.createElement('h1');
+ heading.textContent=entry.title;
+ header.prepend(heading);
+ if(studioBack) header.prepend(studioBack.cloneNode(true));
  row.openDetails=row.querySelector('[data-review-detail]');
  installReviewBody(row,page.querySelector('[data-card-body]').innerHTML);
  const title=plainReviewText(titleText);
@@ -3783,13 +3910,14 @@ function bindCard(row,zone,settings){
     return;
    }
    saved=true;
-   if(frame){
-    frame.removeAttribute('data-saving');
+   frame?.removeAttribute('data-saving');
+   if(frame && !studioBack){
     frame.dispatchEvent(new CustomEvent('review-card-saved',{detail:message}));
    }else location.reload();
   };
   await saveReviewAction(data,{
-   form,hold,saveOnly:new URLSearchParams(location.search).get('view')==='studio-question',
+   form,hold,url:card.dataset.actionPath || location.pathname,
+   saveOnly:new URLSearchParams(location.search).get('view')==='studio-question',
    receiver:sendActionReceiver(form,data,button),button,
    sending:responseFollowup || data.has('feedback_retry') ? undefined : hideForSend,
    confirmedSave:result=>confirmReviewDraft(key,submitted,confirmedReviewWords(data,result),form),
@@ -4887,8 +5015,20 @@ document.addEventListener('review-item-saved',()=>{
  newItemRefresh=pageRefresh.refresh(true);
 });
 document.addEventListener('review-item-created',event=>{
- const {key,id}=event.detail ?? {};
+ const {key,id,studio_report}=event.detail ?? {};
  if(typeof key!=='string' || typeof id!=='string') return;
+ if(typeof studio_report==='string'){
+  if(!URL.canParse(studio_report,location.origin)) return;
+  const place=new URL(studio_report,location.origin);
+  if(place.origin!==location.origin || place.pathname!=='/console/studio.html') return;
+  const link=document.createElement('a');
+  link.href='/console/?'+new URLSearchParams({page:'studio','at.studio':place.pathname+place.search+place.hash});
+  link.target='_top';
+  link.textContent='Open '+id+' on Studio';
+  const notice=reviewNotice();
+  notice.replaceChildren(link);notice.hidden=false;
+  return;
+ }
  revealCreated={key,id};
  revealNewItem();
  void newItemRefresh?.then(()=>{
@@ -4958,7 +5098,7 @@ SHELL_SEARCH = (
 SHELL_TYPE_CHIPS = (*(record_table.Chip(kind, icon(kind) + LABELS[kind]) for kind in TYPE_CHIPS),
                     *(record_table.Chip(kind, icon(kind) + LABELS[kind], hidden=True)
                       for kind in review_items.QUESTION_TYPES),
-                    record_table.Chip('investigations', 'Investigations and Bugs', hidden=True))
+                    record_table.Chip('investigations', 'Bugs', hidden=True))
 SHELL_FILTERS = ('<div class="review-queue">'
                  + record_table.chip_row('Type', SHELL_TYPE_CHIPS, 'all')
                  + '<template data-review-bug-icon>'+icon(ReviewType.BUG)+'</template>'
