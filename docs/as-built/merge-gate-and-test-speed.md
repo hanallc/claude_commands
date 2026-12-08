@@ -774,7 +774,7 @@ The current and base graphs share one cache read and one cache update.
 The selector extracts missing base facts only when it builds the base graph for a removed Python file.
 The parent reads the missing source text and sorts it by length, longest first.
 The parent assigns each path to the slice with the lowest total text length.
-`affected.extract.processes` sets the worker count. `config/gate.conf` sets this value to eight.
+`affected_tests.extract.processes` sets the worker count. `config/gate.conf` sets this value to eight.
 The parent starts all workers before it sends any source text.
 Each worker receives its slice and sends one list of indexed results through its own pipe.
 The worker code and the fact extractor are in `scripts/production/source_facts.py`, so a spawn worker imports only that module.
