@@ -797,7 +797,7 @@ class AccountsPageCache:
     condition: threading.Condition = field(default_factory=threading.Condition)
     context_save_lock: threading.Lock = field(default_factory=threading.Lock)
     context_save_version: int = 0
-    context_saves: dict[models_registry.CompactRole, int] = field(default_factory=dict)
+    context_saves: dict[models_registry.CompactRole, models_registry.CompactWindow] = field(default_factory=dict)
 
     def save_context(self, role: str, tokens: str) -> accounts_page.ContextWindowSaved | accounts_page.Refused | accounts_page.SaveFailed:
         with self.context_save_lock:
@@ -4369,7 +4369,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 server.accounts_cache = AccountsPageCache()
             self.json_response(503, reply)
         elif isinstance(result, accounts_page.ContextWindowSaved):
-            self.json_response(200, {"state": "saved", "window": result.window, "notice": result.notice})
+            window = 0 if result.window is models_registry.AutomaticWindow.AUTO else result.window
+            self.json_response(200, {"state": "saved", "window": window, "notice": result.notice})
         elif isinstance(result, accounts_page.MoveCapacityRefused):
             self.accounts_post_failure(400, result.reason, {"state": "capacity-refused", "reason": result.reason})
         elif isinstance(result, (accounts_page.Refused, accounts_page.SaveFailed)):

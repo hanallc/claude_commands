@@ -845,6 +845,21 @@ class LaunchSettingsTests(unittest.TestCase):
         _ = write_registry(self.path, {"compact_windows": {"producer": None}})
         self.assertEqual(models_registry.compact_window_arguments("producer"), [])
 
+    def test_save_automatic_compact_window_keeps_a_concurrent_role_edit(self) -> None:
+        before = "[compact_windows]\nproducer=400000\nunit=283800\n"
+        _ = self.path.write_text(before, encoding="utf-8")
+
+        def read_before_edit(path: Path) -> str:
+            _ = path.write_text(before.replace("283800", "308000"), encoding="utf-8")
+            return before
+
+        with (patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(self.path)}),
+              patch.object(models_registry, "registry_text", side_effect=read_before_edit)):
+            saved = models_registry.save_compact_window("producer", models_registry.AutomaticWindow.AUTO)
+
+        self.assertEqual(saved.text, self.path.read_text(encoding="utf-8"))
+        self.assertEqual(models_registry.checked_compact_windows(saved.text), {"producer": "auto", "unit": "308000"})
+
     def test_a_bad_compact_window_prints_one_anomaly_and_keeps_the_settings_json_window(self) -> None:
         from scripts.lib.test_names import fixture_names
 

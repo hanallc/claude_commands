@@ -18,11 +18,11 @@ from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from dataclasses import replace
-from enum import StrEnum
+from enum import Enum, StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar, Literal, NamedTuple, cast, final, get_args
 
-from scripts.lib import conf, conf_reads, registry_rows
+from scripts.lib import autocompact, conf, conf_reads, registry_rows
 from scripts.lib.registry_rows import parse_registry as parse_registry
 from scripts.lib.registry_rows import registry_path as registry_path
 from scripts.lib.operation_environment import CliConfiguration as CliConfiguration
@@ -785,6 +785,13 @@ CompactRole = Literal["producer", "showrunner", "unit", "worker"]
 COMPACT_ROLES = cast(tuple[CompactRole, ...], get_args(CompactRole))
 
 
+class AutomaticWindow(Enum):
+    AUTO = autocompact.AUTO
+
+
+CompactWindow = int | AutomaticWindow
+
+
 def _compact_role_choices() -> str:
     """List registry keys with the configured display names."""
     from scripts.lib import names
@@ -812,7 +819,6 @@ def compact_window_arguments(role: CompactRole, *, session_id: str = "", unit_wi
     if role == "unit" and unit_window:
         return ["--autocompact", unit_window]
     if role == "unit" and session_id:
-        from scripts.lib import autocompact
         try:
             recorded = autocompact.recorded(session_id)
         except (autocompact.BadAutocompact, OSError, UnicodeError) as error:
@@ -822,7 +828,6 @@ def compact_window_arguments(role: CompactRole, *, session_id: str = "", unit_wi
             return ["--autocompact", recorded]
     if role not in windows:
         return []
-    from scripts.lib import autocompact
     try:
         value = autocompact.checked(windows[role])
     except autocompact.BadAutocompact as error:
@@ -834,8 +839,6 @@ def compact_window_arguments(role: CompactRole, *, session_id: str = "", unit_wi
 
 def checked_compact_windows(text: str) -> dict[CompactRole, str]:
     """Read all role windows and reject invalid section headers and rows."""
-    from scripts.lib import autocompact
-
     windows: dict[CompactRole, str] = {}
     section_seen = False
     for row in registry_rows.records(text):
@@ -861,17 +864,17 @@ def checked_compact_windows(text: str) -> dict[CompactRole, str]:
     return windows
 
 
-def save_compact_window(role: CompactRole, window: int) -> SavedRegistry:
+def save_compact_window(role: CompactRole, window: CompactWindow) -> SavedRegistry:
     """Validate the section and save one role through the shared registry writer."""
-    from scripts.lib import autocompact
-
-    value = autocompact.checked(str(window))
+    value = autocompact.AUTO if window is AutomaticWindow.AUTO else autocompact.checked(str(window))
     path = registry_path()
     before = registry_text(path)
     changes = [registry_rows.RowChange(COMPACT_WINDOWS, role, f"{role}={value}")]
 
     def edit(text: str) -> str:
-        _ = checked_compact_windows(text)
+        windows = checked_compact_windows(text)
+        if window is AutomaticWindow.AUTO and windows.get(role, autocompact.AUTO) == autocompact.AUTO:
+            return text
         return registry_rows.replay(text, changes, False)
 
     return save_registry(path, before, edit(before), f"set {role} auto-compact window to {value}",
