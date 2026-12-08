@@ -44,7 +44,7 @@ from scripts.production import style_units
 from scripts.style import style_ledger
 from scripts.style.ledger_test_support import write_style_units
 from scripts.production import staff
-from scripts.production.staff_test_support import isolated_staff_file, fixture_member, fixture_runtime_id, recorded_unit
+from scripts.production.staff_test_support import isolated_staff_file, fixture_member, fixture_runtime_id, private_publication_peer, recorded_unit
 
 from scripts.direct import pass_record as pass_recorder
 from scripts.direct import phase_table
@@ -159,6 +159,7 @@ class UnitPhasesTests(unittest.TestCase):
         _ = cast(object, self.enterContext(patch.dict(os.environ, {"CONF_DIR": str(config)})))
         _ = self.enterContext(patch("socket.gethostname", return_value="natedev"))
         _ = self.enterContext(isolated_staff_file(self.root / "staff.json", {}))
+        _ = self.enterContext(private_publication_peer(self.root))
         from scripts.message import process_table
         sessions = self.root / "sessions"
         sessions.mkdir()
@@ -2753,10 +2754,10 @@ class UnitPhasesTests(unittest.TestCase):
         self.assertIn("**second** — idle", resumed)
         self.assertNotIn("The unit is paused", resumed)
         for activity, hold, expected, detached in (("busy", "", "busy", False), ("shell", "", "busy", False),
-                ("busy", "pause", "paused", False), ("busy", "exit", "exited", False),
+                ("busy", "pause", "paused", False), ("busy", "exit", "busy", False),
                 ("idle", "", "busy", True), ("busy", "", "busy", True),
                 ("starting", "", "busy", False), ("starting", "", "busy", True),
-                ("starting", "pause", "paused", True), ("starting", "exit", "exited", True)):
+                ("starting", "pause", "paused", True), ("starting", "exit", "busy", True)):
             with self.subTest(activity=activity, hold=hold):
                 _ = staff.resume(first.id)
                 if hold == "pause":

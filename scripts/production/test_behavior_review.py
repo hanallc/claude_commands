@@ -15,16 +15,18 @@ from threading import Barrier, Event
 from types import SimpleNamespace
 from typing import cast, override
 from unittest import mock
+from uuid import uuid4
 from zoneinfo import ZoneInfo
 
-from scripts.astra import astra_review
+from scripts.astra import astra_review, astra_work
 from scripts.direct import pass_record, progress_history
-from scripts.lib import file_lock, process_start, prompt_ledger, unit_runs
+from scripts.lib import file_lock, process_start, prompt_ledger, transcripts, unit_runs
 from scripts.lib.rerun_test_support import ScriptRepositoryTestCase
 from scripts.lib.transcript_test_support import compressed_copy
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.notify import review
 from scripts.production import (
+    document_job,
     behavior_check, behavior_request, behavior_review, nate_turns, record_store, session_staff, staff, the_list,
     update_registration, worker,
 )
@@ -774,6 +776,76 @@ class BehaviorReviewTests(ScriptRepositoryTestCase):
         runner.assert_called_once()
         self.assertEqual(code, 0, output)
         self.assertEqual(behavior_check.read_record(key), behavior_check.Clear(self.folder / "completed-reply.txt"))
+
+    def test_behavior_review_collects_the_saved_explicit_astra_job(self) -> None:
+        args, key = self.changed_range()
+        transcript = self.transcript(self.typed_turn("Move at once."))
+        _ = self.write(self.home / ".claude/docs/decision_criteria.md", "Retain the saved decisions.\n")
+        caller = replace(self.producer, name=f"i1716-{uuid4().hex[:8]}-producer")
+        membership = staff.StaffSnapshot((caller, self.keeper))
+        profile = astra_work.JobProfile("codex", "gpt-6-astra", "xhigh", "", "codex1")
+        starts: list[Path] = []
+
+        def start(folder: Path, parent: staff.StaffRow) -> astra_work.DocumentJob:
+            self.assertEqual(parent, caller)
+            job = astra_work.read_document_job(folder)
+            self.assertEqual(job.profile, profile)
+            starts.append(folder)
+            if len(starts) > 1:
+                launch = astra_work.JobLaunchUnproved("natedev", datetime.now(timezone.utc).isoformat(),
+                                                     "fixture-herdr", str(folder / "native"))
+                job = replace(job, launch=launch)
+                astra_work.write_document_job(folder, job)
+            return job
+
+        with (mock.patch.dict(os.environ, {"HERDR_PANE_ID": "w1:p0"}),
+              mock.patch.object(transcripts, "config_dirs", return_value=[self.home / ".claude"]),
+              mock.patch.object(staff, "runtime_id", return_value=caller.current_session),
+              mock.patch.object(staff, "snapshot", return_value=membership),
+              mock.patch.object(staff, "authority_snapshot", return_value=membership),
+              mock.patch.object(document_job, "document_job_profile", return_value=profile) as selected,
+              mock.patch.object(document_job, "explicit_astra_review_settings",
+                                return_value=(profile.family, profile.model, profile.effort, profile.service_tier)),
+              mock.patch.object(document_job, "start_document_job", side_effect=start)):
+            code, output = self.cli("run", *args)
+            self.assertEqual(code, 1, output)
+            self.assertIn("waits for the independent review", output)
+            self.assertIsInstance(behavior_review.recover_reply(self.folder), behavior_review.ReviewNeedsDispatch)
+            self.assertIn("waits for the independent review", self.cli("run", *args)[1])
+            self.assertIn("waits for the independent review", self.cli("run", *args)[1])
+            job = astra_work.read_document_job(self.folder)
+            self.assertEqual((job.brief.caller, job.brief.role), (caller.id, "reviewer"))
+            self.assertEqual(job.brief.plan_paths, ())
+            tests = self.folder / "tests.json"
+            self.assertIn(str(tests), job.brief.prompt)
+            self.assertIn("test_fixture.py::test_move", tests.read_text())
+            commit_messages = self.folder / "commit-messages.txt"
+            decisions = self.folder / "decision-records.txt"
+            turns = self.folder / "user-transcripts.txt"
+            self.assertIn("Change move timing.", commit_messages.read_text())
+            self.assertIn("Retain the saved decisions.", decisions.read_text())
+            self.assertIn("Move at once.", turns.read_text())
+            self.assertIn(str(transcript), turns.read_text())
+            inputs = (tests, self.folder / "code.diff", commit_messages, decisions, turns)
+            self.assertEqual({revision.path for revision in job.brief.documents}, {str(path) for path in inputs})
+            for path in inputs:
+                if path in (commit_messages, decisions, turns):
+                    self.assertIn(str(path), job.brief.prompt)
+                self.assertEqual(astra_work.document_job_tool_denial(self.folder, {
+                    "tool_name": "Read", "cwd": str(self.repo), "tool_input": {"file_path": str(path)}}, "codex"), "")
+            outside = self.folder / "unlisted.md"
+            _ = outside.write_text("Private marker.\n")
+            self.assertIn("Read only the job documents", astra_work.document_job_tool_denial(self.folder, {
+                "tool_name": "Read", "cwd": str(self.repo), "tool_input": {"file_path": str(outside)}}, "codex"))
+            reply = f"{CLEAR_REPLY}\nDONE {job.id}\n"
+            astra_work.write_document_job(self.folder, replace(job, outcome=astra_work.DocumentJobOutcome(
+                "completed", reply, f"document-job:{job.id}", accepted=True, cleaned=True)))
+            code, output = self.cli("run", *args)
+        selected.assert_called_once_with("reviewer", "", explicit_astra=True)
+        self.assertEqual(starts, [self.folder, self.folder])
+        self.assertEqual(code, 0, output)
+        self.assertEqual(behavior_check.read_record(key), behavior_check.Clear(self.folder / "completed-reply.txt"))
+        self.assertEqual((self.folder / "completed-reply.txt").read_text(), reply)
 
     def pass_status(self, status: str) -> None:
         record = {"status": status, "delivery": {"actions": {"held_role": REVIEWER}}}

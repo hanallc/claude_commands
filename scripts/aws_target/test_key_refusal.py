@@ -9,35 +9,28 @@ from typing import override
 from unittest import mock
 
 from scripts.aws_target import aws_target, cloud_gate, key_refusal
-from scripts.aws_target.hana_provider import ProviderKeyRefused, ProviderPending, ProviderStartRefused
-from scripts.aws_target.ledger_test_support import CostFixture, git_only, override_fixture_settings
+from scripts.aws_target.aws_cli import AwsUnavailable
+from scripts.aws_target.ledger_test_support import CostFixture, git_only
 from scripts.build_targets import target_config
 from scripts.production import gate
 
-REFUSED_DESCRIBE = ProviderKeyRefused('AuthFailure', 'Hana provider call failed: ec2:DescribeInstances (AuthFailure)')
+REFUSED_KEY = AwsUnavailable('An error occurred (AuthFailure) when calling the GetCostAndUsage operation: Fixture')
 
 
 class KeyRefusalTests(CostFixture):
     events: list[str] = []
-    lifecycle_error: Exception | None = None
     refresh_error: Exception | None = None
 
     @override
     def setUp(self) -> None:
         super().setUp()
         self.events = []
-        self.lifecycle_error = None
         self.refresh_error = None
-        self.switch(hana='on', gate='on')
+        self.switch(gpu='off', gate='on')
 
-    def switch(self, *, hana: str, gate: str) -> None:
-        override_fixture_settings(self.root / 'hana_aws.conf', f'enabled={hana}')
-        self.configure_gate(f'enabled={gate}')
-
-    def lifecycle(self) -> None:
-        self.events.append('lifecycle')
-        if self.lifecycle_error is not None:
-            raise self.lifecycle_error
+    def switch(self, *, gpu: str, gate: str) -> None:
+        self.configure_targets(f'enabled.hana-gpu={gpu}')
+        self.configure_targets(f'enabled.claude-aws={gate}')
 
     def refresh(self) -> None:
         self.events.append('refresh')
@@ -46,18 +39,17 @@ class KeyRefusalTests(CostFixture):
 
     def tick(self, error: StringIO | None = None, *, refresh: Callable[[], object] | None = None) -> int:
         with redirect_stderr(error if error is not None else StringIO()):
-            return aws_target.controller_tick(self.settings, self.state, self.root / 'hana_aws.conf',
-                lifecycle=self.lifecycle, refresh=self.refresh if refresh is None else refresh, clock=lambda: 1000)
+            return aws_target.controller_tick(self.settings, self.state, refresh=self.refresh if refresh is None else refresh, clock=lambda: 1000)
 
     def test_a_refused_key_stops_every_later_call(self) -> None:
-        self.lifecycle_error = REFUSED_DESCRIBE
+        self.refresh_error = REFUSED_KEY
         error = StringIO()
         self.assertEqual(self.tick(error), 1)
         self.assertIn(key_refusal.REFUSED_REASON + ' (AuthFailure)', error.getvalue())
         self.assertEqual(key_refusal.read(self.state), key_refusal.KeyRefused('AuthFailure', 1000, off_seen=False))
         for _tick in range(3):
             self.assertEqual(self.tick(), 0)
-        self.assertEqual(self.events, ['lifecycle'])
+        self.assertEqual(self.events, ['refresh'])
 
     def test_a_refused_key_in_the_account_refresh_stops_every_later_call(self) -> None:
         calls: list[str] = []
@@ -75,13 +67,7 @@ class KeyRefusalTests(CostFixture):
                          key_refusal.KeyRefused('UnrecognizedClientException', 1000, off_seen=False))
         made = len(calls)
         self.assertEqual(self.tick(refresh=refresh), 0)
-        self.assertEqual((self.events, len(calls)), (['lifecycle'], made))
-
-    def test_a_refused_key_on_a_start_stops_every_later_call(self) -> None:
-        self.lifecycle_error = ProviderStartRefused('AuthFailure')
-        self.assertEqual(self.tick(), 1)
-        self.assertEqual(self.tick(), 0)
-        self.assertEqual(self.events, ['lifecycle'])
+        self.assertEqual(len(calls), made)
 
     def test_the_hourly_job_makes_no_call_while_the_record_exists(self) -> None:
         key_refusal.write(self.state, key_refusal.KeyRefused('AuthFailure', 1000, off_seen=False))
@@ -95,24 +81,24 @@ class KeyRefusalTests(CostFixture):
 
     def test_an_unusable_switch_value_does_not_count_as_off(self) -> None:
         key_refusal.write(self.state, key_refusal.KeyRefused('AuthFailure', 1000, off_seen=False))
-        override_fixture_settings(self.root / 'hana_aws.conf', 'enabled=maybe')
-        self.configure_gate('enabled=off')
+        self.switch(gpu='maybe', gate='off')
         self.assertEqual(self.tick(), 0)
         self.assertEqual(key_refusal.read(self.state), key_refusal.KeyRefused('AuthFailure', 1000, off_seen=False))
 
     def test_calls_start_again_only_after_every_machine_is_off_and_then_one_is_on(self) -> None:
         key_refusal.write(self.state, key_refusal.KeyRefused('AuthFailure', 1000, off_seen=False))
-        self.switch(hana='off', gate='on')
+        self.switch(gpu='on', gate='on')
         self.assertEqual(self.tick(), 0)
-        self.switch(hana='on', gate='on')
+        self.switch(gpu='on', gate='off')
         self.assertEqual(self.tick(), 0)
-        self.switch(hana='off', gate='off')
+        self.assertEqual(key_refusal.read(self.state), key_refusal.KeyRefused('AuthFailure', 1000, off_seen=False))
+        self.switch(gpu='off', gate='off')
         self.assertEqual(self.tick(), 0)
         self.assertEqual(key_refusal.read(self.state), key_refusal.KeyRefused('AuthFailure', 1000, off_seen=True))
         self.assertEqual(self.events, [])
-        self.switch(hana='on', gate='off')
+        self.switch(gpu='off', gate='on')
         self.assertEqual(self.tick(), 0)
-        self.assertEqual(self.events, ['lifecycle', 'refresh'])
+        self.assertEqual(self.events, ['refresh'])
         self.assertEqual(key_refusal.read(self.state), key_refusal.NoKeyRefusal())
 
     def test_an_unreadable_record_holds_the_calls(self) -> None:
@@ -121,10 +107,10 @@ class KeyRefusalTests(CostFixture):
         self.assertEqual(self.events, [])
 
     def test_another_failure_does_not_stop_the_calls(self) -> None:
-        self.lifecycle_error = ProviderPending('Hana provider call failed: ec2:DescribeInstances (RequestLimitExceeded)')
+        self.refresh_error = AwsUnavailable('An error occurred (RequestLimitExceeded) when calling the GetCostAndUsage operation: Fixture')
         self.assertEqual(self.tick(), 1)
         self.assertEqual(self.tick(), 1)
-        self.assertEqual(self.events, ['lifecycle', 'refresh'] * 2)
+        self.assertEqual(self.events, ['refresh'] * 2)
         self.assertEqual(key_refusal.read(self.state), key_refusal.NoKeyRefusal())
 
     def test_the_cloud_gate_route_makes_no_call_while_the_record_exists(self) -> None:

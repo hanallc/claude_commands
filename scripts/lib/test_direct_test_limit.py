@@ -249,7 +249,12 @@ runner.run({selection})
         startup_hook = self.root / "startup/sitecustomize.py"
         for platform in dict.fromkeys((sys.platform, "darwin")):
             with self.subTest(platform=platform):
-                _ = startup_hook.write_text(LIMIT_FIXTURE + f"\nsys.platform = {platform!r}\n")
+                _ = startup_hook.write_text(LIMIT_FIXTURE + f"""
+from types import SimpleNamespace
+from scripts.lib import build_folders, removal_guard
+build_folders.sys = removal_guard.sys = SimpleNamespace(**vars(sys))
+sys.platform = {platform!r}
+""")
                 result = self.invoke(sys.executable, "-c", f"""
 import os, subprocess, sys, unittest
 
