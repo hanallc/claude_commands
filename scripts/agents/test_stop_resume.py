@@ -4853,6 +4853,7 @@ class StopResumeTests(unittest.TestCase):
         _ = write_registry(models_registry.registry_path(), {"roles": {f"showrunner.{name}.code_mode": "true"}},
                            update=True)
         attempted: list[str] = []
+        peer = ProfileSwitchPeer(self.root)
         start_profile_destination = restart.start_profile_destination
 
         def start(launch: restart.ProfileSwitchLaunch, pane: str, client: herdr.Herdr, *,
@@ -4867,7 +4868,7 @@ class StopResumeTests(unittest.TestCase):
             return restart.ProvedSwitchDestination(member.current_session, pane,
                 staff.NativeOwnerStart("codex", remote.local_machine(), started_at))
 
-        with (patch.object(session_staff, "production_session_directory", return_value=self.root),
+        with (peer.connected(), patch.object(session_staff, "production_session_directory", return_value=self.root),
               patch.object(accounts, "check_profile_switch_account",
                            return_value=accounts.NamedAccount("claude3", self.root / ".claude3")),
               patch.object(stop_resume, "stop", return_value=stop_resume.Stopped(member.current_session, 123)) as stopped,
@@ -4911,14 +4912,17 @@ class StopResumeTests(unittest.TestCase):
         account = accounts.CodexWorkersAccount("codex1", self.root / ".codex1")
         target = models_registry.LaunchSettings("codex", "gpt-test", "high", "")
         successor = staff.native_id(fixture_runtime_id(name))
+        peer = ProfileSwitchPeer(self.root)
 
         def start(launch: restart.ProfileSwitchLaunch, pane: str, _client: herdr.Herdr, *,
                   started_at: datetime) -> restart.ProvedSwitchDestination:
             self.assertEqual(launch.settings, target)
             self.assertNotIn(code_mode.CODE_MODE_ENV, launch.environment)
-            return restart.ProvedSwitchDestination(successor, pane, staff.NativeOwnerStart("codex", machine, started_at))
+            destination = restart.ProvedSwitchDestination(successor, pane, staff.NativeOwnerStart("codex", machine, started_at))
+            peer.prove(row.id, destination, launch.home)
+            return destination
 
-        with (patch.object(session_staff, "production_session_directory", return_value=self.root),
+        with (peer.connected(), patch.object(session_staff, "production_session_directory", return_value=self.root),
               patch.object(accounts, "check_profile_switch_account", return_value=account),
               patch.object(stop_resume, "stop", return_value=stop_resume.Stopped(row.current_session, 123)) as stop,
               patch.object(herdr, "read_conversation", return_value=herdr.StoppedConversation()),
