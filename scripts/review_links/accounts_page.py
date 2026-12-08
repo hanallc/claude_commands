@@ -20,7 +20,6 @@ from typing import Literal, TypedDict, cast
 from scripts.accounts import account_faults, accounts, login_sittings, moves, next_moves, role_activity, session_state
 from scripts.hooks import context_usage
 from scripts.lib import atomic_file, autocompact, conf, file_lock, live_settings, models_registry, registry_rows, waiting_rows
-from scripts.production import staff
 from scripts.review_links import change_page, console_theme, console_tune, page_frame, page_version, review_link, setting_controls
 from scripts.review_links.console_tune import Refused as Refused, Saved as Saved, SaveFailed as SaveFailed
 from scripts.review_links.quota_badge import QuotaLevel as QuotaLevel, quota_icon as quota_icon
@@ -1356,20 +1355,12 @@ def board(reading: accounts.StatusReading, alerts: Mapping[str, QuotaAlert] | No
     return _board(reading, alerts, role_arrivals, RoleCountsOnly.REPORT)
 
 
-@dataclass(frozen=True)
-class DocumentJobSessions:
-    """Local observations and staff IDs for Accounts document jobs."""
-
-    membership: staff.StaffSnapshot
-    observed: accounts.LocalRoleSessions
-
-
 class DocumentJobDisplay(StrEnum):
     LIVE_ROLES = "live roles"
 
 
-def _document_role_row(row: accounts.StatusRow, sessions: DocumentJobSessions) -> accounts.StatusRow:
-    if row.tool == "claude" and sessions.observed.claude_registry_unreadable:
+def _document_role_row(row: accounts.StatusRow, observed: accounts.LocalRoleSessions) -> accounts.StatusRow:
+    if row.tool == "claude" and observed.claude_registry_unreadable:
         return row
     names = row.named_sessions_by_role.copy()
     models = row.models_by_role.copy()
@@ -1378,14 +1369,11 @@ def _document_role_row(row: accounts.StatusRow, sessions: DocumentJobSessions) -
     counts = [row.role_counts[index] if index < len(row.role_counts) else accounts.NoRoleCount()
               for index in range(len(roles))]
     folder = Path(row.folder).expanduser()
-    observed = sessions.observed
     ordinary = observed.counts.get((folder, "workers"), {}).copy()
     separated: dict[str, dict[str, session_state.SessionState]] = {}
-    for identity, member in sessions.membership.rows_by_current_session.items():
-        if member.kind == "worker" and isinstance(member.role, staff.KnownWorkerRole):
-            role = member.role.value.removeprefix("astra-")
-            if role in DOCUMENT_ROLES and identity in ordinary:
-                separated.setdefault(role, {})[identity] = ordinary.pop(identity)
+    for identity, job in observed.document_workers.items():
+        if identity in ordinary:
+            separated.setdefault(job.role, {})[identity] = ordinary.pop(identity)
     if separated and "workers" in roles:
         separated["workers"] = ordinary
     for role in DOCUMENT_ROLES:
@@ -1419,10 +1407,8 @@ def _document_role_row(row: accounts.StatusRow, sessions: DocumentJobSessions) -
             if isinstance(model, accounts.ObservedSessionModel):
                 models[role][model] += 1
             name = observed.model_session_names.get(key)
-            if not name and role in DOCUMENT_ROLES:
-                member = sessions.membership.by_current_session(identity)
-                if member is not None:
-                    name = member.name
+            if not name and (job := observed.document_workers.get(identity)) is not None:
+                name = job.name
             if name:
                 named.append(accounts.NamedSession(name, state))
                 model_names[role].setdefault(model, accounts.ModelSessionNames()).names.append(name)
@@ -2156,7 +2142,7 @@ def _role_profiles(registry: str, revision: int | NextJobProfileRevision) -> str
             + '<p data-move-counts role="status"></p><ul data-move-result-rows></ul></section>')
 
 
-def page(*, document_jobs: DocumentJobSessions | DocumentJobDisplay = DocumentJobDisplay.LIVE_ROLES,
+def page(*, document_jobs: accounts.LocalRoleSessions | DocumentJobDisplay = DocumentJobDisplay.LIVE_ROLES,
          profile_revision: int | NextJobProfileRevision = NextJobProfileRevision.UNVERSIONED,
          serve_move_form: bool = False) -> bytes:
     """Read the stored accounts status, then render the page."""
@@ -2167,11 +2153,11 @@ def page(*, document_jobs: DocumentJobSessions | DocumentJobDisplay = DocumentJo
         raise ValueError(f"Cannot read max context from the model registry. {error}") from error
     with snapshot.share():
         reading = accounts.read_status(source=accounts.StoredUsageOnly(), include_models=True, include_upcoming_move_lines=False)
-    private_move = serve_move_form or isinstance(document_jobs, DocumentJobSessions) or isinstance(profile_revision, int)
+    private_move = serve_move_form or isinstance(document_jobs, accounts.LocalRoleSessions) or isinstance(profile_revision, int)
     observed = reading.local_sessions
-    if isinstance(document_jobs, DocumentJobDisplay) and observed is not None and observed.document_workers:
-        document_jobs = DocumentJobSessions(staff.StaffSnapshot(observed.document_workers), observed)
-    if isinstance(document_jobs, DocumentJobSessions):
+    if isinstance(document_jobs, DocumentJobDisplay) and isinstance(observed, accounts.LocalRoleSessions) and observed.document_workers:
+        document_jobs = observed
+    if isinstance(document_jobs, accounts.LocalRoleSessions):
         reading = replace(reading, rows=tuple(_document_role_row(row, document_jobs) for row in reading.rows))
     try:
         cleared = cleared_quotas(quota_state(review_link.review_root()))

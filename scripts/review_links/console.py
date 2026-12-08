@@ -17,7 +17,7 @@ from time import monotonic
 from typing import Literal, NotRequired, TypedDict, cast
 from urllib.parse import unquote, urlsplit, urlunsplit
 
-from scripts.accounts import accounts, moves, session_state
+from scripts.accounts import accounts, moves
 from scripts.agents.set_model import profile_submission_inputs
 from scripts.lib import atomic_file, conf, file_lock, models_registry, registry_rows
 from scripts.production import staff
@@ -418,29 +418,6 @@ def accounts_move_notes() -> tuple[str, ...]:
             continue
         notes.extend(line for line in lines[-1:] if line.startswith("Test pin cleanup pending: "))
     return tuple(notes)
-
-
-def accounts_document_observations(record: staff.StaffSnapshot) -> accounts.LocalRoleSessions:
-    """Use the local sessions in the Accounts status to display document jobs."""
-    reading = accounts.read_status(source=accounts.StoredUsageOnly(), include_models=True,
-                                   include_upcoming_move_lines=False)
-    counts: dict[tuple[Path, str], dict[str, session_state.SessionState]] = {}
-    models: dict[tuple[Path, str], accounts.ObservedSessionModel] = {}
-    names: dict[tuple[Path, str], str] = {}
-    for account in reading.rows:
-        path = Path(account.folder).expanduser()
-        for session in account.sessions:
-            identity = session["session"]
-            member = record.by_current_session(identity)
-            if member is None or member.kind != "worker":
-                continue
-            counts.setdefault((path, "workers"), {})[identity] = session["state"]
-            names[path, identity] = member.name
-            for model, sessions in account.model_names_by_role.get("workers", {}).items():
-                if isinstance(model, accounts.ObservedSessionModel) and member.name in sessions.names:
-                    models[path, identity] = model
-    return accounts.LocalRoleSessions(counts, {}, reading.session_inputs, (), (), reading.claude_registry_unreadable,
-                                      frozenset(), models=models, model_session_names=names)
 
 
 class NewsRequest:

@@ -68,7 +68,7 @@ from scripts.review_links.test_page_question import question_outcome
 from scripts.review_links.browser_test_support import Chrome, Firefox, MarionetteFirefox, browser_stall_text, shared_chrome
 from scripts.review_links.server_test_support import started_review_server
 from scripts.review_links.setting_controls_test_support import (
-    MODEL_CONFIG_FIXTURE, copy_console_config_fixture, write_model_config_fixture,
+    MODEL_CONFIG_FIXTURE, copy_console_config_fixture, write_accounts_console_config, write_model_config_fixture,
 )
 from scripts.production import (
     list_exchange,
@@ -237,7 +237,7 @@ def setUpModule() -> None:
     unittest.enterModuleContext(accepting_console_text())
     _ = unittest.enterModuleContext(fsync_skipped())
     configuration = Path(unittest.enterModuleContext(tempfile.TemporaryDirectory()))
-    _ = cast(object, unittest.enterModuleContext(patch.dict(os.environ, write_server_config(configuration))))
+    _ = cast(object, unittest.enterModuleContext(patch.dict(os.environ, write_accounts_console_config(configuration))))
     # The Settings page reads GitHub unlock state from the home folder; the server tests use none.
     _ = unittest.enterModuleContext(patch.object(github_unlock, "read_all", return_value=()))
 
@@ -376,8 +376,6 @@ class ReviewLinksServerTests(unittest.TestCase):
     @override
     def setUpClass(cls) -> None:
         seed = Path(cls.enterClassContext(tempfile.TemporaryDirectory(prefix="review-server-config-"))) / "config"
-        seed.mkdir()
-        _ = write_server_config(seed)
         _ = cls.enterClassContext(patch.object(cls, "configuration_seed", seed))
 
     def __init__(self, methodName: str = "runTest") -> None:
@@ -416,10 +414,15 @@ class ReviewLinksServerTests(unittest.TestCase):
         # The class owns its configuration folder, so a subclass in another module writes no live configuration.
         configuration = temporary / "config"
         seed = self.configuration_seed
-        if seed is None:
+        if self._testMethodName == self.test_accounts_http_profile_actions_use_current_registry_after_reload.__name__:
+            _ = write_accounts_console_config(configuration)
+        elif seed is None:
             configuration.mkdir()
             _ = write_server_config(configuration)
         else:
+            if not seed.exists():
+                seed.mkdir()
+                _ = write_server_config(seed)
             _ = shutil.copytree(seed, configuration, copy_function=shutil.copyfile)
             for name, old_root, new_root in (("review_links.conf", seed / "studio-avatars", configuration / "studio-avatars"),
                                              ("staff.conf", seed.parent / "vault", temporary / "vault")):
@@ -19490,29 +19493,19 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
             identity = reviewer.current_session
             local = accounts.LocalRoleSessions({(home, "workers"): {identity: "busy"}}, {}, (), (), (), False, frozenset(),
                 models={(home, identity): running_model}, model_session_names={(home, identity): reviewer.name},
-                document_workers=(reviewer,))
+                document_workers={identity: accounts.DocumentJobSession("reviewer", reviewer.name)})
             source_account = replace(reading.rows[0], folder=str(home), roles=())
             counted, _ = accounts._count_role_sessions((source_account,), local)  # pyright: ignore[reportPrivateUsage]
             observed = replace(reading, rows=(*counted, *reading.rows[1:]), local_sessions=local)
             _ = write_registry(registry, {"roles": {job_model_key: "claude:sonnet:medium"}}, update=True)
             self.assertEqual(self.accounts_move_post(next_job), (200, saved_job))
-            config = self.root / "page-config"
-            _ = shutil.copytree(conf.directory(), config)
-            _ = (config / "accounts.conf").write_text(
-                "# whole: 1..\ngithub_unlock_notice_days=3\n"
-                + "# whole: 1..\ngroup_stop_drain_seconds=10\n"
-                + "# whole: 1..\nrate.lookback_minutes=60\n"
-                + "# whole: 1..\nrate.last_rise_reach_minutes=120\n"
-                + "# whole: 1..\nusage_stale_minutes=10\n"
-                + "# range: 0..100\nnext_move_percent=0\n", encoding="utf-8")
-            _ = (config / "showrunners.conf").write_text("mac_token.account=\n", encoding="utf-8")
             with (patch.object(accounts, "read_status", return_value=observed),
                   patch.object(accounts, "roles_history_file", return_value=self.root / "roles.jsonl"),
                   patch.object(run_out, "READINGS_LOG", self.root / "readings.jsonl"),
                   patch.object(accounts_page, "active_faults", return_value=""),
                   patch.object(login_sittings, "login_requests",
                                return_value=login_sittings.LoginRequests((), login_sittings.NoLoginRequest(), False)),
-                  patch.dict(os.environ, {"CONF_DIR": str(config), "AGENT_NOTES_DIR": str(self.root / "agents")})):
+                  patch.dict(os.environ, {"AGENT_NOTES_DIR": str(self.root / "agents")})):
                 running = self.request(f"{accounts_page.PAGE_PATH}?view=move-form")
             self.assertEqual(running.status, 200)
             running_cell = (f'id="model-count-{running_model.model}-{running_model.effort}-reviewer" tabindex="0"'

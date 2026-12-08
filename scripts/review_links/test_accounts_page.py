@@ -43,7 +43,9 @@ from scripts.message import session_records, sessions
 from scripts.production import staff, worker_admission
 from scripts.review_links import accounts_page, console_theme, console_tune, new_item_dialog, page_frame, serve
 from scripts.review_links.server_test_support import started_review_server
-from scripts.review_links.setting_controls_test_support import assert_shared_switches, copy_console_config_fixture
+from scripts.review_links.setting_controls_test_support import (
+    assert_shared_switches, copy_console_config_fixture, write_accounts_console_config,
+)
 from scripts.whoami import account, agent_accounts, github_unlock, note_file, quota_state, run_out, usage_store
 from scripts.whoami.account_test_support import create_claude_account, stored_room
 from scripts.whoami.credit_accounts_test_support import CLAUDE_CREDIT_CASES, hold_credit_accounts
@@ -762,13 +764,21 @@ class AccountsPageTests(unittest.TestCase):
         _ = self.enterContext(patch.object(machines, "sys", SimpleNamespace(platform="linux")))
         _ = self.enterContext(patch.object(usage_store, "store_file", return_value=scratch / "home" / "usage.json"))
         _ = self.enterContext(patch.object(moves, "store_file", return_value=scratch / "moves.jsonl"))
-        source_config = Path(__file__).resolve().parents[2] / "config"
-        _ = copy_console_config_fixture(source_config, configuration)
+        if self._testMethodName == self.test_document_jobs_show_local_counts_and_names_independently_of_the_peer.__name__:
+            _ = write_accounts_console_config(configuration)
+            _ = self.enterContext(patch.object(accounts_page, "active_faults", return_value=""))
+            _ = self.enterContext(patch.object(github_unlock, "read_all", return_value=()))
+            _ = self.enterContext(patch.object(login_sittings, "login_requests",
+                return_value=login_sittings.LoginRequests((), login_sittings.NoLoginRequest(), False)))
+            _ = self.enterContext(patch.object(accounts, "roles_history_file", return_value=scratch / "roles.jsonl"))
+        else:
+            source_config = Path(__file__).resolve().parents[2] / "config"
+            _ = copy_console_config_fixture(source_config, configuration)
+            _ = write_config_fixture(configuration / "accounts.conf", ACCOUNT_SETTINGS + LOGIN_CARD_SETTINGS)
+            _ = write_config_fixture(configuration / "console.conf", PAGE_STATUS_SETTINGS)
+            _ = write_config_fixture(configuration / "review_links.conf", "page_refresh_seconds=15\naccounts_page_seconds=30\n")
+            _ = write_config_fixture(configuration / "shutdown.conf", "move.stuck_seconds=75\n")
         registry = configuration / "models.conf"
-        _ = write_config_fixture(configuration / "accounts.conf", ACCOUNT_SETTINGS + LOGIN_CARD_SETTINGS)
-        _ = write_config_fixture(configuration / "console.conf", PAGE_STATUS_SETTINGS)
-        _ = write_config_fixture(configuration / "review_links.conf", "page_refresh_seconds=15\naccounts_page_seconds=30\n")
-        _ = write_config_fixture(configuration / "shutdown.conf", "move.stuck_seconds=75\n")
         _ = (configuration / "statusline.conf").write_text(
             "account.claude1=#af875f\naccount.claude2=#b294bb\naccount.codex2=#123456\nrole.unit-director=#d7af00\n"
             + "model.claude-opus-5-5=#e08a5c\n",
@@ -5584,39 +5594,43 @@ window.accountsMoveAdapter={
             self.assertIsInstance(admitted.row.ownership, staff.LegacyOwnership)
             return staff.set_worker_role(admitted.row.id, staff.KnownWorkerRole(role))
 
-        designer = worker("pass", "astra-designer")
-        reviewer = replace(worker("review-job", "astra-reviewer"), paused=staff.Paused(AT.isoformat(), "fixture", "test"))
+        def bind_job(member: staff.StaffRow, role: str) -> staff.StaffRow:
+            return replace(member, ownership=staff.RecordedOwnership(1, "codex", "natedev"),
+                unknown_fields={"job_binding": {"job_id": str(member.id), "role": role, "owner_generation": 1}})
+
+        designer = bind_job(worker("pass", "review"), "designer")
+        reviewer = replace(bind_job(worker("review-job", "review"), "reviewer"),
+                           paused=staff.Paused(AT.isoformat(), "fixture", "test"))
         ordinary = worker("pass", "review", second_director)
-        peer = worker("peer-design", "astra-designer")
-        membership = staff.StaffSnapshot((showrunner, director, second_director, designer, reviewer, ordinary))
+        peer = bind_job(worker("peer-design", "astra-designer"), "designer")
+        finished = replace(bind_job(worker("finished", "astra-designer"), "designer"),
+                           exited=staff.Exited(AT.isoformat(), "fixture", "Job finished."))
+        unbound = worker("unbound", "astra-reviewer")
+        membership = staff.StaffSnapshot((showrunner, director, second_director, designer, reviewer, ordinary,
+                                          finished, unbound))
         _ = staff_file.write_text(replace(membership, rows=(*membership.rows, peer)).encode(), encoding="utf-8")
 
         astra = accounts.ObservedSessionModel("gpt-6.2-astra", "xhigh")
         sol = accounts.ObservedSessionModel("gpt-6.2-sol", "high")
+        non_job_model = accounts.ObservedSessionModel("gpt-6.2-sol", "medium")
+        states: dict[str, session_state.SessionState] = {
+            member.current_session: "paused" if member == reviewer else "busy"
+            for member in (designer, reviewer, ordinary, finished, unbound)}
         fixture = replace(status_row("codex1"), tool="codex", folder=str(folder), roles=("workers",),
                           selected_roles=("workers",),
-                          role_counts=(accounts.RoleSessionCounts(2, 0, 1, 0),),
-                          sessions=(
-                              accounts.AccountSessionDocument(session=designer.current_session, state="busy"),
-                              accounts.AccountSessionDocument(session=reviewer.current_session, state="paused"),
-                              accounts.AccountSessionDocument(session=ordinary.current_session, state="busy"),
-                          ), named_sessions_by_role={"workers": (
-                              accounts.NamedSession(designer.name, "busy"),
-                              accounts.NamedSession(reviewer.name, "paused"),
-                              accounts.NamedSession(ordinary.name, "busy"),
-                          )}, models_by_role={"workers": Counter({astra: 2, sol: 1})},
-                          model_names_by_role={"workers": {
-                              astra: accounts.ModelSessionNames([designer.name, reviewer.name]),
-                              sol: accounts.ModelSessionNames([ordinary.name]),
-                          }})
+                          role_counts=(accounts.RoleSessionCounts(4, 0, 1, 0),))
+        panes_by_member = ((designer, "w1:p1"), (reviewer, "w1:p2"), (finished, "w1:p3"),
+                           (unbound, "w1:p4"), (ordinary, "w1:p5"))
         observed = accounts.LocalRoleSessions(
-            counts={(folder, "workers"): {row["session"]: row["state"] for row in fixture.sessions}},
+            counts={(folder, "workers"): states},
             members={}, inputs=(), session_lines=(), continuation_lines=(), claude_registry_unreadable=False,
             running_claude_sessions=frozenset(),
             models={(folder, designer.current_session): astra, (folder, reviewer.current_session): astra,
-                    (folder, ordinary.current_session): sol},
-            model_session_names={(folder, member.current_session): member.name
-                                 for member in (designer, reviewer, ordinary)})
+                    (folder, ordinary.current_session): sol, (folder, finished.current_session): non_job_model,
+                    (folder, unbound.current_session): non_job_model},
+            model_session_names={(folder, member.current_session): member.name for member, _ in panes_by_member},
+            document_workers={designer.current_session: accounts.DocumentJobSession("designer", designer.name),
+                              reviewer.current_session: accounts.DocumentJobSession("reviewer", reviewer.name)})
         rows = (fixture, replace(status_row("codex2"), tool="codex", roles=("spare",),
                                  role_counts=(accounts.NoRoleCount(),)))
         peer_file = self.review_root.parent / "peer-counts.json"
@@ -5635,15 +5649,15 @@ window.accountsMoveAdapter={
             self.assertNotIn("mac", without_peer.rows[1].role_counts_by_machine)
             self.assertIn("mac unavailable: counts are natedev only", without_peer.problems)
 
-        def render(counts: accounts.MachineRoleCounts, members: staff.StaffSnapshot, *, capacity: bool) -> str:
+        def render(counts: accounts.MachineRoleCounts, *, capacity: bool) -> str:
             reading = accounts.StatusReading(counts.rows, counts.problems, (), timezone.utc, AT)
             with (patch.object(accounts, "read_status", return_value=reading),
                   patch.object(quota_state, "no_worker_mode", return_value=not capacity)):
-                return accounts_page.page(document_jobs=accounts_page.DocumentJobSessions(members, observed)).decode()
+                return accounts_page.page(document_jobs=observed).decode()
 
-        available = render(with_peer, replace(membership, rows=(*membership.rows, peer)), capacity=True)
-        unavailable = render(without_peer, membership, capacity=True)
-        no_capacity = render(without_peer, membership, capacity=False)
+        available = render(with_peer, capacity=True)
+        unavailable = render(without_peer, capacity=True)
+        no_capacity = render(without_peer, capacity=False)
         peer_row = replace(with_peer.rows[1], role_counts_by_machine={
             "mac": {"designer": {"busy": 1, "idle": 0, "paused": 0, "exited": 0, "total": 1}},
         })
@@ -5659,9 +5673,9 @@ window.accountsMoveAdapter={
             return accounts.StatusReading((with_peer.rows[0], peer_row), without_peer.problems, (), timezone.utc, AT,
                                           local_sessions=local)
 
-        panes = {director.id: [worker_panes.OpenWorker(member, pane, "", herdr.AgentStatus.WORKING)
-                              for member, pane in ((designer, "w1:p1"), (reviewer, "w1:p2"))],
-                 second_director.id: [worker_panes.OpenWorker(ordinary, "w1:p3", "", herdr.AgentStatus.WORKING)]}
+        panes = {parent.id: [worker_panes.OpenWorker(member, pane, "", herdr.AgentStatus.WORKING)
+                            for member, pane in panes_by_member if member.reports_to(parent.id)]
+                 for parent in (director, second_director)}
         with (patch.object(accounts, "read_status", side_effect=read_status) as read,
               patch.object(quota_state, "no_worker_mode", return_value=False),
               patch.object(pane_launch, "record_directory", return_value=launch_records),
@@ -5670,7 +5684,7 @@ window.accountsMoveAdapter={
               patch.object(sessions, "read_registry", return_value=sessions.RegistryRead((), ())),
               patch.object(sessions, "running_sessions", return_value=[]),
               patch.object(staff.StaffSnapshot, "backends", new_callable=PropertyMock,
-                           return_value={member.id: staff.CodexBackend(folder) for member in (designer, reviewer, ordinary)}),
+                           return_value={member.id: staff.CodexBackend(folder) for member, _ in panes_by_member}),
               patch.object(worker_panes, "observe_parents", return_value=panes),
               patch.object(accounts, "_session_counts_machine", return_value="natedev"),
               patch.object(accounts.SessionModelReader, "worker", side_effect=read_model) as model_read,
@@ -5693,7 +5707,7 @@ window.accountsMoveAdapter={
                         read.assert_called_once()
                         self.assertEqual(model_read.call_args_list, [
                             call(folder, member.current_session, "codex", staff_pane=pane, pid=None)
-                            for member, pane in ((designer, "w1:p1"), (reviewer, "w1:p2"), (ordinary, "w1:p3"))
+                            for member, pane in panes_by_member
                         ])
                         pages.append(page)
             finally:
@@ -5720,13 +5734,13 @@ window.accountsMoveAdapter={
         )
         for label, row in incomplete_counts:
             with self.subTest(worker_reading=label):
-                partial = render(replace(without_peer, rows=(row, without_peer.rows[1])), membership, capacity=True)
+                partial = render(replace(without_peer, rows=(row, without_peer.rows[1])), capacity=True)
                 for heading in ("Roles", "Models"):
                     table = re.compile(rf'<table\b[^>]* aria-label="{heading}">.*?</table>', re.S)
                     self.assertEqual(table.findall(partial), table.findall(unavailable))
 
         no_worker_role = replace(fixture, roles=(), role_counts=(), selected_roles=())
-        partial = render(replace(without_peer, rows=(no_worker_role, without_peer.rows[1])), membership, capacity=True)
+        partial = render(replace(without_peer, rows=(no_worker_role, without_peer.rows[1])), capacity=True)
         for role, member in (("designer", designer), ("reviewer", reviewer)):
             with self.subTest(missing_worker_role=role):
                 cell = (f'id="model-count-{astra.model}-{astra.effort}-{role}" tabindex="0"'
@@ -5743,6 +5757,9 @@ window.accountsMoveAdapter={
                 self.assertIn(f'id="model-count-{model.model}-{model.effort}-{role}" tabindex="0"'
                               + f' aria-label="1: {member.name}" data-model-sessions="{member.name}"', markup)
         self.assertNotIn("held", markup.casefold())
+        self.assertIn(f'aria-label="2: {finished.name}, {unbound.name}"', markup)
+        for role in ("designer", "reviewer"):
+            self.assertNotIn(f'id="model-count-{non_job_model.model}-{non_job_model.effort}-{role}"', markup)
         self.assertIn(f"1 paused ({reviewer.name})", available)
         for role in ("designer", "reviewer"):
             setting = source.format(role=role)

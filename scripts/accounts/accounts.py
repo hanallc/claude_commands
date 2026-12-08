@@ -5981,6 +5981,11 @@ class UpcomingMoves:
 
 
 @dataclass(frozen=True)
+class LocalSessionsNotObserved:
+    """This status reading has no local session observation."""
+
+
+@dataclass(frozen=True)
 class StatusReading:
     rows: tuple[StatusRow, ...]
     notes: tuple[str, ...]
@@ -5995,7 +6000,7 @@ class StatusReading:
     live_claude_accounts: frozenset[tuple[str, str]] = frozenset()
     # The notes that ask nate for a step by hand, such as a login. Other notes are faults.
     hand_steps: tuple[str, ...] = ()
-    local_sessions: LocalRoleSessions | None = None
+    local_sessions: LocalRoleSessions | LocalSessionsNotObserved = field(default_factory=LocalSessionsNotObserved)
 
 
 @dataclass(frozen=True)
@@ -8135,6 +8140,12 @@ def status_report(*, detail: bool = False, source: UsageSource = REFRESH_STALE_U
 
 
 @dataclass(frozen=True)
+class DocumentJobSession:
+    role: Literal["designer", "reviewer"]
+    name: str
+
+
+@dataclass(frozen=True)
 class LocalRoleSessions:
     """One local observation supplies counts and detail output."""
 
@@ -8150,7 +8161,29 @@ class LocalRoleSessions:
     running_claude_folders: frozenset[Path] = frozenset()
     live_claude_accounts: frozenset[tuple[str, str]] = frozenset()
     running_since: dict[Path, datetime] = field(default_factory=dict)
-    document_workers: tuple[staff.StaffRow, ...] = ()
+    document_workers: dict[str, DocumentJobSession] = field(default_factory=dict)
+
+
+def _observed_document_jobs(membership: staff.StaffSnapshot, identities: set[str]) -> dict[str, DocumentJobSession]:
+    from scripts.production import staff
+
+    jobs: dict[str, DocumentJobSession] = {}
+    for identity, row in membership.rows_by_current_session.items():
+        if identity not in identities or row.kind != "worker":
+            continue
+        # Read the binding from the saved row format.
+        binding = row.to_json().get("job_binding")
+        if not isinstance(binding, dict):
+            continue
+        fields = cast(dict[str, object], binding)
+        role, job_id, generation = fields.get("role"), fields.get("job_id"), fields.get("owner_generation")
+        if (role not in ("designer", "reviewer") or not isinstance(job_id, str) or not job_id
+                or type(generation) is not int or generation < 1):
+            continue
+        owner = staff.resolve_native_owner(membership, identity)
+        if isinstance(owner, staff.StaffOwner) and owner.generation == generation:
+            jobs[identity] = DocumentJobSession(role, row.name)
+    return jobs
 
 
 def _model_fields(value: object) -> dict[str, object]:
@@ -8826,9 +8859,7 @@ def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, inc
             if include_models and isinstance(model := model_reader.codex(directory, member.current_session), ObservedSessionModel):
                 models[directory, member.current_session] = model
     worker_ids = {identity for (_, role), states in counts.items() if role == "workers" for identity in states}
-    document_workers = tuple(row for identity, row in membership.rows_by_current_session.items()
-        if identity in worker_ids and row.kind == "worker" and isinstance(row.role, staff.KnownWorkerRole)
-        and row.role.value in ("astra-designer", "astra-reviewer"))
+    document_workers = _observed_document_jobs(membership, worker_ids)
     return LocalRoleSessions(counts, members, tuple(str(path) for path in sorted(inputs)),
                              tuple(session_lines), (), bool(registry.unreadable), frozenset(live), models, names,
                              frozenset(running_claude_folders), live_claude_accounts, running_since, document_workers)

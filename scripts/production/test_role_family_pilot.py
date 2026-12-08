@@ -130,8 +130,17 @@ status.accounts.age_limit_seconds=45
             models[folder, identity] = model
             names[folder, identity] = member.name
         rows = tuple(accounts_row(label, self.root / f".{label}") for label in ("claude1", "codex2"))
-        document_workers = tuple(member for member, role, _ in members if role == "workers"
-            and isinstance(member.role, staff.KnownWorkerRole) and member.role.value in ("astra-designer", "astra-reviewer"))
+        document_workers: dict[str, accounts.DocumentJobSession] = {}
+        for member, measured_role, _ in members:
+            if measured_role != "workers" or not isinstance(member.role, staff.KnownWorkerRole):
+                continue
+            match member.role.value:
+                case "astra-designer":
+                    document_workers[member.current_session] = accounts.DocumentJobSession("designer", member.name)
+                case "astra-reviewer":
+                    document_workers[member.current_session] = accounts.DocumentJobSession("reviewer", member.name)
+                case _:
+                    pass
         observed = accounts.LocalRoleSessions(counts, {}, (), (), (), False, frozenset(), models, names,
                                              document_workers=document_workers)
         counted, _ = accounts._count_role_sessions(rows, observed)  # pyright: ignore[reportPrivateUsage]
