@@ -816,7 +816,6 @@ class CopyDeletion:
     contents: TreeManifest
     source_targets: dict[Path, Path]
     destination: VerifiedPublication
-    before_remove: Callable[[], None] = lambda: None
 
     def check_source(self, source: int, name: str, path: Path, info: os.stat_result, mount: int) -> Path:
         expected = self.contents.get(path)
@@ -836,7 +835,6 @@ class MergeStageDeletion:
     root: Path
     entries: dict[Path, MovedSourceEntry | RetainedStageEntry]
     destination: VerifiedPublication
-    before_remove: Callable[[], None]
 
     def check_entry(self, path: Path, entry: TreeEntry) -> None:
         saved = self.entries.get(path)
@@ -871,7 +869,6 @@ def checked_removal(proof: CopyDeletion | MergeStageDeletion | None, parent: int
     if proof is None:
         yield
         return
-    proof.before_remove()
     if path != TREE_ROOT:
         proof.check_parent_metadata(parent, path.parent)
     publication = proof.destination
@@ -1305,20 +1302,17 @@ def check_copy_idle(source: Path, session_pids: frozenset[int]) -> None:
     check_source_idle(source, session_records.read_registry(), lambda: process_uses((source,), session_pids))
 
 
-@dataclass(frozen=True)
-class MergeIdleCheck:
-    move: PlannedCopy
-    sessions: Path
-    session_pids: frozenset[int]
-
-    def __call__(self) -> None:
-        require_session_stopped(self.move.session_id, session_records.read_registry())
-        paths = (self.move.source, self.move.target, self.sessions / JOURNAL / STAGED)
-        # The mover keeps read descriptors open while it checks paths.
-        uses = tuple(use for use in process_uses(paths, self.session_pids)
-                     if (use[1], use[2]) != (os.getpid(), tmp_sweep.HOLDS_FILE))
-        for path in paths:
-            require_idle(path, uses)
+def check_merge_idle(move: PlannedCopy, stage: Path, session_pids: frozenset[int],
+                     *, source_removal: bool = False) -> None:
+    require_session_stopped(move.session_id, session_records.read_registry())
+    paths = (move.source, move.target, stage)
+    uses = process_uses(paths, session_pids)
+    if source_removal:
+        require_idle(move.source, uses)
+    # The mover keeps read descriptors open while it checks paths.
+    external_uses = tuple(use for use in uses if (use[1], use[2]) != (os.getpid(), tmp_sweep.HOLDS_FILE))
+    for path in paths:
+        require_idle(path, external_uses)
 
 
 @contextmanager
@@ -1484,13 +1478,11 @@ def preflight_merge_renames(plan: MergePlan, staged: int, published: int, target
                 simulated[target] = state.origin
 
 
-def publish_merge_renames(plan: MergePlan, staged: int, published: int, check_idle: MergeIdleCheck) -> None:
-    target_path = check_idle.move.target
-    stage_path = check_idle.sessions / JOURNAL / STAGED
+def publish_merge_renames(plan: MergePlan, staged: int, published: int, move: PlannedCopy, stage_path: Path) -> None:
+    target_path = move.target
     device = os.fstat(published).st_dev
     for step in plan.renames:
         with merge_rename_parents(step, staged, published, target_path) as (before, after):
-            check_idle()
             entry = stat_at(before, step.path.name)
             current = stat_at(after, step.target.name)
             state = merge_rename_state(step, entry, current, device, target_path)
@@ -1499,9 +1491,10 @@ def publish_merge_renames(plan: MergePlan, staged: int, published: int, check_id
                 origin = MoveEntry(origin_root / step.path.parent, before, step.path.name, state.origin)
                 destination = MoveEntry(target_path / step.target.parent, after, step.target.name,
                                         VacantDestination.ENTRY)
-                require_final_move(check_idle.move.session_id, origin, destination)
+                require_final_move(move.session_id, origin, destination)
                 rename_exclusive(before, step.path.name, after, step.target.name)
             else:
+                require_session_stopped(move.session_id, session_records.read_registry())
                 os.fsync(after)
                 os.fsync(before)
 
@@ -1528,9 +1521,10 @@ def verify_before_publication(job: MoveJournal, verified: VerifiedCopy, source: 
 
 
 def publish_verified_merge(job: MoveJournal, state: VerifiedStage | MergePlan, destination: ExistingSessionLeaf,
-                           target: int, journal: int, check_idle: MergeIdleCheck) -> MergePlan:
+                           target: int, journal: int, sessions: Path, session_pids: frozenset[int]) -> MergePlan:
     move = job.move
-    check_idle()
+    stage_path = sessions / JOURNAL / STAGED
+    check_merge_idle(move, stage_path, session_pids)
     with (child_directory(target, move.target.name, mount=mount_identity(target)) as published,
           child_directory(journal, STAGED, mount=mount_identity(journal)) as staged):
         if not destination.folder.matches(os.fstat(published)):
@@ -1543,7 +1537,7 @@ def publish_verified_merge(job: MoveJournal, state: VerifiedStage | MergePlan, d
         if isinstance(state, VerifiedStage):
             replace(job, state=plan).save(journal)
         try:
-            publish_merge_renames(plan, staged, published, check_idle)
+            publish_merge_renames(plan, staged, published, move, stage_path)
         except LiveSource:
             raise
         except (OSError, MoveRefused) as error:
@@ -1554,7 +1548,6 @@ def publish_verified_merge(job: MoveJournal, state: VerifiedStage | MergePlan, d
 def resume_copy(job: MoveJournal, journal: int, roots: MoveRoots, root_fd: int,
                 session_pids: frozenset[int]) -> int:
     move = job.move
-    check_merge_idle = MergeIdleCheck(move, roots.sessions, session_pids)
     with source_parent(roots, move) as source:
         old = stat_at(source, move.source.name)
         if old is not None and not job.source.matches(old):
@@ -1586,7 +1579,7 @@ def resume_copy(job: MoveJournal, journal: int, roots: MoveRoots, root_fd: int,
                 if old is not None:
                     if not isinstance(state, (VerifiedStage, MergePlan)):
                         raise MoveRefused("the merge stage has not been verified")
-                    state = publish_verified_merge(job, state, destination, target, journal, check_merge_idle)
+                    state = publish_verified_merge(job, state, destination, target, journal, roots.sessions, session_pids)
             elif isinstance(state, VerifiedCopy):
                 if new is None:
                     check_copy_idle(move.source, session_pids)
@@ -1605,7 +1598,7 @@ def resume_copy(job: MoveJournal, journal: int, roots: MoveRoots, root_fd: int,
             else:
                 raise MoveRefused("merge has no journaled destination")
             require_parent_path(move.target.parent, target)
-            size = finish_copy(job, state, source, target, journal, check_merge_idle)
+            size = finish_copy(job, state, source, target, journal, roots.sessions, session_pids)
 
         clear_journal(journal)
         return size
@@ -1636,9 +1629,9 @@ def sync_merge_destination(verified: MergePlan, published: VerifiedPublication,
 
 
 def finish_copy(job: MoveJournal, verified: VerifiedCopy | MergePlan, source: int, target: int, journal: int,
-                check_merge_idle: MergeIdleCheck) -> int:
+                sessions: Path, session_pids: frozenset[int]) -> int:
     move = job.move
-    session_pids = check_merge_idle.session_pids
+    stage_path = sessions / JOURNAL / STAGED
     require_parent_path(move.source.parent, source)
     remaining: TreeManifest = {}
     source_identities: EntryIdentities = {}
@@ -1646,7 +1639,7 @@ def finish_copy(job: MoveJournal, verified: VerifiedCopy | MergePlan, source: in
     source_present = stat_at(source, move.source.name) is not None
     source_mount = mount_identity(source)
     if source_present:
-        check_copy_idle(move.source, session_pids)
+        require_session_stopped(move.session_id, session_records.read_registry())
         with child_directory(source, move.source.name, mount=source_mount) as original:
             if not job.source.matches(os.fstat(original)):
                 raise MoveRefused("source changed before deletion")
@@ -1669,7 +1662,7 @@ def finish_copy(job: MoveJournal, verified: VerifiedCopy | MergePlan, source: in
                         or placed not in expected or not entry.same_content(expected[placed])):
                     raise MoveRefused(f"{path}: source contains data outside the verified merge")
                 source_targets[path] = placed
-            sync_merge_destination(verified, publication, move.target, check_merge_idle.sessions)
+            sync_merge_destination(verified, publication, move.target, sessions)
         elif any(expected.get(path) != entry for path, entry in remaining.items()):
             raise MoveRefused("source contains data outside the verified copy")
         if source_present:
@@ -1678,10 +1671,11 @@ def finish_copy(job: MoveJournal, verified: VerifiedCopy | MergePlan, source: in
             if not verified.folder.matches(stat_at(target, move.target.name)):
                 raise MoveRefused("published copy changed before source deletion")
             proof = CopyDeletion(move.source, source_identities, remaining, source_targets, publication)
+            # Check for open files before opening the source directory.
             if isinstance(verified, MergePlan):
-                proof = replace(proof, before_remove=check_merge_idle)
-            # Close the source scan before checking for open files.
-            check_copy_idle(move.source, session_pids)
+                check_merge_idle(move, stage_path, session_pids, source_removal=True)
+            else:
+                check_copy_idle(move.source, session_pids)
             with child_directory(source, move.source.name, mount=source_mount) as original:
                 if not job.source.matches(os.fstat(original)):
                     raise MoveRefused("source changed before deletion")
@@ -1693,11 +1687,11 @@ def finish_copy(job: MoveJournal, verified: VerifiedCopy | MergePlan, source: in
             if not verified.folder.matches(stat_at(target, move.target.name)):
                 raise MoveRefused("published merge changed before stage cleanup")
             if stat_at(journal, STAGED) is not None:
+                check_merge_idle(move, stage_path, session_pids)
                 with child_directory(journal, STAGED, mount=mount_identity(journal)) as staged:
                     if not verified.stage.matches(os.fstat(staged)):
                         raise MoveRefused("the verified merge stage changed before cleanup")
-                    stage_path = check_merge_idle.sessions / JOURNAL / STAGED
-                    stage_proof = MergeStageDeletion(stage_path, verified.source_entries, publication, check_merge_idle)
+                    stage_proof = MergeStageDeletion(stage_path, verified.source_entries, publication)
                     remove_tree(journal, STAGED, staged, mount_identity(journal), stage_proof)
             return verified.source_bytes
         return sum(entry.size_bytes for entry in expected.values())
@@ -1824,7 +1818,7 @@ def start_copy(validated: ValidatedCopy, names: DestinationNames, roots: MoveRoo
     try:
         names.remember(validated.destination, root_fd, mount, writes)
         selection.close()
-        check_copy_idle(move.source, session_pids)
+        require_session_stopped(move.session_id, session_records.read_registry())
         with child_directory(root_fd, JOURNAL, create=True, mount=mount, on_write=writes.begin) as journal:
             writes.begin()
             job.save(journal)
