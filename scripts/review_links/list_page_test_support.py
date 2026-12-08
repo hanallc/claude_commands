@@ -7,13 +7,14 @@ import os
 import re
 import shlex
 import shutil
+import socket
 import subprocess
 import tempfile
 import threading
 import time
 import unittest
 from collections.abc import Callable, Generator, Mapping
-from contextlib import contextmanager, redirect_stdout
+from contextlib import contextmanager, redirect_stdout, suppress
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -22,7 +23,6 @@ from typing import BinaryIO, ClassVar, Concatenate, Literal, NotRequired, TypedD
 from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlencode, urlsplit
 from uuid import uuid4
-from xml.etree import ElementTree
 from scripts.console_text.test_support import accepting_console_text
 from scripts.agents.remote import local_machine
 from scripts.lib import atomic_file, conf, file_lock
@@ -32,8 +32,9 @@ from scripts.lint.memory_test_support import write_config_fixture
 from scripts.review_links.test_page_question import question_outcome
 from scripts.production import (change_review, delivery_state, investigation, list_exchange, record_store, repeat_rule,
                                 staff, the_list, update_registration)
+from scripts.review_links import list_question_delivery
 from scripts.review_links import console, list_page, serve, settings_page, staff_names, studio_cache, studio_page
-from scripts.review_links import (answer_sources, change_browser, change_page, new_item_dialog, page_question,
+from scripts.review_links import (answer_sources, change_browser, change_page, new_item_dialog, question_answers,
                                   question_record)
 from scripts.review_links import review_actions, review_items, review_page, review_submissions, send_hold
 from scripts.review_links.browser_test_support import Chrome, MarionetteFirefox, firefox_probe_results, shared_firefox
@@ -55,7 +56,7 @@ NOW = datetime(2026, 11, 16, 18, tzinfo=UTC)
 STATE_CHIPS = {
     the_list.ItemState.NEW: list_page.ListChip.NEW,
     the_list.ItemState.WORKING: list_page.ListChip.WORKING,
-    the_list.ItemState.ANSWERED: list_page.ListChip.ANSWERED,
+    the_list.ItemState.ANSWERED: list_page.ListChip.DELIVERED,
     the_list.ItemState.SCHEDULED: list_page.ListChip.NEW,
     the_list.ItemState.DELIVERED: list_page.ListChip.DELIVERED,
     the_list.ItemState.QUEUED: list_page.ListChip.NEW,
@@ -70,14 +71,12 @@ def without_scripts(markup: str) -> str:
 
 class FixtureCardFields(TypedDict):
     parked: bool
-    visibility: the_list.WaitingForAnswer | the_list.QuestionAttention
-    unread_answers: frozenset[the_list.UnreadAnswerId]
+    visibility: list_question_delivery.WaitingForAnswer | list_question_delivery.QuestionAttention
+    replies: list_page.UnreadItemReplies
     schedule: list_page.DisplayedSchedule
     mark: list_page.TopPriorityMark
-    linked_records: Mapping[tuple[Path, int], list_page.ListRecord]
     links: list_page.ListLinks
     change_keys: NotRequired[frozenset[str]]
-    change_read: NotRequired[str]
 
 
 def rows_with_fixture_cards[**P](
@@ -96,13 +95,12 @@ def rows_with_fixture_cards[**P](
         schedule = fields["schedule"]
         parking_label = list_page.field_html("parked_until", item.parked_until, today, names) if fields["parked"] else ""
         body = list_page.details(
-            entry, today, secret, reviews, names, fields["visibility"], fields["unread_answers"],
+            entry, today, secret, reviews, names, fields["visibility"], fields["replies"],
             parking_label=parking_label, schedule=schedule, mark=fields["mark"],
             progress=list_page.item_progress(item, names, schedule),
             routing=list_page.list_routing(names.members, conf.read("review_links")),
-            linked_items=list_page.linked_items_html(entry, fields["linked_records"], secret, links,
-                                                   list_page.ItemSequence.of(item, links)),
-            change_keys=fields.get("change_keys", frozenset()), change_read=fields.get("change_read", ""), links=links,
+            linked_items=list_page.sequence_html(entry, links.group(item, today), names.members, secret),
+            change_keys=fields.get("change_keys", frozenset()), links=links,
         )
         revision = list_page.detail_revision(item, body, secret)
         start, end, _ = row.rpartition("</td></tr></tbody>")
@@ -118,12 +116,6 @@ FIXTURE_DATE = "Nov 16"
 # A New item send in the live window test makes up to three real server saves and a recipient read.
 # A loaded gate machine can take more than 5 s for them, so each step has 30 s; a hang still fails.
 LIVE_WINDOW_STEP_MS = 30_000
-
-
-def linked_rows(section: ElementTree.Element) -> list[tuple[str, ...]]:
-    """Read each linked item row as its item, state and ETA cells."""
-    return [tuple(''.join(cell.itertext()) for cell in list(row)[:3])
-            for row in section.findall('ul/li') if row.get('data-link-head') is None and row.get('data-link-add') is None]
 
 
 AWAIT_STUDIO_FORM = r"""(row=>new Promise((resolve,reject)=>{
@@ -273,7 +265,7 @@ class ListPageFixture(unittest.TestCase):
         cls._firefox = None
         config = cls.browser_root / "config"
         config.mkdir()
-        _ = (config / "the_list.conf").write_text("# whole: 1..\nseries_run_limit=730\n# whole: 1..\nmax_tags=3\n")
+        _ = write_config_fixture(config / "the_list.conf", "series_run_limit=730\nmax_tags=3\n")
         _ = write_config_fixture(config / "production.conf", "# whole: 20..\nquestion_title_max_chars=100\n")
         _ = (config / "statusline.conf").write_text(
             "role.showrunner=#a379fd\nrole.unit-director=#ffaf02\n"
@@ -1343,22 +1335,11 @@ async function studioUntil(condition,message){
                 server.shutdown()
                 thread.join(TEST_HANG_GUARD_SECS)
 
-    def check_list_tag_editor(self, steps: str) -> None:
-        self.check_list_browser_actions(r'''
- const summary=()=>row().querySelector('.list-row');
- const editor=()=>row().querySelector('.list-row [data-tag-editor]');
- const input=()=>editor().querySelector('[data-tag-input]');
- const tags=()=>JSON.parse(row().dataset.tags ?? '[]');
- const type=text=>{input().value=text;input().dispatchEvent(new Event('input',{bubbles:true}));};
- const enter=text=>{type(text);input().dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true}));};
- await wait(()=>editor());
- input().focus();
-''' + steps, open_number=1)
-
-    def check_list_browser_actions(self, steps: str, *, open_number: int) -> None:
+    def check_list_browser_actions(self, steps: str, *, open_number: int, undo_seconds: int = 10,
+                                   remove_undo_seconds: int = 5) -> None:
         root = self.root / "reviews"
         config = self.root / "config" / "review_links.conf"
-        _ = config.write_text(config.read_text().replace("undo_seconds=0", "undo_seconds=10"))
+        _ = write_config_fixture(config, f"undo_seconds={undo_seconds}\nundo_seconds.remove={remove_undo_seconds}\n")
         results: list[list[str]] = []
         complete = threading.Event()
         probe = r'''<script>
@@ -1384,8 +1365,11 @@ async function studioUntil(condition,message){
             @override
             def send_head(self) -> BinaryIO | None:
                 if self.path == list_page.PAGE_PATH:
-                    markup = list_page.render(root, include_counts=False).decode()
-                    self.html_response(200, markup.replace("</body>", probe + "</body>").encode())
+                    server = cast(serve.ReviewLinksServer, self.server)
+                    markup = list_page.render(root, include_counts=False,
+                                              held_unlinks=server.send_holds.sequence_unlinks()).decode()
+                    content = markup.replace("</body>", probe + "</body>").encode()
+                    self.html_response(200, self.studio_picture_deletes(content))
                     return None
                 return super().send_head()
 
@@ -1522,7 +1506,7 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
 </script>'''
         page = page.replace(b"</body>", probe.replace(b"READABLE", json.dumps(readable).encode()) + b"</body>", 1)
         self.assertEqual(window_probe_results(
-            {list_page.PAGE_PATH: page, review_page.PAGE_PATH: card}, list_page.PAGE_PATH, "firefox"), [[]])
+            {list_page.PAGE_PATH: page, list_page.STUDIO_CARD_PATH: card}, list_page.PAGE_PATH, "firefox"), [[]])
 
     @contextmanager
     def studio_review_server(self) -> Generator[str]:
@@ -1531,13 +1515,29 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
               patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
               patch.object(change_page, "recover_pending"), patch.object(list_page, "recover_pending"),
               started_review_server(("127.0.0.1", 0), root, initialize_review=True) as server):
+            # Request threads are daemons, and shutdown() does not wait for them. A thread that
+            # outlives the test reads the next test's state folder from the shared environment.
+            requests: list[tuple[threading.Thread, socket.socket]] = []
+            serve_request = server.process_request_thread
+
+            def tracked(request: socket.socket, client_address: tuple[str, int]) -> None:
+                requests.append((threading.current_thread(), request))
+                serve_request(request, client_address)
+
             worker = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
-            worker.start()
-            try:
-                yield f"http://127.0.0.1:{server.server_port}"
-            finally:
-                server.shutdown()
-                worker.join(5)
+            with patch.object(server, "process_request_thread", tracked):
+                worker.start()
+                try:
+                    yield f"http://127.0.0.1:{server.server_port}"
+                finally:
+                    server.shutdown()
+                    worker.join(5)
+                    for thread, request in requests:
+                        # An idle keep-alive connection reads the end and stops; a running request finishes.
+                        with suppress(OSError):
+                            request.shutdown(socket.SHUT_RD)
+                        thread.join(TEST_HANG_GUARD_SECS)
+                        self.assertFalse(thread.is_alive(), f"{thread.name} still runs after the server stopped")
 
     def open_studio_review_fixture(self, origin: str, fragment: str = "") -> None:
         browser = self.chrome()
@@ -1555,10 +1555,18 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
  const row=number=>document.querySelector('[data-list-item][data-number="'+number+'"]');
  const close=()=>dialog.querySelector('[data-close]').click();
  const paint=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
- const until=predicate=>new Promise(resolve=>{
-  const observer=new MutationObserver(ready);
-  function ready(){if(predicate()){observer.disconnect();resolve();}}
-  observer.observe(document.body,{subtree:true,childList:true,attributes:true});ready();
+ const until=(predicate,complete)=>new Promise((resolve,reject)=>{
+  const observer=new MutationObserver(()=>ready());
+  const fail=error=>{observer.disconnect();reject(error);};
+  function ready(message){
+   try{
+    if(predicate()){observer.disconnect();resolve();}
+    else if(message) fail(new Error(message));
+   }catch(error){fail(error);}
+  }
+  observer.observe(document.body,{subtree:true,childList:true,attributes:true,characterData:true});
+  complete?.then(ready,fail);
+  ready();
  });
  async function openRow(item){
   if(!recordIsOpen(item)) item.querySelector('.list-toggle').click();
@@ -1616,6 +1624,56 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
             tuple[the_list.ListItem, change_page.ReviewPage, change_page.DeliveryStatus, list[change_page.MessageDelivery]]]:
         item, page, status = self.linked_change_records(item)
         deliveries: list[change_page.MessageDelivery] = []
+        refresh = "else if(refreshNeeded || parkExpiryOwed) void pageRefresh.refresh(true);"
+        loads = "const linkedChangeLoads=new WeakMap();"
+        loaded = "if(slot.dataset.session===String(session)) delete slot.dataset.session;"
+        change_key = "const key=card.dataset.studioChange;"
+        saving = "    card.dataset.changeSaving='true';"
+        unconfirmed = "unconfirmed:showNotice,undone:showNotice,"
+        finish = "    quick.forEach(control=>control.disabled=false);\n    refreshAfterListSave(refresh);"
+        refresh_ready = "restorePictureDeletes();"
+        for original in (refresh, loads, loaded, change_key, saving, unconfirmed, finish, refresh_ready):
+            self.assertIn(original, list_page.SCRIPT)
+        script = (list_page.SCRIPT
+                  .replace(refresh, refresh.replace("void", "return"), 1)
+                  .replace(loads, r"""let fixtureUnconfirmedVerdict;
+document.addEventListener('click',()=>delete window.fixturePendingChange,true);
+""" + loads, 1)
+                  .replace(loaded, r"""if(slot.dataset.session===String(session)){
+    delete slot.dataset.session;
+    slot.dispatchEvent(new Event('fixture-change-loaded'));
+   }""", 1)
+                  .replace(change_key, change_key + "\n  const fixtureChange=control?.dataset.changeVerdict ? new EventTarget() : null;", 1)
+                  .replace(saving, saving + "\n    if(fixtureChange) window.fixturePendingChange=fixtureChange;", 1)
+                  .replace(unconfirmed, r"""unconfirmed:reason=>{
+    const action=control?.dataset.changeVerdict;
+    if(action) fixtureUnconfirmedVerdict={key,action,view};
+    showNotice(reason);
+   },undone:showNotice,""", 1)
+                  .replace(finish, r"""    quick.forEach(control=>control.disabled=false);
+    const refreshed=refreshAfterListSave(refresh);
+    const finishChange=()=>{
+     if(window.fixturePendingChange===fixtureChange) delete window.fixturePendingChange;
+     fixtureChange.dispatchEvent(new Event('fixture-change-finished'));
+    };
+    if(fixtureChange) Promise.resolve(refreshed).then(()=>{
+     const updated=recordDetails(view.openItem)?.querySelector('[data-studio-change="'+CSS.escape(key)+'"]');
+     const loading=updated?.querySelector('[data-change-card][data-session]');
+     if(loading) loading.addEventListener('fixture-change-loaded',finishChange,{once:true});
+     else finishChange();
+    },finishChange);""", 1)
+                  .replace(refresh_ready, refresh_ready + r"""
+window.fixtureRefreshList=async()=>{
+ const verdict=fixtureUnconfirmedVerdict;
+ fixtureUnconfirmedVerdict=undefined;
+ await pageRefresh.refresh(true);
+ if(studioStatus.dataset.state==='Failed') throw new Error('The List snapshot failed.');
+ if(!verdict) return;
+ const {key,action,view}=verdict;
+ const card=recordDetails(view.openItem)?.querySelector('[data-studio-change="'+CSS.escape(key)+'"]');
+ const selected=card?.querySelector('[data-change-verdict="'+CSS.escape(action)+'"][aria-pressed=true]');
+ if(!selected) throw new Error('The List snapshot did not show the recovered verdict for '+key+'.');
+};""", 1))
 
         def deliver(message: change_page.MessageDelivery | change_page.NoMessageDelivery,
                     status: change_page.DeliveryStatus) -> change_page.DeliveryOutcome:
@@ -1626,7 +1684,8 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
                     delivery_finished.set()
             return change_page.DeliveryConfirmed()
 
-        with (patch.object(change_page, 'feature_review_id', return_value=''),
+        with (patch.object(list_page, 'SCRIPT', script),
+              patch.object(change_page, 'feature_review_id', return_value=''),
               patch.object(change_review, '_commit'),
               patch.object(change_review, 'end_row_scratch', return_value=[]),
               patch.object(change_page, 'deliver_with_outcome', side_effect=deliver),
@@ -1646,8 +1705,13 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
  const thumb=(number,action)=>change(number).querySelector('[data-change-verdict="'+action+'"]');
  const heading=()=>document.querySelector('.list-changes>h3').textContent;
  const state=()=>row(1).dataset.state;
- const ready=(condition,label)=>Promise.race([until(condition),new Promise((_,reject)=>
-  setTimeout(()=>reject(new Error('Timed out: '+label)),8000))]);
+ const ready=(condition,label,pending=window.fixturePendingChange)=>{
+  if(condition()) return Promise.resolve();
+  const complete=pending ? new Promise(resolve=>{
+   pending.addEventListener('fixture-change-finished',()=>resolve('The change finished without '+label+'.'),{once:true});
+  }) : new Promise(resolve=>setTimeout(()=>resolve('Timed out: '+label),8000));
+  return until(condition,complete);
+ };
  const press=(number,action,text)=>{
   const control=button(number,action);
   if(!control) throw new Error('No '+action+' button for C'+number);
@@ -1668,32 +1732,15 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
   return readyLinkedItem();
  };
  const openChange=async number=>{
-  await ready(()=>change(number),'the loaded detail of C'+number);
+  await ready(()=>change(number),'the loaded detail of C'+number,null);
   const details=change(number).querySelector('details');
   if(!details.open) details.querySelector('summary').click();
-  await ready(()=>change(number).querySelector('.studio-change-card'),'the open change C'+number);
+  await ready(()=>change(number).querySelector('.studio-change-card'),'the open change C'+number,null);
  };
  const itemRead=()=>row(1).querySelector('[data-feedback-form] [value="read"]');
- const answerChip=()=>document.querySelector('[data-filter-row="show"] [data-filter-value="needs-me"]');
+ const answerChip=()=>document.querySelector('[data-filter-row="show"] [data-filter-value="answered"]');
  const turn=()=>dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
- const refreshList=async()=>{
-  const fetchList=window.fetch;
-  let received=false;
-  window.fetch=async(url,options)=>{
-   const result=await fetchList(url,options);
-   if(new URL(url,location.href).pathname===location.pathname){
-    const text=result.text.bind(result);
-    result.text=async()=>{
-     const body=await text();
-     received=true;
-     return body;
-    };
-   }
-   return result;
-  };
-  try{turn();await ready(()=>received,'the List snapshot');await paint();}
-  finally{window.fetch=fetchList;}
- };
+ const refreshList=()=>window.fixtureRefreshList();
 """ + steps)
 
     def answer_linked_change(self, page: change_page.ReviewPage, status: change_page.DeliveryStatus,
@@ -1839,7 +1886,7 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
         moment = NOW - timedelta(minutes=minutes_ago)
         clock = Mock(wraps=datetime)
         clock.configure_mock(**{"now.return_value": moment})
-        with (patch.object(page_question, "datetime", clock), patch.object(the_list, "now", return_value=moment),
+        with (patch.object(question_answers, "datetime", clock), patch.object(the_list, "now", return_value=moment),
               patch.object(staff, "caller_identity", return_value=MORTY.current_session), redirect_stdout(io.StringIO())):
             self.assertEqual(the_list.main(["answer", item.id, "--question", question_id, "--text", words]), 0)
 
@@ -2009,14 +2056,19 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
         self.browser_action_sequence(steps, add_item=False, markup=initial, reduced_motion=True,
                                      open_number=destination.number)
 
-    def browser_studio_asks_after_update(self, initial: str, updated: str) -> None:
+    def browser_studio_asks_after_update(self, initial: str, updated: str, *, ask_available: bool = True) -> None:
         steps = r"""
  const detail=()=>recordDetails(row);
  const toast=()=>detail().querySelector('[data-studio-question-update]');
  const words='Do the controls fit on mobile?';
  form.elements.words.value=words;form.elements.words.dispatchEvent(new Event('input'));
  refreshMarkup=UPDATED_PAGE;
- const updated=new DOMParser().parseFromString(refreshMarkup,'text/html').querySelector('[data-feedback-form]');
+ const nextPage=new DOMParser().parseFromString(refreshMarkup,'text/html');
+ const updated=nextPage.querySelector('[data-feedback-form]');
+ if(!ASK_AVAILABLE){
+  updated.querySelector('[value="question"]').remove();
+  refreshMarkup='<!doctype html>'+nextPage.documentElement.outerHTML;
+ }
  const content=document.querySelector('[data-list]');
  await new Promise(resolve=>{
   const observer=new MutationObserver(()=>{
@@ -2028,15 +2080,21 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
  const ask=detail().querySelector('[value="question"]');
  check(toast() && !ask.disabled,'Ask a follow-up stays enabled while the toast shows.');
  ask.click();
- const sent=requests[0];
- check(requests.length===1 && sent.get('action')==='question' && sent.get('words')===words,
-  'Ask a follow-up submits the draft once.');
- check(sent?.get('request').split('.')[0]===updated.elements.request.value &&
-  sent?.get('token')===updated.elements.token.value,'The follow-up sends the new signed fingerprint.');
- check(!toast() && detail().querySelector('[data-question="Q1"] .question-unread')?.textContent==='New' &&
-  detail().querySelector('textarea[name="words"]').value===words,'Ask draws the answer and keeps the draft during the save.');
- if(sent) finishPost({item_state:'Answered',parked:'false'});
-""".replace('UPDATED_PAGE', json.dumps(updated).replace('<', r'\u003c'))
+ if(!ASK_AVAILABLE){
+  check(requests.length===0,'The updated form has no Ask button.');
+  check(document.body.innerText.includes('Studio could not send the follow-up.'),'Studio shows the send failure.');
+  check(detail().querySelector('textarea[name="words"]').value===words,'Studio keeps the draft.');
+ }else{
+  const sent=requests[0];
+  check(requests.length===1 && sent.get('action')==='question' && sent.get('words')===words,
+   'Ask a follow-up submits the draft once.');
+  check(sent?.get('request').split('.')[0]===updated.elements.request.value &&
+   sent?.get('token')===updated.elements.token.value,'The follow-up sends the new signed fingerprint.');
+  check(!toast() && detail().querySelector('[data-question="Q1"] .question-unread')?.textContent==='New' &&
+   detail().querySelector('textarea[name="words"]').value===words,'Ask draws the answer and keeps the draft during the save.');
+  if(sent) finishPost({item_state:'Answered',parked:'false'});
+ }
+""".replace('UPDATED_PAGE', json.dumps(updated).replace('<', r'\u003c')).replace('ASK_AVAILABLE', json.dumps(ask_available))
         self.browser_action_sequence(steps, add_item=False, markup=initial, reduced_motion=True)
 
     def browser_studio_retries_followup_after_answer(self, item: the_list.ListItem) -> None:
@@ -2119,11 +2177,30 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
         item, = the_list.records(MORTY.id)
         return item
 
+    def answered_team_question(self) -> the_list.ListItem:
+        item = self.studio_team_question()
+        prompt, = the_list.question_item_exchanges(item)
+        prompt = replace(prompt, answer=list_exchange.ExchangeAnswer(
+            "Use the wide layout.", NOW - timedelta(minutes=10), list_exchange.AnswerRead.NOT_TRACKED))
+        reply = list_exchange.Exchange(list_exchange.Source.STAFF_QUESTION, prompt.source_key, "followup:1",
+            list_exchange.Direction.ANSWER_TO_NATE, "Will the controls fit?", NOW - timedelta(minutes=9),
+            list_exchange.Nate.USER, OWNER.id, list_exchange.ExchangeAnswer(
+                "Yes, with the new spacing.", NOW - timedelta(minutes=5), list_exchange.AnswerRead.UNREAD))
+        destination = investigation.ListDestination(MORTY.id, item.number)
+        members = staff.snapshot()
+        with the_list.lock_exchange_source(prompt.source_key) as source:
+            _ = the_list.file_exchanges(source, (prompt,), item.title, linked=destination, owner=OWNER.id, members=members)
+            _ = the_list.file_exchanges(source, (prompt, reply), item.title, linked=destination, owner=OWNER.id, members=members)
+        answered = the_list.update(MORTY.id, item.id, {"owner": OWNER.id, "producer": DWIGHT.id}, source=MORTY.name)
+        self.assertIs(answered.state, the_list.ItemState.ANSWERED)
+        return answered
+
     def render_item_links_panel(self, entry: list_page.ListRecord, sections: str, today: datetime,
                                 names: staff_names.StaffNames, unread_answers: frozenset[str], *,
                                 schedule: list_page.DisplayedSchedule = the_list.NoSchedule.UNSET) -> str:
         progress = list_page.item_progress(entry.item, names, schedule)
-        return list_page.detail_panel(entry, sections, today, names, unread_answers, progress, schedule=schedule)
+        return list_page.detail_panel(entry, sections, today, names, list_page.UnreadItemReplies({identity: today for identity in unread_answers}),
+                                      progress, schedule=schedule)
 
     def legacy_log(self, *lines: str) -> str:
         item = self.add("Keep the original log")
@@ -2217,8 +2294,11 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
     def fields(self, item: the_list.ListItem, action: str, **changes: str) -> dict[str, str]:
         folder = change_page.console_folder(self.root / "reviews")
         secret = change_browser.browser_manifest(folder)[0]
-        form = list_page.signed_form_fields(list_page.ListRecord(MORTY.id, item), secret)
-        fields = dict(re.findall(r'<input type="hidden" name="([^"]+)" value="([^"]*)">', form))
+        replies = list_page.unread_item_replies(item, list_page.ItemChangesSection())
+        form = list_page.signed_form_fields(list_page.ListRecord(MORTY.id, item), secret,
+                                            change_read=replies.read_data() if action == "read" else "")
+        fields = {match[1]: html.unescape(match[2]) for match in
+                  re.finditer(r'<input type="hidden" name="([^"]+)" value="([^"]*)">', form)}
         return {**fields, "action": action, "words": "", "until": "", **changes}
 
     def waiting_dwight_item(self) -> tuple[the_list.ListItem, dict[str, str]]:
@@ -2445,9 +2525,10 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
         _ = delivery.job.release()
         return path, change_page.read_question_attempt(path), saved
 
-    def file_repaired_report(self, title: str, instructions: str = "Open the menu.") -> the_list.ListItem:
+    def file_repaired_report(self, title: str, instructions: str = "Open the menu.", *,
+                             kind: the_list.ReportKind = the_list.ReportKind.BUG) -> the_list.ListItem:
         native = investigation.file(OWNER.id, title, "The menu hides choices.", waiting_why="sdlc checks the menu.")
-        report = the_list.ListReport(the_list.ReportKind.BUG, review_items.investigation_record_key(native), native.question)
+        report = the_list.ListReport(kind, review_items.investigation_record_key(native), native.question)
         destination = the_list.file_report(MORTY.id, report, native.title, owner=OWNER.id, producer=DWIGHT.id,
                                            unit="", source="nate")
         identity = f"L{destination.number}"
@@ -2636,18 +2717,18 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
                                include_detail=include_detail, accepted_hold=accepted_hold, top_priority=top_priority)
 
         def send(recipient: staff.StaffId, _sender: str, message: str, *,
-                 key: str, **_options: bool) -> Literal["pending", "skipped"] | None:
+                 key: str, **_options: bool) -> change_page.DeliveryOutcome:
             if tell_after_failure and message.endswith(tell_words):
                 self.assertEqual(recipient, DWIGHT.id)
                 tells.append(message)
-                return None
+                return change_page.DeliveryConfirmed()
             self.assertTrue(message.endswith(words))
             if recipient == OWNER.id and len(posted) == 1:
-                return "pending"
+                return change_page.DeliveryUnconfirmed()
             if (recipient, key) in accepted:
-                return "skipped"
+                return change_page.DeliveryConfirmed(already_accepted=True)
             accepted.add((recipient, key))
-            return None
+            return change_page.DeliveryConfirmed()
 
         script = r"""
 (async()=>{
@@ -3038,12 +3119,34 @@ window.fetch=async(path,options={})=>{
         results: list[list[str]] = []
         probe = r"""<!doctype html><meta charset="utf-8"><iframe style="width:100%;height:95vh"></iframe><script>
 const frame=document.querySelector('iframe'),errors=[],mode='PROBE_MODE';
-async function until(condition,message){
- for(let tries=0;tries<160;tries++){
-  if(condition()) return;
-  await new Promise(resolve=>setTimeout(resolve,25));
- }
- throw new Error(message);
+const progress=new EventTarget();
+const reportProgress=()=>progress.dispatchEvent(new Event('change'));
+function until(condition,message,handled){
+ document.title=message;
+ return new Promise((resolve,reject)=>{
+  const observer=new MutationObserver(check);
+  const watch=()=>observer.observe(frame.contentDocument,{childList:true,subtree:true,attributes:true,characterData:true});
+  let deadline;
+  function finish(){
+   observer.disconnect();
+   progress.removeEventListener('change',check);
+   clearTimeout(deadline);
+  }
+  function check(){
+   try{
+    if(handled && !handled()) return;
+    if(condition()){finish();resolve();return;}
+    // A newer check of the same words can replace the handled one; give that check time to settle the card.
+    if(handled && deadline===undefined){
+     deadline=setTimeout(()=>{finish();reject(new Error(message));},5000);
+     watch();
+    }
+   }catch(error){finish();reject(error);}
+  }
+  if(!handled) watch();
+  progress.addEventListener('change',check);
+  check();
+ });
 }
 (async()=>{
  try{
@@ -3053,13 +3156,17 @@ async function until(condition,message){
   });
   const win=frame.contentWindow;
   const row=()=>frame.contentDocument.querySelector('[data-number="1"]');
-  const card=()=>win.recordDetails(row());
-  const form=()=>card().querySelector('[data-feedback-form]');
-  const retry=()=>card().querySelector('[data-words-retry] button');
+  const card=()=>win.recordDetails?.(row());
+  const form=()=>card()?.querySelector('[data-feedback-form]');
+  const retry=()=>card()?.querySelector('[data-words-retry] button');
+  const retryReady=()=>retry()?.matches(':enabled');
   const notice=()=>form()?.querySelector('[data-send-status]')?.textContent ?? '';
   await until(()=>win.recordIsOpen?.(row()) && form(),'Open the item.');
   const fetch=window.fetch.bind(window);
   const topRequests=[],retries=[],delivered=new Set();
+  const checkedRequests=new Set();
+  let finishedRetries=0;
+  let syncSaveFinished=false,syncRecoveryStarted=false;
   let lostStatus=false,firstTop,topStatus,checkedRefusal=false,latePost,releaseStatus,releaseRetry;
   const beforePost=['in-transit','reload','retry-first'].includes(mode);
   const postWins=mode==='in-transit' || mode==='reload';
@@ -3069,6 +3176,7 @@ async function until(condition,message){
    if(data?.get?.('action')==='top'){
     topRequests.push(data.get('request'));
     firstTop ??= new URLSearchParams(data);
+    reportProgress();
     if(beforePost && topRequests.length===1){
      latePost=()=>fetch(path,{method:'POST',body:data});
      return new Promise((_,reject)=>options.signal.addEventListener('abort',()=>reject(options.signal.reason),{once:true}));
@@ -3084,13 +3192,15 @@ async function until(condition,message){
     }
     const response=await fetch(path,options);
     topStatus=response.status;
+    reportProgress();
     if(mode==='lost' || (mode==='refused' && response.status===409) ||
        (mode==='prepare-failure' && response.status===503)) throw new Error('The action response was lost.');
     return response;
    }
    if(url.searchParams.has('words-status')){
+    if(mode==='sync' && url.searchParams.get('request')===topRequests[0]) syncRecoveryStarted=true;
     if(mode==='invalid-response'){
-     await new Promise(resolve=>{releaseStatus=resolve;});
+     await new Promise(resolve=>{releaseStatus=resolve;reportProgress();});
      return Response.json({priority_outcome:'unknown',priority_request:topRequests.at(-1),
       words_receipt:true,words_delivery:'delivered'});
     }
@@ -3101,6 +3211,7 @@ async function until(condition,message){
       if((await response.json()).priority_outcome!=='unknown') throw new Error('Early status settled the request.');
      }
      lostStatus=true;
+     reportProgress();
      throw new Error('The first status response was lost.');
     }
     if(['refused','new','prepare-failure','retry-first'].includes(mode)){
@@ -3108,19 +3219,44 @@ async function until(condition,message){
      const result=await response.clone().json();
      if(result.priority_outcome==='not_saved') checkedRefusal=true;
      if(result.words_delivery==='delivered') delivered.add(url.searchParams.get('request'));
+     reportProgress();
      return response;
     }
    }
    if(data?.get?.('action')==='retry-words'){
-    if(postWins) await new Promise(resolve=>{releaseRetry=resolve;});
+    if(postWins) await new Promise(resolve=>{releaseRetry=resolve;reportProgress();});
     const response=await fetch(path,options);
     const result=await response.clone().json();
     retries.push({request:data.get('request'),result:result.words_receipt ? result.words_delivery : result.priority_outcome});
+    reportProgress();
     return response;
    }
    return fetch(path,options);
   };
-  win.fetch=intercept;
+  function watchWords(){
+   win.fetch=intercept;
+   win.addEventListener('fixture-words-handled',event=>{
+    if(event.detail.retry) finishedRetries++;
+    else checkedRequests.add(event.detail.request);
+    reportProgress();
+   });
+  }
+  const statusHandled=()=>checkedRequests.has(topRequests.at(-1));
+  function syncStatusHandled(){
+   if(!syncSaveFinished) return false;
+   if(!syncRecoveryStarted) throw new Error('The save handler did not start words recovery.');
+   return statusHandled();
+  }
+  function pressRetry(){
+   const next=finishedRetries+1;
+   retry().click();
+   return ()=>finishedRetries>=next;
+  }
+  watchWords();
+  if(mode==='sync') win.addEventListener('fixture-save-finished',()=>{
+   syncSaveFinished=true;
+   reportProgress();
+  });
   function pressTop(){
    const field=form().querySelector('textarea[name=words]');
    field.value='Check this item first.';
@@ -3137,19 +3273,19 @@ async function until(condition,message){
     await until(()=>releaseStatus && notice().startsWith('Save not confirmed:'),
      'The browser reported a save after '+response+'.');
     releaseStatus();
-    await until(()=>retry() && notice()==='The server has not confirmed the priority save.',
-     'An unknown outcome must keep Retry words.');
-    retry().click();
+    await until(()=>retryReady() && notice()==='The server has not confirmed the priority save.',
+     'An unknown outcome must keep Retry words.',statusHandled);
+    const retryHandled=pressRetry();
     const final=response==='an unknown outcome' ? 'delivered' : 'not_saved';
-    await until(()=>retries.at(-1)?.request===topRequests.at(-1) && retries.at(-1)?.result===final && !retry(),
-     'Retry did not reach the final result.');
+    await until(()=>retries.at(-1)?.request===topRequests.at(-1) && retries.at(-1)?.result===final && form() && !retry(),
+     'Retry did not reach the final result.',retryHandled);
    }
   }else if(mode==='prepare-failure' || mode==='retry-first'){
-   await until(()=>lostStatus && retry(),'The item offers Retry words.');
+   await until(()=>lostStatus && retryReady(),'The item offers Retry words.',statusHandled);
    if(mode==='prepare-failure' && topStatus!==503) throw new Error('The preparation error did not return 503.');
-   retry().click();
+   const retryHandled=pressRetry();
    await until(()=>retries.at(-1)?.result==='not_saved' && !retry() && notice().startsWith('Not saved'),
-    'Retry did not settle the unsaved priority request.');
+    'Retry did not settle the unsaved priority request.',retryHandled);
    if(mode==='retry-first'){
     const delayed=await latePost();
     if(delayed.status!==409 || (await delayed.json()).priority_outcome!=='not_saved')
@@ -3162,7 +3298,7 @@ async function until(condition,message){
    if(topRequests[0]===topRequests[1]) throw new Error('The new press reused the failed request.');
   }else if(mode==='refused'){
    await until(()=>topStatus===409 && checkedRefusal && !retry() && !form()?.querySelector('[value="top"]')?.disabled,
-    'The server did not acknowledge the durable refusal.');
+    'The server did not acknowledge the durable refusal.',statusHandled);
    const delayed=await fetch('STUDIO_PATH',{method:'POST',body:firstTop});
    if(delayed.status!==409 || (await delayed.json()).priority_outcome!=='not_saved')
     throw new Error('The request that failed stayed final.');
@@ -3172,7 +3308,7 @@ async function until(condition,message){
     'The new priority save finished.');
    if(topRequests[0]===topRequests[1] || retry()) throw new Error('The new press reused the failed request.');
   }else if(mode==='new'){
-   await until(()=>retry(),'The item offers Retry words.');
+   await until(retryReady,'The item offers Retry words.',statusHandled);
    const changed=await fetch('/set-second-priority',{method:'POST'});
    if(!changed.ok) throw new Error('The other item did not become top priority.');
    frame.contentDocument.dispatchEvent(new win.Event('review-item-created'));
@@ -3184,20 +3320,22 @@ async function until(condition,message){
     throw new Error('Make top priority must submit a new action.');
    await until(()=>delivered.has(topRequests[1]) && !form()?.querySelector('[value="top"]'),'The second action finished.');
   }else{
-   await until(()=>retry() && (mode==='sync' || lostStatus),'The item offers Retry words after a save error.');
+   await until(()=>retryReady() && (mode==='sync' ? topStatus!==undefined : lostStatus),
+    'The item offers Retry words after a save error.',mode==='sync' ? syncStatusHandled : statusHandled);
    if(mode==='sync' && topStatus!==503) throw new Error('The sync error did not return 503.');
    if(mode==='reload'){
     await new Promise(resolve=>{frame.onload=resolve;win.location.reload();});
-    await until(()=>win.recordIsOpen?.(row()) && retry(),'The browser did not restore the priority request.');
-    win.fetch=intercept;
+    await until(()=>win.recordIsOpen?.(row()) && retryReady(),'The browser did not restore the priority request.');
+    watchWords();
    }
+   let retryHandled;
    if(mode==='early' || beforePost){
     if(mode==='early'){
-     retry().click();
-     await until(()=>retries.length===1 && !retry()?.disabled,'The early Retry finished.');
+     const earlyRetryHandled=pressRetry();
+     await until(()=>retries.length===1 && retryReady(),'The early Retry finished.',earlyRetryHandled);
      if(!retry() || retries[0].result!=='unknown') throw new Error('The early Retry lost the request.');
     }else if(postWins){
-     retry().click();
+     retryHandled=pressRetry();
      await until(()=>releaseRetry,'Retry did not start before the original POST.');
     }
     const released=await (mode==='early' ? fetch('/release-priority',{method:'POST'}) : latePost());
@@ -3218,8 +3356,8 @@ async function until(condition,message){
     const changed=await fetch('/set-second-priority',{method:'POST'});
     if(!changed.ok) throw new Error('The other item did not become top priority.');
    }
-   if(postWins) releaseRetry();else retry().click();
-   await until(()=>retries.at(-1)?.result==='delivered' && !retry(),'The saved words were sent.');
+   if(postWins) releaseRetry();else retryHandled=pressRetry();
+   await until(()=>retries.at(-1)?.result==='delivered' && form() && !retry(),'The saved words were sent.',retryHandled);
    if(topRequests.length!==1 || retries.some(attempt=>attempt.request!==topRequests[0]))
     throw new Error('Retry words changed the request.');
    if(mode==='reload' && form().querySelector('textarea[name=words]').value!=='A newer draft.')
@@ -3229,6 +3367,24 @@ async function until(condition,message){
  await fetch('/results',{method:'POST',body:JSON.stringify(errors)});
 })();
 </script>""".replace("STUDIO_PATH", studio_page.PAGE_PATH).replace("KEEPER", MORTY.id).replace("PROBE_MODE", mode).encode()
+
+        # Report when the page finishes applying the result to the card.
+        script = list_page.SCRIPT.replace("\nasync function checkActionWords(", r"""
+async function checkActionWords(item,submission,data,options){
+ try{return await applyActionWords(item,submission,data,options);}
+ finally{
+  dispatchEvent(new CustomEvent('fixture-words-handled',{
+   detail:{request:data.get('request'),retry:options?.retry}
+  }));
+ }
+}
+async function applyActionWords(""", 1)
+        self.assertNotEqual(script, list_page.SCRIPT)
+        if mode == "sync":
+            submit = "void submit(event.submitter);"
+            self.assertIn(submit, script)
+            script = script.replace(
+                submit, "void submit(event.submitter).finally(()=>dispatchEvent(new Event('fixture-save-finished')));", 1)
 
         settle = staff.settle_priority_request
         writes: list[int] = []
@@ -3304,6 +3460,7 @@ async function until(condition,message){
         with (patch.object(serve, "ReviewLinksHandler", Probe),
               patch.object(review_page.ReviewSnapshotCache, "start"),
               patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.object(list_page, "SCRIPT", script),
               patch.object(list_page, "counts_strip", return_value=""),
               patch.object(the_list, "_save", side_effect=save_list),
               patch.object(atomic_file, "sync_folder", side_effect=sync_words),
@@ -3317,8 +3474,10 @@ async function until(condition,message){
             thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
             thread.start()
             try:
-                browser = self.firefox_view(f"http://127.0.0.1:{server.server_port}/proof", None, 1440, 900, complete)
-                self.assertEqual(browser.returncode, 0, browser.stderr)
+                browser = self.firefox()
+                with browser.page(f"http://127.0.0.1:{server.server_port}/proof", 1440, 900):
+                    if not complete.wait(45):
+                        self.fail(f"Firefox did not report the result. {browser.script('return document.title;', [])}")
                 self.assertEqual(results, [[]])
             finally:
                 release_write.set()
@@ -3582,14 +3741,17 @@ try{
   'a zero chip stays in the row, dimmed and enabled');
  show('blocked');
  check(visible().length===0 && count('working')===2,'Selecting a zero chip keeps the other status counts.');
- // Item 1018: the Owner chips live in the Owner pop-up, so open it to see them.
- const ownerPicker=document.querySelector('[data-picker="owner"] [data-picker-open]');
- ownerPicker.click();
- const zeroStaff=[staffChip('owner',OWNER),staffChip('producer',DWIGHT)];
- check(zeroStaff.every(button=>button.dataset.filterCount==='0' && !button.hidden && !button.disabled &&
-  Number(getComputedStyle(button).opacity)<1 && button.getBoundingClientRect().width>0),
-  'The zero staff chips stay visible, enabled and dimmed.');
- ownerPicker.click();
+ const ownerPicker=document.querySelector('#list-owner-type');
+ ownerPicker.focus();
+ const ownerMenu=document.getElementById(ownerPicker.getAttribute('aria-controls'));
+ const zeroOwner=ownerMenu.querySelector('[data-value-option="staff:'+OWNER+'"]');
+ check(ownerMenu.matches(':popover-open') && zeroOwner?.querySelector('b').textContent==='0' &&
+  zeroOwner.getBoundingClientRect().width>0,'The Owner menu shows the suggestion with a count of zero.');
+ const zeroProducer=staffChip('producer',DWIGHT);
+ check(zeroProducer.dataset.filterCount==='0' && !zeroProducer.hidden && !zeroProducer.disabled &&
+  Number(getComputedStyle(zeroProducer).opacity)<1 && zeroProducer.getBoundingClientRect().width>0,
+  'The Producer chip with a count of zero stays visible, enabled and dimmed.');
+ ownerPicker.blur();
 
  show('working');select('owner',OWNER);select('producer',DWIGHT);
  check(visible().length===0 && staffCount('owner','all')===1 && staffCount('producer','all')===1 && count('all')===1,

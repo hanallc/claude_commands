@@ -6,14 +6,17 @@ from scripts.production import checkpoint_gate
 import argparse
 import json
 from collections.abc import Callable
-from contextlib import AbstractContextManager
+from contextlib import AbstractContextManager, redirect_stdout
 from dataclasses import replace
-from datetime import datetime
+from io import StringIO
 from pathlib import Path
+import runpy
 import shlex
 import shutil
 import signal
 import subprocess
+import sys
+from tempfile import TemporaryDirectory
 from types import ModuleType
 from typing import cast, final
 import unittest
@@ -22,6 +25,7 @@ from unittest.mock import patch
 from scripts.production import merge_checkpoint
 from scripts.production import change_review
 from scripts.production import land_runs, staff, unit_lookup
+from scripts.lib import code_pin
 from scripts.production.cli_fixture import process_boundary
 from scripts.production.staff_test_support import isolated_staff_file
 from scripts.production.merge_checkpoint_test_support import (
@@ -35,6 +39,36 @@ class Killed(BaseException):
 
 def setUpModule() -> None:
     configure_test_environment()
+
+
+class PublisherListTests(unittest.TestCase):
+    def test_publisher_resolves_the_list_after_the_document_is_removed(self) -> None:
+        root = Path(self.enterContext(TemporaryDirectory()))
+        doc = root / "production.md"
+        review_list = root / "review list.md"
+        _ = doc.write_text(f"- **Change review:** `{review_list}` — review list\n", encoding="utf-8")
+        read_text = Path.read_text
+
+        def read_and_remove(path: Path, *, encoding: str) -> str:
+            text = read_text(path, encoding=encoding)
+            path.unlink()
+            return text
+
+        output = StringIO()
+        script = str(Path(__file__).with_name("merge_checkpoint.py"))
+        with (patch.object(Path, "read_text", autospec=True, side_effect=read_and_remove) as read,
+              patch.object(change_review, "showrunner_of", side_effect=FileNotFoundError(doc)),
+              patch.object(change_review, "list_ready_rows", return_value=[]),
+              patch.object(signal, "signal"), patch.object(signal, "pthread_sigmask"),
+              patch.object(sys, "stdin", StringIO()),
+              patch.object(sys, "argv", [script, "--publish-review", str(root), str(doc), "main"]),
+              redirect_stdout(output), self.assertRaises(SystemExit) as exit_status):
+            _ = runpy.run_path(script, run_name="__main__")
+
+        self.assertEqual(exit_status.exception.code, 0)
+        self.assertIn(f"0 row(s) added to {review_list}", output.getvalue())
+        self.assertFalse(doc.exists())
+        read.assert_called_once_with(doc, encoding="utf-8")
 
 
 @final
@@ -79,10 +113,22 @@ class CheckpointRerunTests(MergeCheckpointFixture):
         # Merge commits must be identical in the uninterrupted and resumed cases.
         self.env["GIT_COMMITTER_DATE"] = "2026-11-06T12:00:00-05:00"
         self.env["GIT_AUTHOR_DATE"] = self.env["GIT_COMMITTER_DATE"]
-        # A row records the minute it is added; one fixed clock keeps both cases on the same minute.
-        _ = self.enterContext(patch.object(change_review, "now",
-                                           return_value=datetime.fromisoformat(self.env["GIT_COMMITTER_DATE"])))
         return snapshot
+
+    def review_publisher(self, fixture: str) -> AbstractContextManager[object]:
+        root = self.root.parent / "review-publisher"
+        self.write(root, "scripts/production/merge_checkpoint.py", f"""\
+import os
+import sys
+from datetime import datetime
+from unittest.mock import patch
+
+sys.path.insert(0, {str(code_pin.CODE_ROOT)!r})
+from scripts.production import change_review, merge_checkpoint, staff
+
+{fixture}
+""")
+        return patch.object(code_pin, "CODE_ROOT", root)
 
     def after_input(self, change: Callable[[Path], object]) -> AbstractContextManager[object]:
         """Change the staff file after the checkpoint reads its unit from that file."""
@@ -103,6 +149,11 @@ class CheckpointRerunTests(MergeCheckpointFixture):
     def assert_review_recovered(self, stop: str) -> None:
         review, checkpoint = self.review_checkpoint("First change | Open first | First result", "Second change | Open second | Second result")
         snapshot = self.save_case()
+        # Use the same review timestamp after the interruption.
+        _ = self.enterContext(self.review_publisher("""\
+with patch.object(change_review, "now", return_value=datetime.fromisoformat(os.environ["GIT_COMMITTER_DATE"])):
+    raise SystemExit(merge_checkpoint._publish_review_command(sys.argv[2:]))
+"""))
         uninterrupted = self.run_checkpoint(checkpoint).process
         self.assertEqual(uninterrupted.returncode, 0, uninterrupted.stdout + uninterrupted.stderr)
         expected = review.read_bytes()
@@ -135,7 +186,7 @@ class CheckpointRerunTests(MergeCheckpointFixture):
         self.assert_review_recovered("tests")
 
     def test_review_rows_recover_after_push_before_recording(self) -> None:
-        self.assert_review_recovered("record_publication_changes")
+        self.assert_review_recovered("publish_review_after_promotion")
 
     @process_boundary
     def test_interrupted_batch_push_recovers_validation_evidence(self) -> None:
@@ -390,11 +441,14 @@ raise SystemExit(1)
 
     def test_an_already_pushed_merge_keeps_the_row_failure_report_for_an_unreadable_staff_record(self) -> None:
         review, checkpoint = self.review_checkpoint("A change | Open it | Result")
-        with patch.object(merge_checkpoint, "record_publication_changes", side_effect=Killed), self.assertRaises(Killed):
+        with patch.object(merge_checkpoint, "publish_review_after_promotion", side_effect=Killed), self.assertRaises(Killed):
             _ = self.run_checkpoint(checkpoint)
         merge = self.git("rev-parse", "HEAD")
         self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), merge)
-        with patch.object(change_review, "publication_changes", side_effect=staff.StaffUnreadable("invalid staff JSON")):
+        with self.review_publisher("""\
+with patch.object(change_review, "publication_changes", side_effect=staff.StaffUnreadable("invalid staff JSON")):
+    raise SystemExit(merge_checkpoint._publish_review_command(sys.argv[2:]))
+"""):
             result = self.run_checkpoint(checkpoint).process
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("change review: failed", result.stdout)
@@ -402,6 +456,16 @@ raise SystemExit(1)
         self.assertEqual(self.git("rev-parse", "HEAD"), merge)
         self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), merge)
         self.assertFalse(review.exists())
+
+    def test_handoff_reports_the_review_list_when_publication_fails(self) -> None:
+        review, checkpoint = self.review_checkpoint("A change | Open it | Result")
+        _ = self.child_production()
+        failure = checkpoint_gate.Stop("change review", "failed", f"{review}: publication exited 1",
+                                       "repair publication and resend the checkpoint")
+        with patch.object(merge_checkpoint, "publish_review_after_promotion", side_effect=failure):
+            result = self.run_handoff(checkpoint)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn(f"change review: failed — {review}: publication exited 1", result.stdout)
 
     def test_handoff_killed_after_merge_retests_before_push(self) -> None:
         _ = self.child_production()

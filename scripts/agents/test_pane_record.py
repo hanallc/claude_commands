@@ -253,7 +253,7 @@ class PaneRecordTests(unittest.TestCase):
                     self.assertEqual(arguments, expected)
                     self.assertEqual(entry["model"], model)
                 else:
-                    expected = ["resume", "codex-thread"] + (["--model", model] if model else [])
+                    expected = ["resume", "codex-thread"]
                     self.assertEqual(pane_record.resume_arguments(entry), expected + (policy if recorded else []))
                 if recorded:
                     self.assertEqual(entry.get("codex_policy", []), policy)
@@ -529,7 +529,7 @@ class PaneRecordTests(unittest.TestCase):
                             stale = pane_record.read("agents")["w1:p2"]
                             self.assertEqual(set(stale) & {"session_id", "name", "cwd", "kind", "config_dir"}, set())
                         resumed = pane_record.resume_launch(stale)
-                        self.assertEqual(pane_record.resume_arguments(resumed),
+                        self.assertEqual(pane_record.resume_arguments(resumed, configuration=NO_WINDOWS),
                             ["--resume", current, "-n", owner.name, "--settings", '{"disableAgentView": true}'])
                         self.assertEqual((resumed["cwd"], pane_launch.config_home(resumed)),
                             (str(self.root / "current-worktree"), owner.home))

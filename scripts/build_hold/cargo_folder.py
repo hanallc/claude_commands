@@ -16,8 +16,9 @@ from pathlib import Path
 import re
 import stat
 import sys
+import time
 
-from scripts.lib import build_folder_lock, build_folders, cargo_target_config, git_files
+from scripts.lib import build_folder_lock, build_folders, cargo_target_config, finished_output, git_files
 from scripts.lib.atomic_file import write_bytes_atomic
 from scripts.worktree import worktree_records, worktrees
 
@@ -112,15 +113,18 @@ def _workspace(argv: list[str], cwd: Path, environment: Mapping[str, str]) -> Ca
         cwd = (cwd / directory).resolve()
     home = cargo_target_config.cargo_home_folder(str(cwd), environment)
     manifest = cargo_target_config.cargo_workspace_manifest(argv, str(cwd), home).resolve()
-    checkout = git_files.locate(manifest.parent).toplevel
-    return CargoWorkspace(cwd, home, manifest.parent, checkout)
+    checkout = finished_output.checkout_for_output(manifest.parent)
+    if isinstance(checkout, finished_output.NoManagedOutput):
+        raise git_files.NotACheckout(f"{manifest.parent}: not in a Git checkout")
+    return CargoWorkspace(cwd, home, manifest.parent, checkout.toplevel)
 
 
 def assigned_output(checkout: Path) -> LinkedOutput | LocalOutput | UnassignedWorkspace:
     """The build output folder that the build folder model gives for the checkout."""
-    layout = worktrees.worktree_output(checkout)
-    if isinstance(layout, worktree_records.RecordedWorktreeOutput):
-        return LinkedOutput(worktrees.checked_output(layout))
+    location = finished_output.checkout_for_output(checkout)
+    output = finished_output.verified_checkout_output(checkout, location)
+    if isinstance(output, Path):
+        return LinkedOutput(output)
     form = build_folders.parse_form(checkout)
     if isinstance(form, build_folders.UnverifiedFolderPath):
         raise form.error
@@ -128,12 +132,6 @@ def assigned_output(checkout: Path) -> LinkedOutput | LocalOutput | UnassignedWo
         return LocalOutput(checkout / "target")
     if isinstance(form, build_folders.CiOutput):
         return LocalOutput(checkout)
-    try:
-        word = build_folders.repo_word(checkout)
-        if worktree_records.main_checkout_for_word(word) == checkout:
-            return LinkedOutput(build_folders.main_output_path(word))
-    except ValueError:
-        pass
     return UnassignedWorkspace(f"{checkout}: no build folder. Use worktrees.py make <repo> <unit> <short-name>")
 
 
@@ -154,6 +152,15 @@ def _check_paths(workspace: CargoWorkspace, argv: list[str], output: Path, envir
 
 def _use_linked_output(workspace: CargoWorkspace, output: Path,
                        locks: ExitStack) -> int:
+    names = build_folders.checkout_publication_names(workspace.checkout, output)
+    with build_folders.hold_publication_names(names):
+        if (assigned_output(workspace.checkout) != LinkedOutput(output)
+                or build_folders.checkout_publication_names(workspace.checkout, output) != names):
+            raise ValueError(f"{workspace.checkout}: the Cargo assignment changed during publication lock acquisition")
+        return _lock_linked_output(workspace, output, locks)
+
+
+def _lock_linked_output(workspace: CargoWorkspace, output: Path, locks: ExitStack) -> int:
     target = workspace.checkout / "target"
     if not target.is_symlink() and target.exists():
         raise OutsideBuildFolders(f"{target}: expected a link to {output}; retain the existing path")
@@ -177,8 +184,8 @@ def _use_linked_output(workspace: CargoWorkspace, output: Path,
                 continue
             if not build_folder_lock.lock_current(output, directory, descriptor):
                 break
-            worktrees.ensure_target_link(workspace.checkout, output, save_existing=False, output_parent=directory)
             if mode == fcntl.LOCK_EX:
+                worktrees.ensure_target_link(workspace.checkout, output, save_existing=False, output_parent=directory)
                 fcntl.flock(descriptor, fcntl.LOCK_SH | fcntl.LOCK_NB)
                 if (not build_folders.allocation_parent_current(output, directory)
                         or not build_folder_lock.lock_current(output, directory, descriptor) or not output.is_dir()):
@@ -237,7 +244,7 @@ def check_step(argv: list[str], cwd: Path, locks: ExitStack, environment: Mappin
         except OutsideBuildFolders as error:
             if enforce:
                 raise
-            print(f"cargo: {error}", file=sys.stderr)
+            report_outside(error, cwd)
         _stamp_assignment(output.path, workspace.checkout)
         return CheckedOutputLock(descriptor)
     path = output.path
@@ -267,8 +274,17 @@ def checked_step(argv: list[str], cwd: Path, locks: ExitStack,
         if enforce:
             raise
         if note_outside:
-            print(f"cargo: {error}", file=sys.stderr)
+            report_outside(error, cwd)
         return NoOutputLock()
+
+
+def report_outside(error: OutsideBuildFolders, cwd: Path) -> None:
+    """Give the report-mode note and record it, so the count of calls that enforce would refuse is known."""
+    print(f"cargo: {error}", file=sys.stderr)
+    # The recorder loads only here, so a call with no finding does not pay its import time.
+    from scripts.buildlog import record
+
+    record.folder_check(str(error), str(cwd), time.time())
 
 
 def clean_output(argv: list[str], cwd: Path) -> CleanExit:

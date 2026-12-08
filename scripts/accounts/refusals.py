@@ -193,7 +193,7 @@ def window_name(window: RefusalWindow) -> RefusalWindowName:
 
 
 def move_window(window: RefusalWindow) -> Literal["weekly", "five_hour", "unknown"]:
-    """Use the weekly category in the existing move record format."""
+    """Use the weekly category in a Codex move record."""
     if isinstance(window, UnknownWindow):
         return "unknown"
     return "weekly" if isinstance(window, FableWeeklyWindow) else window.name
@@ -378,12 +378,16 @@ def resolved(refusal: AccountRefusal, reading: FreshReading | StaleReading | NoR
     return all(window.at > refusal.at and window.left > 0 for window in windows)
 
 
+def applies_to_family(scope: ModelFamily | AllModels, family: ModelFamily | UnknownFamily) -> bool:
+    return isinstance(scope, AllModels) or isinstance(family, UnknownFamily) or scope == family
+
+
 def applicable(held: Mapping[str, AccountRefusal], tool: str, login: str,
                family: ModelFamily | UnknownFamily) -> tuple[AccountRefusal, ...]:
     """The account's refusals that apply to work of this family; an unknown family takes every refusal."""
     return tuple(refusal for refusal in held.values()
                  if key(refusal.tool, refusal.login) == key(tool, login)
-                 and (isinstance(refusal.family, AllModels) or isinstance(family, UnknownFamily) or refusal.family == family))
+                 and applies_to_family(refusal.family, family))
 
 
 def blocking(held: Mapping[str, AccountRefusal], tool: str, login: str, family: ModelFamily | UnknownFamily,

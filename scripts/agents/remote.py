@@ -7,6 +7,7 @@ try:
 except FileNotFoundError:
     pass
 
+import os
 import shlex
 import socket
 import subprocess
@@ -16,6 +17,7 @@ from typing import Literal, TypedDict, final
 from scripts.lib.machines import MachineAlias as MachineAlias, MachineNameRefused as MachineNameRefused
 from scripts.lib.machines import machine_alias as machine_alias, other_machine as other_machine
 from scripts.lib.machines import this_machine as this_machine
+from scripts.lib import conf
 
 
 class TimeLimit(TypedDict):
@@ -36,6 +38,16 @@ def local_machine() -> str:
     """Return this machine's shutdown-record name."""
     name = socket.gethostname().split(".", 1)[0]
     return name or this_machine()
+
+
+def is_staff_host() -> bool:
+    """Check whether the staff record belongs to this process."""
+    if os.environ.get("STAFF_FILE"):
+        return True
+    from scripts.agents.staff_record import OWNER_MACHINE
+
+    with conf.diagnostics(report=False):
+        return other_machine() != OWNER_MACHINE
 
 
 @final

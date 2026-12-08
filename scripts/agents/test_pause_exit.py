@@ -409,16 +409,18 @@ class PauseExitTests(StaffTestCase):
                           mock.patch.object(stop_resume, "running_on_account", return_value=observed) as running):
                         result = self.agents("resume", str(original.id), *target)
                     self.assertEqual(result.returncode, 0, result.stderr)
-                    self.assertEqual(staff.by_id(original.id), original)
                     if isinstance(observed, sessions.SessionNotLive) and original == self.unit:
                         self.start.assert_called_once_with(str(original.id), why="resumed by name",
                                                            to=target[1] if target else None, keep_workers=False)
+                        self.assertEqual(staff.by_id(original.id), paused)
+                        self.send.assert_not_called()
                     else:
+                        self.assertEqual(staff.by_id(original.id), original)
                         self.start.assert_not_called()
-                    self.send.assert_called_once_with(
-                        f"session:{original.current_session}", "agents lifecycle",
-                        "Continue where you stopped. Resume your existing workers. Do not open new workers.",
-                        key=pause.resume_key(original.id), recipient_kind=None, once_per_key=True)
+                        self.send.assert_called_once_with(
+                            f"session:{original.current_session}", "agents lifecycle",
+                            "Continue where you stopped. Resume your existing workers. Do not open new workers.",
+                            key=pause.resume_key(original.id), recipient_kind=None, once_per_key=True)
                     if original != self.unit:
                         running.assert_not_called()
                         ssh.assert_called_once()
