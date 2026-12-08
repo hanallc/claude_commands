@@ -5573,6 +5573,54 @@ STEPS
             page, {'initial': initial, 'fresh': fresh}, steps)), [[]])
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_answer_survives_an_older_index(self) -> None:
+        key = self.question()
+        question = next(item for item in review_items.read(self.root) if item.key == key)
+        question = replace(question, key='change-1')
+        page, initial = self.browser_snapshot([question])
+        older = replace(question, times=replace(question.times, updated=question.times.updated + timedelta(seconds=1)))
+        current = replace(question, times=replace(question.times, updated=question.times.updated + timedelta(seconds=2)))
+        _, stale = self.browser_snapshot([older])
+        _, card = self.browser_snapshot([current])
+        _, fresh = self.browser_snapshot([])
+        page = re.sub(r'data-refresh-seconds="[^"]+"', 'data-refresh-seconds="0"', page, count=1)
+        steps = r"""
+ const content=document.querySelector('[data-review]'),fixtureFetch=window.fetch;
+ const pendingIndex=Promise.withResolvers();
+ let indexRequested=false;
+ window.fetch=async(url,options={})=>{
+  if(options.method==='POST'){
+   shown='stale';
+   return Response.json({answer:'Use the wide layout.',words_saved:true,state:'Done',detail_closed:true,
+    version:snapshots.fresh.version});
+  }
+  const query=new URL(url,location.href).searchParams;
+  if(query.has('body')) return new Response(snapshots.card.bodies[query.get('body')],
+   {headers:{'X-Review-Version':snapshots.card.version}});
+  if(query.has('index') && shown==='stale'){
+   indexRequested=true;return pendingIndex.promise;
+  }
+  return fixtureFetch(url,options);
+ };
+ row(1).querySelector('.list-toggle').click();
+ const form=await readyReviewCard(row(1));
+ const updated=JSON.parse(snapshots.card.index).index.r[0][8];
+ check(row(1).dataset.updated===updated,'The open card has the later question revision.');
+ check(content.dataset.version===snapshots.initial.version,'The index still shows the initial snapshot.');
+ form.elements.feedback.value='Use the wide layout.';
+ form.requestSubmit(form.querySelector('[value="answer"]'));
+ await until(()=>indexRequested && !row(1),'the refresh after the question leaves');
+ pendingIndex.resolve(new Response(snapshots.stale.index));
+ await until(()=>content.dataset.version===snapshots.stale.version,'the delayed index');
+ check(!row(1),'The delayed index must keep the answered question out.');
+ refresh();
+ await until(()=>content.dataset.version===snapshots.fresh.version,'the index that confirms the answer');
+ check(!row(1),'The confirmed index keeps the answered question out.');
+"""
+        self.assertEqual(self.firefox_probe_results(snapshot_probe_page(
+            page, {'initial': initial, 'stale': stale, 'card': card, 'fresh': fresh}, steps)), [[]])
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_browser_loads_the_new_card_before_or_after_the_index(self) -> None:
         self.use_legacy_change_index()
         _ = self.question()

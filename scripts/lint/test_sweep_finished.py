@@ -701,6 +701,26 @@ class FinishedWorktreeTests(unittest.TestCase):
         self.assertEqual(status, 0, text.getvalue())
         return text.getvalue()
 
+    def test_remove_mode_keeps_a_worktree_whose_lock_is_taken_after_the_check(self) -> None:
+        landed = self.workspace / "proof/unit/landed"
+        check = finished_worktrees.finished_unit_worktrees
+        with ExitStack() as held:
+            lock = held.enter_context(landed.with_name("landed.lock").open("a"))
+
+            def check_then_take_lock(source: Path, unit_folder: Path, unit: str, snapshot: staff.StaffSnapshot, *,
+                                     keep_unstarted: bool = False) -> tuple[Path, ...]:
+                # A process takes the checkout lock after the last check and before the removal.
+                found = check(source, unit_folder, unit, snapshot, keep_unstarted=keep_unstarted)
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return found
+
+            _ = held.enter_context(mock.patch.object(finished_worktrees, "finished_unit_worktrees",
+                                                     check_then_take_lock))
+            output = self.sweep("remove")
+
+        self.assertIn(f"kept {str(landed)!r}: {finished_worktrees.WorktreeKeepReason.LOCK_HELD.value}\n", output)
+        self.assertTrue(landed.is_dir())
+
     def test_report_mode_lists_only_a_landed_worktree(self) -> None:
         printed = self.sweep("report")
         units = self.workspace / "proof/unit"
@@ -987,6 +1007,33 @@ class FinishedNumberedCopyTests(unittest.TestCase):
         self.assertEqual((path / "source.txt").read_bytes(), before[0])
         self.assertEqual(build_folders.lease_path(path).read_bytes(), before[1])
         self.assertNotIn('"copy release"', self.records())
+
+    def test_remove_mode_gives_a_removed_copy_no_kept_verdict_and_no_manual_row(self) -> None:
+        path = self.idle_copy(1)
+        status, printed = self.run_sweep("remove")
+        self.assertEqual(status, 0, printed)
+        self.assertIn(f"listed for removal: {path} (sweep, expired build folder)\n", printed)
+        self.assertIn(f"removed numbered copy {str(path)!r}\n", printed)
+        self.assertNotIn(f"kept for a manual removal list: {path}", printed)
+        self.assertNotIn(f"kept {str(path)!r}", printed)
+        lists = list((self.root / removal_guard.LIST_DIRECTORY).glob("*.jsonl"))
+        self.assertEqual(len(lists), 1)
+        self.assertNotIn(str(path), lists[0].read_text())
+
+    def test_a_second_sweep_stops_while_one_runs(self) -> None:
+        path = self.idle_copy(1)
+        lock_path = tmp_sweep.state_dir() / "unused-folders.lock"
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        with lock_path.open("a") as running:
+            fcntl.flock(running, fcntl.LOCK_EX)
+            status, printed = self.run_sweep("remove")
+        self.assertEqual(status, 0, printed)
+        self.assertEqual(printed, "lint sweep: another unused-folder sweep runs; this sweep stops\n")
+        self.assertTrue(path.is_dir())
+        self.assertNotIn('"copy release"', self.records())
+        status, printed = self.run_sweep("remove")
+        self.assertEqual(status, 0, printed)
+        self.assertFalse(path.exists())
 
     def test_remove_mode_removes_an_idle_numbered_copy_and_records_it(self) -> None:
         path = self.idle_copy(1)
@@ -1310,6 +1357,7 @@ class FinishedFolderProofTests(unittest.TestCase):
 
 
 WORKTREE_PROOF = """
+import fcntl
 import os
 from pathlib import Path
 import subprocess
@@ -1341,8 +1389,16 @@ for name in ("landed", "changed", "fresh"):
 git(units / "landed", "commit", "-q", "--allow-empty", "-m", "Land the work")
 git(units / "landed", "push", "-q", "origin", "HEAD:main")
 (units / "changed/new.txt").write_text("keep")
-result = subprocess.run([str(Path(checkout) / "scripts/lib/py"), str(Path(checkout) / "scripts/lint/sweep.py"),
-                         "--unused-folders"], capture_output=True, text=True)
+# A merge gate checkout and a checkout whose lock a gate holds are landed and clean, but in use.
+for name in ("gate", "held"):
+    git(source, "worktree", "add", "-q", "--detach", str(units / name), git(home / "proof.git", "rev-parse", "main"))
+    git(units / name, "commit", "-q", "--allow-empty", "-m", f"Land the {name} work")
+    git(units / name, "push", "-q", "origin", "HEAD:main")
+(Path(git(units / "gate", "rev-parse", "--absolute-git-dir")) / "checkpoint-gate-owner").write_text("merge\\n")
+with open(units / "held.lock", "w") as held:
+    fcntl.flock(held, fcntl.LOCK_EX)
+    result = subprocess.run([str(Path(checkout) / "scripts/lib/py"), str(Path(checkout) / "scripts/lint/sweep.py"),
+                             "--unused-folders"], capture_output=True, text=True)
 print(result.stdout, end="")
 print(result.stderr, end="", file=sys.stderr)
 raise SystemExit(result.returncode)
@@ -1351,7 +1407,7 @@ raise SystemExit(result.returncode)
 
 @unittest.skipUnless(sys.platform == "linux", "requires bubblewrap")
 class FinishedWorktreeProofTests(unittest.TestCase):
-    def test_remove_mode_removes_only_the_finished_worktree(self) -> None:
+    def test_remove_mode_removes_only_the_finished_worktree_and_keeps_gate_checkouts(self) -> None:
         parent = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="sweep-worktree-proof-"))).resolve()
         sandbox = RemovalSandbox(parent / "fixture")
         sandbox.configure()
@@ -1369,6 +1425,9 @@ class FinishedWorktreeProofTests(unittest.TestCase):
         local = sandbox.host_path(units)
         self.assertFalse((local / "landed").exists())
         self.assertTrue((local / "fresh" / ".git").exists())
+        for name in ("gate", "held"):
+            self.assertTrue((local / name / ".git").exists(), printed)
+            self.assertNotIn(f"removed worktree {str(units / name)!r}", printed)
         self.assertEqual((local / "changed" / "new.txt").read_text(), "keep")
         self.assertEqual(keep.read_text(), CANARY)
         self.assertEqual(sandbox.outside.read_bytes(), outside)

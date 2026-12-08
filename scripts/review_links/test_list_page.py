@@ -43,6 +43,7 @@ from scripts.production import (change_review, change_routing, delivery_state, i
 from scripts.production.staff_test_support import legacy_producer_fixture
 from scripts.production.change_review_test_support import registered_fixture_image
 from scripts.production.update_registration import QuestionStaff
+from scripts.review_links import list_question_delivery, question_answers
 from scripts.review_links import (console, go_ledger, image_store, list_draft, list_page, org_chart, page_frame,
                                   picture_links, serve, settings_page, staff_names, studio_page)
 from scripts.review_links import answer_sources, change_browser, change_page, images, new_item_dialog, page_question, page_version, question_record
@@ -5672,7 +5673,7 @@ window.fetch=()=>new Promise(resolve=>{
         status = change_page.DeliveryStatus(root)
         with patch.object(change_page, "send_question", return_value=question_outcome()):
             for request, words in (("ask-one", "Which width fits?"), ("ask-two", "Which height fits?")):
-                delivery = the_list.ask_question(row.keeper, identity, the_list.PageRequest(request, "question", words),
+                delivery = list_question_delivery.ask_question(row.keeper, identity, the_list.PageRequest(request, "question", words),
                                                  status)
                 change_page.deliver(delivery, status)
         waiting = list_page.saved_action_state(row.keeper, identity, status=status)
@@ -5837,7 +5838,7 @@ window.fetch=()=>new Promise(resolve=>{
               patch.object(change_page, "send_question", return_value=question_outcome()),
               redirect_stdout(io.StringIO())):
             request = the_list.PageRequest("followup", "question", "Will it fit a phone?")
-            change_page.deliver(the_list.ask_question(MORTY.id, item.id, request, status), status)
+            change_page.deliver(list_question_delivery.ask_question(MORTY.id, item.id, request, status), status)
         pending = the_list.load(MORTY.id, item.id)
         self.assertTrue(the_list.has_open_followup(pending))
         self.assertEqual(the_list.unread_answer_ids(pending), frozenset())
@@ -6150,7 +6151,7 @@ window.fetch=()=>new Promise(resolve=>{
               self.studio_review_server() as origin):
             status = change_page.DeliveryStatus(self.root / "reviews")
             request = the_list.PageRequest("followup", "question", "What fits on a phone?")
-            change_page.deliver(the_list.ask_question(MORTY.id, item.id, request, status), status)
+            change_page.deliver(list_question_delivery.ask_question(MORTY.id, item.id, request, status), status)
             _ = the_list.add_ask(MORTY.id, item.id, kind=the_list.AskKind.APPROVAL, target=OWNER.id,
                                  what="Publish.", why="The layout is ready.", config=False,
                                  requester=MORTY.id, source="morty")
@@ -7130,7 +7131,7 @@ window.fetch=()=>new Promise(resolve=>{
         self.assertLess(panel.index('class="list-item-fields"'), panel.index('class="item-links"'))
         self.assertLess(panel.index('class="item-links"'), panel.index('<form>'))
         self.assertIn(f'<a class="item-url" href="{html.escape(external)}"', panel)
-        questions = list_page.panel_questions(entry, NOW, frozenset({"Q1"}), names)
+        questions = list_page.panel_questions(entry, entry.item.questions, NOW, frozenset({"Q1"}), names)
         self.assertIn(f'<a class="item-url" href="{review}" target="_blank" rel="noopener">', questions)
         empty = the_list.add(MORTY.id, "No addresses", owner=OWNER.id, source="nate", changes={})
         empty_panel = self.render_item_links_panel(
@@ -9653,12 +9654,12 @@ window.fetch=(url,options)=>{
         item = self.add("Retry a Park saved by the old page")
         root = self.root / "reviews"
         fields = self.fields(item, "park", until="2026-12-03")
-        request_fields = the_list._request_fields  # pyright: ignore[reportPrivateUsage]
+        request_fields = the_list.request_fields
 
         def legacy_fields(request: the_list.PageRequest) -> dict[str, str]:
             return {key: value for key, value in request_fields(request).items() if key != "parked_until"}
 
-        with (patch.object(the_list, "_request_fields", side_effect=legacy_fields),
+        with (patch.object(the_list, "request_fields", side_effect=legacy_fields),
               patch.object(change_page, "send_to_staff") as send):
             list_page.deliver(list_page.submit(root, urlencode(fields)))
             later = datetime(2026, 12, 6, 5, tzinfo=UTC)
@@ -9673,12 +9674,12 @@ window.fetch=(url,options)=>{
         root = self.root / "reviews"
         earlier = self.fields(item, "park", until="2026-12-03")
         original = {**earlier, "request": earlier["request"] + "." + "a" * 32, "until": "2026-12-04"}
-        request_fields = the_list._request_fields  # pyright: ignore[reportPrivateUsage]
+        request_fields = the_list.request_fields
 
         def legacy_fields(request: the_list.PageRequest) -> dict[str, str]:
             return {key: value for key, value in request_fields(request).items() if key != "parked_until"}
 
-        with patch.object(the_list, "_request_fields", side_effect=legacy_fields):
+        with patch.object(the_list, "request_fields", side_effect=legacy_fields):
             _ = list_page.submit(root, urlencode(earlier))
             _ = list_page.submit(root, urlencode(original))
         path = the_list.folder(MORTY.id) / f"{item.id}.md"
@@ -12177,6 +12178,7 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
             with patch.object(change_page, "send_question", return_value=question_outcome()):
                 list_page.deliver(delivery)
             with (patch.dict(os.environ, {"CODEX_THREAD_ID": "", "CLAUDE_CODE_SESSION_ID": MORTY.current_session}),
+                  patch.object(question_answers, "datetime", question_clock),
                   patch.object(the_list, "now", return_value=answer_logged_at), redirect_stdout(io.StringIO())):
                 self.assertEqual(the_list.main(["answer", item.id, "--question", "Q1", "--text", "The <filter> changed."]), 0)
         _ = list_page.submit(root, urlencode(fields))
@@ -12194,6 +12196,7 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
         # List 2495: an unread answer names who answered.
         self.assertRegex(panel, r'<h3>Answer from <span[^>]*>[^<]+</span> <span class="question-unread">Unread</span></h3>'
                          + re.escape(answer_time + '<p>The &lt;filter&gt; changed.</p>'))
+        self.assertLess(panel.index('data-question="Q1"'), panel.index('<h3>Latest status'))
 
         current = the_list.load(MORTY.id, item.id)
         _ = list_page.submit(root, urlencode(self.fields(current, "read")))
@@ -12201,7 +12204,11 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
         read = without_scripts(self.render_card_fixture(root).decode())
         self.assertIn('data-unread="true"', read)
         panel, log = read.split('<ol class="list-log">', 1)
-        self.assertNotIn('data-question="Q1"', panel)
+        self.assertEqual(panel.count('data-question="Q1"'), 1)
+        self.assertLess(panel.index('data-question="Q1"'), panel.index('<h3>Latest status'))
+        self.assertRegex(panel, r'<h3>Answer from <span[^>]*>morty</span></h3>'
+                         + re.escape(answer_time + '<p>The &lt;filter&gt; changed.</p>'))
+        self.assertNotIn('What changed in &lt;List&gt;?', panel)
         self.assertNotIn('class="question-unread"', panel)
         log = re.sub(r'<span class="staff-name"[^>]*>(.*?)</span>', r'\1', log)
         question_row = ('<li class="question" data-log-index="Q1-asked">' + asked_time
@@ -12224,6 +12231,24 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
                                         staff_names.read(), frozenset()).markup
         self.assertIn('<li class="question" data-log-index="Q1-answered">' + answer_time, legacy_log)
         self.assertEqual(legacy_log.count('12:35 EST'), 1)
+
+    def test_open_item_shows_the_latest_read_answer_above_status(self) -> None:
+        root = self.root / "reviews"
+        item = self.add("Check the saved answers")
+        first = question_record.Question("Q1", (NOW - timedelta(days=3)).isoformat(), "Did the full gate pass?",
+                                         question_record.Answer("The full gate passed.", (NOW - timedelta(hours=1)).isoformat()))
+        second = question_record.Question("Q2", (NOW - timedelta(days=2)).isoformat(), "Did the focused test pass?",
+                                          question_record.Answer("The focused test passed.", (NOW - timedelta(days=1)).isoformat()))
+        item = replace(item, questions=(first, second))
+        self.assertFalse(the_list.unread_answer_ids(item))
+        detail = list_page.render_item_detail(root, list_page.ListRecord(MORTY.id, item),
+                                              status=change_page.DeliveryStatus(root), review_records={}).decode()
+        panel, log = detail.split('<ol class="list-log">', 1)
+        self.assertLess(panel.index('data-question="Q1"'), panel.index('<h3>Latest status'))
+        self.assertIn('The full gate passed.', panel)
+        self.assertNotIn('The focused test passed.', panel)
+        self.assertIn('The full gate passed.', log)
+        self.assertIn('The focused test passed.', log)
 
     def test_stale_mark_read_keeps_the_newer_answer_in_the_panel(self) -> None:
         root = self.root / "reviews"
@@ -12671,7 +12696,7 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
             item = self.add("Keep the words of the prepared Ask")
             words = f"Check {new}"
             fields = self.fields(item, "question", words=words)
-            target = the_list.list_question_target(MORTY.id, item, MORTY.id)
+            target = list_question_delivery.list_question_target(MORTY.id, item, MORTY.id)
             saved = target.saved(question_record.Question("Q1", NOW.isoformat(), words))
             path = status.path(saved.page(), saved.source.row)
             path.mkdir()
@@ -13127,7 +13152,7 @@ document.body.append(result);
         expected[list_page.ListChip.ALL].append(closed.number)
         expected[list_page.ListChip.CLOSED].append(closed.number)
         with (patch.object(list_page, "records", return_value=rows),
-              patch.object(the_list, "question_visibility", return_value=the_list.WaitingForAnswer())):
+              patch.object(list_question_delivery, "question_visibility", return_value=list_question_delivery.WaitingForAnswer())):
             markup = self.render_card_fixture(self.root / "reviews", include_counts=False).decode()
         controls = markup.split(' data-filter-row="show">', 1)[1].split('</div>', 1)[0]
         for chip, numbers in expected.items():
@@ -13907,7 +13932,7 @@ document.body.append(result);
         _ = the_list.update(MORTY.id, first.id, {
             "blocked_by": (the_list.ItemDependency(target.number, "The check passes."),)}, source="nate")
         status = change_page.DeliveryStatus(self.root / "reviews")
-        delivery = the_list.ask_question(MORTY.id, target.id, the_list.PageRequest("ask", "question", "What passed?"), status)
+        delivery = list_question_delivery.ask_question(MORTY.id, target.id, the_list.PageRequest("ask", "question", "What passed?"), status)
         with patch.object(change_page, "send_question", return_value=question_outcome()):
             change_page.deliver(delivery, status)
         self.browser_action_sequence(r"""

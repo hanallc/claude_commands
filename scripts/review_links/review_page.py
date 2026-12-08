@@ -4067,7 +4067,9 @@ function savedEntry(key,result){
  if(result.type) entry.type=result.type;
 }
 function snapshotPrecedesSave(entry,result){
- return entry?.state===result.previousState && entry.updated===result.updated &&
+ if(!entry) return false;
+ if(Date.parse(entry.updated)<Date.parse(result.updated)) return true;
+ return entry.state===result.previousState && entry.updated===result.updated &&
   (result.previousUnreadAnswer===undefined || entry.unreadAnswer===result.previousUnreadAnswer);
 }
 function storeSavedVerdicts(){

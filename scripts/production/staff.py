@@ -55,7 +55,6 @@ from scripts.production.development_roles import is_test_role
 if TYPE_CHECKING:
     from scripts.lib import lock_holder
     import argparse
-    from scripts.accounts import role_map
 
 StaffId = NewType("StaffId", str)
 PAUSE_MESSAGE_KINDS: tuple[Kind, ...] = ("unit", "showrunner", "producer")
@@ -1506,6 +1505,15 @@ def active(record: StaffSnapshot, kind: Kind) -> tuple[StaffRow, ...]:
                  and not isinstance(row.doc, WrappedDoc))
 
 
+def showrunner_owner(reference: str, record: StaffSnapshot | None = None) -> StaffRow:
+    """Find the showrunner row for a staff ID or production name."""
+    record = record if record is not None else snapshot()
+    for row in record.find(kind="showrunner"):
+        if row.id == reference or row.name == reference:
+            return row
+    raise ValueError(f"{reference}: no showrunner staff row")
+
+
 @dataclass
 class RecordInputs:
     """Attempted source-record reads for one command, including unreadable files."""
@@ -2782,70 +2790,18 @@ def _authority_snapshot_over_ssh() -> StaffSnapshot:
     return replace(_snapshot_value({"completeness": StaffCompleteness.INCOMPLETE, **fields}), production=True)
 
 
-@dataclass(frozen=True)
-class PeerStatusAuthority:
-    membership: StaffSnapshot
-    accounts: role_map.RoleMap
-
-    def encode(self) -> str:
-        from scripts.accounts import role_map
-
-        return json.dumps({
-            "staff": self.membership.encode(),
-            "role_map": role_map.encode_role_map(self.accounts),
-        })
+def provides_peer_authority() -> bool:
+    """Return whether this process owns the production staff record."""
+    return not _file_override() and is_owner()
 
 
-@dataclass(frozen=True)
-class ReadStatusAuthority:
-    """Read staff and roles from their authorities during status."""
-
-
-def peer_status_authority() -> PeerStatusAuthority | ReadStatusAuthority:
-    """Supply staff and roles from the production staff owner."""
-    from scripts.accounts import role_map
-
-    if _file_override() or not is_owner():
-        return ReadStatusAuthority()
-    try:
-        roles = role_map.read_role_map()
-    except role_map.RoleMapUnavailable:
-        return ReadStatusAuthority()
-    return PeerStatusAuthority(authority_snapshot(), roles)
-
-
-def decode_peer_status_authority(text: str) -> PeerStatusAuthority | ReadStatusAuthority:
-    """Decode the peer's staff and roles together."""
-    from scripts.accounts import role_map
-
-    try:
-        value = _decode(text)
-        if not isinstance(value, dict):
-            return ReadStatusAuthority()
-        document = cast(dict[str, object], value)
-        membership, roles = document.get("staff"), document.get("role_map")
-        if not isinstance(membership, str) or not isinstance(roles, str):
-            return ReadStatusAuthority()
-        accounts = role_map.decode_role_map_strict(roles)
-        fields = _record_fields(membership)
-        record = _snapshot_value(fields)
-    except (OSError, ValueError, RecursionError):
-        return ReadStatusAuthority()
+def decode_authority_snapshot(text: str) -> StaffSnapshot:
+    """Read a peer snapshot and reject records with parse anomalies."""
+    fields = _record_fields(text)
+    record = _snapshot_value(fields)
     if not _clean_parse(fields, record):
-        return ReadStatusAuthority()
-    return PeerStatusAuthority(replace(record, production=True), accounts)
-
-
-@contextmanager
-def status_authority(reading: PeerStatusAuthority | ReadStatusAuthority) -> Generator[None]:
-    """Use the supplied staff and roles for this status command."""
-    from scripts.accounts import role_map
-
-    with ExitStack() as scope:
-        if isinstance(reading, PeerStatusAuthority):
-            _ = scope.enter_context(supplied_snapshot(reading.membership))
-            _ = scope.enter_context(role_map.supplied_role_map(reading.accounts))
-        yield
+        raise StaffUnreadable("peer staff snapshot contains unreadable rows")
+    return replace(record, production=True)
 
 
 def local_snapshot() -> StaffSnapshot:
@@ -4379,6 +4335,11 @@ def fence_switch_owner(expected: StaffRow) -> StaffRow:
     return _record_transaction(lambda rows, pending, cleanup: edit(rows), report_unchanged=False)
 
 
+def switch_native_conflicts(rows: Iterable[StaffRow], member: StaffId, native_session: str) -> bool:
+    """Check if another staff row reserves a native ID for a family switch."""
+    return any(native_session in (row.id, row.current_session) for row in rows if row.id != member)
+
+
 def publish_switch_owner(expected: StaffRow, native_session: StaffId, proof: NativeOwnerStart, *,
                          home: SessionHome) -> StaffRow:
     """Publish a verified successor and its account as one conditional staff write."""
@@ -4402,7 +4363,7 @@ def publish_switch_owner(expected: StaffRow, native_session: StaffId, proof: Nat
             _check_switch_version(row, successor)
             return row
         _check_switch_version(row, expected)
-        if any(native_session in (other.id, other.current_session) for other in rows if other.id != row.id):
+        if switch_native_conflicts(rows, row.id, native_session):
             raise StaffRefused(f"{native_session}: runtime identity already belongs to another member")
         changed = replace(row, current_session=native_session, home=home, exited=Active(),
                           ownership=successor.ownership)
