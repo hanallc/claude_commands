@@ -1021,6 +1021,16 @@ with patch('scripts.agents.stop_resume.resume', side_effect=AssertionError('watc
                 self.assertIn("different bytes", changed.stderr)
                 self.assertIsInstance(staff.resolve_owner(staff.authority_snapshot(), reviewer.id), staff.OwnerFenced)
                 _ = context.write_bytes(verified_context)
+                work_order = target / "phases/3/work-order.md"
+                verified_order = work_order.read_bytes()
+                changed_order = b"Different work order in the destination run."
+                _ = work_order.write_bytes(changed_order)
+                conflict = self.command(*restore)
+                self.assertEqual(conflict.returncode, 1, conflict.stderr)
+                self.assertIn(f"{work_order}: the run artifact has different bytes", conflict.stderr)
+                self.assertEqual(work_order.read_bytes(), changed_order)
+                self.assertIsInstance(staff.resolve_owner(staff.authority_snapshot(), reviewer.id), staff.OwnerFenced)
+                _ = work_order.write_bytes(verified_order)
                 stopped_peer = self.command(*restore)
                 self.assertEqual(stopped_peer.returncode, 2, stopped_peer.stderr)
                 self.assertIn("peer did not prove the destination is live", stopped_peer.stderr)
@@ -1185,6 +1195,8 @@ with patch('scripts.agents.stop_resume.resume', side_effect=AssertionError('watc
         self.recorder_fixture(run, unit, reviewer, key, True, pass_record.AssignmentDeliveryState.PREPARED)
         order = run / "phases/3/work-order.md"
         original = order.read_bytes()
+        reservation = order.with_name(phase_reservation.STATE_FILE)
+        original_reservation = reservation.read_bytes()
         transcript = self.root / "member-transcript.jsonl"
         _ = transcript.write_text('{"type":"user","message":{"content":"member fixture context"}}\n', encoding="utf-8")
         request = moves.MemberMoveRequest(operation, "fixture revision", "codex1", moves.ProfileFamilyMove.SWITCH)
@@ -1231,15 +1243,27 @@ with patch('scripts.agents.stop_resume.resume', side_effect=AssertionError('watc
             archive, = state_backup_peer.queued_revisions(queue)
             revision = state_backup_peer.read_revision(archive)
             self.assertEqual(revision.files["work-orders/1.md"], original)
+            self.assertEqual(revision.files["phases/1/mapping.json"], original_reservation)
+            self.assertEqual(staff.authority_snapshot().by_id(unit.id), unit)
             self.assertTrue(any(b"member fixture context" in content for content in revision.files.values()))
             self.assertEqual(owner_writes, ["fence-switch"])
             self.assertIsInstance(staff.resolve_owner(staff.authority_snapshot(), reviewer.id), staff.OwnerFenced)
 
-            order.unlink()
+            updated_order = b"Review the updated work."
+            updated_reservation = b'{"reservation_id":"director-update"}'
+            _ = order.write_bytes(updated_order)
+            _ = reservation.write_bytes(updated_reservation)
             _ = self.prove_switch_fixture(reviewer.id, operation, proof.started_at, destination)
             state_backup_peer.restore_for_switch(member=reviewer.id, destination=destination,
                                                  native_start=proof.encode(), account_home=home)
-            self.assertEqual(order.read_bytes(), original)
+            self.assertEqual(order.read_bytes(), updated_order)
+            self.assertEqual(reservation.read_bytes(), updated_reservation)
+            state_backup_peer.export_for_switch(operation=operation, members=members)
+            self.assertEqual(state_backup_peer.queued_revisions(queue), [archive])
+            state_backup_peer.restore_for_switch(member=reviewer.id, destination=destination,
+                                                 native_start=proof.encode(), account_home=home)
+            self.assertEqual(order.read_bytes(), updated_order)
+            self.assertEqual(reservation.read_bytes(), updated_reservation)
             owner = staff.resolve_owner(staff.authority_snapshot(), reviewer.id)
             assert isinstance(owner, staff.StaffOwner), owner
             self.assertEqual((owner.native_session, owner.generation), (destination, 2))
@@ -1454,8 +1478,6 @@ with patch('scripts.agents.stop_resume.resume', side_effect=AssertionError('watc
         instance, operation = str(uuid4()), str(uuid4())
         key = pass_record.AssignmentRecoveryKey(str(uuid4()), str(uuid4()), first.id, "review", instance, instance)
         self.recorder_fixture(run, second, first, key, True, pass_record.AssignmentDeliveryState.PREPARED)
-        work_order = run / "phases/3/work-order.md"
-        original = work_order.read_bytes()
         now = datetime.now(UTC)
         proof = staff.NativeOwnerStart("codex", "natedev", now)
         destination = staff.StaffId(str(uuid4()))
@@ -1467,7 +1489,6 @@ with patch('scripts.agents.stop_resume.resume', side_effect=AssertionError('watc
               patch.object(progress_history, "restore_assignment", side_effect=AssertionError("imported the rolled back pass"))):
             self.stop_switch_fixture(operation, now, (first, second))
             state_backup_peer.export_for_switch(operation=operation, members=(first.id, second.id))
-            work_order.unlink()
             fenced = staff.authority_snapshot().by_id(first.id)
             assert fenced is not None
             journal_path = (shutdown_state_root() / "profile-switches" / moves.native_row_key(operation)
@@ -1480,7 +1501,6 @@ with patch('scripts.agents.stop_resume.resume', side_effect=AssertionError('watc
                 state_backup_peer.restore_for_switch(member=second.id, destination=destination,
                                                      native_start=proof.encode(), account_home=home)
             self.assertIsInstance(staff.resolve_owner(staff.authority_snapshot(), second.id), staff.OwnerFenced)
-            self.assertFalse(work_order.exists())
 
             replace(journal, step=stop_resume.ProfileSwitchStep.ROLLED_BACK, destination=first.current_session,
                     rollback_owner=fenced).save(journal_path)
@@ -1496,7 +1516,6 @@ with patch('scripts.agents.stop_resume.resume', side_effect=AssertionError('watc
             owner = staff.resolve_owner(record, second.id)
             assert isinstance(owner, staff.StaffOwner), owner
             self.assertEqual((owner.native_session, owner.generation), (destination, 2))
-            self.assertEqual(work_order.read_bytes(), original)
         self.assertFalse(self.send_log.exists())
 
     def test_switch_export_derives_director_work_orders_and_replays_the_same_operation(self) -> None:
@@ -1533,7 +1552,7 @@ with patch('scripts.agents.stop_resume.resume', side_effect=AssertionError('watc
             journal = self.prove_switch_fixture(unit.id, operation, proof.started_at, destination)
             state_backup_peer.restore_for_switch(member=unit.id, destination=destination, native_start=proof.encode(),
                                                  account_home=home)
-            self.assertEqual(order.read_bytes(), original)
+            self.assertFalse(order.exists())
             published = staff.resolve_owner(staff.authority_snapshot(), unit.id)
             assert isinstance(published, staff.StaffOwner), published
             self.assertEqual((published.native_session, published.generation), (destination, 2))
@@ -1822,20 +1841,23 @@ with patch('scripts.agents.stop_resume.resume', side_effect=AssertionError('watc
     def test_same_host_restore_refuses_a_bad_checksum_or_predecessor(self) -> None:
         producer, showrunner, _, reviewer = self.staff_for_recovery("claude", phase="3g")
         first = replace(producer, ownership=reviewer.ownership)
-        second = replace(showrunner, ownership=reviewer.ownership)
+        second = replace(showrunner, ownership=reviewer.ownership,
+                         doc=staff.LiveDoc("NateDev.fixture", self.root / "showrunner.md"))
         _ = self.save_recovery_staff((first, second))
         operation, destination = str(uuid4()), staff.StaffId(str(uuid4()))
-        proof = staff.NativeOwnerStart("codex", "natedev", datetime.now(UTC))
+        proof = staff.NativeOwnerStart("codex", "NateDev.fixture", datetime.now(UTC))
         home = self.root / ".codex1"
         alternative = self.root / "alternative-queue"
         alternative.mkdir()
 
         with (patch.dict(os.environ, {**self.env, "FIXTURE_PEER_DISCONNECTED": "1"}, clear=True),
               patch("socket.gethostname", return_value="natedev"),
+              patch.object(staff, "worktree_host", side_effect=AssertionError("Read aliases for matching host names.")),
               patch.object(state_backup_peer, "_foreground_account", side_effect=AssertionError("published an owner"))):
             previous = str(uuid4())
             self.stop_switch_fixture(previous, proof.started_at, (first,))
             state_backup_peer.export_for_switch(operation=previous, members=(first.id,))
+            state_backup_peer.preflight_for_switch(members=(second.id,))
             self.stop_switch_fixture(operation, proof.started_at, (second,))
             state_backup_peer.export_for_switch(operation=operation, members=(second.id,))
             _ = self.prove_switch_fixture(second.id, operation, proof.started_at, destination)
