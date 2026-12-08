@@ -260,6 +260,8 @@ Brain's preview conditions (2026-12-07 17:10) must pass before brain takes go it
 
 **Follow-up (minor).** A fresh assignment with explicit options reads the registry again after a catalog refresh.
 
+**Follow-up (publication).** `save_compact_window` (`scripts/lib/models_registry.py:1376–1393`) adds a new role `compact_window` row with no format comment until a catalog sync runs. Put the comment in that writer before the role configuration is published again (brain, 2026-12-08).
+
 **Old readers the 6b migration removes** (brain's list from the gomez 38dde6dc7e review; line numbers at that tip). Remove them in the last 6b step, after both hosts record proof of the new pair (spec 10). The compatible reader stays until then. gomez Phase 11 already removes the setting-less `[roles]` row reader and can move some lines.
 1. `scripts/lib/registry_rows.py:113-123` `role_row_key` (old `[roles]` row, `[role_service_tiers]`, `[compact_windows]`), `:175-182` `role_write_address` with `role_first=False`, and `:213`.
 2. `scripts/lib/models_registry.py:1272-1374`, the `COMPACT_WINDOWS` code and its old writer at `:1373-1374`; `:1856`; `approved_roles` at `:62` and `:1882-1886`.
