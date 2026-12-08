@@ -20,7 +20,7 @@ import sys
 import tempfile
 import time
 import threading
-from collections.abc import Generator, Iterator, Mapping, Sequence
+from collections.abc import Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, ExitStack, contextmanager, redirect_stderr, redirect_stdout
 from datetime import date, datetime, timedelta, tzinfo
 from functools import partial
@@ -267,6 +267,13 @@ def snapshot_probe_page(page: str, snapshots: dict[str, dict[str, object]], step
     return (page.replace('<head>', '<head>'+setup, 1)
             .replace('<script>', '<script>'+BODY_READY_SCRIPT+'</script><script>', 1)
             .replace('</body>', SNAPSHOT_PROBE.replace('STEPS', steps)+'</body>')).encode()
+
+
+def patch_snapshot_records(cards: list[review_items.ReviewItem]) -> AbstractContextManager[Mock]:
+    numbered = tuple(item for item in cards
+                     if item.type in (*review_items.QUESTION_TYPES, *review_items.INVESTIGATION_TYPES))
+    records = review_page.SnapshotReviewRecords(cards, numbered, review_page.ListReviewPublicationInputs.read())
+    return patch.object(review_page, 'snapshot_review_records', return_value=records)
 
 
 def browser_markup(root: Path, *, show: str = 'open') -> str:
@@ -1641,7 +1648,7 @@ window.fetch=(url,options)=>{
         change = next(item for item in items if item.type == review_items.ReviewType.CHANGE)
         rows = [*items, *(replace(change, key=f'change-{number}', id=f'C{number}', title=f'Check layout change {number}')
                           for number in range(4, 85))]
-        with patch.object(review_items, 'read', return_value=rows):
+        with patch_snapshot_records(rows):
             return browser_markup(self.root)
 
     def change_with_unread_answer(self) -> str:
@@ -3865,9 +3872,16 @@ function installCardTransport(view){
                     return self.get()
 
         keeper, identity, key, path = self.completed_list_investigation()
+        unrelated = self.legacy_investigation()
+        _ = investigation.mark_read(unrelated.owner, unrelated.id)
+        unrelated_path = investigation.review_record_path(unrelated.owner, unrelated.id)
         row = the_list.folder(keeper) / f'{identity}.md'
-        cache = FixtureCache(self.root, start_worker=False, interval=0.02)
+        with patch.object(investigation, 'read_review_record', wraps=investigation.read_review_record) as read_body:
+            cache = FixtureCache(self.root, start_worker=False, interval=0.02)
         self.addCleanup(cache.close)
+        body_paths = [cast(Path, call.args[0]) for call in read_body.call_args_list]
+        self.assertIn(path, body_paths, 'The build reads the linked Investigation body.')
+        self.assertNotIn(unrelated_path, body_paths, 'The build skips the unrelated completed Investigation body.')
         status = change_page.DeliveryStatus(self.root)
 
         def detail(snapshot: review_page.ReviewSnapshot) -> bytes:
@@ -3887,9 +3901,11 @@ function installCardTransport(view){
         _ = the_list.unlink(keeper, identity, (key,), source='test')
         unlinked = cache.after_write(row)
         self.assertNotIn(b'Reviews done', detail(unlinked))
+        _ = path.write_bytes(original.replace(b'Original cause', b'Final cause'))
+        self.assertNotIn(key, cache.after_write(path).list_detail_records)
         _ = the_list.link(keeper, identity, (key,), source='test')
         relinked = cache.after_write(row)
-        self.assertEqual(relinked.list_detail_records[key].title, 'Updated cause')
+        self.assertEqual(relinked.list_detail_records[key].title, 'Final cause')
 
     def test_unreadable_list_only_investigation_has_the_disk_read_notice(self) -> None:
         _, _, key, path = self.completed_list_investigation()
@@ -3906,6 +3922,240 @@ function installCardTransport(view){
         notice = f'Could not load {path}.'
         self.assertIn(notice, sources.notices.values())
         self.assertIn(notice, snapshot.notices)
+
+    def test_malformed_linked_investigation_with_an_old_filename_keeps_the_notice(self) -> None:
+        _, _, key, current = self.completed_list_investigation()
+        archived = current.parent / 'archive' / 'old-report.md'
+        archived.parent.mkdir()
+        original = current.read_bytes()
+        invalid = re.sub(rb'(?m)^question_length: .*$', b'question_length: "invalid"', original)
+        self.assertNotEqual(invalid, original)
+        _ = archived.write_bytes(invalid)
+        sources = review_items.ReviewSourceStamps()
+        with patch.object(review_items, 'log_source_failure'):
+            disk = list_page.read_linked_reviews(self.root, members=staff.snapshot(), sources=sources)
+            snapshot = review_page.build_snapshot(self.root)
+        notice = f'Could not load {archived}.'
+        self.assertIn(notice, sources.notices.values())
+        self.assertIn(notice, snapshot.notices)
+        self.assertEqual(snapshot.list_detail_records[key], {item.key: item for item in disk}[key])
+
+    def linked_question_copies(self) -> tuple[staff.StaffId, str, str, update_registration.QuestionRecord, Path]:
+        keeper = fixture_member('producer', name='morty').id
+        item = the_list.add(keeper, 'Follow up on the question', owner=self.fixture.unit.id, source='test', changes={})
+        key = self.question('Current question copy')
+        _ = the_list.link(keeper, item.id, (key,), source='test')
+        current = update_registration.read_question_record(self.question_path(key))
+        archive = current.path.parent / 'archive' / current.path.name
+        archive.parent.mkdir()
+        archived = replace(current, path=archive, status='closed',
+                           item={**current.item, 'text': 'Archived question copy', 'since': '2026-11-13T12:00'})
+        update_registration.write_question_record(archived)
+        return keeper, item.id, key, current, archive
+
+    def test_linked_question_uses_the_same_copy_as_the_full_read(self) -> None:
+        keeper, identity, key, current, archived = self.linked_question_copies()
+        path = the_list.folder(keeper) / f'{identity}.md'
+        with (patch.object(review_items, 'question_items', wraps=review_items.question_items) as questions,
+              patch.object(review_items, 'investigation_items', wraps=review_items.investigation_items) as reports):
+            snapshot = review_page.build_snapshot(self.root)
+            refreshed = review_page.refresh_list_handoffs(
+                snapshot, {path: review_page.source_stamp(path)}, review_root=self.root)
+        questions.assert_called_once()
+        reports.assert_called_once()
+        self.assertEqual(refreshed.list_detail_records[key], snapshot.list_detail_records[key])
+        self.assertEqual(review_items.source_path(snapshot.records[key]), current.path)
+        disk = {item.key: item for item in list_page.read_linked_reviews(self.root, members=snapshot.members)}
+        self.assertEqual(review_items.source_path(disk[key]), archived)
+        records = snapshot.records
+        assert isinstance(records, review_page.ReviewCardRecords)
+        entry = list_page.ListRecord(keeper, the_list.load(keeper, identity))
+        with patch.object(list_page, 'read_linked_reviews', wraps=list_page.read_linked_reviews) as read:
+            self.assertEqual(list_page.linked_reviews(self.root, snapshot.members, records, entry.item)[key], disk[key])
+            detail = list_page.render_item_detail(self.root, entry, status=self.status, review_records=records)
+        read.assert_not_called()
+        from_disk = list_page.render_item_detail(self.root, entry, status=self.status, review_records=disk)
+        marker = b'<div data-list-review-links>'
+        reviewed = detail.partition(marker)[2].partition(b'</div>')[0]
+        self.assertIn(b'Reviews done', reviewed)
+        self.assertEqual(reviewed, from_disk.partition(marker)[2].partition(b'</div>')[0])
+
+    def test_unlinked_question_can_change_the_linked_duplicate_choice(self) -> None:
+        _, _, key, current, archived = self.linked_question_copies()
+        update_registration.write_question_record(replace(current, status='closed'))
+        before = review_page.build_snapshot(self.root)
+        self.assertEqual(review_items.source_path(before.list_detail_records[key]), archived)
+        neighbor = self.question('An unlinked question follows the archived copy')
+        other = update_registration.read_question_record(current.path.with_name(neighbor.rsplit('/', 1)[-1]))
+        update_registration.write_question_record(replace(other, status='closed', item={
+            **other.item, 'since': '2026-11-11T12:00', 'follows': 'Archived question copy'}))
+        disk = {item.key: item for item in list_page.read_linked_reviews(self.root, members=staff.snapshot())}
+        self.assertEqual(review_items.source_path(disk[key]), current.path)
+        snapshot = review_page.build_snapshot(self.root)
+        self.assertEqual(snapshot.list_detail_records[key], disk[key])
+        self.assertNotIn(neighbor, snapshot.list_detail_records)
+
+    def test_full_list_item_uses_the_retained_question_copy(self) -> None:
+        keeper, identity, key, current, archived = self.linked_question_copies()
+        entry = list_page.ListRecord(keeper, the_list.load(keeper, identity))
+        marker = b'<div data-list-review-links>'
+        for has_current in (True, False):
+            with self.subTest(has_current=has_current):
+                if not has_current:
+                    current.path.unlink()
+                snapshot = review_page.build_snapshot(self.root)
+                self.assertEqual(review_items.source_path(snapshot.list_detail_records[key]), archived)
+                self.assertEqual(key in snapshot.records, has_current)
+                with patch.object(list_page, 'read_linked_reviews', wraps=list_page.read_linked_reviews) as read:
+                    updates = list_page.render_review_updates(self.root, snapshot.members, snapshot.records).encode()
+                    detail = list_page.render_item_detail(self.root, entry, status=self.status,
+                                                          review_records=snapshot.records)
+                read.assert_not_called()
+                links = detail.partition(marker)[2].partition(b'</div>')[0]
+                self.assertIn(b'Reviews done', links)
+                self.assertEqual(updates.partition(marker)[2].partition(b'</div>')[0], links)
+
+    def test_saved_list_action_uses_the_retained_question_copy(self) -> None:
+        keeper, identity, key, current, archived = self.linked_question_copies()
+        for has_current in (True, False):
+            with self.subTest(has_current=has_current):
+                if not has_current:
+                    current.path.unlink()
+                snapshot = review_page.build_snapshot(self.root)
+                self.assertEqual(review_items.source_path(snapshot.list_detail_records[key]), archived)
+                entry = list_page.ListRecord(keeper, the_list.load(keeper, identity))
+                request, token = list_page.signed_item_request(entry, list_page.form_secret(self.root))
+                body = urlencode(dict(keeper=keeper, id=identity, request=request, token=token,
+                                      action='read', words='', until=''))
+                with patch.object(list_page, 'read_linked_reviews', wraps=list_page.read_linked_reviews) as read:
+                    _, saved = list_page.save_action(self.root, body, self.status, include_detail=True,
+                                                     review_records=snapshot.records)
+                    recovered = list_page.saved_action_state(keeper, identity, status=self.status, include_detail=True,
+                                                             review_records=snapshot.records)
+                    updates = list_page.render_review_updates(self.root, snapshot.members, snapshot.records)
+                assert saved is not None
+                self.assertIn('Reviews done', saved.get('detail_html', ''))
+                self.assertIn('Reviews done', recovered.get('detail_html', ''))
+                self.assertIn('Reviews done', updates)
+                read.assert_not_called()
+
+    def test_full_list_read_replaces_a_removed_archived_copy(self) -> None:
+        keeper, identity, key, current, archived = self.linked_question_copies()
+        snapshot = review_page.build_snapshot(self.root)
+        self.assertEqual(review_items.source_path(snapshot.list_detail_records[key]), archived)
+        archived.unlink()
+        item = the_list.link(keeper, identity, ('missing/C1',), source='test')
+        reviews = list_page.linked_reviews(self.root, snapshot.members, snapshot.records, item)
+        self.assertEqual(review_items.source_path(reviews[key]), current.path)
+
+    def test_publication_passes_both_question_copies_to_the_resolver(self) -> None:
+        _, _, key, current, archive = self.linked_question_copies()
+        resolve = review_page.resolve_list_reviews
+        paths: list[Path] = []
+
+        def track(records: list_page.ReviewRecords, request: review_page.ListReviewKeys | review_page.ListReviewLink,
+                  *, read: Callable[[frozenset[str]], Iterable[review_items.ReviewItem]],
+                  mode: review_page.ListReviewReadMode) -> Mapping[review_page.ListReviewKey, review_items.ReviewItem]:
+            def candidates(keys: frozenset[str]) -> Iterator[review_items.ReviewItem]:
+                for item in read(keys):
+                    if item.key == key:
+                        paths.append(review_items.source_path(item))
+                    yield item
+
+            return resolve(records, request, read=candidates, mode=mode)
+
+        with patch.object(review_page, 'resolve_list_reviews', side_effect=track):
+            snapshot = review_page.build_snapshot(self.root)
+        self.assertEqual(paths, [current.path, archive], 'Publication must pass both ordered copies to the resolver.')
+        self.assertEqual(review_items.source_path(snapshot.list_detail_records[key]), archive)
+
+    def test_list_review_cache_checks_only_the_missing_links(self) -> None:
+        keeper, identity, key, current, _ = self.linked_question_copies()
+        current.path.unlink()
+        item = the_list.link(keeper, identity, ('question/missing',), source='test')
+        snapshot = review_page.build_snapshot(self.root)
+        archived = snapshot.list_detail_records[key]
+        cache = list_page.LinkedReviewCache()
+
+        def read(_root: Path, _members: staff.StaffSnapshot, scope: record_store.HistoryScope,
+                 _sources: review_items.ReviewSourceStamps | None
+                 ) -> tuple[tuple[review_items.ReviewItem, ...], dict[Path, record_store.FileStamp]]:
+            return (() if scope is record_store.HistoryScope.CHECKOUT else (archived,)), {}
+
+        with patch.object(cache, '_read_disk', side_effect=read) as project:
+            for _ in range(2):
+                reviews = list_page.linked_reviews(self.root, snapshot.members, snapshot.records, item, disk_cache=cache)
+                self.assertEqual(reviews, {key: archived})
+        self.assertEqual([call.args[2] for call in project.call_args_list],
+                         [record_store.HistoryScope.CHECKOUT, record_store.HistoryScope.ALL])
+
+    def test_deferred_list_updates_select_the_full_question_history(self) -> None:
+        _, _, key, _, archive = self.linked_question_copies()
+        snapshot = review_page.build_snapshot(self.root)
+        card = snapshot.records[key]
+        linked = snapshot.list_detail_records[key]
+        self.assertEqual(review_items.source_path(linked), archive)
+        cache = list_page.LinkedReviewCache()
+        disk = list_page.LinkedReviewRead.FROM_DISK
+
+        def read(_root: Path, *, members: staff.StaffSnapshot, sources: list[Path] | None = None,
+                 history_scope: record_store.HistoryScope) -> list[review_items.ReviewItem]:
+            del members, sources
+            return [card] if history_scope is record_store.HistoryScope.CHECKOUT else [card, linked]
+
+        with patch.object(list_page, 'read_linked_reviews', side_effect=read) as project:
+            for _ in range(2):
+                updates = list_page.render_review_updates(self.root, snapshot.members, disk, disk_cache=cache)
+                self.assertIn('Reviews done', updates)
+                self.assertIn(f'list-copy={review_page.list_review_copy(linked)}', updates)
+                self.assertEqual(cache.read(self.root, snapshot.members, keys=frozenset((key,))), (card, linked),
+                                 'The deferred cache must pass both ordered copies to the resolver.')
+        self.assertEqual([call.kwargs['history_scope'] for call in project.call_args_list],
+                         [record_store.HistoryScope.CHECKOUT, record_store.HistoryScope.ALL])
+
+    def test_partial_question_publication_keeps_the_retained_list_copy(self) -> None:
+        keeper, identity, key, current, archived = self.linked_question_copies()
+        cache = review_page.ReviewSnapshotCache(self.root, start_worker=False)
+        self.addCleanup(cache.close)
+        before = cache.get()
+        self.assertEqual(review_items.source_path(before.list_detail_records[key]), archived)
+        update_registration.write_question_record(replace(current, item={**current.item, 'text': 'Updated current copy'}))
+        partial, _ = cache.publish_record(before, key)
+        self.assertTrue(partial.partial)
+        self.assertEqual(partial.records[key].title, 'Updated current copy')
+        entry = list_page.ListRecord(keeper, the_list.load(keeper, identity))
+        with patch.object(list_page, 'read_linked_reviews', wraps=list_page.read_linked_reviews) as read:
+            detail = list_page.render_item_detail(self.root, entry, status=self.status, review_records=partial.records)
+        read.assert_not_called()
+        self.assertIn(b'Reviews done', detail)
+        self.assertEqual(review_items.source_path(partial.list_detail_records[key]), archived)
+
+        archived.unlink()
+        rebuilt = review_page.build_snapshot(self.root)
+        self.assertEqual(review_items.source_path(rebuilt.list_detail_records[key]), current.path)
+
+    def test_a_new_list_link_uses_the_full_question_copy_order(self) -> None:
+        keeper, identity, key, current, archived = self.linked_question_copies()
+        _ = the_list.unlink(keeper, identity, (key,), source='test')
+        snapshot = review_page.build_snapshot(self.root)
+        self.assertEqual(review_items.source_path(snapshot.records[key]), current.path)
+        self.assertNotIn(key, snapshot.list_detail_records)
+        item = the_list.link(keeper, identity, (key,), source='test')
+        expected = list_page.linked_reviews(self.root, snapshot.members, list_page.LinkedReviewRead.FROM_DISK, item)
+        self.assertEqual(review_items.source_path(expected[key]), archived)
+        actual = list_page.linked_reviews(self.root, snapshot.members, snapshot.records, item)
+        self.assertEqual(actual[key], expected[key])
+
+    def test_project_links_resolve_their_source_without_a_published_card(self) -> None:
+        proposal, efficiency = self.decisions()
+        snapshot = review_page.build_snapshot(self.root)
+        unpublished = replace(snapshot, records={})
+        for key in (proposal, efficiency):
+            with self.subTest(key=key):
+                item = snapshot.records[key]
+                link = review_page.ListReviewLink(key, review_page.list_review_copy(item))
+                selected = unpublished.resolve_list_link(self.root, link)
+                self.assertEqual(review_items.source_path(selected), review_items.source_path(item))
 
     def test_malformed_linked_question_keeps_the_full_read_notice_and_other_records(self) -> None:
         keeper, identity, report, _ = self.completed_list_investigation()
@@ -4387,7 +4637,7 @@ function installCardTransport(view){
         key = self.question('A question with a private body?')
         _ = review_page.submit(self.root, self.body('page-owner/C1', 'works'), self.status)
         snapshot = review_page.build_snapshot(self.root)
-        with patch.object(review_items, 'read', side_effect=AssertionError('A request read a store.')), patch.object(
+        with patch.object(review_page, 'snapshot_review_records', side_effect=AssertionError('A request read a store.')), patch.object(
                 staff, 'snapshot', side_effect=AssertionError('A request read staff.')):
             shell = snapshot.render(show='all').decode()
             card = snapshot.body(key).decode()
@@ -4428,7 +4678,7 @@ function installCardTransport(view){
             cache.invalidate()
             self.assertTrue(entered.wait(TEST_HANG_GUARD_SECS))
             try:
-                with patch.object(review_items, 'read', side_effect=AssertionError('A request read a store.')):
+                with patch.object(review_page, 'snapshot_review_records', side_effect=AssertionError('A request read a store.')):
                     self.assertIs(cache.get(), previous, 'A request keeps the current snapshot during an update.')
                 _ = self.question('A newly filed question?')
             finally:
@@ -4569,7 +4819,7 @@ function installCardTransport(view){
         change = next(item for item in review_items.read(self.root) if isinstance(item.source, review_items.ChangeSource))
         assert isinstance(change.source, review_items.ChangeSource)
         image = replace(change, source=replace(change.source, row={**change.source.row, 'Image': 'fixture-image'}))
-        with patch.object(review_items, 'read', return_value=[image]), patch.object(
+        with patch_snapshot_records([image]), patch.object(
                 change_review, 'image_path', return_value='/fixture-image.svg'):
             snapshot = review_page.build_snapshot(self.root)
         # With a stamp on each input, the worker needs no timed full check.
@@ -4694,7 +4944,7 @@ function installCardTransport(view){
         change = next(item for item in review_items.read(self.root) if item.type == review_items.ReviewType.CHANGE)
         records = [replace(change, key=f'page-owner/C{number}', id=f'page-owner/C{number}',
                            state=review_items.ReviewState.OPEN) for number in range(1, 46)]
-        with patch.object(review_items, 'read', return_value=records):
+        with patch_snapshot_records(records):
             markup = browser_markup(self.root)
         self.assertEqual(markup.count(f'data-script-version="{review_page.SCRIPT_VERSION}"'), 1)
         # Review reads the snapshot version as JSON, so the newer script version comes in that answer.
@@ -4748,10 +4998,10 @@ function installCardTransport(view){
         self.use_legacy_change_index()
         change = next(item for item in review_items.read(self.root) if item.type == review_items.ReviewType.CHANGE)
         validating = replace(change, state=review_items.ReviewState.VALIDATING, actions=('question',))
-        with patch.object(review_items, 'read', return_value=[validating]):
+        with patch_snapshot_records([validating]):
             markup = browser_markup(self.root, show='all')
         rows = [replace(change, key=f'page-owner/C{number}', id=f'C{number}') for number in range(1, 61)]
-        with patch.object(review_items, 'read', return_value=rows):
+        with patch_snapshot_records(rows):
             open_markup = browser_markup(self.root)
         probe = r'''<script>
 (async()=>{
@@ -4837,7 +5087,7 @@ function installCardTransport(view){
         self.use_legacy_change_index()
         change = next(item for item in review_items.read(self.root) if item.type == review_items.ReviewType.CHANGE)
         validating = replace(change, state=review_items.ReviewState.VALIDATING, actions=('question',))
-        with patch.object(review_items, 'read', return_value=[validating]):
+        with patch_snapshot_records([validating]):
             markup = browser_markup(self.root, show='all')
         probe = r'''<script>
 (async()=>{
@@ -5004,7 +5254,7 @@ function installCardTransport(view){
                                                    (proposal_item, 'question', '#filter-show-open', False),
                                                    (proposal_item, 'feedback', '#filter-show-open', True)):
             with self.subTest(type=item.type, action=action):
-                with patch.object(review_items, 'read', return_value=[item]):
+                with patch_snapshot_records([item]):
                     markup = old_review_markup(self.root)
                 script = (probe.replace('ACTION', json.dumps(action)).replace('FILTER', json.dumps(filter_id))
                           .replace('COMPLETED', json.dumps(completed)))
@@ -5054,7 +5304,7 @@ function installCardTransport(view){
         records = [replace(change, key=f'page-owner/C{number}', id=f'page-owner/C{number}', title=title,
                            state=review_items.ReviewState.OPEN)
                    for number, title in ((1, 'Source task'), (2, 'Target task'))]
-        with patch.object(review_items, 'read', return_value=records):
+        with patch_snapshot_records(records):
             markup = browser_markup(self.root)
         probe = r'''<script>
 (async()=>{
@@ -5142,10 +5392,10 @@ function installCardTransport(view){
         records = [question]+[replace(change,key=f'page-owner/C{number}',id=f'page-owner/C{number}',
             title=f'Review change {number}', state=review_items.ReviewState.OPEN)
             for number in range(1,401)]
-        with patch.object(review_items,'read',return_value=records):
+        with patch_snapshot_records(records):
             initial = review_page.build_snapshot(self.root)
         changed = [replace(item,times=replace(item.times,updated=item.times.updated+timedelta(seconds=1))) for item in records]
-        with patch.object(review_items,'read',return_value=changed):
+        with patch_snapshot_records(changed):
             fresh = review_page.build_snapshot(self.root)
         fresh = replace(fresh,browser=change_page.ReviewBrowser('fresh-browser-token',''))
         expected_token = change_browser.row_token(fresh.browser,key)
@@ -5416,22 +5666,22 @@ function installCardTransport(view){
         requested_bodies: list[str] = []
         complete = threading.Event()
         current = [(initial, initial.sequence)]
-        with patch.object(review_items,'read',return_value=[
+        with patch_snapshot_records([
                 replace(item,title='A newer summary') if item.key=='page-owner/C4' else item
                 for item in changed]):
             newer = review_page.build_snapshot(self.root)
-        with patch.object(review_items, 'read', return_value=[
+        with patch_snapshot_records([
                 item for item in newer.records.values() if item.key != 'page-owner/C4']):
             accepted = review_page.build_snapshot(self.root)
-        with patch.object(review_items, 'read', return_value=[
+        with patch_snapshot_records([
                 replace(item, title='Which layout fits the release?') if item.key == key else item
                 for item in accepted.records.values()]):
             revised = review_page.build_snapshot(self.root)
-        with patch.object(review_items, 'read', return_value=[
+        with patch_snapshot_records([
                 replace(item, title='Which layout fits the next release?') if item.key == key else item
                 for item in revised.records.values()]):
             revised_again = review_page.build_snapshot(self.root)
-        with patch.object(review_items, 'read', return_value=[
+        with patch_snapshot_records([
                 item for item in revised_again.records.values() if item.key != 'page-owner/C6']):
             deleted = review_page.build_snapshot(self.root)
         transitions = {
@@ -5532,7 +5782,7 @@ const measuredFetch=fetch;window.fetch=async(url,options)=>{
 
     def browser_snapshot(self, records: list[review_items.ReviewItem]) -> tuple[str, dict[str, object]]:
         """Render the page for these records, with the data its fetches read."""
-        with patch.object(review_items, 'read', return_value=records):
+        with patch_snapshot_records(records):
             built = review_page.build_snapshot(self.root)
         return built.render(show='all').decode(), {
             'version': built.version, 'facts': built.facts(), 'index': built.index_response().decode(),
@@ -6472,7 +6722,7 @@ STEPS
         change = next(item for item in review_items.read(self.root) if item.type == review_items.ReviewType.CHANGE)
         records = [replace(change, key=f'page-owner/C{number}', id=f'page-owner/C{number}')
                    for number in range(1, 401)]
-        with patch.object(review_items, 'read', return_value=records):
+        with patch_snapshot_records(records):
             page = self.fixture.temporary / 'tab-review.html'
             _ = page.write_bytes(review_page.build_snapshot(self.root).render())
         with self.firefox_commands(page.as_uri()) as command:
@@ -6991,7 +7241,7 @@ return (Math.max(ink, fill) + 0.05) / (Math.min(ink, fill) + 0.05);
                           requested_by=reference, reason='Confirm the folder.', waits='The release check',
                           concerns='Review', dedupe_key='check-path')
         with (staff.supplied_snapshot(staff.StaffSnapshot((owner,))),
-              patch.object(review_items, 'read', return_value=[])):
+              patch_snapshot_records([])):
             snapshot = review_page.build_snapshot(self.root)
         self.assertEqual([(entry['owner'], entry['ownerName']) for entry in snapshot.entries
                           if entry['type'] == 'for-you'],
@@ -7020,7 +7270,7 @@ return (Math.max(ink, fill) + 0.05) / (Math.min(ink, fill) + 0.05);
             'natedev', '/fixture', name, 'Confirm the folder.', '', '', 'open', 'manual', '',
             requester_reference=reference) for reference, name, _ in cases)
         with (patch.object(for_you, 'read', return_value=for_you.ForYouSnapshot(rows, (), members=members)),
-              patch.object(review_items, 'read', return_value=[])):
+              patch_snapshot_records([])):
             snapshot = review_page.build_snapshot(self.root)
         for row, (_, _, expected) in zip(rows, cases, strict=True):
             for page, card in (('Review', snapshot.body(row.key).decode()),
@@ -7045,7 +7295,7 @@ return (Math.max(ink, fill) + 0.05) / (Math.min(ink, fill) + 0.05);
             'natedev', '/fixture', worker.name, 'Confirm the folder.', '', '', 'open', 'manual', '',
             requester_reference=worker.current_session) for worker in workers)
         with (patch.object(for_you, 'read', return_value=for_you.ForYouSnapshot(rows, (), members=members)),
-              patch.object(review_items, 'read', return_value=[])):
+              patch_snapshot_records([])):
             snapshot = review_page.build_snapshot(self.root)
         for role, row in zip(roles, rows, strict=True):
             for page, card in (('Review', snapshot.body(row.key).decode()),
@@ -8495,7 +8745,7 @@ window.fetch=async(url,options)=>{
         other_question = self.fixture.file_user_question('Which label should the button use?', asker=other_source)
         records = [replace(item, owner=other_owner.id) if item.key == other_question else item
                    for item in review_items.read(self.root)]
-        with patch.object(review_items, 'read', return_value=records):
+        with patch_snapshot_records(records):
             cache = review_page.ReviewSnapshotCache(self.root, start_worker=False)
             initial = cache.get()
             markup = browser_pages(initial, ('open',))['open']
@@ -8613,7 +8863,7 @@ window.fetch=async(url,options)=>{
         body = self.card_body(cache.get(), key, 'question', 'Can I use the wide layout on a phone?')
         _ = cache.save(body, self.status)
         records = [item for item in review_items.read(self.root) if item.key in (waiting_change, key)]
-        with patch.object(review_items, 'read', return_value=records):
+        with patch_snapshot_records(records):
             markup = browser_markup(self.root)
         probe = r'''<script>
 (async()=>{
@@ -8652,7 +8902,7 @@ window.fetch=async(url,options)=>{
         records = [replace(item, owner=other.id)
                    if item.key == other_question or item.type == review_items.ReviewType.CHANGE else item
                    for item in review_items.read(self.root)]
-        with (patch.object(review_items, 'read', return_value=records),
+        with (patch_snapshot_records(records),
               patch.object(for_you, 'read', return_value=for_you.ForYouSnapshot((opened, completed), (), members=staff.snapshot()))):
             markup = browser_markup(self.root, show='all')
         probe = r'''<script>
@@ -8773,7 +9023,7 @@ window.fetch=async(url,options)=>{
                 expected[show][kind] = {'': sum(counts.values()), **counts}
 
         active = [item for item in records if item.state != state_type.DONE]
-        with patch.object(review_items, 'read', return_value=active):
+        with patch_snapshot_records(active):
             page = review_page.render(self.root).decode()
 
         setup = r"""<script>
@@ -8891,6 +9141,10 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
         self.assertTrue(any(entry["key"] == key for entry in review_page.build_snapshot(self.root).entries))
         save = investigation._save  # pyright: ignore[reportPrivateUsage]
 
+        def list_attachment(record: review_items.ReviewItem, image: new_item_dialog.ImageReference) -> str:
+            query = urlencode({"key": key, "id": image.id, "list-copy": review_page.list_review_copy(record)})
+            return html.escape("/console/review/attachment?" + query, quote=True)
+
         def fail_archive(store: investigation.Investigations, item: investigation.Investigation,
                          path: Path) -> investigation.Investigation:
             if isinstance(item.list_destination, investigation.ListDestination):
@@ -8912,7 +9166,7 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
         origin = review_items.submission_origin(during.records[key])
         assert isinstance(origin, new_item_dialog.ReviewSubmission)
         picture, = origin.images
-        self.assertIn(review_page.attachment_url(key, picture), self.studio_item_detail(keeper.id, partial))
+        self.assertIn(list_attachment(during.records[key], picture), self.studio_item_detail(keeper.id, partial))
         self.assertEqual((review_submissions.image_folder(origin) / picture.id / picture.file).read_bytes(),
                          base64.b64decode(PNG))
         with patch.object(staff, "caller_identity", return_value=keeper.current_session):
@@ -8936,7 +9190,7 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
             folder = review_submissions.image_folder(origin)
             self.assertEqual((folder / image.id / image.file).read_bytes(), base64.b64decode(PNG))
             page = self.studio_item_detail(keeper.id, moved)
-            self.assertIn(review_page.attachment_url(key, image), page)
+            self.assertIn(list_attachment(after.records[key], image), page)
             self.assertIn("The menu clips its final choice.", page)
             self.assertIn("Close it and open it again.", page)
             second = io.StringIO()
@@ -12118,7 +12372,7 @@ window.fetch=async(url,options={})=>{
                      for name, title in (('with-title', 'P1'), ('without-title', 'Other proposal'),
                                          ('empty', 'Empty proposal'), ('failure', 'Failed proposal'))]
         cases = [equal, code, formatted, same, distinct, paragraphs, spaced, image, *proposals]
-        with (patch.object(review_items, 'read', return_value=cases),
+        with (patch_snapshot_records(cases),
               patch.object(change_review, 'image_path', return_value='/fixture-image.svg'),
               old_review_report_rows()):
             snapshot = review_page.build_snapshot(self.root)
@@ -12340,7 +12594,7 @@ if(REDUCED) window.matchMedia=()=>({matches:true});
         self.use_legacy_change_index()
         change = next(item for item in review_items.read(self.root) if item.type == review_items.ReviewType.CHANGE)
         records = [replace(change, key=f'change-{number}', id=f'C{number}') for number in range(1, 181)]
-        with patch.object(review_items, 'read', return_value=records):
+        with patch_snapshot_records(records):
             source = browser_markup(self.root)
         self.check_card_motion(source, r"""
  document.querySelector('[data-sort="0"]').click();
@@ -12424,7 +12678,7 @@ if(REDUCED) window.matchMedia=()=>({matches:true});
             replace(change, source_unit=change.owner, title='Review the console layout'),
             replace(change, key='builds/C1', id='builds/C1', owner=other.id, source_unit=other.id, title='Check the build'),
         ]
-        with patch.object(review_items, 'read', return_value=records):
+        with patch_snapshot_records(records):
             return browser_markup(self.root)
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
@@ -13100,7 +13354,7 @@ window.fetch=async(url,options)=>{
         now = datetime.now(user_zone())
         records = [replace(change, key=f'change-{days}', id=f'C{days}',
                            times=replace(change.times, filed=now - timedelta(days=days))) for days in (2, 9, 5)]
-        with patch.object(review_items, 'read', return_value=records):
+        with patch_snapshot_records(records):
             markup = browser_markup(self.root)
         probe = r"""<script>
 (async()=>{
@@ -13147,7 +13401,7 @@ window.fetch=async(url,options)=>{
         self.use_legacy_change_index()
         change = next(item for item in review_items.read(self.root) if item.type == review_items.ReviewType.CHANGE)
         records = [replace(change, key=f'change-{number}', id=f'C{number}') for number in range(1, 181)]
-        with patch.object(review_items, 'read', return_value=records):
+        with patch_snapshot_records(records):
             source = browser_markup(self.root)
         self.check_card_motion(source, r"""
  document.querySelector('[data-sort="0"]').click();
@@ -13386,7 +13640,7 @@ window.fetch=(url,options)=>{
                 if shown_ids:
                     records = [replace(item, id=shown_ids[item.key]) if item.key in shown_ids else item
                                for item in review_items.read(self.root)]
-                    with patch.object(review_items, 'read', return_value=records):
+                    with patch_snapshot_records(records):
                         page = browser_markup(self.root)
                 else:
                     page = browser_markup(self.root)
@@ -13403,7 +13657,7 @@ window.fetch=(url,options)=>{
         self.use_legacy_change_index()
         shown_ids = {'page-owner/C1': 'builds/C1', 'page-owner/C2': 'page-owner/C1'}
         records = [replace(item, id=shown_ids.get(item.key, item.id)) for item in review_items.read(self.root)]
-        with patch.object(review_items, 'read', return_value=records):
+        with patch_snapshot_records(records):
             page = browser_markup(self.root)
         setup = r"""<script>
 window.setInterval=()=>0;
@@ -13441,7 +13695,7 @@ if(!copiedPlace && shown.join()==='page-owner/C1'){
         self.use_legacy_change_index()
         records = [replace(item, id='builds/C2') if item.key == 'page-owner/C2' else item
                    for item in review_items.read(self.root)]
-        with patch.object(review_items, 'read', return_value=records):
+        with patch_snapshot_records(records):
             page = browser_markup(self.root)
         setup = r"""<script>
 window.setInterval=()=>0;

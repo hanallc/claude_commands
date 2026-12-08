@@ -18,7 +18,7 @@ from enum import Enum, StrEnum
 from functools import cache, cached_property, partial
 from pathlib import Path
 from typing import Literal, NamedTuple, NotRequired, TypedDict, cast
-from urllib.parse import SplitResult, parse_qs, quote, unquote, urlsplit
+from urllib.parse import SplitResult, parse_qs, quote, unquote, urlencode, urlsplit
 from zoneinfo import ZoneInfo
 
 from scripts.accounts import accounts
@@ -161,7 +161,10 @@ def studio_review_href(match: ItemUrlMatch) -> str:
             if len(key) != 1:
                 return match.text
             shown_id = field == "item" and fragment.get("item-kind", query.get("item-kind")) == ["id"]
-            card = urlsplit(review_actions.studio_card_place(key[0], shown_id=shown_id))
+            place = review_actions.studio_card_url(key[0], shown_id=shown_id)
+            if field == "body" and query.get("view") == ["card"] and (copy := query.get("list-copy")):
+                place += "&" + urlencode({"list-copy": copy[0]})
+            card = urlsplit(console.place_url("studio", place))
             return saved._replace(path=card.path, query=card.query, fragment="").geturl()
     return match.text
 
@@ -473,7 +476,8 @@ def waiting_updates(request: console.NewsRequest) -> frozenset[str]:
     entries = records(include_closed=True)
     keys = {key for entry in entries if entry.item.state is not the_list.ItemState.CLOSED
             for key in entry.item.reviews if change_review.split_row_key(key) is not None}
-    changes = review_page.read_linked_changes(request.root, keys, staff.snapshot(), zone=user_zone()) if keys else {}
+    changes: ReviewRecords = (review_page.read_linked_changes(request.root, keys, staff.snapshot(), zone=user_zone())
+                              if keys else {})
     updates: set[str] = set()
     for entry in entries:
         item = entry.item
@@ -1418,8 +1422,13 @@ def feedback_form(entry: ListRecord, secret: str, *, members: staff.StaffSnapsho
             + ask + tell + '</div></div></div>' + repair + schedule_editor + '</form>')
 
 
-def review_card_link(key: str, label: str) -> str:
-    url = html.escape(review_actions.studio_card_url(key), quote=True)
+def review_card_url(review: review_items.ReviewItem) -> str:
+    path = review_actions.studio_card_url(review.key)
+    return path + '&' + urlencode({'list-copy': review_page.list_review_copy(review)})
+
+
+def review_card_link(review: review_items.ReviewItem, label: str) -> str:
+    url = html.escape(review_card_url(review), quote=True)
     return f'<a href="{url}" data-list-review-card="" aria-haspopup="dialog">{html.escape(label)}</a>'
 
 
@@ -1442,7 +1451,7 @@ def review_summary(item: the_list.ListItem, reviews: Mapping[str, review_items.R
         text = REVIEW_UNAVAILABLE
     else:
         text = "Reviews done — decide: close, keep or park"
-    destinations = tuple(review.key for review in linked if review.type in review_page.TYPES)
+    destinations = tuple(review for review in linked if review.type in review_page.TYPES)
     return review_card_link(destinations[0], text) if len(destinations) == 1 else text
 
 
@@ -1453,7 +1462,7 @@ def review_card(identity: str, reviews: Mapping[str, review_items.ReviewItem]) -
     review = reviews[identity]
     if review.type not in review_page.TYPES:
         return html.escape(review.id)
-    return review_card_link(review.key, review.id)
+    return review_card_link(review, review.id)
 
 
 NO_FAILED_QUESTIONS: frozenset[str] = frozenset()
@@ -1532,37 +1541,45 @@ def question_answerer(record: ListRecord, question: question_record.Question) ->
             else question.recipient_id(record.keeper))
 
 
-def panel_questions(record: ListRecord, today: datetime, unread_answers: frozenset[the_list.UnreadAnswerId],
+def question_panel_card(record: ListRecord, question: question_record.Question, today: datetime,
+                        names: staff_names.StaffNames, answer_links: AnswerLinks | None, *,
+                        pending: bool = False, unread: bool = False, show_question: bool = True) -> str:
+    identity = html.escape(question.question_id)
+    body = f'<section class="page-question" data-question="{identity}">'
+    if show_question:
+        words = question_text_html(question.words, answer_links)
+        if record.item.question_kind is the_list.QuestionItemKind.TO_NATE:
+            body += nate_question_heading(question.asked_at, today)
+            if pending:
+                body += '<p>waiting for an answer</p>'
+        else:
+            waiting = " — waiting for an answer" if pending else ""
+            body += f'<h3>Question{waiting}</h3>' + question_time_html(question.asked_at, today)
+        body += f'<p>{words}</p>'
+    if question.answer is not None:
+        marker = ' <span class="question-unread">Unread</span>' if unread else ''
+        body += (f'<h3>Answer from {source_label_html(question_answerer(record, question), names)}{marker}</h3>'
+                 + question_time_html(question.answer.answered_at, today) + answer_html(question.answer.text, answer_links))
+    return body + '</section>'
+
+
+def panel_questions(record: ListRecord, questions: Iterable[question_record.Question], today: datetime,
+                    unread_answers: frozenset[the_list.UnreadAnswerId],
                     names: staff_names.StaffNames,
                     failed: frozenset[str] = NO_FAILED_QUESTIONS, *, answer_links: AnswerLinks | None = None,
                     unread_only: bool = False, show_unread: bool = True, show_pending: bool = True) -> str:
-    item = record.item
     sections: list[str] = []
-    for question in item.questions:
+    for question in questions:
         answer = question.answer
         if answer is None and not show_pending:
             continue
-        identity = html.escape(question.question_id)
         unread = question.question_id in unread_answers
         if (unread_only and not unread) or (unread and not show_unread):
             continue
-        if answer is not None and not unread and item.question_kind is the_list.NoQuestionItem.ORDINARY:
+        if answer is not None and not unread and record.item.question_kind is the_list.NoQuestionItem.ORDINARY:
             continue
         pending = answer is None and question.question_id not in failed
-        waiting = " — waiting for an answer" if pending else ""
-        words = question_text_html(question.words, answer_links)
-        if item.question_kind is the_list.QuestionItemKind.TO_NATE:
-            heading = nate_question_heading(question.asked_at, today)
-            if pending:
-                heading += '<p>waiting for an answer</p>'
-        else:
-            heading = f'<h3>Question{waiting}</h3>' + question_time_html(question.asked_at, today)
-        body = f'<section class="page-question" data-question="{identity}">' + heading + f'<p>{words}</p>'
-        if answer is not None:
-            marker = ' <span class="question-unread">Unread</span>' if unread else ''
-            body += (f'<h3>Answer from {source_label_html(question_answerer(record, question), names)}{marker}</h3>'
-                     + question_time_html(answer.answered_at, today) + answer_html(answer.text, answer_links))
-        sections.append(body + '</section>')
+        sections.append(question_panel_card(record, question, today, names, answer_links, pending=pending, unread=unread))
     return ''.join(sections)
 
 
@@ -2664,7 +2681,7 @@ def linked_change_card(root: Path, address: str, key: str) -> str:
     review_page.retain_asset(change, assets)
     return review_page.details(change, review_page.ReviewBodyInputs(
         browser, members, conf.read('review_links').whole('review_words_rows'), assets, zone,
-        staff_names.StaffNames(members), linked_change=target))
+        staff_names.StaffNames(members), linked_change=target), list_copy=review_page.list_review_copy(change))
 
 
 def log_toggle_html(log_id: str, count: int) -> str:
@@ -2702,11 +2719,11 @@ def answer_state_text(item: the_list.ListItem, names: staff_names.StaffNames, ke
 
 def detail_panel(entry: ListRecord, sections: str, today: datetime, names: staff_names.StaffNames,
                  replies: UnreadItemReplies, progress: ListProgress, asks: str = "",
-                 *, schedule: DisplayedSchedule = the_list.NoSchedule.UNSET, linked_items: str = "",
+                 *, latest_answer: str = "", schedule: DisplayedSchedule = the_list.NoSchedule.UNSET, linked_items: str = "",
                  changes_html: str = '', change_keys: frozenset[str] = NO_CHANGE_KEYS, description: str = '',
                  links: ListLinks | None = None,
                  pictures: PictureLinkAccess | ListPictureLinks = ListPictureLinks.ADDRESSES_ONLY,
-                 failed_questions: frozenset[str] = NO_FAILED_QUESTIONS) -> str:
+                 failed_questions: frozenset[str] = NO_FAILED_QUESTIONS, report_evidence: str = '') -> str:
     """Show one column: the newest status or question first, the fields, the buttons, then the folded log.
 
     Items 1029-1031, 1084 and 1087: the body shows no State and no ETA; the row shows them.
@@ -2759,16 +2776,17 @@ def detail_panel(entry: ListRecord, sections: str, today: datetime, names: staff
             exchange.source is not list_exchange.Source.LIST and exchange.source_key not in change_keys
             for exchange in item.filed_exchanges):
         description = ''
-    report = (review_page.list_report_details(
-        item.report, words=the_list.item_description(item).strip() != item.report.words.strip())
-        if isinstance(item.report, the_list.ListReport) else '')
+    report = (review_page.section(item.report.kind.value, item.report.words)
+              if isinstance(item.report, the_list.ListReport)
+              and the_list.item_description(item).strip() != item.report.words.strip() else '')
     item_links = item_links_html(entry, log, progress.next_step, pictures)
     exchanges = ''.join(card.markup for card in shown_cards if not card.unread)
     if replies:
         exchanges += unread_reply_block(entry, replies, shown_cards, today, answer_links, names)
     if to_nate and isinstance(schedule, the_list.NoSchedule) and item.state is not the_list.ItemState.CLOSED:
         exchanges += pending_followup_cards(item, today, failed_questions, answer_links)
-    lead = (exchanges + status) if question_is_newest or question else (status + exchanges)
+    unread_list_answer = any(isinstance(identity, str) for identity in replies.list_ids)
+    lead = (exchanges + status) if question_is_newest or question or unread_list_answer else (status + exchanges)
     fingerprint = f' data-question-update="{the_list.question_update_fingerprint(item, change_keys)}"' if question else ''
     done = ('<section class="list-done" data-list-done><p class="list-done-mark"><span>✓ Done</span></p>'
             + ''.join(f'<p><span>{html.escape(label)}</span><span>{html.escape(text)}</span></p>'
@@ -2782,8 +2800,8 @@ def detail_panel(entry: ListRecord, sections: str, today: datetime, names: staff
                        agent_question=the_list.has_open_question_to_nate(item))
     needs_me = "" if reply.state_pill is not None else needs_me_html(item)
     return ('<div class="list-panel list-panel-column"><div>' + ('' if status else created_line)
-            + needs_me + done + report + asks
-            + '<div class="list-lead-cards">' + lead + '</div>'
+            + needs_me + done + report + report_evidence + asks
+            + '<div class="list-lead-cards">' + latest_answer + lead + '</div>'
             + '<div class="list-item-fields">' + description + from_question_html(entry, links, today, names) + fields
             + '</div>' + changes_html + linked_items + item_links
             + f'<div data-list-item-content{fingerprint}>' + sections + '</div>'
@@ -2827,20 +2845,23 @@ class LinkedReviewProjection:
     members: staff.StaffSnapshot
     zone: ZoneInfo
     stamps: Mapping[Path, record_store.FileStamp]
-    records: ReviewRecords
+    records: tuple[review_items.ReviewItem, ...]
+
+
+NO_REQUESTED_REVIEW_KEYS: frozenset[str] = frozenset()
 
 
 class LinkedReviewCache:
-    """Reuse the disk projection and checked missing links while their sources match."""
+    """Reuse the checkout and full history reads while their sources match."""
 
     def __init__(self) -> None:
         self._lock: threading.Lock = threading.Lock()
         self.projection: LinkedReviewProjection | Literal[LinkedReviewRead.FROM_DISK] = LinkedReviewRead.FROM_DISK
-        self._missing: tuple[set[str], Mapping[Path, record_store.FileStamp]] | None = None
+        self._history: LinkedReviewProjection | Literal[LinkedReviewRead.FROM_DISK] = LinkedReviewRead.FROM_DISK
 
-    def read(self, root: Path, members: staff.StaffSnapshot, *, keys: Iterable[str] = (),
-             sources: review_items.LinkedReviewSourceStamps | None = None) -> ReviewRecords:
-        """Read the linked reviews; sources gets the notice of each record a disk read could not load."""
+    def read(self, root: Path, members: staff.StaffSnapshot, *, keys: frozenset[str] = NO_REQUESTED_REVIEW_KEYS,
+             sources: review_items.LinkedReviewSourceStamps | None = None) -> tuple[review_items.ReviewItem, ...]:
+        """Keep the ordered candidates from the applicable history scope."""
         with self._lock:
             reads = sources if sources is not None else review_items.LinkedReviewSourceStamps()
             projection = self.projection
@@ -2851,44 +2872,65 @@ class LinkedReviewCache:
                 reviews = projection.records
             else:
                 self.projection = LinkedReviewRead.FROM_DISK
-                self._missing = None
+                self._history = LinkedReviewRead.FROM_DISK
                 reviews, stamps = self._read_disk(root, members, record_store.HistoryScope.CHECKOUT, reads)
                 if stamps is not None:
                     self.projection = LinkedReviewProjection(root, members, zone, stamps, reviews)
 
-            missing = {key for key in keys if key not in reviews and key.startswith(('question/', 'proposal/'))}
-            if not missing:
+            history_keys = {key for key in keys if key.startswith('question/')}
+            proposals = {key for key in keys if key.startswith('proposal/')}
+            if proposals:
+                history_keys.update(proposals - {item.key for item in reviews})
+            if not history_keys:
                 return reviews
-            if self._missing is not None:
-                known, stamps = self._missing
-                if missing <= known and review_sources_current(stamps):
-                    return reviews
-            full, stamps = self._read_disk(root, members, record_store.HistoryScope.ALL, reads)
-            absent = missing - full.keys()
-            self._missing = (absent, stamps) if absent and stamps is not None else None
-            return {**reviews, **{key: full[key] for key in missing & full.keys()}}
+            history = self._history
+            if (isinstance(history, LinkedReviewProjection) and history.root == root
+                    and history.members == members and history.zone == zone and review_sources_current(history.stamps)):
+                full = history.records
+            else:
+                self._history = LinkedReviewRead.FROM_DISK
+                full, stamps = self._read_disk(root, members, record_store.HistoryScope.ALL, reads)
+                if stamps is not None:
+                    self._history = LinkedReviewProjection(root, members, zone, stamps, full)
+            return (*(item for item in reviews if item.key not in history_keys),
+                    *(item for item in full if item.key in history_keys))
 
     @staticmethod
     def _read_disk(root: Path, members: staff.StaffSnapshot, history_scope: record_store.HistoryScope,
                    sources: review_items.LinkedReviewSourceStamps
-                   ) -> tuple[ReviewRecords, Mapping[Path, record_store.FileStamp] | None]:
+                   ) -> tuple[tuple[review_items.ReviewItem, ...], Mapping[Path, record_store.FileStamp] | None]:
         sources.extend((root, record_store.state_root(), conf.path('change_review'), conf.path('production')))
         items = read_linked_reviews(root, members=members, sources=sources, history_scope=history_scope)
         stamps = dict(sources.before_read) if not sources.notices and review_sources_current(sources.before_read) else None
-        return {item.key: item for item in items}, stamps
+        return tuple(items), stamps
+
+
+def linked_review_rows(root: Path, members: staff.StaffSnapshot, records: ImmediateReviewRecords,
+                       items: Iterable[the_list.ListItem], *, defer_missing: bool = False,
+                       disk_cache: LinkedReviewCache | None = None,
+                       sources: review_items.LinkedReviewSourceStamps | None = None) -> list[ReviewRecords]:
+    """Give each List item the Review copies it links to."""
+    def read(keys: frozenset[str]) -> Iterable[review_items.ReviewItem]:
+        if disk_cache is not None:
+            return disk_cache.read(root, members, keys=keys, sources=sources)
+        reads = sources if sources is not None else review_items.LinkedReviewSourceStamps()
+        return read_linked_reviews(root, members=members, sources=reads)
+
+    published: ReviewRecords = {} if records is LinkedReviewRead.FROM_DISK else records
+    mode = review_page.ListReviewReadMode.READ_ALL_IF_MISSING
+    if defer_missing and records is not LinkedReviewRead.FROM_DISK:
+        mode = review_page.ListReviewReadMode.PUBLISHED_ONLY
+    elif disk_cache is not None:
+        mode = review_page.ListReviewReadMode.FILL_MISSING
+    requests = (review_page.ListReviewKeys.for_items((item,)) for item in items)
+    rows = review_page.resolve_list_review_rows(published, requests, read=read, mode=mode)
+    return [{review_page.review_key(key): item for key, item in row.items()} for row in rows]
 
 
 def linked_reviews(root: Path, members: staff.StaffSnapshot, records: ImmediateReviewRecords,
-                   items: Iterable[the_list.ListItem], *, defer_missing: bool = False,
-                   disk_cache: LinkedReviewCache | None = None,
-                   sources: review_items.LinkedReviewSourceStamps | None = None) -> ReviewRecords:
-    keys = {key for item in items for key in review_detail_keys(item)}
-    if records is not LinkedReviewRead.FROM_DISK and (defer_missing or keys <= records.keys()):
-        return records
-    if disk_cache is None:
-        reads = sources if sources is not None else review_items.LinkedReviewSourceStamps()
-        return {review.key: review for review in read_linked_reviews(root, members=members, sources=reads)}
-    return disk_cache.read(root, members, keys=keys, sources=sources)
+                   item: the_list.ListItem, *, defer_missing: bool = False,
+                   disk_cache: LinkedReviewCache | None = None) -> ReviewRecords:
+    return linked_review_rows(root, members, records, (item,), defer_missing=defer_missing, disk_cache=disk_cache)[0]
 
 
 def validation_result(report: the_list.ListReport, number: int, review: review_items.ReviewItem) -> str:
@@ -2910,6 +2952,15 @@ def _report_review_details(item: the_list.ListItem, reviews: ReviewRecords, *,
         words = ''
     details = review_page.answer_section(words) if words else ''
     return details + validation_result(report, item.number, review)
+
+
+def list_report_evidence(item: the_list.ListItem, reviews: ReviewDisplay) -> str:
+    report = item.report
+    if not isinstance(report, the_list.ListReport) or not report.evidence_key.startswith('investigation/'):
+        return ''
+    evidence = ('' if reviews is LinkedReviewRead.AFTER_RENDER
+                else review_page.list_report_evidence(report, reviews))
+    return '<aside data-list-report-evidence>' + evidence + '</aside>'
 
 
 def linked_validation_result(item: the_list.ListItem, change: review_items.ReviewItem) -> str:
@@ -2952,13 +3003,13 @@ def render_review_updates(root: Path, members: staff.StaffSnapshot, review_recor
     if not entries:
         return notice
     sources = review_items.LinkedReviewSourceStamps(review_save_bug.file_source_failure)
-    reviews = linked_reviews(root, members, review_records, (entry.item for entry in entries), disk_cache=disk_cache,
-                             sources=sources)
+    reviews_by_row = linked_review_rows(root, members, review_records, (entry.item for entry in entries),
+                                       disk_cache=disk_cache, sources=sources)
     today = the_list.now()
     changes = review_page.read_linked_changes(root, {key for entry in entries for key in entry.item.reviews},
                                              members, zone=user_zone(), sources=sources)
     updates: list[str] = []
-    for entry in entries:
+    for entry, reviews in zip(entries, reviews_by_row, strict=True):
         incomplete = bool(sources.notices) and not _has_all_review_details(entry.item, reviews)
         if incomplete and not any(key in reviews for key in review_detail_keys(entry.item)):
             continue
@@ -2968,7 +3019,8 @@ def render_review_updates(root: Path, members: staff.StaffSnapshot, review_recor
                        + f' data-list-review-version="{review_version(entry.item)}"{flag}>'
                        + '<span data-list-review-summary>'
                        + review_summary(entry.item, reviews, today, change_keys=change_keys) + '</span>'
-                       + review_links(entry.item, reviews, today, change_keys=change_keys) + '</template>')
+                       + review_links(entry.item, reviews, today, change_keys=change_keys)
+                       + list_report_evidence(entry.item, reviews) + '</template>')
     if sources.notices:
         updates.append('<template data-list-review-read-error></template>')
     updates.append(notice)
@@ -3051,7 +3103,8 @@ def filter_line(owners: list[record_table.Chip], owner_selected: str, tags: tupl
 def unread_reply_block(entry: ListRecord, replies: UnreadItemReplies, cards: list[QuestionCard],
                        today: datetime, answer_links: AnswerLinks, names: staff_names.StaffNames) -> str:
     """Show the replies that the Mark read form identifies."""
-    list_replies = (panel_questions(entry, today, replies.list_ids, names, answer_links=answer_links, unread_only=True)
+    list_replies = (panel_questions(entry, entry.item.questions, today, replies.list_ids, names,
+                                    answer_links=answer_links, unread_only=True)
                     + ''.join(card.markup for card in cards if card.unread))
     sections: dict[str, tuple[str, list[str]]] = {}
     for reply in replies.linked:
@@ -3081,9 +3134,19 @@ def details(entry: ListRecord, today: datetime, secret: str, reviews: ReviewDisp
     waiting = isinstance(visibility, list_question_delivery.WaitingForAnswer) and not awaits_check(item)
     sections = review_links(item, reviews, today, change_keys=change_keys) + waiting_note(entry, names, hidden=not waiting)
     failed = visibility.failed if isinstance(visibility, list_question_delivery.QuestionAttention) else NO_FAILED_QUESTIONS
-    questions = (panel_questions(entry, today, replies.list_ids, names, failed, answer_links=AnswerLinks(entry.keeper, links),
-                                 show_unread=False, show_pending=item.question_kind is not the_list.QuestionItemKind.TO_NATE)
-                 if isinstance(schedule, the_list.NoSchedule) else '')
+    questions = latest_answer = ''
+    if isinstance(schedule, the_list.NoSchedule):
+        answer_links = AnswerLinks(entry.keeper, links)
+        newest = max(((datetime.fromisoformat(question.answer.answered_at).astimezone(UTC), question)
+                      for question in reversed(item.questions) if question.answer is not None),
+                     key=lambda answer: answer[0], default=None)
+        lead_question = newest[1] if newest is not None and newest[1].question_id not in replies.list_ids else None
+        if lead_question is not None:
+            latest_answer = question_panel_card(entry, lead_question, today, names, answer_links,
+                                                show_question=item.question_kind is not the_list.NoQuestionItem.ORDINARY)
+        questions = panel_questions(entry, (question for question in item.questions if question is not lead_question),
+                                    today, replies.list_ids, names, failed, answer_links=answer_links,
+                                    show_unread=False, show_pending=item.question_kind is not the_list.QuestionItemKind.TO_NATE)
     if waiting:
         questions = '<div data-waiting-questions>' + questions + '</div>'
     waits_for_answer = (the_list.question_item(item) is the_list.QuestionItemKind.TO_NATE
@@ -3099,10 +3162,11 @@ def details(entry: ListRecord, today: datetime, secret: str, reviews: ReviewDisp
                              today=today, mark=mark, routing=routing, unread_answers=replies.list_ids, change_read=change_read)
     return detail_panel(
         entry, sections + questions + form + saved_words_retry_source(entry, secret), today, names, replies, progress,
-        ask_boxes(entry, secret, names), schedule=schedule, linked_items=linked_items, changes_html=changes_html,
+        ask_boxes(entry, secret, names), latest_answer=latest_answer, schedule=schedule,
+        linked_items=linked_items, changes_html=changes_html,
         change_keys=change_keys, description=description_section(entry, secret, links), links=links,
         pictures=PictureLinkAccess(PictureLinkStore(root), secret) if isinstance(root, Path) else root,
-        failed_questions=failed)
+        failed_questions=failed, report_evidence=list_report_evidence(item, reviews))
 
 
 def closed_detail(entry: ListRecord, today: datetime, secret: str, names: staff_names.StaffNames,
@@ -3113,8 +3177,8 @@ def closed_detail(entry: ListRecord, today: datetime, secret: str, names: staff_
     links = ListLinks.loaded(entry.keeper) if links is None else links
     sections = _report_review_details(item, reviews) + closed_note(item, names, today.tzinfo)
     if replies:
-        sections += panel_questions(entry, today, replies.list_ids, names, answer_links=AnswerLinks(entry.keeper, links),
-                                    show_unread=False)
+        sections += panel_questions(entry, item.questions, today, replies.list_ids, names,
+                                    answer_links=AnswerLinks(entry.keeper, links), show_unread=False)
         sections += waiting_feedback_form(entry, secret, "", names.members, unread=True,
                                           mark=TopPriorityMark.HIDDEN, change_read=replies.read_data())
     elif the_list.item_type(item) is the_list.ItemType.BUG:
@@ -3122,7 +3186,8 @@ def closed_detail(entry: ListRecord, today: datetime, secret: str, names: staff_
     sections += saved_words_retry_source(entry, secret)
     return detail_panel(entry, sections, today, names, replies, progress, linked_items=linked_items,
                         change_keys=change_keys, description=description_section(entry, secret, links), links=links,
-                        pictures=PictureLinkAccess(PictureLinkStore(root), secret) if isinstance(root, Path) else root)
+                        pictures=PictureLinkAccess(PictureLinkStore(root), secret) if isinstance(root, Path) else root,
+                        report_evidence=list_report_evidence(item, reviews))
 
 
 def render_item_detail(root: Path, entry: ListRecord, *, status: change_page.DeliveryStatus,
@@ -3133,9 +3198,7 @@ def render_item_detail(root: Path, entry: ListRecord, *, status: change_page.Del
     names = staff_names.StaffNames(staff.snapshot())
     changes = item_changes(entry, review_page.read_linked_changes(root, set(item.reviews), names.members, zone=user_zone()))
     replies = unread_item_replies(item, changes)
-    if isinstance(review_records, review_page.ReviewCardRecords) and item.state is not the_list.ItemState.CLOSED:
-        review_records = review_records.for_list_detail(review_detail_keys(item))
-    reviews: ReviewRecords = (linked_reviews(root, names.members, review_records, (item,))
+    reviews: ReviewRecords = (linked_reviews(root, names.members, review_records, item)
                               if review_detail_keys(item, change_keys=changes.keys) else {})
     visibility = (list_question_delivery.question_visibility(entry.keeper, item, status)
                   if item.state is not the_list.ItemState.CLOSED and the_list.has_open_question(item)
@@ -3275,8 +3338,8 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
         attributes["question-item"] = question_kind.value
         attributes["question-update"] = the_list.question_update_fingerprint(item, change_keys)
     keys = linked_review_keys(item)
-    if keys:
-        attributes["list-review-keys"] = json.dumps(keys, ensure_ascii=False)
+    if detail_keys := review_detail_keys(item):
+        attributes["list-review-keys"] = json.dumps(detail_keys, ensure_ascii=False)
     attrs = ''
     for name, value in attributes.items():
         escaped = (record_table.identity_attribute(value) if name in ("key", "owner", "producer")
@@ -3342,7 +3405,7 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
                   + f' data-label="{label}">{cell}</td>' for label, cell in zip(HEADERS, cells))
     hidden_attr = ' hidden' if hidden else ''
     linked_review_versions = (() if reviews is LinkedReviewRead.AFTER_RENDER
-                              else tuple(reviews[key] for key in keys if key in reviews))
+                              else tuple(reviews[key] for key in detail_keys if key in reviews))
     prose_targets = prose_link_targets(entry, links)
     prose_version = (hashlib.sha256(repr((prose_targets, inline_targets)).encode()).hexdigest()[:24]
                      if prose_targets or inline_targets else '')
@@ -3634,11 +3697,11 @@ def action_state(owner: staff.StaffId, item: the_list.ListItem, *,
     reviews: ReviewRecords = {}
     if (has_detail and review_detail_keys(item)) or (read_closed and report):
         try:
-            reviews = linked_reviews(reading.root, members, review_records, (item,))
+            reviews = linked_reviews(reading.root, members, review_records, item)
         except (OSError, ValueError, change_review.ChangeReviewError) as error:
             print(f"review-links List links: {error}", file=sys.stderr)
             if review_records is not LinkedReviewRead.FROM_DISK:
-                reviews = review_records
+                reviews = linked_reviews(reading.root, members, review_records, item, defer_missing=True)
     if read_closed:
         saved["detail_html"] = closed_detail(entry, local_today, form_secret(reading.root),
                                              names, progress, replies, reviews=reviews, root=reading.root, change_keys=changes.keys)
@@ -4949,17 +5012,19 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
     folder_links = ListLinks.of_records(snapshot, held_unlinks)
     if status == "standalone":
         status = change_page.DeliveryStatus(root)
-    reviews: ReviewDisplay = {}
+    reviews_by_row: dict[str, ReviewRecords] = {}
+    defer_reviews = review_records is LinkedReviewRead.AFTER_RENDER
     review_links_unavailable = False
     review_sources = review_items.LinkedReviewSourceStamps(review_save_bug.file_source_failure)
-    if any(review_detail_keys(entry.item) for entry in items):
+    review_rows = [entry for entry in items if review_detail_keys(entry.item)]
+    if review_rows and review_records is not LinkedReviewRead.AFTER_RENDER:
         try:
-            reviews = (review_records if review_records is LinkedReviewRead.AFTER_RENDER
-                       else linked_reviews(root, members, review_records, (entry.item for entry in items),
-                                           defer_missing=include_counts and defer_counts, sources=review_sources))
+            selected = linked_review_rows(root, members, review_records, (entry.item for entry in review_rows),
+                                          defer_missing=include_counts and defer_counts, sources=review_sources)
+            reviews_by_row = dict(zip((entry.key for entry in review_rows), selected, strict=True))
         except (OSError, ValueError, change_review.ChangeReviewError):
             review_links_unavailable = True
-            reviews = LinkedReviewRead.AFTER_RENDER
+            defer_reviews = True
     today = datetime.fromtimestamp(read_at, zone)
     ordered_items = [(entry, the_list.parking_active(entry.item.parked_until, today),
                       schedule_display(entry.item)) for entry in items]
@@ -5031,10 +5096,11 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
         visible = matches_other_filters and matches_tags
         linked = not visible and selection.reveals(entry, open_question)
         shown += visible
-        row_reviews = reviews
+        reviews = reviews_by_row.get(entry.key, {})
+        row_reviews: ReviewDisplay = LinkedReviewRead.AFTER_RENDER if defer_reviews else reviews
         detail_keys = review_detail_keys(entry.item, change_keys=change_keys)
         if detail_keys and (
-            reviews is LinkedReviewRead.AFTER_RENDER
+            defer_reviews
             or (include_counts and defer_counts and review_records is not LinkedReviewRead.FROM_DISK
                 and any(key not in reviews for key in detail_keys))
         ):
@@ -7521,9 +7587,11 @@ function replaceListDetail(detail,text,{retainSequence=true}={}){
 function renderListDetail(revision,text,{retainLinks=false,view=tableView}={}){
  return (row,detail)=>{
   const links=retainLinks ? detail.querySelector('[data-list-review-links]') : null;
+  const evidence=retainLinks ? detail.querySelector('[data-list-report-evidence]') : null;
   row.dataset.detailRevision=revision;
   replaceListDetail(detail,text,{retainSequence:revision.startsWith('action:')});
   if(links) detail.querySelector('[data-list-review-links]')?.replaceWith(links);
+  if(evidence) detail.querySelector('[data-list-report-evidence]')?.replaceWith(evidence);
   installListDetail(row,view);
  };
 }
@@ -9295,6 +9363,12 @@ function applyLinkedReviewUpdate(row,update,view){
   summary.dataset.listReviewSummary='';
  }
  presentReviewLinks(row,update.content.querySelector('[data-list-review-links]'),view);
+ const evidence=update.content.querySelector('[data-list-report-evidence]');
+ if(evidence && recordDetails(row).querySelector('[data-list-report-evidence]')){
+  view.updateItemDetail(row,detail=>{
+   detail.querySelector('[data-list-report-evidence]').replaceWith(evidence.cloneNode(true));
+  });
+ }
  if(!update.hasAttribute('data-list-review-read-incomplete')) delete row.dataset.listReviewVersion;
 }
 function keepRowBelowHeader(update){
@@ -9962,7 +10036,11 @@ function studioReviewCard(link,row){
  const key=url.searchParams.get('jump') || url.searchParams.get('item') || url.searchParams.get('body') ||
     fragment.get('jump') || fragment.get('item');
  if(!key || (!marked && !JSON.parse(row.dataset.listReviewKeys).includes(key))) return;
- return new URL(studioCardPath+'?'+new URLSearchParams({body:key}),location.href).href;
+ const query=new URLSearchParams({body:key});
+ const copy=url.searchParams.get('list-copy');
+ if(copy) query.set('list-copy',copy);
+ else if(!marked) query.set('list-item',row.dataset.key);
+ return new URL(studioCardPath+'?'+query,location.href).href;
 }
 const titleSaves=new Set();
 function setTitleText(title,text){

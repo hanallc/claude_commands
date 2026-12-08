@@ -1074,12 +1074,29 @@ If the body request or index reports a missing item, the browser closes the card
 The Show chips replace the right count text.
 All includes active Review records and open For you actions.
 The Review build also retains the records that open List items need for their details.
-The build uses the saved Review keys to read those records from their existing stores.
-The build records the same notice as the full reader when a linked record has a read error.
-The build uses the full reader's order to select a record when more than one file has the same key.
-List detail uses the retained records from the current snapshot.
-Changes to these records alone keep the browser index version.
-A List handoff refresh reads the current List links and updates the retained records.
+The build reads each Question and Investigation queue once for Review cards and List detail.
+Publication and the deferred cache send all ordered candidates to the resolver.
+The resolver selects the last copy of each key.
+The build records the same read notices, including errors in Investigations with old filenames.
+One resolver selects Review copies for Studio, the full List item page, List detail, save responses, and deferred updates.
+A partial Review update keeps the selection until a complete read replaces it.
+When the lookup has the linked records, opening the item makes no full Review read.
+A full disk read selects from the current files.
+New links to Questions and Investigations use the full queue order before publication.
+The deferred cache checks only the links that the snapshot does not cover.
+For a Question, this check includes all Git history even when the checkout has a copy.
+The List dialog opens the source shown in the detail.
+The dialog preserves a source selector from a generated or pasted link.
+For a pasted Review key, the dialog uses the same publication as List detail.
+Report answers use the Investigation selected for the List item.
+Report attachments carry the selector for that Investigation.
+Linked Change cards pass all matching rows to the resolver.
+The dialog and attachments use the resolver to read that source, including edits before publication.
+An edit to that source keeps actions and refresh on the current card.
+The dialog shows a historical copy without Review actions.
+A linked copy change updates the Studio version and ETag.
+Changes to these records alone keep the Review index version.
+A List handoff refresh reuses the Question and Investigation candidates and reads the current List links.
 The Review build watches the source files and updates the records when a source changes.
 Old completed Change and Investigation links open the saved result or history.
 The filters-hide notice clears when the current filters include the item.
@@ -2405,6 +2422,9 @@ A summary for zero or multiple available reviews is plain text.
 The List loads the card document only when the dialog opens.
 The existing Review body route supplies the title, metadata, body, and controls.
 The window uses the Studio card route to show a review whose answer has moved to the List.
+For a report with a submission scope, the List selects that submission for the report's evidence key.
+Other List items can link to a different copy with the same Review key.
+Studio includes report evidence in the row version so a refresh reloads changed answers and attachments.
 The standalone card link still redirects to the item with the filed answer.
 The Review table and the dialog use the same body renderer and action code.
 The window heading shows the item number and title as `Item 499 · The review link of an item opens a window`.
@@ -2498,6 +2518,7 @@ Both use the saved opening time in the user's time zone.
 The open row and its body are one block, with one accent bar on the left side.
 The detail shows the newest question card, each question that waits for nate, and each unread reply.
 The other cards stay in the folded Log (List 1087).
+On an open item, the latest answer to a Studio question stays above **Latest status** after **Mark read** (List 2554).
 A question that is newer than the latest status comes first, and the status card does not show.
 On a question item the status card shows after the question card.
 The words box and the item buttons are one box (List 1088).
@@ -2756,7 +2777,7 @@ After the item is read, the log shows “Question — nate” and “Answer — 
 Each of these rows has a left bar in the Review question color and a bold Question or Answer label.
 The List and Review use the same question color rule.
 Mark read restores the List queue for the saved item state and its active parking condition.
-The panel clears the question when the log shows it.
+The latest answer stays in the open panel. The folded Log keeps its question and answer.
 The List uses its local date and time format for questions and answers.
 A newer unread update leaves previously read answers in the log.
 The command refuses an unknown ID, a second answer, and empty text.

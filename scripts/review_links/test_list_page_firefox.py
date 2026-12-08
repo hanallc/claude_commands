@@ -3029,9 +3029,14 @@ const change=async path=>{
    'the log has no unread answer');
   check(await act('read')==='','Mark read saves without a status message');
   await open('working',key);
-  const log=recordDetails(row()).querySelector('.list-log');
-  check(!hasDot() && !recordDetails(row()).querySelector('[data-question="Q1"]'),
-   'the read question leaves the panel');
+  const detail=recordDetails(row()), log=detail.querySelector('.list-log');
+  const readAnswer=detail.querySelector('.list-lead-cards [data-question="Q1"]');
+  check(!hasDot() && !readAnswer?.querySelector('.question-unread') &&
+   readAnswer?.textContent.includes('Answer from morty') && readAnswer.textContent.includes('The gate passed.') &&
+   readAnswer.querySelectorAll('time[datetime]').length===1 &&
+   readAnswer.getBoundingClientRect().bottom<=detail.querySelector('.list-field-latest_status').getBoundingClientRect().top,
+   'The read answer shows its author, time and words above Latest status.');
+  check(log.closest('.list-log-fold').hidden,'The Log starts folded.');
   check(log.querySelector('[data-log-index="Q1-answered"]').textContent.includes('Answer from morty') &&
    log.querySelector('[data-log-index="Q1-asked"]').textContent.includes('Question — nate'),
    'the log shows both parts of the read question with their authors');
@@ -3095,12 +3100,16 @@ const change=async path=>{
    'Mark read removes the item from Answered and updates the counts.');
   await open('working',key);
   check(recordDetails(row()).querySelector('[data-log-index="Q2-answered"]').textContent.includes('The next check passed.'),
-   'Mark read moves the answer to the log.');
+   'Mark read keeps the answer in the log.');
+  const lead=recordDetails(row()).querySelector('.list-lead-cards');
+  check(lead.querySelector('[data-question="Q2"]')?.textContent.includes('The next check passed.') &&
+   !recordDetails(row()).querySelector('[data-question="Q1"]'),
+   'Only the newest read answer has a card.');
   const asked=recordDetails(row()).querySelector('[data-log-index="Q2-asked"]');
   const answered=recordDetails(row()).querySelector('[data-log-index="Q2-answered"]');
   check(asked?.textContent.includes('Which check is next?') && Date.parse(asked.querySelector('time').dateTime)===askedAt &&
-   Date.parse(answered.querySelector('time').dateTime)===Date.parse(loggedAt) && !recordDetails(row()).querySelector('[data-question="Q2"]'),
-   'The log shows the question and answer with their recorded times after the panel clears.');
+   Date.parse(answered.querySelector('time').dateTime)===Date.parse(loggedAt),
+   'The Log shows the question and answer with their recorded times.');
  }catch(error){errors.push(String(error));}
  await fetch('/results',{method:'POST',body:JSON.stringify(errors)});
 })();

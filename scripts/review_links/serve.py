@@ -1981,6 +1981,9 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         if route.path == review_page.PAGE_PATH:
             try:
                 fields = parse_qs(route.query)
+                copy = fields.get('list-copy')
+                list_copy = (review_page.ListReviewCopy(copy[0]) if copy and 'body' in fields and fields.get('view') == ['card']
+                             else review_page.ListReviewCopySelection.BY_KEY)
                 delivery = server.item_delivery_pending(fields.get('delivery', [''])[0])
                 snapshot = server.review_cache.get()
                 if 'body' in fields and fields.get('view') == [review_page.ReviewBodyView.STUDIO_INLINE.value]:
@@ -2007,7 +2010,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                     key = next((fields[name][0] for name in ('jump', 'item', 'body') if name in fields), '')
                     include_done_link = 'body' not in fields or fields.get('view') == ['card']
                     allow_shown_id = 'jump' not in fields and 'item' in fields and fields.get('item-kind') == ['id']
-                    if key and fields.get('from') != ['studio-question']:
+                    if key and fields.get('from') != ['studio-question'] and list_copy is review_page.ListReviewCopySelection.BY_KEY:
                         if url := snapshot.filed_item_url(root, key, include_done=include_done_link,
                                                           allow_shown_id=allow_shown_id):
                             self.redirect(url)
@@ -2025,7 +2028,11 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                         snapshot = review_page.refresh_card_owner(root, snapshot, key)
                         include_done = view is not review_page.ReviewBodyView.TABLE or fields.get('saved') == ['1']
                         legacy = fields.get('legacy', [''])[0]
-                        content = (snapshot.linked_card(root, key, view=view, legacy=legacy)
+                        selection: review_page.LinkedCardSelection = list_copy
+                        if (view is review_page.ReviewBodyView.STUDIO_QUESTION
+                                and list_copy is review_page.ListReviewCopySelection.BY_KEY and 'list-item' in fields):
+                            selection = self.list_review_selection(server, fields['list-item'][0], key)
+                        content = (snapshot.linked_card(root, key, view=view, legacy=legacy, selection=selection)
                                    if include_done else snapshot.body(key))
                     except review_page.OpenStudioReport as target:
                         self.redirect(target.url)
@@ -2050,7 +2057,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                     filters = parse_qs(route.query, keep_blank_values=True)
                     show = filters.get('show', filters.get('state', ['open']))[0]
                     content = snapshot.render(show=show or 'open')
-            except (OSError, ValueError) as error:
+            except (OSError, ValueError, change_review.ChangeReviewError) as error:
                 print(f"review-links review: {error}", file=sys.stderr)
                 self.html_response(503, change_page.document("<p>The Review page is not available.</p>"))
                 return None
@@ -3446,16 +3453,24 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             return None
         fields = parse_qs(query, keep_blank_values=True)
         try:
-            if set(fields) != {"key", "id"} or any(len(values) != 1 for values in fields.values()):
+            if (set(fields) - {"list-copy"} != {"key", "id"}
+                    or any(len(values) != 1 for values in fields.values())):
                 raise ValueError("Invalid attachment query.")
             key = fields["key"][0]
             snapshot = server.review_cache.get()
-            item = snapshot.records.get(key)
-            if (item is None and key.startswith(("investigation/", "question/", "proposal/"))
-                    and re.fullmatch(r"[0-9a-f]{12}", fields["id"][0])):
-                item = review_page.completed_item(server.review_cache.root, key, snapshot.members, legacy="")
-            if item is None:
-                raise FileNotFoundError()
+            if "list-copy" in fields:
+                copy = fields["list-copy"][0]
+                if not re.fullmatch(r"[0-9a-f]{20}", copy):
+                    raise ValueError("Invalid Review copy.")
+                item = snapshot.resolve_list_link(
+                    server.root, review_page.ListReviewLink(key, review_page.ListReviewCopy(copy)))
+            else:
+                item = snapshot.records.get(key)
+                if (item is None and key.startswith(("investigation/", "question/", "proposal/"))
+                        and re.fullmatch(r"[0-9a-f]{12}", fields["id"][0])):
+                    item = review_page.completed_item(server.review_cache.root, key, snapshot.members, legacy="")
+                if item is None:
+                    raise FileNotFoundError()
             origin = review_items.submission_origin(item)
             if not isinstance(origin, new_item_dialog.ReviewSubmission):
                 raise FileNotFoundError()
@@ -3472,7 +3487,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 content = stream.read(limit + 1)
             if not 0 < len(content) <= limit:
                 raise FileNotFoundError()
-        except (KeyError, OSError, ValueError):
+        except (LookupError, OSError, ValueError):
             self.html_response(404, change_page.document("<p>This attachment is not available.</p>", "Review attachment"))
             return None
         return self.attachment_response(content, media)
@@ -3481,7 +3496,11 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         """Read the card or inline question for a Studio item."""
         server = cast(ReviewLinksServer, self.server)
         fields = parse_qs(query, keep_blank_values=True)
-        if (fields.keys() not in ({"body"}, {"body", "item"}, {"body", "item-kind"})
+        # List copy links also accept the Studio marker used by older callers.
+        if fields.get("from") == ["studio-question"] and "list-copy" in fields:
+            del fields["from"]
+        if (fields.keys() not in ({"body"}, {"body", "item"}, {"body", "item-kind"},
+                                 {"body", "list-copy"}, {"body", "list-item"})
                 or any(len(values) != 1 for values in fields.values())
                 or fields.get("item-kind", ["id"]) != ["id"]):
             self.html_response(400, b"Open the card from Studio.")
@@ -3493,9 +3512,17 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             if "item" in fields:
                 body, version = server.review_cache.studio_inline_body(snapshot, key, fields["item"][0])
             else:
+                selection: review_page.LinkedCardSelection = review_page.ListReviewCopySelection.BY_KEY
+                if "list-copy" in fields:
+                    copy = fields["list-copy"][0]
+                    if not re.fullmatch(r"[0-9a-f]{20}", copy):
+                        raise LookupError("Invalid Review copy.")
+                    selection = review_page.ListReviewCopy(copy)
+                elif "list-item" in fields:
+                    selection = self.list_review_selection(server, fields["list-item"][0], key)
                 body = snapshot.linked_card(server.review_cache.root, key, view=review_page.ReviewBodyView.STUDIO_QUESTION,
                                             allow_shown_id="item-kind" in fields,
-                                            surface=review_page.CardSurface.STUDIO_LINKED)
+                                            surface=review_page.CardSurface.STUDIO_LINKED, selection=selection)
         except review_page.OpenStudioReport as target:
             self.redirect(target.url)
         except LookupError as error:
@@ -3638,6 +3665,30 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                     list_page.deliver(delivery)
                 except OSError as error:
                     print(f"review-links queue start message: {error}", file=sys.stderr)
+
+    @staticmethod
+    def list_review_selection(server: ReviewLinksServer, address: str, key: str) -> review_items.ReviewItem:
+        """Resolve a pasted Review key for its List item."""
+        keeper, _, identity = address.partition('/')
+        message = 'This Review is no longer linked to the List item.'
+        if not keeper or not identity:
+            raise LookupError(message)
+        with server.list_store_access(), server.staff_read_scope():
+            try:
+                item = the_list.load(staff.StaffId(keeper), identity)
+            except (FileNotFoundError, the_list.ListError) as error:
+                raise LookupError(message) from error
+            if key not in review_page.review_detail_keys(item):
+                raise LookupError(message)
+            members = staff.snapshot()
+            change = review_page.read_linked_changes(server.root, {key}, members, zone=user_zone()).get(key)
+            if change is not None and review_actions.linked_change_target(staff.StaffId(keeper), item, change) is not None:
+                return change
+            records = server.list_review_records()
+            selected = list_page.linked_reviews(server.root, members, records, item).get(key)
+        if selected is None:
+            raise LookupError(message)
+        return selected
 
     def studio_item_detail(self, key: str, delivery: bool) -> None:
         """Serve the details of one Studio item."""
@@ -5409,7 +5460,7 @@ class ConsoleReviewSnapshotCache(review_page.ReviewSnapshotCache):
         """Name the published records. A rebuild with no change keeps the same version."""
         with self._condition:
             snapshot = self._snapshot
-        return "" if isinstance(snapshot, review_page.SnapshotUnavailable) else snapshot.version
+        return "" if isinstance(snapshot, review_page.SnapshotUnavailable) else snapshot.list_version
 
 
 @dataclass(frozen=True)

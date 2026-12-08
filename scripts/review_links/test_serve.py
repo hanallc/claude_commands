@@ -5840,7 +5840,8 @@ addEventListener('DOMContentLoaded', async () => {
                 reopened_cache = review_page.ReviewSnapshotCache(cache.root, start_worker=False)
                 self.addCleanup(reopened_cache.close)
                 with patch.object(self.server, "review_cache", reopened_cache):
-                    saved = review_items.submission_origin(reopened_cache.get().records[key])
+                    record = reopened_cache.get().records[key]
+                    saved = review_items.submission_origin(record)
                     assert isinstance(saved, new_item_dialog.ReviewSubmission)
                     self.assertEqual(len(saved.images), 2)
                     detail = b""
@@ -5857,11 +5858,15 @@ addEventListener('DOMContentLoaded', async () => {
                         self.assertNotIn("list_url", receipt)
                         self.assertEqual(the_list.records(keeper.id), [])
                     for image in saved.images:
-                        query = "?" + urlencode({"key": key, "id": image.id})
-                        current = "/console/attachment" + query
+                        fields = {"key": key, "id": image.id}
+                        query = "?" + urlencode(fields)
+                        paths = (review_page.ATTACHMENT_PATH + query, "/console/attachment" + query)
                         if filed:
-                            self.assertIn(html.escape(current, quote=True).encode(), detail)
-                        for path in (review_page.ATTACHMENT_PATH + query, current):
+                            scoped = "/console/review/attachment?" + urlencode({
+                                **fields, "list-copy": review_page.list_review_copy(record)})
+                            self.assertIn(html.escape(scoped, quote=True).encode(), detail)
+                            paths += (scoped,)
+                        for path in paths:
                             with self.subTest(path=path):
                                 attachment = self.request(path)
                                 self.assertEqual(attachment, HttpReply(200, "image/png", base64.b64decode(PNG)))
@@ -8349,6 +8354,14 @@ addEventListener('DOMContentLoaded', async () => {
                     studio_card = self.request(list_page.STUDIO_CARD_PATH + '?' + urlencode({'body': key}))
                     self.assertEqual(studio_card.status, 200)
                     self.assertIn(words.encode(), studio_card.body)
+                    copy = review_page.list_review_copy(snapshot.records[key])
+                    selected = self.request(review_page.card_url(key, studio_question=True, list_copy=copy))
+                    selected_url = list_page.STUDIO_CARD_PATH + '?' + urlencode({'body': key, 'list-copy': copy})
+                    self.assertEqual((selected.status, selected.headers.get('location')), (303, selected_url))
+                    selected_card = self.request(selected_url)
+                    self.assertEqual(selected_card.status, 200)
+                    self.assertIn(b'<title>Studio</title>', selected_card.body)
+                    self.assertIn(words.encode(), selected_card.body)
                     self.assertIn(words.encode(), self.studio_detail(destination.keeper, row).body)
                 self.assertEqual(the_list.load(destination.keeper, row.id), row)
 
@@ -11948,6 +11961,22 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         assert isinstance(exchange.answer, list_exchange.ExchangeAnswer)
         self.assertEqual(exchange.answer.text, "Use the wide layout.")
         self.assertEqual(self.request(fragment).status, 404)
+
+    def test_studio_inline_question_attachment_carries_its_copy(self) -> None:
+        _, key, row = self.filed_studio_team_question()
+        page = self.server.review_cache.get()
+        item = page.records[key]
+        source = item.source
+        assert isinstance(source, review_items.QuestionSource)
+        image = new_item_dialog.ImageReference('a123456789ab', 'image.png')
+        origin = new_item_dialog.ReviewSubmission('inline-question', 'inline', new_item_dialog.NoEvidence(), (image,))
+        record = replace(source.record,
+                         item={**source.record.item, 'review_submission': new_item_dialog.stored_submission(origin)})
+        item = replace(item, source=replace(source, record=record))
+        assets = {**page.assets, 'submission:' + key: review_page.submission_assets(key, origin)}
+        page = replace(page, records={**page.records, key: item}, assets=assets)
+        body = page.body(key, view=review_page.ReviewBodyView.STUDIO_INLINE, studio_item=row.key)
+        self.assertIn(f'list-copy={review_page.list_review_copy(item)}'.encode(), body)
 
     def assert_studio_question_message(self, send: Mock, row: list_page.ListRecord, words: str) -> None:
         send.assert_called_once()
@@ -16591,6 +16620,245 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         self.assertEqual(cache.linked_version(), version)
         self.assertEqual(review_page.build_snapshot(case.root).version, version)
 
+    def test_studio_review_dialog_uses_the_linked_question_copy(self) -> None:
+        case = self.review_fixture()
+        keeper, identity, key, _, archived = case.linked_question_copies()
+        cache = serve.ConsoleReviewSnapshotCache(case.root, start_worker=False)
+        self.addCleanup(cache.close)
+        snapshot = cache.get()
+        self.assertEqual(review_items.source_path(snapshot.list_detail_records[key]), archived)
+        entry = list_page.ListRecord(keeper, the_list.load(keeper, identity))
+        detail = list_page.render_item_detail(case.root, entry, status=case.status, review_records=snapshot.records)
+        self.assertIn(b'Reviews done', detail)
+        link = re.search(rb'<a href="([^"]+)" data-list-review-card', detail)
+        assert link is not None
+        with (patch.object(self.server, 'root', case.root), patch.object(self.server, 'review_cache', cache)):
+            dialog = self.request(html.unescape(link[1].decode()) + '&from=studio-question')
+            normal = self.request(review_page.card_url(key, studio_question=True))
+        self.assertEqual(dialog.status, 200)
+        self.assertIn(b'Archived question copy', dialog.body)
+        self.assertNotIn(b'<form method="post" data-review-form', dialog.body)
+        self.assertEqual(normal.status, 200)
+        self.assertIn(b'Current question copy', normal.body)
+        self.assertIn(b'<form method="post" data-review-form', normal.body)
+
+    def test_pasted_review_key_keeps_the_archive_shown_in_list_detail(self) -> None:
+        case = self.review_fixture()
+        keeper, identity, key, _, archive = case.linked_question_copies()
+        cache = serve.ConsoleReviewSnapshotCache(case.root, start_worker=False)
+        self.addCleanup(cache.close)
+        snapshot = cache.get()
+        self.assertEqual(review_items.source_path(snapshot.list_detail_records[key]), archive)
+        archive.unlink()
+        address = f'{keeper}/{identity}'
+        with (patch.object(self.server, 'root', case.root), patch.object(self.server, 'review_cache', cache)):
+            detail = self.request(studio_page.PAGE_PATH + '?' + urlencode(
+                {'item': address, 'version-card': '1', 'detail': '1'}))
+            dialog = self.request(review_page.card_url(key, studio_question=True) + '&' + urlencode({'list-item': address}))
+        self.assertEqual(detail.status, 200)
+        self.assertIn(b'Reviews done', detail.body)
+        self.assertEqual(dialog.status, 200)
+        self.assertIn(b'Archived question copy', dialog.body)
+        self.assertNotIn(b'Current question copy', dialog.body)
+
+    def test_list_report_renders_answer_and_attachment_from_its_resolved_copy(self) -> None:
+        from scripts.review_links.test_review_submissions import PNG, request
+
+        case = self.review_fixture()
+        keeper = fixture_member('producer', name='morty').id
+        owner = keeper
+        viewport = new_item_dialog.PageViewport(1440, 900, True)
+        state = new_item_dialog.BugPageState('/console/review.html', viewport, None, (), (), '', True, 'Review')
+        png = base64.b64decode(PNG)
+        saved = review_submissions.submit(replace(request(recipient=owner), page_state=state),
+                                          screenshot=new_item_dialog.PageScreenshot(png, viewport))
+        native = saved.record
+        assert isinstance(native, investigation.Investigation)
+        open_bytes = saved.path.read_bytes()
+        scope = new_item_dialog.read_submission_key(saved.key)
+        self.assertTrue(investigation.answer_submission(
+            saved.path, scope, 'The selected report has this answer.', saved.reply_token, owner=owner))
+        _ = investigation.mark_read(owner, native.id)
+        archive = saved.path.parent / 'archive' / saved.path.name
+        archive.parent.mkdir()
+        _ = archive.write_bytes(re.sub(rb'(?m)^review_submission: [^\r\n]*\r?\n', b'', open_bytes)
+                                .replace(native.filed.encode(), b'2025-01-01T12:00:00+00:00', 1))
+        key = review_items.investigation_record_key(native)
+        report = the_list.ListReport(the_list.ReportKind.BUG, key, 'Read the report evidence.')
+        destination = the_list.file_report(keeper, report, native.title, owner=owner, producer=keeper,
+                                           unit='', source='test')
+        cache = serve.ConsoleReviewSnapshotCache(case.root, start_worker=False)
+        self.addCleanup(cache.close)
+        snapshot = cache.get()
+        self.assertEqual(review_items.source_path(snapshot.records[key]), archive)
+        selected = snapshot.list_detail_records[key]
+        self.assertEqual(review_items.source_path(selected), saved.path)
+        with (patch.object(self.server, 'root', case.root), patch.object(self.server, 'review_cache', cache),
+              patch.object(serve, 'tailscale_ip', return_value='127.0.0.1')):
+            detail = self.request(studio_page.PAGE_PATH + '?' + urlencode(
+                {'item': f'{keeper}/L{destination.number}', 'version-card': '1', 'detail': '1'}))
+            self.assertEqual(detail.status, 200)
+            self.assertIn(b'The selected report has this answer.', detail.body)
+            match = re.search(r'<img src="(/console/review/attachment\?[^"]+)"', detail.body.decode())
+            self.assertIsNotNone(match)
+            assert match is not None
+            url = html.unescape(match[1])
+            self.assertEqual(self.request(url), HttpReply(200, 'image/png', png))
+            self.assertEqual(parse_qs(urlsplit(url).query)['list-copy'], [review_page.list_review_copy(selected)])
+
+    def test_scoped_report_and_ordinary_link_keep_their_own_review_copies(self) -> None:
+        from scripts.review_links.test_review_submissions import request
+
+        case = self.review_fixture()
+        keeper = fixture_member('producer', name='morty').id
+        saved = review_submissions.submit(request(recipient=keeper))
+        native = saved.record
+        assert isinstance(native, investigation.Investigation)
+        key = review_items.investigation_record_key(native)
+        archive = saved.path.parent / 'archive' / saved.path.name
+        archive.parent.mkdir()
+        _ = archive.write_bytes(re.sub(rb'(?m)^review_submission: [^\r\n]*\r?\n', b'', saved.path.read_bytes())
+                                .replace(native.filed.encode(), b'2027-01-01T12:00:00+00:00', 1))
+        report = the_list.ListReport(the_list.ReportKind.BUG, key, 'Read the report evidence.', native.submission_scope)
+        destination = the_list.file_report(keeper, report, native.title, owner=keeper, producer=keeper,
+                                           unit='', source='test')
+        reported = the_list.load(keeper, f'L{destination.number}')
+        ordinary = the_list.add(keeper, 'Read the ordinary link', owner=keeper, source='test', changes={})
+        ordinary = the_list.link(keeper, ordinary.id, (key,), source='test')
+        snapshot = review_page.build_snapshot(case.root)
+        for records in (list_page.LinkedReviewRead.FROM_DISK, snapshot.records):
+            with self.subTest(records='disk' if records is list_page.LinkedReviewRead.FROM_DISK else 'published'):
+                batch = list_page.linked_review_rows(case.root, snapshot.members, records, (reported, ordinary))
+                for row, item, path in zip(batch, (reported, ordinary), (saved.path, archive), strict=True):
+                    single = list_page.linked_reviews(case.root, snapshot.members, records, item)
+                    self.assertEqual(review_items.source_path(row[key]), path)
+                    self.assertEqual(row, single)
+                    link = review_page.ListReviewLink(key, review_page.list_review_copy(row[key]))
+                    self.assertEqual(review_items.source_path(snapshot.resolve_list_link(case.root, link)), path)
+
+    def test_studio_review_dialog_loads_attachments_from_the_linked_copy(self) -> None:
+        from scripts.review_links.test_review_submissions import PNG
+
+        case = self.review_fixture()
+        _, _, key, _, archive = case.linked_question_copies()
+        image = new_item_dialog.ImageReference('a123456789ab', 'image.png')
+        screenshot = review_submissions.PAGE_SCREENSHOT
+        origin = new_item_dialog.ReviewSubmission('archived-question', 'archived', new_item_dialog.NoEvidence(),
+            (image, screenshot),
+            page_state=new_item_dialog.BugPageState('/console/review.html', None, None, (), (), '', True, 'Review'))
+        archived = update_registration.read_question_record(archive)
+        update_registration.write_question_record(
+            replace(archived, item={**archived.item, 'review_submission': new_item_dialog.stored_submission(origin)}),
+            assign_id=True)
+        png = base64.b64decode(PNG)
+        for reference in origin.images:
+            path = review_submissions.image_folder(origin) / reference.id / reference.file
+            path.parent.mkdir(parents=True)
+            _ = path.write_bytes(png)
+        cache = serve.ConsoleReviewSnapshotCache(case.root, start_worker=False)
+        self.addCleanup(cache.close)
+        linked = cache.get().list_detail_records[key]
+        self.assertEqual(review_items.source_path(linked), archive)
+        copy = review_page.list_review_copy(linked)
+        with (patch.object(self.server, 'root', case.root), patch.object(self.server, 'review_cache', cache),
+              patch.object(serve, 'tailscale_ip', return_value='127.0.0.1')):
+            dialog = self.request(review_page.card_url(key, studio_question=True, list_copy=copy))
+            self.assertEqual(dialog.status, 200)
+            matches = re.finditer(r'<img [^>]*src="(/console/review/attachment\?[^"]+)"', dialog.body.decode())
+            links = [match[1] for match in matches]
+            self.assertEqual(len(links), 2)
+            for link in links:
+                url = html.unescape(link)
+                self.assertEqual(self.request(url), HttpReply(200, 'image/png', png))
+                self.assertEqual(parse_qs(urlsplit(url).query)['list-copy'], [copy])
+            ordinary = html.unescape(review_page.attachment_url(key, image))
+            self.assertEqual(self.request(ordinary).status, 404)
+            self.assertEqual(self.request(ordinary + '&list-copy=' + '0' * 20).status, 404)
+
+    def test_studio_review_dialog_keeps_actions_after_an_edit_to_the_linked_file(self) -> None:
+        case = self.review_fixture()
+        _, _, key, current, archived = case.linked_question_copies()
+        archived.unlink()
+        cache = serve.ConsoleReviewSnapshotCache(case.root, start_worker=False)
+        self.addCleanup(cache.close)
+        initial = cache.get()
+        copy = review_page.list_review_copy(initial.list_detail_records[key])
+        current = replace(current, item={**current.item, 'text': 'First edit to the current copy'})
+        update_registration.write_question_record(current)
+        partial, _ = cache.publish_record(initial, key)
+        self.assertEqual(partial.list_detail_records[key], initial.list_detail_records[key])
+        self.assertNotEqual(partial.list_detail_records[key], partial.records[key])
+        with (patch.object(self.server, 'root', case.root), patch.object(self.server, 'review_cache', cache)):
+            url = review_page.card_url(key, studio_question=True, list_copy=copy)
+            dialog = self.request(url)
+            self.assertEqual(dialog.status, 200)
+            self.assertIn(b'<form method="post" data-review-form', dialog.body)
+            self.assertIn(b'First edit to the current copy', dialog.body)
+            update_registration.write_question_record(
+                replace(current, item={**current.item, 'text': 'Second edit to the current copy'}))
+            refreshed = self.request(url)
+            self.assertEqual(refreshed.status, 200)
+            self.assertIn(b'<form method="post" data-review-form', refreshed.body)
+            self.assertIn(b'Second edit to the current copy', refreshed.body)
+
+    def test_studio_review_dialog_loads_a_screenshot_before_publication(self) -> None:
+        from scripts.review_links.test_review_submissions import PNG
+
+        case = self.review_fixture()
+        _, _, key, current, archive = case.linked_question_copies()
+        archive.unlink()
+        origin = new_item_dialog.ReviewSubmission('current-question', 'current', new_item_dialog.NoEvidence(), (),
+            page_state=new_item_dialog.BugPageState('/console/review.html', None, None, (), (), '', True, 'Review'))
+        update_registration.write_question_record(
+            replace(current, item={**current.item, 'review_submission': new_item_dialog.stored_submission(origin)}),
+            assign_id=True)
+        cache = serve.ConsoleReviewSnapshotCache(case.root, start_worker=False)
+        self.addCleanup(cache.close)
+        snapshot = cache.get()
+        copy = review_page.list_review_copy(snapshot.list_detail_records[key])
+        screenshot = review_submissions.PAGE_SCREENSHOT
+        path = review_submissions.image_folder(origin) / screenshot.id / screenshot.file
+        path.parent.mkdir(parents=True)
+        png = base64.b64decode(PNG)
+        _ = path.write_bytes(png)
+        _ = update_registration.write_review_submission(update_registration.read_question_record(current.path),
+            new_item_dialog.stored_submission(replace(origin, images=(screenshot,))))
+        with (patch.object(self.server, 'root', case.root), patch.object(self.server, 'review_cache', cache),
+              patch.object(serve, 'tailscale_ip', return_value='127.0.0.1')):
+            dialog = self.request(review_page.card_url(key, studio_question=True, list_copy=copy))
+            self.assertEqual(dialog.status, 200)
+            match = re.search(rb'<img src="(/console/review/attachment\?[^"]+)"', dialog.body)
+            self.assertIsNotNone(match)
+            assert match is not None
+            url = html.unescape(match[1].decode())
+            self.assertEqual(self.request(url), HttpReply(200, 'image/png', png))
+        self.assertIs(cache.get(), snapshot)
+
+    def test_studio_etag_changes_when_the_retained_question_winner_changes(self) -> None:
+        case = self.review_fixture()
+        _, _, key, current, archived = case.linked_question_copies()
+        cache = serve.ConsoleReviewSnapshotCache(case.root, start_worker=False)
+        self.addCleanup(cache.close)
+        initial = cache.get()
+        self.assertEqual(review_items.source_path(initial.list_detail_records[key]), archived)
+        with (patch.object(self.server, 'root', case.root), patch.object(self.server, 'review_cache', cache)):
+            first = self.request(studio_page.PAGE_PATH)
+            self.assertEqual(first.status, 200)
+            self.assertIn(b'Reviews done', first.body)
+            headers = {'If-None-Match': first.headers['etag']}
+            self.assertEqual(self.request(studio_page.PAGE_PATH, headers=headers).status, 304)
+            archived.unlink()
+            rebuilt = serve.ConsoleReviewSnapshotCache(case.root, start_worker=False)
+            self.addCleanup(rebuilt.close)
+            fresh = rebuilt.get()
+            self.assertEqual(review_items.source_path(fresh.list_detail_records[key]), current.path)
+            self.assertEqual(initial.version, fresh.version)
+            with patch.object(self.server, 'review_cache', rebuilt):
+                second = self.request(studio_page.PAGE_PATH, headers=headers)
+            self.assertEqual(second.status, 200)
+            self.assertNotEqual(second.headers['etag'], first.headers['etag'])
+            self.assertIn(b'1 review for you', second.body)
+
     def test_studio_checks_the_full_snapshot_after_one_card_is_published(self) -> None:
         case = self.review_fixture(changes=2)
         cache = serve.ConsoleReviewSnapshotCache(case.root, start_worker=False)
@@ -16617,10 +16885,10 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         cache = list_page.LinkedReviewCache()
         with (patch.object(the_list, '_current_handoff_index', return_value=index),
               patch.object(the_list, 'load', side_effect=OSError('The List row is temporarily unavailable.')) as load):
-            self.assertIn('page-owner/C1', cache.read(case.root, members))
+            self.assertIn('page-owner/C1', {item.key for item in cache.read(case.root, members)})
             load.assert_called()
         self.assertIs(cache.projection, list_page.LinkedReviewRead.FROM_DISK)
-        self.assertIn('page-owner/C1', cache.read(case.root, members))
+        self.assertIn('page-owner/C1', {item.key for item in cache.read(case.root, members)})
         self.assertIsInstance(cache.projection, list_page.LinkedReviewProjection)
 
     def test_studio_refreshes_links_after_the_question_folder_symlink_changes(self) -> None:
@@ -16638,11 +16906,11 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         document = case.fixture.production
         _ = document.write_text(document.read_text() + f'- **Proposals:** `{link}`\n')
         cache = list_page.LinkedReviewCache()
-        self.assertIn(key, cache.read(case.root, members))
+        self.assertIn(key, {item.key for item in cache.read(case.root, members)})
         self.assertIsInstance(cache.projection, list_page.LinkedReviewProjection)
         link.unlink()
         link.symlink_to(second, target_is_directory=True)
-        self.assertNotIn(key, cache.read(case.root, members))
+        self.assertNotIn(key, {item.key for item in cache.read(case.root, members)})
 
     def test_exact_investigation_read_tracks_only_its_reply_proof(self) -> None:
         from scripts.review_links.test_review_submissions import request
@@ -16681,11 +16949,11 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         held_registry = registry.rename(holding / registry.name)
 
         cache = list_page.LinkedReviewCache()
-        self.assertNotIn(key, cache.read(case.root, members))
+        self.assertNotIn(key, {item.key for item in cache.read(case.root, members)})
         self.assertIsInstance(cache.projection, list_page.LinkedReviewProjection)
         _ = held_folder.rename(folder)
         _ = held_registry.rename(registry)
-        self.assertIn(key, cache.read(case.root, members))
+        self.assertIn(key, {item.key for item in cache.read(case.root, members)})
 
     def test_studio_refreshes_links_after_the_default_question_folder_symlink_changes(self) -> None:
         from scripts.review_links.test_review_submissions import request
@@ -16703,11 +16971,11 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         link.symlink_to(first, target_is_directory=True)
 
         cache = list_page.LinkedReviewCache()
-        self.assertIn(key, cache.read(case.root, members))
+        self.assertIn(key, {item.key for item in cache.read(case.root, members)})
         self.assertIsInstance(cache.projection, list_page.LinkedReviewProjection)
         link.unlink()
         link.symlink_to(second, target_is_directory=True)
-        self.assertNotIn(key, cache.read(case.root, members))
+        self.assertNotIn(key, {item.key for item in cache.read(case.root, members)})
 
     def test_studio_refreshes_links_after_a_question_or_proposal_proof_changes(self) -> None:
         from scripts.review_links.test_review_submissions import request
@@ -16722,7 +16990,7 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
                 original = proof.read_bytes()
                 cache = list_page.LinkedReviewCache()
                 expected = cache.read(case.root, members)
-                self.assertTrue(any(review_items.source_path(item) == saved.path for item in expected.values()))
+                self.assertTrue(any(review_items.source_path(item) == saved.path for item in expected))
                 self.assertIsInstance(cache.projection, list_page.LinkedReviewProjection)
                 self.assertIs(cache.read(case.root, members), expected)
                 try:
@@ -16732,7 +17000,7 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
                             _ = cache.read(case.root, members)
                     else:
                         fresh = cache.read(case.root, members)
-                        self.assertFalse(any(review_items.source_path(item) == saved.path for item in fresh.values()))
+                        self.assertFalse(any(review_items.source_path(item) == saved.path for item in fresh))
                     self.assertIs(cache.projection, list_page.LinkedReviewRead.FROM_DISK)
                 finally:
                     _ = proof.write_bytes(original)
@@ -16761,10 +17029,10 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         members = staff.snapshot()
         cache = list_page.LinkedReviewCache()
         key = review_items.proposal_record_key(proposal)
-        self.assertNotIn(key, cache.read(case.root, members))
+        self.assertNotIn(key, {item.key for item in cache.read(case.root, members)})
         self.assertIsInstance(cache.projection, list_page.LinkedReviewProjection)
         _ = document.write_text(f'- **Proposals:** `{folder}`\n')
-        self.assertIn(key, cache.read(case.root, members))
+        self.assertIn(key, {item.key for item in cache.read(case.root, members)})
 
     def test_studio_stamps_the_routing_config_before_reading_it(self) -> None:
         path = conf.path('review_links')
@@ -16846,7 +17114,7 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         self.assertNotIn(key, {entry.key for entry in list_page.read_linked_reviews(case.root, members=members)})
         cache = list_page.LinkedReviewCache()
         self.assertNotIn(key, list_page.linked_reviews(case.root, members, list_page.LinkedReviewRead.FROM_DISK,
-                                                       (item,), disk_cache=cache))
+                                                       item, disk_cache=cache))
 
     def test_studio_refreshes_history_after_git_attributes_change(self) -> None:
         case, key, _ = self.studio_former_proposal()
@@ -16859,11 +17127,11 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         members = staff.snapshot()
         for path in paths:
             with self.subTest(path=path):
-                self.assertIn(key, cache.read(case.root, members))
+                self.assertIn(key, {item.key for item in cache.read(case.root, members)})
                 self.assertIsInstance(cache.projection, list_page.LinkedReviewProjection)
                 try:
                     _ = path.write_text(f'{document.name} -diff\n')
-                    self.assertNotIn(key, cache.read(case.root, members))
+                    self.assertNotIn(key, {item.key for item in cache.read(case.root, members)})
                 finally:
                     _ = path.write_text('')
 
@@ -16879,12 +17147,12 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         _ = marker.write_text('gitdir: metadata\n')
         cache = list_page.LinkedReviewCache()
         members = staff.snapshot()
-        self.assertIn(key, cache.read(case.root, members))
+        self.assertIn(key, {item.key for item in cache.read(case.root, members)})
         self.assertIsInstance(cache.projection, list_page.LinkedReviewProjection)
         link.unlink()
         link.symlink_to(alternate, target_is_directory=True)
         self.assertEqual(self.studio_history_git(root, 'rev-parse', 'HEAD'), first)
-        self.assertNotIn(key, cache.read(case.root, members))
+        self.assertNotIn(key, {item.key for item in cache.read(case.root, members)})
 
     def test_studio_reuses_a_missing_link_until_a_full_read_source_changes(self) -> None:
         case, key, first = self.studio_former_proposal()
@@ -16898,7 +17166,7 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         cache = list_page.LinkedReviewCache()
         members = staff.snapshot()
         read = partial(list_page.linked_reviews, case.root, members, list_page.LinkedReviewRead.FROM_DISK,
-                       (item,), disk_cache=cache)
+                       item, disk_cache=cache)
         with patch.object(list_page, 'read_linked_reviews', wraps=list_page.read_linked_reviews) as scans:
             self.assertNotIn(key, read())
             self.assertNotIn(key, read())
@@ -16936,21 +17204,25 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         item = the_list.link(keeper, item.id, (key,), source='nate')
         members = staff.snapshot()
         cache = list_page.LinkedReviewCache()
-        first = cache.read(case.root, members)
-        self.assertIsInstance(cache.projection, list_page.LinkedReviewProjection)
+        _ = cache.read(case.root, members)
+        first_projection = cache.projection
+        self.assertIsInstance(first_projection, list_page.LinkedReviewProjection)
         git('update-ref', 'refs/remotes/origin/unrelated', 'HEAD')
-        self.assertIs(cache.read(case.root, members), first)
+        _ = cache.read(case.root, members)
+        self.assertIs(cache.projection, first_projection)
         git('worktree', 'add', '-b', 'former', str(worktree))
         other_document = worktree / document.name
         _ = other_document.write_text(f'- **Proposals:** `{folder}`\n')
         git('-C', str(worktree), 'add', '--', document.name)
         git('-C', str(worktree), 'commit', '-m', 'Declare the former store')
-        self.assertIs(cache.read(case.root, members), first)
-        self.assertNotIn(key, first)
+        checkout = cache.read(case.root, members)
+        self.assertIs(cache.projection, first_projection)
+        self.assertNotIn(key, {record.key for record in checkout})
         self.assertIn(key, list_page.linked_reviews(case.root, members, list_page.LinkedReviewRead.FROM_DISK,
-                                                    (item,), disk_cache=cache))
+                                                    item, disk_cache=cache))
         git('commit', '--allow-empty', '-m', 'Move the production branch')
-        self.assertIsNot(cache.read(case.root, members), first)
+        _ = cache.read(case.root, members)
+        self.assertIsNot(cache.projection, first_projection)
         self.assertIsInstance(cache.projection, list_page.LinkedReviewProjection)
 
     def test_list_fills_a_linked_change_beside_a_missing_key_from_one_read(self) -> None:

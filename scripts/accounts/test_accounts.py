@@ -184,6 +184,8 @@ class PaneMoveFixture(Protocol):
     panes: Callable[[], list[herdr.PaneIdentity]]
     prompt: Callable[..., None]
 
+    def process_starts(self) -> AbstractContextManager[None]: ...
+
     def add(self, row: staff.StaffRow, pane: str, *, family: Literal["claude", "codex"] = "claude",
             live: bool = True) -> None: ...
 
