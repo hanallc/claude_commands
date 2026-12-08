@@ -242,22 +242,22 @@ class HoursGapPolicyTests(CostFixture):
             self.assertEqual(aws_target.hours_gap_notices(self.settings, self.state, clock=lambda: self.now), 0)
             notice.assert_called_once()
 
-    def test_rebuilt_running_hours_alert_only_for_the_zero_bill_and_the_over_limit_case(self) -> None:
+    def test_rebuilt_spot_hours_alert_only_for_the_over_limit_case(self) -> None:
         # Rebuild one interval per case from the saved bill hours and known stops.
         self.replace('run_cost_days', '9')
         self.configure_gate('machines=c7a.8xlarge cpu 32\ntest_machines=g4dn.2xlarge gpu 8, g6.2xlarge gpu 8\n')
         cases = (
-            ('2026-11-30', 'c7a.8xlarge', 'ap-southeast-1', 1796075814, 1945, '0.337501', 1215, False),
-            ('2026-12-02', 'g4dn.2xlarge', 'eu-west-3', 1796252489, 994, '0.164167', 591, False),
-            # The guest reported boot at 04:50:48 UTC. The zero-hour bill still gives an alert.
-            ('2026-12-03', 'g4dn.2xlarge', 'eu-north-1', 1796274937, 1510, '0', 1489, True),
-            ('2026-12-03', 'g4dn.2xlarge', 'eu-south-1', 1796332431, 16876, '1.807222', 6506, False),
-            ('2026-12-03', 'g4dn.2xlarge', 'eu-west-3', 1796334171, 17132, '2.225555', 8012, False),
-            ('2026-12-03', 'g6.2xlarge', 'eu-west-3', 1796342400, 15336, '2.573055', 9263, False),
-            ('2026-12-04', 'g6.2xlarge', 'eu-west-3', 1796429670, 59224, '13.826389', 49775, False),
-            ('2026-12-05', 'c7a.8xlarge', 'us-east-2', 1796461200, 7200, '1.16', 3600, True),
+            ('2026-11-30', 'c7a.8xlarge', 'ap-southeast-1', 1796075814, 1945, '0.337501', 1215, '', False),
+            ('2026-12-02', 'g4dn.2xlarge', 'eu-west-3', 1796252489, 994, '0.164167', 591, '', False),
+            # The guest reported boot at 04:50:48 UTC. The first-hour interruption accounts for the zero-hour bill.
+            ('2026-12-03', 'g4dn.2xlarge', 'eu-north-1', 1796274937, 1510, '0', 1489, 'Server.SpotInstanceTermination', False),
+            ('2026-12-03', 'g4dn.2xlarge', 'eu-south-1', 1796332431, 16876, '1.807222', 6506, '', False),
+            ('2026-12-03', 'g4dn.2xlarge', 'eu-west-3', 1796334171, 17132, '2.225555', 8012, '', False),
+            ('2026-12-03', 'g6.2xlarge', 'eu-west-3', 1796342400, 15336, '2.573055', 9263, '', False),
+            ('2026-12-04', 'g6.2xlarge', 'eu-west-3', 1796429670, 59224, '13.826389', 49775, '', False),
+            ('2026-12-05', 'c7a.8xlarge', 'us-east-2', 1796461200, 7200, '1.16', 3600, '', True),
         )
-        for day, size, region, stopped, elapsed, billed, running, alert in cases:
+        for day, size, region, stopped, elapsed, billed, running, reason, alert in cases:
             with self.subTest(day=day, size=size, region=region):
                 directory = self.state / f'{day}-{size}-{region}'
                 book = ledger.CostLedger(directory)
@@ -265,7 +265,8 @@ class HoursGapPolicyTests(CostFixture):
                     evidence.gate_reservations.append(ledger.GateReservation(
                         'fixture', stopped - elapsed, stopped, Decimal(1), Decimal(0),
                         ledger.GateTerminated(stopped, 'i-fixture'), instance_type=size, region=region,
-                        running_started_at=stopped - running, termination_observed_at=stopped))
+                        running_started_at=stopped - running, termination_observed_at=stopped,
+                        termination_reason_code=reason))
                 start = instant(day + 'T00:00:00Z')
                 end = start + 86400
                 code = ledger.REGION_USAGE_PREFIXES[region][-1]

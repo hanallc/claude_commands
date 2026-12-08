@@ -44,6 +44,7 @@ ChargeKind = Literal["instance", "fixed", "explorer", "reconciliation", "transfe
 
 LEDGER_VERSION = 2
 LAUNCH_JOURNAL_LOCK = "cloud-gate-launches.lock"
+SPOT_INTERRUPTION_CODES = frozenset(('Server.SpotInstanceTermination', 'Server.SpotInstanceShutdown'))
 
 
 @dataclass(frozen=True)

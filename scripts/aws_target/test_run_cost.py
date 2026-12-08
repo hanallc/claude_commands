@@ -93,6 +93,24 @@ class SettledSpotHoursTests(ledger_test_support.CostFixture):
             (self.size, self.region, self.midnight.date().isoformat()): Decimal('0.25'),
         })
 
+    def test_first_hour_exemption_requires_an_aws_spot_stop(self) -> None:
+        start = int(self.midnight.timestamp()) - 1800
+        cases = (
+            ('Server.SpotInstanceTermination', 3599, False),
+            ('Server.SpotInstanceShutdown', 3599, False),
+            ('Server.SpotInstanceTermination', 3600, True),
+            ('Server.SpotInstanceTermination', 3601, True),
+            ('Client.UserInitiatedShutdown', 3599, True),
+            ('', 3599, True),
+        )
+        for reason, seconds, billable in cases:
+            with self.subTest(reason=reason, seconds=seconds):
+                end = start + seconds
+                reservation = ledger.GateReservation(
+                    'gate', start - 60, end, Decimal(1), Decimal(0), ledger.GateTerminated(end, 'i-fixture'),
+                    running_started_at=start, termination_observed_at=end, termination_reason_code=reason)
+                self.assertEqual(run_cost.counted_gate_running_interval(reservation), (start, end) if billable else None)
+
 
 class GateRunPricingTests(ledger_test_support.CostFixture):
     def test_ranked_cost_includes_transfer_and_wait(self) -> None:
