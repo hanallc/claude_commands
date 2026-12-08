@@ -1186,7 +1186,8 @@ sys.exit(7)
                       redirect_stderr(StringIO()) as errors, redirect_stdout(StringIO()) as output):
                     self.assertEqual(deploy.main(), 1)
                     self.assertEqual(errors.getvalue(),
-                                     f'aws_deploy: {command}: The AWS account lock is busy. Try again in a minute.\n')
+                                     f'aws_deploy: {command}: Gate launches hold the AWS account lock. '
+                                     + 'Try again in a minute.\n')
                     self.assertEqual(output.getvalue(), '')
         credentials.assert_not_called()
         api.assert_not_called()

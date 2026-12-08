@@ -700,7 +700,7 @@ class Deployment:
     def _require_account_stack(self, command: str) -> Generator[None]:
         with account_stack_lock(self.directory) as access:
             if access is LockResult.BUSY:
-                raise DeploymentRefused(f'{command}: The AWS account lock is busy. Try again in a minute.')
+                raise DeploymentRefused(f'{command}: Gate launches hold the AWS account lock. Try again in a minute.')
             yield
 
     def cpu_gate_image(self, result: Path, *, approve_resources: bool = False) -> bool:

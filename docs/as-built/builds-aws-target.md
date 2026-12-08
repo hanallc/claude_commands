@@ -174,8 +174,10 @@ deploy.py up --workload gates --plan
 ```
 
 The plan checks the home StackId, account, region, deployment parameters, and installed scaler credentials.
-The gate plan takes the exclusive account stack lock at `gate-up/controller.lock`.
-Approved gate setup, `apply`, `gate-image`, `remove-images`, `retire-gate-regions`, and `down` also take this lock.
+The gate plan takes the exclusive account stack lock at `gate-up/controller.lock` without an approval flag.
+`up --workload gates`, including `--trial-instance-types-only`, takes this lock for changes with `--approve-resources`.
+`apply` and `gate-image` also take this lock only with `--approve-resources`.
+`remove-images`, `retire-gate-regions`, and `down --workload gates` take this lock only with `--approve-destroy`.
 This lock protects the account stack, regional gate stacks, and `gate-deployment.json`.
 Each command tries the lock once.
 If the lock is busy, the command prints one line and refuses before it prompts for credentials or contacts AWS.
