@@ -2935,6 +2935,7 @@ gpu_size_trial_lifetime_minutes=60
         self.fake.on_put = update_price
         cases = (
             ('AWS launch time', zone, price),
+            ('terminated while pending', zone, price),
             ('first describe has the launch time', zone, price),
             ('later describe has the launch time', zone, price),
             ('AWS omits the launch time', zone, price),
@@ -2948,13 +2949,23 @@ gpu_size_trial_lifetime_minutes=60
         for case, launched_zone, launched_price in cases:
             with self.subTest(case=case):
                 failed_write = False
+                running_reads: list[int] = []
+
+                def track_runtime(_region: str, instance_id: str) -> None:
+                    if self.fake.instances[instance_id] == 'running':
+                        if case == 'terminated while pending':
+                            self.fake.instances[instance_id] = 'pending'
+                        else:
+                            running_reads.append(int(self.fake.clock()))
+
+                self.fake.on_instance_read = track_runtime
                 self.fake.zone_prices[region, size] = {region + 'a': Decimal(other_price), zone: Decimal(price)}
                 self.fake.subnet_zones['subnet-' + zone] = launched_zone
                 instance = f'i-fixture-{len(self.fake.launches) + 1}'
                 launched_at = self.fake.clock() + 2.5
                 aws_time = datetime.fromtimestamp(launched_at, UTC).isoformat()
                 later_aws_time = datetime.fromtimestamp(launched_at + 1, UTC).isoformat()
-                self.fake.launch_time = aws_time if case in ('AWS launch time', 'report write fails') else None
+                self.fake.launch_time = aws_time if case in ('AWS launch time', 'report write fails', 'terminated while pending') else None
                 self.fake.described_launch_times = []
                 if case in ('AWS launch time', 'first describe has the launch time'):
                     first_describe_time = later_aws_time if case == 'AWS launch time' else aws_time
@@ -2981,7 +2992,7 @@ gpu_size_trial_lifetime_minutes=60
                     expected['instance'] = instance
                     expected['instance_type'] = size
                 if case in ('AWS launch time', 'first describe has the launch time', 'later describe has the launch time',
-                            'describe time write retries'):
+                            'describe time write retries', 'terminated while pending'):
                     expected['launched_at'] = launched_at
                 if launched_price:
                     expected['spot_price'] = {'usd_per_hour': launched_price, 'zone': launched_zone}
@@ -2989,10 +3000,10 @@ gpu_size_trial_lifetime_minutes=60
                 booking, = self.book.gate_claim_reservations(attempt)
                 assert isinstance(booking.state, ledger.GateTerminated)
                 self.assertEqual(booking.termination_observed_at, booking.state.at)
-                if case in ('AWS launch time', 'first describe has the launch time'):
-                    self.assertEqual(booking.running_started_at, int(launched_at))
-                if case == 'AWS omits the launch time':
-                    self.assertIsNotNone(booking.running_started_at)
+                if case == 'terminated while pending':
+                    self.assertIsNone(booking.running_started_at)
+                else:
+                    self.assertEqual(booking.running_started_at, running_reads[0])
                 self.assertEqual(self.fake.events[start:].count('describe-spot-price-history'), 2)
                 self.assertEqual(sum(index >= start for index in self.fake.discoveries), 2)
 
