@@ -576,15 +576,17 @@ Each evidence cell names the request id and the report, receive or transcript li
 ### `broadcast.py`: groups on both machines
 
 ```
-broadcast.py [--here] --from NAME (--all TEXT | --producers TEXT | --showrunners TEXT | [--production SHOWRUNNER] --units TEXT |
+broadcast.py [--here] [--announcement] --from NAME (--all TEXT | --producers TEXT | --showrunners TEXT | [--production SHOWRUNNER] --units TEXT |
              --agents TEXT | [--of UNIT] --workers TEXT | --top-level TEXT)...
 ```
 
 `BroadcastGroup = AllRoles | Producers | Showrunners | UnitDirectors | UnitsOfProduction(address, production) | Agents | Workers | WorkersOfUnit(address, unit, machine) | TopLevel`.
 The group type stays separate from the roster's `Role` because flags overlap.
-Every group skips workers whose reach is `CannotReceiveMessages`.
-The filter applies before delivery and empty-group checks.
-The report omits these workers.
+An ordinary broadcast omits workers whose reach is `CannotReceiveMessages`.
+An announcement selects running sessions with a roster delivery address.
+It omits held design roles and workers whose roster shows a closed session.
+It reports a running Claude session without a messaging socket as `not reached`.
+The same filter applies to delivery and empty-group checks.
 The roster keeps these rows for direct sends and other readers.
 
 | Flag | Members |
@@ -604,8 +606,12 @@ The roster keeps these rows for direct sends and other readers.
 - Broadcast runs `send.py --to <address> --from <sender> --here --text ...` for each selected `Messageable` row.
   It runs up to 24 sends at a time (`AT_ONCE`) without action flags.
   If a recipient disappears after the roster read, the delivery fails on that machine.
-  Each selected non-worker with `CannotReceiveMessages` prints the refusal from `send.py`.
+  An ordinary broadcast prints the refusal from `send.py` for each selected non-worker with `CannotReceiveMessages`.
   These refusals do not affect the sent count or the exit status.
+- For an announcement, each machine reads its roster once more after its first send pass.
+  It sends to each newly available worker selected by the original flags.
+  It uses the native session identity to avoid duplicate delivery when the address changes.
+  Recorded test recipients keep their staff identity for delivery and retry.
 - Broadcast reports the `KEPT` reason when the sender saves a message for a producer batch or a pause continuation.
   A kept message leaves the sent count and exit status unchanged.
 - Without `--here`, `ssh <other machine> env -u CODEX_THREAD_ID -u CLAUDE_CODE_SESSION_ID [BROADCAST_SEND=...] BROADCAST_CLOSING_MACHINES=... broadcast.py --here --from <sender> <same groups>` runs in parallel (120 s timeout); its lines print under `<host>: `. The replay spells an all-workers group `--all-workers` (accepted by `main`, absent from `USAGE`) so it does not inherit an earlier `--of`. ssh exit 255, a timeout, or a nonzero exit with no `NOT sent` line yields `<host>: NOT sent: <why>`.
@@ -621,11 +627,14 @@ The roster keeps these rows for direct sends and other readers.
   The replay also requires a roster without problems before delivery.
   The internal `--all-units` spelling keeps an unscoped group independent of an earlier production scope.
 - The output uses `<shown name> [<address>] - <outcome>[: <detail>]`.
-  The outcomes are `sent`, `kept`, `held`, `skipped`, `no live session`, `NOT sent` and `not reached`.
+  The outcomes are `sent`, `sent (started during the send)`, `kept`, `held`, `skipped`, `no live session`, `NOT sent` and `not reached`.
   The address appears in brackets when it differs from the shown name.
   A producer's `held` line uses the staff name. Other lines use the roster name, which can include the job.
   An ordinary broadcast reports a skipped or replaced send as `skipped` with its reason. This outcome leaves the sent count and exit status unchanged.
-  An announcement reports each missed session as `not reached` with its reason. The `Sessions not reached - ` line lists those sessions and any unreachable machine.
+  An announcement reports each failed delivery to a running session as `not reached`.
+  The `Sessions not reached - ` line lists those sessions and any unreachable machine with their reasons.
+  The line `Not running, not sent: N workers (no error)` counts omitted workers and held design roles on both machines.
+  The terminal displays the count in gray when it supports color.
   An empty group prints `<group> - none on this machine` on each machine.
   If the staff read fails, `--producers` reports `producers - NOT sent` with the reason.
   The report ends with `<N> sent in <S> s` and the closing line.
