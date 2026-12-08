@@ -71,8 +71,6 @@ index_touch_minutes=60
     "gate": GATE_TEST_SETTINGS + """# one of: on, off
 nightly_result_push=on
 # whole: 1..
-nightly_result_modules=8
-# whole: 1..
 nightly_assign_minutes=30
 """,
     "postmaster": """# range: 0.001..
