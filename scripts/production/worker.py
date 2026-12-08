@@ -884,6 +884,17 @@ def dispatch_receipt(row: staff.StaffRow, line: str, dispatch_id: str, *,
     return reply
 
 
+def _retained_worker_passes(row: staff.StaffRow, director: StaffId, runs: Iterable[Path]
+                            ) -> Generator[tuple[Path, dict[str, object]]]:
+    for run in runs:
+        state = worker_panes.run_state(run)
+        if state.get(unit_runs.OWNER_FIELD) != director:
+            continue
+        for passed in pass_recorder.retained_passes(state).values():
+            if passed.get("worker_id") == row.id:
+                yield run, passed
+
+
 def _cancellation_supersedes_delivery(row: staff.StaffRow, run: Path,
                                      delivery: pass_recorder.DispatchDelivery) -> bool:
     """Check the retained cancellation when an older slot still names the worker."""
@@ -891,26 +902,27 @@ def _cancellation_supersedes_delivery(row: staff.StaffRow, run: Path,
     passed = worker_panes.worker_pass(row, run, record=record)
     if passed.get("status") != "interrupted" or pass_recorder.dispatch_delivery(passed) != delivery:
         return False
-    started = pass_recorder.number(passed.get("started_at"), float("inf"))
-    retained = pass_recorder.retained_passes(worker_panes.run_state(run))
-    no_pass: dict[str, object] = {}
-    newer = max((item for item in retained.values() if item.get("worker_id") == row.id),
-                key=lambda item: pass_recorder.number(item.get("started_at")), default=no_pass)
-    if newer.get("status") != "canceled" or pass_recorder.number(newer.get("started_at")) <= started:
-        return False
-    instance = newer.get("instance_id")
     parent = record.parent_of(row)
     if parent is None or not isinstance(worker_panes.observe_worker(parent.id, row, record), worker_panes.StoppedWorker):
         return False
-    for receipt in progress_history.stopped_pass_receipts(run, row.id):
+    # The run can contain only retained passes for this worker.
+    runs = _assignment_runs(record, parent.id, row, additional=(run,)).by_worker[row.id]
+    no_pass: dict[str, object] = {}
+    canceled_run, newer = max(_retained_worker_passes(row, parent.id, runs),
+        key=lambda entry: pass_recorder.number(entry[1].get("started_at")), default=(run, no_pass))
+    started = pass_recorder.number(passed.get("started_at"), float("inf"))
+    if newer.get("status") != "canceled" or pass_recorder.number(newer.get("started_at")) <= started:
+        return False
+    instance = newer.get("instance_id")
+    for receipt in progress_history.stopped_pass_receipts(canceled_run, row.id):
         if receipt.instance_id != instance or receipt.worker_session != row.current_session:
             continue
-        stopped = dispatch_receipt(row, receipt.line, receipt.completion_id, run=run, require_transcript=True,
+        stopped = dispatch_receipt(row, receipt.line, receipt.completion_id, run=canceled_run, require_transcript=True,
                                    pane_pass=receipt)
         return isinstance(stopped, (DispatchNotSubmitted, DispatchSubmitted)) and all(
             isinstance(progress_history.active_dispatch(row.id, directory, record=record), progress_history.NoActiveDispatch)
             and not detached_runs.live_runs(directory / detached_runs.DETACHED_RUNS_DIR, row.name, identity=row.id)
-            for directory in worker_panes.worker_pass_runs(row, run, record)
+            for directory in runs
         )
     return False
 
@@ -3186,6 +3198,22 @@ def _end_refusal(row: staff.StaffRow, record: staff.StaffSnapshot, reason: str |
     return f"{text}. Run worker.py answer {row.name} --text TEXT from the {owner.name} session to ask the worker for the DONE."
 
 
+def _retained_cancellation_before_end(row: staff.StaffRow, director: staff.StaffRow, run: Path,
+                                      record: staff.StaffSnapshot) -> worker_panes.CloseAllowed | worker_panes.Kept:
+    runs = _assignment_runs(record, director.id, row, additional=(run,)).by_worker[row.id]
+    for directory, passed in _retained_worker_passes(row, director.id, runs):
+        if passed.get("status") != "canceled":
+            continue
+        completion = progress_history.hook_completion(passed)
+        if isinstance(completion, progress_history.HookCompletion) and completion.finished:
+            continue
+        instance = pass_recorder.string(passed.get("instance_id"))
+        if not _stopped_notice_settled(directory, instance):
+            return worker_panes.Kept(f"the STOPPED notice for pass {instance} in {directory} is pending")
+        return worker_panes.Kept(f"the completion hook for canceled pass {instance} in {directory} is unfinished")
+    return worker_panes.CloseAllowed()
+
+
 def end(parent: StaffId, name: WorkerName, *,
         lock: worker_panes.WorkerLockHold | worker_panes.WorkerLockAtUse = worker_panes.WorkerLockAtUse.ACQUIRE,
         retire: bool = True, expected_worker: StaffId | WorkerIdAtUse = WorkerIdAtUse.BY_NAME) -> ExitCode:
@@ -3214,6 +3242,10 @@ def end(parent: StaffId, name: WorkerName, *,
             delivery = pass_recorder.dispatch_delivery(passed)
             completion = progress_history.hook_completion(passed)
             try:
+                retained = _retained_cancellation_before_end(row, director, run, record)
+                if isinstance(retained, worker_panes.Kept):
+                    print(f"{row.name}: {retained.blocker}", file=sys.stderr)
+                    return ExitCode.KEPT
                 receipt = (dispatch_receipt(row, delivery.line, delivery.completion_id, run=run, require_transcript=True)
                            if passed.get("status") in ("active", "refused") and delivery.line else DispatchNotSubmitted())
                 if (isinstance(completion, progress_history.NoHookCompletion)
