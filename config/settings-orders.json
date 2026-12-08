@@ -14,7 +14,8 @@
   "aws_target": {
     "accounting_zone": 8,
     "daily_limit_usd": 70,
-    "limit_reserve_usd": 56
+    "limit_reserve_usd": 56,
+    "refresh_interval_s": 108
   },
   "build_admission": {
     "agent_swap_share_percent": 74,
@@ -29,24 +30,23 @@
     "cap.claude-aws.claude_commands": 49,
     "cap.hana-gpu.hana": 75,
     "cap.hana-gpu.hana.gpu_tests": 75,
-    "enabled.claude-aws": 53,
+    "enabled.claude-aws": 110,
     "enabled.hana-gpu": 3,
-    "enabled.mac": 65,
-    "enabled.mac-linux": 107,
-    "lanes.claude-aws.claude_commands": 49,
+    "enabled.mac": 113,
+    "enabled.mac-linux": 117,
+    "lanes.claude-aws.claude_commands": 115,
     "lanes.hana-gpu.hana": 75,
     "lanes.hana-gpu.hana.gpu_tests": 75,
+    "lanes.mac.bevy_brp": 111,
     "lanes.natedev.claude_commands": 101,
     "lanes.natedev.hana": 51,
     "lanes.natedev.hana.gpu_tests": 75,
     "needs.claude-aws.claude_commands": 49,
     "needs.hana-gpu.hana": 75,
-    "needs.hana-gpu.hana.gpu_tests": 75,
-    "notices.mac": 32
+    "needs.hana-gpu.hana.gpu_tests": 75
   },
   "cloud_gate": {
     "cap.trial": 80,
-    "enabled": 53,
     "gpu_instance_types": 79,
     "gpu_size_trial_box_extra_usd": 73,
     "gpu_size_trial_gp3_usd_per_gib_month_by_region": 97,

@@ -33,6 +33,14 @@ def copy_fixture_snapshot(source: Path, destination: Path, *, symlinks: bool = T
     _ = shutil.copytree(source, destination, symlinks=symlinks, ignore=ignore)
 
 
+def copy_folders(copy_root: Path) -> list[Path]:
+    """List build root entries other than the admission snapshot and its claim locks."""
+    if not copy_root.exists():
+        return []
+    return sorted(path for path in copy_root.iterdir()
+                  if path.name != ".build-claim-locks" and not path.name.startswith("copies-source"))
+
+
 class AdmissionWaitReached(RuntimeError):
     """Stop a private caller after its first admission wait."""
 
@@ -44,8 +52,7 @@ def stop_before_copy(test: unittest.TestCase, copy_root: Path) -> Generator[None
 
     def observe(reply: wire.Wait) -> None:
         test.assertGreater(reply.snapshot.peak.bytes, 0)
-        test.assertFalse(copy_root.exists(), f"the waiting caller created a copy: {copy_root}")
-        test.assertEqual(list(copy_root.glob("*.lease.json")), [])
+        test.assertEqual(copy_folders(copy_root), [], "the waiting caller created a copy")
         raise AdmissionWaitReached("the private admission wait has no copy")
 
     with mock.patch.object(admission_client.WaitOutput, "__call__", new=staticmethod(observe)):
@@ -65,7 +72,7 @@ def copies_environment(root: Path, *, repository: str = "",
         for folder in dict.fromkeys((config, root)):
             registry = folder / "build_targets.conf"
             if not registry.exists() or key not in conf.settings(registry.read_text()):
-                _ = memory_test_support.write_config_fixture(registry, f"{key}=unlimited\n")
+                _ = memory_test_support.write_config_fixture(registry, f"{key}=99\n")
     return {
         **private.environment,
         "HOME": str(root),

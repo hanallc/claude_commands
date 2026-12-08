@@ -1133,10 +1133,18 @@ The Claude Stop dispatcher repeats the check if startup ran before staff bound t
 A resume in the current pane clears the exit before exec and restores it if exec fails.
 A confirmed producer resume or bulk restart also clears the producer's exit.
 
-A single-member Claude account move stores a pin in `groups.json`.
-The pin uses the staff ID and the current selection of the member's group.
+A live member has one flat account pin in `groups.json` under `member_pins`.
+The pin uses the staff ID and the current group selection.
 A group move ends the pin when it changes that selection.
 The launch reads the pin before it reads the group account.
+A test role can store separate family pins under `test_member_pins`.
+A group move ends a current test pin that points to a different Claude account.
+The test pin cleanup uses the saved selection after the group move releases its lock.
+A separate process expires the test pins.
+Only test roles use the claim store at `member-move-claims/<native_row_key>` beside the role map store.
+Only a test role's latest request file contains the `generation` field.
+A hand move saves the test role's admitted group request for Retry before it replaces the current request.
+Retry clears the saved group request after the member resumes on its saved destination.
 
 Role counts are `busy`, `idle`, `paused`, `exited` and `total`.
 The accounts board has no activity column, the same as the cargo-handler accounts table.
@@ -1417,6 +1425,6 @@ A closed bug and the same fault again start a new hold. The new bug is related t
 A bug that cannot be read starts a new hold, and the new bug has no relation.
 An expired or missing login whose renewal probe failed has the cause kind `signed out`, so it is a hand step and not a fault.
 Its step says `Run <label> login in a terminal.`
-A note that names the Mac makes no fault while `mac_idle.mac_off_on_purpose()` is true.
+A note that names the Mac makes no fault while `mac_test.machine_switched_off("mac")` is true.
 `account_faults.active()` gives the faults whose last time equals `checked`, for the Accounts page Active faults dialog.
 The page reads only this file and the List titles. It does not read the Mac setting.

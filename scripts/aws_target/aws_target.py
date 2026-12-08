@@ -798,50 +798,15 @@ def serve(settings_path: Path, directory: Path, *,
         settings = conf.read(settings_path)
         try:
             _ = run([sys.executable, str(Path(__file__).resolve()), 'tick', '--settings', str(settings_path),
-                '--directory', str(directory)], timeout=settings.number('refresh_timeout_s'), check=False, text=True)
+                '--directory', str(directory)], timeout=settings.whole('refresh_timeout_s'), check=False, text=True)
         except (OSError, subprocess.SubprocessError) as error:
             print(f'aws_target: bounded tick failed: {type(error).__name__}', file=sys.stderr)
-        pause(settings.number('refresh_interval_s'))
-    return 0
-
-
-def hana_disk_check(settings_path: Path, directory: Path, *, execute: AwsExecutor = execute_command,
-                    clock: Callable[[], float] = time.time) -> int:
-    """Close the open Hana storage row when AWS reports the saved data disk absent.
-
-    AWS can remove the disk without a down run (List 1041). Before this check, only a down run or a setup clear closed the row.
-    The read runs only while a storage row is open and no compute row is open."""
-    from scripts.aws_target import admin_secrets
-
-    book = ledger.CostLedger(directory)
-    setup = directory / 'hana' / 'setup.json'
-    if not book.path.exists() or not setup.is_file():
-        return 0
-    evidence = book.read_snapshot()
-    if (not any(isinstance(row.state, ledger.HanaExposureOpen) for row in evidence.hana_storage)
-            or any(isinstance(row.state, ledger.HanaExposureOpen) for row in evidence.hana_compute)):
-        return 0
-    saved = ledger.mapping(cast(object, json.loads(setup.read_text())))
-    volume, region = str(saved.get('data_volume') or ''), str(saved.get('region') or '')
-    credential_file = admin_secrets.credentials_file()
-    if not volume or not region or not credential_file.is_file():
-        return 0
-    api = scaler_snapshot_api(conf.read(settings_path), credential_file, execute, single_attempt=True).in_region(region)
-    volumes: tuple[dict[str, object], ...] = ()
-    try:
-        volumes = ledger.rows(api.call('describe-volumes', '--volume-ids', volume), 'Volumes')
-    except AwsUnavailable as error:
-        if 'InvalidVolume.NotFound' not in str(error):
-            raise
-    if any(row.get('State') != 'deleted' for row in volumes):
-        return 0
-    book.close_hana_storage(int(clock()))
-    print(f'aws_target: the Hana data disk {volume} is gone; its storage cost row is closed', file=sys.stderr)
+        pause(settings.whole('refresh_interval_s'))
     return 0
 
 
 def hourly(settings_path: Path, directory: Path, *, allow_aws_unavailable: bool = False) -> int:
-    """Read prices and placement scores, check billed hours and the Hana disk, only while AWS is on."""
+    """Read prices and placement scores and check billed hours while AWS is on."""
     # With AWS off, no charge refresh runs, so a provisional bill would give false hours-gap notices.
     if not isinstance(aws_switch("claude-aws", "hana-gpu"), AwsOn):
         return 0
@@ -850,8 +815,7 @@ def hourly(settings_path: Path, directory: Path, *, allow_aws_unavailable: bool 
         return 0
     status = 0
     read_prices = partial(snapshot, allow_aws_unavailable=True) if allow_aws_unavailable else snapshot
-    for label, operation in (('price snapshot', read_prices), ('hours-gap check', hours_gap_notices),
-                             ('Hana disk check', hana_disk_check)):
+    for label, operation in (('price snapshot', read_prices), ('hours-gap check', hours_gap_notices)):
         try:
             status = max(status, operation(settings_path, directory))
         except Exception as error:

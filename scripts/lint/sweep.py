@@ -3459,6 +3459,13 @@ def send_floor_holder_messages(holders: Sequence[FloorHolder], free: int, floor:
     return frozenset(told)
 
 
+def mac_switched_off() -> bool:
+    """The machine switch enabled.mac=off stops the Mac disk floor push (List 2531)."""
+    from scripts.mac_test import mac_test
+
+    return mac_test.machine_switched_off("mac")
+
+
 def disk_floor_channels() -> FloorAlertChannels:
     """Keep phone delivery disabled until the user records a current approval."""
     if TYPE_CHECKING:
@@ -5069,7 +5076,7 @@ def notify_floor_problem(outcome: FloorOutcome | tmp_sweep.SweepAssessment, *, l
             save_delivery(FloorAlertDelivery(delivery, FloorChannelOutcome.NOT_ATTEMPTED))
         if phone_pending and identity_saved and isinstance(crossing, OpenPhoneCrossing):
             phone = fit_disk_floor_push(free, phone_floor, choices, lint_settings=lint_settings, machine=machine)
-            if not switch.allowed(DISK_FLOOR_ALERT):
+            if not switch.allowed(DISK_FLOOR_ALERT) or machine is FloorMachine.MAC and mac_switched_off():
                 save_delivery(FloorAlertDelivery(FloorChannelOutcome.NOT_ATTEMPTED, FloorChannelOutcome.SWITCHED_OFF))
             elif not isinstance(phone, NoPhoneAlert):
                 result = send_phone_push(phone,

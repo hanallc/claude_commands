@@ -1143,7 +1143,7 @@ class ListItem:
                 if entry.time == self.unread_since:
                     return
                 break
-            if (isinstance(entry.what, MarkedRead) and entry.time >= self.unread_since
+            if (isinstance(entry.what, MarkedRead) and _read_through(entry) >= self.unread_since
                     or isinstance(entry.what, FieldChange) and entry.what.action == "Closed"):
                 break
         object.__setattr__(self, "unread_since", NoTimestamp.UNSET)
@@ -1231,12 +1231,26 @@ def _added_review_link(added: ItemChange) -> str:
     evidence = added.what.fields.get("evidence", "").partition("\n")[0]
     try:
         url = urlsplit(evidence)
-        jumps = parse_qs(url.fragment).get("jump", [])
-        if url.path != "/console/review.html" or len(jumps) != 1:
-            return ""
-        return jumps[0]
+        if url.path == "/console/review.html":
+            keys = parse_qs(url.fragment).get("jump", [])
+            return keys[0] if len(keys) == 1 else ""
+        if url.path == "/console/":
+            fields = parse_qs(url.query)
+            places = fields.get(new_item_dialog.CONSOLE_PLACE_PREFIX + "studio", [])
+            if fields.get("page") != ["studio"] or len(places) != 1:
+                return ""
+            place = urlsplit(places[0])
+            if (place.scheme or place.netloc) and (place.scheme, place.netloc) != (url.scheme, url.netloc):
+                return ""
+            url = place
+        if url.path == new_item_dialog.STUDIO_CARD_PATH:
+            fields = parse_qs(url.query, keep_blank_values=True)
+            keys = fields.get("body", [])
+            if fields.keys() == {"body"} and len(keys) == 1:
+                return keys[0]
     except ValueError:
         return ""
+    return ""
 
 
 def original_question_link(item: ListItem) -> str:
@@ -1405,7 +1419,15 @@ class QuestionClosed:
 
 @dataclass(frozen=True)
 class MarkedRead:
-    pass
+    """nate read the item. `through` is the last reply time the page showed when it differs from the log time."""
+
+    through: Timestamp = NoTimestamp.UNSET
+
+
+def _read_through(change: ItemChange) -> datetime:
+    """Give the time up to which a read covers replies: the shown time of a page read, else the log time."""
+    content = change.what
+    return content.through if isinstance(content, MarkedRead) and isinstance(content.through, datetime) else change.time
 
 
 @dataclass(frozen=True)
@@ -2774,6 +2796,8 @@ def _log_content(content: LogContent) -> dict[str, object]:
     if isinstance(content, QuestionClosed):
         return {"action": "Question closed with item", "question": question_record.stored(content.question)}
     if isinstance(content, MarkedRead):
+        if isinstance(content.through, datetime):
+            return {"action": "Marked read", "through": content.through.isoformat()}
         return {"action": "Marked read"}
     if isinstance(content, Reopened):
         return {"action": "Reopened"}
@@ -2898,6 +2922,8 @@ def _read_log_line(line: str, number: int, read_schedule: Callable[[object], Sch
                 content = QuestionClosed(question)
             case {"action": "Marked read"} if len(fields) == 1:
                 content = MarkedRead()
+            case {"action": "Marked read", "through": str(through)} if len(fields) == 2:
+                content = MarkedRead(_required_time(through))
             case {"action": "Reopened"} if len(fields) == 1:
                 content = Reopened()
             case {"action": "Unparked", "delivered_change": str(key)} if len(fields) == 2:
@@ -4346,6 +4372,8 @@ _QUESTION_TRANSITIONS: frozenset[QuestionTransition] = frozenset({
     (QuestionItemKind.TO_NATE, ItemState.WORKING, QuestionMove.CLOSE, ItemState.CLOSED),
     *((QuestionItemKind.TO_NATE, state, QuestionMove.CLOSE_WITHOUT_ANSWER, ItemState.CLOSED) for state in ItemState),
     (QuestionItemKind.TO_NATE, ItemState.ANSWERED, QuestionMove.READ, ItemState.WORKING),
+    # List 2495: Mark read on the last open answer ends the question.
+    (QuestionItemKind.TO_NATE, ItemState.ANSWERED, QuestionMove.READ, ItemState.CLOSED),
     (QuestionItemKind.TO_NATE, ItemState.CLOSED, QuestionMove.REOPEN, ItemState.NEW),
     (QuestionItemKind.TO_NATE, ItemState.CLOSED, QuestionMove.REOPEN, ItemState.ANSWERED),
     (QuestionItemKind.TO_NATE, ItemState.NEW, QuestionMove.FOLLOW_UP, ItemState.WORKING),
@@ -4376,6 +4404,7 @@ def _require_question_move(item: ListItem, move: QuestionMove, state: ItemState)
                         else "You cannot set a question's state directly.")
     if (move in (QuestionMove.CLOSE, QuestionMove.CLOSE_WITHOUT_ANSWER)
             and ItemMark.NEEDS_ME in item.marks and _is_question_type(item)
+            and not (move is QuestionMove.CLOSE_WITHOUT_ANSWER and is_refusal_question(item))
             and (item.question_kind, item.state) != (QuestionItemKind.TO_NATE, ItemState.NEW)):
         raise ListError("Clear the Needs me mark before you close this question.")
 
@@ -4409,8 +4438,149 @@ def _unread_exchange(exchange: list_exchange.Exchange) -> bool:
 
 
 def _native_prompt[Prompt: list_exchange.Exchange](exchanges: Sequence[Prompt]) -> Prompt:
+    for exchange in reversed(exchanges):
+        if is_refusal_reopening(exchange):
+            return exchange
     return next((exchange for exchange in exchanges if exchange.direction is list_exchange.Direction.QUESTION_TO_NATE),
                 exchanges[0])
+
+
+def is_refusal_reopening(exchange: list_exchange.Exchange) -> bool:
+    """Identify a new opening on a saved refusal question."""
+    return (exchange.source is list_exchange.Source.STAFF_QUESTION
+            and exchange.direction is list_exchange.Direction.QUESTION_TO_NATE
+            and exchange.exchange_id.startswith("refusal:"))
+
+
+def _refusal_prompt(item: ListItem) -> tuple[str, str] | None:
+    native = question_item_exchanges(item)
+    if item.question_kind is not QuestionItemKind.TO_NATE or not native:
+        return None
+    prompt = _native_prompt(native)
+    if not update_registration.is_refusal_question_file(prompt.source_key.rsplit("/", 1)[-1]):
+        return None
+    return prompt.source_key, prompt.exchange_id
+
+
+def is_refusal_question(item: ListItem) -> bool:
+    """Identify a Studio refusal from its saved List prompt."""
+    return _refusal_prompt(item) is not None
+
+
+def refusal_studio_item(record: update_registration.QuestionRecord, *, sources: list[Path] | None = None,
+                        require_receipt: bool = True) -> tuple[investigation.ListDestination, ListItem] | None:
+    """Find the Studio item and check its filing receipt."""
+    key = update_registration.staff_question_source_key(record)
+    route = exchange_reservation(key)
+    if not isinstance(route, ExchangeDestination):
+        return None
+    destination = route.destination
+    identity = f"L{destination.number}"
+    path = folder(destination.keeper) / f"{identity}.md"
+    if sources is not None:
+        sources.append(path)
+    if not record_store.saved_path_exists(path):
+        return None
+    item = load(destination.keeper, identity, sources=sources)
+    exchanges = frozenset(exchange for exchange in item.filed_exchanges if exchange.source_key == key)
+    if not exchanges or (require_receipt and confirmed_exchanges(key, destination, exchanges, sources=sources) != exchanges):
+        return None
+    return destination, item
+
+
+def refusal_needs_filing(record: update_registration.QuestionRecord) -> bool:
+    """Check for a missing or unfinished Studio filing."""
+    if "permission_refusals" not in record.item:
+        return False
+    if record.status == "open":
+        return refusal_studio_item(record) is None
+    if record.item.get("closed_by") not in (PAGE_SOURCE, list_exchange.Nate.USER):
+        return False
+    linked = refusal_studio_item(record, require_receipt=False)
+    if linked is None:
+        return False
+    destination, item = linked
+    key = update_registration.staff_question_source_key(record)
+    episode = update_registration.staff_question_exchange_id(record.item)
+    prompt = next((exchange for exchange in item.filed_exchanges
+                   if exchange.source_key == key and exchange.exchange_id == episode
+                   and exchange.direction is list_exchange.Direction.QUESTION_TO_NATE), None)
+    return prompt is not None and (prompt.answer is list_exchange.QuestionWithoutAnswer.OPEN
+                                   or not confirmed_exchanges(key, destination, (prompt,)))
+
+
+def refusal_still_open_in_studio(record: update_registration.QuestionRecord) -> bool:
+    """Find a resumed refusal that still has an open Studio prompt."""
+    saved = refusal_studio_item(record, require_receipt=False)
+    return saved is not None and has_open_question_to_nate(saved[1])
+
+
+def _read_list_question_source(owner: staff.StaffId, filename: str, members: staff.StaffSnapshot
+                               ) -> update_registration.QuestionRecord | update_registration.MissingStaffQuestion:
+    try:
+        return update_registration.read_filed_staff_question(owner, filename, members)
+    except FileNotFoundError:
+        return update_registration.MissingStaffQuestion.ABSENT
+    except (OSError, ValueError, update_registration.RegistrationFailure) as error:
+        raise ListError(f"Cannot read the source question. {error}") from error
+
+
+@contextmanager
+def _studio_refusal(keeper: staff.StaffId, identity: str, enabled: bool, *,
+                    close_moved: bool = False, allow_unreadable: bool = False
+                    ) -> Generator[update_registration.QuestionRecord | None]:
+    prompt = _refusal_prompt(load(keeper, identity)) if enabled else None
+    if prompt is None:
+        yield None
+        return
+    key, episode = prompt
+    _, owner_text, filename = key.split("/", 2)
+    owner = staff_id(owner_text, "question owner")
+    with update_registration.wrap_question_locks(owner):
+        members = staff.snapshot()
+        try:
+            record = _read_list_question_source(owner, filename, members)
+        except ListError as error:
+            if not allow_unreadable:
+                raise
+            print(f"Studio close {identity}: {error}", file=sys.stderr)
+            yield None
+            return
+        if (not isinstance(record, update_registration.QuestionRecord)
+                or "permission_refusals" not in record.item or record.status != "open"
+                or update_registration.staff_question_exchange_id(record.item) != episode):
+            yield None
+            return
+        linked = refusal_studio_item(record, require_receipt=False)
+        at_item = (linked is not None and same_destination(linked[0], investigation.ListDestination(keeper, linked[1].number))
+                   and linked[1].id == identity and _refusal_prompt(linked[1]) == prompt)
+        if not at_item and not close_moved:
+            yield None
+            return
+        yield record
+        if at_item:
+            update_registration.file_studio_refusal_end(record, members)
+
+
+def close_refusal_from_for_you(owner: staff.StaffId, filename: str, episode: str) -> None:
+    """Close the refusal shown on the card and its Studio item if it has one."""
+    with update_registration.wrap_question_locks(owner):
+        record = _read_list_question_source(owner, filename, staff.snapshot())
+        if (not isinstance(record, update_registration.QuestionRecord) or "permission_refusals" not in record.item
+                or update_registration.staff_question_exchange_id(record.item) != episode):
+            raise ListError("The refusal question changed. Refresh For you.")
+        if record.status == "closed":
+            return
+        saved = refusal_studio_item(record, require_receipt=False)
+        prompt = (update_registration.staff_question_source_key(record), episode)
+        if saved is not None and saved[1].state is not ItemState.CLOSED and _refusal_prompt(saved[1]) == prompt:
+            _ = close(saved[0].keeper, saved[1].id, "Closed in For you.", source=PAGE_SOURCE)
+            return
+        try:
+            with update_registration.save_studio_refusal_end(record, now(), PAGE_SOURCE):
+                pass
+        except update_registration.RegistrationFailure as error:
+            raise ListError(str(error)) from error
 
 
 _NO_ACKNOWLEDGED_EXCHANGES: frozenset[ReturnedAnswerId] = frozenset()
@@ -4537,6 +4707,12 @@ def _with_filed_exchanges(item: ListItem, exchanges: tuple[list_exchange.FiledEx
         latest = returns[-1].time
         unread_since = max(item.unread_since, latest) if isinstance(item.unread_since, datetime) else latest
         changed = replace(changed, log=(*item.log, *returns), updated=max(item.updated, latest), unread_since=unread_since)
+    studio_refusal_close = closing_source == PAGE_SOURCE and any(
+            _is_closed_staff_prompt(exchange)
+            and update_registration.is_refusal_question_file(exchange.source_key.rsplit("/", 1)[-1])
+            for exchange in exchanges) and not has_open_question_to_nate(changed)
+    if studio_refusal_close and ends_wait:
+        changed = _record_marks(changed, changed.marks - {ItemMark.NEEDS_ME}, now(), PAGE_SOURCE)
     origin = item.native_question
     if not _is_question_type(item) and (work_type(item) or not isinstance(submission_question, NativeQuestionItem)):
         marks = changed.marks
@@ -4556,27 +4732,36 @@ def _with_filed_exchanges(item: ListItem, exchanges: tuple[list_exchange.FiledEx
     if not any(exchange.source_key == origin.source_key for exchange in exchanges):
         return changed
     if origin.kind is QuestionItemKind.TO_NATE:
+        prompt = _native_prompt(native)
+        if (is_refusal_reopening(prompt) and prompt.answer is list_exchange.QuestionWithoutAnswer.OPEN
+                and not any(previous.exchange_id == prompt.exchange_id for previous in question_item_exchanges(item))):
+            moment = now()
+            move = QuestionMove.REOPEN if changed.state is ItemState.CLOSED else QuestionMove.FILE
+            changed = _move_question(changed, move, ItemState.NEW, moment, PAGE_SOURCE)
+            return _record_marks(changed, changed.marks | {ItemMark.NEEDS_ME}, moment, PAGE_SOURCE)
         if _waits_for_question_followup(changed):
-            if changed.state is ItemState.ANSWERED:
+            if (changed.state is ItemState.ANSWERED
+                    or changed.state is ItemState.NEW and is_refusal_reopening(prompt)):
                 return _move_question(changed, QuestionMove.FOLLOW_UP, ItemState.WORKING, now(), PAGE_SOURCE)
             return changed
         if (received_native_reply or returns) and item.state is ItemState.WORKING:
             moment = now()
             changed = _record_marks(changed, changed.marks - {ItemMark.NEEDS_ME}, moment, PAGE_SOURCE)
             return _move_question(changed, QuestionMove.REPLY, ItemState.ANSWERED, moment, PAGE_SOURCE)
-    if ItemMark.NEEDS_ME in item.marks:
+    if ItemMark.NEEDS_ME in changed.marks:
         answer = _native_prompt(native).answer
         if isinstance(answer, list_exchange.ExchangeAnswer):
             moment = now()
             changed = _record_marks(changed, changed.marks - {ItemMark.NEEDS_ME}, moment, PAGE_SOURCE)
             moved = _move_question(changed, QuestionMove.NATE_ANSWER, ItemState.WORKING, moment, PAGE_SOURCE)
             return _clear_unread(moved) if not unread_answer_ids(moved) else moved
-        if answer is list_exchange.QuestionWithoutAnswer.CLOSED and not _reopened_closed_question(item):
+        if (answer is list_exchange.QuestionWithoutAnswer.CLOSED and not studio_refusal_close
+                and not _reopened_closed_question(item)):
             return _move_question(changed, QuestionMove.WITHDRAW, ItemState.CLOSED, now(), closing_source)
     if returns and (item.state is ItemState.WORKING or
                     item.state is ItemState.CLOSED and origin.kind is QuestionItemKind.FROM_NATE):
         return _move_question(changed, QuestionMove.REPLY, ItemState.ANSWERED, now(), PAGE_SOURCE)
-    if closed_question_left_working(changed):
+    if not studio_refusal_close and closed_question_left_working(changed):
         return _move_question(changed, QuestionMove.FILE, ItemState.CLOSED, now(), closing_source)
     return changed
 
@@ -4927,7 +5112,7 @@ def file_exchanges(source: LockedExchangeSource, exchanges: tuple[list_exchange.
                                          closing_source=closing_source)
     if isinstance(withdrawal, update_registration.ListQuestionWithdrawal):
         _start_followers(destination.keeper, item)
-        initial = _closed_initial_question(item)
+        initial = _closed_staff_prompt(item)
         if initial and confirmed_exchanges(key, destination, initial):
             _notify_question_asker(item, reservation, withdrawal, initial[0].asker, members)
     return destination
@@ -4977,7 +5162,8 @@ def _file_locked_exchange_row(source: LockedExchangeSource, store: record_store.
     if staged != pending:
         closing = (isinstance(row, ExistingExchangeRow) and isinstance(changed, ExistingExchangeRow)
                    and row.item.state is not ItemState.CLOSED and changed.item.state is ItemState.CLOSED)
-        closed_prompts = tuple(exchange for exchange in candidate if _is_closed_initial_question(exchange))
+        prompt = _native_prompt(candidate)
+        closed_prompts = (prompt,) if _is_closed_staff_prompt(prompt) else ()
         if (candidate != safe_history or closing
                 or (closed_prompts and not confirmed_exchanges(key, destination, closed_prompts))):
             write_bytes_atomic(pending_path, list_exchange.encode(staged).encode(), mode=0o600)
@@ -5506,7 +5692,8 @@ def _change(keeper: staff.StaffId, identity: str, edit: Callable[[ListItem, date
             follow: Callable[[ListItem, ListItem, datetime], tuple[ItemChange, ...]] | None = None,
             review_keys: tuple[str, ...] = (),
             reply_cutoff: Callable[[], Timestamp] | None = None,
-            read_recipient: staff.StaffId | ReadCurrentRecipient = ReadCurrentRecipient.CURRENT) -> ListEdit:
+            read_recipient: staff.StaffId | ReadCurrentRecipient = ReadCurrentRecipient.CURRENT,
+            refusal: update_registration.QuestionRecord | None = None) -> ListEdit:
     """Save one edit and its log entry under the write lock, then start the items that waited only on it.
 
     `follow` gives the entries that come after the edit's own entry, from the item before and after the edit.
@@ -5514,7 +5701,7 @@ def _change(keeper: staff.StaffId, identity: str, edit: Callable[[ListItem, date
     result = _change_locked(keeper, identity, edit, what, source, unread=unread, page_action=page_action,
                             assigned_to=assigned_to, question_move=question_move, action_words=action_words,
                             follow=follow, review_keys=review_keys, reply_cutoff=reply_cutoff,
-                            read_recipient=read_recipient)
+                            read_recipient=read_recipient, refusal=refusal)
     if isinstance(result, SavedEdit) and before_done(result.item) and not before_done(result.before):
         _start_followers(keeper, result.item)
     return result
@@ -5556,7 +5743,8 @@ def _change_locked(keeper: staff.StaffId, identity: str, edit: Callable[[ListIte
                    follow: Callable[[ListItem, ListItem, datetime], tuple[ItemChange, ...]] | None,
                    review_keys: tuple[str, ...], reply_cutoff: Callable[[], Timestamp] | None = None,
                    locked_store: _LockedListStore | None = None,
-                   read_recipient: staff.StaffId | ReadCurrentRecipient = ReadCurrentRecipient.CURRENT) -> ListEdit:
+                   read_recipient: staff.StaffId | ReadCurrentRecipient = ReadCurrentRecipient.CURRENT,
+                   refusal: update_registration.QuestionRecord | None = None) -> ListEdit:
     store = _store(keeper) if locked_store is None else locked_store.records()
     if store.owner != keeper:
         raise RuntimeError("The List write lock is for another keeper.")
@@ -5590,7 +5778,7 @@ def _change_locked(keeper: staff.StaffId, identity: str, edit: Callable[[ListIte
         schedule_changed = _schedule_fields(item.schedule) != _schedule_fields(changed.schedule)
         reads_question = question_move is QuestionMove.READ and isinstance(item.question_kind, QuestionItemKind)
         cutoff = reply_cutoff() if reply_cutoff is not None else NoTimestamp.UNSET
-        if changed != item or schedule_changed or reads_question or isinstance(cutoff, datetime):
+        if changed != item or schedule_changed or reads_question or isinstance(cutoff, datetime) or refusal is not None:
             tags_changed = changed.tags != item.tags
             tags_only = tags_changed and not schedule_changed and not reads_question and replace(changed, tags=item.tags) == item
             # A new type sorts the item and is no news for nate, as a tag is not.
@@ -5611,7 +5799,10 @@ def _change_locked(keeper: staff.StaffId, identity: str, edit: Callable[[ListIte
                 event = replace(event, fields=log_fields)
             elif mark_fields:
                 entries.append(ItemChange(moment, FieldChange("Updated", mark_fields), source))
-            entries.append(ItemChange(cutoff if isinstance(cutoff, datetime) else moment, event, source))
+            # The log keeps the time of the read; a page read also keeps the last reply time it showed.
+            if isinstance(event, MarkedRead) and isinstance(cutoff, datetime) and cutoff != moment:
+                event = replace(event, through=cutoff)
+            entries.append(ItemChange(moment, event, source))
             if tags_changed and not tags_only:
                 entries.append(ItemChange(moment, TagsChanged(changed.tags), source))
             if follow is not None:
@@ -5683,10 +5874,21 @@ def _change_locked(keeper: staff.StaffId, identity: str, edit: Callable[[ListIte
             _validate(changed)
             if changed.producer != item.producer or item.state == ItemState.CLOSED and changed.state != ItemState.CLOSED:
                 _require_active_producers((changed.producer,), staff.authority_snapshot())
-            if isinstance(request, PageRequest):
-                changed = _save_page_request(store, keeper, changed, request)
-            else:
-                _save_ask_changes(store, item, changed)
+            if refusal is not None and _refusal_prompt(item) != (
+                    update_registration.staff_question_source_key(refusal),
+                    update_registration.staff_question_exchange_id(refusal.item)):
+                raise ListError("The refusal question changed. Open the item again.")
+            try:
+                with (update_registration.save_studio_refusal_end(refusal, moment, source) if refusal is not None
+                      else nullcontext()):
+                    if isinstance(request, PageRequest):
+                        changed = _save_page_request(store, keeper, changed, request)
+                    else:
+                        _save_ask_changes(store, item, changed)
+            except update_registration.RegistrationFailure as error:
+                if refusal is None:
+                    raise
+                raise ListError(str(error)) from error
             saved = SavedEdit(item, changed)
     return saved
 
@@ -8210,7 +8412,7 @@ def prepare_published_change_move(key: str, separate_id: str, work_id: str) -> P
     work_text = _moved_change_text(work, separate.item, key)
     if work_text != work_path.read_bytes():
         destination_writes[work_path] = work_text
-    read_times = tuple(entry.time for entry in separate.item.log[2:] if isinstance(entry.what, MarkedRead))
+    read_times = tuple(_read_through(entry) for entry in separate.item.log[2:] if isinstance(entry.what, MarkedRead))
     return PublishedChangeMove(destination_writes, (separate_path,), read_times)
 
 
@@ -8649,9 +8851,9 @@ def _lock_question_for_conversion(keeper: staff.StaffId, identity: str
     if item.question_kind is not QuestionItemKind.TO_NATE or not isinstance(origin, NativeQuestionItem):
         yield ConversionSourceLock.NOT_REQUIRED
         return
-    _, owner, _ = origin.source_key.split("/", 2)
-    path = update_registration.outstanding_path_for_owner(staff_id(owner, "question owner"))
-    with update_registration.outstanding_lock(path), lock_exchange_source(origin.source_key) as source:
+    _, owner, filename = origin.source_key.split("/", 2)
+    with (update_registration.filed_staff_question_lock(staff_id(owner, "question owner"), filename),
+          lock_exchange_source(origin.source_key) as source):
         yield source
 
 
@@ -8663,13 +8865,13 @@ def _require_filed_close_before_conversion(keeper: staff.StaffId, item: ListItem
     if not isinstance(source, LockedExchangeSource) or source.key != origin.source_key:
         raise ListError("The source question changed. Try the edit again.")
     destination = investigation.ListDestination(keeper, item.number)
-    closed_initial = _closed_initial_question(item)
+    closed_initial = _closed_staff_prompt(item)
     refusal = "Finish the saved question close before you change the question type."
     if closed_initial and not confirmed_exchanges(source.key, destination, closed_initial):
         raise ListError(refusal)
     _, owner, filename = source.key.split("/", 2)
     members = staff.snapshot()
-    record = update_registration.read_filed_staff_question(staff_id(owner, "question owner"), filename, members)
+    record = _read_list_question_source(staff_id(owner, "question owner"), filename, members)
     if isinstance(record, update_registration.QuestionRecord):
         withdrawal = update_registration.list_question_withdrawal(record)
         if isinstance(withdrawal, update_registration.ListQuestionWithdrawal):
@@ -8697,9 +8899,20 @@ def make_work_item(keeper: staff.StaffId, identity: str, kind: WorkItemKind, *, 
         tag = WORK_ITEM_TAGS.get(kind)
         tags = item.tags if tag is None or tag in item.tags else (*item.tags, tag)
         typed = ItemType.BUG if kind is WorkItemKind.BUG else item.item_type
-        return replace(item, title=work_item_title(item.title, kind), state=ItemState.WORKING,
-                       item_type=typed,
-                       native_question=NoQuestionItem.ORDINARY, keyless_question_kind=NoQuestionItem.ORDINARY, tags=tags)
+        converted = replace(item, title=work_item_title(item.title, kind), state=ItemState.WORKING,
+                            item_type=typed,
+                            native_question=NoQuestionItem.ORDINARY, keyless_question_kind=NoQuestionItem.ORDINARY, tags=tags)
+        refusal_prompt = _refusal_prompt(item) if source == PAGE_SOURCE else None
+        if refusal_prompt is not None:
+            converted = _with_marks(converted, converted.marks - {ItemMark.NEEDS_ME})
+            if refusal is None:
+                exchanges = tuple(
+                    replace(exchange, answer=list_exchange.QuestionWithoutAnswer.CLOSED)
+                    if (exchange.source_key, exchange.exchange_id) == refusal_prompt
+                    and exchange.answer is list_exchange.QuestionWithoutAnswer.OPEN else exchange
+                    for exchange in converted.filed_exchanges)
+                converted = replace(converted, filed_exchanges=exchanges)
+        return converted
 
     def event(item: ListItem) -> FieldChange:
         fields: LogFields = {"title": item.title, "state": item.state}
@@ -8708,9 +8921,10 @@ def make_work_item(keeper: staff.StaffId, identity: str, kind: WorkItemKind, *, 
         return FieldChange("Updated", fields)
 
     # The edit logs the tag change after this entry.
-    with _lock_question_for_conversion(keeper, identity) as question_source:
+    with (_studio_refusal(keeper, identity, source == PAGE_SOURCE) as refusal,
+          _lock_question_for_conversion(keeper, identity) as question_source):
         return _change(keeper, identity, edit, event, source,
-                       unread=False, question_move=QuestionMove.MAKE_WORK_ITEM).item
+                       unread=False, question_move=QuestionMove.MAKE_WORK_ITEM, refusal=refusal).item
 
 
 def park(keeper: staff.StaffId, identity: str, until: Parking, *, source: str,
@@ -8736,8 +8950,11 @@ def park(keeper: staff.StaffId, identity: str, until: Parking, *, source: str,
         elif isinstance(notice, PageItemNotice):
             require_active_parking(until, moment)
         _open(item)
-        if until is ParkUntilDelivered.DELIVERED and item.state is ItemState.DELIVERED:
-            raise ListError("This item is already delivered.")
+        if until is ParkUntilDelivered.DELIVERED:
+            if is_refusal_question(item):
+                raise ListError("Choose a time for this question.")
+            if item.state is ItemState.DELIVERED:
+                raise ListError("This item is already delivered.")
         schedule = _remove_schedule(item.schedule, schedule_scope, expected_schedule)
         if isinstance(schedule, ScheduledSeries):
             return replace(item, schedule=schedule)
@@ -8856,8 +9073,7 @@ def _apply_withdrawn_question_close(keeper: staff.StaffId, item: ListItem,
     prompt = _native_prompt(exchanges)
     if (not same_destination(withdrawal.destination, investigation.ListDestination(keeper, item.number))
             or item.native_question != NativeQuestionItem(QuestionItemKind.TO_NATE, prompt.source_key)
-            or prompt.exchange_id != "initial" or native_question_kind(prompt) is not QuestionItemKind.TO_NATE
-            or prompt.answer is not list_exchange.QuestionWithoutAnswer.CLOSED):
+            or not _is_closed_staff_prompt(prompt)):
         raise ListError("The List withdrawal does not match the filed question.")
     if item.state is ItemState.CLOSED and item.closing_words == withdrawal.words:
         return item
@@ -8876,17 +9092,19 @@ def _apply_withdrawn_question_close(keeper: staff.StaffId, item: ListItem,
                    unread_since=item.unread_since if unread_answer_ids(item) else NoTimestamp.UNSET)
 
 
-def _is_closed_initial_question(exchange: list_exchange.FiledExchange) -> bool:
-    return (exchange.exchange_id == "initial" and native_question_kind(exchange) is QuestionItemKind.TO_NATE
+def _is_closed_staff_prompt(exchange: list_exchange.FiledExchange) -> bool:
+    return ((exchange.exchange_id == "initial" or is_refusal_reopening(exchange))
+            and native_question_kind(exchange) is QuestionItemKind.TO_NATE
             and exchange.direction is list_exchange.Direction.QUESTION_TO_NATE
             and exchange.answer is list_exchange.QuestionWithoutAnswer.CLOSED)
 
 
-def _closed_initial_question(item: ListItem) -> tuple[list_exchange.FiledExchange, ...]:
-    if item.state is not ItemState.CLOSED:
+def _closed_staff_prompt(item: ListItem) -> tuple[list_exchange.FiledExchange, ...]:
+    native = question_item_exchanges(item)
+    if item.state is not ItemState.CLOSED or not native:
         return ()
-    return tuple(exchange for exchange in question_item_exchanges(item)
-                 if _is_closed_initial_question(exchange))
+    prompt = _native_prompt(native)
+    return (prompt,) if _is_closed_staff_prompt(prompt) else ()
 
 
 def _withdrawal_allows_producer_retry(item: ListItem, withdrawal: update_registration.ListQuestionWithdrawal,
@@ -8955,7 +9173,7 @@ def _close_staff_question(keeper: staff.StaffId, identity: str, key: str, words:
     _, owner_text, filename = key.split("/", 2)
     owner = staff_id(owner_text, "question owner")
     store = _store(keeper)
-    with update_registration.outstanding_lock(update_registration.outstanding_path_for_owner(owner)), lock_exchange_source(key) as locked:
+    with update_registration.filed_staff_question_lock(owner, filename), lock_exchange_source(key) as locked:
         with store.locked():
             members = staff.snapshot()
             member = members.by_current_session(caller.member.current_session)
@@ -9006,16 +9224,17 @@ def _close_staff_question(keeper: staff.StaffId, identity: str, key: str, words:
             saved_close = item.state is ItemState.CLOSED and item.closing_words == words
             legacy_withdrawn = (answer is list_exchange.QuestionWithoutAnswer.CLOSED
                                 and withdrawal is update_registration.NoListQuestionWithdrawal.ABSENT and not saved_close)
-            closed_initial = _closed_initial_question(item)
+            closed_initial = _closed_staff_prompt(item)
             close_filed = bool(closed_initial and confirmed_exchanges(key, destination, closed_initial))
             receipt_complete = close_filed and not any(
-                _is_closed_initial_question(exchange) for exchange in _read_pending_exchanges(locked.reservation))
+                exchange.exchange_id == cached.exchange_id and _is_closed_staff_prompt(exchange)
+                for exchange in _read_pending_exchanges(locked.reservation))
             ordinary_close = (bool(closed_initial) and answer is list_exchange.QuestionWithoutAnswer.CLOSED
                               and withdrawal is update_registration.NoListQuestionWithdrawal.ABSENT)
             producer_may_close = isinstance(answer, list_exchange.QuestionWithoutAnswer) and (
                 item.state is not ItemState.CLOSED or (saved_close and close_filed) or (ordinary_close and not receipt_complete)
                 or (isinstance(withdrawal, update_registration.ListQuestionWithdrawal)
-                    and initial.exchange_id == "initial" and same_destination(withdrawal.destination, destination)
+                    and same_destination(withdrawal.destination, destination)
                     and _withdrawal_allows_producer_retry(item, withdrawal, item.producer, members)))
             _require_question_closer(item, initial, caller, members, producer_may_close=producer_may_close)
             if isinstance(answer, list_exchange.ExchangeAnswer):
@@ -9069,7 +9288,7 @@ def _close_staff_question(keeper: staff.StaffId, identity: str, key: str, words:
             return save_close(SkipScheduledQuestionRun(key))
         if isinstance(answer, list_exchange.ExchangeAnswer):
             return save_close(CloseWithoutRunSkip.ORDINARY)
-        if changed.closing_words != words or not confirmed_exchanges(key, destination, _closed_initial_question(changed)):
+        if changed.closing_words != words or not confirmed_exchanges(key, destination, _closed_staff_prompt(changed)):
             raise ListError("Cannot confirm the source question withdrawal. Repeat the close.")
         _start_followers(keeper, changed)
         reservation = locked.reservation
@@ -9098,13 +9317,25 @@ def close(keeper: staff.StaffId, identity: str, words: str, *, source: str,
             source = assigned_to.member.name
 
     def save_close(action: CloseWithoutRunSkip | SkipScheduledQuestionRun = CloseWithoutRunSkip.ORDINARY) -> ListItem:
+        refusal_prompt = _refusal_prompt(load(keeper, identity)) if source == PAGE_SOURCE else None
+        studio_refusal = refusal_prompt is not None
+
         def edit(item: ListItem, moment: datetime) -> ListItem:
             skips_run = isinstance(action, SkipScheduledQuestionRun)
+            if studio_refusal and _refusal_prompt(item) != refusal_prompt:
+                raise ListError("The refusal question changed. Open the item again.")
             if isinstance(action, SkipScheduledQuestionRun):
                 if (item.question_kind is not QuestionItemKind.TO_NATE
                         or item.native_question != NativeQuestionItem(QuestionItemKind.TO_NATE, action.source_key)):
                     raise ListError("The source question changed. Try the close again.")
             if isinstance(item.question_kind, QuestionItemKind):
+                if studio_refusal:
+                    _require_question_move(item, QuestionMove.CLOSE_WITHOUT_ANSWER, ItemState.CLOSED)
+                    schedule = _remove_schedule(item.schedule, schedule_scope, expected_schedule, words=words)
+                    closed = _closed_item(item, moment, words, source, schedule)
+                    if studio_remove and refusal is None and closed.state is ItemState.CLOSED:
+                        closed = _with_marks(closed, closed.marks - {ItemMark.NEEDS_ME})
+                    return closed
                 if studio_remove:
                     raise ListError("You cannot close a question from the Studio.")
                 if item.question_kind is QuestionItemKind.FROM_NATE:
@@ -9144,8 +9375,11 @@ def close(keeper: staff.StaffId, identity: str, words: str, *, source: str,
             return FieldChange("Closed", fields)
 
         access = AllItems.INCLUDED if isinstance(assigned_to, ListCloseCaller) else assigned_to
-        result = _change(keeper, identity, edit, close_event, source, unread=False, page_action=notice,
-                         assigned_to=access, question_move=QuestionMove.CLOSE)
+        with _studio_refusal(keeper, identity, studio_refusal, close_moved=True,
+                             allow_unreadable=studio_remove) as refusal:
+            result = _change(keeper, identity, edit, close_event, source, unread=False, page_action=notice,
+                             assigned_to=access, question_move=(QuestionMove.CLOSE_WITHOUT_ANSWER if studio_refusal
+                                 else QuestionMove.CLOSE), refusal=refusal)
         return _record_decision(result).item
 
     if isinstance(assigned_to, ListCloseCaller) and not studio_remove:
@@ -9429,7 +9663,7 @@ def _unread_question_replies(item: ListItem) -> Iterator[ItemChange]:
         content = change.what
         if (isinstance(content, MarkedRead) or content == "Marked read"
                 or isinstance(content, QuestionRequestReceipt) and content.followup):
-            read_times.append(change.time)
+            read_times.append(_read_through(change))
         elif isinstance(content, (QuestionAnswered, ReturnedAnswer)):
             identity = content.question_id if isinstance(content, QuestionAnswered) else content.identity
             if identity not in item.legacy_read_replies and question_path.answer_is_unread(change.time, read_times):
@@ -9452,7 +9686,7 @@ def unread_reply_times(item: ListItem) -> dict[UnreadAnswerId, datetime]:
               or isinstance(content, FieldChange) and content.action == "Parked"
               and content.fields.get("parked_until", NoTimestamp.UNSET) is not NoTimestamp.UNSET
               or isinstance(content, PageRequest) and content.action == "park"):
-            read_times.append(change.time)
+            read_times.append(_read_through(change))
     return answers
 
 
@@ -9568,7 +9802,17 @@ def mark_read_edit(keeper: staff.StaffId, identity: str, *, source: str,
         if question:
             if item.state is not ItemState.ANSWERED:
                 return _clear_unread(item)
-            state = ItemState.WORKING if item.question_kind is QuestionItemKind.TO_NATE else ItemState.CLOSED
+            # List 2495: a question to nate stays Working only while work is open: an agent's
+            # question waits for nate, or Mark read sends words to the agent.
+            # A follow-up of nate that still waits for its answer also keeps the item open.
+            work_open = (has_open_question_to_nate(item)
+                         or any(question.answer is None for question in item.questions)
+                         or any(exchange.direction is list_exchange.Direction.ANSWER_TO_NATE
+                                and exchange.answer is list_exchange.QuestionWithoutAnswer.OPEN
+                                for exchange in item.filed_exchanges)
+                         or (isinstance(page_request, PageRequest) and bool(page_request.words)))
+            state = (ItemState.WORKING if item.question_kind is QuestionItemKind.TO_NATE and work_open
+                     else ItemState.CLOSED)
             return _move_question(item, QuestionMove.READ, state, moment, source, closing_words="Read by nate")
         if later or (changed and (prepared is None or not shown)):
             return item

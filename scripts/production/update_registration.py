@@ -18,6 +18,7 @@ import json
 import os
 import re
 import shlex
+import stat
 import subprocess
 import sys
 from datetime import datetime, timedelta, timezone
@@ -28,7 +29,7 @@ from contextlib import AbstractContextManager, ExitStack, contextmanager, nullco
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from enum import Enum, StrEnum
-from typing import TYPE_CHECKING, Literal, NamedTuple, NotRequired, TypedDict, cast, overload
+from typing import TYPE_CHECKING, Literal, NamedTuple, NotRequired, Protocol, TypedDict, cast, overload
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
@@ -1160,6 +1161,11 @@ class QuestionRecord:
         return self.read_snapshot
 
 
+def staff_question_source_key(record: QuestionRecord) -> str:
+    """Identify the native question in the List."""
+    return f"question/{record.owner}/{record.path.name}"
+
+
 def question_records(production: QuestionScope, identities: QuestionStaff, *, strict: bool = False) -> list[QuestionRecord]:
     return question_records_for_document(question_source(production), identities, strict=strict)
 
@@ -1527,15 +1533,121 @@ class RefusalQuestion:
 
 
 def file_refusal_question(asker: staff.StaffRow, now: datetime, draft: RefusalQuestion) -> QuestionRecord:
-    """Save a new refusal card under the current Review owner."""
+    """Save one refusal card per refusal ID and file its Studio item."""
     with staff.slot_operation(asker.id, asker.name):
         members = staff.snapshot()
         current = members.by_id(asker.id)
         if current is None:
             raise ValueError(f"The staff row for {asker.name} is unavailable.")
-        owner = refusal_review_owner(current, members)
-        with wrap_question_locks(owner.id, wait=False):
-            return _save_refusal_question(owner, current, now, draft)
+        record = _saved_refusal_question(current.id, draft.identity)
+        if record is None:
+            owner = refusal_review_owner(current, members)
+            with wrap_question_locks(owner.id, wait=False):
+                record = _save_refusal_question(owner, current, now, draft)
+    file_open_refusal_in_studio(record, members)
+    return record
+
+
+def _matching_question_paths(folders: tuple[Path, ...], accepts: Callable[[str], bool]) -> Iterator[Path]:
+    """Select question names before checking if their files are readable."""
+    def matches(name: str) -> bool:
+        return name.endswith(".md") and accepts(name)
+
+    for folder in folders:
+        try:
+            yield from (path for path in folder.iterdir() if matches(path.name))
+        except FileNotFoundError:
+            continue
+
+    def check_archive(error: OSError) -> None:
+        if not isinstance(error, FileNotFoundError):
+            raise error
+
+    for archive in record_store.archive_folders(folders):
+        for folder, _, filenames in archive.walk(on_error=check_archive):
+            yield from (folder / filename for filename in filenames if matches(filename))
+
+
+def _refusal_paths_by_owner(asker: staff.StaffId) -> Iterator[tuple[staff.StaffId, tuple[Path, ...]]]:
+    prefix = f"question-{asker}-refusal-"
+    folders = record_store.owner_state_paths(state_root(), "questions", "archive", strict=True)
+
+    def prefix_match(name: str) -> bool:
+        return name.startswith(prefix)
+
+    for owner in dict.fromkeys(staff.StaffId(folder.parent.name) for folder in folders):
+        paths = tuple(dict.fromkeys(_matching_question_paths((record_store.default_question_folder(owner),), prefix_match)))
+        if paths:
+            yield owner, paths
+
+
+def _read_refusal_question(path: Path, owner: staff.StaffId) -> QuestionRecord:
+    if not stat.S_ISREG(path.stat().st_mode):
+        raise OSError(f"{path}: expected a question file")
+    return read_question_record(path, owner)
+
+
+def _covers_refusal(record: QuestionRecord, asker: staff.StaffId, identity: str | None) -> bool:
+    ids = record.item.get("permission_refusals")
+    return (record.asker == asker and ids is not None
+            and (identity is None or identity in ids or identity.removeprefix(f"{asker}/") in ids))
+
+
+def _saved_refusal_question(asker: staff.StaffId, identity: str) -> QuestionRecord | None:
+    unreadable: Exception | None = None
+    for owner, paths in _refusal_paths_by_owner(asker):
+        for path in paths:
+            try:
+                record = _read_refusal_question(path, owner)
+            except (OSError, ValueError, RegistrationFailure) as error:
+                unreadable = error
+                continue
+            if _covers_refusal(record, asker, identity):
+                return record
+    if unreadable is not None:
+        raise OSError(f"Cannot check for a saved refusal question. {unreadable}") from unreadable
+    return None
+
+
+def staff_question_exchange_id(item: OutstandingItem) -> str:
+    """Identify the current opening of the source question."""
+    return staff_question_episode_id(item.get("permission_refusal_reopened_by", ""))
+
+
+def staff_question_episode_id(identity: str) -> str:
+    """Identify the opening for a saved refusal ID."""
+    return "refusal:" + hashlib.sha256(identity.encode()).hexdigest() if identity else "initial"
+
+
+@contextmanager
+def save_studio_refusal_end(record: QuestionRecord, moment: datetime, source: str) -> Generator[None]:
+    """Save the exact source close with its Studio edit under the owner's lock."""
+    current = current_open_question(record, "withdraw")
+    if ("permission_refusals" not in current.item
+            or staff_question_exchange_id(current.item) != staff_question_exchange_id(record.item)):
+        raise RegistrationFailure("withdraw", "The refusal question changed. Open the item again.")
+    item = current.item.copy()
+    events = review_events.decode(item.get("review_log", ""))
+    event = review_events.ReviewLog(moment, "nate", "Closed in Studio.")
+    item["review_log"] = review_events.encode(review_events.append(events, event))
+    item["closed_by"] = source
+    closed = replace(current, item=item, status="closed")
+    with _committed_question_writes() as commits, record_store.keep_file_on_error(current.path):
+        _write_question_text(closed, _question_text(closed), closed=commits)
+        yield
+
+
+def file_studio_refusal_end(record: QuestionRecord, members: staff.StaffSnapshot) -> None:
+    """File the saved close after the Studio edit releases the List lock."""
+    _file_list_exchange(record, members)
+
+
+def file_open_refusal_in_studio(record: QuestionRecord, members: staff.StaffSnapshot) -> None:
+    """File an open refusal or finish a saved Studio close."""
+    needs_filing = cast(Callable[[QuestionRecord], bool],
+                        import_module("scripts.production.the_list").refusal_needs_filing)
+    if needs_filing(record):
+        _file_list_exchange(record, members, required=True)
 
 
 def _save_refusal_question(owner: staff.StaffRow, asker: staff.StaffRow, now: datetime,
@@ -1564,36 +1676,60 @@ class RefusalQuestionClose(Enum):
 def close_refusal_questions(asker: staff.StaffRow, now: datetime,
                             identity: str | None = None) -> RefusalQuestionClose:
     """Close matching refusal cards, including cards saved under former owners."""
-    prefix = f"question-{asker.id}-refusal-"
-    folders = record_store.owner_state_paths(state_root(), "questions", "archive", strict=True)
-    owners = dict.fromkeys(staff.StaffId(folder.parent.name) for folder in folders)
     outcome = RefusalQuestionClose.ABSENT
-    for owner in owners:
-        folder = record_store.default_question_folder(owner)
-        paths = [path for path in record_store.stored_paths((folder,), strict=True)
-                 if path.name.startswith(prefix)]
-        if not paths:
-            continue
+    unreadable = False
+    open_question_failed = False
+    for owner, paths in _refusal_paths_by_owner(asker.id):
+        closed_records: list[tuple[QuestionRecord, bool]] = []
         with wrap_question_locks(owner, wait=False):
             for path in paths:
-                record = read_question_record(path, owner)
-                if record.asker != asker.id or "permission_refusals" not in record.item:
+                try:
+                    record = _read_refusal_question(path, owner)
+                except (OSError, ValueError, RegistrationFailure) as error:
+                    unreadable = True
+                    print(f"refused-actions: cannot read a refusal question at {path}: {error}", file=sys.stderr)
                     continue
-                ids = record.item["permission_refusals"]
-                if identity is not None and identity not in ids and identity.removeprefix(f"{asker.id}/") not in ids:
+                if not _covers_refusal(record, asker.id, identity):
+                    continue
+                if record.status != "open" and outcome is RefusalQuestionClose.ABSENT:
+                    outcome = RefusalQuestionClose.ALREADY_CLOSED
+                try:
+                    events = review_events.decode(record.item.get("review_log", ""))
+                except (ValueError, TypeError, KeyError) as error:
+                    open_question_failed |= record.status == "open"
+                    print(f"refused-actions: cannot read the review log at {path}: {error}", file=sys.stderr)
                     continue
                 if record.status != "open":
-                    if outcome is RefusalQuestionClose.ABSENT:
-                        outcome = RefusalQuestionClose.ALREADY_CLOSED
+                    if events and events[-1].words == "work resumed":
+                        closed_records.append((record, False))
                     continue
                 item = record.item.copy()
-                events = review_events.decode(item.get("review_log", ""))
                 event = review_events.ReviewLog(now, asker.name, "work resumed")
                 item["review_log"] = review_events.encode(review_events.append(events, event))
                 item["closed_by"] = asker.name
-                _ = _publish_question(replace(record, item=item, status="closed"), wait=False)
+                closed = replace(record, item=item, status="closed")
+                _ = _publish_question(closed, wait=False)
+                closed_records.append((closed, True))
                 outcome = RefusalQuestionClose.CLOSED
+        for closed, just_closed in closed_records:
+            _finish_refusal_studio_close(closed, required=just_closed)
+    # A filename identifies the asker. Only its contents identify the refusal.
+    if open_question_failed or (unreadable and (identity is None or outcome is RefusalQuestionClose.ABSENT)):
+        raise OSError("Cannot confirm that the requested refusal questions are closed.")
     return outcome
+
+
+def _finish_refusal_studio_close(record: QuestionRecord, *, required: bool) -> None:
+    """Update a Studio item that still shows the resumed refusal as open."""
+    has_open_prompt = cast(Callable[[QuestionRecord], bool],
+                           import_module("scripts.production.the_list").refusal_still_open_in_studio)
+    try:
+        if has_open_prompt(record):
+            _file_list_exchange(record, staff.snapshot(), required=True)
+    except (OSError, ValueError, RegistrationFailure) as error:
+        if required:
+            raise
+        print(f"refused-actions: cannot update a previously closed Studio question: {error}", file=sys.stderr)
 
 
 @contextmanager
@@ -1874,10 +2010,16 @@ def store_questions(production: QuestionScope, entries: list[OutstandingItem], i
         _file_list_exchange(record, identities.record)
 
 
-def _file_list_exchange(record: QuestionRecord, members: staff.StaffSnapshot) -> None:
-    file_exchange = cast(Callable[[QuestionRecord, staff.StaffSnapshot], None],
-                         import_module("scripts.review_links.answer_sources").file_saved_question)
-    file_exchange(record, members)
+class _FileSavedQuestion(Protocol):
+    def __call__(self, record: QuestionRecord, members: staff.StaffSnapshot, /, *, required: bool = False) -> None: ...
+
+
+def _file_list_exchange(record: QuestionRecord, members: staff.StaffSnapshot, *, required: bool = False) -> None:
+    file_exchange = cast(_FileSavedQuestion, import_module("scripts.review_links.answer_sources").file_saved_question)
+    if required:
+        file_exchange(record, members, required=True)
+    else:
+        file_exchange(record, members)
 
 
 def question_member(production: QuestionScope, item: OutstandingItem, identities: QuestionStaff) -> staff.StaffRow:
@@ -2798,15 +2940,31 @@ class MissingStaffQuestion(Enum):
 
 def read_filed_staff_question(owner: staff.StaffId, filename: str, members: staff.StaffSnapshot
                               ) -> QuestionRecord | MissingStaffQuestion:
-    """Find the source question while the caller holds the owner's lock."""
+    """Find the source question by its filing key."""
     document = record_store.local_document(members.by_id(owner))
-    paths = [path for path in _known_question_paths(owner, document=document, strict=True) if path.name == filename]
+    folders = record_store.known_folders(record_store.RecordKind.QUESTION, owner, document=document, strict=True)
+    candidates = dict.fromkeys(_matching_question_paths(folders, lambda name: name == filename))
+    paths = [path for path in candidates if stat.S_ISREG(path.stat().st_mode)]
     records = selected_question_records(paths, (), None, owner=owner, strict=True)
     if len(records) > 1:
         raise ValueError(f"Cannot find one source question for {owner}/{filename}.")
-    if not records or "review_submission" in records[0].item:
-        return MissingStaffQuestion.ABSENT
-    return records[0]
+    if records:
+        record = records[0]
+        return record if "review_submission" not in record.item else MissingStaffQuestion.ABSENT
+    return MissingStaffQuestion.ABSENT
+
+
+def is_refusal_question_file(filename: str) -> bool:
+    return re.fullmatch(r"question-[A-Za-z0-9][A-Za-z0-9_.-]*-refusal-(?:[a-f0-9]{32}|[a-f0-9]{64})\.md", filename) is not None
+
+
+@contextmanager
+def filed_staff_question_lock(owner: staff.StaffId, filename: str) -> Generator[None]:
+    """Lock the source owner before changing a filed question."""
+    lock = (wrap_question_locks(owner) if is_refusal_question_file(filename)
+            else outstanding_lock(outstanding_path_for_owner(owner)))
+    with lock:
+        yield
 
 
 def list_question_withdrawal(record: QuestionRecord) -> ListQuestionWithdrawal | NoListQuestionWithdrawal:

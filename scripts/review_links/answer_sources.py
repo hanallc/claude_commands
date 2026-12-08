@@ -79,6 +79,7 @@ class UnfinishedQuestionReservation:
 class Exchange(list_exchange.Exchange):
     list_links: tuple[ListLink, ...]
     question_route: ResolvedQuestionDestination | QuestionRoute = field(default=QuestionRoute.ORDINARY, kw_only=True)
+    source_title: str = field(default="", kw_only=True, compare=False)
 
     @property
     def question_origin(self) -> the_list.NativeQuestionItem | the_list.NoQuestionItem:
@@ -828,14 +829,41 @@ class ExchangeVerifier:
         filed = review_items.moment(fields["since"], zone)
         closed = record.status == "closed"
         if source is Source.STAFF_QUESTION:
-            answered = next((event for event in reversed(log)
-                             if event.who == Nate.USER and event.words.startswith("answer: ")), None)
-            answer = (ExchangeAnswer(answered.words.removeprefix("answer: "), answered.time, AnswerRead.NOT_TRACKED)
-                      if answered is not None else QuestionWithoutAnswer.CLOSED if closed else QuestionWithoutAnswer.OPEN)
-            self.verified_handoff_ids.add("initial")
-            yield Exchange(source, key, "initial", Direction.QUESTION_TO_NATE, initial, filed, record.asker,
-                           Nate.USER, answer, links, binding=ExchangeBinding(QuestionRecord("initial"),
+            episode = fields.get("permission_refusal_reopened_by", "")
+            identity = update_registration.staff_question_exchange_id(fields)
+            refusal = "permission_refusals" in fields
+            answers = {
+                update_registration.staff_question_episode_id(event.feedback_request_id) if refusal else "initial":
+                    ExchangeAnswer(event.words.removeprefix("answer: "), event.time, AnswerRead.NOT_TRACKED)
+                for event in log if event.who == Nate.USER and event.words.startswith("answer: ")
+            }
+            if episode and not self.filed:
+                for previous_id, previous_answer in answers.items():
+                    if previous_id == identity:
+                        continue
+                    question = initial.partition("\n\nThe work stopped again.")[0] if previous_id == "initial" else initial
+                    self.verified_handoff_ids.add(previous_id)
+                    yield Exchange(source, key, previous_id, Direction.QUESTION_TO_NATE, question, filed,
+                                   record.asker, Nate.USER, previous_answer, links,
+                                   binding=ExchangeBinding(QuestionRecord(previous_id), ReplyWithoutEvent.NATIVE_RECORD))
+            answer = answers.get(identity, QuestionWithoutAnswer.CLOSED if closed else QuestionWithoutAnswer.OPEN)
+            self.verified_handoff_ids.add(identity)
+            yield Exchange(source, key, identity, Direction.QUESTION_TO_NATE, initial, filed, record.asker,
+                           Nate.USER, answer, links, binding=ExchangeBinding(QuestionRecord(identity),
                                ReplyWithoutEvent.NATIVE_RECORD if isinstance(answer, ExchangeAnswer) else ReplyWithoutEvent.NO_ANSWER))
+            if episode:
+                for saved in self.filed.values():
+                    if (saved.exchange_id != identity and saved.direction is Direction.QUESTION_TO_NATE
+                            and isinstance(saved.answer, QuestionWithoutAnswer)):
+                        previous = answers.get(saved.exchange_id, QuestionWithoutAnswer.CLOSED)
+                        if previous is saved.answer:
+                            continue
+                        self.verified_handoff_ids.add(saved.exchange_id)
+                        yield Exchange(saved.source, key, saved.exchange_id, saved.direction, saved.question,
+                                       saved.asked_at, saved.asker, saved.answerer, previous, links,
+                                       binding=ExchangeBinding(QuestionRecord(saved.exchange_id),
+                                           ReplyWithoutEvent.NATIVE_RECORD if isinstance(previous, ExchangeAnswer)
+                                           else ReplyWithoutEvent.NO_ANSWER))
         replies = fields.get("followups", [])
         positions = self._native_positions()
         derived = (self._staff_log_reply()
@@ -1278,7 +1306,8 @@ class ExchangeVerifier:
             if ("review_submission" not in record.item and
                     (record.status != "closed" or any(event.who == Nate.USER and event.words.startswith("answer: ")
                                                       for event in self.log))
-                    and not any(row.exchange_id == "initial" for row in saved)):
+                    and not any(row.exchange_id == update_registration.staff_question_exchange_id(record.item)
+                                for row in saved)):
                 return False
             words = {value.exchange_id: (value.question, value.answer.text)
                      for value in saved if isinstance(value.answer, ExchangeAnswer)}
@@ -1457,7 +1486,9 @@ def _native_question_exchanges(record: update_registration.QuestionRecord, key: 
     route = resolve_legacy_question_destination(origin, links, record=record, filing=filing, studio=studio)
     destinations = (route.destination,) if isinstance(route, ResolvedQuestionDestination) else ()
     accepted = ExchangeVerifier(record, zone, members, history).resolve(key, destinations, unresolved)
-    return replace(accepted, exchanges=tuple(replace(exchange, question_route=route) for exchange in accepted))
+    title = record.item["text"] if "permission_refusals" in record.item else ""
+    return replace(accepted, exchanges=tuple(replace(exchange, question_route=route, source_title=title)
+                                             for exchange in accepted))
 
 
 def _studio_question_route(folder: Path, origin: the_list.NativeQuestionItem,
@@ -1937,7 +1968,7 @@ def file_source(plan: FilingPlan, members: staff.StaffSnapshot, reload: ReloadEx
             owner = staff.StaffId(actor) if not isinstance(actor, RecordedAnswerer) else staff.StaffId("")
         if not first.question.strip():
             raise the_list.ListError("The source question has no text.")
-        title = review_submissions.submission_title(first.question)
+        title = first.source_title or review_submissions.submission_title(first.question)
         if submission_question is the_list.NoQuestionItem.ORDINARY:
             submission_question = first.question_origin
         try:
@@ -1949,22 +1980,37 @@ def file_source(plan: FilingPlan, members: staff.StaffSnapshot, reload: ReloadEx
             return NoExchangeFiling.SOURCE_NO_LONGER_ELIGIBLE
 
 
-def _file_live(reload: ReloadExchanges, members: staff.StaffSnapshot, key: str) -> None:
+class _LiveFiling(StrEnum):
+    BEST_EFFORT = "report filing errors after a source write"
+    REQUIRED = "require a Studio item"
+    EXISTING = "require the update when a Studio item exists"
+
+
+def _file_live(reload: ReloadExchanges, members: staff.StaffSnapshot, key: str, *,
+               filing: _LiveFiling = _LiveFiling.BEST_EFFORT) -> None:
     try:
         entries = _strict_list_entries()
         filed = ((investigation.ListDestination(entry.keeper, entry.item.number), exchange)
                  for entry in entries for exchange in entry.item.filed_exchanges if exchange.source_key == key)
         plans = tuple(_plans(reload(), filed))
     except (OSError, ValueError) as error:
+        if filing is not _LiveFiling.BEST_EFFORT:
+            raise
         print(f"List exchange {key}: {error}", file=sys.stderr)
         return
+    if not plans and filing is _LiveFiling.REQUIRED:
+        raise the_list.ListError("The refusal question has no Studio item.")
     for plan in plans:
         key = plan.exchanges[0].source_key
         try:
             result = file_source(plan, members, reload)
         except (OSError, ValueError) as error:
+            if filing is not _LiveFiling.BEST_EFFORT:
+                raise
             print(f"List exchange {key}: {error}", file=sys.stderr)
         else:
+            if isinstance(result, NoExchangeFiling) and filing is not _LiveFiling.BEST_EFFORT:
+                raise the_list.ListError(str(result))
             if result is NoExchangeFiling.UNRESOLVED_QUESTION:
                 print(f"List exchange {key}: {result}", file=sys.stderr)
 
@@ -2084,10 +2130,14 @@ def _saved_question_reload(record: update_registration.QuestionRecord, members: 
     return reload
 
 
-def file_saved_question(record: update_registration.QuestionRecord, members: staff.StaffSnapshot) -> None:
-    physical = review_items.question_record_key(record)
-    with review_items.after_store_write(physical):
-        _file_live(_saved_question_reload(record, members, user_zone()), members, _native_question_origin(record).source_key)
+def file_saved_question(record: update_registration.QuestionRecord, members: staff.StaffSnapshot, *,
+                        required: bool = False) -> None:
+    filing = _LiveFiling.BEST_EFFORT
+    if required:
+        filing = _LiveFiling.REQUIRED if record.status == "open" else _LiveFiling.EXISTING
+    with nullcontext() if required else review_items.after_store_write(review_items.question_record_key(record)):
+        key = _native_question_origin(record).source_key
+        _file_live(_saved_question_reload(record, members, user_zone()), members, key, filing=filing)
 
 
 def file_saved_submission(scoped: new_item_dialog.ScopedSubmissionKey, members: staff.StaffSnapshot) -> None:

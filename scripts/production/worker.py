@@ -1507,23 +1507,10 @@ def _selection_changed(error: pass_recorder.DispatchSelectionChanged) -> ExitCod
     return _busy_dispatch(f"{error}; no prompt sent")
 
 
-class CloseCompletedPane(Enum):
-    CLOSE = "close the completed pane"
-
-
-class KeepCompletedPane(Enum):
-    KEEP = "refresh the saved reply for an explicit retry"
-
-
-@dataclass(frozen=True)
-class ReuseCompletedPane:
-    held_role: str
-
-
 class CompletionNotices(Protocol):
     def recover_completion(self, row: staff.StaffRow, parent: staff.StaffRow, run: Path,
                            hold: worker_panes.WorkerLockHold, *, record: staff.StaffSnapshot,
-                           pane: CloseCompletedPane | ReuseCompletedPane | KeepCompletedPane = CloseCompletedPane.CLOSE,
+                           pane: worker_panes.CloseCompletedPane | worker_panes.ReuseCompletedPane | worker_panes.KeepCompletedPane = worker_panes.CloseCompletedPane.CLOSE,
                            ) -> CompletionRecovery: ...
 
     def retry_completed_notice(self, worker_name: str, parent: staff.StaffRow, run: Path,
@@ -1805,7 +1792,7 @@ def dispatch(parent: StaffId, name: WorkerName, role: WorkerRole, prompt: Path, 
                     print(error, file=sys.stderr)
                     return ExitCode.REFUSED
                 same_pass = _same_dispatch_pass(matched, previous)
-                pane = KeepCompletedPane.KEEP if same_pass else ReuseCompletedPane(completion_actions.held_role)
+                pane = worker_panes.KeepCompletedPane.KEEP if same_pass else worker_panes.ReuseCompletedPane(completion_actions.held_role)
                 try:
                     if not _awaiting_dispatch_hook(previous, same_pass=same_pass):
                         recovered = completion_notices.recover_completion(row, owner, recorded.directory, hold,
@@ -2430,6 +2417,7 @@ def _assignment_hold(row: staff.StaffRow, record: staff.StaffSnapshot, detached:
         return state
     statuses = {Path(status_file)} if status_file and not isinstance(retry, RetryingAssignment) else set[Path]()
     latest_status_pass: dict[Path, tuple[float, bool]] = {}
+    interrupted = False
     for directory in detached.launcher_runs.by_worker[row.id]:
         fields = read(directory)
         current_passes = _pass_records(fields)
@@ -2447,9 +2435,18 @@ def _assignment_hold(row: staff.StaffRow, record: staff.StaffSnapshot, detached:
             if passed.get("worker_id") == row.id and (saved := pass_recorder.assignment_status_file(passed)):
                 path = Path(saved)
                 started = pass_recorder.number(passed.get("started_at"), float("-inf"))
-                blocks_assignment = passed.get("status") != "canceled"
+                pass_status = passed.get("status")
+                interrupted |= pass_status == "interrupted"
+                blocks_assignment = pass_status != "canceled"
                 latest_status_pass[path] = max(latest_status_pass.get(path, (float("-inf"), False)),
                                                (started, blocks_assignment))
+    if interrupted and not isinstance(retry, RetryingAssignment):
+        try:
+            worker_panes.release_interrupted_assignment_statuses(row, detached.launcher_runs.by_worker[row.id],
+                                                                lock=lock, read=read)
+        except (OSError, ValueError, recorder_state.OldRecorderState) as error:
+            detail = " ".join(str(error).splitlines())
+            unit_runs.report_anomaly(f"anomaly: {row.name}: cannot release the interrupted assignment status: {detail}")
     for status in statuses:
         _, blocks_assignment = latest_status_pass.get(status, (0, True))
         try:
@@ -2831,7 +2828,7 @@ def _answer_ended_pass(row: staff.StaffRow, run: Path, passed: dict[str, object]
         return _refuse_answer(name, "no active pass")
     if isinstance(completion, progress_history.HookCompletion) and completion.outcome == "stopped":
         recovery = _completion_notices().recover_completion(row, director, run, hold, record=record,
-                                                            pane=ReuseCompletedPane(delivery.actions.held_role))
+                                                            pane=worker_panes.ReuseCompletedPane(delivery.actions.held_role))
         admission = _admit_completion(row, recovery)
         return _refuse_answer(name, "no active pass") if admission is ExitCode.OK else admission
     completion_id = delivery.completion_id or instance
@@ -3534,11 +3531,21 @@ def restore(parent: StaffId, *, record: staff.StaffSnapshot | None = None,
                     if isinstance(state, (worker_panes.ProcessUnknownWorker, worker_panes.UncertainWorker)):
                         failed(state.row, state.reason)
                         continue
+                    evidence = detached_runs.restore_result_evidence(run, state, passed, current_record)
+                    plan = None
                     if isinstance(worker_panes.enrolled_worker_owner(current_holder), EnrolledPaths):
+                        if (isinstance(state, worker_panes.ClosedWorker) and not passed
+                                and state.row.id not in reaped_panes
+                                and evidence is detached_runs.NoCurrentResultDelivery.NONE
+                                and (plan := _resume_needed(state, (run, *held_runs), current_record)) is None):
+                            if only != "all" and report is None:
+                                print(f"{name}: closed; its next assign resumes it")
+                            if report is not None:
+                                report.skipped[state.row.id] = "The worker has no active dispatch"
+                            continue
                         _require_review_delivery(current_holder, current, run, passed)
                         if isinstance(state, worker_panes.OpenWorker):
                             _require_running_review(current_holder, _client(), state)
-                    evidence = detached_runs.restore_result_evidence(run, state, passed, current_record)
                     if isinstance(evidence, detached_runs.UncertainResultDelivery):
                         failed(state.row, evidence.reason, action=RestoreFailureAction.INSPECT_WORKER)
                         continue
@@ -3550,7 +3557,8 @@ def restore(parent: StaffId, *, record: staff.StaffSnapshot | None = None,
                     # A result delivery can reopen the pane before restore checks the transcript.
                     recover_first = (parked or passed.get("status") == "canceled" or state.row.id in reaped_panes
                                      or isinstance(evidence, detached_runs.WorkerResultReceipt))
-                    plan = None if recover_first else _resume_needed(state, (run, *held_runs), current_record)
+                    if plan is None and not recover_first:
+                        plan = _resume_needed(state, (run, *held_runs), current_record)
                     recovery = CompletionRecovery.NO_PENDING_NOTICE
                     if recover_first or plan is None:
                         recovery = completion_notices.recover_completion(state.row, current_holder, run, hold,
@@ -3729,7 +3737,7 @@ def restore(parent: StaffId, *, record: staff.StaffSnapshot | None = None,
                     if isinstance(report, RestoreReport):
                         report.restored.add(row.id)
                     recovery = completion_notices.recover_completion(row, current_holder, run, hold,
-                        record=staff.authority_snapshot(), pane=KeepCompletedPane.KEEP)
+                        record=staff.authority_snapshot(), pane=worker_panes.KeepCompletedPane.KEEP)
                     if report is None and recovery in (*pending_completion, CompletionRecovery.WAITING_ON_REAP):
                         print(f"{name}: {recovery.value}", file=sys.stderr)
             except (OSError, ValueError, ProductionPathsError, herdr_types.HerdrFailure, subprocess.SubprocessError,

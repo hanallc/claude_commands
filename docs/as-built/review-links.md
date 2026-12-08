@@ -3180,6 +3180,22 @@ The Top priority band follows these filters and scrolls with the page.
 The band has 20 px of space above it and 20 px below it.
 A render failure gives a 503 page with **The Studio page is not available.** and logs `review-links studio:`.
 
+Studio reads and saves linked cards at `/console/studio/card`.
+An inline Question read also supplies the key of its List item.
+The shared card save checks the token and revision before it writes the native record.
+Studio shows the saved replies in the exchange.
+Studio and Review use the same Waiting reason label and style.
+Staff commands still read and write the native records.
+
+The Studio dialog and the New item command use `/console/studio/new-item`.
+The Studio also uses this route when its page is unavailable.
+When the receipt verifies a List item, its link opens the item in Studio and keeps the other console frames.
+New filings save the Studio card URL as evidence.
+The URL opens the card inside the console.
+Details uses the same URL form for saved Review links in Notes and other fields.
+A failed Studio card save records the Studio page and card in the Bug.
+The shared attachment handler serves saved images at `/console/attachment` and accepts the original attachment URLs.
+
 Each row shows the item type as one icon before the title (item 941).
 The Studio defines the type icons once. Rows and Type chips reference those SVG symbols.
 The page has one title editor template. Each editable row supplies its signed request when the row expands.

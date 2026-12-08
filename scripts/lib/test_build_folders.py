@@ -233,6 +233,22 @@ class FolderFormTests(unittest.TestCase):
     root: Path = Path()
     config: Path = Path()
 
+    def test_gate_suite_folders_in_live_test_runs_use_the_account_state(self) -> None:
+        live = Path("/fixture-live")
+        gate = live / folders.TEST_RUNS_NAME / "claude" / "wednesday" / "1"
+        main = live / folders.TEST_RUNS_NAME / "claude" / "main"
+        cases = {
+            gate: True, gate / "g-abc": True, gate / ".removing-1-ab": True, main / "t-abc": True,
+            gate / "g-abc" / "fixture": False, main / "t-abc" / "fixture": False,
+            live / folders.TEST_RUNS_NAME / "claude" / "wednesday" / "x" / "g-abc": True,
+            live / folders.TEST_RUNS_NAME / "a" / "b" / "c" / "d" / "g-abc": False,
+            live / "claude" / "wednesday" / "1" / "target" / folders.TEST_RUNS_NAME / "run" / "fixture": False,
+        }
+        with mock.patch.object(folders, "live_build_root", return_value=live):
+            for path, expected in cases.items():
+                with self.subTest(path=str(path)):
+                    self.assertEqual(folders._in_live_test_runs((path,)), expected)  # pyright: ignore[reportPrivateUsage]
+
     @override
     def setUp(self) -> None:
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
@@ -2730,7 +2746,9 @@ raise SystemExit(status)
         evidence = self.root / "pin-cleaned"
         env = {**os.environ, "PATH": str(tools) + os.pathsep + os.environ["PATH"],
                "XDG_CACHE_HOME": str(cache), "VERIFY_PIN_RESULT": str(evidence), "TMPDIR": str(self.root)}
-        _ = env.pop("CLAUDE_PYTHON", None)
+        # A caller's unit run folder would move the pin parent out of this fixture.
+        for name in ("CLAUDE_PYTHON", "UNIT_RUN_DIR", "UNIT_SESSION_DIR"):
+            _ = env.pop(name, None)
         result = subprocess.run(["bash", str(verify)], env=env, capture_output=True, text=True, timeout=10)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(evidence.is_file(), result.stderr)
