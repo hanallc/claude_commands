@@ -887,6 +887,8 @@ def verify_unit_profile(request: UnitLaunchConfiguration, intent: member_launch.
         raise Refusal(f"{request.unit_id}: the published profile differs from the launch intent")
     if not isinstance(pilot, NoPilotLaunch):
         accounts.validate_unit_launch_account(intent)
+        if intent.account.tool == "codex":
+            _check_pilot_codex_capacity(intent.account.label)
     return DirectorAgent(profile.settings.model, Effort(profile.settings.effort),
                          models_registry.LaunchModelConfiguration(*snapshot))
 
@@ -900,15 +902,19 @@ def installed_pilot_commit(path: Path, intent: member_launch.UnitLaunchIntent,
         raise Refusal(f"{intent.name}: profile publication is pending: {error}") from error
 
 
-def check_pilot_codex_account(account: SelectableCodexAccount, settings: models_registry.LaunchSettings) -> None:
-    """Apply workers admission and check model support in the local cache."""
+def _check_pilot_codex_capacity(label: str) -> None:
     from scripts.herdr import worker_panes
     from scripts.whoami import quota_state
 
     if quota_state.no_worker_mode():
         raise Refusal(f"pilot start deferred: {quota_state.NO_WORKER_START}")
-    if held := worker_panes.start_hold(lambda: "codex", worker_panes.DestinationWorkerAccount(account.label)):
+    if held := worker_panes.start_hold(lambda: "codex", worker_panes.DestinationWorkerAccount(label)):
         raise Refusal(f"pilot start deferred: {held.refusal()}")
+
+
+def check_pilot_codex_account(account: SelectableCodexAccount, settings: models_registry.LaunchSettings) -> None:
+    """Check capacity and model support for the selected account."""
+    _check_pilot_codex_capacity(account.label)
     try:
         catalog = codex_models_cache.read_models_cache(account.home / "models_cache.json")
     except codex_models_cache.ModelsCacheUnreadable as error:
@@ -1413,16 +1419,11 @@ def launch_codex_director(space: str, name: str, agent: str, folder: Path, promp
     if isinstance(launched, herdr.nix_env.Refused):
         raise Refusal(launched.reason)
     place = herdr.HerdrPlace(host, launched.pane)
+    if remember_pending is not None and not isinstance(launched.outcome, herdr.AgentNotStarted):
+        remember_pending(place, at)
     if isinstance(launched.outcome, herdr.PromptNotSubmitted):
-        if remember_pending is not None and not isinstance(launched.outcome, herdr.AgentNotStarted):
-            remember_pending(place, at)
         return launched.outcome
-    try:
-        pane = verify_codex_director(place, home, folder, settings)
-    except (Refusal, OSError, ValueError, herdr_types.HerdrFailure):
-        if remember_pending is not None:
-            remember_pending(place, at)
-        raise
+    pane = verify_codex_director(place, home, folder, settings)
     if resume and pane.transcript.session_id != resume:
         raise Refusal(f"{resume}: the Codex pane resumed another session")
     _ = publish(pane.transcript)

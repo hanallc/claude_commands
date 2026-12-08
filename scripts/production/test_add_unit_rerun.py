@@ -31,7 +31,7 @@ from scripts.production.production_doc import Refusal, read_production
 from scripts.production import staff, unit_config
 from scripts.production.staff_test_support import fixture_runtime_id, unit_membership
 from scripts.production.test_add_unit_accounts import PILOT_PROFILE, pilot_cli, prepare_pilot_launch, write_pilot_account
-from scripts.whoami import agent_accounts
+from scripts.whoami import agent_accounts, quota_state
 from scripts.worktree import worktree_records, worktrees
 
 
@@ -92,6 +92,8 @@ class PendingShowrunnerTests(add_showrunner_test_support.AddShowrunnerFixture):
 
         def foreground(_pane: str) -> pane_launch.CurrentLaunch:
             if starting:
+                (claim,) = (Path(self.env["SHOWRUNNER_STATE_DIR"]) / "pending-codex").glob("*.json")
+                self.assertEqual(add_unit.read_opening(claim)["pane"], pane)
                 raise herdr.CodexPaneStarting(herdr.StartingCodexPane(pid))
             entry = pane_launch.launch(pane, foreground_identity, str(doc.parent), environment, arguments, kind="codex")
             entry.update(pid=foreground_pid, proc_start=foreground_started)
@@ -406,9 +408,9 @@ class AddUnitRerunTests(AddUnitTestCase):
                     self.assertEqual(self.herdr_calls(), [])
 
         assert_authority_refuses(None, self.git("--git-dir", str(pilot.remote), "rev-parse", "main"))
-        with patch.object(add_unit, "reserve_admission", side_effect=OSError("interrupted before enrollment")):
+        with patch.object(quota_state, "no_worker_mode", side_effect=intent.is_file):
             interrupted = pilot_cli(self, pilot.name, *options)
-        self.assertIn("interrupted before enrollment", interrupted.stderr)
+        self.assertIn("pilot start deferred: no-worker mode", interrupted.stderr)
         saved = cast(dict[str, object], json.loads(intent.read_text()))
         saved_intent = intent.read_bytes()
         commit = self.git("--git-dir", str(pilot.remote), "rev-parse", "main")

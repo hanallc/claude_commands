@@ -612,7 +612,7 @@ class SetModelTests(unittest.TestCase):
                 _ = self.registry.write_text(migrated)
                 code, out, err = self.invoke(role, "sol", "high")
                 self.assertEqual((code, out), (2, ""))
-                self.assertIn("'production' runs only on claude", err)
+                self.assertIn("units and showrunners start only on Claude until the pilot ends", err)
                 self.assertEqual(self.registry.read_text(), migrated)
 
     def test_migrated_launch_ignores_old_codex_director_defaults(self) -> None:
@@ -621,7 +621,7 @@ class SetModelTests(unittest.TestCase):
         for role in ("director", "showrunner"):
             with self.subTest(role=role):
                 self.assertEqual(models_registry.launch_settings("production", role).kind, "claude")
-                with self.assertRaisesRegex(ValueError, "'production' runs only on claude"):
+                with self.assertRaisesRegex(ValueError, "units and showrunners start only on Claude until the pilot ends"):
                     _ = models_registry.launch_settings("production", role, "codex")
 
     def test_migrated_set_model_workers_updates_held_design_defaults(self) -> None:

@@ -583,7 +583,7 @@ def _default_edit(role: Role, model: str, target: models_registry.LaunchSettings
     role_first = models_registry.roles_configured(configuration)
     if (role_first and role.kind in ("unit", "showrunner") and target.kind == "codex"
             and not any(row.section == "production.claude" for row in configuration.rows)):
-        raise ValueError("'production' runs only on claude.")
+        raise ValueError("units and showrunners start only on Claude until the pilot ends")
     if role.kind == "worker":
         passes = ORDINARY_WORKER_ROLES if target.kind == "claude" else staff.WORKER_ROLES
         names = role.worker_roles or passes
