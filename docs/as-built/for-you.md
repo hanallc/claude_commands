@@ -35,6 +35,43 @@ A requester alias can match a stored requester.
 The filer updates a changed card and keeps its key, requester, and creation time.
 An identical request keeps the existing record.
 
+The refusal scan runs every minute on natedev.
+It sends one message per refusal to the unit and its showrunner.
+The message gives the command, the permission check reason, the refusal ID, and the commands for the unit.
+The scan releases its locks before it sends messages.
+The stall watch also reports unresolved permission stops through its existing report.
+
+Run `~/.claude/scripts/lib/py -m scripts.production.refused_actions pending` from the staff session to list refusal IDs.
+The unit uses `resumed <refusal-id>` when work continues.
+This closes each open card that has that refusal ID and records "work resumed".
+Use `resumed --all` to close all the unit's refusal cards.
+That command also covers refusals through the current time that the scan has yet to read.
+
+The unit files a card when the refusal stops work and it needs Nate.
+Run the following command from the staff session.
+
+```sh
+~/.claude/scripts/lib/py -m scripts.production.refused_actions file <refusal-id> \
+  --action "<action>" --why "<why>" \
+  --answer "<answer>: <effect>" --answer "<answer>: <effect>"
+```
+
+Each card gives the command, the permission check reason, the unit's reason, and the effects of the answers.
+Each open card has an Open question link that opens its Studio item in a dialog.
+Escape closes the dialog and restores focus to the link.
+Studio sends the answer to the unit.
+The `owner.default` setting in `config/console.conf` assigns standalone questions to `sdlc`.
+
+The watch starts when the job or a command first reads a member state without a cutoff.
+The scan reads local Claude main and helper transcripts.
+It saves each refusal by staff ID, session ID, and tool-use ID.
+The staff registry retains the outgoing session at each handoff until the scan saves it.
+The unit can use refusal IDs from its earlier sessions.
+The archive decoder keeps its output between passes while the scan rotates through transcripts.
+The decoder releases its slot after two minutes without new bytes.
+Later tool results and status messages leave the refusal pending.
+`config/stall_watch.conf` sets the scan budget.
+
 Read all retained records with `scripts/lib/py -m scripts.for_you.action list --json`.
 Withdraw an action with the following command:
 

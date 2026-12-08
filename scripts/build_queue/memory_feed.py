@@ -50,9 +50,9 @@ from scripts.build_queue import admission_code
 # Preserve the schema check across the imports below.
 ADMISSION_VERSION_AT_IMPORT = admission_code.admission_code_version(installed.code_root / "scripts")
 
-from scripts.aws_target import gate_dispatch, gpu_size_trial, hana_box, ledger, remote, run_cost
+from scripts.aws_target import gate_dispatch, gpu_size_trial, ledger, run_cost
 from scripts.aws_target.aws_target import gpu_price_sizes
-from scripts.aws_target.config import account_settings_path, default_gate_types, money
+from scripts.aws_target.config import default_gate_types, money
 from scripts.aws_target.daily_limit import OutsideDailyLimit, command_daily_limit
 from scripts.aws_target.gate_pin import BOX_TYPE_FLAG, Pinned, command_pin
 from scripts.aws_target.hana_placement_adapter import GpuCargoCommand, gpu_cargo_command, hana_cpu_spot_caps
@@ -89,7 +89,7 @@ from scripts.herdr.herdr import is_claude_process, is_codex_process
 from scripts.herdr.herdr_types import HerdrFailure
 from scripts.lint import memory_admit as gate
 from scripts.message import sessions, unit_labels
-from scripts.production import staff
+from scripts.production import hold_words, staff
 from scripts.lib import agent_program, code_version, conf, process_start, waits
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.proc_text import read_proc_text
@@ -109,8 +109,7 @@ FUNCTION_IMPORT_MODULES = (
     "scripts.production.change_routing", "scripts.mac_test.offload",
     "scripts.build_hold.build_hold", "scripts.mac_test.mac_test",
 )
-BUILD_LIMIT_ICONS = {"run": "loader-circle", "wait": "hourglass", "merge": "git-merge",
-                     "unlimited": "infinity", "gpu": "microchip"}
+BUILD_LIMIT_ICONS = {"run": "loader-circle", "wait": "hourglass", "merge": "git-merge", "gpu": "microchip"}
 
 
 def feed_code_paths() -> tuple[str, ...]:
@@ -765,8 +764,7 @@ class PageOwnerLabels(TypedDict):
 # The target names that the page shows.
 LOCAL_TARGET = "natedev"
 MAC_TARGET = "mac"
-HANA_CPU_MACHINES = {"hana-aws", "aws-hana"}
-AWS_MACHINE_TARGETS = {"aws", "claude-aws", "hana-gpu", *HANA_CPU_MACHINES}
+AWS_MACHINE_TARGETS = {"aws", "claude-aws", "hana-gpu"}
 EC2_INSTANCE_TYPE = re.compile(r"[a-z0-9-]+\.(?:nano|micro|small|medium|large|[0-9]*xlarge|metal(?:-[0-9]+xl)?)")
 
 
@@ -1195,47 +1193,6 @@ class RunningAwsPrices:
                 return fields
         return self.requested_gate(command)
 
-    @cached_property
-    def hana_setup(self) -> dict[str, object]:
-        try:
-            return remote.read_record(self.directory / "hana" / "setup.json")
-        except (OSError, ValueError, RecursionError):
-            return {}
-
-    @cached_property
-    def hana_lifecycle(self) -> hana_box.HanaLifecycleEvidence | hana_box.HanaUnprovisioned:
-        controller = hana_box.HanaController(self.directory, account_settings_path(),
-                                             conf.path("hana_aws"), hana_box.ProviderNotInstalled())
-        try:
-            return controller.read_saved_lifecycle()
-        except (OSError, ValueError, KeyError, TypeError, RecursionError):
-            return hana_box.HanaUnprovisioned()
-
-    def hana_cpu(self, step: admission_records.RunningStep) -> RunningMachineFields:
-        """Use the setup type when the row identifies the provisioned instance."""
-        size, instance = self.hana_setup.get("instance_type"), self.hana_setup.get("instance")
-        if not isinstance(size, str) or not isinstance(instance, str) or not instance:
-            return {}
-        evidence = step.execution
-        if isinstance(evidence, execution_identity.ObservedExecution) and isinstance(
-                observed := evidence.identity, execution_identity.CloudExecution):
-            same_instance = observed.instance == instance
-        elif ((match := self.assignment(step, "hana-aws", "ssh")) is not None
-              and isinstance(lifecycle := self.hana_lifecycle, hana_box.HanaLifecycleEvidence)):
-            saved, _request = match
-            claim = placement.assigned_claim_reference(saved.assignment)
-            same_instance = (lifecycle.deployment.instance == instance
-                and lifecycle.deployment.deployment == self.hana_setup.get("deployment")
-                and any(work.execution == claim.claim_id and work.active for work in lifecycle.claims))
-        else:
-            same_instance = False
-        if not same_instance:
-            return {}
-        fields: RunningMachineFields = {"machine_name": size}
-        if EC2_INSTANCE_TYPE.fullmatch(size):
-            fields.update(self.hana_kind_fields(size))
-        return fields
-
     def gate_box(self, folder: Path, directory: Path, *, expected_instance: str = "") -> RunningMachineFields:
         try:
             outcome_path = folder / "outcome.json"
@@ -1375,6 +1332,7 @@ def target_notes(route: target_config.StepRoute, routes: target_availability.Mac
                 " — " + state.reason if state.reason else ""))
             if parts and parts[-1]["kind"] == "text":
                 parts[-1]["text"] = parts[-1]["text"].rstrip(".")
+            parts.extend(staff_names.text_parts(" | " + hold_words.words_line(state.words)))
             notes["because_parts"] = parts
     return notes
 
@@ -2220,7 +2178,7 @@ class MemoryPage(TypedDict):
     mac_idle_alert: str
     targets: list[target_availability.TargetRow]
     cloud_slots_used: int
-    cloud_slots: int | None
+    cloud_slots: int
     tokens: TokenPool | TokenPoolUnavailable
     # Empty when the Tokens column holds counts; otherwise why the counts are unknown.
     token_counts: str
@@ -2799,6 +2757,8 @@ def machine_wait_reasons(waiter: admission_records.WaitingStep, notes: TargetNot
     """Use the reason for each target in the waiting step's route."""
     admission_reason = ("" if isinstance(waiter.reason, admission_records.MachineChoiceWait)
                         else wait_why(waiter.reason))
+    if isinstance(waiter.reason, admission_records.HomeHeld):
+        admission_reason = home_hold_reason(waiter.reason)
     names = notes["targets"]
     result: dict[str, str] = {}
     for machine in names:
@@ -2823,6 +2783,10 @@ def machine_wait_reasons(waiter: admission_records.WaitingStep, notes: TargetNot
     return result
 
 
+def home_hold_reason(wait: admission_records.HomeHeld) -> str:
+    return admission_records.held_text(wait) + " | " + hold_words.words_line(wait.words)
+
+
 def waiting_candidate_reasons(step: admission_records.WaitingStep) -> str:
     """Pair each candidate with the reason from the completed queue pass."""
     reasons: dict[str, str] = {}
@@ -2834,8 +2798,9 @@ def waiting_candidate_reasons(step: admission_records.WaitingStep) -> str:
         destination = candidate.destination
         if isinstance(state, placement.FixedExclusion) or (aws and destination.provider == "scaler"):
             continue
-        if destination.provider == "local" and isinstance(local_cause, (admission_records.HomeHeld,
-                                                                       admission_records.BuildSpaceHold)):
+        if destination.provider == "local" and isinstance(local_cause, admission_records.HomeHeld):
+            reason = home_hold_reason(local_cause)
+        elif destination.provider == "local" and isinstance(local_cause, admission_records.BuildSpaceHold):
             reason = reason_phrase(local_cause, ())
         elif isinstance(state, placement.AllowedHost):
             reason = wait_why(local_cause) if destination.provider == "local" else "eligible"
@@ -5117,9 +5082,6 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                 remote_row["assignment_target"] = step.assignment_target or step.assignment_host
                 if remote_row["machine"] == "hana-gpu" or remote_row["assignment_target"] == "hana-gpu":
                     remote_row = {**remote_row, **aws_prices.gpu(step, zone)}
-                elif (remote_row["machine"] in HANA_CPU_MACHINES
-                      or remote_row["assignment_target"] in HANA_CPU_MACHINES):
-                    remote_row = {**remote_row, **aws_prices.hana_cpu(step)}
             if reference := gate_kill_reference(step) or remote_verify_kill_reference(step):
                 remote_row["kill_ref"] = reference
             if (remote_row.get("guest_run") or remote_row.get("guest_unconfirmed")
@@ -5230,7 +5192,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
         if floor_wait and isinstance(cause, admission_records.NeedsMemory):
             reason = admission_client.memory_safety_floor_text(cause.reserve)
         elif isinstance(cause, admission_records.HomeHeld):
-            reason = reason_phrase(waiter.reason, numbered_waiters)
+            reason = home_hold_reason(cause)
         elif targets:
             reason = f"waiting for {target_text}"
         elif isinstance(cause, admission_records.BehindHead):

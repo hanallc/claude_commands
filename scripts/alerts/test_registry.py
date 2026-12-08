@@ -9,6 +9,7 @@ from typing import cast, override
 from unittest.mock import patch
 
 from scripts.alerts import registry
+from scripts.aws_target.aws_target import CPU_GATE_IMAGE_ALERT
 from scripts.lint.memory_test_support import copy_config_file_fixture, write_config_fixture
 
 REPOSITORY = Path(__file__).resolve().parents[2]
@@ -37,6 +38,22 @@ class RegistryTests(unittest.TestCase):
                     with self.subTest(alert=alert.number, key=f"{part.file}.conf {part.key}"):
                         self.assertNotEqual(registry.setting_text(part, configs), "—")
 
+    def test_cpu_gate_image_alert_shows_live_intervals_and_has_a_switch(self) -> None:
+        _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "aws_target.conf",
+            "cpu_gate_image_check_interval_s=420\ncpu_gate_image_alert_repeat_s=1200\n")
+        aws = next(section for section in registry.SECTIONS if section.title == "AWS")
+        alert = next(alert for alert in aws.alerts if alert.number == CPU_GATE_IMAGE_ALERT)
+        configs = registry.Configs()
+        self.assertEqual(alert.name, "CPU gate images unavailable")
+        self.assertEqual(alert.starts, "A gate region has no current CPU gate image, or an AWS read fails")
+        self.assertEqual(alert.goes_to, "bob")
+        self.assertEqual(alert.clears, "All gate regions have current images")
+        self.assertIs(alert.switch, registry.Switch.ON)
+        self.assertEqual(registry.parts_source(alert.threshold), "aws_target.conf cpu_gate_image_check_interval_s")
+        self.assertEqual(registry.parts_source(alert.repeats), "aws_target.conf cpu_gate_image_alert_repeat_s")
+        self.assertEqual(registry.parts_text(alert.threshold, configs), "Check every 7 min")
+        self.assertEqual(registry.parts_text(alert.repeats, configs), "Every 20 min")
+
     def test_an_unreadable_key_or_file_shows_a_dash(self) -> None:
         configs = registry.Configs()
         self.assertEqual(registry.setting_text(registry.Setting("holds", "absent_key", registry.Unit.COUNT), configs), "—")
@@ -53,8 +70,7 @@ class RegistryTests(unittest.TestCase):
 
     def test_aws_launch_problem_shows_the_configured_receiver(self) -> None:
         aws = next(section for section in registry.SECTIONS if section.title == "AWS")
-        machine_watch, launch_problem = aws.alerts[-2:]
-        self.assertEqual((machine_watch.number, launch_problem.number), (66, 70))
+        launch_problem = next(alert for alert in aws.alerts if alert.number == 70)
         source = REPOSITORY / "config/launch_watch.conf"
         fixture = Path(os.environ["CONF_DIR"]) / source.name
         _ = write_config_fixture(fixture, source.read_text(encoding="utf-8"))

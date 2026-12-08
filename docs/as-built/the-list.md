@@ -25,6 +25,15 @@ The CLI checks that the encoded Studio form can hold the saved Description and a
 The update logs the producer's name or Morty's `--source`.
 Only nate can change a Description that he saved in Studio.
 Before the first save, Description shows the report words or the words that filed the item.
+The model can refuse each CLI List field once. The next save of that field can use revised text.
+The List keeps its character limits and fixed text checks.
+After model feedback, repeat `/new_item`, List `add`, or Change `add` with the same or revised words.
+For Change `add` with an explicit `--request-id`, keep that ID on the repeat.
+The model sees the first line as a title once. The saved item keeps nate's words.
+The shared Console text check allows one model refusal per draft. Use the feedback to edit the draft.
+The fixed text rules and length limits apply on each call. A successful save clears the refusal.
+Review answers use the saved item and exchange as the draft identity.
+Image captions, change text, nightly candidates, and For You decision text also use the shared check.
 The List commands save the unit name when `add` or `update` receives a known unit staff ID.
 The List keeps any other unit text as written.
 Studio and List show the staff name for a stored unit ID when the staff snapshot has that row.
@@ -63,8 +72,10 @@ Studio reuses each producer's availability check for `list.producer_availability
 A session change requires a new check.
 Ask checks live availability before it saves a new question.
 It uses the producer when available and the List keeper otherwise.
-Ask a follow-up uses the same route and names its recipient on the button.
-An open follow-up puts the item under Working.
+Ask a follow-up sends to the item owner. If the owner is unavailable, it sends to the List keeper.
+Mark read with words and Tell use the same recipient in the same box.
+A question stays Working while it waits for the reply.
+The saved recipient can answer from the List command.
 
 The producer starts work in Working.
 After testing, the producer sets Delivered and records one line on how to check the result.
@@ -148,9 +159,35 @@ An unparked item appears under **Answers** until the user selects **Mark read** 
 Reading a linked change answer keeps the item state and saves no next-step notice.
 When a save fails with a refusal, the linked item dialog refreshes in place and keeps the draft.
 After a title conflict, the next save uses the current title as its starting value.
+A title states the work to do. A Bug title states the fix.
+An Enhancement title states the new ability. Put results and details in the status.
+The List checks new and changed titles against `max_chars.title`. The default limit is 200 characters.
+New item checks the first line with words before it creates a Review record.
+A List item from Review uses at most 120 characters from that line.
+A Scheduled item uses the instruction as its title.
+
+| Type | Bad title | Good title |
+| --- | --- | --- |
+| Bug | Bug: more than one start route exists for a Codex worker | Bug: allow only one start route for a Codex worker |
+| Enhancement | Enhancement: the List shows only open items | Enhancement: add a filter for closed List items |
+
 A Question that waits for nate offers **Mark read** when either source has an unread answer.
 The List refuses **Mark read** if a new answer arrives after the form loads.
 A parked item with an unread change answer appears under **Needs me**.
+
+The command to answer or withdraw a staff question checks for a pending follow-up on the source and its linked List row.
+A saved reply clears only its own follow-up. The command checks both records for that reply.
+Studio saves its follow-ups and their replies on the List row.
+If a follow-up is pending, the command gives its words and who can answer it.
+Studio actions can still save while a follow-up is pending.
+A command close saves the name of the registered caller. Use `--source` to give a staff name or ID.
+A reopen clears the closing words, time, and caller.
+A closed question to nate reopens as **Answered** if it has a saved answer.
+Without a saved answer, it reopens as **New**.
+Ask a follow-up on a reopened New question moves it to Working.
+Filing the same closed source again keeps the item open.
+For both directions, Studio shows each question and answer once in the card or log.
+If an update removes the Ask button during a send, Studio shows an error and keeps the draft.
 
 `investigation.py file` files an Investigation on the List.
 The command prints the native ID for the answer command.

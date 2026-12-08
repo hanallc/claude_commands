@@ -57,6 +57,19 @@ class SessionStartPaneRecordTests(StaffTestCase):
         write.assert_not_called()
         self.assertIn("socket denied", output.getvalue())
 
+    def test_codex_start_without_session_id_reports_the_missing_evidence(self) -> None:
+        namespace = runpy.run_path(str(Path(__file__).with_name("session-start-pane-record.py")))
+        main = cast(Callable[[], None], namespace["main"])
+        environment = {"HERDR_ENV": "1", "HERDR_SESSION": "agents", "HERDR_PANE_ID": "w16:p3"}
+        payload = {"native_family": "codex", "source": "startup"}
+        with (mock.patch.dict(os.environ, environment, clear=True),
+              mock.patch("sys.stdin", io.StringIO(json.dumps(payload))),
+              mock.patch("sys.stdout", io.StringIO()) as stdout,
+              mock.patch("sys.stderr", io.StringIO()) as stderr):
+            main()
+        self.assertEqual(stdout.getvalue(), "")
+        self.assertEqual(stderr.getvalue(), "session launch observation: Codex SessionStart has no session ID\n")
+
     def test_nested_claude_cannot_write_the_outer_claudes_records(self) -> None:
         namespace = runpy.run_path(str(Path(__file__).with_name("session-start-pane-record.py")))
         main = cast(Callable[[], None], namespace["main"])

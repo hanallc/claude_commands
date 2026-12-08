@@ -24,6 +24,7 @@ from enum import Enum
 from functools import lru_cache
 from pathlib import Path
 from importlib import import_module
+from stat import S_ISDIR
 from typing import TYPE_CHECKING, cast
 
 if TYPE_CHECKING:
@@ -98,11 +99,18 @@ def recorded_run_owner(fields: Mapping[str, object],
     return run_owner(fields, record)
 
 
-def read_run_fields(folder: Path) -> dict[str, object]:
+def read_run_fields(folder: Path, *, strict: bool = False) -> dict[str, object]:
     """Read the exact run record. A missing record has no run state."""
+    path = folder / STATE_FILE
     try:
-        value = cast(object, json.loads((folder / STATE_FILE).read_text(encoding="utf-8")))
+        value = cast(object, json.loads(path.read_text(encoding="utf-8")))
     except FileNotFoundError:
+        if strict:
+            try:
+                _ = path.lstat()
+            except FileNotFoundError:
+                return {}
+            raise
         return {}
     if not isinstance(value, dict):
         raise ValueError(f"{folder}: invalid recorder state")
@@ -153,19 +161,47 @@ def environ(name: str) -> str:
     return os.environ.get(f"UNIT_{name}") or os.environ.get(f"PLAN_DELEGATE_{former}", "")
 
 
-def session_run_roots() -> tuple[Path, ...]:
+def directory_children(path: Path) -> tuple[Path, ...]:
+    """List child directories. Only a missing directory gives an empty list."""
+    try:
+        entries = sorted(path.iterdir())
+    except FileNotFoundError:
+        try:
+            _ = path.lstat()
+        except FileNotFoundError:
+            return ()
+        raise
+    return tuple(entry for entry in entries if S_ISDIR(entry.stat().st_mode))
+
+
+def session_run_roots(*, strict: bool = False) -> tuple[Path, ...]:
     """The run root of each session folder that has one, read at each call."""
     from scripts.lib import session_folder
 
+    if strict:
+        root = session_folder.configured_root()
+        roots: list[Path] = []
+        for folder in directory_children(root):
+            if folder.name.startswith("."):
+                continue
+            run = folder / session_folder.RUN
+            try:
+                mode = run.lstat().st_mode
+            except FileNotFoundError:
+                continue
+            if not S_ISDIR(mode) and not S_ISDIR(run.stat().st_mode):
+                raise NotADirectoryError(str(run))
+            roots.append(run)
+        return tuple(roots)
     root = session_folder.session_root()
     if root is None:
         return ()
     return tuple(sorted(path for path in root.glob(f"[!.]*/{session_folder.RUN}") if path.is_dir()))
 
 
-def run_roots(override: str | Path | None = None) -> tuple[Path, ...]:
+def run_roots(override: str | Path | None = None, *, strict: bool = False) -> tuple[Path, ...]:
     """The folders that hold run folders: session folders first, then the former roots."""
-    return (Path(override),) if override else (*session_run_roots(), RUN_ROOT, FORMER_RUN_ROOT)
+    return (Path(override),) if override else (*session_run_roots(strict=strict), RUN_ROOT, FORMER_RUN_ROOT)
 
 
 def new_run_root() -> Path:
@@ -322,10 +358,14 @@ def director(run: Path, *, dependencies: Callable[[Path], None] | None = None,
         return ""
 
 
-def run_folders(root_override: str | Path | None = None) -> list[Path]:
+def run_folders(root_override: str | Path | None = None, *, strict: bool = False) -> list[Path]:
     """List unique run folders in root and name order."""
     folders: dict[Path, Path] = {}
-    for root in run_roots(root_override):
+    for root in run_roots(root_override, strict=strict):
+        if strict:
+            for folder in directory_children(root):
+                _ = folders.setdefault(folder.resolve(strict=True), folder)
+            continue
         try:
             candidates = sorted(root.iterdir())
         except OSError:
