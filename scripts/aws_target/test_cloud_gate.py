@@ -1118,6 +1118,25 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.assertEqual(len(self.fake.launches), 1)
         self.assertEqual(cloud_gate.read(self.folder / 'launch.json')['gate_time_limit_s'], 800)
 
+    def test_admission_uses_the_slowest_recent_pass_for_each_module(self) -> None:
+        override_fixture_settings(self.root / 'test_times.conf', 'slowest.claude_commands.runs=5')
+        _ = index.update()
+        modules = [f'test_{number}.py' for number in range(3)]
+        samples = [(2, 0, 1000), (2, 0, 11), (2, 0, 16), (2, 0, 12), (2, 0, 13), (2, 0, 14),
+                   (4, 0, 1000), (2, 1, 1000)]
+        with closing(sqlite3.connect(index.index_path())) as connection, connection:
+            for number, (vcpus, status, seconds) in enumerate(samples):
+                run_id = f'run-{number}'
+                connection.execute('INSERT INTO gate_runs (id, vcpus, status, aborted, selection) VALUES (?, ?, ?, 0, ?)',
+                                   (run_id, vcpus, status, 'full')).close()
+                connection.executemany('''INSERT INTO gate_modules
+                    (run_id, started_at, suite, module, attempt, restart, wall_s, status) VALUES (?, ?, ?, ?, 1, ?, ?, 0)''',
+                    [(run_id, f'2026-01-0{number + 1}', 'fixture', module, '', seconds) for module in modules]).close()
+        selected = [f'scripts/fixture/{module}' for module in modules]
+        self.assertEqual(cloud_gate.slow_module_run_seconds(selected, 2), 24)
+        self.assertEqual(cloud_gate.slow_module_run_seconds(selected[:1], 2), 16)
+        self.assertEqual(cloud_gate.slow_module_run_seconds([*selected, 'scripts/fixture/test_missing.py'], 2), 0)
+
     def test_gate_without_a_history_limit_does_not_check_startup(self) -> None:
         self.request['expires'] = int(self.now + 20)
         cloud_gate.save(self.folder / 'request.json', self.request)
@@ -1502,6 +1521,9 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                 self.assertTrue(fake.terminated)
                 if arrival == 'box-time-limit':
                     stop.assert_called_once_with(limit_stops.ConfigLimit('gate', 'gate_time_limit_factor'), 2.0, 'gate commit')
+                elif box_stopped:
+                    stop.assert_called_once_with(cloud_gate.LIFETIME_LIMIT, cloud_gate.settings().whole('lifetime_minutes'),
+                                                 f'cloud gate attempt {arrival}: box stopped with a final result')
                 else:
                     stop.assert_not_called()
                 if arrival == 'boot-and-result':
@@ -6528,6 +6550,87 @@ print('200', end='')
         self.addCleanup(fixture.doCleanups)
         fixture.setUp()
         return fixture
+
+    def run_gate_with_slow_history(self, seconds: float, *, red_part: int = 0
+                                   ) -> tuple[cloud_gate.CloudCompleted, list[list[str]], str]:
+        values = cloud_gate.settings()
+        size = machines.listed('cpu', values)[0]
+        text_setting(self.root / 'cloud_gate.conf', 'machines', machine_entries((size,)))
+        region = values.words('regions')[0]
+        regional = {'region': region, 'template': 'fixture-template', 'version': '1', 'image': 'fixture-image',
+                    'security_group': 'fixture-group', 'subnets': [{'id': region + 'a', 'zone': region + 'a'}]}
+        deployment: dict[str, object] = {'deployment_id': 'fixture', 'bucket': 'fixture-bucket',
+                                         'revision': 'fixture-revision', 'regions': [regional]}
+        cloud_gate.save(self.state / 'gate-deployment.json', deployment)
+        for name in ('test_three.py', 'test_four.py'):
+            _ = (self.repo / 'scripts/fixture' / name).write_text('import unittest\n')
+        _ = commit_repository(self.repo, 'Add more fixture modules')
+        now = time.time()
+        book = ledger.CostLedger(self.state)
+        book.record_inventory(ledger.ResourceInventory(int(now), (), 'fixture', builder_removed=True))
+        boxes: list[list[str]] = []
+        times = {'fixture/test_one.py': 8, 'fixture/test_two.py': 6,
+                 'fixture/test_three.py': 4, 'fixture/test_four.py': 2}
+
+        def service(command: Sequence[str]) -> int:
+            folder = Path(command[command.index('--worker') + 1])
+            request = cloud_gate.read(folder / 'request.json')
+            modules = cast(list[str], request['modules'])
+            number = len(boxes) + 1
+            status = int(red_part == number)
+            run = gate.GateRun(tuple(gate.GateJobResult('fixture', Path(module).name, status, 1, '')
+                                     for module in modules), float(number), 1)
+            fake = FakeGateAws()
+            fake.launch_reply = {'Instances': [{'InstanceId': f'i-fixture-{number}'}]}
+            fake.result = {key: request[key] for key in ('attempt', 'commit', 'tree')}
+            fake.result.update(host='fixture-guest', verdict='pass' if run.passed else 'fail',
+                               gate=gate_box.encode_run(run), gate_s=run.seconds,
+                               record=gate_box.completion_record(run, folder.name, ledger.text(request, 'commit'),
+                                   ledger.text(request, 'tree'), 'fixture-guest', now + number, now + 2 * number, 'gate'))
+            sidecar = Path(command[command.index('--sidecar') + 1])
+            worker = cloud_gate.GateWorker(AwsCli('fixture-scaler', region, 1, execute=fake), book,
+                self.settings, sidecar, clock=lambda: now, pause=lambda _: None)
+            with mock.patch.object(worker, 'charges'):
+                outcome = worker.execute(folder, request, deployment)
+            cloud_gate.save(folder / 'outcome.json', outcome)
+            if fake.launches:
+                self.assertTrue(fake.terminated)
+                boxes.append([Path(module).name for module in modules])
+            else:
+                self.assertEqual(outcome['status'], cloud_gate.SPLIT_REQUIRED)
+            return 0
+
+        def slow_run_seconds(modules: Sequence[str], _vcpus: int) -> float:
+            return seconds if len(modules) == 4 else 550
+
+        with (mock.patch.object(gate, 'read_time_limit', return_value=gate_record.GateTimeLimit(1400, 2.0)),
+              mock.patch.object(cloud_gate, 'recorded_module_seconds', return_value=times),
+              mock.patch.object(cloud_gate, 'slow_module_run_seconds', side_effect=slow_run_seconds),
+              redirect_stdout(StringIO()) as output):
+            outcome = self._run_gate_for_resume(service)
+        self.assertIsInstance(outcome, cloud_gate.CloudCompleted)
+        assert isinstance(outcome, cloud_gate.CloudCompleted)
+        stored, = store.host_file(store.CLOUD_GATE_PLACE, now).read_text().splitlines()
+        record = ledger.mapping(cast(object, json.loads(stored)))
+        self.assertEqual(record['selection'], 'full')
+        self.assertEqual(record['status'], int(not outcome.run.passed))
+        self.assertEqual(len(ledger.rows(record, 'modules')), 4)
+        return outcome, boxes, output.getvalue()
+
+    def test_slow_box_estimate_that_fits_uses_one_box(self) -> None:
+        outcome, boxes, _ = self.run_gate_with_slow_history(1000)
+        self.assertTrue(outcome.run.passed)
+        self.assertEqual(boxes, [['test_four.py', 'test_one.py', 'test_three.py', 'test_two.py']])
+
+    def test_slow_box_estimate_splits_every_module_and_keeps_a_red_part(self) -> None:
+        outcome, boxes, output = self.run_gate_with_slow_history(1200, red_part=1)
+        self.assertEqual(boxes, [['test_four.py', 'test_one.py'], ['test_three.py', 'test_two.py']])
+        self.assertCountEqual([job.module for job in outcome.run.jobs], [name for part in boxes for name in part])
+        self.assertFalse(outcome.run.passed)
+        self.assertIn('AWS gate part 1 ran on i-fixture-1', output)
+        self.assertIn('in 1.00 s. The result is red.', output)
+        self.assertIn('AWS gate part 2 ran on i-fixture-2', output)
+        self.assertIn('in 2.00 s. The result is green.', output)
 
     def run_spot_route(self, interruptions: int, *, box_failures: int = 0, log_error: str = '',
                        status: int = 0, one_choice: bool = False, limit_after_first: bool = False,

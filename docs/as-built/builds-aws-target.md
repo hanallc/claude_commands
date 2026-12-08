@@ -542,6 +542,7 @@ A confirmed Spot interruption before a final result starts another cloud attempt
 A lost box or a result with the wrong attempt, commit, or tree uses the same retry budget.
 A result transfer fault or a deadline without a complete result uses the same retry budget.
 After the guest test deadline, the controller allows `result_margin_s` for the final log and result.
+The guest logs whether the request lifetime or the history limit stopped its tests.
 At box expiry, the controller checks once for a final result before it records machine loss.
 A post-launch progress write fault uses the same retry budget.
 `spot_interruption_retries=2` permits two retries, which can reach another zone and then another region.
@@ -1234,13 +1235,22 @@ The worker checks request expiry before and after each test history read.
 It checks expiry before it reads startup history.
 If an append interrupts the read after the journal bytes match, startup timing keeps the last validated snapshot.
 Startup timing skips damaged rows. Spending checks still require valid rows.
-Before each launch send, it reserves the expected test time, measured startup time, AWS call timeout, and `result_margin_s`.
-The expected test time is the history stop limit divided by `gate_time_limit_factor`.
+Before each launch send, it reserves test time, measured startup time, the AWS call timeout, and `result_margin_s`.
+For each module, admission uses its slowest recent pass at the candidate vCPU count.
+The estimate uses the larger of the longest module time and the sum of module times divided by the vCPU count.
+If a module has no measured pass, admission uses the history stop limit divided by `gate_time_limit_factor`, when available.
 The worker omits startup time when startup history is missing.
-It skips the reserve check when test history has no limit.
+It skips the reserve check when neither estimate is available.
 A variant that passes the median check can still need more time than the request has left.
 The worker skips that variant and checks the next one.
-If the request expires or no variant fits the time left, it returns `The gate request expired before launch`.
+If no variant fits the estimate, the caller can split an initial request with at least two modules.
+The caller saves two module lists and uses past module times to balance them.
+It runs each part on a separate box in order under the same assignment.
+Each part has its own request lifetime and checks its own launch budget.
+The caller joins both results and reports each box and test time.
+One red part makes the joined result red.
+The joined record keeps all module times and omits the vCPU count for single-box timing.
+If a request cannot start or split within the time budget, the worker returns `The gate request expired before launch`.
 If an earlier send is uncertain, it keeps the booking for reconciliation.
 The worker chooses the cheapest live Spot offer that fits the lane cap and has quota room.
 List order breaks an exact price tie.
