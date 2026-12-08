@@ -17,17 +17,19 @@ from contextlib import ExitStack, closing
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from enum import Enum
+from importlib import import_module
 from pathlib import Path
-from typing import Literal, NotRequired, TypedDict, cast, final
+from typing import Literal, NotRequired, Protocol, TypedDict, cast, final
 from uuid import UUID
 
 from scripts.accounts import refusals
+from scripts.herdr.herdr_types import HerdrFailure
 from scripts.herdr.herdr import is_claude_process, is_codex_process, proc_root
 from scripts.lib import agent_program, conf, process_start
 from scripts.lib.mac_process_executable import MacProcessExecutable
 from scripts.lib.process_stop import ProcessLifetime, pin_process, supported
 from scripts.whoami import usage_store
-from scripts.whoami.agent_accounts import ClaudeConfigHome, ClaudeConfigLayout
+from scripts.whoami.agent_accounts import AccountIdentity, ClaudeConfigHome, ClaudeConfigLayout
 
 
 CLEANUP_HOME_ENV = "CODEX_HARD_STOP_HOME"
@@ -472,6 +474,89 @@ AccountCleanupStep = Callable[[tuple[AccountStopProcess, ...]], None]
 AccountSignalStep = Callable[[tuple[ProcessLifetime, ...]], None]
 
 
+class AccountStopPolicy(Protocol):
+    def account_identity(self, home: Path | ClaudeConfigHome) -> AccountIdentity: ...
+
+    def account_quota_available(self, family: AgentKind, label: str, home: Path, now: datetime) -> bool: ...
+
+
+def _owner_stop_signal(home: Path | ClaudeConfigHome, agent: AgentKind,
+                       processes: tuple[AccountStopProcess, ...], kill: Callable[[AccountStopProcess], None], *,
+                       verify: Callable[[AccountStopProcess], None] | None = None,
+                       ) -> Callable[[AccountStopProcess], None]:
+    """Check the current owner and move claim before a quota signal."""
+    from scripts.accounts import moves
+    from scripts.agents import remote
+    from scripts.herdr import herdr
+    from scripts.production import staff
+    from scripts.whoami import agent_accounts
+
+    try:
+        record = staff.local_snapshot()
+    except staff.StaffUnreadable:
+        return kill
+    owners: dict[str, staff.StaffOwner | staff.OwnerFenced | staff.OwnerStopped] = {}
+    for row in record.rows:
+        owner = staff.resolve_owner(record, row.id)
+        if isinstance(owner, (staff.StaffOwner, staff.OwnerFenced, staff.OwnerStopped)):
+            recorded = owner if isinstance(owner, staff.StaffOwner) else owner.owner
+            if recorded.family == agent and row.kind in ("producer", "unit", "showrunner", "worker"):
+                owners[row.current_session] = owner
+    if not owners:
+        return kill
+
+    targets: dict[ProcessLifetime, staff.StaffOwner | staff.OwnerFenced | staff.OwnerStopped] = {}
+    for leader in dict.fromkeys(process.leader for process in processes):
+        try:
+            if agent == "codex" and isinstance(home, Path) and sys.platform != "darwin":
+                evidence = leader_session(home, leader)
+                identity = evidence.session if isinstance(evidence, RecordedCodexSession) else ""
+            elif agent == "codex":
+                identity = herdr.native_process(leader.pid, "codex").current_identity
+            else:
+                identity = staff.runtime_id(leader.pid)
+        except (OSError, ValueError, staff.StaffRefused, HerdrFailure):
+            continue
+        if identity in owners:
+            targets[leader] = owners[identity]
+
+    policy = cast(AccountStopPolicy, cast(object, import_module("scripts.accounts.accounts")))
+
+    def guarded(process: AccountStopProcess) -> None:
+        owner = targets.get(process.leader)
+        if owner is None:
+            kill(process)
+            return
+        if not isinstance(owner, staff.StaffOwner) or staff.worktree_host(owner.host) != staff.worktree_host(remote.local_machine()):
+            raise PermissionError("the current owner is unavailable on this host")
+        try:
+            with staff.slot_operation(owner.staff_id, owner.row.name), moves.claim_lock():
+                staff.require_current_owner(owner)
+                if isinstance(moves.read_member_move_claims(owner.staff_id).admitted, moves.MemberMoveClaim):
+                    raise PermissionError("an account move owns the session")
+                if agent == "codex" and isinstance(home, Path):
+                    label = agent_accounts.codex_home_role_label(home)
+                    credits = agent_accounts.codex_credits_setting(label)
+                    directory = home
+                else:
+                    identity = policy.account_identity(home)
+                    if not isinstance(identity, agent_accounts.NumberedAccount):
+                        raise PermissionError("the current owner's account is unavailable")
+                    label, directory = identity.label, identity.home
+                    credits = agent_accounts.claude_credits_setting(label)
+                if not isinstance(credits, agent_accounts.CreditsOff):
+                    raise PermissionError("the account can spend credits")
+                if policy.account_quota_available(agent, label, directory, datetime.now(timezone.utc)):
+                    raise PermissionError("the account has capacity")
+                if verify is not None:
+                    verify(process)
+                kill(process)
+        except (ValueError, staff.StaffRefused) as error:
+            raise PermissionError(str(error)) from error
+
+    return guarded
+
+
 @dataclass(frozen=True)
 class AccountProcessScan:
     matches: tuple[AccountStopProcess, ...]
@@ -655,6 +740,15 @@ def stop_live(home: Path | ClaudeConfigHome, *,
                 pinned[member] = pins.enter_context(pin_process(process))
             except OSError as error:
                 unverified.append(ProcessStopFailure(process.pid, str(error)))
+        def verify_match(member: AccountStopProcess) -> None:
+            if _stop_process(root, member.member.lifetime.pid, account, agent) != member:
+                raise PermissionError("the process no longer matches the account and agent")
+
+        def signal_match(member: AccountStopProcess) -> None:
+            signal.pidfd_send_signal(pinned[member], signal.SIGKILL)
+
+        signal_process = (_owner_stop_signal(home, agent, tuple(pinned), signal_match, verify=verify_match)
+                          if not isinstance(before_signal, StopWithoutCleanup) else signal_match)
         if agent == "codex" and pinned and not isinstance(before_signal, StopWithoutCleanup):
             before_signal(tuple(pinned))
             if _account_directory(home) != account:
@@ -678,7 +772,7 @@ def stop_live(home: Path | ClaudeConfigHome, *,
         if agent == "claude" and _account_directory(home) != account:
             raise PermissionError("the account home changed during the process check")
 
-        report = _signal_matches(tuple(checked), lambda member: signal.pidfd_send_signal(checked[member], signal.SIGKILL),
+        report = _signal_matches(tuple(checked), signal_process,
                                  before_signal if agent == "claude" else StopWithoutCleanup.REQUESTED, after_signals)
 
         killed = set(report.killed)
@@ -1051,7 +1145,9 @@ def _stop_mac(home: Path | ClaudeConfigHome, agent: AgentKind,
                 authorization.verify_before_signal()
             reader.kill(target)
 
-        report = _signal_matches(tuple(checked), signal_match, before_signal, after_signals)
+        signal_process = (_owner_stop_signal(home, agent, tuple(checked), signal_match)
+                          if isinstance(authorization, MacStopAuthorization) else signal_match)
+        report = _signal_matches(tuple(checked), signal_process, before_signal, after_signals)
         pending = set(report.killed)
         deadline = time.monotonic() + grace
         exit_failure = "exit not confirmed after SIGKILL"

@@ -17,13 +17,13 @@ from copy import deepcopy
 from collections.abc import Callable
 from dataclasses import dataclass
 from contextvars import ContextVar
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from importlib import import_module
 from functools import cache, partial
 from pathlib import Path
 from typing import NotRequired, TypedDict, Protocol, cast
 
-from scripts.accounts import outage_alerts, role_map
+from scripts.accounts import moves, outage_alerts, role_map
 from scripts.herdr import herdr_types
 from scripts.production import session_staff, showrunners, staff
 from scripts.production.development_roles import is_test_role
@@ -34,6 +34,7 @@ from scripts.lib import process_supervisor
 SCRIPTS = Path(__file__).resolve().parents[1]
 RECOVERY_REASON = "unit watchdog recovery"
 RECOVERY_TIMEOUT = "detached restart did not finish within its time limit"
+MOVE_PENDING = "account move pending"
 
 from scripts.agents.remote import local_machine
 
@@ -243,7 +244,13 @@ def _sources(report_failure: Callable[[str], None] = lambda _message: None) -> d
             report_failure(f"watchdog: {production}/{member.name} session {member.current_session}: {error}")
             continue
         if entry is None or entry.get("ended", False):
-            sources[(production, member.name)] = NoRecovery(member.current_session)
+            claim = moves.read_member_move_claims(member.id).admitted if generation else moves.NoAdmittedMemberMove.NONE
+            if not isinstance(claim, moves.MemberMoveClaim):
+                sources[(production, member.name)] = NoRecovery(member.current_session)
+                continue
+            session = RecoverableUnit(session_id=member.current_session, name=member.name,
+                cwd=str(member.worktree.path), unit=member.name, production=production)
+            sources[(production, member.name)] = RecoverySource(session, claim.request.account, member.id, generation, family)
             continue
         if family == "claude" and not label:
             try:
@@ -262,6 +269,11 @@ class ResumeUnit(Protocol):
     def __call__(self, session: str, *, why: str, to: str | None) -> stop_results.ResumeResult: ...
 
 
+class ResumeAdmittedMove(Protocol):
+    def __call__(self, sessions: list[str], target: str, *, why: str, request: moves.PendingMoveRequest,
+                 intent: moves.ExplicitMoveTarget, operation: str) -> list[stop_results.MoveResult]: ...
+
+
 def _restart(label: str, identity: str, source: str, generation: int = 0) -> str:
     """Resolve the current session before the recovery starts."""
     try:
@@ -277,17 +289,18 @@ def _restart(label: str, identity: str, source: str, generation: int = 0) -> str
             if current is None:
                 return "staff member no longer exists"
             member = current
-            identity = member.current_session
             test_role = is_test_role(member.name)
             ownership = staff.resolve_owner(record, member.id) if test_role else staff.LegacyOwner(member)
             if isinstance(ownership, (staff.OwnerFenced, staff.OwnerStopped, staff.OwnerUnproved)):
                 return ownership.reason
             if isinstance(ownership, staff.StaffOwner):
-                if ownership.generation != generation or staff.worktree_host(ownership.host) != staff.worktree_host(local_machine()):
+                if (ownership.generation != generation or identity not in (member.id, member.current_session)
+                        or staff.worktree_host(ownership.host) != staff.worktree_host(local_machine())):
                     return f"{member.id}: recovery owner changed"
                 staff.require_current_owner(ownership)
             elif generation and test_role:
                 return f"{member.id}: recovery owner proof is unavailable"
+            identity = member.current_session
             parent = record.parent_of(member)
             if member.kind == "unit" and parent is not None:
                 match live_units.listing_in(parent.name, _fresh_units()).checked_unit(member.name):
@@ -310,8 +323,41 @@ def _restart(label: str, identity: str, source: str, generation: int = 0) -> str
                     return live.reason
                 if isinstance(live, sessions.LiveSessionProcess):
                     return ""
-            resume = cast(ResumeUnit, import_module("scripts.agents.stop_resume").resume)
-            result = resume(identity, why=RECOVERY_REASON, to=None if codex else label)
+            native = import_module("scripts.agents.stop_resume")
+            claim = moves.read_member_move_claims(member.id).admitted if test_role else moves.NoAdmittedMemberMove.NONE
+            if isinstance(claim, moves.MemberMoveClaim):
+                if claim.request.driver != moves.NativeGroupMove(member.id, identity):
+                    return MOVE_PENDING
+                request = moves.read_pending_move_request(identity)
+                if not isinstance(request, moves.PendingMoveRequest) or request.request.request_id != claim.request.operation:
+                    return MOVE_PENDING
+                resume_move = cast(ResumeAdmittedMove, native.move_sessions)
+                moved, = resume_move([identity], claim.request.account, why=RECOVERY_REASON, request=request,
+                                     intent=moves.ExplicitMoveTarget.GROUP_ACCOUNT, operation=claim.request.operation)
+                if isinstance(moved, stop_results.ClaudeUp):
+                    return ""
+                if isinstance(moved, (stop_results.ResumeFailed, stop_results.ResumePending, stop_results.StopFailed)):
+                    return f"{MOVE_PENDING}: {moved.reason}"
+                return MOVE_PENDING
+            if isinstance(ownership, staff.StaffOwner) and isinstance(member.home, staff.SessionHome):
+                from scripts.accounts import accounts
+
+                now = datetime.now(timezone.utc)
+                family = ownership.family
+                if exhausted := accounts.quota_stop_account(family, member.home.path, now):
+                    choice = accounts.quota_recovery_target(member, record, family, exhausted, now)
+                    if not isinstance(choice, accounts.PickedAccount):
+                        return f"{MOVE_PENDING}: {exhausted} has no eligible {family} recovery account"
+                    scope = moves.ProfileMoveScope(member.kind, member.id)
+                    target = moves.ProfileMoveTarget(account=choice.label)
+                    request_id = uuid.uuid4().hex
+                    preview = accounts.preview_move(scope, target, request_id)
+                    if not preview["eligible"]:
+                        return f"{MOVE_PENDING}: {preview['reason']}"
+                    submission = accounts.apply_move(preview["preview_id"], request_id, scope=scope, target=target)
+                    return f"{MOVE_PENDING}: {submission.report['reason']}" if submission.exit_code else ""
+            resume = cast(ResumeUnit, native.resume)
+            result = resume(identity, why=RECOVERY_REASON, to=None if codex or test_role and generation else label)
         if isinstance(result, stop_results.ClaudeUp):
             return ""
         return (result.reason
@@ -357,7 +403,7 @@ def _start_recovery(source: RecoverySource, job: RecoveryJob, timeout: float) ->
     mac_recovery = bool(source.generation) and sys.platform == "darwin"
     mode = "--recover-mac" if mac_recovery else "--recover"
     child_command = [str(SCRIPTS / "lib/py"), "-m", "scripts.accounts.unit_watchdog", mode,
-        source.label, source.identity, job["result"], source.identity]
+        source.label, source.session["session_id"] if source.generation else source.identity, job["result"], source.identity]
     if source.generation:
         child_command.append(str(source.generation))
     try:
@@ -607,7 +653,8 @@ def _run(now: datetime, *, dry_run: bool, exited: ExitRecovery | None = None) ->
                             failure = outcome.failure
                             restored = live_account()
                             notice = outage.get("restart_notice")
-                            if not restored and notice is not None and not notice.get("delivered"):
+                            if (not restored and not failure.startswith(MOVE_PENDING)
+                                    and notice is not None and not notice.get("delivered")):
                                 send = cast(Callable[[str, RestartFailureNotice], bool],
                                             import_module("scripts.agents.stop_resume").send_restart_failure)
                                 if send(key, notice):

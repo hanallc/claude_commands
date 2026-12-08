@@ -31,7 +31,7 @@ GIT: str = shutil.which("git") or "git"
 
 from scripts.lib.fixture_test_support import set_up_fixture
 from scripts.lint.memory_test_support import copy_config_file_fixture, write_config_fixture
-from scripts.accounts import accounts, next_moves, outage_alerts, refusal_watch, role_map, unit_watchdog
+from scripts.accounts import accounts, moves, next_moves, outage_alerts, refusal_watch, role_map, unit_watchdog
 from scripts.accounts import test_refusal_watch as fixtures
 from scripts.production import fake_unit_host, showrunners, staff
 from scripts.message import sessions as reader_sessions
@@ -53,10 +53,11 @@ from scripts.herdr.test_herdr import ClaudeForegroundSocket
 from scripts.herdr.test_worker_panes import PaneWorld
 from scripts.message import codex_daemon, roster, send
 from scripts.message import session_records, sessions
-from scripts.production import session_staff, stall_watch, unit_lookup
+from scripts.production import codex_hard_stop, session_staff, stall_watch, unit_lookup
 from scripts.whoami import quota_alert
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib import limit_stops, process_supervisor, script_prompts
+from scripts.lib.process_stop import ProcessLifetime
 from scripts.maintenance.settings import settings
 from scripts.whoami import agent_accounts
 NOW = fixtures.NOW
@@ -143,9 +144,70 @@ class QualifiedRecoveryTests(StaffTestCase):
                     self.assertEqual(reason, expected)
                     if native == "stopped":
                         resume.assert_called_once_with(director.current_session, why=unit_watchdog.RECOVERY_REASON,
-                                                       to=None if family == "codex" else "fixture")
+                                                       to=None)
                     else:
                         resume.assert_not_called()
+
+    def test_watchdog_resumes_only_the_admitted_account_move(self) -> None:
+        prefix = f"i1716-{uuid4().hex[:8]}-1"
+        parent = fixture_member("showrunner", name=f"{prefix}-showrunner")
+        director = fixture_member("unit", name=f"{prefix}-director", parent=parent.id)
+        _ = staff.publish_owner(director, director.current_session, "claude", "natedev", started_at=NOW)
+        owner = staff.resolve_owner(staff.snapshot(), director.id)
+        assert isinstance(owner, staff.StaffOwner)
+        observations = session_staff.LabeledProductions({}, members={parent.name: (director.name,)},
+                                                        staff_owners={parent.name: {director.name: owner}})
+        request = moves.MemberMoveRequest("fixture-move", "fixture-revision", "claude2",
+                                          moves.NativeGroupMove(director.id, director.current_session))
+        claims = moves.MemberMoveClaims(admitted=moves.MemberMoveClaim(request, 1, "claude1"))
+        latest = moves.PendingMoveRequest(moves.MoveMember(director.current_session, director.name),
+                                          moves.LatestMoveRequest("fixture-move", "claude2"))
+        with (patch.object(unit_watchdog, "local_machine", return_value="natedev"),
+              patch.object(remote, "local_machine", return_value="natedev"),
+              patch.object(unit_lookup, "every_labeled_session", return_value=observations),
+              patch.object(sessions, "session_liveness", return_value=sessions.SessionNotLive()),
+              patch.object(moves, "read_member_move_claims", return_value=claims),
+              patch.object(moves, "read_pending_move_request", side_effect=[moves.NoLatestMoveRequest(), latest]),
+              patch.object(stop_resume, "resume") as resume,
+              patch.object(stop_resume, "move_sessions", return_value=[
+                  stop_results.ClaudeUp(director.current_session, "w1:p1", "claude2")]) as move):
+            restart = unit_watchdog._restart  # pyright: ignore[reportPrivateUsage]
+            self.assertEqual(restart("claude3", director.current_session, director.id, owner.generation),
+                             "account move pending")
+            move.assert_not_called()
+            self.assertEqual(restart("claude3", director.current_session, director.id, owner.generation), "")
+            move.assert_called_once_with([director.current_session], "claude2", why=unit_watchdog.RECOVERY_REASON,
+                                         request=latest, intent=moves.ExplicitMoveTarget.GROUP_ACCOUNT,
+                                         operation="fixture-move")
+            resume.assert_not_called()
+
+    def test_quota_signal_rechecks_the_move_claim_and_account_capacity(self) -> None:
+        prefix = f"i1716-{uuid4().hex[:8]}-1"
+        parent = fixture_member("showrunner", name=f"{prefix}-showrunner")
+        director = fixture_member("unit", name=f"{prefix}-director", parent=parent.id)
+        _ = staff.publish_owner(director, director.current_session, "codex", "natedev", started_at=NOW)
+        lifetime = ProcessLifetime(12345, "fixture-start")
+        process = codex_hard_stop.AccountStopProcess(
+            codex_hard_stop.AccountProcess(lifetime, "/bin/codex", ("codex", "resume")), lifetime)
+        request = moves.MemberMoveRequest("fixture", "revision", "codex2")
+        claimed = moves.MemberMoveClaims(admitted=moves.MemberMoveClaim(request, 1, "codex1"))
+        send_signal = Mock()
+        with (patch.object(remote, "local_machine", return_value="natedev"),
+              patch.object(codex_hard_stop, "leader_session",
+                           return_value=codex_hard_stop.RecordedCodexSession(director.current_session)),
+              patch.object(moves, "read_member_move_claims", side_effect=[claimed, moves.MemberMoveClaims(), moves.MemberMoveClaims()]),
+              patch.object(agent_accounts, "codex_home_role_label", return_value="codex1"),
+              patch.object(agent_accounts, "codex_credits_setting", return_value=agent_accounts.CreditsOff()),
+              patch.object(accounts, "account_quota_available", side_effect=[True, False])):
+            guard = codex_hard_stop._owner_stop_signal(  # pyright: ignore[reportPrivateUsage]
+                self.root / ".codex1", "codex", (process,), send_signal)
+            with self.assertRaisesRegex(PermissionError, "account move owns"):
+                guard(process)
+            with self.assertRaisesRegex(PermissionError, "account has capacity"):
+                guard(process)
+            send_signal.assert_not_called()
+            guard(process)
+            send_signal.assert_called_once_with(process)
 
     def test_mac_recovery_timeout_publishes_the_failure_for_the_next_pass(self) -> None:
         result_path = self.root / "mac-result.json"

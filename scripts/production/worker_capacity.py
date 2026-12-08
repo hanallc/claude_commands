@@ -26,6 +26,7 @@ import time
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from contextlib import ExitStack, suppress
 from dataclasses import dataclass, replace
+from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
 from subprocess import run as run_message_command
@@ -33,12 +34,15 @@ from threading import Event, Lock
 from typing import Literal, cast
 
 from scripts.agents import detached_runs, restart
+from scripts.accounts import moves
+from scripts.agents import remote
 from scripts.alerts import switch
 from scripts.direct import progress_history, recorder_state
 from scripts.herdr import herdr, herdr_types, turn_end, worker_panes
 from scripts.lib import atomic_file, conf, file_lock
 from scripts.message import send_result, session_send
 from scripts.production import broadcast, codex_hard_stop, session_staff, showrunners, staff, worker
+from scripts.production.development_roles import is_test_role
 from scripts.whoami import quota_state
 
 SENDER = "worker-capacity"
@@ -162,6 +166,7 @@ class StopSkipped(Enum):
     NO_OPEN_WORK = "the worker is closed and has no open pass"
     WORKER_MOVED = "the worker's account or session changed"
     PASS_CHANGED = "the worker's open pass changed"
+    CAPACITY_AVAILABLE = "the worker has account capacity"
 
 
 def _observe(parent: staff.StaffRow, row: staff.StaffRow, record: staff.StaffSnapshot) -> worker_panes.WorkerPane:
@@ -198,6 +203,15 @@ def stop_worker(parent: staff.StaffRow, row: staff.StaffRow, client: herdr.Herdr
         if isinstance(hold, worker_panes.Kept):
             return WorkerNotStopped(row.name, hold.blocker)
         record = staff.local_snapshot()
+        continuing = isinstance(sweep, StopSweep) and is_test_role(row.name)
+        owner = staff.resolve_owner(record, row.id) if continuing else None
+        if continuing:
+            if (not isinstance(owner, staff.StaffOwner) or owner.native_session != row.current_session
+                    or owner.family != "codex" or staff.worktree_host(owner.host) != staff.worktree_host(remote.local_machine())):
+                return StopSkipped.WORKER_MOVED
+            staff.require_current_owner(owner)
+            if isinstance(moves.read_member_move_claims(row.id).admitted, moves.MemberMoveClaim):
+                return StopSkipped.WORKER_MOVED
         cancel_pass = True
         killed = False
         scope = sweep.scope if isinstance(sweep, StopSweep) else StopAllWorkers.IN_NO_WORKER_MODE
@@ -259,6 +273,16 @@ def stop_worker(parent: staff.StaffRow, row: staff.StaffRow, client: herdr.Herdr
                 break
             if isinstance(sweep, StopSweep) and not sweep.active():
                 return StopSkipped.MODE_ENDED
+            if continuing:
+                from scripts.accounts import accounts
+
+                current = staff.resolve_owner(staff.local_snapshot(), row.id)
+                if current != owner or isinstance(moves.read_member_move_claims(row.id).admitted, moves.MemberMoveClaim):
+                    return StopSkipped.WORKER_MOVED
+                if (isinstance(backend := record.backends.get(row.id), staff.CodexBackend)
+                        and accounts.account_quota_available("codex", accounts.codex_home_label(backend.codex_home),
+                                                             backend.codex_home, datetime.now(timezone.utc))):
+                    return StopSkipped.CAPACITY_AVAILABLE
             process = "stopped"
             _ = restart.stop_row(state.row, client, deadline=time.monotonic() + _stop_seconds())
             state = _observe(parent, row, staff.local_snapshot())
@@ -266,6 +290,8 @@ def stop_worker(parent: staff.StaffRow, row: staff.StaffRow, client: herdr.Herdr
             return WorkerNotStopped(row.name, state.reason)
         if isinstance(state, worker_panes.OpenWorker):
             return WorkerNotStopped(row.name, "the stop did not prove that the worker stopped")
+        if continuing:
+            return WorkerStopped(row.name, process, 0, pane=PaneOpen("kept", "unfinished work stays available for an account move"))
         canceled: int | PassesNotCanceled
         detached_directories = [run / detached_runs.DETACHED_RUNS_DIR]
         try:
@@ -416,6 +442,28 @@ def _stop_observed(parent: staff.StaffRow, state: worker_panes.WorkerPane,
                 return StopSkipped.NO_OPEN_WORK
         if not sweep.active():
             return StopSkipped.MODE_ENDED
+        if isinstance(sweep.scope, StopAllWorkers) and is_test_role(state.row.name):
+            from scripts.accounts import accounts
+            from scripts.agents import stop_results
+
+            row = state.row
+            record = staff.local_snapshot()
+            owner = staff.resolve_owner(record, row.id)
+            if (isinstance(owner, staff.StaffOwner) and owner.native_session == row.current_session
+                    and owner.family == "codex" and staff.worktree_host(owner.host) == staff.worktree_host(remote.local_machine())
+                    and isinstance(backend := record.backends.get(row.id), staff.CodexBackend)):
+                staff.require_current_owner(owner)
+                now = datetime.now(timezone.utc)
+                source = accounts.codex_home_label(backend.codex_home)
+                claim = moves.read_member_move_claims(row.id).admitted
+                if isinstance(claim, moves.MemberMoveClaim):
+                    return StopSkipped.WORKER_MOVED
+                if accounts.account_quota_available("codex", source, backend.codex_home, now):
+                    return StopSkipped.CAPACITY_AVAILABLE
+                if isinstance(target := accounts.quota_recovery_target(row, record, "codex", source, now), accounts.PickedAccount):
+                    outcome = accounts.move_profile_account(row, record, target.label, "", source)
+                    if isinstance(outcome, (stop_results.ClaudeUp, accounts.SessionIdlePaneClosed)):
+                        return StopSkipped.CAPACITY_AVAILABLE
         return stop_worker(parent, state.row, client, sweep=sweep)
     except (herdr_types.HerdrFailure, staff.StaffRefused, OSError, ValueError, recorder_state.OldRecorderState) as error:
         return WorkerNotStopped(state.row.name, " ".join(str(error).split()))

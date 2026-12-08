@@ -36,12 +36,12 @@ import tempfile
 import time
 import unittest
 import urllib.request
-from contextlib import contextmanager, redirect_stderr, redirect_stdout
+from contextlib import AbstractContextManager, contextmanager, redirect_stderr, redirect_stdout
 from dataclasses import FrozenInstanceError, replace
 from datetime import datetime, timedelta, timezone, tzinfo
 from collections.abc import Callable, Generator, Iterator
 from types import SimpleNamespace
-from typing import BinaryIO, Literal, Self, TextIO, TypedDict, cast, final, override
+from typing import BinaryIO, Literal, Protocol, Self, TextIO, TypedDict, cast, final, override
 from uuid import UUID
 from unittest.mock import ANY, AsyncMock, MagicMock, call, patch
 from zoneinfo import ZoneInfo
@@ -85,6 +85,45 @@ machine_role_counts = cast(Callable[[tuple[accounts.StatusRow, ...], datetime],
 fetch_session_counts = cast(Callable[[], int], getattr(accounts, "_fetch_session_counts"))
 local_codex_processes = cast(Callable[[], dict[str | int, accounts.CodexRoleProcess]],
     getattr(accounts, "_local_codex_processes"))
+
+
+class PaneMoveFixture(Protocol):
+    session: str
+    locations: dict[str, dict[str, object]]
+    processes: dict[int, herdr.NativeAgentProcess]
+    foreground: dict[str, tuple[int, str, list[str]]]
+    commands: list[tuple[str, ...]]
+    closed: list[tuple[str, str]]
+    launches: list[herdr.ExistingPane | herdr.SplitPane]
+    requests: list[tuple[str, list[str], dict[str, str]]]
+    stops: list[str]
+    outcome: herdr.PromptSubmissionNotRequired | herdr.PromptNotSubmitted
+    process_root: Path
+    descendants: Callable[..., object]
+    native_process: Callable[..., herdr.NativeAgentProcess]
+    launch: Callable[..., herdr.AgentLaunched]
+    stop: Callable[[staff.StaffRow, herdr.Herdr], bool]
+    panes: Callable[[], list[herdr.PaneIdentity]]
+    prompt: Callable[..., None]
+
+    def add(self, row: staff.StaffRow, pane: str, *, family: Literal["claude", "codex"] = "claude",
+            live: bool = True) -> None: ...
+
+
+def pane_move_fixture() -> PaneMoveFixture:
+    factory = cast(Callable[[], PaneMoveFixture], import_module("scripts.herdr.test_worker_panes").PaneWorld)
+    return factory()
+
+
+def idle_transcript(row: staff.StaffRow) -> None:
+    write = cast(Callable[[staff.StaffRow], None], import_module("scripts.herdr.test_worker_panes").idle_transcript)
+    write(row)
+
+
+def live_detached_run(run: Path, row: staff.StaffRow) -> AbstractContextManager[None]:
+    fixture = cast(Callable[[Path, staff.StaffRow], AbstractContextManager[None]],
+                   import_module("scripts.herdr.test_worker_panes").live_detached_run)
+    return fixture(run, row)
 
 
 def stored_group_labels(path: Path) -> dict[str, str]:
@@ -1109,9 +1148,8 @@ class AccountsTests(unittest.TestCase):
         if evidence == "damaged history":
             _ = (records / "damaged.json").write_text('{"broken-pane": {}}')
         from scripts.herdr import herdr, worker_panes
-        from scripts.herdr.test_worker_panes import PaneWorld
         from scripts.production.staff_test_support import fixture_worker
-        world = PaneWorld()
+        world = pane_move_fixture()
         world.add(members["a"], "w1:p0")
         for index in range(4):
             child = fixture_worker(f"codex-{index}", members["a"].id,
@@ -1219,7 +1257,8 @@ class AccountsTests(unittest.TestCase):
             (self.home / ".codex1", "producers"): {stopped.current_session: "exited"}})
         self.assertEqual({member.session_id for member in observed.members["showrunners"]}, {runner.current_session})
         self.assertEqual(observed.members["producers"], [])
-        self.assertIn("producer fixture-unmapped: unmapped fixture", observed.session_lines)
+        self.assertEqual(observed.native_account_problems,
+                         (f"{unmapped.name} ({unmapped.current_session}): native account evidence unavailable",))
         publish = cast(Callable[[dict[tuple[Path, str], dict[str, session_state.SessionState]]], accounts.MachineSessionCounts],
                        getattr(accounts, "_session_counts_document"))
         document = publish(observed.counts)
@@ -1301,7 +1340,7 @@ class AccountsTests(unittest.TestCase):
                     if state:
                         with patch.object(accounts, "_session_config_dir", return_value=account.ProcessEnvironmentUnread("fixture")):
                             unproved = accounts.move_group(group, "claude2", dry_run=True)
-                if missing_settings:
+                if missing_settings == "stopped":
                     self.assertEqual(len(errors.getvalue().splitlines()), 1)
                     self.assertIn("producers: invalid launch settings for producer_defaults.model:", errors.getvalue())
                 else:
@@ -1309,11 +1348,13 @@ class AccountsTests(unittest.TestCase):
                 document = cast(accounts.StatusDocument, json.loads(accounts.render_status_json(reading)))
                 rows = {row["label"]: row for row in document["accounts"]}
                 board_role = "producers" if kind == "producer" else group
-                self.assertEqual(rows["claude4"]["roles"], [board_role] if family == "claude" else [])
+                visible_roles = [board_role, "producers"] if missing_settings == "live" else [board_role]
+                self.assertEqual(rows["claude4"]["roles"], visible_roles)
                 if state == "paused":
                     self.assertEqual(rows["claude4"]["role_counts"], [{"busy": 0, "paused": 1, "exited": 0, "idle": 0, "total": 1}])
                 else:
-                    self.assertEqual(rows["claude4"]["role_counts"], [{"busy": 1, "paused": 0, "exited": 0, "idle": 0, "total": 1}] if family == "claude" else [])
+                    self.assertEqual(rows["claude4"]["role_counts"],
+                                     [{"busy": 1, "paused": 0, "exited": 0, "idle": 0, "total": 1}] * len(visible_roles))
                 selected_roles = [group, "producers"] if group == "showrunners" else [group]
                 self.assertEqual(rows["claude2"]["roles"], selected_roles)
                 self.assertEqual(rows["claude2"]["role_counts"],
@@ -2230,7 +2271,6 @@ class AccountsTests(unittest.TestCase):
 
     def test_open_worker_counts_use_the_recorded_home_with_shared_sessions(self) -> None:
         from scripts.herdr import worker_panes
-        from scripts.herdr.test_worker_panes import PaneWorld
         from scripts.production.staff_test_support import unit_membership
 
         numbered = self.home / ".codex1"
@@ -2242,7 +2282,7 @@ class AccountsTests(unittest.TestCase):
         owner = staff.set_worktree(owner.id, staff.PresentWorktree(remote.local_machine(), self.root), expected=owner.worktree)
         row = fixture_worker("shared-worker", owner.id, backend=staff.CodexBackend(numbered))
         _ = staff.set_home(row.id, staff.SessionHome(numbered))
-        world = PaneWorld()
+        world = pane_move_fixture()
         world.add(owner, "w1:p0")
         world.add(row, "w1:p99", family="codex")
         read_sessions = cast(Callable[..., accounts.LocalRoleSessions], getattr(accounts, "_read_local_role_sessions"))
@@ -2322,7 +2362,6 @@ class AccountsTests(unittest.TestCase):
 
     def _check_worker_model(self, *, screen: str, reported: bool, expected: accounts.ObservedSessionModel,
                             flags: list[str] | None = None, changes: tuple[tuple[int, str, str | None], ...] = ()) -> None:
-        from scripts.herdr.test_worker_panes import PaneWorld
         from scripts.production.staff_test_support import unit_membership
 
         home = self.home / ".codex1"
@@ -2331,7 +2370,7 @@ class AccountsTests(unittest.TestCase):
         parent = staff.set_worktree(parent.id, staff.PresentWorktree(remote.local_machine(), self.root),
                                    expected=parent.worktree)
         row = fixture_worker("models-worker", parent.id, backend=staff.CodexBackend(home))
-        world = PaneWorld()
+        world = pane_move_fixture()
         world.add(parent, "w1:p0")
         pane = "w1:p1"
         world.add(row, pane, family="codex")
@@ -2445,6 +2484,90 @@ class AccountsTests(unittest.TestCase):
                     os.close(descriptor)
         with patch.object(subprocess, "Popen", side_effect=OSError("cannot detach")):
             self.assertFalse(start_session_counts_fetch())
+
+    def test_session_counts_during_both_decoder_upgrade_orders(self) -> None:
+        hosts = ("natedev", "mac")
+        home = self.home / ".claude1"
+        model = accounts.ObservedSessionModel("claude-opus-5-5", "high")
+        model_roles = ("designer", "reviewer")
+        for first, second in (hosts, hosts[::-1]):
+            with self.subTest(first=first):
+                revisions = {first: "a" * 40, second: "b" * 40}
+                upgraded: set[str] = set()
+                roles = model_roles
+                sequence = 0
+                paths = {host: self.root / f"rollout-{first}-{host}.json" for host in hosts}
+                caches = {host: self.root / f"counts-{first}-{host}.json" for host in hosts}
+
+                def host_call(host: str, *arguments: str) -> tuple[int, str, str]:
+                    nonlocal sequence
+                    peer = second if host == first else first
+                    with (patch.object(remote, "other_machine", return_value=peer),
+                          patch.object(accounts, "_session_counts_rollout", return_value=paths[host]),
+                          patch.object(accounts, "_session_counts_cache", return_value=caches[host]),
+                          patch.object(models_registry, "deployed_reader_revision", return_value=revisions[host])):
+                        if arguments == ("session-counts-fetch",):
+                            return fetch_session_counts(), "", ""
+                        if arguments == ("session-counts-read",):
+                            sequence += 1
+                        workers: dict[str, session_state.SessionState] = {
+                            f"worker-{index}": "idle" for index in range(sequence)}
+                        observed = accounts.LocalRoleSessions(
+                            {(home, "workers"): workers, (home, "spare"): {},
+                             **{(home, role): {role: "busy"} for role in roles}},
+                            {}, (), (), (), False, frozenset(),
+                            {(home, "designer"): model}, {(home, "reviewer"): "reviewer"})
+                        with patch.object(accounts, "_local_session_counts", return_value=observed):
+                            return self.run_cli(*arguments)
+
+                def transport(arguments: tuple[str, ...], *, machine: str) -> str:
+                    if "--decoder-revision" in arguments and machine not in upgraded:
+                        raise OSError("the old decoder has no revision command")
+                    code, output, errors = host_call(machine, *arguments)
+                    self.assertEqual((code, errors), (0, ""))
+                    return output
+
+                def fetch(host: str, expected: tuple[str, ...]) -> None:
+                    before = caches[host].read_bytes() if caches[host].exists() else b""
+                    self.assertEqual(host_call(host, "session-counts-fetch")[0], 0)
+                    current = caches[host].read_text()
+                    self.assertNotEqual(current.encode(), before)
+                    payload = decode_session_counts(current, second if host == first else first)
+                    self.assertEqual(tuple(payload["accounts"]["claude1"]), ("workers", "spare", *expected))
+                    self.assertEqual(payload["accounts"]["claude1"]["workers"]["total"], sequence)
+                    if host not in upgraded:
+                        self.assertFalse(set(payload["accounts"]["claude1"]) & set(model_roles))
+                    self.assertEqual(bool(payload.get("models")), "designer" in expected)
+                    self.assertEqual(bool(payload.get("unknown_model_names")), "reviewer" in expected)
+
+                with patch.object(role_map, "ssh_role_map", side_effect=transport):
+                    for host in hosts:
+                        fetch(host, ())
+                    upgraded.add(first)
+                    for host in hosts:
+                        fetch(host, ())
+                    upgraded.add(second)
+                    for host in hosts:
+                        self.assertEqual(host_call(host, "session-counts-verify-decoders")[0], 0)
+                    for roles in (("designer",), ("reviewer",), model_roles):
+                        for host in hosts:
+                            fetch(host, roles)
+                    for changed in hosts:
+                        revisions[changed] = "c" * 40 if changed == first else "d" * 40
+                        for host in hosts:
+                            fetch(host, ())
+                        for host in hosts:
+                            self.assertEqual(host_call(host, "session-counts-verify-decoders")[0], 0)
+                        for host in hosts:
+                            fetch(host, model_roles)
+
+                    for host in hosts:
+                        before = caches[host].read_text()
+                        invalid = cast(accounts.MachineSessionCounts, json.loads(before))
+                        invalid["accounts"]["claude1"]["designer"]["total"] += 1
+                        with patch.object(role_map, "ssh_role_map", return_value=json.dumps(invalid)):
+                            self.assertEqual(host_call(host, "session-counts-fetch")[0], 1)
+                        self.assertEqual(caches[host].read_text(), before)
 
     def test_counts_read_uses_only_local_registries_and_shared_transport_selects_the_peer(self) -> None:
         from scripts.message import sessions
@@ -9577,12 +9700,11 @@ class PaneWorkerMoveTests(unittest.TestCase):
 
     def __init__(self, methodName: str = "runTest") -> None:
         from scripts.agents import restart
-        from scripts.herdr.test_worker_panes import PaneWorld
 
         super().__init__(methodName)
         self.fixture = StaffTestCase()
         self.root = Path()
-        self.world = PaneWorld()
+        self.world = pane_move_fixture()
         self.run_dir = Path()
         self.owner_id = staff.StaffId("")
         self.stop = MagicMock()
@@ -9608,12 +9730,11 @@ class PaneWorkerMoveTests(unittest.TestCase):
 
         self.fixture = set_up_fixture(self.addCleanup, StaffTestCase())
         self.root = self.fixture.root
-        from scripts.herdr.test_worker_panes import PaneWorld
         from scripts.agents import restart
         from scripts.lib.test_models_registry import write_registry
         from scripts.lib import unit_runs
 
-        self.world = PaneWorld()
+        self.world = pane_move_fixture()
         self.run_dir = self.root / "run"
         self.run_dir.mkdir()
         runner = fixture_member("showrunner", name="showrunner")
@@ -9710,7 +9831,6 @@ class PaneWorkerMoveTests(unittest.TestCase):
 
     def worker(self, name: str = "implementer", *, family: Literal["claude", "codex"] = "claude", live: bool = True) -> staff.StaffRow:
         from scripts.lib.test_models_registry import write_registry
-        from scripts.herdr.test_worker_panes import idle_transcript
 
         _ = write_registry(self.root / "conf/models.conf", {"assignments": {"direct": family}})
         row = fixture_worker(name, self.owner.id, backend=staff.ClaudeBackend() if family == "claude" else staff.CodexBackend(self.root / ".codex1"))
@@ -10007,7 +10127,6 @@ class PaneWorkerMoveTests(unittest.TestCase):
     def test_worker_move_preview_lists_actions_and_refusals_and_counts_empty_rows(self) -> None:
         from scripts.accounts import pane_moves
         from scripts.lib.test_models_registry import write_registry
-        from scripts.herdr.test_worker_panes import live_detached_run
         from scripts.herdr import worker_panes
 
         opened = self.worker("open", family="codex")
@@ -10073,7 +10192,6 @@ class PaneWorkerMoveTests(unittest.TestCase):
     def test_idle_worker_with_a_live_run_resumes_and_receives_its_result_on_the_target(self) -> None:
         from scripts.agents import detached_runs
         from scripts.direct import progress_history
-        from scripts.herdr.test_worker_panes import live_detached_run
         from scripts.lib.test_models_registry import write_registry
         from scripts.message import send, send_budget
         from scripts.production import worker
@@ -10192,7 +10310,6 @@ class PaneWorkerMoveTests(unittest.TestCase):
 
     def test_stopped_worker_preview_keeps_its_detached_context(self) -> None:
         from scripts.agents import detached_runs, inventory
-        from scripts.herdr.test_worker_panes import live_detached_run
 
         row = self.worker("stopped-preview", live=False)
         with (live_detached_run(self.run_dir, row),
@@ -10204,7 +10321,6 @@ class PaneWorkerMoveTests(unittest.TestCase):
 
     def test_worker_name_preview_keeps_the_same_run_context_as_its_staff_id(self) -> None:
         from scripts.agents import inventory
-        from scripts.herdr.test_worker_panes import live_detached_run
 
         row = self.worker("w74", live=False)
         with (live_detached_run(self.run_dir, row),
@@ -10244,7 +10360,6 @@ class PaneWorkerMoveTests(unittest.TestCase):
         self.assertNotEqual(row.id, other_worker.id)
 
     def test_worker_name_collision_with_a_non_worker_has_no_detached_context(self) -> None:
-        from scripts.herdr.test_worker_panes import live_detached_run
 
         row = self.worker("w74", live=False)
         other_member = fixture_member("unit", name=row.name, parent=self.owner.parent)
@@ -10255,7 +10370,6 @@ class PaneWorkerMoveTests(unittest.TestCase):
 
     def test_worker_name_move_puts_the_run_context_in_the_resume_text(self) -> None:
         from scripts.agents import inventory, pane_record
-        from scripts.herdr.test_worker_panes import live_detached_run
         from scripts.lib.script_envelope import script_prompt
 
         row = self.worker("w74", live=False)
