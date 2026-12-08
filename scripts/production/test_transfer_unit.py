@@ -16,7 +16,7 @@ from typing import cast, override
 from unittest import mock
 from uuid import uuid4
 
-from scripts.lib import models_registry, registry_rows
+from scripts.lib import conf_fixture, models_registry, registry_rows
 from scripts.message import send
 from scripts.production import staff, staff_move, unit_config
 from scripts.production import stall_watch
@@ -142,7 +142,7 @@ class UnitTransferTests(UnitTransferFixture):
         _ = self.enterContext(cast(AbstractContextManager[object],
                                   mock.patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(models)})))
         source = Path(__file__).resolve().parents[2]
-        defaults = (source / "config/models.conf").read_text()
+        defaults = conf_fixture.TEST_CONFIG_DEFAULTS["models.conf"]
         for stop_at in ("registry", "staff", "staff id", "notice", "failed notice", "collision",
                         "operator edit", "inherited", "peer", "mixed"):
             with self.subTest(stop_at=stop_at):
@@ -329,7 +329,7 @@ class UnitTransferTests(UnitTransferFixture):
         path = self.root / "profiles.conf"
         live = "fixture-live-profile"
         test = f"i1716-{self.root.parent.name}-2-profile"
-        defaults = (source / "config/models.conf").read_text()
+        defaults = conf_fixture.TEST_CONFIG_DEFAULTS["models.conf"]
         self.write(path, f"{defaults}\n[roles]\nshowrunner.{live}.model=claude:sonnet:medium\n"
                    + f"showrunner.{test}.model=claude:opus:high\n")
         result = subprocess.run(
@@ -355,7 +355,7 @@ class UnitTransferTests(UnitTransferFixture):
         row = fixture_member("unit", name=name, parent=east.id)
         old, new = (f"unit.{parent}/{name}.model" for parent in (giving, receiving))
         path = self.giving / "config/models.conf"
-        defaults = (Path(__file__).resolve().parents[2] / "config/models.conf").read_text()
+        defaults = conf_fixture.TEST_CONFIG_DEFAULTS["models.conf"]
         value = "claude:sonnet:medium"
         self.write(path, f"{defaults}\n[roles]\n{old}={value}\n")
         _ = self.git("add", "config/models.conf")
