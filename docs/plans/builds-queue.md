@@ -3500,6 +3500,61 @@ The supervise path imports only what it needs. Measure resident and swap size be
 3. The Builds page row shows the same text as the wait line.
 4. Tests: replay the ED case (AWS full, then the natedev run limit frees). Check the wait line, the admitted record and the page row.
 
+### Phase onedecider — The queue alone decides which run starts and tells that run  · status: plan, waits for nate's yes
+**From builds, 2026-12-08 13:54 PST (nate via bob, List 563; replaces queue-o563).** This phase finishes the List 407 design (docs/plans/builds-queue-openplace.md on queue-openplace, nate's yes 2026-11-24 22:14 PST) against current main.
+
+nate's words, 2026-12-08: "the first thing that can go in the list goes in the list - which means list items don't own the check the queue owns the check"; "why would something waiting for natedev only wait at all for the mac"; "the queue should be the one notifying". nate, 2026-11-24 21:43 PST: "we always should be first looking at what has capacity to be running - and then when it does - we simply look for the first item that filters to match".
+
+**The rule.**
+1. The queue reads each machine once per pass: room, no room, or no answer. No answer is no room.
+2. For each machine with room, the queue gives the place to the first run in line that can use that machine.
+3. A run's pin, package, repository, session and command are filters on the shared reading. A filter asks no machine.
+4. The queue tells the run where to start. A waiting run asks no machine and holds no place.
+5. A run that can use only natedev waits only for natedev.
+
+**The 13:54 case.** Run A can use mac-linux or natedev. Run B can use natedev only. The guest has no answer, so A starts on natedev at once. B waits for the next natedev place. Nothing waits 30 s.
+
+**Part 1 — one reading per machine.** Split the per-run reading into a machine reading and run filters.
+1. Replace `placement_host_keys`, the per-run `HostEvidenceKey` and per-run `host_evidence()` with one reading per target and effective settings.
+2. Move the session, command, package and repository checks of `free_now`, `eligibility.py` and the Hana adapter into run filters.
+3. The worker probes each machine on its own timer, outside the pass and the reply path. A pass never waits for a probe.
+4. A reading older than its lifetime counts as no answer, so it gives no room.
+
+**Part 2 — one pass decides.** In `_placement_pass`:
+1. Remove `_placement_choices` (the stop at a guest that needs a reading) and `_aws_answer_due` (the wait for the AWS answer). A missing answer gives no room; the next candidate is used.
+2. Remove `_placement_hold`, `_held_for_older`, `_held_for_other_reason`, `_mac_busy_hold`, `_held_for_mac_busy`, `placement_holds` and `placement_hold_answers`. One shared reading makes the order: the first run in line gets the place.
+3. Remove the "waiting for the natedev reading" stop and `with_guest_claim_returns` with its preview. A guest waiter does not leave the natedev walk, because no run waits for the guest.
+4. Merge `_cloud_pass` into the same pass. AWS is one more machine with room or no room.
+5. `_placement_reply` only reports the pass result. A new request never starts outside the pass; it schedules a pass.
+6. The natedev memory walk (`memory_admit.admission_walk`) stays as it is: strict order, start-alone rule, continuation claims (nate's 10z ruling).
+
+**Part 3 — the queue tells the run.**
+1. `queue_place.wait_for_placement` sends its request once and waits on the open connection. It does not send it again each `waiting_pass_seconds`.
+2. The service parks the connection (`parked_placements`, from phase placeask) and writes the answer after the pass that decides it.
+3. A dropped connection or a service restart sends the request again once, with the same episode and place.
+4. Wait lines on the client come from pushed wait updates, not from polls.
+
+**What stays.** The assignment, the exact claim, the one-use launch permission, the completion report and the retry rule. A provider claim that the Mac or AWS refuses goes back to the queue, and the run keeps its place. `hand_made_guest.guest_refusal` stays: it is a run filter. The AWS worker's `launch_switch` refuses only; it does not choose.
+
+**Tests.**
+1. Replace `test_a_guest_reading_wait_leaves_natedev_room_for_the_next_request` (nate decided against it on 2026-12-08). New test: guest no answer, older A [mac-linux, natedev], newer B [natedev]. A gets natedev in the first pass; B waits for natedev; no 30 s timer.
+2. A natedev-only run never waits for a Mac or guest answer.
+3. Two runs, one Mac place, one shared reading: the older run gets it (replaces the 0f36ddf483 hold tests).
+4. A stale reading gives no room; the next machine is used.
+5. A run gets its answer with no second request (push).
+6. The List 2310 and List 1708 cases: a run that can start on a free machine starts while the run before it waits for another machine.
+7. Port the item 389 cleanup claim case to one shared reading.
+
+**Order and times.** Times start at nate's yes and are estimates, not proved.
+1. Part 1 and part 2 go as one change: the holds cannot go before the shared reading exists. About 14 worker hours, one review, one full gate. End: yes + 18 h.
+2. Part 3 goes after part 1+2 on main. About 6 worker hours. End: part 1+2 on main + 8 h.
+
+**Config.** No new key. `waiting_pass_seconds` stays for the pass timer only.
+
+**Files:** `scripts/build_queue/admission_service.py`, `placement.py`, `admission_records.py`, `queue_place.py`, `admission_client.py`, `scripts/lint/memory_admit.py`, `scripts/mac_test/eligibility.py`, `mac_test.py`, `offload.py`, `scripts/build_targets/build_targets.py`, `scripts/aws_target/hana_placement_adapter.py`, their tests, `docs/as-built/build-memory-admission.md`, `docs/as-built/build-targets.md`.
+
+**Ruled out:** another per-run hold or timer (0f36ddf483, List 479, queue-o563 each added one); a wait for any machine answer.
+
 ### Phase trialwait — A running AWS trial names its wait on the Builds page  · status: todo
 **From builds, 2026-12-04 12:56 EST (bob, List 2379 add-on; nate Dec 1 and I343).** After admission, a run inside an AWS GPU trial can wait on the shared input-upload lock or on GPU capacity rounds. The Builds page reads only WaitingStep (memory_feed.py:2692), so these waits show nothing. The aws unit writes records for both waits in List 2391 (branch aws-l2391cpu; record shape agreed with aws 13:16).
 
