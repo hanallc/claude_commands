@@ -1,6 +1,6 @@
 """The console Accounts page draws the accounts board table."""
 from __future__ import annotations
-from scripts.lint.memory_test_support import copy_config_fixture, write_config_fixture
+from scripts.lint.memory_test_support import config_environment, write_config_fixture
 
 from collections import Counter
 from collections.abc import Callable
@@ -38,6 +38,8 @@ from scripts.agents import remote, shutdown_record, stop_resume
 from scripts.agents.test_support import write_machine_config
 from scripts.lib import atomic_file, conf, conf_reads, live_settings, machines, main_publish, models_registry, tune, waiting_rows
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.lib.conf_fixture import APPROVED_CLI_CHOICES
+from scripts.lib.test_models_registry import write_registry
 from scripts.message import session_records
 from scripts.production import staff
 from scripts.review_links import accounts_page, console_theme, console_tune, new_item_dialog, page_frame, serve
@@ -752,10 +754,15 @@ class AccountsPageTests(unittest.TestCase):
         _ = self.enterContext(patch.object(machines, "sys", SimpleNamespace(platform="linux")))
         _ = self.enterContext(patch.object(usage_store, "store_file", return_value=scratch / "home" / "usage.json"))
         _ = self.enterContext(patch.object(moves, "store_file", return_value=scratch / "moves.jsonl"))
-        source_config = Path(__file__).resolve().parents[2] / "config"
-        _ = copy_config_fixture(source_config, configuration)
-        registry = configuration / "models.conf"
-        _ = shutil.copyfile(source_config / registry.name, registry)
+        registry = write_registry(configuration / "models.conf", {
+            "compact_windows": {"producer": "383000", "showrunner": "283800", "unit": "283800"},
+            "claude.families": {"opus": "claude-opus-5-5"},
+            "codex.agents": {"gpt-6.2-sol": "low,medium,high,xhigh,max,ultra"},
+            "codex.families": {"sol": "gpt-6.2-sol"},
+            "design_roles.codex": {"designer": "astra:xhigh", "reviewer": "astra:xhigh"},
+        })
+        _ = (configuration / "cli.conf").write_text(APPROVED_CLI_CHOICES, encoding="utf-8")
+        _ = config_environment(configuration)
         _ = write_config_fixture(configuration / "accounts.conf", ACCOUNT_SETTINGS + LOGIN_CARD_SETTINGS)
         _ = write_config_fixture(configuration / "console.conf", PAGE_STATUS_SETTINGS)
         _ = write_config_fixture(configuration / "review_links.conf", "page_refresh_seconds=15\naccounts_page_seconds=30\n")

@@ -244,13 +244,25 @@ def _sources(report_failure: Callable[[str], None] = lambda _message: None) -> d
             report_failure(f"watchdog: {production}/{member.name} session {member.current_session}: {error}")
             continue
         if entry is None or entry.get("ended", False):
-            claim = moves.read_member_move_claims(member.id).admitted if generation else moves.NoAdmittedMemberMove.NONE
-            if not isinstance(claim, moves.MemberMoveClaim):
+            target = ""
+            if generation:
+                try:
+                    claim = moves.read_member_move_claims(member.id).admitted
+                    if isinstance(claim, moves.MemberMoveClaim):
+                        target = claim.request.account
+                    else:
+                        shared = accounts.shared_recovery_move(member)
+                        if isinstance(shared, moves.PendingMoveRequest):
+                            target = shared.request.target
+                except (OSError, ValueError, subprocess.SubprocessError) as error:
+                    report_failure(f"watchdog: {production}/{member.name}: {error}")
+                    continue
+            if not target:
                 sources[(production, member.name)] = NoRecovery(member.current_session)
                 continue
             session = RecoverableUnit(session_id=member.current_session, name=member.name,
                 cwd=str(member.worktree.path), unit=member.name, production=production)
-            sources[(production, member.name)] = RecoverySource(session, claim.request.account, member.id, generation, family)
+            sources[(production, member.name)] = RecoverySource(session, target, member.id, generation, family)
             continue
         if family == "claude" and not label:
             try:
@@ -272,6 +284,18 @@ class ResumeUnit(Protocol):
 class ResumeAdmittedMove(Protocol):
     def __call__(self, sessions: list[str], target: str, *, why: str, request: moves.PendingMoveRequest,
                  intent: moves.ExplicitMoveTarget, operation: str) -> list[stop_results.MoveResult]: ...
+
+
+def _restore_move_request(shared: moves.PendingMoveRequest) -> moves.PendingMoveRequest | moves.NoLatestMoveRequest:
+    identity = shared.member.reference
+    with moves.claim_lock():
+        request = moves.read_pending_move_request(identity)
+        if isinstance(request, moves.NoLatestMoveRequest):
+            moves.write_latest_request(identity, shared.request, name=shared.member.name, test_role=True)
+            request = moves.read_pending_move_request(identity)
+        if isinstance(request, moves.PendingMoveRequest) and request.request.request_id != shared.request.request_id:
+            return moves.NoLatestMoveRequest()
+        return request
 
 
 def _restart(label: str, identity: str, source: str, generation: int = 0) -> str:
@@ -324,17 +348,25 @@ def _restart(label: str, identity: str, source: str, generation: int = 0) -> str
                 if isinstance(live, sessions.LiveSessionProcess):
                     return ""
             native = import_module("scripts.agents.stop_resume")
+            from scripts.accounts import accounts
+
             claim = moves.read_member_move_claims(member.id).admitted if test_role else moves.NoAdmittedMemberMove.NONE
+            recovery: tuple[str, moves.PendingMoveRequest] | None = None
             if isinstance(claim, moves.MemberMoveClaim):
                 if claim.request.driver != moves.NativeGroupMove(member.id, identity):
                     return MOVE_PENDING
                 request = moves.read_pending_move_request(identity)
-                if not isinstance(request, moves.PendingMoveRequest) or request.request.request_id != claim.request.operation:
-                    return MOVE_PENDING
-                recovery = (claim, request)
-            else:
-                recovery = None
-            from scripts.accounts import accounts
+                if isinstance(request, moves.PendingMoveRequest) and request.request.request_id == claim.request.operation:
+                    recovery = claim.request.account, request
+            if recovery is None and isinstance(ownership, staff.StaffOwner):
+                shared = accounts.shared_recovery_move(member)
+                if isinstance(shared, moves.PendingMoveRequest):
+                    request = _restore_move_request(shared)
+                    if not isinstance(request, moves.PendingMoveRequest):
+                        return MOVE_PENDING
+                    recovery = shared.request.target, request
+            if recovery is None and isinstance(claim, moves.MemberMoveClaim):
+                return MOVE_PENDING
 
             now = datetime.now(timezone.utc)
             family = ownership.family if isinstance(ownership, staff.StaffOwner) else "claude"
@@ -350,10 +382,10 @@ def _restart(label: str, identity: str, source: str, generation: int = 0) -> str
 
         # The move controller acquires the staff row lock.
         if recovery is not None:
-            claim, request = recovery
+            target, request = recovery
             resume_move = cast(ResumeAdmittedMove, native.move_sessions)
-            moved, = resume_move([identity], claim.request.account, why=RECOVERY_REASON, request=request,
-                                 intent=moves.ExplicitMoveTarget.GROUP_ACCOUNT, operation=claim.request.operation)
+            moved, = resume_move([identity], target, why=RECOVERY_REASON, request=request,
+                                 intent=moves.ExplicitMoveTarget.GROUP_ACCOUNT, operation=request.request.request_id)
             if isinstance(moved, stop_results.ClaudeUp):
                 return ""
             if isinstance(moved, (stop_results.ResumePending, moves.MoveWaitingForRow)):
@@ -375,7 +407,7 @@ def _restart(label: str, identity: str, source: str, generation: int = 0) -> str
         if submission.report.get("status") == "pending":
             return f"{MOVE_PENDING}: {reason}" if reason else MOVE_PENDING
         return reason if submission.exit_code else ""
-    except (OSError, ValueError, staff.StaffRefused, herdr_types.HerdrFailure) as error:
+    except (OSError, ValueError, staff.StaffRefused, herdr_types.HerdrFailure, subprocess.SubprocessError) as error:
         return str(error)
 
 

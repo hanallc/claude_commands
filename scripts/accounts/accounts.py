@@ -2150,23 +2150,21 @@ def quota_recovery_target(row: staff.StaffRow, record: staff.StaffSnapshot, fami
     if isinstance(pin, note_file.NumberedAccountLabel):
         if pin.label == source or (codex_worker and not moves.member_move_revision(role, member=row.id, target=pin.label)):
             return NoAccountWithRoom(NoResetKnown(), ())
-        selected = check_profile_switch_account(family, pin.label)
-        home = selected.home if isinstance(selected, CodexWorkersAccount) else selected.dir
-        if account_quota_available(family, pin.label, home, now):
-            return PickedAccount(pin.label, home, 0, NoResetKnown())
-        return NoAccountWithRoom(NoResetKnown(), ())
-    scheduled = next_moves.has_same_family_move(next_moves.read_next_moves(), role, family)
-    routes = read_role_map(fresh=True) if scheduled or codex_worker else None
-    selected = (routes.workers if family == "codex" else group_label(_group_accounts(routes.groups), group)
-                ) if routes is not None else ""
-    if source == selected and scheduled:
-        return NoAccountWithRoom(NoResetKnown(), ())
-    only = ""
-    if codex_worker:
-        if (not isinstance(selected, str) or not _label_is(selected, "codex") or selected == source
-                or not moves.member_move_revision(role, member=row.id, target=selected)):
+        _ = check_profile_switch_account(family, pin.label)
+        only = pin.label
+    else:
+        scheduled = next_moves.has_same_family_move(next_moves.read_next_moves(), role, family)
+        routes = read_role_map(fresh=True) if scheduled or codex_worker else None
+        selected = (routes.workers if family == "codex" else group_label(_group_accounts(routes.groups), group)
+                    ) if routes is not None else ""
+        if source == selected and scheduled:
             return NoAccountWithRoom(NoResetKnown(), ())
-        only = selected
+        only = ""
+        if codex_worker:
+            if (not isinstance(selected, str) or not _label_is(selected, "codex") or selected == source
+                    or not moves.member_move_revision(role, member=row.id, target=selected)):
+                return NoAccountWithRoom(NoResetKnown(), ())
+            only = selected
     model_family = refusals.UNKNOWN_FAMILY
     if family == "claude":
         configured = member_launch.staff_launch_settings(row, record, models_registry.launch_snapshot(), worker_family=family)
@@ -9898,6 +9896,34 @@ def _pin_expiry_arguments(members: list[str]) -> tuple[int, list[str]]:
     return int(members[1]), members[2:]
 
 
+def _recovery_move_fields(member: staff.StaffId, identity: str) -> tuple[str, str, str] | None:
+    claim = moves.native_group_claim(member, identity)
+    if isinstance(claim, moves.MemberMoveClaim):
+        return claim.request.operation, claim.request.account, claim.source_account
+    return None
+
+
+def shared_recovery_move(row: staff.StaffRow) -> moves.PendingMoveRequest | moves.NoLatestMoveRequest:
+    """Read the admitted operation for this native session from the Accounts authority."""
+    if role_map.is_role_map_host():
+        fields = _recovery_move_fields(row.id, row.current_session)
+    else:
+        response = role_map.ssh_role_map(("member-move-claim", "recover", row.id, row.current_session))
+        raw = cast(object, json.loads(response))
+        match raw:
+            case None:
+                fields = None
+            case [str(operation), str(target), str(source)] if operation and target:
+                fields = operation, target, source
+            case _:
+                raise ValueError("invalid shared move request")
+    if fields is None:
+        return moves.NoLatestMoveRequest()
+    operation, target, source = fields
+    return moves.PendingMoveRequest(moves.MoveMember(row.current_session, row.name),
+        moves.LatestMoveRequest(operation, target, explicit_group_scope=True, source_account=source))
+
+
 @role_map.role_map_command
 def main(argv: list[str], *, account_config: conf.ConfigRead | ReadCurrentAccountSettings = CURRENT_ACCOUNT_SETTINGS,
          move_initiator: moves.MoveInitiator = moves.MoveInitiator.HAND) -> int:
@@ -9915,6 +9941,9 @@ def main(argv: list[str], *, account_config: conf.ConfigRead | ReadCurrentAccoun
                 claim = moves.read_authority_group_claim(staff.StaffId(member), operation)
                 if claim is not None:
                     print(json.dumps({**asdict(claim.admission), "generation": claim.generation, "revision": claim.revision}))
+                return 0
+            case ["recover", member, identity] if moves.development_move_member(member):
+                print(json.dumps(_recovery_move_fields(staff.StaffId(member), identity)))
                 return 0
             case _:
                 print("accounts: invalid member move claim request", file=sys.stderr)

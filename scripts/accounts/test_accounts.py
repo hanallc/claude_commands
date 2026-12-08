@@ -11637,6 +11637,7 @@ class PickerTests(unittest.TestCase):
         self.assert_picked("codex2", tool="codex")
 
     def test_worker_recovery_picks_only_the_account_that_can_admit_the_move(self) -> None:
+        """A worker destination is eligible only if worker admission accepts it."""
         self.codex("default", "source@example.invalid")
         self.codex("codex2", "workers@example.invalid")
         self.codex("codex3", "spare@example.invalid")
@@ -11656,6 +11657,22 @@ class PickerTests(unittest.TestCase):
         self.reading("Codex", "workers@example.invalid", 0, 3)
         self.assertIsInstance(accounts.quota_recovery_target(worker, record, "codex", "codex1", self.now),
                               accounts.NoAccountWithRoom)
+
+    def test_pinned_fable_recovery_requires_fable_capacity(self) -> None:
+        _ = write_registry(conf.path("models"), {"production.claude": {"director": "fable:high"}})
+        identity = staff.StaffId("01a145de-ed00-7000-8000-000000000001")
+        unit = staff.StaffRow(identity, "unit", "i1716-fixture-1-director", staff.STAFF_ROOT,
+                             current_session=identity)
+        record = staff.StaffSnapshot((unit,))
+        self.assertTrue(moves.pin_member(unit.id, "units", "claude1", test_pin=True))
+        self.store_fable("claude1", 0)
+        self.assertTrue(accounts.account_quota_available("claude", "claude1", accounts.account_dir("claude1"), self.now))
+        self.assertIsInstance(accounts.quota_recovery_target(unit, record, "claude", "claude2", self.now),
+                              accounts.NoAccountWithRoom)
+        self.store_fable("claude1", 30)
+        recovered = accounts.quota_recovery_target(unit, record, "claude", "claude2", self.now)
+        assert isinstance(recovered, accounts.PickedAccount)
+        self.assertEqual(recovered.label, "claude1")
 
     def test_codex_exclude_home_number_excludes_the_numbered_home_account(self) -> None:
         """F003: the home number excludes its current numbered login."""

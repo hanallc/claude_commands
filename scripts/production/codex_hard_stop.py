@@ -515,8 +515,15 @@ def _owner_stop_signal(home: Path | ClaudeConfigHome, agent: AgentKind,
     managed_candidates = tuple(process for process in processes if not unmanaged_print(process))
     if not managed_candidates:
         return kill
+
+    def read_staff() -> staff.StaffSnapshot:
+        try:
+            return staff.local_snapshot()
+        except staff.StaffAbsent:
+            return staff.StaffSnapshot(())
+
     try:
-        record = staff.local_snapshot()
+        record = read_staff()
     except staff.StaffUnreadable as error:
         reason = f"cannot read staff for the account stop: {error}"
 
@@ -526,19 +533,17 @@ def _owner_stop_signal(home: Path | ClaudeConfigHome, agent: AgentKind,
             kill(process)
 
         return refuse
-    def managed_owners(snapshot: staff.StaffSnapshot) -> Iterator[
-        tuple[staff.StaffOwner, staff.StaffOwner | staff.OwnerFenced | staff.OwnerStopped]
-    ]:
-        for row in snapshot.rows:
-            owner = staff.resolve_owner(snapshot, row.id)
+
+    def managed_owner(snapshot: staff.StaffSnapshot, identity: str) -> staff.StaffOwner | staff.OwnerFenced | staff.OwnerStopped | None:
+        if identity:
+            owner = staff.resolve_native_owner(snapshot, identity)
             if isinstance(owner, (staff.StaffOwner, staff.OwnerFenced, staff.OwnerStopped)):
                 recorded = owner if isinstance(owner, staff.StaffOwner) else owner.owner
-                if recorded.family == agent and row.kind in ("producer", "unit", "showrunner", "worker"):
-                    yield recorded, owner
+                if recorded.family == agent and recorded.row.kind in ("producer", "unit", "showrunner", "worker"):
+                    return owner
+        return None
 
-    owners = {str(recorded.native_session): owner for recorded, owner in managed_owners(record)}
-    targets: dict[ProcessLifetime, staff.StaffOwner | staff.OwnerFenced | staff.OwnerStopped] = {}
-    unreadable: set[ProcessLifetime] = set()
+    identities: dict[ProcessLifetime, str] = {}
     recovering: set[ProcessLifetime] = set()
 
     @cache
@@ -557,11 +562,8 @@ def _owner_stop_signal(home: Path | ClaudeConfigHome, agent: AgentKind,
                 identity = staff.runtime_id(leader.pid)
         except (OSError, ValueError, staff.StaffRefused, HerdrFailure):
             identity = ""
-        if not identity:
-            unreadable.add(leader)
-        if (owner := owners.get(identity)) is None:
-            continue
-        targets[leader] = owner
+        identities[leader] = identity
+        owner = managed_owner(record, identity)
         if recover and isinstance(owner, staff.StaffOwner) and staff.worktree_host(owner.host) == local_host():
             if authorize is not None:
                 authorize()
@@ -572,45 +574,43 @@ def _owner_stop_signal(home: Path | ClaudeConfigHome, agent: AgentKind,
                 print(f"quota-alert: {owner.row.name}: account recovery failed: {error}", file=sys.stderr)
 
     def guarded(process: AccountStopProcess) -> None:
-        if process.leader in unreadable:
-            try:
-                with moves.claim_lock():
-                    current = staff.local_snapshot()
-                    claims: list[tuple[staff.SessionHome | staff.HomeUnknown, moves.MemberMoveClaim]] = []
-                    for owner, _ in managed_owners(current):
-                        if staff.worktree_host(owner.host) != local_host():
-                            continue
-                        claim = moves.read_member_move_claims(owner.staff_id).admitted
-                        if isinstance(claim, moves.MemberMoveClaim):
-                            claims.append((owner.row.home, claim))
-                    if claims:
-                        directory = home.directory if isinstance(home, ClaudeConfigHome) else home
-                        label = (agent_accounts.codex_home_role_label(directory) if agent == "codex"
-                                 else directory.name.removeprefix("."))
-                        if agent == "claude" and isinstance(account := policy.account_identity(home), agent_accounts.NumberedAccount):
-                            label = account.label
-                        if any(label in (claim.source_account, claim.request.account)
-                               or not claim.source_account and isinstance(saved_home, staff.SessionHome)
-                               and saved_home.path == directory for saved_home, claim in claims):
-                            raise PermissionError("the native identity is unreadable and an account move could own it")
-                    kill(process)
-            except staff.StaffUnreadable as error:
-                raise PermissionError(f"cannot read staff for the account stop: {error}") from error
-            except ValueError as error:
-                raise PermissionError(str(error)) from error
+        if process.leader not in identities:
+            kill(process)
             return
+        identity = identities[process.leader]
         if process.leader in recovering:
             raise PermissionError("an account move owns the session")
-        owner = targets.get(process.leader)
+        try:
+            owner = managed_owner(read_staff(), identity)
+        except staff.StaffUnreadable as error:
+            raise PermissionError(f"cannot read staff for the account stop: {error}") from error
         if owner is None:
-            kill(process)
+            if not identity:
+                kill(process)
+                return
+            # A native claim can outlast its staff row.
+            try:
+                with moves.claim_lock():
+                    for path in moves.member_move_claim_folder().glob("native-*"):
+                        try:
+                            claim = moves._read_member_move_claims(path).admitted  # pyright: ignore[reportPrivateUsage]
+                        except (OSError, ValueError):
+                            continue
+                        if (isinstance(claim, moves.MemberMoveClaim) and isinstance(claim.request.driver, moves.NativeGroupMove)
+                                and claim.request.driver.identity == identity):
+                            raise PermissionError("an account move owns the session")
+                    kill(process)
+            except ValueError as error:
+                raise PermissionError(str(error)) from error
             return
         if not isinstance(owner, staff.StaffOwner) or staff.worktree_host(owner.host) != local_host():
             raise PermissionError("the current owner is unavailable on this host")
         try:
             with staff.slot_operation(owner.staff_id, owner.row.name), moves.claim_lock():
                 staff.require_current_owner(owner)
-                if isinstance(moves.read_member_move_claims(owner.staff_id).admitted, moves.MemberMoveClaim):
+                claim = moves.read_member_move_claims(owner.staff_id).admitted
+                if (isinstance(claim, moves.MemberMoveClaim) and (not isinstance(claim.request.driver, moves.NativeGroupMove)
+                        or claim.request.driver.identity == identity)):
                     raise PermissionError("an account move owns the session")
                 if agent == "codex" and isinstance(home, Path):
                     label = agent_accounts.codex_home_role_label(home)
