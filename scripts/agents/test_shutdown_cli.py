@@ -366,6 +366,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             self.assertEqual(code, 0, errors or output)
             report = cast(set_model.ModelPreview, json.loads(output))
             self.assertEqual(report.get("status"), "confirmed", report)
+            self.assertEqual(peer.preflight_attempts, [frozenset({member.id})])
             _ = peer.assert_revision(report.get("operation_id", ""), (member,))
             published = staff.authority_snapshot().by_id(member.id)
             assert published is not None
