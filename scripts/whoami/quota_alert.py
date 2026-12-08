@@ -2625,22 +2625,15 @@ def _claude_move_protection(covered_groups: frozenset[role_map.ClaudeGroup]) -> 
 def _stop_exhausted_claude_on_mac(exhausted: Collection[ExhaustedClaudeAccount],
                                  clock: Callable[[], datetime]) -> list[str]:
     log: list[str] = []
-    recoveries: list[tuple[ExhaustedClaudeAccount, codex_hard_stop.MacClaudeStopRequest]] = []
     for evidence in exhausted:
         with _claim_groups(_groups_on_accounts((evidence.label,))) as busy:
-            if not _stop_one_exhausted_claude_on_mac(evidence, clock, busy, log, recoveries):
+            if not _stop_one_exhausted_claude_on_mac(evidence, clock, busy, log):
                 break
-    for evidence, request in recoveries:
-        now = clock()
-        if isinstance(reset := evidence.current_reset(now), refusals.KnownReset):
-            lease = role_map.RequestChannelLease((reset.at - now).total_seconds())
-            _ = _send_mac_claude_stop(evidence.label, request, lease, log)
     return log
 
 
 def _stop_one_exhausted_claude_on_mac(evidence: ExhaustedClaudeAccount, clock: Callable[[], datetime],
-                                     busy_groups: frozenset[role_map.ClaudeGroup], log: list[str],
-                                     recoveries: list[tuple[ExhaustedClaudeAccount, codex_hard_stop.MacClaudeStopRequest]]) -> bool:
+                                     busy_groups: frozenset[role_map.ClaudeGroup], log: list[str]) -> bool:
     """Stop one account's processes on the Mac; give False when the Mac did not answer."""
     selections = role_map.read_role_map(fresh=True).groups
     label = evidence.label
@@ -2654,32 +2647,22 @@ def _stop_one_exhausted_claude_on_mac(evidence: ExhaustedClaudeAccount, clock: C
         reset = evidence.current_reset(now)
         if not isinstance(reset, refusals.KnownReset):
             break
-        lease = role_map.RequestChannelLease((reset.at - now).total_seconds())
         weekly_zero = codex_hard_stop.WeeklyZero("Claude", evidence.login, evidence.source.weekly.at)
         request = codex_hard_stop.MacClaudeStopRequest(home, weekly_zero, protection)
-        report = _send_mac_claude_stop(label, request, lease, log)
-        if report is None:
+        lease = role_map.RequestChannelLease((reset.at - now).total_seconds())
+        try:
+            text = role_map.ssh_role_map(("claude-stop-local", request.encode()), machine="mac", lease=lease)
+            report = codex_hard_stop.decode_mac_stop_report(text)
+        except role_map.RemoteCommandRefused:
+            log.append(f"quota-alert: {label}: Mac stop not done for {home}; retry next pass.")
+            continue
+        except (OSError, ValueError, subprocess.SubprocessError):
+            log.append(f"quota-alert: {label}: Mac stop not confirmed for {home}; retry next pass.")
             return False
-        if report.deferred:
-            recoveries.append((evidence, replace(request, recovery=report.deferred)))
+        _log_account_stop(f"{label} on mac", report)
+        if report.failures or report.awaiting_exit or report.unverified:
+            log.append(f"quota-alert: {label}: Mac stop incomplete for {home}; retry next pass.")
     return True
-
-
-def _send_mac_claude_stop(label: str, request: codex_hard_stop.MacClaudeStopRequest,
-                          lease: role_map.RequestChannelLease, log: list[str]) -> codex_hard_stop.HardStopReport | None:
-    try:
-        text = role_map.ssh_role_map(("claude-stop-local", request.encode()), machine="mac", lease=lease)
-        report = codex_hard_stop.decode_mac_stop_report(text)
-    except role_map.RemoteCommandRefused:
-        log.append(f"quota-alert: {label}: Mac stop not done for {request.home_name}; retry next pass.")
-        return codex_hard_stop.HardStopReport((), ())
-    except (OSError, ValueError, subprocess.SubprocessError):
-        log.append(f"quota-alert: {label}: Mac stop not confirmed for {request.home_name}; retry next pass.")
-        return None
-    _log_account_stop(f"{label} on mac", report)
-    if report.failures or report.awaiting_exit or report.unverified:
-        log.append(f"quota-alert: {label}: Mac stop incomplete for {request.home_name}; retry next pass.")
-    return report
 
 
 def _worker_cleanup_target(row: staff.StaffRow, record: staff.StaffSnapshot,
@@ -2933,31 +2916,31 @@ def _stop_codex_account(owner: agent_accounts.KnownCodexAccount, clock: Callable
     return report
 
 
-def _stop_codex_on_mac(owner: agent_accounts.KnownCodexAccount, clock: Callable[[], datetime], *,
-                       recovery: tuple[ProcessLifetime, ...] = ()) -> codex_hard_stop.HardStopReport | None:
-    """Stop the Mac Codex processes of an account natedev found at zero."""
+def _stop_codex_on_mac(owner: agent_accounts.KnownCodexAccount, clock: Callable[[], datetime]) -> bool:
+    """Stop the Mac Codex processes of an account natedev found at zero; return True when none is left."""
     now = clock()
     reading = refusals.stored_reading("codex", owner.login, now)
     weekly = reading.weekly if isinstance(reading, (refusals.FreshReading, refusals.StaleReading)) else None
     if not isinstance(weekly, refusals.ReadingWindow):
-        return None
+        return False
     if weekly.left != 0 or not isinstance(weekly.reset, refusals.KnownReset) or weekly.reset.at <= now:
-        return codex_hard_stop.HardStopReport((), ())
-    request = codex_hard_stop.MacCodexStopRequest(codex_hard_stop.WeeklyZero("Codex", owner.login, weekly.at), recovery)
+        return True
+    request = codex_hard_stop.MacCodexStopRequest(codex_hard_stop.WeeklyZero("Codex", owner.login, weekly.at))
     lease = role_map.RequestChannelLease((weekly.reset.at - now).total_seconds())
     try:
         text = role_map.ssh_role_map(("codex-stop-local", request.encode()), machine="mac", lease=lease)
         report = codex_hard_stop.decode_mac_stop_report(text)
     except role_map.RemoteCommandRefused:
         print(f"quota-alert: {owner.label}: Mac Codex stop not done; retry next pass.", flush=True)
-        return None
+        return False
     except (OSError, ValueError, subprocess.SubprocessError):
         print(f"quota-alert: {owner.label}: Mac Codex stop not confirmed; retry next pass.", flush=True)
-        return None
+        return False
     _log_account_stop(f"{owner.label} on mac", report)
     if report.failures or report.awaiting_exit or report.unverified:
         print(f"quota-alert: {owner.label}: Mac Codex stop incomplete; retry next pass.", flush=True)
-    return report
+        return False
+    return True
 
 
 def _end_weekly_zero_tracking(stopped: list[agent_accounts.KnownCodexAccount]) -> None:
@@ -3096,18 +3079,16 @@ def _weekly_zero_state(readings: CodexAlertPassReadings,
 
     # Keep an account tracked until each stop reports done, so a stale reading still retries.
     local = {owner: _stop_codex_account(owner, clock) for owner in exhausted}
-    mac: dict[agent_accounts.KnownCodexAccount, codex_hard_stop.HardStopReport | None] = {}
-    if exhausted and accounts.is_mac_stop_authority():
-        mac = {owner: _stop_codex_on_mac(owner, clock) for owner in exhausted}
     incomplete: set[agent_accounts.KnownCodexAccount] = set()
-    for reports, stop in ((local, _stop_codex_account), (mac, _stop_codex_on_mac)):
-        for owner, report in reports.items():
-            if report is None or report.unverified or report.failures or report.awaiting_exit:
+    if exhausted and accounts.is_mac_stop_authority():
+        incomplete.update(owner for owner in exhausted if not _stop_codex_on_mac(owner, clock))
+    for owner, report in local.items():
+        if report is None or report.unverified or report.failures or report.awaiting_exit:
+            incomplete.add(owner)
+        if report is not None and report.deferred:
+            later = _stop_codex_account(owner, clock, recovery=report.deferred)
+            if later is None or later.unverified or later.failures or later.awaiting_exit:
                 incomplete.add(owner)
-            if report is not None and report.deferred:
-                later = stop(owner, clock, recovery=report.deferred)
-                if later is None or later.unverified or later.failures or later.awaiting_exit:
-                    incomplete.add(owner)
     stopped = [owner for owner in exhausted if owner not in incomplete]
     if stopped:
         _end_weekly_zero_tracking(stopped)

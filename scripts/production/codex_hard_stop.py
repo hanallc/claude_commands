@@ -18,9 +18,8 @@ from contextlib import ExitStack, closing
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
 from enum import Enum
-from functools import cache, cached_property
+from functools import cache
 from importlib import import_module
-from itertools import groupby
 from pathlib import Path
 from typing import Literal, NotRequired, Protocol, TYPE_CHECKING, TypedDict, cast, final
 from uuid import UUID
@@ -28,7 +27,7 @@ from uuid import UUID
 from scripts.accounts import refusals
 from scripts.herdr.herdr_types import HerdrFailure
 from scripts.herdr.herdr import is_claude_process, is_codex_process, proc_root
-from scripts.lib import agent_program, conf, operation_deadline, process_start
+from scripts.lib import agent_program, conf, process_start
 from scripts.lib.mac_process_executable import MacProcessExecutable
 from scripts.lib.process_stop import ProcessLifetime, pin_process, supported
 from scripts.whoami import usage_store
@@ -37,7 +36,6 @@ from scripts.whoami.agent_accounts import ClaudeConfigHome, ClaudeConfigLayout
 
 CLEANUP_HOME_ENV = "CODEX_HARD_STOP_HOME"
 CLEANUP_REQUEST_ENV = "CODEX_HARD_STOP_REQUEST"
-MAC_STOP_IDENTITY_SECONDS = 0.25
 CLAUDE_ACCOUNT_OVERRIDE_PREFIXES = tuple(
     os.fsencode(name) + b"=" for name in agent_program.CLAUDE_PROVIDER_OVERRIDES
 )
@@ -129,10 +127,6 @@ class MacStopAuthorization:
     channel: MacStopRequestChannel
     weekly_zero: WeeklyZero
 
-    @cached_property
-    def identity_deadline(self) -> float:
-        return time.monotonic() + MAC_STOP_IDENTITY_SECONDS
-
     def verify_before_signal(self) -> None:
         self.weekly_zero.verify_no_newer_allowance()
         self.channel.verify_open()
@@ -164,9 +158,9 @@ class HardStopReport:
     deferred: tuple[ProcessLifetime, ...] = ()
 
     def encode(self) -> str:
+        """Encode the Mac stop report."""
         fields = asdict(self)
-        if not self.deferred:
-            del fields["deferred"]
+        del fields["deferred"]
         return json.dumps(fields)
 
 
@@ -222,10 +216,6 @@ class AccountProcess:
 
     def runs_claude(self) -> bool:
         return _runs_claude(self.executable, self.arguments)
-
-    def claude_print(self) -> bool:
-        offset = 2 if Path(self.executable).name in {"node", "nodejs"} else 1
-        return self.arguments[offset:offset + 1] in {("-p",), ("--print",)}
 
 
 def _runs_claude(path: str, arguments: tuple[str, ...]) -> bool:
@@ -499,7 +489,7 @@ if TYPE_CHECKING:
 
 class AccountStopPolicy(Protocol):
     def try_quota_member_move(self, owner: staff.StaffOwner, record: staff.StaffSnapshot,
-                              home: Path | ClaudeConfigHome, now: datetime, *, mac_zero: bool = False) -> bool: ...
+                              home: Path | ClaudeConfigHome, now: datetime) -> bool: ...
 
     def quota_stop_account(self, family: AgentKind, home: Path | ClaudeConfigHome, now: datetime) -> str: ...
 
@@ -516,13 +506,12 @@ NO_RECOVERY_LEADERS: frozenset[ProcessLifetime] = frozenset()
 
 def _owner_stop_signal(home: Path | ClaudeConfigHome, agent: AgentKind,
                        processes: tuple[AccountStopProcess, ...], kill: Callable[[AccountStopProcess], None], *,
-                       recovery: frozenset[ProcessLifetime] = NO_RECOVERY_LEADERS,
-                       authorization: MacStopAuthorization | LocalStop = LocalStop.REQUESTED) -> QuotaStopPlan:
+                       recovery: frozenset[ProcessLifetime] = NO_RECOVERY_LEADERS) -> QuotaStopPlan:
     """Select legacy stops first. Recover only the test leaders from that pass."""
     from scripts.accounts import moves
     from scripts.agents import remote
     from scripts.herdr import herdr
-    from scripts.production import development_roles, staff
+    from scripts.production import staff
 
     if not processes:
         return QuotaStopPlan((), kill)
@@ -533,26 +522,18 @@ def _owner_stop_signal(home: Path | ClaudeConfigHome, agent: AgentKind,
     except staff.StaffUnreadable:
         return QuotaStopPlan(() if recovery else processes, kill)
 
-    mac_zero = isinstance(authorization, MacStopAuthorization)
-    if mac_zero and not any(development_roles.is_test_role(row.name)
-                            and isinstance(row.ownership, staff.RecordedOwnership)
-                            and row.ownership.family == agent for row in record.rows) and not any(
-                                moves.member_move_claim_folder().glob("native-*")):
-        return QuotaStopPlan(() if recovery else processes, kill)
-
     policy = cast(AccountStopPolicy, cast(object, import_module("scripts.accounts.accounts")))
     owners: dict[ProcessLifetime, staff.StaffOwner | staff.OwnerFenced | staff.OwnerStopped] = {}
     unowned: dict[ProcessLifetime, str] = {}
     recovering: set[ProcessLifetime] = set()
     refused: dict[ProcessLifetime, str] = {}
-    unreadable: set[ProcessLifetime] = set()
 
     @cache
     def local_host() -> str:
         return staff.worktree_host(remote.local_machine())
 
     def read_identity(leader: ProcessLifetime) -> str:
-        if agent == "codex" and isinstance(home, Path) and sys.platform != "darwin":
+        if agent == "codex" and isinstance(home, Path):
             evidence = leader_session(home, leader)
             return evidence.session if isinstance(evidence, RecordedCodexSession) else ""
         if agent == "codex":
@@ -561,16 +542,8 @@ def _owner_stop_signal(home: Path | ClaudeConfigHome, agent: AgentKind,
 
     for leader in dict.fromkeys(process.leader for process in processes if not recovery or process.leader in recovery):
         try:
-            if isinstance(authorization, MacStopAuthorization):
-                with operation_deadline.within(authorization.identity_deadline):
-                    operation_deadline.check()
-                    identity = read_identity(leader)
-                    operation_deadline.check()
-            else:
-                identity = read_identity(leader)
+            identity = read_identity(leader)
         except (OSError, ValueError, staff.StaffRefused, HerdrFailure, subprocess.SubprocessError):
-            if mac_zero:
-                unreadable.add(leader)
             continue
         if not identity:
             continue
@@ -584,10 +557,8 @@ def _owner_stop_signal(home: Path | ClaudeConfigHome, agent: AgentKind,
             owners[leader] = owner
             if (recovery and isinstance(owner, staff.StaffOwner)
                     and staff.worktree_host(owner.host) == local_host()):
-                if isinstance(authorization, MacStopAuthorization):
-                    authorization.verify_before_signal()
                 try:
-                    if policy.try_quota_member_move(owner, record, home, datetime.now(timezone.utc), mac_zero=mac_zero):
+                    if policy.try_quota_member_move(owner, record, home, datetime.now(timezone.utc)):
                         recovering.add(leader)
                 except (OSError, ValueError, staff.StaffRefused, HerdrFailure, subprocess.SubprocessError) as error:
                     print(f"quota-alert: {owner.row.name}: account recovery failed: {error}", file=sys.stderr)
@@ -595,7 +566,7 @@ def _owner_stop_signal(home: Path | ClaudeConfigHome, agent: AgentKind,
                     # Read authority and quota before the signal callbacks take their locks.
                     try:
                         staff.require_current_owner(owner)
-                        if not mac_zero and not policy.quota_stop_account(agent, home, datetime.now(timezone.utc)):
+                        if not policy.quota_stop_account(agent, home, datetime.now(timezone.utc)):
                             refused[leader] = "the account can spend credits or has capacity"
                     except (OSError, ValueError, staff.StaffRefused, subprocess.SubprocessError) as error:
                         refused[leader] = str(error)
@@ -620,16 +591,12 @@ def _owner_stop_signal(home: Path | ClaudeConfigHome, agent: AgentKind,
             with moves.claim_lock():
                 if isinstance(moves.member_move_claim(owner.staff_id, owner.native_session), moves.MemberMoveClaim):
                     raise PermissionError("an account move owns the session")
-                if not mac_zero:
-                    kill(process)
-                    return
+                kill(process)
         except ValueError as error:
             raise PermissionError(str(error)) from error
-        kill(process)
 
     if recovery:
-        return QuotaStopPlan(tuple(process for process in processes if process.leader in owners or process.leader in unreadable),
-                             guarded)
+        return QuotaStopPlan(tuple(process for process in processes if process.leader in owners), guarded)
     return QuotaStopPlan(tuple(process for process in processes if process.leader not in owners), guarded, tuple(owners))
 
 
@@ -801,7 +768,7 @@ def stop_live(home: Path | ClaudeConfigHome, *,
               ) -> HardStopReport:
     """Verify account processes, send SIGKILL, and check their exits."""
     if sys.platform == "darwin":
-        return _stop_mac(home, agent, move_guard, before_signal, after_signals, mac_authorization, recovery)
+        return _stop_mac(home, agent, move_guard, before_signal, after_signals, mac_authorization)
     if not supported():
         raise HardStopUnsupported("the host does not support Linux pidfd stop")
     root = proc_root()
@@ -1208,7 +1175,7 @@ def _stop_mac(home: Path | ClaudeConfigHome, agent: AgentKind,
               move_guard: Callable[[AccountProcess], bool] | StopWithoutMoveGuard,
               before_signal: AccountCleanupStep | StopWithoutCleanup,
               after_signals: AccountSignalStep | StopWithoutCleanup,
-              authorization: MacStopAuthorization | LocalStop, recovery: tuple[ProcessLifetime, ...]) -> HardStopReport:
+              authorization: MacStopAuthorization | LocalStop) -> HardStopReport:
     account = _account_directory(home)
     grace = conf.read("shutdown").whole("kill_grace_seconds")
     reader = MacProcesses()
@@ -1237,34 +1204,8 @@ def _stop_mac(home: Path | ClaudeConfigHome, agent: AgentKind,
                 authorization.verify_before_signal()
             reader.kill(target)
 
-        killed: list[int] = []
-        failures: list[ProcessStopFailure] = []
-        deferred: list[ProcessLifetime] = []
-        if isinstance(authorization, MacStopAuthorization):
-            recovery_leaders = frozenset(recovery)
-            plans: dict[ProcessLifetime, QuotaStopPlan] = {}
-            for leader, matches in groupby(checked, key=lambda match: match.leader):
-                if recovery_leaders and leader not in recovery_leaders:
-                    continue
-                members = tuple(matches)
-                plan = plans.get(leader)
-                if plan is None:
-                    plan = QuotaStopPlan(members, signal_match)
-                    if authorization.identity_deadline > time.monotonic():
-                        plan = _owner_stop_signal(home, agent, members, signal_match, recovery=recovery_leaders,
-                                                  authorization=authorization)
-                    plans[leader] = plan
-                    deferred.extend(plan.deferred)
-                if not plan.processes:
-                    continue
-                report = _signal_matches(members, plan.signal, before_signal, after_signals)
-                killed.extend(report.killed)
-                failures.extend(report.failures)
-        else:
-            report = _signal_matches(tuple(checked), signal_match, before_signal, after_signals)
-            killed.extend(report.killed)
-            failures.extend(report.failures)
-        pending = set(killed)
+        report = _signal_matches(tuple(checked), signal_match, before_signal, after_signals)
+        pending = set(report.killed)
         deadline = time.monotonic() + grace
         exit_failure = "exit not confirmed after SIGKILL"
         try:
@@ -1276,8 +1217,8 @@ def _stop_mac(home: Path | ClaudeConfigHome, agent: AgentKind,
         except OSError:
             exit_failure = "kqueue exit check failed"
     awaiting = tuple(match.member.lifetime for match in checked if match.member.lifetime.pid in pending)
-    failures.extend(ProcessStopFailure(process.pid, exit_failure) for process in awaiting)
-    return HardStopReport(tuple(killed), tuple(failures), awaiting, tuple(selection.unverified), tuple(deferred))
+    failures = tuple(ProcessStopFailure(process.pid, exit_failure) for process in awaiting)
+    return HardStopReport(report.killed, (*report.failures, *failures), awaiting, tuple(selection.unverified))
 
 
 @dataclass(frozen=True)
@@ -1296,7 +1237,9 @@ class ClaudeMoveProtection:
             identity = ""
         if identity:
             return identity in self.sessions or self.staff_coverage_unverified
-        return not process.claude_print()
+        # An explicit print command cannot be a live group member.
+        offset = 2 if Path(process.executable).name in {"node", "nodejs"} else 1
+        return process.arguments[offset:offset + 1] not in {("-p",), ("--print",)}
 
 
 @dataclass(frozen=True)
@@ -1304,7 +1247,6 @@ class MacClaudeStopRequest:
     home_name: str
     weekly_zero: WeeklyZero
     protection: ClaudeMoveProtection
-    recovery: tuple[ProcessLifetime, ...] = ()
 
     def encode(self) -> str:
         return json.dumps({
@@ -1312,7 +1254,6 @@ class MacClaudeStopRequest:
             "weekly_zero": {"login": self.weekly_zero.login, "observed_at": self.weekly_zero.observed_at.isoformat()},
             "protected_sessions": sorted(self.protection.sessions),
             "staff_coverage_unverified": self.protection.staff_coverage_unverified,
-            **_recovery_field(self.recovery),
         })
 
     @classmethod
@@ -1328,8 +1269,7 @@ class MacClaudeStopRequest:
                 or not isinstance(sessions, list) or not all(isinstance(item, str) for item in cast(list[object], sessions))):
             raise ValueError("invalid Mac Claude stop request")
         return cls(home, WeeklyZero("Claude", login, _observation_time(observed)),
-                   ClaudeMoveProtection(frozenset(cast(list[str], sessions)), unknown),
-                   _process_lifetimes(fields.get("recovery", [])))
+                   ClaudeMoveProtection(frozenset(cast(list[str], sessions)), unknown))
 
 
 def _observation_time(text: str) -> datetime:
@@ -1344,37 +1284,17 @@ class MacCodexStopRequest:
     """Stop each Mac Codex home that holds the login natedev found at zero."""
 
     weekly_zero: WeeklyZero
-    recovery: tuple[ProcessLifetime, ...] = ()
 
     def encode(self) -> str:
-        return json.dumps({"login": self.weekly_zero.login, "observed_at": self.weekly_zero.observed_at.isoformat(),
-                           **_recovery_field(self.recovery)})
+        return json.dumps({"login": self.weekly_zero.login, "observed_at": self.weekly_zero.observed_at.isoformat()})
 
     @classmethod
     def decode(cls, text: str) -> MacCodexStopRequest:
         fields = _mac_stop_object(cast(object, json.loads(text)))
         login, observed = fields.get("login"), fields.get("observed_at")
-        if (fields.keys() - {"login", "observed_at", "recovery"}
-                or not isinstance(login, str) or not login or not isinstance(observed, str)):
+        if set(fields) != {"login", "observed_at"} or not isinstance(login, str) or not login or not isinstance(observed, str):
             raise ValueError("invalid Mac Codex stop request")
-        return cls(WeeklyZero("Codex", login, _observation_time(observed)), _process_lifetimes(fields.get("recovery", [])))
-
-
-def _recovery_field(recovery: tuple[ProcessLifetime, ...]) -> dict[str, object]:
-    return {"recovery": [asdict(process) for process in recovery]} if recovery else {}
-
-
-def _process_lifetimes(value: object) -> tuple[ProcessLifetime, ...]:
-    if not isinstance(value, list):
-        raise ValueError("invalid process lifetime list in the Mac stop")
-    result: list[ProcessLifetime] = []
-    for entry in cast(list[object], value):
-        fields = _mac_stop_object(entry)
-        pid, start = fields.get("pid"), fields.get("start")
-        if type(pid) is not int or pid <= 1 or not isinstance(start, str) or not start:
-            raise ValueError("invalid process lifetime in the Mac stop")
-        result.append(ProcessLifetime(pid, start))
-    return tuple(result)
+        return cls(WeeklyZero("Codex", login, _observation_time(observed)))
 
 
 def _mac_stop_object(value: object) -> dict[str, object]:
@@ -1397,7 +1317,6 @@ def run_mac_codex_stop(request: MacCodexStopRequest, stdin: int) -> HardStopRepo
     from scripts.whoami import agent_accounts
 
     channel = _mac_request_channel(stdin)
-    authorization = MacStopAuthorization(channel, request.weekly_zero)
     login = request.weekly_zero.login.casefold()
 
     def holds_login(home: Path) -> bool:
@@ -1408,7 +1327,6 @@ def run_mac_codex_stop(request: MacCodexStopRequest, stdin: int) -> HardStopRepo
     failures: list[ProcessStopFailure] = []
     awaiting: list[ProcessLifetime] = []
     unverified: list[ProcessStopFailure] = []
-    deferred: list[ProcessLifetime] = []
     for home in agent_accounts.codex_homes(agent_accounts.observe_workers_home()):
         # A linked home shares its folder with the home it names.
         if home.is_symlink() or not holds_login(home):
@@ -1419,13 +1337,12 @@ def run_mac_codex_stop(request: MacCodexStopRequest, stdin: int) -> HardStopRepo
                 raise PermissionError("the Mac Codex login changed before the stop")
 
         report = stop_live(home, before_signal=verify_home_before_signal,
-                           mac_authorization=authorization, recovery=request.recovery)
+                           mac_authorization=MacStopAuthorization(channel, request.weekly_zero))
         killed.extend(report.killed)
         failures.extend(report.failures)
         awaiting.extend(report.awaiting_exit)
         unverified.extend(report.unverified)
-        deferred.extend(report.deferred)
-    return HardStopReport(tuple(killed), tuple(failures), tuple(awaiting), tuple(unverified), tuple(deferred))
+    return HardStopReport(tuple(killed), tuple(failures), tuple(awaiting), tuple(unverified))
 
 
 def run_mac_claude_stop(request: MacClaudeStopRequest, stdin: int) -> HardStopReport:
@@ -1452,8 +1369,7 @@ def run_mac_claude_stop(request: MacClaudeStopRequest, stdin: int) -> HardStopRe
     report = HardStopReport((), ())
     if same_login():
         report = stop_live(home, agent="claude", move_guard=request.protection.protects,
-            before_signal=verify_home_before_signal, mac_authorization=MacStopAuthorization(channel, request.weekly_zero),
-            recovery=request.recovery)
+            before_signal=verify_home_before_signal, mac_authorization=MacStopAuthorization(channel, request.weekly_zero))
     return report
 
 
@@ -1481,6 +1397,12 @@ def decode_mac_stop_report(text: str) -> HardStopReport:
             result.append(ProcessStopFailure(pid(row.get("pid")), reason))
         return tuple(result)
 
+    pending: list[ProcessLifetime] = []
+    for value in entries("awaiting_exit"):
+        row = _mac_stop_object(value)
+        start = row.get("start")
+        if not isinstance(start, str) or not start:
+            raise ValueError("invalid process lifetime in the Mac Claude stop report")
+        pending.append(ProcessLifetime(pid(row.get("pid")), start))
     return HardStopReport(tuple(pid(value) for value in entries("killed")),
-        failures("failures"), _process_lifetimes(fields.get("awaiting_exit")), failures("unverified"),
-        _process_lifetimes(fields.get("deferred", [])))
+        failures("failures"), tuple(pending), failures("unverified"))

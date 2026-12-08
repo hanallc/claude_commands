@@ -2176,7 +2176,7 @@ def quota_recovery_target(row: staff.StaffRow, record: staff.StaffSnapshot, fami
 
 
 def try_quota_member_move(owner: staff.StaffOwner, record: staff.StaffSnapshot,
-                          home: Path | agent_accounts.ClaudeConfigHome, now: datetime, *, mac_zero: bool = False) -> bool:
+                          home: Path | agent_accounts.ClaudeConfigHome, now: datetime) -> bool:
     """Try same-family recovery for the owner of a verified quota stop process."""
     from scripts.production import staff
     from scripts.whoami import quota_state
@@ -2186,7 +2186,7 @@ def try_quota_member_move(owner: staff.StaffOwner, record: staff.StaffSnapshot,
         return False
     if isinstance(moves.member_move_claim(row.id, owner.native_session), moves.MemberMoveClaim):
         return True
-    source = quota_stop_account(family, home, now, mac_zero=True) if mac_zero else quota_stop_account(family, home, now)
+    source = quota_stop_account(family, home, now)
     if not source:
         return False
     staff.require_current_owner(owner)
@@ -2214,17 +2214,15 @@ def account_quota_available(family: member_launch.Family, label: str, home: Path
 
 
 def quota_stop_account(family: member_launch.Family, home: Path | agent_accounts.ClaudeConfigHome,
-                       now: datetime, *, mac_zero: bool = False) -> str:
-    """Return the numbered account when the quota reading or Mac request authorizes a stop."""
+                       now: datetime) -> str:
+    """Return the numbered account when the quota reading permits a stop."""
     if family == "claude":
         identity = account_identity(home)
-        if isinstance(identity, agent_accounts.NumberedAccount) and (mac_zero or isinstance(refusals.claude_weekly_credit_block(
+        if isinstance(identity, agent_accounts.NumberedAccount) and isinstance(refusals.claude_weekly_credit_block(
                 agent_accounts.claude_credits_setting(identity.label),
-                refusals.stored_reading("claude", identity.login, now), now), KnownReset)):
+                refusals.stored_reading("claude", identity.login, now), now), KnownReset):
             return identity.label
     elif isinstance(home, Path) and isinstance(identity := agent_accounts.codex_account(home), agent_accounts.KnownCodexAccount):
-        if mac_zero:
-            return identity.label
         reading = refusals.stored_reading("codex", identity.login, now)
         if (isinstance(agent_accounts.codex_credits_setting(identity.label), agent_accounts.CreditsOff)
                 and isinstance(reading, (FreshReading, StaleReading)) and isinstance(reading.weekly, ReadingWindow)

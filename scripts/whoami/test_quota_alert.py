@@ -201,11 +201,9 @@ class WeeklyZeroHardStopTests(support.CodexZeroEpisodeFixture):
             assert_reads_are_unlocked()
             return stop_account(family, path, now)
 
-        def recover(owner: staff.StaffOwner, _record: staff.StaffSnapshot, _home: Path, _now: datetime, *,
-                    mac_zero: bool = False) -> bool:
+        def recover(owner: staff.StaffOwner, _record: staff.StaffSnapshot, _home: Path, _now: datetime) -> bool:
             self.assertEqual(owner.row, test)
             self.assertEqual(signals, [7])
-            self.assertFalse(mac_zero)
             self.assert_quota_state_unlocked()
             raise subprocess.TimeoutExpired("fixture account move", 1)
 
@@ -234,41 +232,6 @@ class WeeklyZeroHardStopTests(support.CodexZeroEpisodeFixture):
         authority.assert_called_once()
         capacity.assert_called_once()
         self.assertEqual(signals, [7, 8])
-
-    def test_mac_claude_recovery_runs_after_live_stops_and_the_group_claim(self) -> None:
-        reset = self.now + timedelta(days=1)
-        reading = refusals.usage_reading_with_age("claude", {"weekly": {
-            "left": 0, "at": self.now.isoformat(), "resets": reset.isoformat()}}, self.now, timedelta(minutes=10))
-        assert isinstance(reading, refusals.FreshReading)
-        evidence = quota_alert.ExhaustedClaudeAccount("fixture@example.invalid", "claude1", reading, {}, timedelta(minutes=10))
-        leader = ProcessLifetime(41, "fixture-start")
-        claimed = False
-        calls: list[tuple[str, bool, tuple[ProcessLifetime, ...]]] = []
-
-        @contextmanager
-        def group_claim(_group: role_map.ClaudeGroup, _holder: moves.GroupLockHolder) -> Generator[None]:
-            nonlocal claimed
-            claimed = True
-            try:
-                yield
-            finally:
-                claimed = False
-
-        def stop(arguments: tuple[str, ...], *, machine: str, lease: role_map.RequestChannelLease) -> str:
-            self.assertEqual((arguments[0], machine), ("claude-stop-local", "mac"))
-            self.assertGreater(lease.seconds, 0)
-            request = codex_hard_stop.MacClaudeStopRequest.decode(arguments[1])
-            calls.append((request.home_name, claimed, request.recovery))
-            deferred = (leader,) if request.home_name == ".claude1" and not request.recovery else ()
-            return codex_hard_stop.HardStopReport((), (), deferred=deferred).encode()
-
-        with (mock.patch.object(quota_alert.ExhaustedClaudeAccount, "current_reset", return_value=refusals.KnownReset(reset)),
-              mock.patch.object(quota_alert, "_groups_on_accounts", return_value=frozenset({"units"})),
-              mock.patch.object(accounts, "claim_group_selection", side_effect=group_claim),
-              mock.patch.object(role_map, "ssh_role_map", side_effect=stop)):
-            stop_accounts = quota_alert._stop_exhausted_claude_on_mac  # pyright: ignore[reportPrivateUsage]
-            self.assertEqual(stop_accounts((evidence,), lambda: self.now), [])
-        self.assertEqual(calls, [(".claude1", True, ()), (".claude", True, ()), (".claude1", False, (leader,))])
 
     def test_weekly_zero_stops_the_same_login_on_the_mac(self) -> None:
         _ = self.note(1, "off")

@@ -478,6 +478,14 @@ gomez phase 2 supplies the controller shared with the watchdog. Its ancestors pu
 
 **Acceptance gate:** Compare preview with actual recipients. Test zero weekly allowance, credits off, no capacity, a hand move, a stop race, quota refusal and unknown peer reach. Verify the saved family through exhaustion, recovery and the next authorized launch under the Phase 6 policy. Keep both live producers in the expected counts and models at `scripts/accounts/test_status_board.py:288–292`. Change the default from Claude to Codex with both producers active. Require each producer once under its observed account before and after the change. Read the status and Models tables on each fixture job’s launch host. Swap hosts and families. Check local counts, models and names with a fresh, stale, unreadable or absent peer. A peer-only job adds zero displayed roles, counts or names. Test peer payloads through the decoder separately. Restart after either decoder revision changes and require the legacy format until both revisions are verified again. Read twice and require stable totals. End one job and require only its count to fall. Run `./scripts/lib/py -m unittest scripts.accounts.test_next_moves scripts.accounts.test_unit_watchdog scripts.accounts.test_accounts scripts.accounts.test_status_board` and the affected gate.
 
+**Follow-up (Phase 8c, todo).** Protect admitted move claims on the Mac stop path. Phase 8b keeps main's Mac stop: no per-process identity read and no claim check (familyplan, 2026-12-08). The 8b closure review found three faults in the per-process check:
+
+1. A slow Mac recovery move can use up the shared identity deadline. The next leader is then killed without a check of its admitted claim (`scripts/production/codex_hard_stop.py:1252`).
+2. One identity read can use the rest of the Mac request lease, so the stop sends no signal where main sends some (`scripts/production/codex_hard_stop.py:565`).
+3. The login is read once per group of processes. With slow reads, fewer leaders get a signal than on main (`scripts/production/codex_hard_stop.py:1260`).
+
+The Mac stop must send main's signals, in main's order, under every identity read failure, before it withholds a signal for a claim.
+
 ### Phase 9 — Make `/default_models` give one answer in both formats  · status: done
 
 **Depends on:** Phase 4

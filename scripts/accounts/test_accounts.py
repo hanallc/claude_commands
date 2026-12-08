@@ -908,11 +908,9 @@ class AccountsTests(unittest.TestCase):
 
         def stop(home: Path, *, agent: str, move_guard: Callable[[codex_hard_stop.AccountProcess], bool],
                  before_signal: codex_hard_stop.AccountCleanupStep,
-                 mac_authorization: codex_hard_stop.MacStopAuthorization,
-                 recovery: tuple[ProcessLifetime, ...]) -> codex_hard_stop.HardStopReport:
+                 mac_authorization: codex_hard_stop.MacStopAuthorization) -> codex_hard_stop.HardStopReport:
             self.assertEqual((home, agent, mac_authorization.channel.descriptor), (self.main_dir, "claude", read))
             self.assertEqual(mac_authorization.weekly_zero, zero)
-            self.assertEqual(recovery, ())
             protected = codex_hard_stop.AccountProcess(ProcessLifetime(12001, "fixture"), "/opt/claude",
                                                        ("claude",))
             self.assertTrue(move_guard(protected))
