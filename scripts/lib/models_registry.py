@@ -354,6 +354,7 @@ ROLE_LAUNCH_TASKS = {
     "reviewer.model": "design_roles.reviewer",
 }
 ROLE_DEFAULT_KEYS = tuple(ROLE_LAUNCH_TASKS)
+LEGACY_QUOTA_OVERRIDES = "quota_recovery"
 _WORKER_TASKS = {
     "impl": "implement", "implement": "implement", "test": "test", "fix": "fix", "review": "review",
 }
@@ -2081,6 +2082,9 @@ def _role_migration_candidate(before: ConfigurationPair) -> ConfigurationPair:
 """ + remainder
     replacements: list[registry_rows.RowChange] = []
     for key, task in ROLE_LAUNCH_TASKS.items():
+        if task.startswith("direct.") and ("assignments", task) in rows:
+            replacements.append(registry_rows.RowChange(LEGACY_QUOTA_OVERRIDES, task,
+                f"# Keep the legacy quota recovery for this exact worker assignment.\n{task}={key.removesuffix('.model')}"))
         if ("roles", key) not in canonical:
             role = registry_rows.parse_role_key(key).role
             profile = _legacy_role_profile(role, task, rows).value()

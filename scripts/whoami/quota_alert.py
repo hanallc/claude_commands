@@ -1233,6 +1233,7 @@ def registry_assignments() -> dict[str, str]:
     """Read the family for each assignment and canonical role profile."""
     rows = registry_rows.configuration_rows(models_registry.registry_text())
     assignments = {row.key: row.value for row in rows if row.section == "assignments" and row.key}
+    exact_worker_tasks = {row.key: row.value for row in rows if row.section == models_registry.LEGACY_QUOTA_OVERRIDES}
     for row in rows:
         if row.section == "roles" and row.key.endswith(".model"):
             assignments[row.key.removesuffix(".model")] = row.value.partition(":")[0]
@@ -1241,6 +1242,8 @@ def registry_assignments() -> dict[str, str]:
             family = _worker_assignment_family(assignments, task, key)
             if family:
                 _ = assignments.setdefault(key, family)
+                if exact_worker_tasks.get(task) == key or task in assignments:
+                    assignments[task] = family
     return assignments
 
 
@@ -1395,6 +1398,7 @@ def switch_to_claude(state: State, note: AgentNote, stamp: str, owner: agent_acc
             route = role_map.DEFAULT_WORKERS_CLAUDE_ACCOUNT
         assignments = registry_assignments()
         on_codex = codex_work(assignments, switchable_only=True)
+        switch_keys = tuple(on_codex)
         if on_codex:
             previous_route = role_map.read_role_map().workers_claude
             role_map.write_role_map(role_map.WorkersClaudeRouteChange(route, reason, stamp))
@@ -1403,16 +1407,20 @@ def switch_to_claude(state: State, note: AgentNote, stamp: str, owner: agent_acc
             legacy_worker_keys = None
             if "direct" in on_codex and any(task in assignments for task in _WORKER_ASSIGNMENT_KEYS):
                 legacy_worker_keys = tuple(key for task, key in _WORKER_ASSIGNMENT_KEYS.items() if task not in assignments)
-            state["pending_switch"] = PendingClaudeSwitch(owner, stamp, tuple(on_codex), hold,
+            worker_switch = on_codex[0].startswith("worker.")
+            if worker_switch:
+                # Retain exact assignment keys for legacy recovery.
+                exact = {key: task for task, key in _WORKER_ASSIGNMENT_KEYS.items() if task in assignments}
+                switch_keys = tuple(exact.get(key, key) for key in on_codex)
+            state["pending_switch"] = PendingClaudeSwitch(owner, stamp, switch_keys, hold,
                 claude_account, cause, reason, f"{trigger} ({account})", legacy_worker_keys)
             _write_state(state)
         error = None
         if on_codex:
-            worker_switch = on_codex[0].startswith("worker.")
             error = (edit_registry("agents_set_assignment", "worker", "claude", "--quota-worker", *on_codex)
                      if worker_switch else edit_registry("agents_set_all_assignments", "claude"))
         # Record the worker rows even when the CLI save fails.
-        moved = [key for key, family in registry_assignments().items() if key in on_codex and family == "claude"]
+        moved = [key for key, family in registry_assignments().items() if key in switch_keys and family == "claude"]
         confirmed = True
     except (OSError, ValueError) as failure:
         error = str(failure)
@@ -1476,16 +1484,13 @@ def _restoration_keys(saved: tuple[str, ...], current: dict[str, str],
     """Use worker role keys for legacy assignments that migration removed."""
     keys: dict[str, None] = {}
     for key in saved:
-        if key in current:
+        if key in current or key != "direct":
             keys[key] = None
             continue
-        if key == "direct":
-            workers = tuple(worker for worker in _WORKER_ASSIGNMENT_KEYS.values() if worker in current)
-            keys.update(dict.fromkeys((legacy_worker_keys if legacy_worker_keys is not None else workers)
-                                      if workers else (key,)))
-        else:
-            worker = _WORKER_ASSIGNMENT_KEYS.get(key)
-            keys[worker if worker is not None and worker in current else key] = None
+        workers = tuple(worker for worker in _WORKER_ASSIGNMENT_KEYS.values() if worker in current)
+        # An old record with only direct restores all four worker passes after migration.
+        keys.update(dict.fromkeys((legacy_worker_keys if legacy_worker_keys is not None else workers)
+                                  if workers else (key,)))
     return tuple(keys)
 
 

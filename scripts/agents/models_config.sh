@@ -1216,6 +1216,7 @@ agents_set_assignment() {
 
 _agents_set_worker_assignments() {
     local family="$1" index key task current pair tmp_file edits="" saved_codex="" current_family
+    local row assignment cli_edits=""
     local -a cli_changes=()
     shift
     for index in "${!_models_role_keys[@]}"; do
@@ -1251,13 +1252,12 @@ _agents_set_worker_assignments() {
     _models_apply_role_edits "$tmp_file" "$saved_codex" direct.codex || return $?
     # Legacy recovery leaves the CLI family on Claude.
     if [[ "$family" == claude && -z "$(_agents_pinned_family cli)" ]]; then
-        if _models_registry_has_key assignments cli; then
-            local row assignment cli_edits=""
-            while IFS= read -r row; do
-                assignment="${row%%=*}"
-                [[ "$assignment" == cli || "$assignment" == cli.* ]] || continue
-                cli_edits+="$assignment=claude"$'\n'
-            done < <(_models_config_section_values assignments)
+        while IFS= read -r row; do
+            assignment="${row%%=*}"
+            [[ "$assignment" == cli || "$assignment" == cli.* ]] || continue
+            cli_edits+="$assignment=claude"$'\n'
+        done < <(_models_config_section_values assignments)
+        if [[ -n "$cli_edits" ]]; then
             _models_apply_role_edits "$tmp_file" "$cli_edits" assignments || return $?
         elif _agents_cli_function_family >/dev/null; then
             cli_changes=(family-sweep claude)
