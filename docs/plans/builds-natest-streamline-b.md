@@ -107,8 +107,8 @@ The `berth` row includes `berth/tests`. The `prioritize` row includes `prioritiz
 
 ### Owner evidence
 
-Current ownership follows [builds production](builds-production.md), [linus production](linus-production.md), and the [natest plan](builds-natest.md).
-`builds-production.md` assigns `buildlog/test_mac_idle.py` and `buildlog/test_port_lint.py` to verify-unit.
+Current ownership follows [builds production](builds-production-live.md), [linus production](linus-production-live.md), and the [natest plan](builds-natest.md).
+`builds-production-live.md` assigns `buildlog/test_mac_idle.py` and `buildlog/test_port_lint.py` to verify-unit.
 It assigns `copies/test_copy_guard.py` to verify-unit and `copies/test_copies.py` to queue-unit.
 It does not assign the two other copy test modules by name. Their owner remains unknown.
 The same document names shutdown-unit under sdlc for production rename and worker identity.
