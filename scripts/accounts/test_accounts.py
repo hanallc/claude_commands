@@ -183,11 +183,17 @@ class PaneMoveFixture(Protocol):
     stop: Callable[[staff.StaffRow, herdr.Herdr], bool]
     panes: Callable[[], list[herdr.PaneIdentity]]
     prompt: Callable[..., None]
+    launch_directories: list[Path]
 
     def process_starts(self) -> AbstractContextManager[None]: ...
 
-    def add(self, row: staff.StaffRow, pane: str, *, family: Literal["claude", "codex"] = "claude",
-            live: bool = True) -> None: ...
+    def run(self, *arguments: str, deadline: float = ...) -> str: ...
+
+    def end_agent(self, pane: str) -> None: ...
+
+    def add(self, row: staff.StaffRow, pane: str, *, live: bool = True,
+            family: Literal["claude", "codex"] = "claude", terminal: str = "",
+            label: str = "", workspace: str = "w1", tab: str = "w1:t1") -> None: ...
 
 
 def pane_move_fixture() -> PaneMoveFixture:
