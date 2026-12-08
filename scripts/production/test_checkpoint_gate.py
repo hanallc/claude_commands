@@ -102,6 +102,16 @@ class CheckpointGateTests(unittest.TestCase):
         self.assertEqual(checkpoint_gate.red_names(command, output), names)
         self.assertEqual(checkpoint_gate.only_tests(command, names), [*command, "--module", "lib/test_gate.py"])
 
+    def test_red_names_ignores_gate_headings_in_module_output(self) -> None:
+        output = dedent("""\
+            --- production/test_gate_suites.py exit=1 ---
+            --- fixture/test_first.py exit=1 ---
+            --- fixture/test_second.py rerun alone exit=1 ---
+            --- production/test_gate_suites.py passed on rerun alone; first run exit=1 ---
+            --- end module failure ---
+            """)
+        self.assertEqual(checkpoint_gate.red_names(GATE, output), frozenset({"production/test_gate_suites.py"}))
+
     def test_batch_probe_keeps_the_outside_daily_limit_words(self) -> None:
         words = "nate: linus merge runs may break the cap"
         gate = ["env", "HERDR_BIN=/nonexistent/herdr", *GATE[:2], "--checkout", ".", "--tests-only"]

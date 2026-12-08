@@ -9,7 +9,7 @@ import shutil
 import signal
 import subprocess
 import tomllib
-from collections.abc import Generator, Mapping, Sequence
+from collections.abc import Generator, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager, suppress
 from contextvars import ContextVar
 from datetime import datetime
@@ -341,9 +341,27 @@ def failed_tests(output: str) -> frozenset[str]:
 
 
 # A failed module in the gate output: `--- accounts/test_accounts.py exit=1 ---`.
-GATE_RED = re.compile(r"^--- (\S+) (?:rerun alone )?exit=(-?\d+) ---$", re.MULTILINE)
+GATE_RED = re.compile(r"--- (\S+) (?P<rerun>rerun alone )?exit=(?P<status>-?\d+) ---")
 # A module that passed when the gate ran it again alone.
-GATE_GREEN_ALONE = re.compile(r"^--- (\S+) passed on rerun alone; first run exit=", re.MULTILINE)
+GATE_GREEN_ALONE = re.compile(r"--- (\S+) passed on rerun alone; first run exit=")
+GATE_FAILURE_END = "--- end module failure ---"
+
+
+def gate_headings(output: str) -> Iterator[re.Match[str]]:
+    """Yield gate headings outside the body of each module failure block."""
+    lines = output.splitlines()
+    remaining_ends = lines.count(GATE_FAILURE_END)
+    in_failure = False
+    for line in lines:
+        if line == GATE_FAILURE_END:
+            remaining_ends -= 1
+            in_failure = False
+        elif not in_failure:
+            match = GATE_RED.fullmatch(line) or GATE_GREEN_ALONE.match(line)
+            if match is not None:
+                # Only a plain exit heading can open a block. The summary has no end lines.
+                in_failure = bool(remaining_ends and match.re is GATE_RED and match["rerun"] is None)
+                yield match
 
 
 def runs_gate(command: Sequence[str]) -> bool:
@@ -354,8 +372,14 @@ def red_names(command: Sequence[str], output: str) -> frozenset[str]:
     """Return the failed modules for a gate command or the failed nextest tests for another command."""
     if not runs_gate(command):
         return failed_tests(output)
-    green = frozenset(GATE_GREEN_ALONE.findall(output))
-    return frozenset(match[1] for match in GATE_RED.finditer(output) if match[2] != "0") - green
+    red: set[str] = set()
+    green: set[str] = set()
+    for match in gate_headings(output):
+        if match.re is GATE_GREEN_ALONE:
+            green.add(match[1])
+        elif match["status"] != "0":
+            red.add(match[1])
+    return frozenset(red - green)
 
 
 def mac_gate_red(step: CheckpointTestStep, result: subprocess.CompletedProcess[str],
@@ -368,14 +392,17 @@ def mac_gate_red(step: CheckpointTestStep, result: subprocess.CompletedProcess[s
     if "Mac Linux guest gate failed" not in lines or any(line.startswith("REFUSED: ") for line in lines):
         return False
     guest_jobs = "\n".join(lines[lines.index("Mac Linux guest gate failed") + 1:])
-    failures = [(match[1], match[2]) for match in GATE_RED.finditer(guest_jobs) if match[2] != "0"]
+    failures = [(match[1], match["status"]) for match in gate_headings(guest_jobs)
+                if match.re is GATE_RED and match["status"] != "0"]
     return (names == frozenset(name for name, _ in failures)
             and all(name.endswith(".py") and status == "1" for name, status in failures))
 
 
 def gate_rerun_red(command: Sequence[str], output: str) -> frozenset[str]:
     """Read modules that failed before passing a rerun."""
-    return frozenset(GATE_GREEN_ALONE.findall(output)) if runs_gate(command) else frozenset()
+    if not runs_gate(command):
+        return frozenset()
+    return frozenset(match[1] for match in gate_headings(output) if match.re is GATE_GREEN_ALONE)
 
 
 def gate_command_words(command: Sequence[str]) -> Sequence[str]:
@@ -421,7 +448,8 @@ def batch_module_command(red: RedStep, checkout: Path, probe: Path) -> list[str]
 def batch_probe_reproduced(command: Sequence[str], output: str, modules: frozenset[str]) -> bool:
     """Require an ordinary test failure for each selected module."""
     return (red_names(command, output) == modules
-            and all(match[2] == "1" for match in GATE_RED.finditer(output) if match[1] in modules))
+            and all(match["status"] == "1" for match in gate_headings(output)
+                    if match.re is GATE_RED and match[1] in modules))
 
 
 def only_tests(command: list[str], names: frozenset[str]) -> list[str]:
