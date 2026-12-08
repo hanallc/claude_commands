@@ -5921,7 +5921,12 @@ def _remove_checked_finished_worktree(row: FinishedWorktree, snapshot: staff.Sta
         return 0
     size = directory_blocks(str(row.path))
     try:
-        result = worktrees.git(row.source, "worktree", "remove", str(row.path), check=False)
+        # A process that takes the checkout lock after the check above makes this removal stop.
+        with finished_worktrees.hold_checkout_lock(row.path):
+            result = worktrees.git(row.source, "worktree", "remove", str(row.path), check=False)
+    except BlockingIOError:
+        print(f"kept {str(row.path)!r}: {finished_worktrees.WorktreeKeepReason.LOCK_HELD.value}")
+        return 0
     except (OSError, subprocess.SubprocessError) as error:
         detail = removal_guard.single_line(error)
     else:
