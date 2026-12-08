@@ -131,6 +131,8 @@ class ProfileSwitchLaunch:
     environment: dict[str, str]
     arguments: tuple[str, ...]
     admission: worker_admission.WorkerStartAllowed | DirectorSwitchAdmission
+    expected_native: str = ""
+    record_start: Callable[[staff.StaffId], None] | None = None
 
     @property
     def home(self) -> staff.SessionHome:
@@ -293,12 +295,7 @@ def retain_profile_berth(launch: ProfileSwitchLaunch, handoff: phase_reservation
 
 
 def profile_switch_pane(launch: ProfileSwitchLaunch, client: herdr.Herdr) -> str:
-    """Find the unique pane reserved for this operation, or create it once."""
-    panes = [pane["pane_id"] for pane in client.panes() if pane.get("label") == launch.title]
-    if len(panes) > 1:
-        raise ValueError("more than one pane matches the profile switch")
-    if panes:
-        return panes[0]
+    """Open a pane for this operation."""
     return herdr.open_tab(client.session, launch.workspace, launch.title, str(launch.directory), launch.environment)
 
 
@@ -347,14 +344,20 @@ def claude_account_model(model: str, home: Path, timeout: float) -> str:
 
 def start_profile_destination(launch: ProfileSwitchLaunch, pane: str, client: herdr.Herdr, *,
                               started_at: datetime) -> ProvedSwitchDestination:
-    """Start in the reserved pane only when its original shell still owns it."""
+    """Bind a new launch or verify the native ID saved for this pane."""
     from scripts.agents import remote
 
+    launch_key = "STAFF_PROFILE_SWITCH_LAUNCH"
+    launch_marker = ""
     if isinstance(client.pane_activity(pane), herdr.PaneAtShell):
         environment = herdr.prepare_session_environment("", str(launch.directory), launch.environment,
                                                           herdr.NO_ENVIRONMENT_REMOVALS)
         if isinstance(environment, nix_env.Refused):
             raise ValueError(str(environment))
+        if not launch.expected_native:
+            launch_marker = uuid4().hex
+            environment = replace(environment, env={**environment.env, launch_key: launch_marker},
+                                  unset_environment=environment.unset_environment - {launch_key})
         terminal = client.command_terminal(pane)
         configured = member_launch.ConfiguredLaunch(accounts.numbered_account_label(launch.account.label, launch.settings.kind),
             member_launch.ModelId(launch.settings.model), member_launch.Effort(launch.settings.effort), launch.home.path)
@@ -366,8 +369,19 @@ def start_profile_destination(launch: ProfileSwitchLaunch, pane: str, client: he
             raise ProfileDestinationNotStarted(started.outcome.reason)
         if isinstance(started.outcome, herdr.PromptNotSubmitted):
             raise ValueError(started.outcome.reason)
+        if started.pane != pane:
+            raise ValueError("the launch pane does not match the saved switch")
+    elif not launch.expected_native:
+        raise ValueError("the destination pane has no saved native ID")
     native = client.foreground_launch(pane, launch.settings.kind)
     identity = staff.native_id(native.process.current_identity)
+    if launch.expected_native:
+        if identity != launch.expected_native:
+            raise ValueError("the destination native ID does not match the saved switch")
+    elif native.process.environment.get(launch_key) != launch_marker:
+        raise ValueError("the destination process does not match this switch launch")
+    if launch.record_start is not None:
+        launch.record_start(identity)
     try:
         pane_record.verify_native_profile(launch.settings, native.arguments, native.process.environment, launch.home.path)
         if _switch_permissions(native.arguments) != _switch_permissions(launch.arguments):

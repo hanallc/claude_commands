@@ -80,6 +80,46 @@ READ_TAB_SESSIONS = herdr.Herdr.tab_sessions
 PREPARE_SESSION_ENVIRONMENT = herdr.prepare_session_environment
 
 
+class ProfileSwitchPaneTests(unittest.TestCase):
+    def test_profile_switch_opens_a_new_pane_when_the_label_matches(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            client = herdr.Herdr("fixture")
+            member = staff.StaffRow(staff.StaffId(fixture_runtime_id("member")), "producer", "member", staff.STAFF_ROOT,
+                                    current_session=staff.native_id(fixture_runtime_id("member-native")))
+            launch = restart.ProfileSwitchLaunch(member, models_registry.LaunchSettings("codex", "gpt-test", "high", ""),
+                accounts.CodexWorkersAccount("codex1", root / ".codex1"), root, "fixture-workspace", "same label", {}, (),
+                restart.DirectorSwitchAdmission())
+            with (patch.object(client, "panes", return_value=[{"pane_id": "w1:p1", "label": launch.title}]),
+                  patch.object(herdr, "open_tab", return_value="w1:p2") as opened):
+                self.assertEqual(restart.profile_switch_pane(launch, client), "w1:p2")
+            opened.assert_called_once_with(client.session, launch.workspace, launch.title, directory, {})
+
+    def test_profile_switch_reuses_only_the_saved_native_id(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            client = herdr.Herdr("fixture")
+            member = staff.StaffRow(staff.StaffId(fixture_runtime_id("member")), "producer", "member", staff.STAFF_ROOT,
+                                    current_session=staff.native_id(fixture_runtime_id("member-native")))
+            identity = staff.native_id(fixture_runtime_id("unrelated"))
+            native = herdr.NativeAgentProcess(herdr.PaneSessionReport(identity), "fixture", {})
+            foreground = herdr.ForegroundLaunch(native, 123, directory, ["codex"])
+            launch = restart.ProfileSwitchLaunch(member, models_registry.LaunchSettings("codex", "gpt-test", "high", ""),
+                accounts.CodexWorkersAccount("codex1", root / ".codex1"), root, "fixture-workspace", "same label", {}, (),
+                restart.DirectorSwitchAdmission())
+            now = datetime.now(timezone.utc)
+            with (patch.object(client, "pane_activity", return_value=herdr.PaneRunning(("codex",))),
+                  patch.object(client, "foreground_launch", return_value=foreground) as observe,
+                  patch.object(herdr, "launch_prepared_agent") as start):
+                with self.assertRaisesRegex(ValueError, "no saved native ID"):
+                    _ = restart.start_profile_destination(launch, "w1:p1", client, started_at=now)
+                observe.assert_not_called()
+                bound = replace(launch, expected_native=fixture_runtime_id("destination"))
+                with self.assertRaisesRegex(ValueError, "native ID does not match"):
+                    _ = restart.start_profile_destination(bound, "w1:p1", client, started_at=now)
+                start.assert_not_called()
+
+
 READ_CONFIG = conf.read
 ENUMERATE_RUNNING_SESSIONS = session_records.enumerate_running_sessions
 
