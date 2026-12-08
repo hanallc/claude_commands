@@ -482,9 +482,3 @@ The report retains both statuses, wall times, and largest-process peak RSS value
 Different statuses on one machine mean `flaky`.
 A flaky natedev test makes the comparison `inconclusive`.
 Missing measurements mean `incomplete`.
-
-## Remove old Hana images
-
-1. Run `deploy.py remove-images --workload hana` to list unused images from the former Hana deployment.
-2. Verify that each listed image belongs to the former Hana deployment.
-3. Run `deploy.py remove-images --workload hana --approve-destroy` to remove the listed images and their unshared snapshots.
