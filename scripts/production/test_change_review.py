@@ -7609,6 +7609,14 @@ class RepositoryTest(unittest.TestCase):
         self.assertEqual(change_review.missing(commits), [])
         self.assertEqual(change_review.visible(commits), [GRID_WITH_IMAGE])
 
+    def test_a_commit_with_markdown_and_a_test_needs_no_line(self) -> None:
+        _ = (self.repo / "a.md").write_text("Test notes\n", encoding="utf-8")
+        _ = self.git("add", "a.md")
+        checkpoint = self.commit("test_a.py", "Add a test and its notes")
+        commit, = change_review.unit_commits(self.repo, checkpoint, self.previous, "merge")
+        self.assertCountEqual(commit.files, ("a.md", "test_a.py"))
+        self.assertEqual(change_review.missing([commit]), [])
+
     def test_a_fix_with_no_review_line_is_refused(self) -> None:
         _ = self.commit("review notes.md", "docs(2529): explain the fix")
         subject = "fix(2529): repair the console"

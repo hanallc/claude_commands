@@ -60,7 +60,7 @@ On exit 1 report its one line.
 ## Commit lines
 
 The merge gate requires a `Change-Review:` line on each incoming non-merge commit, regardless of its subject.
-A commit that changes only Markdown or only tests can omit the line.
+A commit can omit the line if every changed file is Markdown or matches a test path.
 Use `Change-Review: none — <reason>` when the commit has no visible result.
 Every supplied line must follow the format.
 

@@ -543,7 +543,7 @@ A run that stopped, failed, or waits on a decision has no finish in its record, 
     run marks it active and its end-of-run as-built pass closes it
     (`/showrunner:proposal`).
 17. **Change review.** Each incoming non-merge commit needs a `Change-Review:` line.
-    A commit that changes only Markdown or only tests can omit the line.
+    A commit can omit the line if every changed file is Markdown or matches a test path.
     Use `Change-Review: none — <reason>` for a commit with no visible result.
     Every supplied line must follow the format in `commands/change_review.md`.
     Use `/change_review add` for a ready change with no automatic row.

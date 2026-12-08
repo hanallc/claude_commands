@@ -4,7 +4,7 @@
 A visible trailer requires three fields and a final image <id>, with optional after <step> before the image.
 An invisible change uses Change-Review: none — <reason>.
 Every supplied review line must parse, whatever the commit subject.
-Each incoming non-merge commit requires a review line unless it changes only Markdown or only tests.
+Each incoming non-merge commit requires a review line unless every changed file is Markdown or matches a test path.
 See commands/change_review.md for actions, list selection, urgency, verdicts, and scratch folders.
 
 An open Production cell holds its unit's fixed staff id or its showrunner's fixed staff id.
@@ -300,8 +300,8 @@ def _test_path(name: str) -> bool:
 
 
 def needs_trailer(_subject: str, files: tuple[str, ...]) -> bool:
-    """Require a line unless the commit changes only Markdown or only tests."""
-    return not (files and (all(name.endswith(".md") for name in files) or all(map(_test_path, files))))
+    """Require a line unless every changed file is Markdown or matches a test path."""
+    return not files or any(not name.endswith(".md") and not _test_path(name) for name in files)
 
 
 def refusal_summary(refused: list[str]) -> str:

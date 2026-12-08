@@ -673,7 +673,7 @@ For each distinct user-visible result:
 2. Read every `change review: ok` line from `merge_checkpoint.py`.
    Identify each `C<n>` row by the list path on its report line.
    The script checks the `Change-Review:` line on each incoming non-merge commit.
-   A commit can omit the line if all its changed files are Markdown or all are tests.
+   A commit can omit the line if every changed file is Markdown or matches a test path.
    On a `change review: failed` line, add the missing rows to the named list.
    On a `change review: drift` line, add the missing rows for the named merge.
 3. Run `~/.claude/scripts/lib/py
