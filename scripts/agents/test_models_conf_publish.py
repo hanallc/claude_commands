@@ -638,9 +638,10 @@ class SharedRegistryTests(RegistryFixture):
         store = models_registry.store_registry
 
         def store_then_peer_write(registry: Path, before: str, after: str, description: str, *,
-                                  additive_catalog: bool = False) -> str:
+                                  additive_catalog: bool = False, keep_quota_overrides: bool = False) -> str:
             # The real writer releases its lock before the peer writes.
-            result = store(registry, before, after, description, additive_catalog=additive_catalog)
+            result = store(registry, before, after, description, additive_catalog=additive_catalog,
+                           keep_quota_overrides=keep_quota_overrides)
             _ = self.registry.write_text(peer)
             return result
 
