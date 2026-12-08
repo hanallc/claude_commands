@@ -160,9 +160,9 @@ On December 4, 33 account moves succeeded, with a 31.9-second median and a 116.1
 - `scripts/direct/progress_history.py`, `scripts/production/worker_admission.py`: a restored cross-family role gets only the catch-up context; restored stage-two prompts drop the full-transcript instruction, and catch-up replay keeps the stage-two prompt hash.
 - Open with wednesday: `worker_panes.py:2712` must pass `CatchUpHandoff.opening()` as the startup context.
 
-### Phase 3c — Restore entry fixes for the switch  · status: todo
+### Phase 3c — Restore entry fixes for the switch  · status: done
 
-**Depends on:** Phase 3b (`b9ba36045c`). Branch `pugsley-w3c`.
+**As built:** on branch `pugsley-w3c` (`8f9b2de6aa`) from Phase 3b (`b9ba36045c`). Same-host in-place import uses an explicit opt-in in `progress_history.py`; every other caller keeps the overlap refusal.
 
 gomez's switch review found three blockers in `restore_for_switch`. Fix them in `scripts/backup/state_backup_peer.py`, its tests and `docs/as-built/state-backup.md`:
 1. A worker-only switch group exports and restores a real peer revision without a director claim.
