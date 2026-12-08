@@ -5416,11 +5416,13 @@ window.accountsMoveAdapter={
   const combinedPreview=previews.at(-1);
   check(combinedPreview?.request.scope.member===unit.id && combinedPreview.request.target.profile===desired &&
    combinedPreview.request.target.account==='claude2','the same preview sends both changes for one member');
-  const combinedPending={...combined,operation_id:prefix+'-combined-op',state:'pending'};
-  resultRows=[combinedPending];
-  receipts.set(combinedPending.operation_id,combinedPending);
+  const combinedScheduled={...combined,operation_id:prefix+'-combined-op',state:'saved'};
+  resultRows=[combinedScheduled];
+  receipts.set(combinedScheduled.operation_id,combinedScheduled);
   submit.click();await flush();
   assertApply(applies[3],combinedPreview);
+  check(receipt(unit,'saved') && profileStatus(unit)==='saved' && !receipt(unit,'pending'),
+   'a scheduled member move shows as saved');
 
   const workerDefault='codex:sol:high';
   const removed=row(worker,workerDefault,worker.account,'worker.review',10);

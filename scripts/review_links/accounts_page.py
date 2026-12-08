@@ -3249,6 +3249,9 @@ function findProfileEntry({moveProfileEntry,moveGroup,moveProfileKey,moveSelecte
   dataset.moveProfileEntry===moveProfileEntry && dataset.moveGroup===moveGroup &&
   dataset.moveProfileKey===moveProfileKey && dataset.moveSelectedMember===moveSelectedMember);
 }
+function pendingRemoval(receipts){
+ return receipts?.some(receipt=>receipt.target?.remove_override && receiptState(receipt)==='pending');
+}
 function renderMemberProfiles(){
  const section=view.querySelector('[data-member-profiles]');
  if(!moveAdapter || !section || (moveEndpoint && !moveEndpoint.ready)) return;
@@ -3302,8 +3305,9 @@ function renderMemberProfiles(){
   if(!member.override && !state) continue;
   const row=document.createElement('p');
   row.append(member.name+' · '+member.group+' · '+member.profile);
-  if(member.override) row.append(profileEntry('Change',member.group,'change',member.id),
-   profileEntry('Remove',member.group,'remove',member.id));
+  const retry=pendingRemoval(history.get(member.id));
+  if(member.override) row.append(profileEntry('Change',member.group,'change',member.id));
+  if(member.override || retry) row.append(profileEntry(retry ? 'Retry removal' : 'Remove',member.group,'remove',member.id));
   if(state) row.append(memberMoveMark(member.id,state));
   section.append(row);
  }
@@ -3477,9 +3481,10 @@ async function previewMove(){
 function refreshMoveSelection(){
  if(!moveDialog.hasAttribute('data-shared-move')) return;
  const member=moveMemberForSelection();
+ const canRemove=member?.override || pendingRemoval(moveHistoryByMember().get(member?.id));
  moveFields.querySelector('[data-move-member-text]').textContent=moveMember.selectedOptions[0]?.textContent ?? '';
- moveRemove.closest('[data-move-remove-row]').hidden=!member?.override;
- if(!member?.override) moveRemove.checked=false;
+ moveRemove.closest('[data-move-remove-row]').hidden=!canRemove;
+ if(!canRemove) moveRemove.checked=false;
  moveProfile.disabled=moveRemove.checked;
  moveFields.querySelector('[data-move-profile-label]').hidden=moveRemove.checked;
  moveFields.querySelector('[data-move-inherited]').hidden=!moveRemove.checked;
@@ -3490,7 +3495,7 @@ function refreshMoveSelection(){
  void previewMove();
 }
 function receiptState(member){
- if(member.next_job && member.state==='saved') return 'saved';
+ if(member.state==='saved') return 'saved';
  const proof=member.proof;
  if(member.state==='proved' && proof && member.desired_profile && member.desired_account &&
     member.revision!=null && proof.profile===member.desired_profile &&

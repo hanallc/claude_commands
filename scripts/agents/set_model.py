@@ -1325,6 +1325,7 @@ def _restore_profile_row(change: ProfileRowRollback) -> None:
 def _apply_profile_member(member: PreparedProfileMember, expected: ProfileMemberResult, prepared: PreparedProfileMove,
                           target: ProfileMoveTarget, operation: str,
                           rollback_rows: dict[str, ProfileRowRollback]) -> ProfileMemberResult:
+    from scripts.accounts import pane_moves
     from scripts.agents import stop_results, stop_resume
 
     result = expected.copy()
@@ -1378,6 +1379,10 @@ def _apply_profile_member(member: PreparedProfileMember, expected: ProfileMember
             return result
         if proof.state is not SessionState.CONFIRMED or proof.account != expected["account"]:
             result["status"], result["reason"] = "pending", proof.reason or "the native account is unconfirmed"
+            return result
+        if target.account and row.kind == "worker" and not pane_moves.finish_worker_authority_claim(
+                row.id, expected["account"], operation=operation):
+            result["status"], result["reason"] = "pending", "move completion unconfirmed"
             return result
         result["observed_account"] = proof.account
     result["status"], result["reason"] = "confirmed", ""
