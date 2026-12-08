@@ -3984,6 +3984,61 @@ class WorkerCommandTests(unittest.TestCase):
             self.assertIs(result, worker.DispatchSubmission.SUBMITTED)
             self.assertEqual(self.agent.compactions, [(current.pane, before)])
 
+    def test_live_dispatch_preserves_staff_exceptions(self) -> None:
+        current = self.opened("impl-live")
+        for error in (staff.StaffRefused("staff refused"), staff.StaffUnreadable("staff unreadable")):
+            with (self.subTest(error=type(error).__name__),
+                  patch.object(worker, "_dispatch_ready", return_value=current),
+                  patch.object(worker, "_compact_before_dispatch"),
+                  patch.object(worker, "_agent_command", side_effect=error),
+                  redirect_stderr(io.StringIO()) as output):
+                with self.assertRaises(type(error) if isinstance(error, staff.StaffRefused) else OSError) as raised:
+                    _ = worker.dispatch_turn(self.fixture.parent.id, current, self.fixture.world, "prompt", "stage",
+                                             run=self.run_dir, instance_id="pass",
+                                             before_input=lambda _: worker_panes.CloseAllowed())
+                if isinstance(error, staff.StaffRefused):
+                    self.assertIs(raised.exception, error)
+                else:
+                    self.assertIs(raised.exception.__cause__, error)
+                    self.assertEqual(str(raised.exception), f"staff unreadable; prompt delivered to pane {current.pane}")
+                self.assertEqual(output.getvalue(), "")
+
+    def test_confirmed_live_dispatch_does_not_read_recovery_authority(self) -> None:
+        current = self.opened("impl-live")
+        completion = "saved-stage"
+        saved = {"confirmed_delivery_ids": [completion], "assignment_recovery": {"completion_id": completion}}
+        with (staff.supplied_snapshot(staff.snapshot()),
+              patch.object(progress_history, "dispatch_submission_record", return_value=saved),
+              patch.object(staff, "authority_snapshot", wraps=staff.authority_snapshot) as authority,
+              patch.object(worker, "_agent_command") as send_prompt):
+            result = worker.dispatch_turn(self.fixture.parent.id, current, self.fixture.world, "prompt", completion,
+                                          run=self.run_dir, instance_id="pass",
+                                          before_input=lambda _: worker_panes.CloseAllowed())
+        self.assertIs(result, worker.DispatchSubmission.SUBMITTED)
+        authority.assert_not_called()
+        send_prompt.assert_not_called()
+
+    def test_renamed_live_worker_uses_base_dispatch_for_an_unconfirmed_stage(self) -> None:
+        suffix = uuid4().hex[:8]
+        opened = self.opened(f"i1716-{suffix}-3-worker")
+        live = replace(opened, row=staff.rename(opened.row.id, f"live-{suffix}"))
+        instance = str(uuid4())
+        completion = f"{instance}-2"
+        saved = {"assignment_recovery": {"completion_id": completion}}
+        hold = worker_panes.DispatchHoldsWorker("fixture hold")
+        with (staff.supplied_snapshot(staff.snapshot()),
+              patch.object(progress_history, "dispatch_submission_record", return_value=saved),
+              patch.object(staff, "authority_snapshot", wraps=staff.authority_snapshot) as authority,
+              patch.object(worker, "dispatch_receipt", return_value=worker.DispatchNotSubmitted()),
+              patch.object(worker, "_agent_command") as send_prompt,
+              redirect_stderr(io.StringIO()) as errors):
+            result = worker.dispatch_turn(self.fixture.parent.id, live, self.fixture.world, "prompt", completion,
+                                          run=self.run_dir, instance_id=instance, before_input=lambda _: hold)
+        self.assertIs(result, worker.ExitCode.BUSY)
+        self.assertIn("fixture hold", errors.getvalue())
+        authority.assert_not_called()
+        send_prompt.assert_not_called()
+
     def test_long_dispatch_waits_without_submitting_again(self) -> None:
         self.agent.finish_after = 3
         self.assertIs(self.dispatch(), worker.DispatchSubmission.SUBMITTED)

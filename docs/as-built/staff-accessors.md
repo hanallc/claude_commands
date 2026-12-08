@@ -385,6 +385,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/production/owner_move.py` | read | snapshot, active, by_id, page_name and qualified_name read the holder of each item, resolve its unit field and the Owner cells, and name its producer |
 | `scripts/production/producer_map_rows.py` | read | snapshot, active and by_id check and name each producer_map row that /tune saves |
 | `scripts/production/log_backup.py` | read | none (StaffRefused, StaffUnreadable exceptions) |
+| `scripts/backup/state_backup_peer.py` | read and write | Read the test member, owner generation, receipt, open run, and delivery evidence from the staff record. Use `row_operation`, `fence_switch_owner`, and `publish_switch_owner` for managed recovery. |
 | `scripts/production/checkpoint_gate.py` | read | snapshot |
 | `scripts/production/merge_checkpoint.py` | read | snapshot |
 | `scripts/production/merge_checkpoint_test_support.py` | write | native_id, update_current_session |
@@ -516,6 +517,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/style/unit_files.py` | read | snapshot |
 | `scripts/test_times/show.py` | read | snapshot and MemberSources.member select the showrunner document for module rankings. |
 | `scripts/usage/agents_log.py` | read | local_snapshot, OpenRun |
+| `scripts/usage/collect.py` | read | local_snapshot, RecordedOwnership and worktree_host identify test sessions and dated test producer receipts. StaffAbsent and StaffUnreadable identify an unavailable snapshot. |
 | `scripts/usage/outcomes.py` | read | snapshot |
 | `scripts/usage/transcript_retention.py` | read | local_snapshot |
 | `scripts/usage/usage_report.py` | read | snapshot |

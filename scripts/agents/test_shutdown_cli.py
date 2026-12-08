@@ -343,6 +343,34 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             with self.subTest(kind=kind):
                 self.check_combined_director_submission(kind)
 
+    def test_set_model_switch_restores_a_real_peer_revision_for_a_producer_without_a_run(self) -> None:
+        from scripts.lib.conf_fixture import APPROVED_MODEL_PROFILES
+        from scripts.lib.fixture_test_support import set_up_fixture
+
+        fixture = set_up_fixture(self.addCleanup, test_stop_resume.StopResumeTests())
+        machine = remote.local_machine()
+        name = "i1716-gomez-13-peer-producer"
+        member = fixture_member("producer", name=name, worktree=staff.PresentWorktree(machine, fixture.root))
+        member = staff.set_home(member.id, staff.SessionHome(fixture.root / ".claude3"))
+        member = staff.publish_owner(member, member.current_session, "claude", machine,
+                                     started_at=datetime.now(timezone.utc))
+        self.assertIsInstance(member.run, staff.NoRun)
+        registry = models_registry.registry_path()
+        _ = write_registry(registry, {"roles": {f"producer.{name}.model": "claude:opus:high"}},
+                           base_text=registry.read_text() + APPROVED_MODEL_PROFILES)
+        fixture.select_launch_account("workers", "codex1")
+        account = accounts.CodexWorkersAccount("codex1", fixture.root / ".codex1")
+        peer = test_stop_resume.ProfileSwitchRevision(self)
+        with (peer.connected((member,)), mock.patch.object(accounts, "check_profile_switch_account", return_value=account)):
+            code, output, errors = self.invoke(["set-model", "producers", "gpt-test", "high", "--member", name])
+            self.assertEqual(code, 0, errors or output)
+            report = cast(set_model.ModelPreview, json.loads(output))
+            self.assertEqual(report.get("status"), "confirmed", report)
+            _ = peer.assert_revision(report.get("operation_id", ""), (member,))
+            published = staff.authority_snapshot().by_id(member.id)
+            assert published is not None
+            self.assertIsInstance(published.run, staff.NoRun)
+
     def test_i1716_named_model_command_resumes_its_open_switch_without_a_request_id(self) -> None:
         from scripts.accounts import moves
         from scripts.lib.conf_fixture import APPROVED_MODEL_PROFILES
@@ -362,18 +390,26 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         destination = staff.native_id(fixture_runtime_id(name + "-destination"))
         account = accounts.CodexWorkersAccount("codex1", fixture.root / ".codex1")
         pane = "w1:p6"
-        proof = staff.NativeOwnerStart("codex", machine, datetime.now(timezone.utc))
         arguments = ["set-model", "producers", "gpt-test", "high", "--member", name]
+        peer = test_stop_resume.ProfileSwitchPeer(fixture.root)
+        unreachable = True
 
-        with (mock.patch.object(accounts, "check_profile_switch_account", return_value=account),
+        def start(launch: restart.ProfileSwitchLaunch, reserved: str, _client: herdr.Herdr, *,
+                  started_at: datetime) -> restart.ProvedSwitchDestination:
+            nonlocal unreachable
+            if unreachable:
+                unreachable = False
+                raise OSError("Fixture could not reach the destination pane.")
+            proof = restart.ProvedSwitchDestination(destination, reserved, staff.NativeOwnerStart("codex", machine, started_at))
+            peer.prove(member.id, proof, launch.home)
+            return proof
+
+        with (peer.connected(), mock.patch.object(accounts, "check_profile_switch_account", return_value=account),
               mock.patch.object(stop_resume, "stop", return_value=stop_resume.Stopped(member.current_session, 123)) as stop,
               mock.patch.object(herdr, "read_conversation", return_value=herdr.StoppedConversation()),
               mock.patch.object(restart, "profile_switch_pane", return_value=pane) as reserve,
-              mock.patch.object(restart, "start_profile_destination", side_effect=[
-                  OSError("Fixture could not reach the destination pane."),
-                  restart.ProvedSwitchDestination(destination, pane, proof),
-              ]),
-              mock.patch.object(restart, "resume_profile_work", return_value=herdr.PromptSubmitted(proof.started_at))):
+              mock.patch.object(restart, "start_profile_destination", side_effect=start),
+              mock.patch.object(restart, "resume_profile_work", return_value=herdr.PromptSubmitted(datetime.now(timezone.utc)))):
             code, output, errors = self.invoke(arguments)
             self.assertEqual(code, 1, errors or output)
             pending = cast(set_model.ModelPreview, json.loads(output))
@@ -391,6 +427,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                          ("confirmed", claim.request.operation, pending["request_id"]))
         stop.assert_called_once_with(member.current_session, "claude")
         reserve.assert_called_once()
+        self.assertEqual(peer.imports, [(claim.request.operation, member.id)])
         self.assertIs(moves.read_member_move_claims(member.id).admitted, moves.NoAdmittedMemberMove.NONE)
         owner = staff.resolve_owner(staff.authority_snapshot(), member.id)
         assert isinstance(owner, staff.StaffOwner), owner
@@ -502,6 +539,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         starts: list[tuple[str, str]] = []
         accepted: list[str] = []
         committed: list[str] = []
+        peer = test_stop_resume.ProfileSwitchPeer(root)
         save_result = moves.finish_profile_submission
 
         def stop_source(identity: str, family: str) -> stop_resume.Stopped:
@@ -519,8 +557,10 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             claim = moves.read_member_move_claims(director.id).admitted
             assert isinstance(claim, moves.MemberMoveClaim)
             self.assertEqual(claim.request.account, launch.account.label)
-            proof = staff.NativeOwnerStart(launch.settings.kind, remote.local_machine(), started_at)
-            return restart.ProvedSwitchDestination(destination, pane, proof)
+            proof = restart.ProvedSwitchDestination(destination, pane,
+                staff.NativeOwnerStart(launch.settings.kind, remote.local_machine(), started_at))
+            peer.prove(director.id, proof, launch.home)
+            return proof
 
         def accept_work(launch: restart.ProfileSwitchLaunch, owner: staff.StaffRow, _pane: str, prior: staff.StaffRow,
                         family: staff.NativeFamily, operation: str, since: datetime, _client: herdr.Herdr) -> herdr.PromptSubmitted:
@@ -534,7 +574,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             committed.append(submission.operation_id)
             raise BrokenPipeError("Fixture lost the response after commit.")
 
-        with (mock.patch.dict(os.environ, {"HOME": str(root), "STAFF_FILE": str(source),
+        with (peer.connected(), mock.patch.dict(os.environ, {"HOME": str(root), "STAFF_FILE": str(source),
                                            "SHUTDOWN_STATE_DIR": str(root / "shutdown")}),
               mock.patch.object(staff, "is_owner", return_value=True),
               mock.patch.object(role_map, "is_role_map_host", return_value=True),
@@ -594,6 +634,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         published.assert_called_once()
         self.assertEqual(starts, [("codex2", preview["profile"]["model"])])
         self.assertEqual(accepted, committed)
+        self.assertEqual(peer.imports, [(committed[0], director.id)])
 
     def test_unknown_command_prints_usage_and_exits_two(self) -> None:
         status, output, errors = self.invoke(["unknown-command"])
