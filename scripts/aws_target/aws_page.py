@@ -543,8 +543,8 @@ def day_tile(label: str, day: str, spend: aws_spend.Spend, *, past: bool = False
     limit = aws_spend.highest_daily_limit(limit_changes, spend.daily_limit, day) if past else spend.daily_limit
     of_limit = f'{source} the ${limit:.2f} daily limit' + (' (the highest limit that day)' if past else '')
     outside = found.outside_daily_limit
-    runs = (f'{found.runs} gate runs.' if not outside.runs
-            else f'{found.runs - outside.runs} gate runs inside the limit, {outside.runs} outside.')
+    runs = (f'{found.runs} runs.' if not outside.runs
+            else f'{found.runs - outside.runs} runs inside the limit, {outside.runs} outside.')
     return card_tile(label, aws_spend.day_card(found, bill_so_far=past), f'UTC {day}, {of_limit}. {runs}',
                      outside.words)
 

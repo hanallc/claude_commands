@@ -611,7 +611,7 @@ class AwsPageSpendCardTests(unittest.TestCase):
         self.assertEqual([(row['label'], row['usd'], row['kind']) for row in tile.get('breakdown', [])], [
             ('Used', '$1.50', ''), ('Fixed', '$0.50', ''), ('Hana storage', '$0.20', 'sub'),
             ('Booked rest of running machines', '$0.25', ''), ('Total', '$2.25', 'total')])
-        self.assertEqual(tile['note'], 'UTC 2026-11-30, estimate of the $10.00 daily limit. 4 gate runs.')
+        self.assertEqual(tile['note'], 'UTC 2026-11-30, estimate of the $10.00 daily limit. 4 runs.')
         self.assertNotIn('title', tile)
 
     def test_outside_runs_count_machine_time_only_and_keep_nate_words(self) -> None:
@@ -623,7 +623,7 @@ class AwsPageSpendCardTests(unittest.TestCase):
         self.assertEqual((tile['usd'], tile.get('outside')),
                          ('$0.75', {'usd': '$1.75', 'label': 'outside the daily limit'}))
         self.assertEqual([row['usd'] for row in tile.get('breakdown', [])], ['$0.25', '$0.50', '$0.00', '$0.00', '$0.75'])
-        self.assertEqual(tile['note'], 'UTC 2026-11-30, estimate of the $10.00 daily limit. 2 gate runs inside the limit,'
+        self.assertEqual(tile['note'], 'UTC 2026-11-30, estimate of the $10.00 daily limit. 2 runs inside the limit,'
                                        + ' 2 outside.')
         self.assertEqual(tile.get('title'), 'Outside the daily limit: run the ten box trials; compare the box types')
 
@@ -642,7 +642,7 @@ class AwsPageSpendCardTests(unittest.TestCase):
         self.assertEqual((tile['usd'], [row['usd'] for row in tile.get('breakdown', [])]),
                          ('$37.62', ['$35.83', '$1.79', '$0.00', '$0.00', '$37.62']))
         self.assertEqual(tile['note'], 'UTC 2026-11-30, AWS bill so far (it can still change), of the $70.00 daily limit'
-                                       + ' (the highest limit that day). 967 gate runs.')
+                                       + ' (the highest limit that day). 967 runs.')
         # Today keeps the estimate of the same day.
         self.assertEqual(aws_page.day_tile('Today', '2026-11-30', spend)['usd'], '$64.65')
         self.assertEqual([aws_spend.highest_daily_limit(changes, Decimal(20), day) for day in
