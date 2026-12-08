@@ -47,7 +47,7 @@ from scripts.message import send_result, send_budget, session_send
 from scripts.agents import remote
 from scripts.whoami import mac_fallback_token, note_file, token_expiry
 
-from scripts.lib import conf, file_lock, models_registry  # noqa: E402
+from scripts.lib import conf, file_lock, models_registry, registry_rows  # noqa: E402
 
 from scripts.lib.user_zone import user_zone
 from scripts.alerts import switch
@@ -1221,17 +1221,20 @@ def local_time(stamp: str) -> str:
 
 def registry_assignments() -> dict[str, str]:
     """Read the family for each assignment and canonical role profile."""
-    rows = models_registry.parse_registry(models_registry.registry_text())
-    assignments = rows.get("assignments", {}).copy()
-    for key, value in rows.get("roles", {}).items():
-        assignments[key] = value.partition(":")[0]
+    rows = registry_rows.configuration_rows(models_registry.registry_text())
+    assignments = {row.key: row.value for row in rows if row.section == "assignments" and row.key}
+    for row in rows:
+        if row.section == "roles" and row.key.endswith(".model"):
+            assignments[row.key.removesuffix(".model")] = row.value.partition(":")[0]
     return assignments
 
 
 def codex_work(assignments: dict[str, str], *, switchable_only: bool = False) -> list[str]:
     """Find Codex work that can use Claude."""
-    sections = models_registry.parse_registry(models_registry.registry_text())
-    profiles = sections.get("roles", {})
+    text = models_registry.registry_text()
+    sections = models_registry.parse_registry(text)
+    profiles = {row.key.removesuffix(".model") for row in registry_rows.configuration_rows(text)
+                if row.section == "roles" and row.key.endswith(".model")}
     installed = sections.get("assignments", {})
     return [key for key, family in assignments.items()
             if family == "codex"

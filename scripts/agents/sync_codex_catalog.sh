@@ -311,6 +311,7 @@ families_text="$(
 )" || fail "invalid Codex model cache: $CODEX_MODELS_CACHE_FILE"
 
 if _models_config_roles_configured; then
+    # Read model pins through the shared parser. Keep all role settings in place.
     assigned_rows="$(
         MODELS_LAUNCH_CONFIGURATION="$MODELS_LAUNCH_CONFIGURATION" \
             "$cache_reader/py" "$cache_reader/models_registry.py" codex-pins

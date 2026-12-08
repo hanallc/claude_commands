@@ -37,7 +37,7 @@ from typing import TYPE_CHECKING, TypedDict, cast
 
 from scripts.production import add_unit, completion_receipt, development_roles, session_staff, staff
 from scripts.herdr import herdr_types
-from scripts.lib import models_registry, registry_rows
+from scripts.lib import models_registry
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.agents.remote import local_machine
 from scripts.agents import member_launch
@@ -346,8 +346,8 @@ def showrunner_profile(name: str, owner: staff.StaffRow | None, record: staff.St
     profile_name = owner.name if owner is not None else name
     if not development_roles.is_test_role(profile_name):
         return None
-    key = f"showrunner.{registry_rows.encode_component(profile_name)}"
-    if not any(row.section == "roles" and row.key == key for row in configuration.rows):
+    setting = models_registry.role_setting(configuration, "showrunner", profile_name, "model")
+    if not isinstance(setting, models_registry.RoleSettingValue) or setting.key == "showrunner.model":
         return None
     if owner is not None:
         return models_registry.resolve_owned_profile(

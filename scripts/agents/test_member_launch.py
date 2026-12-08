@@ -1153,7 +1153,7 @@ class ConfiguredLaunchTests(unittest.TestCase):
     def test_nix_codex_exec_uses_the_configured_producer_account_and_settings(self) -> None:
         row = replace(self.row, kind="producer")
         _ = self.registry.write_text("[producer_defaults]\nmodel=codex:gpt-6.2-sol:medium\n"
-                                     + f"[roles]\nproducer.{row.name}=claude:opus:xhigh\n"
+                                     + f"[roles]\nproducer.{row.name}.model=claude:opus:xhigh\n"
                                      + "[codex.agents]\ngpt-6.2-sol=medium\n")
         program = self.root / "codex"
         _ = program.write_text(f"#!{sys.executable}\nimport json, os, sys\n"

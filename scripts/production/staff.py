@@ -4491,6 +4491,7 @@ class ProfileRowTransition(NamedTuple):
 class _ProfileRegistry(Protocol):
     def registry_path(self) -> Path: ...
     def registry_text(self, registry: Path | None = None) -> str: ...
+    def roles_configured(self, configuration: str) -> bool: ...
     def member_profile_keys(self, record: StaffSnapshot, row: StaffRow) -> tuple[str, ...]: ...
     def matches_profile_ownership(self, path: Path, transitions: Sequence[ProfileRowTransition], *, after: bool) -> bool: ...
     def publish_profile_ownership(self, path: Path, transitions: tuple[ProfileRowTransition, ...],
@@ -4673,7 +4674,9 @@ def _profile_conflict(receipt: ProfileOperationReceipt, detail: str) -> StaffRef
 def _profile_aliases(receipt: ProfileOperationReceipt) -> set[str]:
     from scripts.lib.registry_rows import parse_role_key
 
-    return {"/".join(parse_role_key(key).components) for key in receipt.keys}
+    # Older receipts omit the model setting from their named keys.
+    return {"/".join(parse_role_key(key + ".model" if key.count(".") == 1 else key).components)
+            for key in receipt.keys}
 
 
 def pending_profile_owner(keys: Sequence[str], identity: StaffId, selector: str = "", *,
@@ -4685,7 +4688,8 @@ def pending_profile_owner(keys: Sequence[str], identity: StaffId, selector: str 
         return tuple(StaffId(item) for item in cast(list[str], value))
     return tuple(dict.fromkeys(member_id for receipt in _profile_receipts()
                               if receipt.pending and receipt.identity != operation
-                              and (identity in receipt.member_ids or receipt.keys.intersection(keys)
+                                   and (identity in receipt.member_ids or receipt.keys.intersection(keys)
+                                   or receipt.keys.intersection(key.removesuffix(".model") for key in keys)
                                    or selector and selector in _profile_aliases(receipt))
                               for member_id in receipt.member_ids))
 
@@ -4737,13 +4741,13 @@ def _staff_profile_keys(row: StaffRow, record: StaffSnapshot) -> tuple[str, ...]
 
     if row.kind not in ("producer", "showrunner", "unit"):
         return ()
-    bare = f"{row.kind}.{encode_component(row.name)}"
+    bare = f"{row.kind}.{encode_component(row.name)}.model"
     if row.kind != "unit":
         return (bare,)
     parent = record.parent_of(row)
     if parent is None or parent.kind != "showrunner":
         raise StaffRefused(f"{row.id}: unit profile has no verified showrunner")
-    return f"unit.{encode_component(parent.name)}/{encode_component(row.name)}", bare
+    return f"unit.{encode_component(parent.name)}/{encode_component(row.name)}.model", bare
 
 
 def _profile_member_changes(original: StaffSnapshot, desired: StaffSnapshot,
@@ -4761,10 +4765,12 @@ def _registry_profile_changes(text: str, members: Sequence[ProfileMemberChange],
                               original: StaffSnapshot, desired: StaffSnapshot) -> tuple[ProfileRowTransition, ...]:
     from scripts.lib import registry_rows
 
-    saved = registry_rows.values(text)
+    saved = registry_rows.role_values(text)
+    role_first = _profile_registry().roles_configured(text)
     edits: list[registry_rows.RowChange] = []
     targets: set[tuple[str, str]] = set()
-    keys = sorted({key for member in members for key in (*member.old_keys, *member.new_keys)})
+    keys = sorted({setting for member in members for key in (*member.old_keys, *member.new_keys)
+                   for setting in registry_rows.parse_role_key(key).settings()})
     for member in members:
         old, new = member.old_keys, member.new_keys
         if not old or not new:
@@ -4778,13 +4784,13 @@ def _registry_profile_changes(text: str, members: Sequence[ProfileMemberChange],
             pairs = ((old[0], owner_keys[-1]),)
         else:
             pairs = tuple((source, owner_keys[0]) for source in old)
-        for section in ("roles", "role_service_tiers"):
-            for key in set(new) - set(old):
-                if (section, key) in saved:
-                    raise StaffRefused(f"{member.before.id}: destination profile {key} already has a [{section}] row")
+        for key in set(new) - set(old):
+            if any(("roles", setting) in saved for setting in registry_rows.parse_role_key(key).settings()):
+                raise StaffRefused(f"{member.before.id}: destination profile {key} already has a [roles] row")
         for source, target in pairs:
-            for section in ("roles", "role_service_tiers"):
-                if (section, source) not in saved:
+            old_role, new_role = registry_rows.parse_role_key(source), registry_rows.parse_role_key(target)
+            for old_key, new_key in zip(old_role.settings(), new_role.settings(), strict=True):
+                if ("roles", old_key) not in saved:
                     continue
                 if source not in prior_keys:
                     namesakes = [row for row in original.rows
@@ -4793,15 +4799,15 @@ def _registry_profile_changes(text: str, members: Sequence[ProfileMemberChange],
                     raise StaffRefused(f"ambiguous profile {source}: {owners}")
                 if source == target:
                     continue
-                if (section, target) in targets:
-                    raise StaffRefused(f"{member.before.id}: destination profile {target} already has a [{section}] row")
-                targets.add((section, target))
-            edits.extend(registry_rows.move_role_rows(text, registry_rows.parse_role_key(source),
-                                                      registry_rows.parse_role_key(target)))
-    wanted = registry_rows.values(registry_rows.replay(text, edits, False))
-    return tuple(ProfileRowTransition(section, key, profile_row_presence(saved.get((section, key))),
-                                      profile_row_presence(wanted.get((section, key))))
-                 for section in ("roles", "role_service_tiers") for key in keys)
+                if ("roles", new_key) in targets:
+                    raise StaffRefused(f"{member.before.id}: destination profile {new_key} already has a [roles] row")
+                targets.add(("roles", new_key))
+            edits.extend(registry_rows.move_role_rows(text, old_role, new_role, role_first=role_first))
+    wanted = registry_rows.role_values(registry_rows.replay_role_edits(text, edits))
+    return tuple(ProfileRowTransition(*registry_rows.role_write_address(registry_rows.parse_role_key(key),
+                                                                        role_first=role_first),
+                                      profile_row_presence(saved.get(("roles", key))),
+                                      profile_row_presence(wanted.get(("roles", key)))) for key in keys)
 
 
 def _tracked_profile_members(original: StaffSnapshot, desired: StaffSnapshot, head: StaffId,
@@ -5205,10 +5211,10 @@ def _plan_legacy_test_restore(original: StaffSnapshot, source: StaffRow,
                        showrunner_log=source.showrunner_log, unit_type=source.unit_type)
     desired = StaffSnapshot(tuple(restored if row.id == source.id else replace(row, parent=ReportsTo(source.id))
                                   if row.id in children else row for row in original.all_rows))
-    values = registry_rows.values(_profile_registry().registry_text())
+    values = registry_rows.role_values(_profile_registry().registry_text())
     for member in _profile_member_changes(original, desired, ids):
         keys = set(member.old_keys).symmetric_difference(member.new_keys)
-        if any((section, key) in values for key in keys for section in ("roles", "role_service_tiers")):
+        if any(("roles", setting) in values for key in keys for setting in registry_rows.parse_role_key(key).settings()):
             raise StaffRefused(f"legacy journal cannot prove the ownership of the profile rows for {', '.join(ids)}")
     return desired, restored
 
