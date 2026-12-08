@@ -6168,8 +6168,8 @@ window.fetch=()=>new Promise(resolve=>{
         for status, shown in (("The answer specifies 800 pixels.", False),
                               ("The 800 pixel layout is on main.", True)):
             with self.subTest(status=status):
-                _ = the_list.update(MORTY.id, "L2", {"latest_status": status}, source="morty")
-                detail = list_page.saved_action_state(MORTY.id, "L2", include_detail=True).get("detail_html", "")
+                _ = the_list.update(MORTY.id, "L1", {"latest_status": status}, source="morty")
+                detail = list_page.saved_action_state(MORTY.id, "L1", include_detail=True).get("detail_html", "")
                 self.assertIn("Use 800 pixels.", detail)
                 self.assertEqual('class="list-field-latest_status' in detail, shown)
                 self.assertEqual(html.escape(status) in detail, shown)
