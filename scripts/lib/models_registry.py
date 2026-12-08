@@ -1570,11 +1570,15 @@ def _migration_configuration(repo: Path, pair: ConfigurationPair) -> MigrationLa
 
 
 def _migration_model(configuration: LaunchModelConfiguration, settings: LaunchSettings,
-                     claude_home: Callable[[], Path]) -> str:
+                     claude_home: Callable[[], MigrationClaudeLaunchAccount | agent_accounts.ClaudeConfigHome]) -> str:
     model = settings.model
     if settings.kind == "claude" and any(row.section == "claude.families" and row.key == model
                                          for row in configuration.rows):
-        environment = {**os.environ, "CLAUDE_CONFIG_DIR": str(claude_home())}
+        from scripts.whoami import agent_accounts
+
+        selected = claude_home()
+        directory = selected.directory if isinstance(selected, agent_accounts.ClaudeConfigHome) else selected.dir
+        environment = {**os.environ, "CLAUDE_CONFIG_DIR": str(directory)}
         try:
             return _resolve_claude_model(model, configuration, environment)
         except subprocess.CalledProcessError as error:
@@ -1583,8 +1587,10 @@ def _migration_model(configuration: LaunchModelConfiguration, settings: LaunchSe
     return model
 
 
-def _migration_selection(configuration: LaunchModelConfiguration, settings: LaunchSettings,
-                         stored_tier: str, claude_home: Callable[[], Path]) -> MigrationSelection:
+def _migration_selection(
+    configuration: LaunchModelConfiguration, settings: LaunchSettings, stored_tier: str,
+    claude_home: Callable[[], MigrationClaudeLaunchAccount | agent_accounts.ClaudeConfigHome],
+) -> MigrationSelection:
     model = _migration_model(configuration, settings, claude_home)
     tier = stored_tier if settings.kind == "claude" or stored_tier == "pace" else settings.service_tier
     return MigrationSelection(role_profile(settings.kind, model, settings.effort), tier)
@@ -1662,7 +1668,7 @@ class MigrationAccountLabel(Protocol):
     def label(self) -> str: ...
 
 
-class MigrationClaudeAccount(MigrationAccountLabel, Protocol):
+class MigrationClaudeLaunchAccount(Protocol):
     @property
     def dir(self) -> Path: ...
 
@@ -1684,15 +1690,15 @@ class MigrationWorkerProfileReader(Protocol):
 class MigrationClaudeAccountReader(Protocol):
     def account_identity(self, config_dir: Path | agent_accounts.ClaudeConfigHome) -> agent_accounts.AccountIdentity: ...
 
-    def claude_workers_account(self, label: str) -> MigrationClaudeAccount: ...
+    def claude_workers_account(self, label: str) -> MigrationClaudeLaunchAccount: ...
 
-    def group_account(self, group: role_map.ClaudeGroup) -> MigrationClaudeAccount: ...
+    def group_account(self, group: role_map.ClaudeGroup) -> MigrationClaudeLaunchAccount: ...
 
     def account_for_group_launch(self, role: Literal["showrunner"], *, resume: bool,
-                                 prepare: bool) -> MigrationClaudeAccount: ...
+                                 prepare: bool) -> MigrationClaudeLaunchAccount: ...
 
 
-def _migration_claude_cli_home() -> Path:
+def _migration_claude_cli_home() -> MigrationClaudeLaunchAccount | agent_accounts.ClaudeConfigHome:
     from scripts.accounts import role_map
     from scripts.whoami import agent_accounts
 
@@ -1700,21 +1706,24 @@ def _migration_claude_cli_home() -> Path:
     with role_map.stored_role_map():
         target = role_map.read_role_map().workers_claude
         if isinstance(target, role_map.NamedWorkersClaudeAccount) and datetime.now(timezone.utc) < target.until:
-            return accounts.claude_workers_account(target.label).dir
+            return accounts.claude_workers_account(target.label)
         if configured := os.environ.get("CLAUDE_CONFIG_DIR"):
             home = agent_accounts.ClaudeConfigHome(Path(configured).expanduser(), agent_accounts.ClaudeConfigLayout.EXPLICIT)
             identity = accounts.account_identity(home)
             if not isinstance(identity, agent_accounts.NumberedAccount):
                 raise ValueError("accounts: caller has no numbered Claude account")
-            return accounts.claude_workers_account(identity.label).dir
+            return accounts.claude_workers_account(identity.label)
         home = Path.home() / ".claude"
         if agent_accounts.claude_on_disk(home).email is not None:
-            return home
-        return accounts.account_for_group_launch("showrunner", resume=False, prepare=False).dir
+            return agent_accounts.ClaudeConfigHome(home, agent_accounts.ClaudeConfigLayout.IMPLICIT)
+        return accounts.account_for_group_launch("showrunner", resume=False, prepare=False)
 
 
-def _migration_role_claude_home(role: str, row: staff.StaffRow | None = None) -> Path:
+def _migration_role_claude_home(
+    role: str, row: staff.StaffRow | None = None,
+) -> MigrationClaudeLaunchAccount | agent_accounts.ClaudeConfigHome:
     from scripts.accounts import role_map
+    from scripts.whoami import agent_accounts
 
     if role in ("designer", "reviewer"):
         return _migration_claude_cli_home()
@@ -1724,14 +1733,16 @@ def _migration_role_claude_home(role: str, row: staff.StaffRow | None = None) ->
         if row is not None:
             worker_panes = cast(MigrationWorkerProfileReader, cast(object, import_module("scripts.herdr.worker_panes")))
             if pin := worker_panes.claude_member_pin_for_preview(row):
-                return accounts.claude_workers_account(pin).dir
+                return accounts.claude_workers_account(pin)
         target = routes.workers_claude
         if role == "worker" and isinstance(target, role_map.NamedWorkersClaudeAccount) and datetime.now(timezone.utc) < target.until:
-            return accounts.claude_workers_account(target.label).dir
+            return accounts.claude_workers_account(target.label)
         group = "producers" if role == "producer" else "units" if role == "unit" else "showrunners"
         if role_map.effective_claude_group(routes.groups, group) in routes.groups:
-            return accounts.group_account(group).dir
-        return Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude").expanduser()
+            return accounts.group_account(group)
+        if configured := os.environ.get("CLAUDE_CONFIG_DIR"):
+            return agent_accounts.ClaudeConfigHome(Path(configured).expanduser(), agent_accounts.ClaudeConfigLayout.EXPLICIT)
+        return agent_accounts.ClaudeConfigHome(Path.home() / ".claude", agent_accounts.ClaudeConfigLayout.IMPLICIT)
 
 
 def _migration_worker_hold_account(settings: LaunchSettings, row: staff.StaffRow | None, *,
