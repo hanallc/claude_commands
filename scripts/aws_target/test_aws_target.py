@@ -2,7 +2,7 @@
 import ast
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -14,6 +14,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+from types import SimpleNamespace
 from typing import cast, override
 import unittest
 from unittest import mock
@@ -29,6 +30,41 @@ from scripts.lib import conf
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.production.fixture_conf_keys import python_key_reads
 
+
+
+class GateLockReportTests(CostFixture):
+    def test_cli_reports_median_and_p90_from_the_requested_hours(self) -> None:
+        now = 100_000
+        field = ledger.GATE_COST_LEDGER_LOCKS_FIELD
+        rows: list[dict[str, object]] = [
+            {'time': now - 7200, field: [{'step': 'reserve_gate', 'wait_s': 100, 'hold_s': 100}]}]
+        rows.extend(
+            {'time': now - 1800, field: [{'step': 'reserve_gate', 'wait_s': number, 'hold_s': number * 2}]}
+            for number in range(1, 11))
+        rows.extend((
+            {'time': now, field: [{'step': 'gate_owner', 'wait_s': 0, 'hold_s': 0.5},
+                                  {'step': 'gate_owner', 'wait_s': 'nan', 'hold_s': 1}]},
+            {'time': now + 1, field: [{'step': 'gate_owner', 'wait_s': 100, 'hold_s': 100}]},
+            {'time': now - 1, 'local_steps': [{'name': 'gate_owner'}]},
+        ))
+        journal = ledger.CostLedger(self.state).launch_history_path
+        _ = journal.write_text(''.join(json.dumps(row) + '\n' for row in rows) + '{incomplete')
+        args = ['aws_target.py', 'gate-lock-timings', '--directory', str(self.state), '--hours', '0.5']
+        with (mock.patch.object(sys, 'argv', args), mock.patch.object(aws_target, 'time', SimpleNamespace(time=lambda: now)),
+              mock.patch.object(subprocess, 'run', side_effect=AssertionError('No external command')),
+              redirect_stdout(StringIO()) as output):
+            self.assertEqual(aws_target.main(), 0)
+        header, owner, reserve = output.getvalue().splitlines()
+        self.assertIn('Wait p90 (s)', header)
+        self.assertIn('Hold median (s)', header)
+        self.assertEqual(owner.split(), ['gate_owner', '1', '0.000000', '0.000000', '0.500000', '0.500000'])
+        self.assertEqual(reserve.split(), ['reserve_gate', '10', '5.500000', '9.000000', '11.000000', '18.000000'])
+
+    def test_cli_reports_an_empty_window(self) -> None:
+        args = ['aws_target.py', 'gate-lock-timings', '--directory', str(self.state)]
+        with mock.patch.object(sys, 'argv', args), redirect_stdout(StringIO()) as output:
+            self.assertEqual(aws_target.main(), 0)
+        self.assertEqual(output.getvalue(), 'No cost-ledger lock samples in the last 24 hours.\n')
 
 
 class ConfigNumberReaderTests(unittest.TestCase):

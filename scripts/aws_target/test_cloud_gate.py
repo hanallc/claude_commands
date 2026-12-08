@@ -4221,7 +4221,13 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                                     'run-instances', 'run-instances'])
         normal_rows = self.book.launches()
         self.assertEqual([row['result'] for row in normal_rows], ['refused', 'launched', 'finished'])
-        self.assertEqual(len(self.book.launch_history_path.read_text().splitlines()), 3)
+        first, retry, finished = [ledger.mapping(cast(object, json.loads(line)))
+            for line in self.book.launch_history_path.read_text().splitlines()]
+        self.assertEqual([sample['step'] for sample in ledger.rows(first, ledger.GATE_COST_LEDGER_LOCKS_FIELD)],
+                         ['charges', 'reserve_gate', 'gate_owner', 'gate_region'])
+        self.assertNotIn(ledger.GATE_COST_LEDGER_LOCKS_FIELD, retry)
+        self.assertNotIn(ledger.GATE_COST_LEDGER_LOCKS_FIELD, finished)
+        self.assertTrue(all(ledger.GATE_COST_LEDGER_LOCKS_FIELD not in row for row in normal_rows))
         self.assertTrue(all(ledger.GATE_CLI_CALLS_FIELD not in row for row in normal_rows))
         self.assertEqual(ledger.all_gate_launches(self.state), tuple(reversed(normal_rows)))
         cached_rows = ledger.GateSpendingReader(self.state).read_snapshot().recent_launches(0, self.now)
@@ -4274,6 +4280,9 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.assertTrue(all(ledger.GATE_ATTEMPT_STARTED_FIELD not in row for row in self.book.launches()))
 
     def test_launch_rows_name_each_local_step_before_the_box_starts(self) -> None:
+        self.request['placement_claim'] = self.request['attempt']
+        cloud_gate.save(self.folder / 'request.json', self.request)
+
         def transport(arguments: Sequence[str], **options: object) -> subprocess.CompletedProcess[str]:
             self.advance(.5)
             return self.fake(arguments, **options)
@@ -4299,6 +4308,9 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.assertEqual(steps[0].ended_at - steps[0].started_at, 3)
         self.assertTrue(all(ledger.GATE_LOCAL_STEPS_FIELD not in row for row in self.book.launches()))
         self.assertTrue(all(ledger.GATE_LOCAL_STEPS_FIELD not in row for _, row in ledger.gate_launches_newest_first(self.state)))
+        locks = tuple(ledger.gate_cost_ledger_locks(self.state, self.now - 60, self.now))
+        self.assertEqual([sample.step for sample in locks], [
+            'charges', 'reserve_gate', 'gate_owner', 'check_launch_booking', 'gate_region', 'final_check_launch_booking'])
 
     def test_worker_records_elapsed_time_when_the_wall_clock_goes_back(self) -> None:
         started_at = self.now
@@ -8753,9 +8765,16 @@ print('200', end='')
                     'security_group': 'fixture-group', 'revision': 'fixture-revision',
                     'subnets': [{'id': 'fixture-a', 'zone': 'a'}]}
                 cloud_gate.save(self.state / 'gate-deployment.json', deployment)
+                before = len(self.fallback_rows())
                 with mock.patch.dict(os.environ, {'CONF_DIR': str(checkout)}):
                     outcome = cloud_gate.run(self.repo, mode=gate.SuiteMode.GATE, full=True,
                                              module_time_limit_s=1800, service=service)
                 self.assertEqual(outcome, cloud_gate.CloudDeclined('daily_limit'))
                 self.assertEqual(fake.launches, [])
+                self.assertEqual(len(self.fallback_rows()), before + 1)
+                row = ledger.mapping(cast(object, json.loads(book.launch_history_path.read_text().splitlines()[-1])))
+                self.assertEqual((row['result'], row['reason']), ('fallback', 'daily_limit'))
+                locks = ledger.rows(row, ledger.GATE_COST_LEDGER_LOCKS_FIELD)
+                self.assertIn('charges', [lock['step'] for lock in locks])
+                self.assertIn('reserve_gate', [lock['step'] for lock in locks])
                 self.assertTrue(self.admission.callers_released())

@@ -292,6 +292,9 @@ The history counts an older file of cloud gate runs under a box name as `aws` to
 Git's `cloud-gates/<attempt>` directory retains each request, bundle, launch, result, log, and import marker.
 The AWS state folder retains `cloud-gate-launches.jsonl`.
 Each launch call records its time, attempt, instance type, vCPUs, zone, result, error code, and reason.
+The `cost_ledger_locks` field records each measured lock acquisition with `step`, `wait_s`, and `hold_s`.
+The fallback row includes pending lock samples from the worker.
+Run `scripts/lib/py scripts/aws_target/aws_target.py gate-lock-timings --hours 24` to see median and p90 seconds per step.
 Launch, refusal, fallback, and finish rows record the queue's tagged job record in `gate_job`.
 The field contains `{"kind":"GateJobNotRecorded"}` when the job is unknown.
 Older rows can omit the field.

@@ -15,6 +15,7 @@ from pathlib import Path
 import subprocess
 from threading import Event
 import time
+from types import SimpleNamespace
 from typing import cast, override
 from unittest import mock
 import unittest
@@ -59,6 +60,39 @@ class LedgerTests(CostFixture):
     def inventory(self, at: int, monthly: str = "0") -> None:
         self.book.record_inventory(ledger.ResourceInventory(
             at, (ledger.PricedResource("retained-storage", Decimal(monthly)),), "priced fixture inventory"))
+
+    def test_gate_lock_times_measure_wait_and_hold_through_a_failed_step(self) -> None:
+        samples: list[ledger.GateCostLedgerLock] = []
+        events: list[str] = []
+        ticks = iter((7.0, 9.0, 14.0))
+
+        def clock() -> float:
+            events.append('clock')
+            return next(ticks)
+
+        def flock(handle: io.TextIOWrapper, operation: int) -> None:
+            events.append('acquire' if operation == fcntl.LOCK_EX else 'release')
+            self.assertEqual(samples, [])
+            fcntl.flock(handle, operation)
+
+        with (mock.patch.object(ledger, 'time', SimpleNamespace(monotonic=clock)),
+              mock.patch.object(ledger, 'fcntl', SimpleNamespace(flock=flock, LOCK_EX=fcntl.LOCK_EX, LOCK_UN=fcntl.LOCK_UN))):
+            with self.assertRaisesRegex(ValueError, 'Fixture failure'):
+                with self.book.measure_gate_locks('reconcile', samples), self.book.locked_snapshot():
+                    events.append('work')
+                    raise ValueError('Fixture failure')
+            self.assertEqual(events, ['clock', 'acquire', 'clock', 'work', 'release', 'clock'])
+        self.assertEqual(samples, [ledger.GateCostLedgerLock('reconcile', 2, 5)])
+
+    def test_gate_lock_report_reads_only_the_last_block_when_it_reaches_an_old_row(self) -> None:
+        old_rows = b'{"time": 1}\n' * 12_000
+        recent_row = b'{"time": 2, "cost_ledger_locks": [{"step": "charges", "wait_s": 1, "hold_s": 2}]}\n'
+        stream = io.BytesIO(old_rows + recent_row)
+        with (mock.patch.object(Path, 'open', return_value=stream),
+              mock.patch.object(stream, 'read', wraps=stream.read) as read):
+            self.assertEqual(tuple(ledger.gate_cost_ledger_locks(self.state, 2, 3)),
+                             (ledger.GateCostLedgerLock('charges', 1, 2),))
+        read.assert_called_once_with(65536)
 
     def test_spending_memory_matches_at_day_month_expiry_and_observation_boundaries(self) -> None:
         start = instant('2026-01-30T00:00:00+00:00')

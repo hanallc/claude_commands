@@ -5,6 +5,7 @@ from bisect import bisect_left, bisect_right
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import CancelledError
 from contextlib import contextmanager, suppress
+from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, date, datetime, time as day_time, timedelta
@@ -807,6 +808,7 @@ GATE_CLI_CALLS_FIELD = 'aws_cli_calls'
 GATE_ATTEMPT_STARTED_FIELD = 'attempt_started_at'
 # The named local steps of the attempt before its box starts (List 781).
 GATE_LOCAL_STEPS_FIELD = 'local_steps'
+GATE_COST_LEDGER_LOCKS_FIELD = 'cost_ledger_locks'
 
 
 @dataclass(frozen=True)
@@ -822,6 +824,13 @@ class GateLocalStep:
     name: str
     started_at: float
     ended_at: float
+
+
+@dataclass(frozen=True)
+class GateCostLedgerLock:
+    step: str
+    wait_s: float
+    hold_s: float
 
 
 @dataclass(frozen=True)
@@ -866,6 +875,7 @@ def _strip_gate_timings(row: dict[str, object]) -> dict[str, object]:
     _ = row.pop(GATE_CLI_CALLS_FIELD, None)
     _ = row.pop(GATE_ATTEMPT_STARTED_FIELD, None)
     _ = row.pop(GATE_LOCAL_STEPS_FIELD, None)
+    _ = row.pop(GATE_COST_LEDGER_LOCKS_FIELD, None)
     return row
 
 
@@ -896,6 +906,30 @@ def offline_gate_aws_cli_calls(directory: Path) -> Iterator[GateAwsCliCallBatch]
                 yield GateAwsCliCallBatch(text(row, 'attempt'), calls, started, steps)
         except (ValueError, KeyError, TypeError, ArithmeticError):
             continue
+
+
+def gate_cost_ledger_locks(directory: Path, since: float, until: float) -> Iterator[GateCostLedgerLock]:
+    """Read lock samples from launch rows in the time window."""
+    for at, row in _gate_launch_journal_newest_first(directory):
+        if not isfinite(at):
+            continue
+        if at < since:
+            break
+        if at > until or GATE_COST_LEDGER_LOCKS_FIELD not in row:
+            continue
+        try:
+            samples = rows(row, GATE_COST_LEDGER_LOCKS_FIELD)
+        except (ValueError, TypeError):
+            continue
+        for sample in samples:
+            try:
+                step = text(sample, 'step')
+                wait_s = float(str(sample['wait_s']))
+                hold_s = float(str(sample['hold_s']))
+            except (ValueError, KeyError, TypeError):
+                continue
+            if 0 <= wait_s < inf and 0 <= hold_s < inf:
+                yield GateCostLedgerLock(step, wait_s, hold_s)
 
 
 def recent_gate_launches(directory: Path, since: float) -> tuple[dict[str, object], ...]:
@@ -3298,6 +3332,10 @@ def _gpu_recorded_lock(path: Path, label: str, clock: Callable[[], float], trial
             record.unlink(missing_ok=True)
 
 
+_gate_lock_measurement: ContextVar[tuple[CostLedger, str, list[GateCostLedgerLock]] | None] = ContextVar(
+    'gate_lock_measurement', default=None)
+
+
 class CostLedger:
     def __init__(self, directory: Path) -> None:
         self.directory: Path = directory
@@ -3323,14 +3361,27 @@ class CostLedger:
         return tuple(row for row in state.gate_reservations if row.placement_claim == claim_id or row.attempt == claim_id)
 
     @contextmanager
+    def measure_gate_locks(self, step: str, samples: list[GateCostLedgerLock]) -> Generator[None]:
+        """Record this step's lock acquisitions in the current context."""
+        token = _gate_lock_measurement.set((self, step, samples))
+        try:
+            yield
+        finally:
+            _gate_lock_measurement.reset(token)
+
+    @contextmanager
     def _locked(self, *, lock_wait: LedgerLockDeadline | Literal['until available'] = 'until available'
                 ) -> Generator[LedgerEvidence]:
         self.directory.mkdir(parents=True, exist_ok=True)
         with (self.directory / "cost-ledger.lock").open("a") as lock:
+            measurement = _gate_lock_measurement.get()
+            measure = measurement is not None and measurement[0] is self
+            waiting_at = time.monotonic() if measure else 0.0
             if isinstance(lock_wait, LedgerLockDeadline):
                 lock_wait.acquire(lock.fileno())
             else:
                 fcntl.flock(lock, fcntl.LOCK_EX)
+            acquired_at = time.monotonic() if measure else 0.0
             try:
                 state = self._read() if self.path.exists() else LedgerEvidence()
                 yield state
@@ -3338,6 +3389,10 @@ class CostLedger:
                 raise LedgerUnavailable(f"ledger evidence is invalid: {error}") from error
             finally:
                 fcntl.flock(lock, fcntl.LOCK_UN)
+                if measurement is not None and measure:
+                    released_at = time.monotonic()
+                    measurement[2].append(GateCostLedgerLock(
+                        measurement[1], acquired_at - waiting_at, released_at - acquired_at))
 
     def _save(self, state: LedgerEvidence) -> None:
         document = _encode(state)

@@ -155,6 +155,7 @@ class CloudAttempt:
     daily_limit: DailyLimitScope = COUNTED_IN_DAILY_LIMIT
     pin: GatePin = NO_PIN
     lost_verdict: bool = False
+    outcome_path: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -503,24 +504,35 @@ def append_launch(directory: Path, row: dict[str, object], *, gate_job: StepJob 
 
 
 class _GateAttemptCliTimings:
-    """Keep one attempt's completed CLI calls until its next launch record."""
+    """Keep an attempt's timings until its next launch record."""
 
-    def __init__(self, directory: Path, request: dict[str, object], clock: Callable[[], float]) -> None:
-        self.directory: Path = directory
+    def __init__(self, book: ledger.CostLedger, request: dict[str, object], clock: Callable[[], float]) -> None:
+        self.book: ledger.CostLedger = book
         self.gate_job: StepJob | GateJobNotRecorded = _saved_gate_job(request)
         self.clock: Callable[[], float] = clock
         self.started_at: float = clock()
         self._pending: list[ledger.GateAwsCliCall] = []
         self._steps: list[ledger.GateLocalStep] = []
+        self._cost_locks: list[ledger.GateCostLedgerLock] = []
 
     @contextmanager
     def step(self, name: str) -> Generator[None]:
         started_at = self.clock()
         started = time.monotonic()
         try:
-            yield
+            with self.cost_ledger_step(name):
+                yield
         finally:
             self._steps.append(ledger.GateLocalStep(name, started_at, started_at + (time.monotonic() - started)))
+
+    def cost_ledger_step(self, name: str) -> AbstractContextManager[None]:
+        return self.book.measure_gate_locks(name, self._cost_locks)
+
+    def cost_ledger_fields(self) -> dict[str, object]:
+        if not self._cost_locks:
+            return {}
+        return {ledger.GATE_COST_LEDGER_LOCKS_FIELD: [
+            {'step': lock.step, 'wait_s': lock.wait_s, 'hold_s': lock.hold_s} for lock in self._cost_locks]}
 
     def timed_api(self, api: AwsCli) -> AwsCli:
         def execute(arguments: Sequence[str], *, capture_output: bool, text: bool,
@@ -554,9 +566,11 @@ class _GateAttemptCliTimings:
         if steps:
             row[ledger.GATE_LOCAL_STEPS_FIELD] = [
                 {'name': step.name, 'started_at': step.started_at, 'ended_at': step.ended_at} for step in steps]
-        append_launch(self.directory, row, gate_job=self.gate_job)
+        row.update(self.cost_ledger_fields())
+        append_launch(self.book.directory, row, gate_job=self.gate_job)
         del self._pending[:len(calls)]
         del self._steps[:len(steps)]
+        self._cost_locks.clear()
 
 
 @dataclass(frozen=True)
@@ -564,6 +578,9 @@ class _NoGateCliTiming:
     """This worker has no active execution to record."""
 
     def step(self, _name: str) -> AbstractContextManager[None]:
+        return nullcontext()
+
+    def cost_ledger_step(self, _name: str) -> AbstractContextManager[None]:
         return nullcontext()
 
 
@@ -1356,7 +1373,8 @@ class GateWorker:
             if error_code in run_cost.QUOTA_REFUSALS and not self.cpu_trial_type:
                 pool = ledger.SpotQuotaPool(self.box_region, ledger.spot_quota_class(size))
                 try:
-                    self.book.record_gate_quota_refusal(pool, now)
+                    with self._cli_timing.cost_ledger_step('record_gate_quota_refusal'):
+                        self.book.record_gate_quota_refusal(pool, now)
                 except (OSError, ledger.LedgerUnavailable) as error:
                     print(f'Cloud gate could not record quota use in {self.box_region}: {error}', file=sys.stderr)
             print(f'Cloud gate refused: {size} in {zone}: {error_code}', flush=True)
@@ -1497,7 +1515,8 @@ class GateWorker:
         token = ledger.text(arguments, 'ClientToken')
         size = ledger.text(arguments, 'InstanceType')
         attempt = ledger.text(request, 'attempt')
-        self.book.gate_region(attempt, self.box_region)
+        with self._cli_timing.cost_ledger_step('gate_region'):
+            self.book.gate_region(attempt, self.box_region)
         reply = self.regional_api(self.box_region).call('describe-instances', '--filters', 'Name=client-token,Values=' + token)
         instances = [instance for group in ledger.rows(reply, 'Reservations')
                      for instance in ledger.rows(group, 'Instances')]
@@ -1709,7 +1728,8 @@ class GateWorker:
             if self.cpu_trial_type and (price := offer_prices.get((variant.region, size, zone))) is not None:
                 launch[CPU_TRIAL_OFFER_RATE] = str(price)
             api = self.regional_api(self.box_region)
-            self.book.gate_region(attempt, self.box_region)
+            with self._cli_timing.cost_ledger_step('gate_region'):
+                self.book.gate_region(attempt, self.box_region)
             self.size_vcpus = vcpus
             if not fresh_assignment and self.clock() >= expires:
                 self.book.resolve_gate(attempt, ledger.GateAbsent(int(self.clock())))
@@ -1743,7 +1763,9 @@ class GateWorker:
                                     self.book.resolve_gate(attempt, ledger.GateAbsent(int(self.clock())))
                                 return permission
                             if retry == 0 and fresh_assignment:
-                                if reason := self._check_launch_booking(attempt):
+                                with self._cli_timing.cost_ledger_step('final_check_launch_booking'):
+                                    reason = self._check_launch_booking(attempt)
+                                if reason:
                                     return CloudDeclined(reason)
                             if retry == 0:
                                 save(path, launch)
@@ -1875,15 +1897,20 @@ class GateWorker:
                 self.upload_all(bucket, uploads)
         return self.launch(folder, request, deployment)
 
-    def execute(self, folder: Path, request: dict[str, object], deployment: dict[str, object]) -> dict[str, object]:
-        timing = _GateAttemptCliTimings(self.book.directory, request, self.clock)
+    def execute(self, folder: Path, request: dict[str, object], deployment: dict[str, object], *,
+                outcome_path: Path | None = None) -> dict[str, object]:
+        timing = _GateAttemptCliTimings(self.book, request, self.clock)
         self.spot = request_spot_retry(request)
         api, apis = self.api, self.apis
         self._cli_timing = timing
         self.api = timing.timed_api(api)
         self.apis = {region: timing.timed_api(regional) for region, regional in apis.items()}
         try:
-            return self._execute(folder, request, deployment)
+            outcome = self._execute(folder, request, deployment)
+            if outcome_path is not None:
+                # The caller reads these samples when it records a fallback.
+                save(outcome_path, {**outcome, **timing.cost_ledger_fields()})
+            return outcome
         finally:
             self.api, self.apis = api, apis
             self._cli_timing = _NoGateCliTiming()
@@ -2859,11 +2886,17 @@ def run(repo: Path, *, mode: gate.SuiteMode, full: bool, module_time_limit_s: fl
         if attempt.interruptions:
             cause = 'AWS machine loss' if attempt.lost_verdict else 'Spot interruption'
             outcome = replace(outcome, reason=f'{cause} on {attempt.interruptions} attempts; ' + outcome.reason)
+        row: dict[str, object] = {'time': time.time(), 'attempt': attempt.identifier,
+            'instance_type': '', 'vcpus': 0, 'result': 'fallback', 'mode': attempt.mode.value, 'region': '',
+            'availability_zone': '', 'error_code': launch_error_code(outcome.reason), 'reason': outcome.reason,
+            **attempt.pin.fields()}
+        if attempt.outcome_path is not None:
+            with suppress(OSError, ValueError, KeyError, TypeError):
+                samples = ledger.rows(read(attempt.outcome_path), ledger.GATE_COST_LEDGER_LOCKS_FIELD)
+                if samples:
+                    row[ledger.GATE_COST_LEDGER_LOCKS_FIELD] = samples
         try:
-            append_launch(attempt.directory, {'time': time.time(), 'attempt': attempt.identifier,
-                'instance_type': '', 'vcpus': 0, 'result': 'fallback', 'mode': attempt.mode.value, 'region': '',
-                'availability_zone': '', 'error_code': launch_error_code(outcome.reason), 'reason': outcome.reason,
-                **attempt.pin.fields()}, gate_job=attempt.gate_job)
+            append_launch(attempt.directory, row, gate_job=attempt.gate_job)
         except OSError as error:
             detail = ' '.join(str(error).split())
             print('Cloud gate fallback row was not written: ' + detail, file=sys.stderr, flush=True)
@@ -3114,6 +3147,7 @@ def run_cloud(repo: Path, *, mode: gate.SuiteMode, full: bool, module_time_limit
                         dispatch.journal.register(dispatch.binding.claim, dispatch.holder, folder)
                     submit = partial(run_gate_controller, unit=gate_unit(folder), folder=folder,
                                      stop_timeout=stop_timeout, service=service, dispatch=dispatch)
+                    attempt.outcome_path = result_path
                     outcome = run_service(repo, folder, request, command, submit, book, dispatch=dispatch)
                     if isinstance(outcome, CloudCompleted):
                         reservation.status = int(not outcome.run.passed)
@@ -3169,6 +3203,7 @@ def run_cloud(repo: Path, *, mode: gate.SuiteMode, full: bool, module_time_limit
                 saved_request = {}
                 attempt.identifier = folder.name
                 attempt.gate_job = command_job
+                attempt.outcome_path = None
                 folder.mkdir()
 
 
@@ -3379,7 +3414,8 @@ def main() -> int:
 
 
 def execute_gate_worker(folder: Path, worker: Callable[[], GateWorker]) -> int:
-    if (folder / 'outcome.json').exists() and read(folder / 'outcome.json').get('status') != 'pending':
+    outcome_path = folder / 'outcome.json'
+    if outcome_path.exists() and read(outcome_path).get('status') != 'pending':
         return 0
     request = read(folder / 'request.json')
     word = request.get('mode', '')
@@ -3387,16 +3423,14 @@ def execute_gate_worker(folder: Path, worker: Callable[[], GateWorker]) -> int:
         _ = gate.SuiteMode(word)
     except ValueError:
         reason = f"The tested commit sends the run word '{word}', which main does not read. Merge main first."
-        save(folder / 'outcome.json', {'status': gate_dispatch.RUN_WORD_REFUSED, 'reason': reason})
+        save(outcome_path, {'status': gate_dispatch.RUN_WORD_REFUSED, 'reason': reason})
         print(reason, file=sys.stderr, flush=True)
         return 0
-    outcome: dict[str, object]
     if (request.get('source_form') == gate_source.SOURCE_FORM and not (folder / 'launch.json').exists()
             and not (folder / gate_source.SOURCE_ARCHIVE).is_file()):
-        outcome = {'status': 'fallback', 'reason': 'The gate source archive is absent'}
+        save(outcome_path, {'status': 'fallback', 'reason': 'The gate source archive is absent'})
     else:
-        outcome = worker().execute(folder, request, read(folder / 'deployment.json'))
-    save(folder / 'outcome.json', outcome)
+        _ = worker().execute(folder, request, read(folder / 'deployment.json'), outcome_path=outcome_path)
     return 0
 
 
