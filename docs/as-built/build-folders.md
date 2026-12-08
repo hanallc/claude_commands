@@ -380,6 +380,8 @@ Without `--dry-run`, the sweep writes each free finished folder to a removal lis
 With `remove`, the sweep applies the published list through `removal_guard.remove_list`. The published list is the record, and it exists before the first removal.
 Each removal checks the guard, the locks and the use again, and keeps a folder used after the assessment. The build log records each removal with the cause `finished worktree`.
 `scripts/lint/test_sweep_finished.py` proves both modes in bubblewrap with private `/build` and home folders.
+Its numbered copy test in bubblewrap uses the real process check.
+`removal_guard.remove_list` checks the path template of a build row before it opens a folder. `scripts/lint/test_removal_bwrap.py` proves the refusal of a hash-valid row in `/build` and under `~/rust`.
 
 In `remove` mode, the sweep also removes expired numbered copies and resumes saved copy removals.
 It checks expiry again under the copy claim and records each removal with the cause `copy release`.
@@ -390,6 +392,7 @@ A worktree is finished when all of these are true:
 
 1. It is not a unit home in staff, and it belongs to the unit.
 2. HEAD is on `origin/main`, and the worktree is clean, untracked files included.
+   It holds no ignored file except `__pycache__`, `.pytest_cache` and `.direnv` folders and the `target` link.
 3. No process has its working folder in it.
    On Linux the scan reads each thread's cwd link in `/proc`. A thread in exit has no cwd link.
    The scan skips that thread only when a second read of its stat proves the exit: the entry is gone, the state is Z or X, or the flags have `PF_EXITING`.
