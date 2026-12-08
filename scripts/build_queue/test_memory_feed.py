@@ -7349,6 +7349,7 @@ const refresh = createPageRefresh(tick);
                           for machine, rows in limits.lane_settings.items()}, {
             "natedev": {"claude_commands": ("lanes.natedev.claude_commands", "1", "0", None),
                         "cargo-liner": ("lanes.natedev.cargo-liner", "0", "0", None),
+                        "bevy_brp": ("lanes.natedev.bevy_brp", "99", "0", None),
                         "hana": ("lanes.natedev.hana", "1", "0", None),
                         "hana GPU tests": ("lanes.natedev.hana.gpu_tests", "3", "0", None)},
             "aws": {"claude_commands": ("lanes.claude-aws.claude_commands", "8", "0", None),

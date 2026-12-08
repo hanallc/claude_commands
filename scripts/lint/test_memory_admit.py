@@ -6233,7 +6233,7 @@ class StrictTargetLineTests(unittest.TestCase):
         policy = admission_policy_fixture()
         limits = policy.repository_runs
         policy = replace(policy, repository_runs=replace(limits,
-            by_machine_and_repository={**limits.by_machine_and_repository, "natedev.other": None}))
+            by_machine_and_repository={**limits.by_machine_and_repository, "natedev.other": 99}))
         for head_uses_gpu in (False, True):
             with (self.subTest(head_uses_gpu=head_uses_gpu),
                   patch.object(gate, "GPU_WAIT_MAY_PASS", head_uses_gpu, create=True),

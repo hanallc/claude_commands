@@ -9200,7 +9200,7 @@ class CloudAdmissionTests(unittest.TestCase):
             self.assertIn(waiting.episode, fixture.server.reservations)
             reading = self.reading(fixture)
             assert isinstance(reading, wire.CloudQueueRead)
-            self.assertIsNone(reading.cloud_slots)
+            self.assertEqual(reading.cloud_slots, 99)
 
     def test_dead_route_releases_the_cloud_slot_while_its_child_lives(self) -> None:
         with AdmissionFixture() as fixture:
