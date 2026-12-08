@@ -109,102 +109,41 @@ On December 4, 33 account moves succeeded, with a 31.9-second median and a 116.1
 
 **Ruled out:** an `import_module` workaround for the pin import cycle.
 
-### Phase 2 — Perform one recoverable live switch  · status: todo
+### Phase 2 — Perform one recoverable live switch  · status: done
 
-**Depends on:** Phase 1, Phase 4
-**Waits for:** wednesday phase 7 (its live Codex unit phase, formerly phase 4) and morticia phase 3 on `familyplan-worktree`.
+#### As-built
 
-morticia phase 3 supplies the reader of the summary and the turns since the last compaction (the catch-up tool each restart uses). Phase 1 supplies the move claim. wednesday phase 7 proves the compatible launcher on the published configuration. The switch uses that reader. morticia phase 3 is still todo: merged commit e7580f7 removed the earlier history reader, and `scripts/agents/catch_up.py` now reads a limited tail and reports only the time of a Codex compaction. morticia phase 3 names the reader interface, the exact turn boundary and the summary evidence each family supplies; use that interface as written.
+- `set_model.preview_move` and `apply_move` are the one controller for the CLI and Accounts. They cover an account move, a profile change, both, and `remove_override`. A preview returns each member's before, desired and observed state, eligibility, reason, revision and operation ID. An ad hoc profile edit saves the profile for the next job and creates no move claim. A group with no eligible test member makes no write.
+- The CLI (`shutdown.py`) accepts `--preview-id` with a request ID, with or without a model. A durable request record binds the request ID, inputs, operation ID and result, so an exact resubmission replays the original result after the claim clears.
+- Before the source stop, the switch rechecks the profile, claim and owner. After the stop it starts or finds one destination and proves its model, effort, permissions and account home from the native session. It publishes the owner with a conditional staff write, reconciles dispatch state, pending messages and the restart hold, and moves the latest request to the destination. Continuation confirms from Claude and Codex transcripts.
+- Retry finishes or recovers by the saved journal: a closed or exited destination restores the source; an unconfirmed peer finish is called again. An idle worker saves its account pin before its pane closes.
+- A hand move supersedes a group restart at once, also during a reserved start.
+- Override removal resolves the next launch with the preserved pin.
+- Every new path serves test roles only (`is_test_role`).
 
-#### Work Order
+**Files:** `scripts/agents/set_model.py`, `stop_resume.py`, `restart.py`, `shutdown.py`; `scripts/accounts/moves.py`, `accounts.py`, `pane_moves.py`; `scripts/direct/claude_worker.py`; `scripts/production/staff.py`, `worker_admission.py`; tests `test_set_model.py`, `test_shutdown_cli.py`, `test_moves.py`, `test_stop_move.py`, `test_stop_resume.py`, `test_worker_admission.py`, `test_staff_operation.py`.
 
-**Goal:** Change a busy or idle continuing member’s family through one recoverable operator action.
+**Binds later work:** Phase 5 item 9 holds the rare-timing minors from the three review passes. The Accounts page adapter (`window.accountsMoveAdapter`) belongs to morticia phase 5.
 
-**Test roles.** Use busy, idle and paused ordinary workers and a unit director. Include an active designer and reviewer in a private group with one ordinary worker. Use Phase 1’s active-job fixtures.
+**Gotchas:** the base is wednesday-p6 8d8f100615 (wednesday-p5 join plus morticia-p2). Merge `familyplan-worktree` after it holds wednesday phase 5 and morticia phase 2; `staff.py` and `demote_showrunner.py` conflict between the two resolutions. Two live-path differences on the base belong to other units: wednesday phase 5 producer backend lookup (`stop_resume.py` near 4409) and pugsley phase 1 owner write (`worker_admission.py` near 600).
 
-**Spec:**
+### Phase 3 — Keep Berth reservations and parent operations  · status: done
 
-1. Expose preview_move(scope, target, request_id) and apply_move(preview_id, request_id) for the CLI and console. Support an account move, a profile change, both together, or `remove_override` for one named member. Return each member’s before, desired, observed, eligibility, reason, revision and operation ID. Validate the preview against current staff and account state. Keep the existing same-family changes. Route an ad hoc profile edit to configuration for the next job. The edit creates no move claim and cannot stop or launch a job.
-2. Confirm the published profile at the destination. Recheck the profile, member generation and claim immediately before stopping the source. Verify capacity and role permissions before source stop. Journal the work, receipts, holds, notices, original owner and phase mappings under the admitted claim. Fence source authority at the stop. The source session stops plainly, as `agents stop` does today. Drafted unsent text can be lost. Start or locate exactly one destination.
-3. Prove its owner, permissions, actual model and effort. The destination reads the summary, where one exists, and the turns since the last compaction through morticia phase 3's reader (brain, List 2481). The output of `catch_up.py --since-compaction` has no upper limit (about 150 to 500 KB near a compaction). Write it to one file in the destination session folder. The new session reads that file in parts, with offset and limit reads of one tool result each. Add no config key. Restore registered role-specific state before releasing work. Publish the owner with a conditional staff transaction. Reconcile work and the latest pending request. Preserve dispatch and message IDs. Consult existing build, push and acceptance receipts before issuing work.
-4. After stop, finish under the admitted revision. On failure, recover the original session under a new verified generation. Prove each superseded process stopped or lost authority. Uncertain reach retains the claim. A paused continuing member records a desired profile for its next authorized start. An admitted hand move interrupts immediately and restarts the last unfinished work. Enable each adapter only for test IDs after its recovery checks pass. This phase provides the recovery extension interface and tests each continuing role before its adapter is enabled; trials with open phase reservations belong to Phase 3.
-5. Use the same preflight, export, restore and receipt checks for the four continuing roles. Refuse an unsupported role state before stopping its owner. Register recovery extensions before enabling their role class.
-6. Preview `remove_override` by excluding the selected exact row. Return the deleted key, inherited key and effective triple. Bind the override and fallback revisions to the preview. An absent row is an idempotent result. Refuse default-row deletion and conflicting target fields.
-7. Apply the conditional deletion through `RowChange` with an empty replacement. Publish the row’s absence. Preserve any account pin. Verify the destination against the inherited profile. Report pending on incomplete native proof. A changed fallback invalidates the preview. Retry without restoring the deleted row.
-8. Test removal by changing the default after successful deletion. Resolve the next launch from the new default. Verify an unrelated member’s override survives. Use the same controller from the public CLI and Accounts.
-9. Exercise the public combined command from wednesday phase 1 against a private unit. Preview with `--dry-run` and request ID `R`. Submit the same account and profile with `--preview-id P` and `R`. Lose the reply after commit. Restart the CLI and repeat the exact submission. Resolve an existing request before checking preview freshness. Return the original operation and result. Refuse a reused request ID with changed inputs. `finish_member_move` removes the admitted claim, so keep a durable request record that binds the request ID, the submitted inputs, the operation ID and the terminal result; test replay after the claim is cleared. Recheck the submitted fields against the token and current authority. Refuse a stale unclaimed preview or an ineligible account before any write or stop.
-10. Close the claim-path races for test roles. Phase 1 findings: a selection edit between revision read and admission (one compare-and-swap on the authority host for pane and native moves; peer Retry and Clear read the claim by operation ID); no filesystem lock held during an SSH wait (worker launch, producer resume, the resume executor and a child restore under the director row locks); a producer admits only the current pool target; the acceptance races; at-least-once continuation with prepared, submitted-without-proof and receipt-confirmed states and `continuation unconfirmed` in the CLI and Accounts results; producer recovery on the frozen account with a live-account check; `clear_moves` keeps the producer request ID. Phase 4 review blockers: a peer with a saved nonzero generation; a lost finish call leaves the authority claim open; a pin write failure after the claim is saved; a hand move already on the account holds row locks during SSH; the group command confirms an unconfirmed continuation; two exits before transport leave zero deliveries; the saved result omits a queued hand move; a missing transcript or torn record raises. The set-aside attempt is `refs/gomez/phase4-set-aside`; its review replies are in the Phase 4 session folder. Phase 4 minor findings: a test-role hand move still waits on the base row lock while an active group move holds the row; a crash between the hand request save and the latest request removal lists a completed group move for Retry; a hand move can replace a newer queued pane request; that cleanup can erase a newer hand pin; a corrupt pane receipt hides the saved Retry request. Keep the `test_moves.py` checks that already cover native remote preflight without row locks, recovery after the first hand request write and a producer pool edit before stop. Test Clear by the original operation ID, because `_preserve_group_recovery` still assigns a new ID. With a group move holding the staff row, prove that a hand move proceeds at once, restarts the unfinished work once and keeps legitimate Retry work; test the existing results for completed, still pending and newer queued requests after an interruption. Supersession stays internal. Phase 6 review minors (test roles only): `claude_worker.py` 208 and `accounts.py` 1966 launch with a bare staff ID, so a test role there misses its test pin; the separate test pin cleanup process discards its diagnostics, ignores its exit status and can wait on the pin lock; that delayed cleanup can erase a hand pin saved after the group lock releases. The test-role producer admission still refuses when the workers pool changes after preflight (`moves.py` near 1345); the compare-and-swap of this item replaces that refusal. The separate test pin cleanup process drops its output, so a failed cleanup is not shown: give it a visible result, and test the next account of a test member after a successful expiry, a hand pin written after group selection that survives, and a pending cleanup with a safe Retry in the CLI and controller tests. The Accounts HTTP display of that result belongs to morticia phase 5. Replace `MemberMoveClaim`'s `continued` flag with its optional intent by one continuation state type (no work, prepared, submitted without proof, receipt confirmed), and replace `admit_member_move`'s `Role | None` with one named type per admission path. Test that missing proof stays pending in the CLI and Accounts and that Retry starts no second destination.
-11. Keep account moves and family switches on separate rules. `set_model.preview_move` covers the profile preview; this phase owns shared submit, recovery and durable replay. Apply the document-job exclusion and the new validation only to the authorized profile operations: Phase 4 returned document jobs to the base workers account move. Test both entry paths. Watchdog recovery stays inside the current family.
+#### As-built
 
-**Files:**
-
-- `scripts/agents/set_model.py` — impl owns operator entry and native model evidence.
-- `scripts/agents/stop_resume.py` — impl owns fenced stop and recovery.
-- `scripts/agents/restart.py` — impl owns restart the admitted work.
-- `scripts/agents/test_set_model.py` — impl owns regression coverage for set model.
-- `scripts/agents/test_shutdown_cli.py` — impl owns combined preview, submission and retry through the public parser.
-- `scripts/accounts/moves.py` — impl owns the claim authority and item 10.
-- `scripts/accounts/accounts.py` — impl owns the group command path (shared with wednesday phase 8).
-- `scripts/accounts/pane_moves.py` — impl owns the worker move path.
-- `scripts/accounts/test_moves.py` — test owns the item 10 claim race tests.
-- `scripts/accounts/test_stop_move.py` — test owns the native stop tests.
-- `scripts/agents/test_stop_resume.py` — test owns the hand move and Retry tests.
-- `scripts/production/worker_admission.py` — test owns member admission and dispatch.
-- `scripts/production/staff.py` — test owns staff identity and conditional owner publication.
-- `scripts/production/test_worker_admission.py` — test owns regression coverage for worker admission.
-- `scripts/production/test_staff_operation.py` — test owns regression coverage for staff operation.
-
-**Workers:** 2 writers
-
-- `impl` — hub: `scripts/agents/set_model.py`. Own the files marked impl for operator entry, native adapters, the source stop and the one move implementation in `moves.py`, `accounts.py` and `pane_moves.py`.
-- `test` — opens as impl. Own the files marked test for owner publication, admission and receipts.
-
-**Constraints from prior phases:** Use wednesday phase 2’s native adapter in committed, isolated host fixtures. Consult morticia phase 2’s ownership receipt before resolving a moving member. Use morticia phase 3's reader since the last compaction and the Phase 1 claim. Live members keep one flat pin in `member_pins`; test roles store pins per member and per family in the separate `test_member_pins` record (`role_map.member_family_pins`), and a move to the selected pool clears only the Codex pin; keep pin records internal and show the observed numbered account in the existing result. Use the Phase 1 claim API (`admit_member_move`, `finish_member_move`, `read_member_move_claims`, `record_member_move_continuation`, `mark_member_move_continued`) for test roles only: Phase 4 routes every live member to the base path through `is_test_role` (`scripts/production/development_roles.py`), the one predicate. wednesday phase 1 supplies the conditional writer. Test publication in paired fixture repositories. morticia phase 6 checks the installed revision. Run actual clients only in the private deployment. These are on `familyplan-worktree` before this phase starts: wednesday phases 1 and 2; morticia phases 2 and 3.
-
-**Acceptance gate:** Switch an ordinary worker each way. Interrupt each journal step. Test concurrent edits, peer loss, unknown terminal, stale owner, queued revision and rollback. Require one accepted result. Preview and apply the private group move in each direction with both document jobs active. Only the ordinary worker receives a move claim. Verify the jobs keep their native IDs and families through completion. Require zero job pins, stops and relaunches. Require zero effects from the combined CLI preview. Count one claim, profile publication, account application, destination start and accepted result across both submissions. Verify the other family pin is preserved. Require a pending result when an admitted switch lacks proof of its frozen account. Match the native account and profile. Reject a wrong-family account without effects. Run `./scripts/lib/py -m unittest scripts.agents.test_shutdown_cli scripts.agents.test_set_model scripts.production.test_worker_admission scripts.production.test_staff_operation` and the affected gate. Run `scripts.accounts.test_moves`, `scripts.accounts.test_role_map`, `scripts.accounts.test_stop_move`, `scripts.agents.test_stop_resume` and `scripts.agents.test_restart` in the gate. For the group-move control, use private active-job fixtures; pugsley phase 5 repeats the test through the real launcher (pugsley phase 2 removed the document-job binding; phase 5 adds it back).
-
-### Phase 3 — Keep Berth reservations and parent operations  · status: todo
-
-**Depends on:** Phase 2
-
-Phase 2 supplies the transfer claim and verified destination. It already includes morticia phase 2’s parent and rename transactions.
-
-#### Work Order
-
-**Goal:** Keep each open phase’s reservation and parent authority after a live switch.
-
-**Test roles.** Two parent showrunners, child director and workers with two open phase reservations.
-
-**Spec:**
-
-1. Before source stop, enumerate recorder-open and held phases. Save phase instance, repository, checkout, original Berth key, reservation, coordination run, baseline and lifecycle. Include bare-session fallbacks and pending releases. Distinguish absent enrollment from a missing required mapping.
-2. Verify all pairs. Bind the new native generation to each original key under the claim. Pass that key through CARGO_BERTH_SESSION_ID for edits, sibling checks, repair, checkpoint, merge and release. Keep the source native ID out of destination agent variables. Derive each new phase key once. Never reacquire an existing reservation. A conflict keeps all work fenced.
-3. Use the morticia phase 2 owner transaction for transfer, promotion and demotion while reservations are open. Verify both parents’ namesakes resolve their saved profiles after recovery. Exercise rename, pause, reboot and restoration through the existing entry points. Preserve parent authority and detached work.
+- Before the source stop, a test-role switch saves each recorder-open and held phase: instance ID, repository, checkout, original Berth key, reservation, coordination run, baseline and lifecycle. A missing run directory keeps the switch fenced.
+- The handoff checks each pair against the phase instance and the reservation holder's checkout, then binds the original keys to the new native generation.
+- The bound key reaches edits (`pre-tool-use-berth.py`, `berth_pre_edit.sh`), native and worker launch (`pane_launch.py`, `worker_panes.py`, `herdr.py`), checkpoint and merge release (`commands/unit/checkpoint.md`, `merge_checkpoint.py`). A worker inherits it only when its own name has the `i1716-` prefix. Each release proves its own checkpoint commit. Reverse-order release works in one checkout.
+- Promotion and demotion accept a bound Claude or Codex director and keep both open reservations. Codex demotion restore keeps its journal until the pane proves the session. Rename, pause, reboot and effort keep the parent, run and detached work. `add_unit.py` and `add_showrunner.py` pass the known staff row.
+- Live members take the e010e59051 path: no new read in the hooks, launch, merge or promotion journal.
 
 **Files:**
 
-- `scripts/direct/prepare_session.sh` — impl owns export the bound Berth session key.
-- `scripts/direct/phase_reservation.py` — impl owns restore all original phase reservations.
-- `scripts/direct/test_phase_reservation.py` — impl owns regression coverage for phase reservation.
-- `scripts/herdr/pane_launch.py` — impl owns the native launch Berth key.
-- `scripts/hooks/codex_hooks.py` — impl owns the Berth hook key resolution.
-- `scripts/production/merge_checkpoint.py` — impl owns original reservation release.
-- `scripts/production/unit_move.py` — test owns transfer parent authority.
-- `scripts/production/promote_showrunner.py` — test owns promotion after transfer.
-- `scripts/production/demote_showrunner.py` — test owns demotion after transfer.
-- `scripts/production/unit_effort.py` — test owns apply effort to the verified owner.
-- `scripts/agents/shutdown.py` — test owns member rename and lifecycle recovery.
-- `scripts/agents/reboot.py` — test owns restore the original job and parent.
-- `scripts/production/test_unit_move.py` — test owns regression coverage for unit move.
+- `scripts/direct/phase_reservation.py`, `scripts/herdr/pane_launch.py`, `scripts/herdr/worker_panes.py`, `scripts/herdr/herdr.py`, `scripts/hooks/pre-tool-use-berth.py`, `scripts/berth/install/hooks/berth_pre_edit.sh`, `scripts/production/merge_checkpoint.py`, `commands/unit/checkpoint.md`, `scripts/agents/restart.py`, `scripts/agents/stop_resume.py` — reservation save, binding and release.
+- `scripts/production/promote_showrunner.py`, `scripts/production/demote_showrunner.py`, `scripts/production/add_unit.py`, `scripts/production/add_showrunner.py` — parent operations with open reservations.
+- `scripts/direct/test_phase_reservation.py`, `scripts/production/test_unit_move.py`, `scripts/production/test_demote_showrunner.py` — two-phase switch, retry, reverse release, parent and lifecycle tests.
 
-**Workers:** 2 writers
-
-- `impl` — hub: `scripts/direct/phase_reservation.py`. Own the files marked impl for reservation binding and merge release.
-- `test` — opens as impl. Own the files marked test for parent and lifecycle operations.
-
-**Constraints from prior phases:** Use Phase 2’s claim and generation. Reuse morticia phase 2’s named-row and parent receipts during lifecycle recovery. `prepare_session.sh` creates a run in a child shell, and `phase_reservation.py` refuses a key that already has a phase suffix: the reservation writer takes the native launch (`scripts/herdr/pane_launch.py`) and the Codex Berth hook (`scripts/hooks/codex_hooks.py`) paths and resolves each original key before work is released. Transfer, promotion, demotion and rename stay in morticia phase 2; the lifecycle lane here only integrates them with open reservations, through the Phase 2 recovery registration point. These are on `familyplan-worktree` before this phase starts: morticia phase 2.
-
-**Acceptance gate:** Switch with two open phases. Edit and checkpoint each. Merge and release in reverse order. Retry release. Repeat after one binding and with one pending release. Verify both original run IDs and exactly one release each. Transfer, promote and demote a member with open reservations, and verify both parents' namesakes resolve their saved profiles after recovery. Run `./scripts/lib/py -m unittest scripts.direct.test_phase_reservation scripts.production.test_unit_move` and the affected gate. Both phases use their own keys for edits, sibling checks, repair and reverse-order release. Run `scripts.hooks.test_berth_hook`, `scripts.production.test_unit_move` and the existing demotion and rename tests in the gate.
+**Binds later work:** Phase 5 item 9 holds the two Phase 3 review minors.
 
 ### Phase 4 — Confine move claims to test roles  · status: done
 
@@ -255,6 +194,7 @@ Phase 2 supplies the transfer claim and verified destination. It already include
 6. Remove each `is_test_role` gate that pugsley's repair adds; pugsley names them in its as-built doc (brain). No second path stays.
 7. Before live claim traffic starts, remove each `member-move-claims` file of an `i1716-` row, and the folder when it is empty. Today no code removes a claim file or the folder: `finish_member_move` writes the file back with no admitted move.
 8. Own every `is_test_role` gate listed in `docs/as-built/staff-accessors.md`, including the gates pugsley phases 3-5 add. Remove the packaged predicate only after all callers are gone.
+9. Close three rare-timing minors from the Phase 2 code review, before the single path serves live members: a pane Retry resends when a delayed transcript write has not yet shown the receipt (`pane_moves.py` near 157 and 178); a profile edit between the last profile check and the source stop (`stop_resume.py` near 1520-1536); a same-account hand move removes a newer request whose target matches (`accounts.py` near 4704). Pass 2 added three more: a hand move clears a group start reservation after its last check (`moves.py` near 1805, `restart.py` near 1909); Retry of a saved account request checks only the native ID, not the owner generation (`set_model.py` near 982 and 1031); the Codex receipt path resends while a first receipt is late (`restart.py` near 423). Pass 3 added one: an exit between the idle pane close and the `scheduled` save leaves exact Retry pending with `nothing to move` (`set_model.py` near 1094, `pane_moves.py` near 327). Phase 8 review pass 3 added three bad-input or rare minors: a test member named by UUID takes the base path, so a model-only change publishes before the in-place switch (`set_model.py` near 1424 and 745); a saved UUID submission for a test member cannot be retried by name (`shutdown.py` near 913, `set_model.py` near 1189); rollback of an old checkpoint with no saved row deletes an explicit default-equal override when the old row has an inline comment (`set_model.py` near 1215). Phase 3 review added two: a Codex demotion restore Retry fails while an exited Codex leaves its shell open in the saved pane (`demote_showrunner.py` near 297, `herdr.py` near 4190); the reverse-release test calls `finish_checkpoint` directly, not the merge command (`test_phase_reservation.py` near 2346). Phase 9 review added three for the role-first keys: a 6a setting-less `[roles]` row for an instance named like a setting (`model`) reads as the role default (`registry_rows.py` near 113); a receipt saved before the migration names the old row address, so demotion restore refuses after it (`models_registry.py` near 812, `staff.py` near 5139); the migration refuses a partial 6a registry with a worker model override (`models_registry.py` near 1843).
 
 **Files:**
 
@@ -319,3 +259,105 @@ Phase 2 supplies the transfer claim and verified destination. It already include
 - `scripts/accounts/test_moves.py`, `scripts/agents/test_stop_resume.py` — staff-read, Clear, pin order, slow peer preflight and `accounts.main` pin expiry tests.
 
 **Binds later work:** none beyond Phase 6.
+### Phase 8 — Repair the phase 2 producer review  · status: done
+
+#### As-built
+
+- Live roles take the 471fb46106 path in `set_model.py` group scope, the `--account` CLI forms and the live hand-move pin. A UUID selector always takes the base path with no staff read; test roles are named by their `i1716-` name.
+- No pre-stop history read and no `profile-switch-<operation>.txt` file. The destination prompt tells the new session to run `catch_up.py --since-compaction`, save the output to one file and read it in parts.
+- Rollback saves its journal before it fences the destination, uses the saved source home, skips account checks, reverts the registry publish and restores the exact saved profile row. A proved destination with the wrong model, effort, account home or permissions rolls back. The same named command without a request ID resumes the open journal.
+- Rollback clears the switch claim; Retry finishes a failed clearance from the terminal journal.
+- A live group move with one test member makes no folder or log unless cleanup fails. Clear catches `OSError` and `SubprocessError` from the peer lookup and continues.
+- Test roles: the pane continuation receipt waits within `start_seconds`; a failed pin check stops a non-idle move before the stop.
+
+**Files:**
+
+- `scripts/agents/set_model.py`, `scripts/agents/stop_resume.py`, `scripts/agents/restart.py`, `scripts/agents/shutdown.py`, `scripts/accounts/moves.py`, `scripts/accounts/accounts.py`, `scripts/accounts/pane_moves.py` — the repairs.
+- `scripts/agents/test_set_model.py`, `scripts/agents/test_shutdown_cli.py`, `scripts/accounts/test_moves.py`, `scripts/agents/test_stop_resume.py` — live controls, crash points, UUID and named Retry, rollback row tests.
+
+**Binds later work:** Phase 5 item 9 holds the three pass 3 minors.
+
+### Phase 9 — Role-first keys in the model registry  · status: done
+
+nate, 18:43 EST Dec 7 (brain tab): "implement the showrunner setting and make the other settings consistent with the not dumb approach"; 18:53 EST: "no - just implement it". brain accepted the key table. List 2537.
+
+#### As-built
+
+- Keys in one `[roles]` section: `<role>[.<instance>].model`, `<role>[.<instance>].service_tier`, `<role>.compact_window` (only for roles that have a window). The instance is encoded with `encode_component`; a namesake unit keeps one literal `/`. code-on adds `code_mode` on the same parser.
+- One parser: `registry_rows.parse_role_key` returns `RoleKey(role, components, setting)`. One reader: `models_registry.role_setting(snapshot, role, instance, setting)` returns `RoleSettingValue(value, key)` or `RoleSettingAbsent()`; it tries the instance row, then the role row.
+- Shell launches and `/default_models` resolve the profile, the active family and the tier through one `role-profile` Python call that reads the registry from stdin. Bash parses no profile.
+- One migration writes the final form from the installed format. A copy of the live registry resolves the same family, model, effort, tier and compact window before and after; a second run changes nothing.
+- Writers choose by the `[roles]` header: on a file with `[roles]` they write only role-first rows; on a file without it they write what 0f87c0ce99 writes, byte for byte. No writer migrates the live file. The live `config/models.conf` keeps the installed format until the 6b publication, which is nate's go.
+- Compact-window diagnostics name the row the file holds.
+
+**Files:**
+
+- `scripts/lib/registry_rows.py`, `scripts/lib/models_registry.py`, `scripts/lib/autocompact.py`, `scripts/lib/conf_fixture.py`, `scripts/agents/set_model.py`, `scripts/agents/member_launch.py`, `scripts/review_links/accounts_page.py`, `scripts/accounts/accounts.py`, `scripts/whoami/quota_alert.py`, `scripts/production/add_unit.py`, `scripts/production/add_showrunner.py`, `scripts/production/staff.py` — keys, parser, reader, migration, Python writers.
+- `scripts/agents/models_config.sh`, `scripts/agents/default_models.sh`, `scripts/agents/sync_codex_catalog.sh` — shell writers and the one resolver call.
+- `config/README.md`, `docs/as-built/agent-registry.md`, `docs/as-built/accounts.md`, `docs/as-built/shutdown-and-restart.md`, `commands/set_model.md`, `commands/default_models.md` — the role-first form.
+- Tests: `scripts/lib/test_models_registry.py`, `scripts/agents/test_models_config.sh`, `scripts/agents/test_sync_codex_catalog.sh`, `scripts/agents/test_models_conf_publish.py`, `scripts/agents/test_set_model.py`, `scripts/agents/test_member_launch.py`, `scripts/agents/test_shutdown_cli.py`, `scripts/agents/test_stop_resume.py`, `scripts/accounts/test_moves.py`, `scripts/review_links/test_accounts_page.py`, `scripts/whoami/test_quota_alert.py`, `scripts/production/test_add_unit_accounts.py`, `scripts/production/test_add_showrunner.py`, `scripts/production/test_unit_move.py`, `scripts/production/test_demote_showrunner.py`, `scripts/production/test_add_unit_rerun.py`, `scripts/production/test_transfer_unit.py`, `scripts/production/test_add_unit_staff_row.py`, `scripts/herdr/test_worker_panes.py`.
+
+**Binds later work:** the 6b publication runs the migration on the live file. Phase 5 item 9 holds the three Phase 9 minors.
+
+### Phase 10 — Restore evidence before a test-role switch publishes its owner  · status: todo
+
+**Depends on:** Phase 9; pugsley phase 3b (`scripts/backup/state_backup_peer.py`, tip from pugsley)
+
+familyplan 19:28 and 20:35 EST Dec 7, from pugsley's phase 3b review: a stopped or remote source stays fenced until the switch restores its evidence.
+
+#### Work Order
+
+**Goal:** A test-role profile switch calls pugsley's restore entry after the destination is proved and before the owner is published, and a group switch keeps every member claim until the group finishes.
+
+**Test roles.** `i1716-` units and workers in private registries and staff files. Live roles take the 0f87c0ce99 path with no new read, check or wait.
+
+**Spec:**
+
+1. In `stop_resume.py` after `DESTINATION_PROVED` (near 1620) and before owner publication, call `state_backup_peer.restore_for_switch(member=<the switching member's current staff id>, destination=<proved staff id>, native_start=<native session id from the start proof>, account_home=<destination account home>)`.
+2. On `state_backup.BackupRefused`, publish no owner. The switch stays pending with the error text; the fence stays. Retry calls the entry again.
+3. For a live role the entry returns at once; add no other change on the live path.
+4. `set_model.py` group switch (near 1364): keep each member's switch claim until the whole group finishes, then clear all claims of that revision together. A failed group keeps the claims for recovery. A member whose switch already published keeps its claim until the group ends.
+5. Tests: the call order (proved, restored, published); a refusal leaves the owner and the fence; Retry after a refusal; a three-member group where member 2 fails keeps all claims; a full group clears them together; a live role makes no call that changes state.
+
+**Files:**
+
+- `scripts/agents/stop_resume.py`, `scripts/agents/set_model.py` — impl.
+- `scripts/agents/test_stop_resume.py`, `scripts/agents/test_set_model.py` — test.
+
+**Workers:** 2 writers
+
+- `impl` — hub: `scripts/agents/stop_resume.py`. Own the files marked impl.
+- `test` — opens as impl. Own the files marked test.
+
+**Constraints from prior phases:** merge pugsley's 3b tip first. Live roles keep the 0f87c0ce99 behavior. Add no new check or refusal for live roles.
+
+**Acceptance gate:** The five test groups in Spec 5 pass. Run the affected gate.
+
+### Phase 11 — Repair the phase 9 producer review  · status: done
+
+**Depends on:** Phase 9 (38dde6dc7e)
+
+familyplan 21:29 EST Dec 7, brain review of 38dde6dc7e: not go yet; one live fault and three fixes, "fix these and only these".
+
+#### Work Order
+
+**Goal:** Close brain's four Phase 9 findings with no other change.
+
+**Spec:**
+
+1. F1 (blocks, live fault) `scripts/agents/models_config.sh:709-735` `_agents_resolve_task_from_table`: with no `[roles]` section, a resolve in a loaded table now starts `models_registry.py role-profile` for each role task row. `/default_models` with no arguments and `agents_resolve_print` (`progress_history.py:2658`) run two processes; base 0f87c0ce99 runs none. Run the `role-profile` call only when `_models_config_roles_configured` is true. On a file with no `[roles]`, the process count and output must equal base. Add a process-count test for both commands on an installed file.
+2. F2 These routes do not use the one `roles_configured` test: `scripts/production/staff.py:4799`, `scripts/lib/registry_rows.py:213` (`"roles" in parse_registry`), `scripts/agents/models_config.sh:865` and `:1578` (`has_section role_service_tiers`). Use the one function (Python: the one Python function; shell: `_models_config_roles_configured`). impl owns the Python; test owns the shell.
+3. F3 `scripts/lib/registry_rows.py:116-118` `role_row_key`: a wrong setting name reads as an instance (`unit.compact_windw=300000` becomes a model row of instance `compact_windw`). Cause: the old setting-less `[roles]` row reader. No installed file has that form. Remove that reader in this phase; `parse_role_key` then refuses a bad key. Keep only the readers of the sections the live file holds until 6b (the installed sections) plus the role-first `[roles]` form. Add the refusal test for `unit.compact_windw`.
+4. F4 Docs state `[roles]` as live: `docs/as-built/accounts.md:263-264` and `:328-329`, `docs/as-built/shutdown-and-restart.md:579` and `:595-602`, `docs/as-built/agent-registry.md:37-66`. main keeps `[producer_defaults]` and `[compact_windows]` until 6b. State both forms with the condition: the installed sections are live now; the `[roles]` form applies after the 6b publication.
+
+**Files:**
+
+- `scripts/lib/registry_rows.py`, `scripts/lib/models_registry.py`, `scripts/production/staff.py`, `docs/as-built/accounts.md`, `docs/as-built/shutdown-and-restart.md`, `docs/as-built/agent-registry.md`, `scripts/agents/set_model.py` — impl.
+- `scripts/agents/models_config.sh`, `scripts/agents/default_models.sh`, `scripts/agents/test_models_config.sh`, `scripts/lib/test_models_registry.py`, `scripts/agents/test_set_model.py`, `scripts/production/test_staff_operation.py` — test.
+
+**Workers:** 2 writers
+
+- `impl` — hub: `scripts/lib/registry_rows.py`. Own the files marked impl.
+- `test` — opens as impl. Own the files marked test.
+
+**Acceptance gate:** Installed-format process count and output equal 0f87c0ce99; `unit.compact_windw` is refused; both shell suites and the affected gate pass.

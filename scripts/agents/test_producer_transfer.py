@@ -223,7 +223,7 @@ class ProducerTransferTests(unittest.TestCase):
             with self.subTest(to=kind), transfer_fixture(kind, settings) as fixture:
                 world = fixture.world
                 other = "codex:gpt-test:high" if kind == "claude" else "claude:opus:high"
-                _ = write_registry(fixture.registry, {"roles": {"producer.dwight": other}}, update=True)
+                _ = write_registry(fixture.registry, {"roles": {"producer.dwight.model": other}}, update=True)
                 if kind == "claude":
                     row = fixture.producer()
                 else:
@@ -267,7 +267,7 @@ class ProducerTransferTests(unittest.TestCase):
                 world = fixture.world
                 name = f"i1716-{uuid4().hex[:8]}-5-producer"
                 row = fixture.producer(name=name)
-                _ = write_registry(fixture.registry, {"roles": {f"producer.{name}": profile}}, update=True)
+                _ = write_registry(fixture.registry, {"roles": {f"producer.{name}.model": profile}}, update=True)
                 world.arguments.append(arguments)
                 catalog = claude_catalog_environment(world.home, {"opus": "claude-opus-4-6"}) if kind == "claude" else {}
                 configuration = models_registry.launch_snapshot()
@@ -319,7 +319,7 @@ class ProducerTransferTests(unittest.TestCase):
                   transfer_fixture("claude", "claude:opus:high") as fixture):
                 name = f"i1716-{uuid4().hex[:8]}-5-producer"
                 _ = fixture.producer(name=name)
-                _ = write_registry(fixture.registry, {"roles": {f"producer.{name}": "claude:opus:high"}}, update=True)
+                _ = write_registry(fixture.registry, {"roles": {f"producer.{name}.model": "claude:opus:high"}}, update=True)
                 world = fixture.world
                 world.arguments.append(["--model", "opus", "--effort", "high"])
                 catalog = claude_catalog_environment(world.home, {"opus": "claude-opus-4-6"})

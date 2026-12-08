@@ -3870,6 +3870,79 @@ def _remote_owner_write(action: str, row: StaffRow, fields: dict[str, object]) -
     return _remote(["owner-write", action], input_text=json.dumps({"expected": row.to_json(), **fields}))
 
 
+def _check_switch_version(row: StaffRow, expected: StaffRow) -> None:
+    _check_owner_version(row, expected)
+    if ((row.kind, row.name, row.role, row.design_claim, row.paused, row.home, row.worktree, row.run)
+            != (expected.kind, expected.name, expected.role, expected.design_claim, expected.paused,
+                expected.home, expected.worktree, expected.run)):
+        raise StaffRefused(f"{row.id}: owner changed")
+
+
+def _switch_ownership(row: StaffRow) -> RecordedOwnership:
+    if (not is_test_role(row.name) or row.kind not in ("producer", "showrunner", "unit", "worker")
+            or isinstance(row.design_claim, DesignWorkerClaim)
+            or (row.kind == "worker" and isinstance(row.role, KnownWorkerRole)
+                and row.role.value in ("astra-designer", "astra-reviewer"))):
+        raise StaffRefused(f"{row.id}: the member is outside the test switch")
+    if not isinstance(row.ownership, RecordedOwnership):
+        raise StaffRefused(f"{row.id}: the switch source has no native owner proof")
+    return row.ownership
+
+
+def fence_switch_owner(expected: StaffRow) -> StaffRow:
+    """Fence the expected native owner until a verified switch publishes a successor."""
+    owner = _switch_ownership(expected)
+    if not is_owner():
+        return StaffRow.from_json(_remote_owner_write("fence-switch", expected, {}))
+    fenced = replace(expected, ownership=replace(owner, fenced=True))
+
+    def edit(rows: list[StaffRow]) -> StaffRow:
+        row = _required(rows, expected.id)
+        if row.ownership == fenced.ownership:
+            _check_switch_version(row, fenced)
+            return row
+        _check_switch_version(row, expected)
+        changed = replace(row, ownership=fenced.ownership)
+        rows[rows.index(row)] = changed
+        return changed
+
+    return _record_transaction(lambda rows, pending, cleanup: edit(rows), report_unchanged=False)
+
+
+def publish_switch_owner(expected: StaffRow, native_session: StaffId, proof: NativeOwnerStart, *,
+                         home: SessionHome) -> StaffRow:
+    """Publish a verified successor and its account as one conditional staff write."""
+    owner = _switch_ownership(expected)
+    if not owner.fenced:
+        raise StaffRefused(f"{expected.id}: the switch source is not fenced")
+    _ = native_id(native_session)
+    if not proof.host or proof.host != proof.host.strip() or proof.started_at.utcoffset() is None:
+        raise StaffRefused(f"{expected.id}: incomplete native owner proof")
+    if not is_owner():
+        return StaffRow.from_json(_remote_owner_write("publish-switch", expected, {
+            "native_session": native_session, "proof": proof.encode(), "home": str(home.path),
+        }))
+    receipt = OwnerReceipt(expected.id, native_session, proof.family, proof.host, proof.started_at)
+    successor = replace(expected, current_session=native_session, home=home, exited=Active(),
+                        ownership=RecordedOwnership(owner.generation + 1, proof.family, proof.host))
+
+    def edit(rows: list[StaffRow]) -> StaffRow:
+        row = _required(rows, expected.id)
+        if receipt in row.owner_receipts and row.ownership == successor.ownership:
+            _check_switch_version(row, successor)
+            return row
+        _check_switch_version(row, expected)
+        if any(native_session in (other.id, other.current_session) for other in rows if other.id != row.id):
+            raise StaffRefused(f"{native_session}: runtime identity already belongs to another member")
+        changed = replace(row, current_session=native_session, home=home, exited=Active(),
+                          ownership=successor.ownership)
+        changed = _with_owner_receipt(changed, proof.family, proof.host, proof.started_at)
+        rows[rows.index(row)] = changed
+        return changed
+
+    return _record_transaction(lambda rows, pending, cleanup: edit(rows), report_unchanged=False)
+
+
 @dataclass(frozen=True)
 class DeliveryReservation:
     """Only the holder of this reservation can settle the delivery."""
@@ -4418,6 +4491,7 @@ class ProfileRowTransition(NamedTuple):
 class _ProfileRegistry(Protocol):
     def registry_path(self) -> Path: ...
     def registry_text(self, registry: Path | None = None) -> str: ...
+    def roles_configured(self, configuration: str) -> bool: ...
     def member_profile_keys(self, record: StaffSnapshot, row: StaffRow) -> tuple[str, ...]: ...
     def matches_profile_ownership(self, path: Path, transitions: Sequence[ProfileRowTransition], *, after: bool) -> bool: ...
     def publish_profile_ownership(self, path: Path, transitions: tuple[ProfileRowTransition, ...],
@@ -4600,7 +4674,9 @@ def _profile_conflict(receipt: ProfileOperationReceipt, detail: str) -> StaffRef
 def _profile_aliases(receipt: ProfileOperationReceipt) -> set[str]:
     from scripts.lib.registry_rows import parse_role_key
 
-    return {"/".join(parse_role_key(key).components) for key in receipt.keys}
+    # Older receipts omit the model setting from their named keys.
+    return {"/".join(parse_role_key(key + ".model" if key.count(".") == 1 else key).components)
+            for key in receipt.keys}
 
 
 def pending_profile_owner(keys: Sequence[str], identity: StaffId, selector: str = "", *,
@@ -4612,7 +4688,8 @@ def pending_profile_owner(keys: Sequence[str], identity: StaffId, selector: str 
         return tuple(StaffId(item) for item in cast(list[str], value))
     return tuple(dict.fromkeys(member_id for receipt in _profile_receipts()
                               if receipt.pending and receipt.identity != operation
-                              and (identity in receipt.member_ids or receipt.keys.intersection(keys)
+                                   and (identity in receipt.member_ids or receipt.keys.intersection(keys)
+                                   or receipt.keys.intersection(key.removesuffix(".model") for key in keys)
                                    or selector and selector in _profile_aliases(receipt))
                               for member_id in receipt.member_ids))
 
@@ -4664,13 +4741,13 @@ def _staff_profile_keys(row: StaffRow, record: StaffSnapshot) -> tuple[str, ...]
 
     if row.kind not in ("producer", "showrunner", "unit"):
         return ()
-    bare = f"{row.kind}.{encode_component(row.name)}"
+    bare = f"{row.kind}.{encode_component(row.name)}.model"
     if row.kind != "unit":
         return (bare,)
     parent = record.parent_of(row)
     if parent is None or parent.kind != "showrunner":
         raise StaffRefused(f"{row.id}: unit profile has no verified showrunner")
-    return f"unit.{encode_component(parent.name)}/{encode_component(row.name)}", bare
+    return f"unit.{encode_component(parent.name)}/{encode_component(row.name)}.model", bare
 
 
 def _profile_member_changes(original: StaffSnapshot, desired: StaffSnapshot,
@@ -4688,10 +4765,12 @@ def _registry_profile_changes(text: str, members: Sequence[ProfileMemberChange],
                               original: StaffSnapshot, desired: StaffSnapshot) -> tuple[ProfileRowTransition, ...]:
     from scripts.lib import registry_rows
 
-    saved = registry_rows.values(text)
+    saved = registry_rows.role_values(text)
+    role_first = _profile_registry().roles_configured(text)
     edits: list[registry_rows.RowChange] = []
     targets: set[tuple[str, str]] = set()
-    keys = sorted({key for member in members for key in (*member.old_keys, *member.new_keys)})
+    keys = sorted({setting for member in members for key in (*member.old_keys, *member.new_keys)
+                   for setting in registry_rows.parse_role_key(key).settings()})
     for member in members:
         old, new = member.old_keys, member.new_keys
         if not old or not new:
@@ -4705,13 +4784,13 @@ def _registry_profile_changes(text: str, members: Sequence[ProfileMemberChange],
             pairs = ((old[0], owner_keys[-1]),)
         else:
             pairs = tuple((source, owner_keys[0]) for source in old)
-        for section in ("roles", "role_service_tiers"):
-            for key in set(new) - set(old):
-                if (section, key) in saved:
-                    raise StaffRefused(f"{member.before.id}: destination profile {key} already has a [{section}] row")
+        for key in set(new) - set(old):
+            if any(("roles", setting) in saved for setting in registry_rows.parse_role_key(key).settings()):
+                raise StaffRefused(f"{member.before.id}: destination profile {key} already has a [roles] row")
         for source, target in pairs:
-            for section in ("roles", "role_service_tiers"):
-                if (section, source) not in saved:
+            old_role, new_role = registry_rows.parse_role_key(source), registry_rows.parse_role_key(target)
+            for old_key, new_key in zip(old_role.settings(), new_role.settings(), strict=True):
+                if ("roles", old_key) not in saved:
                     continue
                 if source not in prior_keys:
                     namesakes = [row for row in original.rows
@@ -4720,15 +4799,15 @@ def _registry_profile_changes(text: str, members: Sequence[ProfileMemberChange],
                     raise StaffRefused(f"ambiguous profile {source}: {owners}")
                 if source == target:
                     continue
-                if (section, target) in targets:
-                    raise StaffRefused(f"{member.before.id}: destination profile {target} already has a [{section}] row")
-                targets.add((section, target))
-            edits.extend(registry_rows.move_role_rows(text, registry_rows.parse_role_key(source),
-                                                      registry_rows.parse_role_key(target)))
-    wanted = registry_rows.values(registry_rows.replay(text, edits, False))
-    return tuple(ProfileRowTransition(section, key, profile_row_presence(saved.get((section, key))),
-                                      profile_row_presence(wanted.get((section, key))))
-                 for section in ("roles", "role_service_tiers") for key in keys)
+                if ("roles", new_key) in targets:
+                    raise StaffRefused(f"{member.before.id}: destination profile {new_key} already has a [roles] row")
+                targets.add(("roles", new_key))
+            edits.extend(registry_rows.move_role_rows(text, old_role, new_role, role_first=role_first))
+    wanted = registry_rows.role_values(registry_rows.replay_role_edits(text, edits))
+    return tuple(ProfileRowTransition(*registry_rows.role_write_address(registry_rows.parse_role_key(key),
+                                                                        role_first=role_first),
+                                      profile_row_presence(saved.get(("roles", key))),
+                                      profile_row_presence(wanted.get(("roles", key)))) for key in keys)
 
 
 def _tracked_profile_members(original: StaffSnapshot, desired: StaffSnapshot, head: StaffId,
@@ -5132,10 +5211,10 @@ def _plan_legacy_test_restore(original: StaffSnapshot, source: StaffRow,
                        showrunner_log=source.showrunner_log, unit_type=source.unit_type)
     desired = StaffSnapshot(tuple(restored if row.id == source.id else replace(row, parent=ReportsTo(source.id))
                                   if row.id in children else row for row in original.all_rows))
-    values = registry_rows.values(_profile_registry().registry_text())
+    values = registry_rows.role_values(_profile_registry().registry_text())
     for member in _profile_member_changes(original, desired, ids):
         keys = set(member.old_keys).symmetric_difference(member.new_keys)
-        if any((section, key) in values for key in keys for section in ("roles", "role_service_tiers")):
+        if any(("roles", setting) in values for key in keys for setting in registry_rows.parse_role_key(key).settings()):
             raise StaffRefused(f"legacy journal cannot prove the ownership of the profile rows for {', '.join(ids)}")
     return desired, restored
 
@@ -6630,8 +6709,9 @@ def _parser() -> argparse.ArgumentParser:
     _ = hold.add_argument("--hold-write", choices=tuple(HoldWrite), help=argparse.SUPPRESS)
     _ = hold.add_argument("--json", action="store_true")
     owner_write = verbs.add_parser("owner-write", help=argparse.SUPPRESS)
-    _ = owner_write.add_argument("value", choices=("publish", "reserve-delivery", "start-delivery", "prove-delivery",
-                                                   "confirm-delivery", "release-delivery"))
+    _ = owner_write.add_argument("value", choices=("publish", "fence-switch", "publish-switch", "reserve-delivery",
+                                                   "start-delivery", "prove-delivery", "confirm-delivery",
+                                                   "release-delivery"))
     _ = owner_write.add_argument("--json", action="store_true")
     start = verbs.add_parser("record-start", help=argparse.SUPPRESS)
     _ = start.add_argument("target")
@@ -7001,6 +7081,14 @@ def _owner_write(action: str, value: object) -> StaffRow | bool | str | dict[str
     if action in ("confirm-delivery", "release-delivery"):
         return _settle_delivery(DeliveryReservation.from_json(fields), accepted=action == "confirm-delivery")
     expected = StaffRow.from_json(fields.get("expected"))
+    if action == "fence-switch":
+        return fence_switch_owner(expected)
+    if action == "publish-switch":
+        session, proof, home = (fields.get(key) for key in ("native_session", "proof", "home"))
+        if not isinstance(session, str) or not isinstance(proof, str) or not isinstance(home, str) or not home:
+            raise StaffRefused("incomplete switch owner proof")
+        return publish_switch_owner(expected, native_id(session), NativeOwnerStart.decode(proof),
+                                    home=SessionHome(Path(home)))
     if action == "publish":
         family, host, session, started_at = (fields.get(key) for key in ("family", "host", "native_session", "started_at"))
         if (not isinstance(family, str) or family not in ("claude", "codex") or not isinstance(host, str)
