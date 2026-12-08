@@ -4037,10 +4037,10 @@ def probe_mirror_removal(tree: Path, parent: build_folders.AuthorizedRemovalPare
 
     with ExitStack() as locks:
         try:
-            _ = locks.enter_context(build_folders.mac_mirror_hold(
-                tree, build_folders.MacMirrorHold.CHECK_REMOVAL, removal_parent=parent))
-            location, root = parent.canonical(tree), parent.build_root
             with cancellation.deferred_stops():
+                _ = locks.enter_context(build_folders.mac_mirror_hold(
+                    tree, build_folders.MacMirrorHold.CHECK_REMOVAL, removal_parent=parent, check_stop=cancellation.check))
+                location, root = parent.canonical(tree), parent.build_root
                 for folder in reversed((location, *location.parents)):
                     cancellation.check()
                     if folder != root and folder.is_relative_to(root):

@@ -49,7 +49,7 @@ from scripts.buildlog.repository import (
     repository_git_timeout as repository_git_timeout,
     word_from_checkout,
 )
-from scripts.lib import atomic_file, build_folder_lock, cancellation, cargo_target_config, git_files, process_start
+from scripts.lib import atomic_file, build_folder_lock, cargo_target_config, git_files, process_start
 from scripts.lib.boot_identity import boot_identity
 from scripts.lib.conf import HostOverride, Unusable, UseConfiguredValue
 from scripts.lib.gate_state_paths import DEFAULT_GATE_STATE_DIR
@@ -3204,22 +3204,21 @@ class MacFloorRemovalProbe(Enum):
 
 
 @contextmanager
-def _probe_mac_floor_removal(mirror: Path, *, parent: AuthorizedRemovalParent | None
-                             ) -> Generator[MacFloorRemovalProbe]:
+def _probe_mac_floor_removal(mirror: Path, check_stop: Callable[[], None], *,
+                             parent: AuthorizedRemovalParent | None) -> Generator[MacFloorRemovalProbe]:
     """Hold the existing floor lease and waiter locks without creating files."""
     with ExitStack() as locks:
-        with cancellation.deferred_stops():
-            for kind in MacFloorLeaseFile:
-                cancellation.check()
-                try:
-                    descriptor = locks.enter_context(_mac_floor_lease_file(mirror, kind, parent=parent, create=False))
-                except FileNotFoundError:
-                    continue
-                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                path = _mac_floor_lease_path(mirror, kind)
-                current = path.lstat() if parent is None else parent.check_entry(path.name)
-                if not os.path.samestat(os.fstat(descriptor), current):
-                    raise BlockingIOError(f"the Mac floor lease changed: {path}")
+        for kind in MacFloorLeaseFile:
+            check_stop()
+            try:
+                descriptor = locks.enter_context(_mac_floor_lease_file(mirror, kind, parent=parent, create=False))
+            except FileNotFoundError:
+                continue
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            path = _mac_floor_lease_path(mirror, kind)
+            current = path.lstat() if parent is None else parent.check_entry(path.name)
+            if not os.path.samestat(os.fstat(descriptor), current):
+                raise BlockingIOError(f"the Mac floor lease changed: {path}")
         yield MacFloorRemovalProbe.CLEAR
 
 
@@ -3351,6 +3350,7 @@ def mac_mirror_hold(
     root: Path | UseConfiguredValue = UseConfiguredValue.CURRENT,
     shared: int | CallerSharedHold = CallerSharedHold.INHERITED,
     removal_parent: AuthorizedRemovalParent | None = None,
+    check_stop: Callable[[], None] = ...,
 ) -> Generator[int | NotInMacMirror | MacFloorRemovalProbe]: ...
 
 
@@ -3360,6 +3360,7 @@ def mac_mirror_hold(
     root: Path | UseConfiguredValue = UseConfiguredValue.CURRENT,
     shared: int | CallerSharedHold = CallerSharedHold.INHERITED,
     removal_parent: AuthorizedRemovalParent | None = None,
+    check_stop: Callable[[], None] = lambda: None,
 ) -> Generator[int | NotInMacMirror | MacFloorRemovalProbe]:
     """Hold the lease for the mirror that contains the path."""
     mirror = mac_mirror_folder(path, root=root, removal_parent=removal_parent)
@@ -3368,22 +3369,22 @@ def mac_mirror_hold(
         return
     if removal_parent is not None:
         with ExitStack() as opened:
-            with cancellation.deferred_stops():
-                while removal_parent.path != mirror.parent:
-                    cancellation.check()
-                    removal_parent = opened.enter_context(removal_parent.enclosing_parent())
-            yield opened.enter_context(_hold_mac_floor_lease(mirror, hold, deadline, shared, parent=removal_parent))
+            while removal_parent.path != mirror.parent:
+                check_stop()
+                removal_parent = opened.enter_context(removal_parent.enclosing_parent())
+            yield opened.enter_context(
+                _hold_mac_floor_lease(mirror, hold, deadline, shared, check_stop, parent=removal_parent))
         return
-    with _hold_mac_floor_lease(mirror, hold, deadline, shared) as group:
+    with _hold_mac_floor_lease(mirror, hold, deadline, shared, check_stop) as group:
         yield group
 
 
 @contextmanager
 def _hold_mac_floor_lease(mirror: Path, hold: MacMirrorHold, deadline: MacFloorWaitDeadline | UseConfiguredValue,
-                          shared: int | CallerSharedHold, *, parent: AuthorizedRemovalParent | None = None
-                          ) -> Generator[int | MacFloorRemovalProbe]:
+                          shared: int | CallerSharedHold, check_stop: Callable[[], None], *,
+                          parent: AuthorizedRemovalParent | None = None) -> Generator[int | MacFloorRemovalProbe]:
     if hold is MacMirrorHold.CHECK_REMOVAL:
-        with _probe_mac_floor_removal(mirror, parent=parent) as result:
+        with _probe_mac_floor_removal(mirror, check_stop, parent=parent) as result:
             yield result
         return
     if hold is MacMirrorHold.EXCLUSIVE:
