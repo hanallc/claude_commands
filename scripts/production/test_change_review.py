@@ -382,7 +382,7 @@ class NativeVerdictTests(unittest.TestCase):
         self.assertCountEqual([recipient for recipient, _, _ in case.fixture.messages],
                               ['builder-unit', 'page-owner'])
         for _, _, message in case.fixture.messages:
-            self.assertIn('C1: works: Clear numbers', message)
+            self.assertIn('Change review: works: Clear numbers', message)
         self.assertEqual(run(*arguments)[0], 0)
         row = next(row for row in change_review.review_rows(listing) if row['#'] == delivery.row)
         self.assertEqual(row['Verdict'], 'withdrawn')

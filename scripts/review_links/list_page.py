@@ -748,14 +748,14 @@ def log_entry_html(change: the_list.ItemChange, index: int, today: datetime, nam
     elif isinstance(content, the_list.QuestionAnswered):
         question = "Answer"
         answerer = source_label_html(the_list.source_without_clock(change.source), names)
-        body = " to question " + html.escape(content.question_id)
+        body = ""
     elif isinstance(content, the_list.ReturnedAnswer):
         question = "Answer"
         answerer = source_label_html(the_list.source_without_clock(change.source), names)
         body = item_text_html(content.words, paragraphs=True)
     elif isinstance(content, the_list.QuestionClosed):
         question = "Question"
-        body = (" " + html.escape(content.question.question_id) + " closed with the item" + by
+        body = (" closed with the item" + by
                 + item_text_html(content.question.words, paragraphs=True))
     elif isinstance(content, the_list.MarkedRead):
         body = "Marked read" + by
@@ -763,7 +763,7 @@ def log_entry_html(change: the_list.ItemChange, index: int, today: datetime, nam
         body = "Reopened" + by
     elif isinstance(content, the_list.UnparkedForDelivery):
         reason = content.reason
-        body = ("Unparked because change " + html.escape(reason.key) + " is ready."
+        body = ("Unparked because a linked change is ready."
                 if isinstance(reason, the_list.LinkedChangeDelivered)
                 else "Unparked because the item was delivered.")
         body += by
@@ -839,7 +839,7 @@ def item_log(record: ListRecord, today: datetime, names: staff_names.StaffNames,
         if item.question_kind is the_list.NoQuestionItem.ORDINARY and (answer is None or identity in unread_answers):
             continue
         asked = datetime.fromisoformat(question.asked_at).astimezone(UTC)
-        question_body = " " + html.escape(identity) + log_source_html("nate", names)
+        question_body = log_source_html("nate", names)
         rows.append((asked, log_row(f"{identity}-asked", asked,
                                    question_body + item_text_html(question.words, paragraphs=True), today,
                                    question="Question")))
@@ -1555,7 +1555,7 @@ def panel_questions(record: ListRecord, today: datetime, unread_answers: frozens
             if pending:
                 heading += '<p>waiting for an answer</p>'
         else:
-            heading = f'<h3>Question {identity}{waiting}</h3>' + question_time_html(question.asked_at, today)
+            heading = f'<h3>Question{waiting}</h3>' + question_time_html(question.asked_at, today)
         body = f'<section class="page-question" data-question="{identity}">' + heading + f'<p>{words}</p>'
         if answer is not None:
             marker = ' <span class="question-unread">Unread</span>' if unread else ''
@@ -2617,7 +2617,6 @@ def render_item_changes(item: the_list.ListItem, changes: ItemChangesSection, br
         actions = review_page.linked_change_actions(change) if browser is not None else ()
         source = change.source
         assert isinstance(source, review_items.ChangeSource)
-        shown_id = html.escape(source.row.get('#', ''))
         on_main = ('<span class="link-main">on main</span>' if source.row.get('Merged', '').strip()
                    else NOT_ON_MAIN) + NO_ETA
         fault_receiver = change_browser.receiver_field(change_browser.receiver_names(members, target.fault_recipients))
@@ -2627,7 +2626,6 @@ def render_item_changes(item: the_list.ListItem, changes: ItemChangesSection, br
         title_class = ' class="change-closed"' if works else ''
         rows.append(f'<li data-studio-change="{key}"><details><summary id="change-{identity}">'
                     + f'<span class="list-chevron" aria-hidden="true">›</span><span{title_class}>'
-                    + (f'<span class="change-id">{shown_id}</span> ' if shown_id else '')
                     + html.escape(change.title) + '</span>' + marker
                     + '</summary></details>' + on_main + change_verdict_cell(state, verdict, actions, identity, fault_route)
                     + '<div data-change-card></div>'
@@ -5486,7 +5484,6 @@ stroke-linejoin:round}
 .list-changes>ul>li>details{margin:0;min-width:0}
 .list-changes summary{display:flex;align-items:baseline;gap:6px;min-height:28px;padding:2px 0;
  box-sizing:border-box;cursor:pointer;font-weight:600;list-style:none;overflow-wrap:anywhere}
-.list-changes .change-id{color:var(--accent)}
 .list-changes .change-closed{color:var(--ink-3)}
 .list-changes summary::-webkit-details-marker{display:none}
 .list-changes details[open]>summary .list-chevron{transform:rotate(90deg)}
