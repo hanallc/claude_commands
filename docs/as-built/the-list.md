@@ -172,6 +172,8 @@ A Scheduled item uses the instruction as its title.
 | Enhancement | Enhancement: the List shows only open items | Enhancement: add a filter for closed List items |
 
 A Question that waits for nate offers **Mark read** when either source has an unread answer.
+On an open item, the latest answer to a Studio question shows above **Latest status**, with its author, time, and text.
+The answer stays visible after **Mark read**. The folded Log keeps the history.
 The List refuses **Mark read** if a new answer arrives after the form loads.
 A parked item with an unread change answer appears under **Needs me**.
 
