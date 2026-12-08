@@ -385,7 +385,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/production/owner_move.py` | read | snapshot, active, by_id, page_name and qualified_name read the holder of each item, resolve its unit field and the Owner cells, and name its producer |
 | `scripts/production/producer_map_rows.py` | read | snapshot, active and by_id check and name each producer_map row that /tune saves |
 | `scripts/production/log_backup.py` | read | none (StaffRefused, StaffUnreadable exceptions) |
-| `scripts/backup/state_backup_peer.py` | read | authority_snapshot, read_delivery_evidence, delivery_evidence_json, record_path, StaffId, StaffRow, StaffSnapshot, KnownWorkerRole, OWNERSHIP_FIELDS, session_staff.inbox_path |
+| `scripts/backup/state_backup_peer.py` | read and write | Read the test member, owner generation, receipt, open run, and delivery evidence from the staff record. Use `row_operation`, `fence_switch_owner`, and `publish_switch_owner` for managed recovery. |
 | `scripts/production/checkpoint_gate.py` | read | snapshot |
 | `scripts/production/merge_checkpoint.py` | read | snapshot |
 | `scripts/production/merge_checkpoint_test_support.py` | write | native_id, update_current_session |
