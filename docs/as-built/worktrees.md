@@ -49,7 +49,12 @@ A rerun after a stop continues from the first part that is still present.
 | 0 | The checkout, the output and both branches are gone. | None. |
 | 1 | The printed reason keeps the worktree. | Fix the cause, then run finish again. |
 | 3 | A pushed branch is not on main. | Send the line to bob through the showrunner. |
-| 4 | The checkout has uncommitted work or ignored files that only it holds. | Ask nate what to do with it. |
+| 4 | The checkout has uncommitted work or ignored files that only it holds. | The producer and the showrunner decide. To drop the work, run `finish --discard`. |
+
+`worktrees.py finish --discard <path>` drops the work: it skips the check of uncommitted files and the check that the branch is on main.
+It removes the checkout with `git worktree remove --force`, then the build output, the origin branch and the local branch.
+All other checks stay: staff use, processes, output locks and other worktrees on the branch.
+Only the producer and the showrunner decide to drop work.
 
 `worktrees.py make` and `make_worktree.sh` refuse a new worktree while the unit has an idle worktree.
 An idle worktree is on the local `origin/main` history, clean and free of processes.
