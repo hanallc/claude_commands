@@ -835,9 +835,9 @@ def has_unit_launch_profile(production: Production, unit: str, record: staff.Sta
         return False
     name = registry_rows.encode_component(unit)
     parent = registry_rows.encode_component(production.name)
-    bare = f"unit.{name}"
+    bare = f"unit.{name}.model"
     role_keys = {row.key for row in snapshot.rows if row.section == "roles"}
-    if f"unit.{parent}/{name}" in role_keys:
+    if f"unit.{parent}/{name}.model" in role_keys:
         return True
     namesakes = [row for row in staff.active(record, "unit") if row.name == unit]
     own = any(row.parent == staff.ReportsTo(production.owner.id) for row in namesakes)
@@ -845,9 +845,8 @@ def has_unit_launch_profile(production: Production, unit: str, record: staff.Sta
         return True
     if namesakes and not own:
         # A fresh namesake inherits while the existing unit keeps its override.
-        return (bare in role_keys
-                or any(row.section == "role_service_tiers" and row.key == bare for row in snapshot.rows)
-                or any(f"unit.{registry_rows.encode_component(owner.name)}/{name}" in role_keys
+        return (any(key in role_keys for key in registry_rows.parse_role_key(bare).settings())
+                or any(f"unit.{registry_rows.encode_component(owner.name)}/{name}.model" in role_keys
                        for row in namesakes if (owner := record.parent_of(row)) is not None))
     return len(namesakes) <= 1 and bare in role_keys
 

@@ -2846,21 +2846,33 @@ raise SystemExit(status)
                 self.fail("the host gate prefix was free during module allocation")
         self.assertEqual(list(parent.iterdir()), [])
 
-    def test_test_code_uses_its_fixture_home_under_a_guest_runner(self) -> None:
+    def test_test_code_uses_its_fixture_state_under_a_guest_runner(self) -> None:
         runner_home = (self.root / "runner-home").resolve()
         fixture_home = (self.root / "fixture-home").resolve()
-        roots = (self.root / "gate",)
+        gate = self.root / "gate"
+        gate.mkdir()
+        fixture = gate / "test-runs/fixture"
+        roots = (gate,)
         gate_home = folders._gate_publication_home  # pyright: ignore[reportPrivateUsage]
         state = folders._publication_state  # pyright: ignore[reportPrivateUsage]
         token = gate_home.set(runner_home)
         self.addCleanup(gate_home.reset, token)
+        info = gate.stat()
+        guest_fields = {"GUEST_REMOVAL_ROOT", "GUEST_REMOVAL_IDENTITY", "MAC_LINUX_GUEST_HOME"}
         with (mock.patch.dict(os.environ, {"MAC_LINUX_GUEST_HOME": str(runner_home)}),
-              conf_fixture.host_account_home(fixture_home), folders.host_publications()):
-            with folders.without_guest_publication_home():
+              conf_fixture.host_account_home(fixture_home), folders.host_publications(),
+              folders.verified_guest_removal_root(gate, (info.st_dev, info.st_ino)),
+              folders.use_gate_publication_root(gate)):
+            with folders.without_guest_runner_state():
                 self.assertTrue(state(roots).is_relative_to(fixture_home))
-                # A gate that the test starts does not inherit the runner home.
-                self.assertNotIn("MAC_LINUX_GUEST_HOME", os.environ)
+                # A test path below the runner's gate root uses the fixture roots of the test.
+                self.assertIsNone(folders.gate_root_for(fixture))
+                self.assertIs(folders.GuestRemovalRoot.from_environment(), folders.NoGuestRemovalRoot.UNSET)
+                # A gate that the test starts does not inherit the runner state.
+                self.assertEqual(guest_fields & os.environ.keys(), set())
             self.assertTrue(state(roots).is_relative_to(runner_home))
+            self.assertEqual(folders.gate_root_for(fixture), gate)
+            self.assertEqual(guest_fields & os.environ.keys(), guest_fields)
             self.assertEqual(os.environ["MAC_LINUX_GUEST_HOME"], str(runner_home))
 
     def test_gate_child_and_mover_use_the_same_lock_with_different_homes(self) -> None:

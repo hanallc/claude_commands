@@ -54,15 +54,15 @@ def host_account_home(home: Path) -> Generator[None]:
 
 APPROVED_MODEL_PROFILES = """
 [roles]
-producer=claude:fable:high
-showrunner=claude:opus:high
-unit=claude:opus:xhigh
-worker.implement=codex:sol:high
-worker.test=codex:sol:high
-worker.fix=codex:sol:high
-worker.review=codex:sol:high
-designer=codex:astra:xhigh
-reviewer=codex:astra:xhigh
+producer.model=claude:fable:high
+showrunner.model=claude:opus:high
+unit.model=claude:opus:xhigh
+worker.implement.model=codex:sol:high
+worker.test.model=codex:sol:high
+worker.fix.model=codex:sol:high
+worker.review.model=codex:sol:high
+designer.model=codex:astra:xhigh
+reviewer.model=codex:astra:xhigh
 """
 
 APPROVED_CLI_CHOICES = """
@@ -311,11 +311,11 @@ TEST_CONFIG_DEFAULTS = {
         "enabled.mac=on\n"
         "enabled.claude-aws=on\n"
         "enabled.hana-gpu=on\n"
-        "lanes.natedev.claude_commands=unlimited\n"
-        "lanes.natedev.hana=unlimited\n"
-        "lanes.natedev.cargo-liner=unlimited\n"
-        "lanes.natedev.fixture=unlimited\n"
-        "lanes.natedev.case=unlimited\n"
+        "lanes.natedev.claude_commands=99\n"
+        "lanes.natedev.hana=99\n"
+        "lanes.natedev.cargo-liner=99\n"
+        "lanes.natedev.fixture=99\n"
+        "lanes.natedev.case=99\n"
         "lanes.natedev.hana.gpu_tests=1\n"
         "lanes.claude-aws.claude_commands=9\n"
         "# range: 0.01..10\n"

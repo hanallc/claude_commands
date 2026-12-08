@@ -242,7 +242,7 @@ class MergeCheckpointTests(MergeCheckpointFixture):
         self.env["BUILDLOG_GATE_TARGETS"] = "natedev"
         queue = self.root / "queue"
         queue.mkdir()
-        registry = "targets=natedev\nlanes.natedev.origin=unlimited\n"
+        registry = "targets=natedev\nlanes.natedev.origin=99\n"
         for folder in (self.root, queue):
             _ = write_config_fixture(folder / "build_targets.conf", registry)
         _ = caller_admission(self, queue, self.env)

@@ -3412,15 +3412,16 @@ def group_model_families(group: ClaudeGroup) -> frozenset[refusals.ModelFamily |
     """Read every Claude model family the group launches."""
     try:
         # Resolve the registry from this call's HOME, as a launch does.
-        sections = registry_rows.parse_registry(models_registry.registry_text(models_registry.registry_path(os.environ)))
+        text = models_registry.registry_text(models_registry.registry_path(os.environ))
+        sections = registry_rows.parse_registry(text)
+        roles = registry_rows.role_values(text)
     except (OSError, ValueError):
         return frozenset()
     known = refusals.registry_families(sections)
     role = {"units": "unit", "showrunners": "showrunner", "producers": "producer"}[group]
-    roles = sections.get("roles", {})
     families: set[refusals.ModelFamily | refusals.UnknownFamily] = set()
-    for key, value in roles.items():
-        if key.partition(".")[0] != role:
+    for (section, key), value in roles.items():
+        if section != "roles" or not key.startswith(role + ".") or not key.endswith(".model"):
             continue
         try:
             profile = models_registry.parse_role_profile(value)
@@ -3429,7 +3430,7 @@ def group_model_families(group: ClaudeGroup) -> frozenset[refusals.ModelFamily |
         else:
             if profile.family == "claude":
                 families.add(refusals.model_family(profile.model, known))
-    if role not in roles:
+    if ("roles", f"{role}.model") not in roles:
         if group == "producers":
             section, key = models_registry.PRODUCER_PROFILE_ROW
             try:

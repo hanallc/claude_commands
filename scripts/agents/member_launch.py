@@ -384,10 +384,10 @@ def staff_launch_settings(row: staff.StaffRow, record: staff.StaffSnapshot,
                         owner, configuration):
                     return models_registry.resolve_owned_profile(owner, configuration).settings
         if row.kind in ("unit", "showrunner"):
-            if is_test_role(row.name) and any(row_value.section == "roles" and row_value.key == row.kind
-                                              for row_value in configuration.rows):
+            if is_test_role(row.name) and isinstance(
+                    models_registry.role_setting(configuration, row.kind, "", "model"), models_registry.RoleSettingValue):
                 return models_registry.resolve_owned_profile(
-                    models_registry.RoleDefaultOwner(row.kind, ""), configuration).settings
+                    models_registry.RoleDefaultOwner(f"{row.kind}.model", ""), configuration).settings
             return _director_settings(row.kind, configuration)
         if isinstance(row.role, staff.KnownWorkerRole):
             return models_registry.worker_launch_settings(row.role.value, worker_family, configuration=configuration)

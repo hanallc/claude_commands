@@ -2363,6 +2363,7 @@ class HeldForTicketTests(unittest.TestCase):
     def test_profile_switch_retries_a_saved_berth_binding_before_releasing_work(self) -> None:
         from scripts.accounts import accounts, moves
         from scripts.agents import restart, stop_resume
+        from scripts.agents.test_stop_resume import ProfileSwitchPeer
         from scripts.herdr import herdr, pane_launch
         from scripts.lib import models_registry
 
@@ -2401,6 +2402,7 @@ class HeldForTicketTests(unittest.TestCase):
         launch = restart.ProfileSwitchLaunch(unit, target, account, self.repo, "fixture", "test", {}, (),
                                               restart.DirectorSwitchAdmission())
         phases: list[str] = []
+        peer = ProfileSwitchPeer(self.root)
         create_binding = atomic_file.create_text_atomic
 
         def bind_then_exit(path: Path, content: str) -> bool:
@@ -2419,7 +2421,9 @@ class HeldForTicketTests(unittest.TestCase):
         def prove_destination(prepared: restart.ProfileSwitchLaunch, pane: str, _client: herdr.Herdr, *,
                               started_at: datetime) -> restart.ProvedSwitchDestination:
             self.assertEqual(prepared.environment[phase_reservation.SESSION_ENVIRONMENT], unit.current_session)
-            return restart.ProvedSwitchDestination(destination, pane, staff.NativeOwnerStart("codex", "natedev", started_at))
+            proof = restart.ProvedSwitchDestination(destination, pane, staff.NativeOwnerStart("codex", "natedev", started_at))
+            peer.prove(unit.id, proof, prepared.home)
+            return proof
 
         def accept_work(_prepared: restart.ProfileSwitchLaunch, owner: staff.StaffRow, _pane: str,
                         _source: staff.StaffRow, _family: staff.NativeFamily, _operation: str,
@@ -2434,7 +2438,7 @@ class HeldForTicketTests(unittest.TestCase):
             return stop_resume.switch_profile(unit, staff.local_snapshot(), target, account.label, "a" * 32, "revision",
                 original, publish_profile=lambda: None, verify_profile=lambda: None, restore_profile=lambda: None)
 
-        with (mock.patch.object(moves, "store_file", return_value=self.root / "moves.jsonl"),
+        with (peer.connected(), mock.patch.object(moves, "store_file", return_value=self.root / "moves.jsonl"),
               mock.patch.object(accounts, "check_profile_switch_account", return_value=account),
               mock.patch.object(restart, "prepare_profile_switch", return_value=launch),
               mock.patch.object(restart, "profile_switch_pane", return_value="fixture:p1"),
@@ -2461,6 +2465,7 @@ class HeldForTicketTests(unittest.TestCase):
             self.assertIsInstance(result, stop_resume.ProfileSwitchConfirmed, str(result))
             self.assertEqual(switch(), result)
         self.assertEqual(phases, ["stop", "bind", "accept"])
+        self.assertEqual(peer.imports, [("a" * 32, unit.id)])
 
     def test_a_style_checkpoint_keeps_the_reservation_until_its_ticket_merge_releases_it(self) -> None:
         phase_dir = phase_reservation.phase_directory(self.session, "34h")

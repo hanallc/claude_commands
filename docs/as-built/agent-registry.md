@@ -34,9 +34,17 @@ gpt-5.6-sol=low,medium,high,xhigh,max,ultra
 codex_service_tier=fast
 ```
 
-`[compact_windows]` sets the Claude auto-compact window for producer, showrunner, unit, or worker.
+Until the 6b publication, the installed registry uses `[producer_defaults] model` for the producer profile.
+It uses `[compact_windows]` for Claude role windows and function sections for the other launch settings.
+After publication, `[roles]` stores settings as `role[.instance].setting`.
+Use `model` for `family:model:effort` and `service_tier` for the Codex tier.
+Use `compact_window` for the Claude window of a producer, showrunner, unit, or worker.
+Encode each instance component. Use one literal slash between a namesake unit's parent and name.
+`role_setting` reads the instance row first. It reads the role row when the instance row is absent.
+With no tier row, Codex uses its native setting.
+The migration folds installed role settings into `[roles]` and preserves their effective values.
 The Accounts Roles editor writes the role window through the shared registry writer.
-The editor rejects malformed section headers and invalid `[compact_windows]` rows before it writes.
+The editor rejects malformed section headers and invalid window rows before it writes.
 The new value takes effect at the next session start.
 `scripts/lib/autocompact.py` validates a token count from 100k to 1M.
 A valid count adds `--autocompact <tokens>` to the launch.
@@ -52,13 +60,18 @@ The value `auto` or an absent key leaves the window to Claude.
 An invalid role key or an invalid value for the launched role prints one `anomaly:` line.
 An invalid role value leaves the window to Claude.
 
+The following example uses the format after the 6b publication.
+
 ```ini
-[compact_windows]
-producer=300000
+[roles]
+producer.model=claude:fable:medium
+unit.east/duplicate.model=claude:opus:high
+worker.test.service_tier=flex
+producer.compact_window=300000
 ```
 
-Options sections hold launch flags instead of agent rows.
-`[<function>.options]` can set `codex_service_tier` and `codex_service_tier.<subtask>`.
+Options sections hold launch flags.
+Before migration, `[<function>.options]` can set `codex_service_tier` and `codex_service_tier.<subtask>`.
 `claude_account` and `claude_account.<subtask>` select the Claude launch account.
 The default is `workers`. `agent_exec.sh` runs a `caller` task on the caller's account.
 The editor excludes options sections from family enumeration.
@@ -382,8 +395,8 @@ Invalid argument counts print usage and return 1.
 `commands/default_models.md` relays the script output and renders resolved rows as a table.
 
 `agents set-model ROLE MODEL [EFFORT]` saves a role default.
-In the `[roles]` format, the command writes a `family:model:effort` value under the role key.
-For example, `agents set-model astra-designer astra xhigh` writes `designer=codex:astra:xhigh`.
+Until the 6b publication, the command writes the installed sections.
+After publication, `agents set-model astra-designer astra xhigh` writes `designer.model=codex:astra:xhigh` in `[roles]`.
 With plain `astra-designer` and `astra-reviewer` commands, it also updates live sessions for that role.
 The command reports each session that it cannot update.
 
