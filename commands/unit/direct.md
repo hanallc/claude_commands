@@ -235,7 +235,8 @@ turn's final line names which one**:
 `— holding: waiting on <what is running>` · `gate: <name>` · `decision: <question>` ·
 `blocked: <cause>` · `done: run summary emitted`
 
-In idle update mode (<IdleUpdate/>), a turn with no text for nate carries this line only.
+When you have no text for nate, end the turn with this status line only.
+When you wait for nate, let the List carry the result.
 
 The closed list:
 
@@ -544,10 +545,6 @@ Read `~/.claude/docs/direct/authorization.md` in full when an action needs user 
 `<DecisionEconomy/>` is defined by this import, shared with every session:
 
 @~/.claude/docs/decision_criteria.md
-
-Your text to nate while he is away follows this import:
-
-@~/.claude/docs/idle_update.md
 
 <DecisionRouting>
 For every decision raised by review, repair, or phase review:

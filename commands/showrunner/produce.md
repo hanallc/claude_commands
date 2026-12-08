@@ -102,9 +102,8 @@ The question form for every question to the user is defined by this import:
 
 @~/.claude/docs/question_template.md
 
-Your text to nate while he is away follows this import:
-
-@~/.claude/docs/idle_update.md
+When you wait for nate, let the List carry the result.
+When you have no text for nate, end the turn with `—` alone.
 
 ---
 
@@ -315,13 +314,11 @@ Your text to nate while he is away follows this import:
     choice only the user knows the answer to (what the product should do,
     their priorities, what they intend, and their taste where the guide is
     silent, <DesignAuthority/>). Never bring them a choice you can settle.
-- **Open questions.** Ask the user each question once, in full, in the reply
-  where it first comes up (in idle update mode, the short form of <IdleUpdate/>), in the question form imported above <Throughout/>. Set it
-  in `open_for_user` in that turn (**Open-questions list** below). After that turn no reply
-  restates the question or its choices; the full item after he says the word in idle update mode is not a restatement. The user sees only their count n, where n counts every `OUTSTANDING` item now due: everything that
-  waits on the user, a step only they can run included. n counts this
-  production's items only; the showrunners below count theirs
-  (**Nested showrunners** above).
+- **Open questions.** Ask each question once in full. Use the form above <Throughout/>.
+  Add the question to `open_for_user` in that turn (**Open-questions list** below).
+  Later replies give only the count of `OUTSTANDING` items due now.
+  Include steps that only the user can do.
+  Count only this production's items. Child showrunners count their items (**Nested showrunners** above).
   Use the producer route in **Designs and add-ons** for design questions.
   File other questions from unit directors with `/showrunner:question`.
   Keep those questions out of replies to the user.

@@ -49,9 +49,8 @@ For a Scheduled item, use the instruction as the title.
 6. Exit 4: the output asks about the name. Nothing is filed. Send nate the output as is. On "yes", do step 3 again with the name that the output guessed. Else use the name he gives.
 7. On a model refusal, show nate the feedback. If he gives revised words, run the CLI with those words.
    On another exit 1 or 2, show nate the error and stop.
-8. If the result line says "this session", do the work now. Send no "On deck" line.
-   Else return to the open point. Name it in one full sentence in nate's words.
-   Ask one question with one answer word. For example, say "show it".
-   Do not repeat the choice words of an item that is not on the screen.
+8. If the result line says "this session", do the work now.
+   Otherwise, return to the open point in plain words only if nate is present.
+   While nate waits, let the List carry the result.
 
 The owner receives the private reply command through Review delivery. Keep it in the owner session.

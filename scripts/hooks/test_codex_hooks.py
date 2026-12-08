@@ -725,7 +725,6 @@ raise SystemExit(codex_hooks.main())
         self.prepare_private_hooks(claude=True)
         configuration = Path(self.environment["CONF_DIR"])
         _ = write_config_fixture(configuration / "compaction_marker.conf", "retention_hours=24\n")
-        _ = write_config_fixture(configuration / "idle_update.conf")
         models = write_registry(configuration / "models.conf", {"producer_defaults": {"model": "codex:gpt-test:high"}})
         for family in ("claude", "codex"):
             names = ("producer", "showrunner", "unit", "worker", "designer", "reviewer")
