@@ -2541,7 +2541,7 @@ class ChangePageTests(unittest.TestCase):
     def test_a_closeout_alert_that_stays_pending_is_sent_again(self) -> None:
         status = change_page.DeliveryStatus(self.root)
         recipients = (staff.StaffId("another-showrunner"),)
-        with patch.object(change_page, "send_to_staff", side_effect=["pending", None]) as send:
+        with patch.object(change_page, "send_to_staff", side_effect=[change_page.DeliveryUnconfirmed(), None]) as send:
             with self.assertRaises(change_page.UnconfirmedSend):
                 status.notify_closeout_failure(self.page, "C1", "The verdict was not delivered.", recipients)
             status.notify_closeout_failure(self.page, "C1", "The verdict was not delivered.", recipients)
@@ -2549,9 +2549,95 @@ class ChangePageTests(unittest.TestCase):
         self.assertEqual(send.call_count, 2)
         self.assertEqual(send.call_args_list[0], send.call_args_list[1])
 
+    def test_staff_delivery_receipt_survives_a_family_switch_and_lost_reply(self) -> None:
+        _ = write_config_fixture(conf.path("staff"))
+        _ = write_config_fixture(conf.path("send"))
+        _ = write_config_fixture(conf.path("machines"))
+        member = fixture_member("producer", name=f"i1716-{uuid4().hex[:8]}-4-producer")
+        first = staff.publish_owner(member, member.current_session, "claude", "natedev", started_at=datetime.now().astimezone())
+        original = change_page.review_delivery_key(self.review_list, "C1", "fixture-action")
+        delivered: list[tuple[str, str]] = []
+        calls: list[str] = []
+
+        def accept(options: send.Options, *_args: object, owner: staff.StaffOwner) -> send.Result:
+            acceptance = options.acceptance
+            assert isinstance(acceptance, send.StaffTransportAcceptance)
+            acceptance.start()
+            delivered.append((owner.native_address, options.delivery_id))
+            acceptance.save_proof("accepted")
+            return send.Result("sent", "fixture delivery")
+
+        def wire(recipient: str, sender: str, message: str, *options: str) -> tuple[change_page.ConsoleWordsOutcome, str]:
+            self.assertEqual(recipient, f"staff:{member.id}")
+            parsed = send.parse(["--to", recipient, "--from", sender, "--text", message, *options])
+            self.assertEqual(parsed.key, parsed.delivery_id)
+            calls.append(parsed.delivery_id)
+            result = send.send_with_membership(parsed)
+            if len(calls) == 1:
+                return send_result.UnconfirmedSendOutcome(), "Fixture lost the reply."
+            return send_result.ConfirmedSendOutcome(send_result.OutcomeHeader(result.outcome, result.detail, "")), ""
+
+        with (patch.object(unrouted_alert, "message_outcome", side_effect=wire),
+              patch.object(send, "machine", return_value="natedev"),
+              patch.object(send, "STATE", self.temporary / "message"),
+              patch("scripts.message.send._send_with_review", side_effect=accept)):
+            self.assertEqual(change_page.send_to_staff(member.id, "fixture", "Saved words.", key=original),
+                             change_page.DeliveryUnconfirmed(needs_staff_receipt=True))
+            self.assertTrue(staff.delivery_recorded(member.id, original))
+            second = staff.publish_owner(first, staff.StaffId(str(uuid4())), "codex", "natedev", started_at=datetime.now().astimezone())
+            self.assertEqual(change_page.send_to_staff(member.id, "fixture", "Saved words.", key=original),
+                             change_page.DeliveryConfirmed(already_accepted=True))
+            next_key = change_page.review_delivery_key(self.review_list, "C1", "next-fixture-action")
+            self.assertIsInstance(change_page.send_to_staff(member.id, "fixture", "Next words.", key=next_key),
+                                  change_page.DeliveryConfirmed)
+        self.assertEqual(calls, [original, original, next_key])
+        self.assertEqual(delivered, [(f"session:{first.current_session}", original), (f"codex:{second.current_session}", next_key)])
+
+    def test_change_send_reports_unavailable_test_owners_and_keeps_live_routing(self) -> None:
+        member = fixture_member("producer", name=f"i1716-{uuid4().hex[:8]}-4-producer")
+        ownership = staff.RecordedOwnership(42, "codex", "mac")
+        member = replace(member, ownership=ownership)
+        for row, reason in (
+            (replace(member, ownership=replace(ownership, fenced=True)), "fenced"),
+            (replace(member, exited=staff.Exited("fixture", "fixture", "fixture")), "stopped"),
+            (replace(member, ownership=staff.LegacyOwnership(), unknown_fields={"owner_generation": 42}), "incomplete owner proof"),
+        ):
+            members = staff.StaffSnapshot((row,))
+            with (self.subTest(reason=reason), staff.supplied_snapshot(members),
+                  patch.object(staff, "authority_snapshot", return_value=members),
+                  patch.object(staff, "delivery_recorded", return_value=False),
+                  patch.object(unrouted_alert, "message_outcome") as wire):
+                with self.assertRaisesRegex(change_page.FinalSendFailure, reason) as failure:
+                    _ = change_page.send_to_staff(row.id, "fixture", "Saved words.", key="saved-action")
+                self.assertNotIn("generation", str(failure.exception))
+                wire.assert_not_called()
+        live = replace(member, name="live-producer", ownership=replace(ownership, fenced=True))
+        with (staff.supplied_snapshot(staff.StaffSnapshot((live,))),
+              patch.object(staff, "authority_snapshot", side_effect=OSError("Staff is unavailable.")) as authority,
+              patch.object(change_page, "send_message") as wire):
+            self.assertIsInstance(change_page.send_to_staff(live.id, "fixture", "Saved words.", key="saved-action"),
+                                  change_page.DeliveryConfirmed)
+            wire.assert_called_once_with(f"session:{live.current_session}", "fixture", "Saved words.",
+                                         key="saved-action", recipient_key=live.id)
+            authority.assert_not_called()
+
+    def test_change_send_uses_authority_when_the_cached_owner_is_fenced(self) -> None:
+        member = fixture_member("producer", name=f"i1716-{uuid4().hex[:8]}-4-owner")
+        first = replace(member, ownership=staff.RecordedOwnership(1, "claude", "natedev", fenced=True))
+        current = replace(member, current_session=staff.StaffId(str(uuid4())),
+                          ownership=staff.RecordedOwnership(2, "codex", "mac"))
+        accepted = send_result.ConfirmedSendOutcome(send_result.OutcomeHeader("sent", "", ""))
+        with (staff.supplied_snapshot(staff.StaffSnapshot((first,))),
+              patch.object(staff, "authority_snapshot", return_value=staff.StaffSnapshot((current,))),
+              patch.object(change_page, "console_words_outcome", return_value=(accepted, "")) as transport):
+            result = change_page.send_to_staff(member.id, "fixture", "Saved words.", key="saved-action")
+        self.assertEqual(result, change_page.DeliveryConfirmed())
+        transport.assert_called_once_with(f"staff:{member.id}", "fixture", "Saved words.", "saved-action",
+                                          member.id, staff_delivery=True, urgent=True)
+
     def test_an_alert_that_stays_pending_has_not_reached_anyone(self) -> None:
         failure = change_page.DeliveryFailure(staff.StaffId("page-owner"), "recipient is offline")
-        for result, reached in (("pending", False), (None, True)):
+        for result, reached in ((change_page.DeliveryUnconfirmed(), False), (change_page.DeliveryConfirmed(), True)):
             with self.subTest(result=result), patch.object(change_page, "send_to_staff", return_value=result):
                 self.assertEqual(change_page.alert_delivery_failures(
                     [failure], 1, source=self.review_list, row="C1", message="Saved answer",
@@ -3423,6 +3509,38 @@ class ChangePageTests(unittest.TestCase):
         self.assertEqual(command[command.index("--recipient-key") + 1], showrunner.id)
         self.assertEqual(status.closeout_fields(self.page, "C1").get("pending_alerts"), [])
 
+    def test_missing_staff_row_keeps_the_saved_alert_for_retry(self) -> None:
+        showrunner = showrunners.owner_for("page-owner")
+        status = change_page.DeliveryStatus(self.root)
+        path = status.closeout_path(self.page, "C1")
+        fields = status.closeout_fields(self.page, "C1")
+        alert: change_page.PendingDeliveryAlert = {
+            "recipient": showrunner.id, "message": "Pass the answer on by hand.", "key": "review:fixture-alert"}
+        fields["pending_alerts"] = [alert]
+        status.write_closeout(path, fields)
+        with (patch.object(change_page, "send_message") as send, redirect_stderr(StringIO()) as errors):
+            with staff.supplied_snapshot(staff.StaffSnapshot(())):
+                status.send_pending_alerts(path)
+                send.assert_not_called()
+                self.assertTrue(status.has_deferred_alerts())
+                self.assertEqual(status.closeout_fields(self.page, "C1").get("pending_alerts"), [alert])
+            send.return_value = None
+            status.recover_deferred_alerts()
+        send.assert_called_once_with(f"session:{showrunner.current_session}", change_page.SENDER, alert["message"],
+                                     key=alert["key"], recipient_key=showrunner.id, purpose="alert")
+        self.assertIn(f"no staff record for {showrunner.id}", errors.getvalue())
+        self.assertEqual(status.closeout_fields(self.page, "C1").get("pending_alerts"), [])
+
+    def test_question_with_no_staff_row_keeps_the_main_refusal(self) -> None:
+        with (staff.supplied_snapshot(staff.StaffSnapshot(())),
+              patch.object(change_page, "console_words_outcome") as send):
+            outcome, error = change_page.send_question(self.showrunner_id, "Can you check?", "review:fixture")
+        send.assert_not_called()
+        self.assertIsInstance(outcome, send_result.ConfirmedSendOutcome)
+        assert isinstance(outcome, send_result.ConfirmedSendOutcome)
+        self.assertEqual((outcome.header.outcome, outcome.header.detail, error),
+                         ("refused", "No staff record.", "No staff record."))
+
     def test_pending_alert_retries_with_its_saved_key_until_the_result_is_final(self) -> None:
         showrunner = showrunners.owner_for("page-owner")
         status = change_page.DeliveryStatus(self.root)
@@ -3500,7 +3618,7 @@ class ChangePageTests(unittest.TestCase):
         _ = write_config_fixture(conf.path("review_links"), f"unrouted_alert_recipient={fallback.name}\n")
         status = change_page.DeliveryStatus(self.root)
         failures = [change_page.DeliveryFailure(owner.id, "Offline")]
-        for index, result in enumerate(("pending", change_page.UnconfirmedSend("Unconfirmed"))):
+        for index, result in enumerate((change_page.DeliveryUnconfirmed(), change_page.UnconfirmedSend("Unconfirmed"))):
             with self.subTest(result=result):
                 delivery = change_page.MessageDelivery(self.page, f"C1/Studio/{index}", (owner.id,),
                                                        "Use the tool clock.", f"studio-attempt-{index}")
@@ -6109,7 +6227,7 @@ class ChangePageTests(unittest.TestCase):
 
         blocked = feature_log.ProposalCloseoutBlocked("The proposal already has a different verdict.")
         with patch.object(change_page, "close_feature_log", side_effect=blocked):
-            with patch.object(change_page, "send_to_staff", return_value="pending") as send:
+            with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryUnconfirmed()) as send:
                 _ = change_page.finish_verdict_cleanup(delivery, status)
             send.assert_called_once()
             first_send = send.call_args

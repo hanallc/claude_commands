@@ -49,6 +49,7 @@ from scripts.lib.file_lock import exclusive
 from scripts.lib.process_group import run_process_group
 from scripts.lib.user_zone import user_zone
 from scripts.production import change_routing, change_review, investigation, record_store, staff, the_list, tidy_wrapped
+from scripts.production.development_roles import is_test_role
 from scripts.review_links import accounts_page, alerts_page, branch_page, change_page, change_browser, console, for_you, image_store, images, investigations_page, list_page, review_items, review_page
 from scripts.review_links import console_tune, go_ledger, new_item, new_item_dialog, page_frame, pasted_image, placement_disk, question_record, reply_tokens, review_actions, review_link, review_save_bug, review_submissions, send_hold, settings_page, studio_cache, studio_page
 from scripts.review_links.review_link import private_name, tailscale_ip as tailscale_ip
@@ -177,12 +178,27 @@ def with_image_tools(content: bytes) -> bytes:
     return page_frame.with_zoom(pasted_image.with_assets(content))
 
 
+def new_item_first_delivery(fields: Mapping[str, object], list_draft: str,
+                            evidence_origin: str) -> review_submissions.InitialDelivery:
+    assignee: review_submissions.ListCommandAssignee | review_submissions.ListWindowAssignee
+    assignee = review_submissions.ListWindowAssignee.RECIPIENT
+    if "list_assignee" in fields:
+        if not list_draft or fields.get("page_recipient") == new_item_dialog.PageRecipient.PRODUCER:
+            raise record_store.SubmissionError("Send a List assignee with a List draft.")
+        assignee = review_submissions.list_command_assignee(fields["list_assignee"])
+    return review_submissions.InitialDelivery(evidence_origin, assignee)
+
+
 def owned_document(content: bytes, page: str, actions: tuple[str, ...] = ()) -> bytes:
     """Read the current owner when serving a console document."""
     content = with_image_tools(content)
     try:
         members = staff.local_snapshot()
-        owner = console.page_owner_control(page, conf.read_or_repository("console"), members)
+        settings = conf.read_or_repository("console")
+        owner = console.page_owner_control(page, settings, members)
+        if isinstance(owner.shown, staff.StaffRow) and is_test_role(owner.shown.name):
+            members = staff.authority_snapshot()
+            owner = console.page_owner_control(page, settings, members)
         if (isinstance(owner.shown, page_frame.NoShownOwner) and owner.recipient is page_frame.OwnerNewItem.UNAVAILABLE
                 and not actions):
             return content
@@ -1974,6 +1990,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                         view = review_page.ReviewBodyView.STUDIO_QUESTION
                     try:
                         key = fields['body'][0]
+                        snapshot = review_page.refresh_card_owner(root, snapshot, key)
                         include_done = view is not review_page.ReviewBodyView.TABLE or fields.get('saved') == ['1']
                         legacy = fields.get('legacy', [''])[0]
                         content = (snapshot.linked_card(root, key, view=view, legacy=legacy)
@@ -2109,7 +2126,11 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         else:
             try:
                 with server.staff_read_scope():
-                    content = change_page.render(page, server.delivery_status)
+                    fields = parse_qs(route.query)
+                    attempt = fields.get("delivery", [""])[0]
+                    row = fields.get("row", [""])[0]
+                    content = (change_page.render(page, server.delivery_status, delivery_attempt=attempt, delivery_row=row)
+                               if attempt and row else change_page.render(page, server.delivery_status))
             except (OSError, ValueError, change_page.change_review.ChangeReviewError, change_page.Refusal) as error:
                 print(f"review-links render: {error}", file=sys.stderr)
                 self.html_response(503, change_page.document("<p>This review page is not available.</p>"))
@@ -2477,8 +2498,23 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         except (OSError, RuntimeError, subprocess.SubprocessError, change_page.Refusal) as error:
             self.failed_answer(page, body, 503, "The answer could not be saved. Try again.", error)
             return
+        location = urlsplit(self.path).path
+        if isinstance(delivery, change_page.SavedVerdictDelivery):
+            self.redirect(location + "?" + urlencode({"row": delivery.row, "delivery": delivery.attempt}))
+            return
+        if isinstance(delivery, change_page.MessageDelivery) and delivery.show_delivery_result:
+            try:
+                result = change_page.deliver_with_outcome(
+                    change_page.finish_verdict_cleanup(delivery, server.delivery_status), server.delivery_status)
+            except OSError as error:
+                print(f"review-links delivery status: {error}", file=sys.stderr)
+                result = change_page.DeliveryUnconfirmed()
+            if not isinstance(result, change_page.DeliveryConfirmed):
+                location += "?" + urlencode({"row": delivery.row, "delivery": delivery.attempt})
+            self.redirect(location)
+            return
         try:
-            self.redirect(urlsplit(self.path).path)
+            self.redirect(location)
         finally:
             # The request thread sends messages after it flushes the response.
             try:
@@ -2486,9 +2522,11 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             except OSError as error:
                 print(f"review-links delivery status: {error}", file=sys.stderr)
 
-    def branch_response(self, page: branch_page.BranchPage, *, status: int = 200, failure: str = "") -> None:
+    def branch_response(self, page: branch_page.BranchPage, *, status: int = 200, failure: str = "",
+                        pending_delivery: str = "") -> None:
         action = f"/{page.folder.name}/{branch_page.PAGE_NAME}"
-        self.html_response(status, branch_page.render(page, failure=failure, action=action))
+        self.html_response(status, branch_page.render(page, failure=failure, action=action,
+                                                       pending_delivery=pending_delivery))
 
     def delete_branches(self) -> None:
         server = cast(ReviewLinksServer, self.server)
@@ -2515,12 +2553,14 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 server.branch_deletions.remove(page.folder)
 
     def run_branch_deletion(self, page: branch_page.BranchPage) -> None:
+        server = cast(ReviewLinksServer, self.server)
         try:
             length = int(self.headers.get("Content-Length", "0"))
             if length <= 0:
                 raise ValueError("empty branch selection")
             body = self.rfile.read(length).decode("utf-8")
-            deletion = branch_page.submit(page, body)
+            saved = branch_page.resume_saved_deletion(server.root, self.path, body)
+            deletion = branch_page.submit(page, body) if isinstance(saved, branch_page.NoBranchResult) else saved
         except ValueError as error:
             self.branch_response(page, status=400, failure=str(error))
             return
@@ -2528,17 +2568,18 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             print(f"review-links branch delete: {error}", file=sys.stderr)
             self.branch_response(page, status=503, failure="The branch request could not be read.")
             return
-        deleted, failure = branch_page.finish_deletion(deletion)
-        server = cast(ReviewLinksServer, self.server)
+        result = branch_page.finish_deletion(deletion) if isinstance(deletion, branch_page.BranchDeletion) else deletion
+        deleted, notice = set(result.deleted), result.send()
+        pending = branch_page.retry_delivery_form(urlsplit(self.path).path, body) if notice.pending else ""
         try:
             remaining = branch_page.page_at(server.root, self.path)
         except (OSError, ValueError) as error:
             print(f"review-links branch results: {error}", file=sys.stderr)
             confirmed = f'Deletion confirmed for {len(deleted)} branches.' if deleted else ''
-            notice = '\n'.join(part for part in (confirmed, failure, 'The refreshed branch results are unavailable.') if part)
-            self.branch_response(branch_page.without_branches(page, deleted), status=503, failure=notice)
+            failure = '\n'.join(part for part in (confirmed, notice.failure, 'The refreshed branch results are unavailable.') if part)
+            self.branch_response(branch_page.without_branches(page, deleted), status=503, failure=failure, pending_delivery=pending)
             return
-        self.branch_response(branch_page.without_branches(remaining, deleted), failure=failure)
+        self.branch_response(branch_page.without_branches(remaining, deleted), failure=notice.failure, pending_delivery=pending)
 
     def browser_answer(self, browser: change_browser.ReviewBrowser) -> None:
         server = cast(ReviewLinksServer, self.server)
@@ -2838,11 +2879,17 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             fields: dict[str, object] = {"token": server.new_item_token}
             with server.list_store_access(), server.staff_read_scope():
                 members = staff.snapshot()
+                settings = conf.read_or_repository("console") if selected or self.headers.get("X-New-Item-Route") == "producer" else None
+                if selected and settings is not None:
+                    owner = review_submissions.page_owner(selected[0], settings, members)
+                    if isinstance(owner, staff.StaffRow) and is_test_role(owner.name):
+                        members = staff.authority_snapshot()
                 if self.headers.get("X-New-Item-Route") == "producer":
-                    fields.update(review_submissions.new_item_routing(
-                        selected[0] if selected else "", conf.read_or_repository("console"), members))
+                    assert settings is not None
+                    fields.update(review_submissions.new_item_routing(selected[0] if selected else "", settings, members))
                 elif selected:
-                    route = review_submissions.page_owners(selected[0], conf.read_or_repository("console"), members).route
+                    assert settings is not None
+                    route = review_submissions.page_owners(selected[0], settings, members).route
                     if isinstance(route, review_submissions.PageOwnerRoute):
                         fields.update(page_owner=route.row.id, page_owner_reason=route.reason)
                         fields["recipients"] = review_submissions.recipient_options(members, owner=route.row)
@@ -3101,13 +3148,13 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             evidence = fields.get("evidence")
             has_evidence = (key or fields.get("images") or fields.get("page_state")
                             or isinstance(evidence, dict) and cast(dict[str, object], evidence).get("kind") == "page-data")
-            list_assignee: review_submissions.ListCommandAssignee | review_submissions.ListWindowAssignee
-            list_assignee = review_submissions.ListWindowAssignee.RECIPIENT
-            if "list_assignee" in fields:
-                if not list_draft_id or fields.get("page_recipient") == new_item_dialog.PageRecipient.PRODUCER:
-                    raise record_store.SubmissionError("Send a List assignee with a List draft.")
-                list_assignee = review_submissions.list_command_assignee(fields["list_assignee"])
-            initial_delivery = review_submissions.InitialDelivery(site if has_evidence else "", list_assignee)
+            initial_delivery = new_item_first_delivery(fields, list_draft_id, site if has_evidence else "")
+            if "caller" in fields and (not valid_token or not list_draft_id):
+                raise new_item.StaleFilingCaller("The New item caller needs a current List draft.")
+
+            def verify_author() -> staff.StaffRow:
+                return new_item.FilingCaller.read(fields["caller"]).owner(staff.authority_snapshot()).row
+
             with ExitStack() as captures:
                 screenshot: new_item_dialog.SubmissionScreenshot = new_item_dialog.NO_PAGE_SCREENSHOT
                 pending = False
@@ -3130,7 +3177,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
 
                     submission = review_submissions.ListDraftSend(
                         list_draft_id, prepare_list_draft, check_first_send=check_live_body_size, preview=preview,
-                        title_refusal=title_refusal)
+                        title_refusal=title_refusal,
+                        verify_author=verify_author if "caller" in fields else review_submissions.NewItemAuthor.DECIDING_USER)
                     created = server.review_cache.create_submission(
                         submission, limits=limits, capture_intent=deferred, capture_target=capture_target,
                         initial_delivery=initial_delivery)

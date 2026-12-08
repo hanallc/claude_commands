@@ -14,7 +14,7 @@ import os
 import re
 import sys
 from collections.abc import Iterable, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, BinaryIO, Literal, cast, get_args
@@ -22,19 +22,60 @@ from typing import TYPE_CHECKING, BinaryIO, Literal, cast, get_args
 if TYPE_CHECKING:
     from scripts.production import staff
 
-Role = Literal["showrunner", "director", "impl", "test", "fix", "review", "worker", "interactive", "subagent"]
+Role = Literal["showrunner", "director", "impl", "test", "fix", "review", "worker", "interactive", "subagent",
+               "producer", "designer", "reviewer"]
 Lens = Literal["adversary", "contract", "craft", "ux", "rerun"]
-ROLES: tuple[Role, ...] = ("showrunner", "director", "impl", "test", "fix", "review", "worker", "interactive", "subagent")
+ROLES = cast(tuple[Role, ...], get_args(Role))
 LENSES = cast(tuple[Lens, ...], get_args(Lens))
 PHASE_REVIEW_LENSES = LENSES
 
 
 @dataclass(frozen=True)
+class KnownReviewLens:
+    value: Lens
+
+
+@dataclass(frozen=True)
+class ReviewLensUnrecorded:
+    pass
+
+
+@dataclass(frozen=True)
+class LensNotApplicable:
+    pass
+
+
+ReviewLens = KnownReviewLens | ReviewLensUnrecorded | LensNotApplicable
+
+
+@dataclass(frozen=True)
+class HistoricalSimplifyLens:
+    """A recorded lens that is no longer available for new reviews."""
+
+
+AssignmentLens = ReviewLens | HistoricalSimplifyLens
+
+
+@dataclass(frozen=True, init=False)
 class Assignment:
     at: datetime
     role: Role
     lens: Lens | None
-    approximate: bool = False
+    approximate: bool
+    # The ledger uses the original representation for attribution signatures.
+    review_lens: AssignmentLens = field(repr=False)
+
+    def __init__(self, at: datetime, role: Role, lens: Lens | AssignmentLens | None,
+                 approximate: bool = False) -> None:
+        if isinstance(lens, str):
+            lens = KnownReviewLens(lens)
+        if lens is None:
+            lens = ReviewLensUnrecorded() if role == "review" else LensNotApplicable()
+        object.__setattr__(self, "at", at)
+        object.__setattr__(self, "role", role)
+        object.__setattr__(self, "lens", lens.value if isinstance(lens, KnownReviewLens) else None)
+        object.__setattr__(self, "review_lens", lens)
+        object.__setattr__(self, "approximate", approximate)
 
 
 @dataclass(frozen=True)
@@ -79,6 +120,8 @@ def _write_assignment(output: BinaryIO, agent_id: str, assignment: Assignment) -
     }
     if assignment.lens is not None:
         row["lens"] = _lens(assignment.lens)
+    elif isinstance(assignment.review_lens, HistoricalSimplifyLens):
+        row["lens"] = "simplify"
     if assignment.approximate:
         row["approximate"] = True
     _ = output.write((json.dumps(row, separators=(",", ":")) + "\n").encode("utf-8"))
@@ -146,8 +189,15 @@ def _read_assignments(lines: Iterable[bytes], path: Path) -> RoleLog:
             approximate = row.get("approximate", False)
             if not isinstance(approximate, bool):
                 raise ValueError("approximate must be a boolean")
-            lens = None if "lens" not in row or row["lens"] == "simplify" else _lens(row["lens"])
-            assignment = Assignment(_utc(at), _role(row.get("role")), lens, approximate)
+            role = _role(row.get("role"))
+            lens: AssignmentLens
+            if "lens" not in row:
+                lens = ReviewLensUnrecorded() if role == "review" else LensNotApplicable()
+            elif row["lens"] == "simplify":
+                lens = HistoricalSimplifyLens()
+            else:
+                lens = KnownReviewLens(_lens(row["lens"]))
+            assignment = Assignment(_utc(at), role, lens, approximate)
             grouped.setdefault(agent_id, []).append(assignment)
         except Exception as exc:
             problems.append(f"{path}:{number}: {exc}")
