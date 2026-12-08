@@ -829,7 +829,8 @@ A Codex footer shows the model ID or its display name. The Codex models cache of
 If the footer is unavailable, the reader checks complete transcript records from the end of the file.
 For Claude, the reader uses the model and effort from the latest complete assistant turn from the current launch.
 For Codex, a later record with a missing value keeps the last confirmed pair if its other values agree.
-The table counts a pair from launch arguments in the same row as an identical pair from the footer.
+The reader uses a worker's launch arguments when neither the footer nor the transcript supplies the pair.
+The Models table counts the pair in the same row regardless of its source (List 2408).
 The reader verifies the conversation before it uses either source.
 Each status read that includes models reads each footer again.
 A `/model` or `/effort` change shows at the next read with a readable footer.
@@ -839,6 +840,7 @@ One screen read takes 1 ms to 4 ms on natedev. 72 sessions take 0.1 s to 0.3 s.
 A session gives `unknown` when the available evidence lacks a full model ID or a known effort.
 A paused or exited session has no live screen and gives `unknown`.
 The Models table uses local role counts, model counts, and session names.
+The peer count reader merges older entries with the same model and effort.
 The Models table puts the remainder of each role count in the `unknown` row.
 Hover over a positive count or focus it to see the session names in order.
 The tooltip uses the staff name or the Claude registry name.

@@ -1496,8 +1496,7 @@ def _add_model_job_column(table: accounts.ModelsBoard, reading: accounts.StatusR
     names: dict[tuple[str, str], list[str]] = {}
     for row in reading.rows:
         for model, count in row.models_by_role.get(role, Counter[accounts.ObservedSessionModel]()).items():
-            effort = model.effort + ("-launch" if model.launch_only else "")
-            counts[model.model, effort] += count
+            counts[model.model, model.effort] += count
         if role not in row.roles:
             continue
         index = row.roles.index(role)
@@ -1505,8 +1504,7 @@ def _add_model_job_column(table: accounts.ModelsBoard, reading: accounts.StatusR
         if isinstance(activity, accounts.RoleSessionCounts):
             counts["unknown", "-"] += activity.total - row.models_by_role.get(role, Counter()).total()
         for model, sessions in row.model_names_by_role.get(role, {}).items():
-            key = ((model.model, model.effort + ("-launch" if model.launch_only else ""))
-                   if isinstance(model, accounts.ObservedSessionModel) else ("unknown", "-"))
+            key = (model.model, model.effort) if isinstance(model, accounts.ObservedSessionModel) else ("unknown", "-")
             names.setdefault(key, []).extend(sessions.names)
     counts["total", ""] = counts.total()
     names["total", ""] = [name for sessions in names.values() for name in sessions]

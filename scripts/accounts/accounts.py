@@ -9158,7 +9158,7 @@ def _decode_model_names(value: object, count: int) -> list[str]:
 
 
 def _decode_model_count(value: object, total: int, prefix: str = "") -> list[SessionModelCountDocument]:
-    """Keep optional model evidence only if it fits the verified role total."""
+    """Merge model and effort counts that fit the verified role total."""
     if not isinstance(value, list):
         return []
     models: dict[tuple[str, str], SessionModelCountDocument] = {}
