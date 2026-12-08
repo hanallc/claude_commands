@@ -242,7 +242,7 @@ class PlanIdentityTests(unittest.TestCase):
             'budgets:ViewBudget', 'ce:GetCostAndUsage', 'cloudformation:ListStacks',
             'ec2:DescribeAvailabilityZones', 'ec2:DescribeImages', 'ec2:DescribeInstanceTypeOfferings',
             'ec2:DescribeInstances', 'ec2:DescribeRouteTables', 'ec2:DescribeSpotPriceHistory',
-            'ec2:DescribeSubnets', 'ec2:DescribeVolumes', 'ec2:DescribeVpcs', 'servicequotas:GetServiceQuota',
+            'ec2:DescribeSubnets', 'ec2:DescribeVpcs', 'servicequotas:GetServiceQuota',
             'servicequotas:ListRequestedServiceQuotaChangeHistoryByQuota', 'sts:GetCallerIdentity',
         ]
         stack_reads = [

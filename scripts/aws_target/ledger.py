@@ -3317,16 +3317,6 @@ class CostLedger:
         """Read the published evidence without creating coordination files."""
         return self._read()
 
-    def close_hana_storage(self, now: int) -> None:
-        """Close the open storage row of the removed Hana machine after AWS reports its disk deleted."""
-        with self.transaction() as state:
-            if any(isinstance(row.state, HanaExposureOpen) for row in state.hana_compute):
-                raise ValueError('Confirm the stop before storage deletion')
-            if any(now < row.at for row in state.hana_storage):
-                raise ValueError('Storage deletion precedes its creation')
-            state.hana_storage = [replace(row, state=HanaExposureClosed(now))
-                if isinstance(row.state, HanaExposureOpen) else row for row in state.hana_storage]
-
     def gate_claim_reservations(self, claim_id: str) -> tuple[GateReservation, ...]:
         """Read the reservations for a placement claim without the account lock."""
         state = _decode(mapping(cast(object, json.loads(self.path.read_text()))))
