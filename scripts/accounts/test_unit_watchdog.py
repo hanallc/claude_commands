@@ -199,11 +199,9 @@ class QualifiedRecoveryTests(StaffTestCase):
         restart = unit_watchdog._restart  # pyright: ignore[reportPrivateUsage]
         with (patch.object(unit_watchdog, "local_machine", return_value="mac"),
               patch.object(sessions, "session_liveness", return_value=sessions.SessionNotLive()) as live,
-              patch.object(stop_resume, "resume") as resume,
-              patch.object(stop_resume, "move_sessions") as move):
+              patch.object(stop_resume, "resume") as resume):
             self.assertIn("recovery owner changed", restart("claude1", first.current_session, first.id, original.generation))
             live.assert_not_called()
-            move.assert_not_called()
             self.assertEqual(moves.read_member_move_claims(first.id).admitted, claim)
             fenced = self.fence_fixture_owner(original)
             adopted = staff.publish_owner(fenced, first.current_session, "claude", "mac",
@@ -214,6 +212,12 @@ class QualifiedRecoveryTests(StaffTestCase):
                                                         staff_owners={parent.name: {adopted.name: owner}})
             with (patch.object(remote, "local_machine", return_value="mac"),
                   patch.object(unit_lookup, "every_labeled_session", return_value=observed)):
+                with (patch.object(pane_record, "read_strict", return_value={}),
+                      patch.object(stop_resume, "_read_move_source",
+                                   return_value=stop_results.StopFailed(adopted.current_session, "fixture source read")) as read):
+                    self.assertEqual(restart("claude1", adopted.current_session, adopted.id, owner.generation),
+                                     "fixture source read")
+                    read.assert_called_once()
                 for outcome, expected in (
                     (stop_results.StopFailed(adopted.current_session, "the stop failed"), "the stop failed"),
                     (stop_results.ResumeFailed(adopted.current_session, "the launch failed"), "the launch failed"),
@@ -221,9 +225,7 @@ class QualifiedRecoveryTests(StaffTestCase):
                      "account move pending: the launch is pending"),
                     (stop_results.ClaudeUp(adopted.current_session, "w1:p1", "claude2"), ""),
                 ):
-                    with self.subTest(outcome=outcome):
-                        move.reset_mock()
-                        move.return_value = [outcome]
+                    with self.subTest(outcome=outcome), patch.object(stop_resume, "move_sessions", return_value=[outcome]) as move:
                         pending = moves.read_pending_move_request(adopted.current_session)
                         self.assertEqual(restart("claude1", adopted.current_session, adopted.id, owner.generation), expected)
                         move.assert_called_once_with([adopted.current_session], "claude2", why=unit_watchdog.RECOVERY_REASON,
@@ -258,13 +260,42 @@ class QualifiedRecoveryTests(StaffTestCase):
             send_signal.assert_not_called()
             guard(process)
             send_signal.assert_called_once_with(process)
+
+    def test_quota_signal_checks_only_claims_that_could_own_an_unreadable_process(self) -> None:
+        prefix = f"i1716-{uuid4().hex[:8]}-1"
+        parent = fixture_member("showrunner", name=f"{prefix}-showrunner")
+        director = fixture_member("unit", name=f"{prefix}-director", parent=parent.id)
+        _ = staff.publish_owner(director, director.current_session, "codex", "natedev", started_at=NOW)
+        leader = ProcessLifetime(12345, "fixture-start")
+        process = codex_hard_stop.AccountStopProcess(
+            codex_hard_stop.AccountProcess(leader, "/bin/codex", ("codex", "resume")), leader)
+        request = moves.MemberMoveRequest("fixture", "revision", "codex3")
+        send_signal = Mock()
+        with (patch.object(remote, "local_machine", return_value="natedev"),
+              patch.object(codex_hard_stop, "leader_session", return_value=codex_hard_stop.CodexSessionUnreadable.CURRENT),
+              patch.object(agent_accounts, "codex_home_role_label", return_value="codex1")):
+            guard = codex_hard_stop._owner_stop_signal(  # pyright: ignore[reportPrivateUsage]
+                self.root / ".codex1", "codex", (process,), send_signal)
+            guard(process)
+            other_account = moves.MemberMoveClaims(admitted=moves.MemberMoveClaim(request, 1, "codex2"))
+            with patch.object(moves, "read_member_move_claims", return_value=other_account):
+                guard(process)
+            self.assertEqual(send_signal.call_count, 2)
             send_signal.reset_mock()
-            with patch.object(codex_hard_stop, "leader_session",
-                              return_value=codex_hard_stop.CodexSessionUnreadable.CURRENT):
-                unknown = codex_hard_stop._owner_stop_signal(  # pyright: ignore[reportPrivateUsage]
+            same_account = moves.MemberMoveClaims(admitted=moves.MemberMoveClaim(request, 1, "codex1"))
+            with (patch.object(moves, "read_member_move_claims", return_value=same_account),
+                  self.assertRaisesRegex(PermissionError, "an account move could own it")):
+                guard(process)
+            with patch.object(staff, "local_snapshot", side_effect=staff.StaffUnreadable("fixture staff unreadable")):
+                unreadable = codex_hard_stop._owner_stop_signal(  # pyright: ignore[reportPrivateUsage]
                     self.root / ".codex1", "codex", (process,), send_signal)
-                with self.assertRaisesRegex(PermissionError, "native identity is unreadable"):
-                    unknown(process)
+                report = codex_hard_stop._signal_matches(  # pyright: ignore[reportPrivateUsage]
+                    (process,), unreadable, codex_hard_stop.StopWithoutCleanup.REQUESTED,
+                    codex_hard_stop.StopWithoutCleanup.REQUESTED)
+                self.assertEqual(report.killed, ())
+                self.assertIn("fixture staff unreadable", report.failures[0].reason)
+                with self.assertRaisesRegex(PermissionError, "fixture staff unreadable"):
+                    guard(process)
             send_signal.assert_not_called()
 
     def test_mac_recovery_timeout_publishes_the_failure_for_the_next_pass(self) -> None:

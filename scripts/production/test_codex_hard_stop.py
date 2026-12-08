@@ -16,18 +16,22 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
-from typing import cast
+from typing import cast, override
 from unittest import mock
 
 from scripts.lib import agent_program, conf, process_start
 from scripts.lib.process_stop import ProcessLifetime
 from scripts.lint.memory_test_support import write_config_fixture
-from scripts.production import codex_hard_stop
+from scripts.production import codex_hard_stop, staff
 from scripts.production.codex_hard_stop_test_support import isolated_hard_stop, write_process
 from scripts.whoami import agent_accounts, usage_store
 
 
 class CodexHardStopTests(unittest.TestCase):
+    @override
+    def setUp(self) -> None:
+        _ = self.enterContext(mock.patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot(())))
+
     def test_claude_stop_ignores_an_unreadable_process_with_an_unrelated_command(self) -> None:
         root = self.enterContext(isolated_hard_stop())
         home = root / ".claude2"

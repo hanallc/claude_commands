@@ -17,6 +17,7 @@ from contextlib import ExitStack, closing
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from enum import Enum
+from functools import cache
 from importlib import import_module
 from pathlib import Path
 from typing import Literal, NotRequired, Protocol, TYPE_CHECKING, TypedDict, cast, final
@@ -207,6 +208,10 @@ class AccountProcess:
 
     def runs_claude(self) -> bool:
         return _runs_claude(self.executable, self.arguments)
+
+    def claude_print(self) -> bool:
+        offset = 2 if Path(self.executable).name in {"node", "nodejs"} else 1
+        return self.arguments[offset:offset + 1] in {("-p",), ("--print",)}
 
 
 def _runs_claude(path: str, arguments: tuple[str, ...]) -> bool:
@@ -499,31 +504,49 @@ def _owner_stop_signal(home: Path | ClaudeConfigHome, agent: AgentKind,
     from scripts.production import staff
     from scripts.whoami import agent_accounts
 
-    if not processes:
+    def unmanaged_print(process: AccountStopProcess) -> bool:
+        if agent != "claude" or not process.member.claude_print():
+            return False
+        try:
+            return not staff.runtime_id(process.leader.pid)
+        except (OSError, ValueError, staff.StaffRefused):
+            return False
+
+    managed_candidates = tuple(process for process in processes if not unmanaged_print(process))
+    if not managed_candidates:
         return kill
     try:
         record = staff.local_snapshot()
-    except staff.StaffUnreadable:
-        return kill
-    owners: dict[str, staff.StaffOwner | staff.OwnerFenced | staff.OwnerStopped] = {}
-    for row in record.rows:
-        owner = staff.resolve_owner(record, row.id)
-        if isinstance(owner, (staff.StaffOwner, staff.OwnerFenced, staff.OwnerStopped)):
-            recorded = owner if isinstance(owner, staff.StaffOwner) else owner.owner
-            if recorded.family == agent and row.kind in ("producer", "unit", "showrunner", "worker"):
-                owners[row.current_session] = owner
-    if not owners:
-        return kill
+    except staff.StaffUnreadable as error:
+        reason = f"cannot read staff for the account stop: {error}"
 
+        def refuse(process: AccountStopProcess) -> None:
+            if process in managed_candidates:
+                raise PermissionError(reason)
+            kill(process)
+
+        return refuse
+    def managed_owners(snapshot: staff.StaffSnapshot) -> Iterator[
+        tuple[staff.StaffOwner, staff.StaffOwner | staff.OwnerFenced | staff.OwnerStopped]
+    ]:
+        for row in snapshot.rows:
+            owner = staff.resolve_owner(snapshot, row.id)
+            if isinstance(owner, (staff.StaffOwner, staff.OwnerFenced, staff.OwnerStopped)):
+                recorded = owner if isinstance(owner, staff.StaffOwner) else owner.owner
+                if recorded.family == agent and row.kind in ("producer", "unit", "showrunner", "worker"):
+                    yield recorded, owner
+
+    owners = {str(recorded.native_session): owner for recorded, owner in managed_owners(record)}
     targets: dict[ProcessLifetime, staff.StaffOwner | staff.OwnerFenced | staff.OwnerStopped] = {}
     unreadable: set[ProcessLifetime] = set()
     recovering: set[ProcessLifetime] = set()
-    machine = staff.worktree_host(remote.local_machine())
-    possible_owner = any(
-        staff.worktree_host(recorded.host) == machine for owner in owners.values()
-        for recorded in (owner if isinstance(owner, staff.StaffOwner) else owner.owner,))
+
+    @cache
+    def local_host() -> str:
+        return staff.worktree_host(remote.local_machine())
+
     policy = cast(AccountStopPolicy, cast(object, import_module("scripts.accounts.accounts")))
-    for leader in dict.fromkeys(process.leader for process in processes):
+    for leader in dict.fromkeys(process.leader for process in managed_candidates):
         try:
             if agent == "codex" and isinstance(home, Path) and sys.platform != "darwin":
                 evidence = leader_session(home, leader)
@@ -534,12 +557,12 @@ def _owner_stop_signal(home: Path | ClaudeConfigHome, agent: AgentKind,
                 identity = staff.runtime_id(leader.pid)
         except (OSError, ValueError, staff.StaffRefused, HerdrFailure):
             identity = ""
-        if not identity and possible_owner:
+        if not identity:
             unreadable.add(leader)
         if (owner := owners.get(identity)) is None:
             continue
         targets[leader] = owner
-        if recover and isinstance(owner, staff.StaffOwner) and staff.worktree_host(owner.host) == machine:
+        if recover and isinstance(owner, staff.StaffOwner) and staff.worktree_host(owner.host) == local_host():
             if authorize is not None:
                 authorize()
             try:
@@ -550,14 +573,39 @@ def _owner_stop_signal(home: Path | ClaudeConfigHome, agent: AgentKind,
 
     def guarded(process: AccountStopProcess) -> None:
         if process.leader in unreadable:
-            raise PermissionError("the current native identity is unreadable")
+            try:
+                with moves.claim_lock():
+                    current = staff.local_snapshot()
+                    claims: list[tuple[staff.SessionHome | staff.HomeUnknown, moves.MemberMoveClaim]] = []
+                    for owner, _ in managed_owners(current):
+                        if staff.worktree_host(owner.host) != local_host():
+                            continue
+                        claim = moves.read_member_move_claims(owner.staff_id).admitted
+                        if isinstance(claim, moves.MemberMoveClaim):
+                            claims.append((owner.row.home, claim))
+                    if claims:
+                        directory = home.directory if isinstance(home, ClaudeConfigHome) else home
+                        label = (agent_accounts.codex_home_role_label(directory) if agent == "codex"
+                                 else directory.name.removeprefix("."))
+                        if agent == "claude" and isinstance(account := policy.account_identity(home), agent_accounts.NumberedAccount):
+                            label = account.label
+                        if any(label in (claim.source_account, claim.request.account)
+                               or not claim.source_account and isinstance(saved_home, staff.SessionHome)
+                               and saved_home.path == directory for saved_home, claim in claims):
+                            raise PermissionError("the native identity is unreadable and an account move could own it")
+                    kill(process)
+            except staff.StaffUnreadable as error:
+                raise PermissionError(f"cannot read staff for the account stop: {error}") from error
+            except ValueError as error:
+                raise PermissionError(str(error)) from error
+            return
         if process.leader in recovering:
             raise PermissionError("an account move owns the session")
         owner = targets.get(process.leader)
         if owner is None:
             kill(process)
             return
-        if not isinstance(owner, staff.StaffOwner) or staff.worktree_host(owner.host) != machine:
+        if not isinstance(owner, staff.StaffOwner) or staff.worktree_host(owner.host) != local_host():
             raise PermissionError("the current owner is unavailable on this host")
         try:
             with staff.slot_operation(owner.staff_id, owner.row.name), moves.claim_lock():
@@ -1214,9 +1262,7 @@ class ClaudeMoveProtection:
             identity = ""
         if identity:
             return identity in self.sessions or self.staff_coverage_unverified
-        # An explicit print command cannot be a live group member.
-        offset = 2 if Path(process.executable).name in {"node", "nodejs"} else 1
-        return process.arguments[offset:offset + 1] not in {("-p",), ("--print",)}
+        return not process.claude_print()
 
 
 @dataclass(frozen=True)

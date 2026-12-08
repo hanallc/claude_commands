@@ -2143,23 +2143,35 @@ def check_profile_switch_account(family: member_launch.Family, label: str) -> Ac
 def quota_recovery_target(row: staff.StaffRow, record: staff.StaffSnapshot, family: member_launch.Family,
                           source: str, now: datetime) -> PickedAccount | NoAccountWithRoom:
     """Use the member's family, pin and model to select capacity."""
-    role = role_map.member_account_role(moves.member_group(row), family)
+    group = moves.member_group(row)
+    role = role_map.member_account_role(group, family)
+    codex_worker = family == "codex" and row.kind == "worker"
     pin = moves.member_pin(row.id, role, test_pin=True)
     if isinstance(pin, note_file.NumberedAccountLabel):
-        if pin.label == source:
+        if pin.label == source or (codex_worker and not moves.member_move_revision(role, member=row.id, target=pin.label)):
             return NoAccountWithRoom(NoResetKnown(), ())
         selected = check_profile_switch_account(family, pin.label)
         home = selected.home if isinstance(selected, CodexWorkersAccount) else selected.dir
         if account_quota_available(family, pin.label, home, now):
             return PickedAccount(pin.label, home, 0, NoResetKnown())
         return NoAccountWithRoom(NoResetKnown(), ())
-    if next_moves.has_same_family_move(next_moves.read_next_moves(), role, family):
+    scheduled = next_moves.has_same_family_move(next_moves.read_next_moves(), role, family)
+    routes = read_role_map(fresh=True) if scheduled or codex_worker else None
+    selected = (routes.workers if family == "codex" else group_label(_group_accounts(routes.groups), group)
+                ) if routes is not None else ""
+    if source == selected and scheduled:
         return NoAccountWithRoom(NoResetKnown(), ())
+    only = ""
+    if codex_worker:
+        if (not isinstance(selected, str) or not _label_is(selected, "codex") or selected == source
+                or not moves.member_move_revision(role, member=row.id, target=selected)):
+            return NoAccountWithRoom(NoResetKnown(), ())
+        only = selected
     model_family = refusals.UNKNOWN_FAMILY
     if family == "claude":
         configured = member_launch.staff_launch_settings(row, record, models_registry.launch_snapshot(), worker_family=family)
         model_family = refusals.model_family(configured.model, refusals.claude_families())
-    candidate = pick(family, now, exclude=frozenset({source}), prefer_weekly_room=True, family=model_family)
+    candidate = pick(family, now, exclude=frozenset({source}), prefer_weekly_room=True, family=model_family, only=only)
     if isinstance(candidate, PickedAccount) and not account_quota_available(family, candidate.label, candidate.dir, now):
         return NoAccountWithRoom(NoResetKnown(), candidate.reasons)
     return candidate
@@ -3028,7 +3040,7 @@ def fable_weekly_reading(reading: FreshReading | StaleReading | refusals.NoReadi
 def pick(tool: Literal["claude", "codex"], now: datetime, *, exclude: frozenset[str] = _NO_EXCLUSIONS, keep: KeepAccount | NoKeep = _NO_KEEP, prefer_weekly_room: bool = False,
          reading_age_minutes: int | ConfiguredReadingAge = _CONFIGURED_READING_AGE, account_config: conf.ConfigRead | ReadCurrentAccountSettings = CURRENT_ACCOUNT_SETTINGS,
          family: refusals.ModelFamily | refusals.UnknownFamily = refusals.UNKNOWN_FAMILY,
-         require_fable_weekly: bool = False) -> PickedAccount | NoAccountWithRoom:
+         require_fable_weekly: bool = False, only: str = "") -> PickedAccount | NoAccountWithRoom:
     """Keep a working account, otherwise spend the weekly allowance resetting soonest.
 
     A refusal for another model family leaves the account a candidate; an unknown family honors every refusal.
@@ -3082,7 +3094,7 @@ def pick(tool: Literal["claude", "codex"], now: datetime, *, exclude: frozenset[
     for label, directory, login in candidates:
         excluded = (any(agent_accounts.codex_home_matches_label(directory, omitted) for omitted in exclude)
                     if tool == "codex" else label in exclude)
-        if excluded or login.casefold() in seen:
+        if excluded or (only and label != only) or login.casefold() in seen:
             continue
         seen.add(login.casefold())
         reading = refusals.stored_reading_with_age(tool, login, now, stale_after)
@@ -8721,7 +8733,7 @@ def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, inc
     directors = (*staff.active(membership, "unit"), *staff.active(membership, "showrunner"))
     test_directors = {member.id for member in directors if development_roles.is_test_role(member.name)}
     producers = {member.id: member for member in staff.active(membership, "producer") if local_member(member)}
-    legacy_producer_settings = producer_settings() if legacy and staff.active(membership, "producer") else None
+    legacy_producer_settings = producer_settings() if legacy and membership.find(kind="producer") else None
     legacy_family = (legacy_producer_settings.kind
                      if isinstance(legacy_producer_settings, models_registry.LaunchSettings) else "")
     resolve_job = (None if legacy else cast("Callable[[staff.StaffSnapshot, str], object] | None",

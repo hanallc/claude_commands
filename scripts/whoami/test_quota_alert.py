@@ -112,8 +112,10 @@ class WeeklyZeroHardStopTests(support.CodexZeroEpisodeFixture):
         self.assertRegex(summary[0], r"^quota-alert: codex1: 2 unverified processes \(first pid 3400[12]\); skipped\.$")
         self.assertNotIn("sent SIGKILL", output.getvalue())
 
-    def test_raw_stop_attempts_recovery_on_an_exhausted_unselected_account(self) -> None:
+    def test_raw_stop_recovers_an_unselected_account_with_a_move_queued_for_the_selected_account(self) -> None:
         _ = self.note(2, "off")
+        queued = next_moves.WorkersMove("fixture-next", 0, next_moves.CodexWorkersTarget("codex3"), self.now)
+        next_moves.write_next_moves((queued,))
         source = self.root / ".codex"
         destination = self.root / ".codex3"
         (source / "sessions").mkdir(exist_ok=True)
@@ -135,8 +137,8 @@ class WeeklyZeroHardStopTests(support.CodexZeroEpisodeFixture):
               mock.patch.object(remote, "local_machine", return_value="natedev"),
               mock.patch.object(codex_hard_stop, "pin_process", return_value=nullcontext(7)),
               mock.patch.object(signal, "pidfd_send_signal", create=True) as kill,
-              mock.patch.object(accounts, "account_quota_available", return_value=False),
-              mock.patch.object(accounts, "quota_recovery_target", return_value=chosen) as pick,
+              mock.patch.object(accounts, "account_quota_available", side_effect=(False, True)),
+              mock.patch.object(accounts, "pick", return_value=chosen) as pick,
               mock.patch.object(accounts, "move_profile_account", side_effect=move) as recover):
             _ = write_process(proc, 34002, 1, b"/opt/codex", b"CODEX_HOME=" + os.fsencode(source))
             self.write_rollout_descriptor(proc, 34002, source, director.current_session)
@@ -144,6 +146,7 @@ class WeeklyZeroHardStopTests(support.CodexZeroEpisodeFixture):
         pick.assert_called_once()
         recover.assert_called_once()
         kill.assert_not_called()
+        self.assertEqual(next_moves.read_next_moves(), (queued,))
 
     def test_weekly_zero_stops_the_same_login_on_the_mac(self) -> None:
         _ = self.note(1, "off")

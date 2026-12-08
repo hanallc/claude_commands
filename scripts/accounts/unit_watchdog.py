@@ -331,45 +331,50 @@ def _restart(label: str, identity: str, source: str, generation: int = 0) -> str
                 request = moves.read_pending_move_request(identity)
                 if not isinstance(request, moves.PendingMoveRequest) or request.request.request_id != claim.request.operation:
                     return MOVE_PENDING
-                resume_move = cast(ResumeAdmittedMove, native.move_sessions)
-                moved, = resume_move([identity], claim.request.account, why=RECOVERY_REASON, request=request,
-                                     intent=moves.ExplicitMoveTarget.GROUP_ACCOUNT, operation=claim.request.operation)
-                if isinstance(moved, stop_results.ClaudeUp):
-                    return ""
-                if isinstance(moved, stop_results.MoveHandedOff):
-                    return MOVE_PENDING
-                if isinstance(moved, (stop_results.ResumePending, moves.MoveWaitingForRow)):
-                    return f"{MOVE_PENDING}: {moved.reason}"
-                if isinstance(moved, (stop_results.ResumeFailed, stop_results.StopFailed)):
-                    return moved.reason
-                return MOVE_PENDING
-            if isinstance(ownership, staff.StaffOwner) and isinstance(member.home, staff.SessionHome):
-                from scripts.accounts import accounts
+                recovery = (claim, request)
+            else:
+                recovery = None
+            from scripts.accounts import accounts
 
-                now = datetime.now(timezone.utc)
-                family = ownership.family
-                if exhausted := accounts.quota_stop_account(family, member.home.path, now):
-                    choice = accounts.quota_recovery_target(member, record, family, exhausted, now)
-                    if not isinstance(choice, accounts.PickedAccount):
-                        return f"{MOVE_PENDING}: {exhausted} has no eligible {family} recovery account"
-                    scope = moves.ProfileMoveScope(member.kind, member.id)
-                    target = moves.ProfileMoveTarget(account=choice.label)
-                    request_id = uuid.uuid4().hex
-                    preview = accounts.preview_move(scope, target, request_id)
-                    if not preview["eligible"]:
-                        return f"{MOVE_PENDING}: {preview['reason']}"
-                    submission = accounts.apply_move(preview["preview_id"], request_id, scope=scope, target=target)
-                    reason = submission.report["reason"]
-                    if submission.report.get("status") == "pending":
-                        return f"{MOVE_PENDING}: {reason}" if reason else MOVE_PENDING
-                    return reason if submission.exit_code else ""
-            resume = cast(ResumeUnit, native.resume)
-            result = resume(identity, why=RECOVERY_REASON, to=None if codex or test_role and generation else label)
-        if isinstance(result, stop_results.ClaudeUp):
-            return ""
-        return (result.reason
-                if isinstance(result, stop_results.ResumeFailed)
-                else f"{identity}: no pane launch")
+            now = datetime.now(timezone.utc)
+            family = ownership.family if isinstance(ownership, staff.StaffOwner) else "claude"
+            exhausted = (accounts.quota_stop_account(family, member.home.path, now)
+                         if recovery is None and isinstance(ownership, staff.StaffOwner)
+                         and isinstance(member.home, staff.SessionHome) else "")
+            if recovery is None and not exhausted:
+                resume = cast(ResumeUnit, native.resume)
+                result = resume(identity, why=RECOVERY_REASON, to=None if codex or test_role and generation else label)
+                if isinstance(result, stop_results.ClaudeUp):
+                    return ""
+                return (result.reason if isinstance(result, stop_results.ResumeFailed) else f"{identity}: no pane launch")
+
+        # The move controller acquires the staff row lock.
+        if recovery is not None:
+            claim, request = recovery
+            resume_move = cast(ResumeAdmittedMove, native.move_sessions)
+            moved, = resume_move([identity], claim.request.account, why=RECOVERY_REASON, request=request,
+                                 intent=moves.ExplicitMoveTarget.GROUP_ACCOUNT, operation=claim.request.operation)
+            if isinstance(moved, stop_results.ClaudeUp):
+                return ""
+            if isinstance(moved, (stop_results.ResumePending, moves.MoveWaitingForRow)):
+                return f"{MOVE_PENDING}: {moved.reason}"
+            if isinstance(moved, (stop_results.ResumeFailed, stop_results.StopFailed)):
+                return moved.reason
+            return MOVE_PENDING
+        choice = accounts.quota_recovery_target(member, record, family, exhausted, now)
+        if not isinstance(choice, accounts.PickedAccount):
+            return f"{MOVE_PENDING}: {exhausted} has no eligible {family} recovery account"
+        scope = moves.ProfileMoveScope(member.kind, member.id)
+        target = moves.ProfileMoveTarget(account=choice.label)
+        request_id = uuid.uuid4().hex
+        preview = accounts.preview_move(scope, target, request_id)
+        if not preview["eligible"]:
+            return f"{MOVE_PENDING}: {preview['reason']}"
+        submission = accounts.apply_move(preview["preview_id"], request_id, scope=scope, target=target)
+        reason = submission.report["reason"]
+        if submission.report.get("status") == "pending":
+            return f"{MOVE_PENDING}: {reason}" if reason else MOVE_PENDING
+        return reason if submission.exit_code else ""
     except (OSError, ValueError, staff.StaffRefused, herdr_types.HerdrFailure) as error:
         return str(error)
 

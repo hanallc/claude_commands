@@ -2561,28 +2561,42 @@ class AccountsTests(unittest.TestCase):
         with patch.object(subprocess, "Popen", side_effect=OSError("cannot detach")):
             self.assertFalse(start_session_counts_fetch())
 
-    def test_legacy_publication_keeps_the_selected_account_for_an_inactive_claude_producer(self) -> None:
+    def test_legacy_publication_matches_the_previous_claude_producer_counts(self) -> None:
         identity = staff.StaffId("56c41448-ddcd-4d75-b53e-bf93687b217a")
         producer = staff.StaffRow(identity, "producer", "fixture-inactive-producer", staff.STAFF_ROOT,
                                   current_session=identity, home=staff.SessionHome(self.home / ".claude1"),
-                                  exited=staff.Exited(datetime.now(timezone.utc).isoformat(), "fixture", "fixture stop"))
+                                  exited=staff.Exited(RoleWriteTime.now(timezone.utc).isoformat(), "fixture", "fixture stop"))
         read_counts = cast(Callable[..., accounts.LocalRoleSessions], getattr(accounts, "_local_session_counts"))
-        with (patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot((producer,))),
-              patch.object(sessions, "running_sessions", return_value=[]),
+        removed = replace(producer, worktree=staff.RemovedWorktree("natedev", self.root))
+        live = sessions.SessionRecord(pid=990901, sessionId=identity, name=removed.name, status="busy",
+                                      messagingSocketPath="", updatedAt=1, tmux="", formerNames=[])
+        with (patch.object(accounts, "datetime", RoleWriteTime),
+              patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot((producer,))) as membership,
+              patch.object(sessions, "running_sessions", return_value=[]) as running,
               patch.object(accounts, "group_accounts", return_value=accounts.GroupAccounts(producers="claude2")),
               patch.object(accounts, "producer_settings",
                            return_value=models_registry.LaunchSettings("claude", "opus", "high", "")),
-              patch.object(accounts, "_local_codex_processes", return_value={})):
+              patch.object(accounts, "_local_codex_processes", return_value={}),
+              patch.object(accounts, "_session_config_dir",
+                           return_value=account.ConfiguredClaudeFolder(self.home / ".claude1"))):
             code, output, errors = self.run_cli("session-counts-read")
             observed = read_counts(include_models=True)
+            membership.return_value = staff.StaffSnapshot((removed,))
+            running.return_value = [live]
+            removed_code, removed_output, removed_errors = self.run_cli("session-counts-read")
         self.assertEqual((code, errors), (0, ""))
         document = cast(accounts.MachineSessionCounts, json.loads(output))
-        expected = accounts.MachineSessionCounts(machine=document["machine"], at=document["at"],
+        expected = accounts.MachineSessionCounts(machine=document["machine"], at=RoleWriteTime.now(timezone.utc).isoformat(),
             accounts={"claude2": {"producers": accounts.RoleSessionCountsDocument(
                 busy=0, idle=0, paused=0, exited=1, total=1)}},
             unknown_model_names={"claude2": {"producers": [producer.name]}})
         self.assertEqual(output, json.dumps(expected) + "\n")
         self.assertEqual(observed.counts[self.home / ".claude1", "producers"], {producer.current_session: "exited"})
+        self.assertEqual((removed_code, removed_errors), (0, ""))
+        expected["accounts"] = {"claude1": {"producers": accounts.RoleSessionCountsDocument(
+            busy=1, idle=0, paused=0, exited=0, total=1)}}
+        expected["unknown_model_names"] = {"claude1": {"producers": [removed.name]}}
+        self.assertEqual(removed_output, json.dumps(expected) + "\n")
 
     def test_session_counts_during_both_decoder_upgrade_orders(self) -> None:
         hosts = ("natedev", "mac")
@@ -11621,6 +11635,27 @@ class PickerTests(unittest.TestCase):
         self.reading("Codex", "main@example.invalid", 0, 1)
         self.reading("Codex", "second@example.invalid", 1, 2)
         self.assert_picked("codex2", tool="codex")
+
+    def test_worker_recovery_picks_only_the_account_that_can_admit_the_move(self) -> None:
+        self.codex("default", "source@example.invalid")
+        self.codex("codex2", "workers@example.invalid")
+        self.codex("codex3", "spare@example.invalid")
+        self.reading("Codex", "source@example.invalid", 0, 1)
+        self.reading("Codex", "workers@example.invalid", 20, 3)
+        self.reading("Codex", "spare@example.invalid", 50, 2)
+        identity = staff.StaffId("01a145de-ed00-7000-8000-000000000001")
+        worker = staff.StaffRow(identity, "worker", "i1716-fixture-1-worker", staff.STAFF_ROOT,
+                                current_session=identity)
+        record = staff.StaffSnapshot((worker,))
+        self.assert_picked("codex3", tool="codex", exclude=frozenset({"codex1"}))
+        accounts.set_role("workers", "codex2")
+        self.assertEqual(moves.member_move_revision("workers", member=worker.id, target="codex3"), "")
+        target = accounts.quota_recovery_target(worker, record, "codex", "codex1", self.now)
+        assert isinstance(target, accounts.PickedAccount)
+        self.assertEqual(target.label, "codex2")
+        self.reading("Codex", "workers@example.invalid", 0, 3)
+        self.assertIsInstance(accounts.quota_recovery_target(worker, record, "codex", "codex1", self.now),
+                              accounts.NoAccountWithRoom)
 
     def test_codex_exclude_home_number_excludes_the_numbered_home_account(self) -> None:
         """F003: the home number excludes its current numbered login."""
