@@ -11,14 +11,14 @@ import sys
 import threading
 import time
 from collections import Counter
-from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, tzinfo
 from enum import Enum, StrEnum
 from functools import cache, cached_property, partial
 from pathlib import Path
 from typing import Literal, NamedTuple, NotRequired, TypedDict, cast
-from urllib.parse import SplitResult, parse_qs, quote, unquote, urlsplit
+from urllib.parse import SplitResult, parse_qs, quote, unquote, urlencode, urlsplit
 from zoneinfo import ZoneInfo
 
 from scripts.accounts import accounts
@@ -1546,9 +1546,17 @@ class AnswerLinks:
         item = self.links.read(number)
         return item_link_target(self.keeper, item) if item is not None else None
 
+    def tag_href(self, tag: str) -> str | None:
+        """List 2517: '#gpuhana' in item text shows the List filtered by that tag."""
+        return list_tag_fragment(tag) if tag in self.links.tags else None
 
-def prose_link_targets(entry: ListRecord, links: ListLinks) -> tuple[item_links.ItemLinkTarget, ...]:
-    """Give the targets that can change the links in a card's prose."""
+
+def list_tag_fragment(tag: str) -> str:
+    return "#" + urlencode({"tag": json.dumps([tag])})
+
+
+def prose_markups(entry: ListRecord) -> Iterator[str]:
+    """Give the HTML of each text in a card's prose that can contain links."""
     item = entry.item
     texts = [(the_list.item_description(item), True)]
     for question in item.questions:
@@ -1561,10 +1569,16 @@ def prose_link_targets(entry: ListRecord, links: ListLinks) -> tuple[item_links.
         texts.extend(((exchange.question, False), (exchange.question, True)))
         if isinstance(exchange.answer, list_exchange.ExchangeAnswer):
             texts.extend(((exchange.answer.text, False), (exchange.answer.text, True)))
-    numbers = {number for words, paragraphs in texts if words
-               for number in item_links.reference_numbers(item_text_html(words, paragraphs=paragraphs))}
+    return (item_text_html(words, paragraphs=paragraphs) for words, paragraphs in texts if words)
+
+
+def prose_link_targets(entry: ListRecord, links: ListLinks) -> tuple[item_links.ItemLinkTarget | str, ...]:
+    """Give the item targets and the linked tags that can change the links in a card's prose."""
+    markups = tuple(prose_markups(entry))
+    numbers = {number for markup in markups for number in item_links.reference_numbers(markup)}
+    tags = {tag for markup in markups for tag in item_links.reference_tags(markup) if tag in links.tags}
     targets = AnswerLinks(entry.keeper, links)
-    return tuple(target for number in sorted(numbers) if (target := targets.target(number)) is not None)
+    return (*(target for number in sorted(numbers) if (target := targets.target(number)) is not None), *sorted(tags))
 
 
 def inline_question_targets(entry: ListRecord, reviews: ReviewRecords | LinkedReviewRead) -> tuple[item_links.ItemLinkTarget, ...]:
@@ -1579,7 +1593,7 @@ def inline_question_targets(entry: ListRecord, reviews: ReviewRecords | LinkedRe
 
 def question_text_html(text: str, links: AnswerLinks | None, *, paragraphs: bool = False) -> str:
     markup = item_text_html(text, paragraphs=paragraphs)
-    return (item_links.link_html(markup, links.target, item_links.ItemLinkLocation.STUDIO_DIALOG)
+    return (item_links.link_html(markup, links.target, item_links.ItemLinkLocation.STUDIO_DIALOG, links.tag_href)
             if links is not None else markup)
 
 
@@ -2076,6 +2090,7 @@ class ListLinks:
     read: Callable[[int], the_list.ListItem | None]
     sources: Mapping[int, the_list.NewItemSource]
     held_unlinks: tuple[HeldSequenceUnlink, ...] = ()
+    tags: frozenset[str] = frozenset()
     _sequences: dict[int | tuple[the_list.SequenceLink, ...], SequenceGroup] = field(default_factory=dict, init=False)
 
     @cached_property
@@ -2122,7 +2137,8 @@ class ListLinks:
             sources.setdefault(folder, {}).update(the_list.new_item_sources(entry.keeper, entry.item))
         return {folder: ListLinks(the_list.SequenceLinkIndex(
                     link for item in items.values() for link in the_list.SequenceLink.of(item)), items.get, sources[folder],
-                    () if held_unlinks is None else held_unlinks.get(folder, ()))
+                    () if held_unlinks is None else held_unlinks.get(folder, ()),
+                    frozenset(tag.text for item in items.values() for tag in item.tags))
                 for folder, items in folders.items()}
 
     @staticmethod
@@ -2139,7 +2155,7 @@ class ListLinks:
             return read_items[number]
 
         sequence, sources = the_list.folder_sequence_links(keeper)
-        return ListLinks(sequence, read, sources, held_unlinks)
+        return ListLinks(sequence, read, sources, held_unlinks, the_list.folder_tags(keeper))
 
 
 NO_LINKS = ListLinks(the_list.SequenceLinkIndex(()), lambda _: None, {})
@@ -2962,7 +2978,7 @@ def waiting_feedback_form(entry: ListRecord, secret: str, parking_label: str, me
 
 
 def tag_label(value: str) -> str:
-    return value if value.startswith("#") else "#" + value
+    return "#" + value
 
 
 def value_pill(value: str, label: str) -> str:
@@ -4645,8 +4661,9 @@ def read_tag_query(value: str) -> tuple[str, ...]:
         return ()
     if not isinstance(tags, list):
         return ()
-    return tuple(dict.fromkeys(tag for tag in cast(list[object], tags)
-                               if isinstance(tag, str) and not the_list.tag_character_error(tag)))
+    # An old link can name '#gpuhana'; a tag name has no '#' now (List 2517).
+    return tuple(dict.fromkeys(tag.lstrip("#") for tag in cast(list[object], tags)
+                               if isinstance(tag, str) and tag.lstrip("#") and not the_list.tag_character_error(tag)))
 
 
 @dataclass(frozen=True)
@@ -5740,8 +5757,9 @@ function listTagSelection(value){
  savedTagFilter=value;
  try{
   const tags=JSON.parse(value || '[]');
+  // An old link can name '#gpuhana'; a tag name has no '#' now (List 2517).
   savedTagSelection=Array.isArray(tags) ? [...new Set(tags.filter(tag=>typeof tag==='string' &&
-   !tagControlOrSurrogate.test(tag)))] : [];
+   !tagControlOrSurrogate.test(tag)).map(tag=>tag.replace(/^#+/,'')).filter(Boolean))] : [];
  }catch{savedTagSelection=[];}
  return savedTagSelection;
 }
@@ -5762,9 +5780,9 @@ function setListTagSelection(tags){
  control.dataset.tagChip=tags.length ? JSON.stringify(tags) : '';
  control.click();
 }
-function normalizeListTag(value){return value.trim().toLowerCase().replace(/\s+/g,' ');}
+function normalizeListTag(value){return value.trim().toLowerCase().replace(/\s+/g,' ').replace(/^#+ ?/,'');}
 const tagChoice=value=>({value,label:value});
-const tagPill=value=>({value,label:value.startsWith('#') ? value : '#'+value});
+const tagPill=value=>({value,label:'#'+value});
 const valuePickerTemplate=document.querySelector('#list-value-picker').content;
 const valueTextWidth=document.createElement('canvas').getContext('2d');
 let activeValueChoices=null;
@@ -10548,6 +10566,8 @@ document.addEventListener('click',event=>{
  if(logToggle && !event.defaultPrevented && event.button===0){toggleItemLog(logToggle);return;}
  const link=event.target instanceof Element && event.target.closest('a[href]');
  if(!link || event.defaultPrevented || event.button!==0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+ // A tag link filters the List behind the card, so close the card first.
+ if(link.hasAttribute('data-list-tag-link')){closeActiveDialogCard({resume:false});return;}
  const row=recordFromDetail(link);
  if(!row) return;
  if(link.hasAttribute('data-list-linked-card')){

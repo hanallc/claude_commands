@@ -365,7 +365,10 @@ class Tag:
             raise ListError(error)
         if "," in self.text:
             raise ListError("a tag cannot contain a comma")
-        normalized = " ".join(self.text.lower().split())
+        # List 2517: a tag name has no '#'. The page shows '#' before it, so a stored '#gpuhana' reads as 'gpuhana'.
+        normalized = " ".join(self.text.lower().split()).lstrip("#").lstrip()
+        if not normalized:
+            raise ListError("a tag needs a name after '#'")
         if normalized == _EMPTY_TAG_LIST_TEXT:
             raise ListError("'none' is reserved for an empty tag list")
         object.__setattr__(self, "text", normalized)
@@ -2534,7 +2537,8 @@ def _validate_tags(tags: tuple[Tag, ...]) -> None:
 def _read_tags(value: object) -> tuple[Tag, ...]:
     if not isinstance(value, list):
         raise ListError("tags must be a list")
-    tags = tuple(Tag(_field_text(entry, "tag")) for entry in cast(list[object], value))
+    # An older record can hold '#x' and 'x'. They are now one tag, so keep the first.
+    tags = tuple(dict.fromkeys(Tag(_field_text(entry, "tag")) for entry in cast(list[object], value)))
     _validate_tags(tags)
     return tags
 
@@ -2866,7 +2870,8 @@ def _read_tag_note(note: str) -> TagsChanged | str:
         tags = _read_tags(text.split(", "))
     except ListError:
         return note
-    return TagsChanged(tags) if text == ", ".join(tag.text for tag in tags) else note
+    bare = ", ".join(part.removeprefix("#") for part in text.split(", "))
+    return TagsChanged(tags) if bare == ", ".join(tag.text for tag in tags) else note
 
 
 def _read_log_line(line: str, number: int, read_schedule: Callable[[object], Schedule]) -> ItemChange:
@@ -7368,6 +7373,7 @@ class _FolderRow:
     befores: tuple[int, ...]
     related: tuple[int, ...]
     sources: tuple[tuple[int, NewItemSource], ...]
+    tags: tuple[str, ...]
 
 
 _after_index_lock = threading.Lock()
@@ -7390,10 +7396,15 @@ def _folder_rows(keeper: staff.StaffId) -> Iterable[_FolderRow]:
                 except (OSError, ListError, UnicodeError):
                     continue
                 row = _FolderRow(stamp, item.number, after_numbers(item), item.related_to,
-                                 tuple(new_item_sources(keeper, item)))
+                                 tuple(new_item_sources(keeper, item)), tuple(tag.text for tag in item.tags))
             rows[path] = row
         _after_indexes[folder] = rows
     return rows.values()
+
+
+def folder_tags(keeper: staff.StaffId) -> frozenset[str]:
+    """Give each tag in one List folder."""
+    return frozenset(tag for row in _folder_rows(keeper) for tag in row.tags)
 
 
 def after_links(keeper: staff.StaffId) -> dict[int, tuple[int, ...]]:
