@@ -26,7 +26,6 @@ from uuid import uuid4
 
 from scripts.agents.remote import local_machine
 from scripts.console_text.test_support import accepting_console_text, real_review_question
-from scripts.herdr import herdr
 from scripts.lib import conf, file_lock, main_publish
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
@@ -657,11 +656,7 @@ class NewItemTests(ServerFixture):
         arguments = ["bug", "models", "Fix the chart."]
         with (mock.patch("platform.system", return_value="Darwin"),
               mock.patch.dict(os.environ, {"CODEX_THREAD_ID": session, "CLAUDE_CODE_SESSION_ID": "",
-                                           "CLAUDE_SESSION_NAME": "", "HERDR_SESSION": "fixture",
-                                           "HERDR_PANE_ID": "p1"}),
-              mock.patch.object(herdr.Herdr, "__init__", return_value=None),
-              mock.patch.object(herdr.Herdr, "listed", return_value=[
-                  {"pane_id": "p1", "session_id": session, "label": "live-caller"}]),
+                                           "CLAUDE_SESSION_NAME": "live-caller"}),
               mock.patch.object(staff, "local_by_current_session", side_effect=staff.StaffUnreadable("Unavailable")) as local,
               mock.patch.object(staff, "snapshot", side_effect=staff.StaffUnreadable("Unavailable")) as authority,
               mock.patch.object(main_publish, "ssh", return_value=subprocess.CompletedProcess([], 0, "", "")) as ssh):
@@ -672,23 +667,25 @@ class NewItemTests(ServerFixture):
             "env", "CODEX_THREAD_ID=", f"CLAUDE_CODE_SESSION_ID={session}",
             "$HOME/.claude/scripts/lib/py", "$HOME/.claude/scripts/review_links/new_item.py", *arguments])
 
-    def test_mac_live_forward_is_silent_when_the_pane_label_is_unreadable(self) -> None:
-        session = str(uuid4())
+    def test_mac_forwards_an_unnamed_live_caller_without_an_extra_process(self) -> None:
+        session = staff.StaffId(str(uuid4()))
+        caller = replace(BOB, current_session=session, ownership=staff.RecordedOwnership(7, "codex", "mac"))
+        staff_file = self.folder / "staff.json"
+        fields = {**caller.to_json(), "home": "old-relative-home"}
+        _ = staff_file.write_text(json.dumps({"schema": 2, "rows": [fields]}), encoding="utf-8")
         arguments = ["bug", "models", "Fix the chart."]
         stdout, stderr = io.StringIO(), io.StringIO()
         with (mock.patch("platform.system", return_value="Darwin"),
               mock.patch.dict(os.environ, {"CODEX_THREAD_ID": session, "CLAUDE_CODE_SESSION_ID": "",
                                            "CLAUDE_SESSION_NAME": "", "HERDR_SESSION": "fixture",
-                                           "HERDR_PANE_ID": "p1"}),
-              mock.patch.object(herdr.Herdr, "__init__", return_value=None),
-              mock.patch.object(herdr.Herdr, "listed", return_value=[
-                  {"pane_id": "p1", "terminal_id": "t1", "workspace_id": "w1", "session_id": session, "label": 9}]),
-              mock.patch.object(staff, "local_by_current_session", side_effect=staff.StaffUnreadable("Unavailable")),
+                                           "HERDR_PANE_ID": "p1", "STAFF_FILE": str(staff_file)}),
+              mock.patch.object(subprocess, "Popen", side_effect=AssertionError("Unexpected subprocess")) as process,
               mock.patch.object(staff, "snapshot", side_effect=staff.StaffUnreadable("Unavailable")) as authority,
               mock.patch.object(main_publish, "ssh", return_value=subprocess.CompletedProcess(
                   [], 4, "Remote output.\n", "Remote diagnostic.\n")) as ssh,
               redirect_stdout(stdout), redirect_stderr(stderr)):
             self.assertEqual(new_item.main(arguments), 4)
+        process.assert_not_called()
         authority.assert_not_called()
         self.assertEqual((stdout.getvalue(), stderr.getvalue()), ("Remote output.\n", "Remote diagnostic.\n"))
         self.assertEqual(shlex.split(cast(str, ssh.call_args.args[0])), [
@@ -723,13 +720,9 @@ class NewItemTests(ServerFixture):
         self.map_row(MODELS, BOB)
         arguments = ["bug", "models", "The chart has a gap."]
         with (mock.patch("platform.system", return_value="Darwin"),
-              mock.patch.object(herdr.Herdr, "__init__", return_value=None),
-              mock.patch.object(herdr.Herdr, "listed", return_value=[
-                  {"pane_id": "p1", "session_id": thread, "label": caller.name}]),
               mock.patch.object(staff, "snapshot", return_value=record),
               mock.patch.dict(os.environ, {"CODEX_THREAD_ID": thread, "CLAUDE_CODE_SESSION_ID": "",
-                                           "CLAUDE_SESSION_NAME": "", "HERDR_SESSION": "fixture",
-                                           "HERDR_PANE_ID": "p1"}),
+                                           "CLAUDE_SESSION_NAME": caller.name}),
               mock.patch.object(main_publish, "ssh", return_value=subprocess.CompletedProcess([], 0, "", "")) as ssh):
             self.assertEqual(new_item.main(arguments), 0)
         command = shlex.split(cast(str, ssh.call_args.args[0]))
@@ -985,6 +978,18 @@ class NewItemTests(ServerFixture):
 
 
 class ScheduledNoticeTests(unittest.TestCase):
+    def test_a_failed_staff_read_still_sends_the_live_scheduled_notice(self) -> None:
+        notice = review_submissions.ListAssignmentNotice(BOB.id, "producer", "Fix the page.")
+        result = subprocess.CompletedProcess([], 0, "SENT: fixture\n", "")
+        with (mock.patch.object(subprocess, "run", return_value=result) as run,
+              staff.supplied_snapshot(staff.StaffSnapshot((BOB,)))):
+            self.assertTrue(new_item._deliver_scheduled_notice(notice, "L7", "review:notice"))  # pyright: ignore[reportPrivateUsage]
+            live_call = run.call_args
+            run.reset_mock()
+            with mock.patch.object(staff, "snapshot", side_effect=staff.StaffUnreadable("Unavailable")):
+                self.assertTrue(new_item._deliver_scheduled_notice(notice, "L7", "review:notice"))  # pyright: ignore[reportPrivateUsage]
+        self.assertEqual(run.call_args_list, [live_call])
+
     def test_a_notice_uses_the_urgent_route_and_a_kept_notice_is_not_delivered(self) -> None:
         notice = review_submissions.ListAssignmentNotice(BOB.id, "producer", "Fix the page.")
         for word, code, delivered in (("SENT", 0, True), ("KEPT", 0, False), ("QUEUED", 1, True)):

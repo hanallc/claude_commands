@@ -9,7 +9,7 @@ import sqlite3
 import subprocess
 import sys
 import unittest
-from contextlib import closing
+from contextlib import AbstractContextManager, closing
 from datetime import datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -60,8 +60,33 @@ print(json.dumps({
 
 @final
 class MacCollectTests(MacCollectorFixture):
+    def test_remote_live_codex_reads_both_hard_links_with_main_cursors(self) -> None:
+        native = str(uuid4())
+        source = self.mac_rollout().with_name("rollout-live.jsonl")
+        offset, _ = self.write_codex_session(source, native)
+        alias = source.with_name("rollout-live-link.jsonl")
+        alias.hardlink_to(source)
+
+        _ = self.mac_collect()
+
+        turns = self.rows("SELECT turn_key FROM turns WHERE agent_id = ? ORDER BY turn_key", (native,))
+        self.assertEqual(self.all_values(turns), [(f"{path.name}:{offset}",) for path in sorted((source, alias))])
+        self.assertEqual(self.values(self.rows("SELECT context FROM cursors WHERE path IN (?, ?)",
+                                               (str(source), str(alias))), "context"), [(None,), (None,)])
+        self.assert_source_additions(self.mac_collect().output, "codex", 0, "mac")
+
     def test_remote_codex_hard_link_keeps_the_saved_turn_key_after_path_replacement(self) -> None:
         native = str(uuid4())
+        replacement = str(uuid4())
+        members: list[staff.StaffRow] = []
+        for session in (native, replacement):
+            member = staff.StaffId(str(uuid4()))
+            members.append(staff.StaffRow(member, "producer", f"i1716-{member[:8]}-4-producer", staff.StaffRoot(),
+                                          current_session=staff.StaffId(session),
+                                          ownership=staff.RecordedOwnership(1, "codex", "mac")))
+        authority = self.root / "private-staff.json"
+        _ = authority.write_text(staff.StaffSnapshot(tuple(members)).encode())
+        _ = self.enterContext(cast(AbstractContextManager[object], patch.dict(os.environ, {"STAFF_FILE": str(authority)})))
         source = self.mac_home / ".codex/sessions/2026/10/11/rollout-job.jsonl"
         offset, _ = self.write_codex_session(source, native)
         _ = self.mac_collect()
@@ -70,7 +95,6 @@ class MacCollectTests(MacCollectorFixture):
         _ = self.mac_collect()
         self.assertEqual(self.values(self.turns("codex", native), "turn_key"), [(f"{source.name}:{offset}",)])
         source.unlink()
-        replacement = str(uuid4())
         replacement_offset, _ = self.write_codex_session(source, replacement)
         run = self.mac_collect()
         self.assert_source_additions(run.output, "codex", 1, "mac")

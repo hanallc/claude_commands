@@ -3509,6 +3509,38 @@ class ChangePageTests(unittest.TestCase):
         self.assertEqual(command[command.index("--recipient-key") + 1], showrunner.id)
         self.assertEqual(status.closeout_fields(self.page, "C1").get("pending_alerts"), [])
 
+    def test_missing_staff_row_keeps_the_saved_alert_for_retry(self) -> None:
+        showrunner = showrunners.owner_for("page-owner")
+        status = change_page.DeliveryStatus(self.root)
+        path = status.closeout_path(self.page, "C1")
+        fields = status.closeout_fields(self.page, "C1")
+        alert: change_page.PendingDeliveryAlert = {
+            "recipient": showrunner.id, "message": "Pass the answer on by hand.", "key": "review:fixture-alert"}
+        fields["pending_alerts"] = [alert]
+        status.write_closeout(path, fields)
+        with (patch.object(change_page, "send_message") as send, redirect_stderr(StringIO()) as errors):
+            with staff.supplied_snapshot(staff.StaffSnapshot(())):
+                status.send_pending_alerts(path)
+                send.assert_not_called()
+                self.assertTrue(status.has_deferred_alerts())
+                self.assertEqual(status.closeout_fields(self.page, "C1").get("pending_alerts"), [alert])
+            send.return_value = None
+            status.recover_deferred_alerts()
+        send.assert_called_once_with(f"session:{showrunner.current_session}", change_page.SENDER, alert["message"],
+                                     key=alert["key"], recipient_key=showrunner.id, purpose="alert")
+        self.assertIn(f"no staff record for {showrunner.id}", errors.getvalue())
+        self.assertEqual(status.closeout_fields(self.page, "C1").get("pending_alerts"), [])
+
+    def test_question_with_no_staff_row_keeps_the_main_refusal(self) -> None:
+        with (staff.supplied_snapshot(staff.StaffSnapshot(())),
+              patch.object(change_page, "console_words_outcome") as send):
+            outcome, error = change_page.send_question(self.showrunner_id, "Can you check?", "review:fixture")
+        send.assert_not_called()
+        self.assertIsInstance(outcome, send_result.ConfirmedSendOutcome)
+        assert isinstance(outcome, send_result.ConfirmedSendOutcome)
+        self.assertEqual((outcome.header.outcome, outcome.header.detail, error),
+                         ("refused", "No staff record.", "No staff record."))
+
     def test_pending_alert_retries_with_its_saved_key_until_the_result_is_final(self) -> None:
         showrunner = showrunners.owner_for("page-owner")
         status = change_page.DeliveryStatus(self.root)

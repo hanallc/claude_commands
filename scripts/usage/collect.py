@@ -1110,13 +1110,13 @@ def read_file(machine: str, path: Path, family: Family,
     stat = path.stat()
     held = json_fields(saved) if saved else {}
     identity = [stat.st_dev, stat.st_ino]
-    prior_codex_names = codex_source_names(path, held) if family == "codex" else {}
+    prior_codex_names = codex_source_names(path, held) if codex_name is not None else {}
     resumed = (held.get("parser") is True and held.get("identity") == identity and stat.st_size >= previous
                and stat.st_size >= cast(int, held.get("size", 0)))
     if path.suffix == ".zst" and held.get("identity") == identity:
         resumed = True
     saved_opening = held.get("codex_opening_digest")
-    if family == "codex" and not isinstance(saved_opening, str):
+    if codex_name is not None and not isinstance(saved_opening, str):
         resumed = False
     if resumed and held.get("size") == stat.st_size:
         if held.get("mtime") == stat.st_mtime_ns and held.get("ctime") == stat.st_ctime_ns:
@@ -1184,7 +1184,7 @@ def read_file(machine: str, path: Path, family: Family,
                     if not isinstance(value, NoMeasurement):
                         values.append(value)
                 else:
-                    if offset == 0:
+                    if codex_name is not None and offset == 0:
                         opening_digest = codex_opening_digest(line)
                     values.extend(context.consume(line.decode("utf-8"), offset))
             except (ValueError, UnicodeError, RecursionError):
@@ -1204,7 +1204,7 @@ def read_file(machine: str, path: Path, family: Family,
         "message_key": message_key, "evidence": evidence_fields(evidence),
         "codex_evidence": evidence_fields(context.evidence),
     }
-    if family == "codex":
+    if codex_name is not None:
         # A surviving link can still use the name of a file that this path replaced.
         _ = prior_codex_names.pop(f"{stat.st_dev}:{stat.st_ino}", None)
         next_context.update(codex_name=context.file_name, codex_opening_digest=opening_digest,
@@ -1408,23 +1408,37 @@ def local_directors(machine: str) -> dict[Agent, tuple[Assignment, ...]]:
     return evidence
 
 
-def import_producer_starts(db: sqlite3.Connection) -> None:
+def import_test_usage_sessions(db: sqlite3.Connection) -> set[Agent]:
     from scripts.production import staff
     from scripts.production.development_roles import is_test_role
 
     try:
         membership = staff.local_snapshot()
     except staff.StaffAbsent:
-        return
+        return set()
     except staff.StaffUnreadable as error:
         print(f"usage collect: producer starts: {' '.join(str(error).splitlines())}", file=sys.stderr)
-        return
+        return set()
+    sessions: set[Agent] = set()
+    starts: list[tuple[str, Family, str, str]] = []
+    for row in membership.rows:
+        if not is_test_role(row.name):
+            continue
+        if isinstance(row.ownership, staff.RecordedOwnership):
+            host = staff.worktree_host(row.ownership.host)
+            sessions.add(ClaudeSession(host, row.current_session) if row.ownership.family == "claude" else
+                         CodexThread(host, row.current_session))
+        for start in row.owner_receipts:
+            if start.staff_id != row.id:
+                continue
+            host = staff.worktree_host(start.host)
+            sessions.add(ClaudeSession(host, start.native_session) if start.family == "claude" else
+                         CodexThread(host, start.native_session))
+            if row.kind == "producer":
+                starts.append((host, start.family, start.native_session, start.started_at.astimezone(timezone.utc).isoformat()))
     with db:
-        _ = db.executemany("INSERT OR IGNORE INTO producer_usage_starts VALUES (?, ?, ?, ?)", (
-            (staff.worktree_host(start.host), start.family, start.native_session,
-             start.started_at.astimezone(timezone.utc).isoformat())
-            for row in membership.rows if row.kind == "producer" and is_test_role(row.name)
-            for start in row.owner_receipts if start.staff_id == row.id))
+        _ = db.executemany("INSERT OR IGNORE INTO producer_usage_starts VALUES (?, ?, ?, ?)", starts)
+    return sessions
 
 
 def producer_starts(db: sqlite3.Connection, machine: str) -> dict[Agent, tuple[Assignment, ...]]:
@@ -1470,7 +1484,8 @@ def source_line(machine: str, source: str, added: int, state: SourceState, detai
     print(f"{machine} {source}: {added} {unit} added; {state.value}{detail}")
 
 
-def source_paths(root: Path, family: LogFamily) -> tuple[tuple[Path, ...], SourceState]:
+def source_paths(root: Path, family: LogFamily, *, claude_test_ids: set[str] | None = None
+                 ) -> tuple[tuple[Path, ...], SourceState]:
     try:
         with os.scandir(root) as entries:
             root_entries = tuple(entries)
@@ -1503,11 +1518,15 @@ def source_paths(root: Path, family: LogFamily) -> tuple[tuple[Path, ...], Sourc
 
     find(root_entries, patterns)
     ordered = sorted(paths, key=lambda path: (path.parent.name == "subagents", path))
-    if family != "claude":
+    if family != "claude" or not claude_test_ids:
         return tuple(ordered), state
     unique: list[Path] = []
     files: set[tuple[int, int]] = set()
     for path in ordered:
+        agent = claude_identity("", path)
+        if (agent.parent_id if isinstance(agent, ClaudeSubagent) else agent.agent_id) not in claude_test_ids:
+            unique.append(path)
+            continue
         try:
             stat = path.stat()
         except OSError:
@@ -1520,44 +1539,62 @@ def source_paths(root: Path, family: LogFamily) -> tuple[tuple[Path, ...], Sourc
     return tuple(unique), state
 
 
-def codex_scan_paths(root: Path, contexts: dict[str, str | None]) -> tuple[dict[Path, str], SourceState]:
+def codex_scan_paths(root: Path, contexts: dict[str, str], test_ids: set[str]) -> tuple[dict[Path, str | None], SourceState]:
     paths, state = source_paths(root, "codex")
+    sources: dict[Path, str | None] = dict.fromkeys(paths)
+    if not test_ids:
+        return sources, state
     groups: dict[str, list[Path]] = {}
+    stats: dict[Path, os.stat_result] = {}
     for path in paths:
         try:
             info = path.stat()
         except OSError:
-            state = SourceState.PARTIAL
             continue
         identity = f"{info.st_dev}:{info.st_ino}"
+        stats[path] = info
         groups.setdefault(identity, []).append(path)
     known: dict[str, dict[str, str]] = {}
-    cursor_sources: dict[Path, str] = {}
+    cursor_fields: dict[Path, dict[str, object]] = {}
     for path, context in contexts.items():
-        if context is not None and Path(path).is_relative_to(root):
+        if Path(path).is_relative_to(root):
             fields = json_fields(context)
             for identity, name in codex_source_names(Path(path), fields).items():
                 _ = known.setdefault(identity, {}).setdefault(name.opening_digest, name.basename)
-            identity = codex_source_identity(fields.get("identity"))
-            if identity is not None:
-                cursor_sources[Path(path)] = identity
-    sources: dict[Path, str] = {}
+            cursor_fields[Path(path)] = fields
     for identity, aliases in groups.items():
         # The cursor follows the path. The turn key follows the file.
-        path = next((path for path in aliases if cursor_sources.get(path) == identity),
-                    next((path for path in aliases if str(path) in contexts), aliases[0]))
+        path = next((path for path in aliases
+                     if codex_source_identity(cursor_fields.get(path, {}).get("identity")) == identity), aliases[0])
         basename = uncompressed_path(path).name
         candidates = known.get(identity, {})
-        if any(name != basename for name in candidates.values()):
-            # A new file can reuse a deleted file's inode.
+        fields = cursor_fields.get(path, {})
+        info = stats[path]
+        saved_agent = fields.get("agent")
+        saved_digest = fields.get("codex_opening_digest")
+        if (codex_source_identity(fields.get("identity")) == identity and fields.get("size") == info.st_size
+                and fields.get("mtime") == info.st_mtime_ns and fields.get("ctime") == info.st_ctime_ns
+                and isinstance(saved_agent, str)):
+            if saved_agent not in test_ids:
+                continue
+        else:
+            saved_digest = None
+        if not isinstance(saved_digest, str) or not saved_digest:
             try:
                 with open_transcript(path) as source:
-                    digest = codex_opening_digest(source.readline())
-            except OSError:
-                state = SourceState.PARTIAL
+                    opening = source.readline()
+                record = json_fields(opening)
+            except (OSError, ValueError, RecursionError):
                 continue
-            basename = candidates.get(digest, basename)
-        sources[path] = basename
+            native = object_fields(record.get("payload")).get("id")
+            if record.get("type") != "session_meta" or not isinstance(native, str) or native not in test_ids:
+                continue
+            saved_digest = codex_opening_digest(opening)
+        # A new file can reuse a deleted file's inode.
+        sources[path] = candidates.get(saved_digest, basename)
+        for alias in aliases:
+            if alias != path:
+                del sources[alias]
     return sources, state
 
 
@@ -1587,15 +1624,18 @@ def local_job_usage(db: sqlite3.Connection, machine: str) -> None:
     source_line(machine, "document_jobs", added, state)
 
 
-def collect_local(db: sqlite3.Connection, args: CommandLine) -> None:
-    claude, claude_state = source_paths(args.claude_root, "claude")
-    cursors = cast(Iterable[sqlite3.Row], db.execute("SELECT path, context FROM cursors WHERE machine = ?",
-                                                   (args.machine,)))
-    codex, codex_state = codex_scan_paths(args.codex_root, {cast(str, row[0]): cast(str | None, row[1])
-                                                          for row in cursors})
+def collect_local(db: sqlite3.Connection, args: CommandLine, test_sessions: set[Agent]) -> None:
+    producers = producer_starts(db, args.machine)
+    test_ids = test_ids_by_family(args.machine, test_sessions.union(producers))
+    claude, claude_state = source_paths(args.claude_root, "claude", claude_test_ids=test_ids["claude"])
+    contexts: dict[str, str] = {}
+    if test_ids["codex"]:
+        cursors = db.execute("SELECT path, context FROM cursors WHERE machine = ? AND context IS NOT NULL",
+                             (args.machine,))
+        contexts = dict(cast(Iterable[tuple[str, str]], cursors))
+    codex, codex_state = codex_scan_paths(args.codex_root, contexts, test_ids["codex"])
     history, history_state = source_paths(history_root() / "runs", "history")
     log, log_state = role_source(args.agents_log)
-    producers = producer_starts(db, args.machine)
     resolver = RoleResolver(log, known_sessions(db, args.machine, claude), local_directors(args.machine),
                             producers=producers)
     with db:
@@ -1642,7 +1682,8 @@ for name, source in request['modules'].items():
 """ + call + "\n"
 
 
-REMOTE_BOOTSTRAP = bootstrap_program("sys.modules['scripts.usage.collect'].read_mac(request['cursors'], request['contexts'])")
+REMOTE_BOOTSTRAP = bootstrap_program("sys.modules['scripts.usage.collect'].read_mac("
+                                     + "request['cursors'], request['contexts'], request['test_ids'])")
 
 
 def emit_remote(record: dict[str, object]) -> None:
@@ -1702,12 +1743,11 @@ def history_record(event: RunHistoryEvent) -> dict[str, object]:
             "fields": {name: history_column(event, name) for name in event.fields}}
 
 
-def read_mac(offsets: dict[str, int], contexts: dict[str, str]) -> None:
+def read_mac(offsets: dict[str, int], contexts: dict[str, str], test_ids: dict[Family, list[str]]) -> None:
     """Run from the in-memory modules on the Mac; never open a database there."""
     home = Path.home()
-    claude, claude_state = source_paths(home / ".claude/projects", "claude")
-    codex_contexts: dict[str, str | None] = {path: contexts.get(path) for path in offsets}
-    codex, codex_state = codex_scan_paths(home / ".codex/sessions", codex_contexts)
+    claude, claude_state = source_paths(home / ".claude/projects", "claude", claude_test_ids=set(test_ids["claude"]))
+    codex, codex_state = codex_scan_paths(home / ".codex/sessions", contexts, set(test_ids["codex"]))
     history, history_state = source_paths(history_root() / "runs", "history")
     emit_remote({"type": "manifest", "claude": [str(path) for path in claude],
                  "claude_state": claude_state.value, "codex_state": codex_state.value,
@@ -1725,12 +1765,12 @@ def read_mac(offsets: dict[str, int], contexts: dict[str, str]) -> None:
             name = str(path)
             try:
                 previous = offsets.get(name, 0)
-                if family != "codex" and path.stat().st_size == previous:
+                codex_name = codex.get(path) if family == "codex" else None
+                if codex_name is None and path.stat().st_size == previous:
                     continue
-                if family == "codex":
-                    # Read legacy cursors again to record the source identity.
+                if codex_name is not None:
                     saved = contexts.get(name, "")
-                    values = read_file("mac", path, family, previous if saved else 0, saved, codex_name=codex[path])
+                    values = read_file("mac", path, "codex", previous if saved else 0, saved, codex_name=codex_name)
                 else:
                     values = (read_history_file("mac", path, previous) if family == "history"
                               else read_file("mac", path, family, previous))
@@ -1743,7 +1783,7 @@ def read_mac(offsets: dict[str, int], contexts: dict[str, str]) -> None:
                                                  if isinstance(value, FileCursor) else history_record(value)
                                                  if isinstance(value, RunHistoryEvent) else measurement_record(value))
                     record.update(path=name, family=family)
-                    if family == "codex" and isinstance(value, FileCursor):
+                    if codex_name is not None and isinstance(value, FileCursor):
                         record["context"] = value.context
                     emit_remote(record)
             except OSError:
@@ -2080,7 +2120,16 @@ def consume_remote(db: sqlite3.Connection, lines: Iterable[str], machine: str, s
     raise RemoteReadFailed("remote command status missing")
 
 
-def reader_payload(offsets: dict[str, int], contexts: dict[str, str] | None = None) -> str:
+def test_ids_by_family(machine: str, sessions: Iterable[Agent]) -> dict[Family, set[str]]:
+    ids: dict[Family, set[str]] = {"claude": set(), "codex": set()}
+    for agent in sessions:
+        if agent.machine == machine:
+            ids["codex" if isinstance(agent, CodexThread) else "claude"].add(agent.agent_id)
+    return ids
+
+
+def reader_payload(offsets: dict[str, int], contexts: dict[str, str] | None = None,
+                   test_ids: dict[Family, set[str]] | None = None) -> str:
     root = Path(__file__).resolve().parents[2]
     # The bootstrap runs each module in this order, so collect comes after its imports.
     modules = {name: (root / relative).read_text(encoding="utf-8") for name, relative in (
@@ -2091,13 +2140,17 @@ def reader_payload(offsets: dict[str, int], contexts: dict[str, str] | None = No
         ("scripts.usage.rollouts", "scripts/usage/rollouts.py"),
         ("scripts.usage.collect", "scripts/usage/collect.py"),
     )}
-    return json.dumps({"modules": modules, "cursors": offsets, "contexts": contexts or {}}, separators=(",", ":"))
+    ids: dict[Family, set[str]] = test_ids or {"claude": set(), "codex": set()}
+    return json.dumps({"modules": modules, "cursors": offsets, "contexts": contexts or {},
+                       "test_ids": {family: sorted(native_ids) for family, native_ids in ids.items()}},
+                      separators=(",", ":"))
 
 
-def collect_mac(db: sqlite3.Connection) -> None:
+def collect_mac(db: sqlite3.Connection, test_sessions: set[Agent]) -> None:
     from scripts.lib import build_folders
 
     machine = "mac"
+    test_ids = test_ids_by_family(machine, test_sessions.union(producer_starts(db, machine)))
     progress = MacReadProgress()
     cursors = cast(Iterable[sqlite3.Row], db.execute("SELECT path, offset, context FROM cursors WHERE machine = ?",
                                                    (machine,)))
@@ -2106,13 +2159,13 @@ def collect_mac(db: sqlite3.Connection) -> None:
     for row in cursors:
         path, offset, context = cast(tuple[str, int, str | None], tuple(row))
         offsets[path] = offset
-        if context is not None:
+        if test_ids["codex"] and context is not None:
             contexts[path] = context
     command = shlex.join(("python3", "-c", REMOTE_BOOTSTRAP)) + '; printf "\\nrc=%s\\n" "$?"'
     detail = ""
     ssh_detail = ""
     try:
-        payload = reader_payload(offsets, contexts)
+        payload = reader_payload(offsets, contexts, test_ids)
         with build_folders.tool_folder("usage-mac") as directory, tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace") as errors:
             process: subprocess.Popen[str] = subprocess.Popen(
                 ["ssh", "-o", "BatchMode=yes", MAC_HOST, command],
@@ -2288,8 +2341,8 @@ def collect_pass(args: CommandLine) -> int:
         _ = db.execute("PRAGMA journal_mode=WAL")
         _ = db.executescript(SCHEMA)
         migrate_store(db)
-        import_producer_starts(db)
-        collect_local(db, args)
+        test_sessions = import_test_usage_sessions(db)
+        collect_local(db, args, test_sessions)
         if args.no_mac:
             with db:
                 for family in LOG_FAMILIES:
@@ -2297,7 +2350,7 @@ def collect_pass(args: CommandLine) -> int:
             for source in (*LOG_FAMILIES, "agents"):
                 source_line("mac", source, 0, SourceState.SKIPPED)
         else:
-            collect_mac(db)
+            collect_mac(db, test_sessions)
         reader = outcomes.IncrementalLogReader(complete_lines, json_fields, cursor_at,
                                               lambda ledger, machine, path, offset:
                                               save_cursor(ledger, machine, path, FileCursor(offset)))

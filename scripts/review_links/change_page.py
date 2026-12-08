@@ -924,7 +924,10 @@ def ready_question(path: Path, record: QuestionAttempt, saved: SavedQuestionDeli
 
 def send_question(recipient: staff.StaffId, message: str, message_id: str) -> tuple[ConsoleWordsOutcome, str]:
     """Pass the same message ID to the transport on every attempt."""
-    owner = page_frame.console_owner(staff.snapshot(), recipient)
+    members = staff.snapshot()
+    if members.by_id(recipient) is None:
+        return send_result.ConfirmedSendOutcome(send_result.OutcomeHeader("refused", "No staff record.", "")), "No staff record."
+    owner = page_frame.console_owner(members, recipient)
     if isinstance(owner, staff.LegacyOwner):
         return console_words_outcome(f"session:{owner.row.current_session}", SENDER, message, message_id, recipient)
     return owned_words_outcome(owner, SENDER, message, message_id)
@@ -2587,7 +2590,9 @@ def send_to_staff(identity: staff.StaffId, sender: str, message: str, *, key: st
     """Resolve the current conversation immediately before each send."""
     members = staff.snapshot()
     row = members.by_id(identity)
-    if row is not None and is_test_role(row.name):
+    if row is None:
+        raise RuntimeError(f"no staff record for {identity}")
+    if is_test_role(row.name):
         members = staff.authority_snapshot()
     owner = page_frame.console_owner(members, identity)
     if isinstance(owner, staff.LegacyOwner):

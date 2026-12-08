@@ -148,8 +148,55 @@ class CollectTests(CollectorFixture):
                              [("interactive", "recorded")])
             self.assertEqual(self.values(self.rows("SELECT at FROM producer_usage_starts"), "at"), [(start.isoformat(),)])
 
+    def record_codex_test_sessions(self, *native_ids: str) -> None:
+        rows: list[staff.StaffRow] = []
+        for native in native_ids:
+            member = staff.StaffId(str(uuid4()))
+            rows.append(staff.StaffRow(member, "producer", f"i1716-{member[:8]}-4-producer", staff.StaffRoot(),
+                                       current_session=staff.StaffId(native),
+                                       ownership=staff.RecordedOwnership(1, "codex", "natedev")))
+        _ = (self.root / "staff.json").write_text(staff.StaffSnapshot(tuple(rows)).encode())
+
+    def test_live_codex_collects_each_hard_link_and_keeps_the_main_cursor(self) -> None:
+        native = staff.StaffId(str(uuid4()))
+        row = staff.StaffRow(native, "producer", "live-producer", staff.StaffRoot(), current_session=native,
+                             ownership=staff.RecordedOwnership(1, "codex", "natedev"))
+        _ = (self.root / "staff.json").write_text(staff.StaffSnapshot((row,)).encode())
+        source = self.source_path("codex").with_name("rollout-live.jsonl")
+        offset, _ = self.write_codex_session(source, native)
+        alias = source.with_name("rollout-live-link.jsonl")
+        alias.hardlink_to(source)
+
+        _ = self.collect()
+
+        turns = self.rows("SELECT turn_key FROM turns WHERE agent_id = ? ORDER BY turn_key", (native,))
+        self.assertEqual(self.all_values(turns), [(f"{path.name}:{offset}",) for path in sorted((source, alias))])
+        contexts = self.rows("SELECT context FROM cursors WHERE path IN (?, ?)", (str(source), str(alias)))
+        self.assertEqual(len(contexts), 2)
+        for context in contexts:
+            self.assertNotIn("codex_opening_digest", cast(str, context[0]))
+        _ = self.collect()
+        self.assertEqual(self.all_values(self.rows("SELECT context FROM cursors WHERE path IN (?, ?)",
+                                                   (str(source), str(alias)))), self.all_values(contexts))
+
+    def test_live_claude_keeps_both_paths_to_the_same_file(self) -> None:
+        native, alias_id = (str(uuid4()) for _ in range(2))
+        source = self.claude_root / "project" / f"{native}.jsonl"
+        _ = source.write_bytes(self.claude_line(native, 2))
+        alias = source.with_name(f"{alias_id}.jsonl")
+        alias.hardlink_to(source)
+
+        _ = self.collect()
+
+        cursor_paths = self.rows("SELECT path FROM cursors WHERE path IN (?, ?) ORDER BY path", (str(source), str(alias)))
+        self.assertEqual(self.all_values(cursor_paths), [(str(path),) for path in sorted((source, alias))])
+        turns = self.rows("SELECT agent_id FROM turns WHERE agent_id IN (?, ?)", (native, alias_id))
+        self.assertEqual(len(turns), 1)
+
     def test_codex_hard_link_keeps_the_saved_turn_key_after_path_replacement(self) -> None:
         shutil.rmtree(self.codex_root)
+        replacement = str(uuid4())
+        self.record_codex_test_sessions(THREAD, replacement)
         source = self.codex_root / "2026/10/10/rollout-first.jsonl"
         offset, _ = self.write_codex_session(source)
         self.assert_source_additions(self.collect(), "codex", 1)
@@ -159,7 +206,6 @@ class CollectTests(CollectorFixture):
         self.assertEqual(self.values(self.turns("codex", THREAD), "turn_key"), [(f"{source.name}:{offset}",)])
         held_alias = alias.rename(alias.with_suffix(".held"))
         source.unlink()
-        replacement = str(uuid4())
         replacement_offset, _ = self.write_codex_session(source, replacement)
         self.assert_source_additions(self.collect(), "codex", 1)
         self.assertEqual(self.values(self.turns("codex", THREAD), "turn_key"), [(f"{source.name}:{offset}",)])
@@ -176,12 +222,13 @@ class CollectTests(CollectorFixture):
     def test_codex_inode_reuse_keeps_the_new_rollout_key_and_job_link(self) -> None:
         # Put the different thread IDs after the former digest limit.
         padding = b" " * 4096
+        native = str(uuid4())
+        self.record_codex_test_sessions(THREAD, native)
         source = self.source_path("codex").with_name("rollout-deleted.jsonl")
         _ = self.write_codex_session(source)
         _ = source.write_bytes(padding + source.read_bytes())
         _ = self.collect()
         source.unlink()
-        native = str(uuid4())
         replacement = source.with_name("rollout-new-job.jsonl")
         offset, _ = self.write_codex_session(replacement, native)
         _ = replacement.write_bytes(padding + replacement.read_bytes())

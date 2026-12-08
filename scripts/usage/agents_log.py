@@ -14,7 +14,7 @@ import os
 import re
 import sys
 from collections.abc import Iterable, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, BinaryIO, Literal, cast, get_args
@@ -60,8 +60,10 @@ AssignmentLens = ReviewLens | HistoricalSimplifyLens
 class Assignment:
     at: datetime
     role: Role
-    review_lens: AssignmentLens
+    lens: Lens | None
     approximate: bool
+    # The ledger uses the original representation for attribution signatures.
+    review_lens: AssignmentLens = field(repr=False)
 
     def __init__(self, at: datetime, role: Role, lens: Lens | AssignmentLens | None,
                  approximate: bool = False) -> None:
@@ -71,12 +73,9 @@ class Assignment:
             lens = ReviewLensUnrecorded() if role == "review" else LensNotApplicable()
         object.__setattr__(self, "at", at)
         object.__setattr__(self, "role", role)
+        object.__setattr__(self, "lens", lens.value if isinstance(lens, KnownReviewLens) else None)
         object.__setattr__(self, "review_lens", lens)
         object.__setattr__(self, "approximate", approximate)
-
-    @property
-    def lens(self) -> Lens | None:
-        return self.review_lens.value if isinstance(self.review_lens, KnownReviewLens) else None
 
 
 @dataclass(frozen=True)
@@ -315,12 +314,12 @@ def backfill(archive: Path, *live: Path) -> int:
         log = _read_assignments(output, path)
         exact_ids = {agent_id for agent_id, entries in log.assignments.items()
                      if any(not assignment.approximate for assignment in entries)}
-        known = {(agent_id, assignment.role, assignment.review_lens)
+        known = {(agent_id, assignment.role, assignment.lens)
                  for agent_id, entries in log.assignments.items() for assignment in entries}
         for agent_id, assignment in recovered:
             if agent_id in exact_ids:
                 continue
-            key = (agent_id, assignment.role, assignment.review_lens)
+            key = (agent_id, assignment.role, assignment.lens)
             if key not in known:
                 if not added:
                     _terminate_partial_line(output)

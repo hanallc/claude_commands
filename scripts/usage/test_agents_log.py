@@ -744,6 +744,19 @@ exec(compile(sys.stdin.read(), module.__file__, 'exec'), module.__dict__)
         review_rows = [row for row in self.records() if row["role"] == "review"]
         self.assertTrue(all("lens" not in row for row in review_rows))
 
+    def test_live_backfill_treats_historical_simplify_as_an_absent_lens(self) -> None:
+        archive, live = self.backfill_fixture()
+        _ = (archive / "archived-run/review_agent_adversary.log").unlink()
+        existing = {"id": ARCHIVED_THREAD, "role": "review", "at": AT.isoformat(),
+                    "lens": "simplify", "approximate": True}
+        self.log_path.parent.mkdir(parents=True, exist_ok=True)
+        _ = self.log_path.write_text(json.dumps(existing) + "\n")
+
+        result = self.cli("backfill", "--archive", str(archive), "--live", str(live))
+
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        self.assertEqual([row for row in self.records() if row["id"] == ARCHIVED_THREAD], [existing])
+
     def test_backfill_separates_a_truncated_tail_and_remains_idempotent(self) -> None:
         archive, live = self.backfill_fixture()
         agents_log.append("exact-thread", "impl", None, AT)

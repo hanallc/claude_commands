@@ -5,6 +5,7 @@ import argparse
 import calendar
 import difflib
 import hashlib
+import io
 import json
 import os
 import platform
@@ -14,7 +15,7 @@ import shlex
 import subprocess
 import sys
 from collections.abc import Callable, Generator
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stderr
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, time
 from enum import IntEnum, StrEnum
@@ -864,6 +865,9 @@ def _deliver_scheduled_notice(notice: review_submissions.ListAssignmentNotice, i
     message = _assignment_message(notice, identity)
     try:
         members = staff.snapshot()
+    except (OSError, subprocess.SubprocessError, UnicodeError, staff.StaffRefused):
+        members = staff.StaffSnapshot(())
+    try:
         owner = page_frame.console_owner(members, notice.recipient)
         if isinstance(owner, staff.LegacyOwner) or members.by_id(notice.recipient) is None:
             outcome, error = change_page.console_words_outcome(
@@ -1002,39 +1006,14 @@ def resend_reply(arguments: list[str]) -> int:
     return Outcome.FILED
 
 
-def filing_caller_name(session: str) -> str:
-    """Read the exported name or the label of the caller's pane."""
+def test_filing_caller(session: str) -> bool:
+    """Check the exported name or read the caller's local staff row."""
     name = os.environ.get("CLAUDE_SESSION_NAME", "")
     if name:
-        return name
-    pane = os.environ.get("HERDR_PANE_ID", "")
-    server = os.environ.get("HERDR_SESSION", "")
-    if not (session and pane and server):
-        return ""
-    from scripts.herdr import herdr, herdr_types
-
-    try:
-        for row in herdr.Herdr(server).listed("pane"):
-            if row.get("pane_id") != pane:
-                continue
-            label = row.get("label")
-            if not isinstance(label, str) or not label:
-                return ""
-            reported = herdr.checked_pane_session(row)
-            if isinstance(reported, herdr.ReportedAgentSession) and reported.session_id == session:
-                return label
-    except (OSError, ValueError, herdr_types.HerdrFailure):
-        return ""
-    return ""
-
-
-def test_filing_caller(session: str) -> bool:
-    """Check the known name or look up an unnamed Codex caller locally."""
-    name = filing_caller_name(session)
-    if name or not os.environ.get("CODEX_THREAD_ID"):
         return is_test_role(name)
     try:
-        row = staff.local_by_current_session(staff.native_id(session))
+        with redirect_stderr(io.StringIO()):
+            row = staff.local_by_current_session(staff.native_id(session))
     except (OSError, ValueError, staff.StaffRefused):
         return False
     return row is not None and is_test_role(row.name)

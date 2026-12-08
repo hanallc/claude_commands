@@ -14,7 +14,7 @@ from collections.abc import Callable, Generator
 from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass, replace
 from html.parser import HTMLParser
-from http.client import HTTPConnection
+from http.client import HTTPConnection, RemoteDisconnected
 from pathlib import Path
 from queue import Queue
 from typing import cast, override
@@ -210,6 +210,27 @@ def scratch_branches() -> Generator[ScratchBranches, None, None]:
 
 
 class BranchPageTests(unittest.TestCase):
+    def test_live_branch_deletion_propagates_a_finish_error(self) -> None:
+        with (scratch_branches() as fixture, patch.object(serve, "tailscale_ip", return_value="127.0.0.1")):
+            page = fixture.page()
+            path = f"/{page.folder.name}/{branch_page.PAGE_NAME}"
+            body = urlencode({"token": page.token, "branch": "TEST-merged"})
+            with started_review_server(("127.0.0.1", 0), page.folder.parent) as server:
+                thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+                thread.start()
+                self.addCleanup(thread.join, TEST_HANG_GUARD_SECS)
+                try:
+                    with (patch.object(branch_page, "finish_deletion", side_effect=OSError("Cannot finish.")) as finish,
+                          patch.object(server, "handle_error") as handle_error,
+                          closing(HTTPConnection("127.0.0.1", server.server_port, timeout=TEST_HANG_GUARD_SECS)) as connection):
+                        connection.request("POST", path, body, {"Content-Type": "application/x-www-form-urlencoded"})
+                        with self.assertRaises(RemoteDisconnected):
+                            _ = connection.getresponse()
+                    finish.assert_called_once()
+                    handle_error.assert_called_once()
+                finally:
+                    server.shutdown()
+
     def test_branch_result_write_failure_keeps_the_selection_for_delivery_retry(self) -> None:
         with (scratch_branches() as fixture, patch.object(serve, "tailscale_ip", return_value="127.0.0.1")):
             publisher = fixture_member("producer", name=f"i1716-{uuid4().hex[:8]}-4-branches")
@@ -234,7 +255,8 @@ class BranchPageTests(unittest.TestCase):
             with (patch.object(atomic_file, "write_text_atomic", side_effect=write),
                   patch.object(change_page, "send_to_staff", side_effect=outcomes) as send,
                   patch.object(branch_page, "delete_selected", wraps=branch_page.delete_selected) as delete,
-                  started_review_server(("127.0.0.1", 0), page.folder.parent) as server):
+                  started_review_server(("127.0.0.1", 0), page.folder.parent) as server,
+                  patch.object(server, "handle_error") as handle_error):
                 thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
                 thread.start()
                 self.addCleanup(thread.join, TEST_HANG_GUARD_SECS)
@@ -242,8 +264,9 @@ class BranchPageTests(unittest.TestCase):
                     with closing(HTTPConnection("127.0.0.1", server.server_port, timeout=TEST_HANG_GUARD_SECS)) as connection:
                         connection.request("POST", path, urlencode(fields),
                                            {"Content-Type": "application/x-www-form-urlencoded"})
-                        reply = connection.getresponse()
-                        self.assertEqual(reply.status, 503, reply.read())
+                        with self.assertRaises(RemoteDisconnected):
+                            _ = connection.getresponse()
+                        handle_error.assert_called_once()
                         self.assertIn(branch, [row.name for row in branch_page.page_at(page.folder.parent, path).rows])
                         self.assertNotIn(branch, fixture.remote_names())
                         send.assert_not_called()

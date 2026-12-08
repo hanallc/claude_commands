@@ -2554,9 +2554,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             if length <= 0:
                 raise ValueError("empty branch selection")
             body = self.rfile.read(length).decode("utf-8")
-            result = branch_page.resume_saved_deletion(server.root, self.path, body)
-            if isinstance(result, branch_page.NoBranchResult):
-                result = branch_page.finish_deletion(branch_page.submit(page, body))
+            saved = branch_page.resume_saved_deletion(server.root, self.path, body)
+            deletion = branch_page.submit(page, body) if isinstance(saved, branch_page.NoBranchResult) else saved
         except ValueError as error:
             self.branch_response(page, status=400, failure=str(error))
             return
@@ -2564,6 +2563,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             print(f"review-links branch delete: {error}", file=sys.stderr)
             self.branch_response(page, status=503, failure="The branch request could not be read.")
             return
+        result = branch_page.finish_deletion(deletion) if isinstance(deletion, branch_page.BranchDeletion) else deletion
         deleted, notice = set(result.deleted), result.send()
         pending = branch_page.retry_delivery_form(urlsplit(self.path).path, body) if notice.pending else ""
         try:
