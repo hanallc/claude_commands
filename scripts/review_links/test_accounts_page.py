@@ -1985,7 +1985,7 @@ fetch('/results',{method:'POST',body:JSON.stringify(failures)});
                 + accounts_page.board(reading) + markup + probe + '</body></html>').encode()
         self.assertEqual(firefox_probe_results(page), [[]])
 
-    def test_fable_left_and_codex_reset_count_use_stored_values_and_sort_numerically(self) -> None:
+    def test_fable_left_and_both_reset_counts_use_stored_values_and_sort_numerically(self) -> None:
         make_row = cast(Callable[..., accounts.StatusRow], getattr(accounts, "_status_row"))
         reset_count = cast(Callable[[str], int | accounts.StatusUnavailable], getattr(accounts, "_codex_limit_reset_count"))
         folder = self.review_root.parent
@@ -1994,17 +1994,20 @@ fetch('/results',{method:'POST',body:JSON.stringify(failures)});
         weekly = usage_store.StoredWindow(left=60, at=AT.isoformat(), resets=(AT + timedelta(days=4)).isoformat())
         fable = usage_store.StoredWindow(left=9, at=AT.isoformat(), resets=(AT + timedelta(days=2)).isoformat())
         rows = [
-            make_row(claude, usage_store.StoredUsage(weekly=weekly, weekly_fable=fable, fable_reset_count=3), AT, ()),
+            make_row(claude, usage_store.StoredUsage(weekly=weekly, weekly_fable=fable,
+                                                    weekly_reset_count=2, fable_reset_count=12), AT, ()),
             make_row(replace(claude, label="claude2"),
-                     usage_store.StoredUsage(weekly=weekly, weekly_fable={**fable, "left": 100}), AT, ()),
+                     usage_store.StoredUsage(weekly=weekly, weekly_fable={**fable, "left": 100},
+                                             fable_reset_count=3), AT, ()),
             make_row(replace(claude, label="claude3"),
-                     usage_store.StoredUsage(weekly=weekly, weekly_fable={**fable, "resets": AT.isoformat()}), AT, ()),
+                     usage_store.StoredUsage(weekly=weekly, weekly_fable={**fable, "resets": AT.isoformat()},
+                                             fable_reset_count=0), AT, ()),
         ]
         with patch.object(note_file, "notes_dir", return_value=folder):
             for label, value in (("codex1", "12"), ("codex2", "0"), ("codex3", "-1")):
                 _ = (folder / note_file.note_name(label)).write_text(f"---\nlimit_reset_count: {value}\n---\n")
                 rows.append(replace(status_row(label), tool="codex", fable_left_percent=25,
-                                    limit_reset_count=reset_count(label)))
+                                    limit_reset_count=reset_count(label), fable_reset_count=7))
 
         markup = accounts_page.board(accounts.StatusReading(tuple(rows), (), (), timezone.utc, AT))
         table = markup.split('aria-label="Accounts"', 1)[1].split("</table>", 1)[0]
@@ -2012,13 +2015,34 @@ fetch('/results',{method:'POST',body:JSON.stringify(failures)});
         cells = [cast(list[str], re.findall(r'<td[^>]*>(.*?)</td>', line, re.S)) for line in lines]
         self.assertEqual([row[4] for row in cells[2:]], [accounts_page.DASH, "", "", ""])
         self.assertEqual([re.sub("<[^>]+>", "", row[4]) for row in cells[:2]], ["9%", "100%"])
-        self.assertEqual([re.sub("<[^>]+>", "", row[11]) for row in cells], ["3", "—", "—", "12", "0", "—"])
+        self.assertEqual([re.sub("<[^>]+>", "", row[11]) for row in cells], ["2", "—", "—", "12", "0", "—"])
         self.assertEqual(cells[1][11], accounts_page.DASH)
+        self.assertEqual([re.sub("<[^>]+>", "", row[12]) for row in cells], ["12", "3", "0", "—", "—", "—"])
         orders = rendered_sort_orders(markup, "accounts")
         self.assertEqual(orders["Fable left"], [0, 1, 2, 3, 4, 5])
         self.assertEqual(orders["Fable left-reverse"], [1, 0, 2, 3, 4, 5])
         self.assertEqual(orders["reset count"], [4, 0, 3, 1, 2, 5])
         self.assertEqual(orders["reset count-reverse"], [3, 0, 4, 1, 2, 5])
+        self.assertEqual(orders["Fable resets"], [2, 1, 0, 3, 4, 5])
+        self.assertEqual(orders["Fable resets-reverse"], [0, 1, 2, 3, 4, 5])
+
+    def test_invalid_stored_reset_counts_show_a_dash_only_in_their_column(self) -> None:
+        make_row = cast(Callable[..., accounts.StatusRow], getattr(accounts, "_status_row"))
+        folder = self.review_root.parent
+        claude = accounts.AccountStatus("~/.claude1", folder / ".claude1", True, True, True,
+                                        "claude1", "claude1@example.invalid", "", (), (), accounts.McpServerDifferences())
+        file = usage_store.store_file()
+        file.parent.mkdir(parents=True, exist_ok=True)
+        for weekly, fable, expected in ((-1, 3, [accounts_page.DASH, "3"]), (2, -1, ["2", accounts_page.DASH])):
+            with self.subTest(weekly=weekly, fable=fable):
+                _ = file.write_text(json.dumps({
+                    claude.login: {"weekly_reset_count": weekly, "fable_reset_count": fable},
+                }), encoding="utf-8")
+                row = make_row(claude, usage_store.load()[claude.login], AT, ())
+                markup = accounts_page.board(accounts.StatusReading((row,), (), (), timezone.utc, AT))
+                line = markup.split('data-account-row="claude1"', 1)[1].split("</tr>", 1)[0]
+                cells = cast(list[str], re.findall(r'<td[^>]*>(.*?)</td>', line, re.S))
+                self.assertEqual(cells[11:13], expected)
 
     def test_weekly_reset_orange_weight(self) -> None:
         for position, expected in ((0, 0), (0.125, 0.25), (0.25, 0.5), (0.5, 2 / 3), (1, 1)):
@@ -2443,7 +2467,7 @@ fetch('/results',{method:'POST',body:JSON.stringify(failures)});
                 markup = accounts_page.board(accounts.StatusReading((row,), (), (), zone, now))
                 line = markup.split('data-account-row="claude1"', 1)[1].split("</tr>", 1)[0]
                 cells = cast(list[str], re.findall(r'<td[^>]*>.*?</td>', line, re.S))
-                self.assertEqual(cells[12], f'<td class="right" title="Read Sun 11-15 10:00 EST">{case.cell}</td>')
+                self.assertEqual(cells[13], f'<td class="right" title="Read Sun 11-15 10:00 EST">{case.cell}</td>')
                 self.assertIn("The weekly quota is used up.", cells[6])
                 later = AT + stale_after + timedelta(seconds=1)
                 stale = make_row(status, recorded, later, ())
@@ -2451,7 +2475,7 @@ fetch('/results',{method:'POST',body:JSON.stringify(failures)});
                 markup = accounts_page.board(accounts.StatusReading((stale,), (), (), zone, later))
                 line = markup.split('data-account-row="claude1"', 1)[1].split("</tr>", 1)[0]
                 cells = cast(list[str], re.findall(r'<td[^>]*>.*?</td>', line, re.S))
-                self.assertEqual(cells[12], '<td class="right">—</td>')
+                self.assertEqual(cells[13], '<td class="right">—</td>')
 
     def test_the_credit_switch_shows_pending_success_and_failure(self) -> None:
         reading = sort_reading()
@@ -2514,7 +2538,7 @@ window.fetch=(url,options)=>{
         self.assertIn('data-color-text="role.unit-director">units</span>', first[7])
         self.assertIn(">producers</span>", added[7])
         self.assertIn('data-move-account="claude1" data-move-group="producers"', added[9])
-        self.assertEqual(added[:7] + added[10:], [""] * 11)
+        self.assertEqual(added[:7] + added[10:], [""] * 12)
         self.assertIn(">codex1</span>", spare[1])
         self.assertEqual(spare[7:9], ["", ""])
         self.assertNotIn("spare", markup)
@@ -3096,11 +3120,11 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
         markup = accounts_page.board(sort_reading())
         self.assertEqual(re.findall(r'data-account-sort="([^"]+)"', markup),
                          ["account", "left", "Fable left", "used / hour", "empty at", "role", "next",
-                          "resets", "reset count", "credits", "enabled"])
+                          "resets", "reset count", "Fable resets", "credits", "enabled"])
         self.assertEqual(re.findall(r'data-role-sort="([^"]+)"', markup),
                          ["role", "account", "next", "busy", "idle", "total"])
-        self.assertEqual(len(re.findall(r'<th [^>]*tabindex="0"', markup)), 17)
-        self.assertEqual(markup.count('class="sort-arrow"'), 17)
+        self.assertEqual(len(re.findall(r'<th [^>]*tabindex="0"', markup)), 18)
+        self.assertEqual(markup.count('class="sort-arrow"'), 18)
         self.assertIn('<th class="left">busy, last 24 h</th>', markup)
         self.assertIn('data-account-sort="account" tabindex="0" aria-sort="ascending"', markup)
         self.assertIn('data-role-sort="role" tabindex="0" aria-sort="ascending"', markup)
@@ -4301,7 +4325,8 @@ window.fetch=async()=>({ok:true,text:async()=>FRESH_PAGE});
   check(JSON.stringify(details(showrunners))===JSON.stringify(shown) &&
    JSON.stringify(details(units))===JSON.stringify(empty),'the account data moves to the first row of the group');
   const markup=new Map(original.map(row=>[row,next(row)?.innerHTML]));
-  for(const column of ['account','role','next','left','Fable left','used / hour','empty at','resets','reset count','credits','enabled']){
+  for(const column of ['account','role','next','left','Fable left','used / hour','empty at','resets','reset count',
+    'Fable resets','credits','enabled']){
    const header=table().querySelector('[data-account-sort="'+column+'"]');
    for(let direction=0;direction<2;direction++){
     header.click();
@@ -5894,7 +5919,7 @@ window.fetch=async()=>{calls++;return {ok:true,text:async()=>FRESH_PAGE};};
   const heads=headings('Accounts'), roleHeads=headings('Roles');
   check(cell===row.cells[2] && row.cells[1].contains(label()) && heads[1]==='account' && heads[2]==='' && heads[3]==='left',
    'the swatch column without a heading sits between account and left');
-  check(heads.slice(4,12).join(',')==='Fable left,used / hour,empty at,role,,next,weekly reset,resets',
+  check(heads.slice(4,13).join(',')==='Fable left,used / hour,empty at,role,,next,weekly reset,resets,Fable resets',
    'Accounts keeps the quota, role, and reset columns in order');
   check(roleHeads.map(head=>head.trim()).join(',')==='role,,max context,busy, last 24 h,account,next,busy,idle,total',
    'Roles shows the role, max context, its busy line, account, next and counts');

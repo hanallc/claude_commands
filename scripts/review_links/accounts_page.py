@@ -511,7 +511,7 @@ ACCOUNT_COLUMNS = tuple(
     for heading, align in (
         ("", "left"), ("account", "left"), ("", "left"), ("left", "right"), ("Fable left", "right"),
         ("used / hour", "right"), ("empty at", "right"), ("role", "left"), ("", "left"), ("next", "left"),
-        ("weekly reset", "right"), ("resets", "right"), ("credits", "right"), ("enabled", "left"),
+        ("weekly reset", "right"), ("resets", "right"), ("Fable resets", "right"), ("credits", "right"), ("enabled", "left"),
     )
 )
 ROLE_COUNT_COLUMNS = ("busy", "idle", "total")
@@ -592,7 +592,7 @@ BUSY_LINE_LABEL_HOURS = 3
 # The statusline.conf key of the codex pair row tint, and the strength of that tint over the card.
 PAIR_TINT_KEY = "background.codex-pair"
 PAIR_TINT_PERCENT = 12
-ACCOUNT_DETAIL_COLUMNS = "1,0,2,3,4,5,6,10,11,12,13"
+ACCOUNT_DETAIL_COLUMNS = "1,0,2,3,4,5,6,10,11,12,13,14"
 DASH = '<span class="next-muted">—</span>'
 
 
@@ -931,6 +931,8 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
                           if dim else f'<span class="{fable_tone}">') + f'{fable_left}</span>'
         reset_count = row.limit_reset_count if isinstance(row.limit_reset_count, int) else None
         reset_count_text = DASH if reset_count is None else str(reset_count)
+        fable_count = row.fable_reset_count if row.tool == "claude" and isinstance(row.fable_reset_count, int) else None
+        fable_count_text = DASH if fable_count is None else str(fable_count)
         current, reset = accounts.weekly_rate_reading(row)
         empty_title = ""
         if (row.tool == "codex" and row.use_credits and row.weekly_left_percent == 0
@@ -992,6 +994,7 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
             "Fable left": shown_fable, "used / hour": rate,
             "empty at": empty.at.timestamp() if isinstance(empty, run_out.RunOutAt) else None,
             "resets": reset.timestamp() if isinstance(reset, datetime) else None, "reset count": reset_count,
+            "Fable resets": fable_count,
             "credits": float("inf") if credit_sort == "unlimited" else
             credit_sort if isinstance(credit_sort, (int, float)) else None,
             "enabled": 1 if credit_use else None,
@@ -1018,9 +1021,8 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
                    else _spans(cells["enabled"]))
         reset_span_attributes = reset_attributes.get(label, ' class="weekly-reset-unknown"')
         reset_text = f'<span{reset_span_attributes}>{_spans(cells["resets"])}</span>'
-        account_end = (_cell(reset_text, "right")
-                       + _cell(reset_count_text, "right") + _cell(credits, "right", title=credit_title)
-                       + _cell(enabled))
+        account_end = (_cell(reset_text, "right") + _cell(reset_count_text, "right") + _cell(fable_count_text, "right")
+                       + _cell(credits, "right", title=credit_title) + _cell(enabled))
         for index, line in enumerate(_shown_lines(lines)):
             spans = line["cells"]["roles"]
             visible_role = [span for span in spans if span["text"] != " ✓"] if spans[0]["text"] != "spare" else []
@@ -1032,7 +1034,7 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
                            + _cell("") + _cell("", "right") * 4)
                         + _cell(_spans(visible_role)) + _cell(_swatch(visible_role))
                         + _cell(_tip_target(f"pair-auto-{label}", "next-muted", "", "auto", pair_text) if paired else _next_cell(line, move, labels, reading.zone), "left next-cell")
-                        + (account_end if index == 0 else _cell("", "right") * 3 + _cell("")) + "</tr>")
+                        + (account_end if index == 0 else _cell("", "right") * 4 + _cell("")) + "</tr>")
             values.append({**account_values, "role": role.casefold() or None, "next": _next_sort_value(move)})
             labels_in_row_order.append(label)
     steps = "".join(f"<li>{html.escape(note.removeprefix('* '))}</li>" for note in reading.hand_steps)
@@ -2353,12 +2355,15 @@ th.right .sort-arrow{left:auto;right:calc(100% + var(--sort-arrow-gap))}
 th[aria-sort=ascending] .sort-arrow,th[aria-sort=descending] .sort-arrow{visibility:visible}
 @media(min-width:1124px){
  .card[data-sort-table=accounts]{width:max-content;max-width:calc(100% + (100vw - 1124px) / 2)}
- .accounts-table{--column-gap:clamp(.625rem,2vw - .875rem,.85rem)}
+ .accounts-table{--column-gap:clamp(.4375rem,3.6vw - 2.25rem,.85rem)}
  /* Let the role and credits cells wrap at desktop widths. */
  .accounts-table td:is(:nth-child(8),:nth-last-child(2)){white-space:normal}
  .accounts-table .sort-arrow{--sort-arrow-gap:1px;width:auto;font-size:.75rem}
  .accounts-table th:last-child .sort-label{display:inline-flex;align-items:center;gap:.25em}
  .accounts-table th:last-child .sort-arrow{position:static;transform:none}
+}
+@media(1124px <= width < 1280px){
+ .accounts-table th[data-account-sort="Fable resets"]{white-space:normal}
 }
 .left{text-align:left}.right{text-align:right}
 tbody tr td{border-top:1px solid var(--line)}

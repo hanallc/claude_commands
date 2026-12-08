@@ -6063,6 +6063,7 @@ class StatusRow:
     named_sessions_by_role: dict[str, tuple[NamedSession, ...]] = field(default_factory=dict)
     fable_left_percent: float | StatusUnavailable = field(default_factory=StatusUnavailable)
     limit_reset_count: int | StatusUnavailable = field(default_factory=StatusUnavailable)
+    fable_reset_count: int | StatusUnavailable = field(default_factory=StatusUnavailable, kw_only=True)
     codex_work_readiness: agent_accounts.CodexWorkReadiness = field(
         default_factory=lambda: agent_accounts.CodexWorkUnknown("no stored Codex reading"))
     has_running_claude_session: bool = False
@@ -6493,6 +6494,7 @@ def _status_row(
     read_at: datetime | StatusUnavailable = StatusUnavailable()
     fable_left: float | StatusUnavailable = StatusUnavailable()
     limit_reset_count: int | StatusUnavailable = StatusUnavailable()
+    fable_reset_count: int | StatusUnavailable = StatusUnavailable()
     fable_time: FableObservationTime | StatusUnavailable = StatusUnavailable()
     codex_readiness: agent_accounts.CodexWorkReadiness = agent_accounts.CodexWorkUnknown("no stored Codex reading")
     codex_weekly_freshness = CodexWeeklyFreshness.NO_FRESH_WINDOW
@@ -6523,7 +6525,8 @@ def _status_row(
                 codex_weekly_freshness = codex_usage.weekly_freshness
             else:
                 claude_reading = _claude_credit_reading(held, now, account_config=account_config)
-                limit_reset_count = held.get("fable_reset_count", StatusUnavailable())
+                limit_reset_count = held.get("weekly_reset_count", StatusUnavailable())
+                fable_reset_count = held.get("fable_reset_count", StatusUnavailable())
                 if (fable := held.get("weekly_fable")) is not None and 0 <= fable["left"] <= 100 and _is_current(fable, now):
                     fable_left = fable["left"]
                     if (at := _stored_time(fable["at"])) is not None:
@@ -6536,7 +6539,8 @@ def _status_row(
         _stored_time((usage or {}).get("attempted_at", "")) or StatusUnavailable(),
         login_ends_at=agent_accounts.login_end_from_iso((usage or {}).get("login_ends_at"))
         if login and tool == "claude" else agent_accounts.LoginEndUnknown(),
-        fable_left_percent=fable_left, limit_reset_count=limit_reset_count, codex_work_readiness=codex_readiness,
+        fable_left_percent=fable_left, limit_reset_count=limit_reset_count, fable_reset_count=fable_reset_count,
+        codex_work_readiness=codex_readiness,
         codex_weekly_freshness=codex_weekly_freshness, stored_weekly_reset=stored_weekly_reset,
         credit_read_at=credits.observed_at, claude_credit_use=claude_credit_use,
         claude_credits=claude_reading.usage if isinstance(claude_reading, ObservedClaudeCreditUsage) else claude_reading,
