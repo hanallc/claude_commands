@@ -324,6 +324,43 @@ class WeeklyZeroHardStopTests(support.CodexZeroEpisodeFixture):
 
                 stop.assert_not_called()
 
+    def test_weekly_zero_recovery_reads_usage_after_the_state_lock(self) -> None:
+        _ = self.note(1, "off")
+        home = self.root / ".codex1"
+        owner = agent_accounts.codex_account(home)
+        assert isinstance(owner, agent_accounts.KnownCodexAccount)
+        clock = self.now + timedelta(seconds=1)
+        exhausted = self.readings(self.now).checked_homes[0].report
+        recovered = self.readings(clock, left=50).checked_homes[0].report
+        usage_store.save([exhausted], self.now)
+        lifetime = ProcessLifetime(34001, "fixture-start")
+        member = codex_hard_stop.AccountProcess(lifetime, "/opt/codex", ("codex",))
+        state_file = quota_alert.state_file
+        stop_account = quota_alert._stop_codex_account  # pyright: ignore[reportPrivateUsage]
+        signals: list[ProcessLifetime] = []
+
+        @contextmanager
+        def lock_state(*, stop_on_mode_entry: bool = True) -> Generator[quota_alert.State]:
+            with state_file(stop_on_mode_entry=stop_on_mode_entry) as state:
+                usage_store.save([recovered], clock)
+                yield state
+
+        def stop_live(_home: Path, *, before_signal: codex_hard_stop.AccountCleanupStep,
+                      after_signals: codex_hard_stop.AccountSignalStep, recovery: tuple[ProcessLifetime, ...],
+                      ) -> codex_hard_stop.HardStopReport:
+            self.assertEqual(recovery, (lifetime,))
+            before_signal((codex_hard_stop.CodexTreeProcess(member, lifetime),))
+            signals.append(lifetime)
+            after_signals((lifetime,))
+            return codex_hard_stop.HardStopReport((lifetime.pid,), ())
+
+        with (mock.patch.object(quota_alert, "state_file", side_effect=lock_state),
+              mock.patch.object(codex_hard_stop, "stop_live", side_effect=stop_live)):
+            report = stop_account(owner, lambda: clock, recovery=(lifetime,))
+
+        self.assertEqual(signals, [])
+        self.assertIsNone(report)
+
     def test_weekly_zero_kills_all_accounts_before_owner_lookup_with_the_state_unlocked(self) -> None:
         first, second = self.root / ".codex1", self.root / ".codex"
         for number in (1, 2):

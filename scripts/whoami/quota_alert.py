@@ -2392,13 +2392,6 @@ def _weekly_zero_stop_due(state: State, owner: agent_accounts.KnownCodexAccount,
                           credit_accounts: frozenset[str]) -> bool:
     now = clock()
     reading = refusals.stored_reading("codex", owner.login, now)
-    return _weekly_zero_stop_due_from_reading(state, owner, clock, credit_accounts, reading, now)
-
-
-def _weekly_zero_stop_due_from_reading(state: State, owner: agent_accounts.KnownCodexAccount,
-                                       clock: Callable[[], datetime], credit_accounts: frozenset[str],
-                                       reading: refusals.FreshReading | refusals.StaleReading | refusals.NoReading,
-                                       now: datetime) -> bool:
     tracked = state.setdefault("weekly_zero_stop_accounts", {})
     home = str(owner.home)
     if owner.label in credit_accounts:
@@ -2824,12 +2817,9 @@ def _stop_codex_account(owner: agent_accounts.KnownCodexAccount, clock: Callable
                 print(f"quota-alert: cannot capture workers for {owner.label}: {error}", flush=True)
                 targets = []
             if recovery:
-                verified_owner = agent_accounts.codex_account(owner.home)
-                credit_accounts = agent_accounts.codex_credit_accounts()
-                reading = refusals.stored_reading("codex", owner.login, clock())
                 state = locks.enter_context(state_file(stop_on_mode_entry=False))
-                if verified_owner != owner or not _weekly_zero_stop_due_from_reading(
-                        state, owner, clock, credit_accounts, reading, clock()):
+                if (agent_accounts.codex_account(owner.home) != owner or not _weekly_zero_stop_due(
+                        state, owner, clock, agent_accounts.codex_credit_accounts())):
                     raise AccountStopDeferred
                 if locks.enter_context(accounts.hold_workers_move_for_stop()) is not file_lock.LockResult.ACQUIRED:
                     raise AccountStopDeferred

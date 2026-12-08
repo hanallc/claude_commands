@@ -355,6 +355,7 @@ The ancestry check follows the parent of a wrapper with an empty command line.
 It continues past an ancestor whose executable it cannot read due to permissions.
 The quota pass scans the process table once.
 It pins each match by pidfd and verifies its account home, lifetime, and Codex tree.
+It reads the native session identity once per leader for the ownership check.
 It skips Claude processes and processes from other users.
 It checks all pinned matches before it sends SIGKILL to each verified process.
 It reports unreadable processes (with the first PID) when account evidence matches or a Codex executable has an unreadable home.

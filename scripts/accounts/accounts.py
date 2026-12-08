@@ -8612,9 +8612,9 @@ def _session_config_dir(pid: int) -> account.ConfiguredClaudeFolder | account.No
     return account.ConfiguredClaudeFolder(Path(directory)) if directory else account.NoAccountSetting()
 
 
-def _local_session_counts(*, include_models: bool = False, legacy: bool = False) -> LocalRoleSessions:
+def _local_session_counts(*, include_models: bool = False) -> LocalRoleSessions:
     with role_map.stored_role_map():
-        return _read_local_role_sessions(group_accounts(), include_models=include_models, legacy=legacy)
+        return _read_local_role_sessions(group_accounts(), include_models=include_models)
 
 
 def _moving_role_suffix(role: str, label: str, groups: GroupAccounts) -> str:
@@ -8627,8 +8627,7 @@ def _moving_role_suffix(role: str, label: str, groups: GroupAccounts) -> str:
 
 @settings_report_scope()
 def _read_local_role_sessions(groups: GroupAccounts, *, include_workers: bool = True,
-                              include_models: bool = False, include_session_starts: bool = False,
-                              legacy: bool = False) -> LocalRoleSessions:
+                              include_models: bool = False, include_session_starts: bool = False) -> LocalRoleSessions:
     """Read local membership, processes, and activity for counts and moves."""
     from scripts.herdr import herdr
 
@@ -8636,12 +8635,11 @@ def _read_local_role_sessions(groups: GroupAccounts, *, include_workers: bool = 
     with herdr.observation_snapshot():
         return _observed_role_sessions(groups, include_workers=include_workers, include_models=include_models,
                                        include_session_starts=include_session_starts,
-                                       model_reader=SessionModelReader(), legacy=legacy)
+                                       model_reader=SessionModelReader())
 
 
 def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, include_models: bool,
-                            model_reader: SessionModelReader, include_session_starts: bool = False,
-                            legacy: bool = False) -> LocalRoleSessions:
+                            model_reader: SessionModelReader, include_session_starts: bool = False) -> LocalRoleSessions:
     from scripts.message import sessions
     from scripts.herdr import pane_launch
     from scripts.production import development_roles, session_staff, staff
@@ -8680,8 +8678,8 @@ def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, inc
         return host == machine or staff.worktree_host(host) == staff.worktree_host(machine)
 
     def local_member(member: staff.StaffRow) -> bool:
-        if (isinstance(member.ownership, staff.RecordedOwnership) and (development_roles.is_test_role(member.name) and (
-                member.kind in ("unit", "showrunner") or member.kind == "producer" and not legacy))):
+        if (isinstance(member.ownership, staff.RecordedOwnership) and development_roles.is_test_role(member.name)
+                and member.kind in ("unit", "showrunner", "producer")):
             return local_host(member.ownership.host)
         owner = (membership.parent_of(member) or member) if member.kind == "worker" else member
         if isinstance(owner.doc, staff.LiveDoc):
@@ -8717,7 +8715,7 @@ def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, inc
     test_directors = {member.id for member in directors if development_roles.is_test_role(member.name)}
     producers = {member.id: member for member in staff.active(membership, "producer") if local_member(member)}
     test_producers = {member.id for member in staff.active(membership, "producer")
-                      if not legacy and development_roles.is_test_role(member.name)}
+                      if development_roles.is_test_role(member.name)}
 
     @cache
     def legacy_producer_family() -> str:
@@ -9080,47 +9078,17 @@ def _session_counts_machine() -> str:
     return "mac" if remote.other_machine() == "natedev" else "natedev"
 
 
-def _session_counts_rollout() -> Path:
-    return _accounts_state_dir() / "session_counts_decoders.json"
-
-
-def _verify_decoder_revision(revision: str) -> str:
-    if not re.fullmatch(r"[0-9a-f]{40}", revision):
-        raise ValueError("invalid session counts decoder revision")
-    return revision
-
-
-def _session_counts_decoder_revision() -> str:
-    return _verify_decoder_revision(models_registry.deployed_reader_revision())
-
-
-def _peer_counts_decoder_revision(peer: str) -> str:
-    return _verify_decoder_revision(role_map.ssh_role_map(
-        ("session-counts-read", "--decoder-revision"), machine=peer).strip())
-
-
-def _extended_session_counts() -> bool:
-    try:
-        saved = _model_fields(cast(object, json.loads(_session_counts_rollout().read_text(encoding="utf-8"))))
-        local, peer = _session_counts_machine(), remote.other_machine()
-        return (set(saved) == {local, peer} and saved[local] == _session_counts_decoder_revision()
-                and saved[peer] == _peer_counts_decoder_revision(peer))
-    except (OSError, ValueError, subprocess.SubprocessError):
-        return False
-
-
 def _session_counts_document(counts: dict[tuple[Path, str], dict[str, session_state.SessionState]], *,
                              claude_registry_unreadable: bool = False,
                              models: Mapping[tuple[Path, str], ObservedSessionModel] | None = None,
-                             names: Mapping[tuple[Path, str], str] | None = None,
-                             extended: bool = False) -> MachineSessionCounts:
+                             names: Mapping[tuple[Path, str], str] | None = None) -> MachineSessionCounts:
     """Publish the four session states for each account and role."""
     mapped: dict[tuple[str, str], dict[str, tuple[session_state.SessionState, SessionModel, str]]] = {}
     unknown = SessionModelUnknown()
     models = models or {}
     names = names or {}
     for (directory, role), members in counts.items():
-        if not extended and role in DOCUMENT_ROLES:
+        if role in DOCUMENT_ROLES:
             continue
         label = directory.name.removeprefix(".")
         if re.fullmatch(r"codex(?:[1-9][0-9]*)?", label):
@@ -9525,9 +9493,7 @@ def _parser() -> argparse.ArgumentParser:
             _ = control.add_argument("selection_id")
         if action in ("group-move-register", "group-move-close", "group-move-report"):
             _ = control.add_argument("change")
-    counts_read = commands.add_parser("session-counts-read")
-    _ = counts_read.add_argument("--decoder-revision", action="store_true")
-    _ = commands.add_parser("session-counts-verify-decoders")
+    _ = commands.add_parser("session-counts-read")
     claude_stop = commands.add_parser("claude-stop-local")
     _ = claude_stop.add_argument("claude_stop_request")
     codex_stop = commands.add_parser("codex-stop-local")
@@ -10007,19 +9973,10 @@ def main(argv: list[str], *, account_config: conf.ConfigRead | ReadCurrentAccoun
                 raise AccountsError(f"accounts: Mac Codex stop: {error}") from error
             return 0
         if options.action == "session-counts-read":
-            if options.decoder_revision:
-                print(_session_counts_decoder_revision())
-                return 0
             observed = _local_session_counts(include_models=True)
-            extended = any(role in DOCUMENT_ROLES for _, role in observed.counts) and _extended_session_counts()
             print(json.dumps(_session_counts_document(observed.counts, models=observed.models,
                 names=observed.model_session_names,
-                claude_registry_unreadable=observed.claude_registry_unreadable, extended=extended)))
-            return 0
-        if options.action == "session-counts-verify-decoders":
-            local, peer = _session_counts_machine(), remote.other_machine()
-            revisions = {local: _session_counts_decoder_revision(), peer: _peer_counts_decoder_revision(peer)}
-            atomic_file.write_text_atomic(_session_counts_rollout(), json.dumps(revisions))
+                claude_registry_unreadable=observed.claude_registry_unreadable)))
             return 0
         if options.action == "session-counts-fetch":
             try:

@@ -580,9 +580,11 @@ class StatusBoardTests(unittest.TestCase):
         with (patch.object(remote, "other_machine", return_value="mac"),
               patch.object(accounts, "_session_counts_cache", return_value=cache),
               patch.object(accounts, "_start_session_counts_fetch", return_value=True)):
-            other = publish({(folder, "reviewer"): {"peer": "idle"},
-                             (root / ".claude2", "spare"): {"other": "idle"}},
-                            models={(folder, "peer"): peer}, names={(folder, "peer"): "peer reviewer"}, extended=True)
+            other = publish({(root / ".claude2", "spare"): {"other": "idle"}})
+            other["accounts"]["claude1"] = {"reviewer": accounts.RoleSessionCountsDocument(
+                busy=0, idle=1, paused=0, exited=0, total=1)}
+            other["models"] = {"claude1": {"reviewer": [accounts.SessionModelCountDocument(
+                model=peer.model, effort=peer.effort, count=1, names=["peer reviewer"])]}}
             for age in (None, 0, 11, -1):
                 with self.subTest(age=age):
                     if age is None:

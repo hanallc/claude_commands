@@ -2619,113 +2619,70 @@ class AccountsTests(unittest.TestCase):
         self.assertEqual(decode_session_counts(encoded, "mac"), _older_decode_session_counts(encoded, "mac"))
         self.assertEqual(decode_session_counts(encoded, "mac")["accounts"], {"codex1": codex})
 
-    def test_session_counts_during_both_decoder_upgrade_orders(self) -> None:
-        hosts = ("natedev", "mac")
+    def test_session_counts_publish_the_legacy_format_with_job_counts_present(self) -> None:
         home = self.home / ".claude1"
         model = accounts.ObservedSessionModel("claude-opus-5-5", "high")
-        model_roles = ("designer", "reviewer")
-        for first, second in (hosts, hosts[::-1]):
-            with self.subTest(first=first):
-                revisions = {first: "a" * 40, second: "b" * 40}
-                upgraded: set[str] = set()
-                roles = model_roles
-                sequence = 0
-                paths = {host: self.root / f"rollout-{first}-{host}.json" for host in hosts}
-                caches = {host: self.root / f"counts-{first}-{host}.json" for host in hosts}
+        observed = accounts.LocalRoleSessions(
+            {(home, "workers"): {"worker": "idle"}, (home, "spare"): {},
+             (home, "designer"): {"designer": "busy"}, (home, "reviewer"): {"reviewer": "busy"}},
+            {}, (), (), (), False, frozenset(),
+            {(home, "designer"): model}, {(home, "reviewer"): "reviewer"})
+        for host, peer in (("natedev", "mac"), ("mac", "natedev")):
+            with (self.subTest(host=host), patch.object(remote, "other_machine", return_value=peer),
+                  patch.object(accounts, "_local_session_counts", return_value=observed),
+                  patch.object(role_map, "ssh_role_map", side_effect=AssertionError("unexpected peer request"))):
+                code, output, errors = self.run_cli("session-counts-read")
+            self.assertEqual((code, errors), (0, ""))
+            payload = _older_decode_session_counts(output, host)
+            self.assertEqual(decode_session_counts(output, host), payload)
+            self.assertEqual(tuple(payload["accounts"]["claude1"]), ("workers", "spare"))
+            self.assertEqual(payload["accounts"]["claude1"]["workers"]["total"], 1)
+            self.assertNotIn("models", payload)
+            self.assertNotIn("unknown_model_names", payload)
 
-                def host_call(host: str, *arguments: str) -> tuple[int, str, str]:
-                    nonlocal sequence
-                    peer = second if host == first else first
-                    with (patch.object(remote, "other_machine", return_value=peer),
-                          patch.object(accounts, "_session_counts_rollout", return_value=paths[host]),
-                          patch.object(accounts, "_session_counts_cache", return_value=caches[host]),
-                          patch.object(models_registry, "deployed_reader_revision", return_value=revisions[host])):
-                        if arguments == ("session-counts-fetch",):
-                            decoder = decode_session_counts if host in upgraded else _older_decode_session_counts
-                            with patch.object(accounts, "_decode_session_counts", side_effect=decoder) as decoded:
-                                code = fetch_session_counts()
-                            decoded.assert_called_once()
-                            return code, "", ""
-                        if arguments == ("session-counts-read",):
-                            sequence += 1
-                        workers: dict[str, session_state.SessionState] = {
-                            f"worker-{index}": "idle" for index in range(sequence)}
-                        observed = accounts.LocalRoleSessions(
-                            {(home, "workers"): workers, (home, "spare"): {},
-                             **{(home, role): {role: "busy"} for role in roles}},
-                            {}, (), (), (), False, frozenset(),
-                            {(home, "designer"): model}, {(home, "reviewer"): "reviewer"})
-                        with patch.object(accounts, "_local_session_counts", return_value=observed):
-                            return self.run_cli(*arguments)
+    def test_session_counts_fetch_validates_peer_jobs_before_replacing_the_cache(self) -> None:
+        cache = self.root / "peer-counts.json"
+        stamp = RoleWriteTime.now(timezone.utc).isoformat()
+        job = accounts.RoleSessionCountsDocument(busy=1, idle=0, paused=0, exited=0, total=1)
+        peer_counts = accounts.MachineSessionCounts(machine="mac", at=stamp, accounts={"claude1": {}})
+        with (patch.object(remote, "other_machine", return_value="mac"),
+              patch.object(accounts, "_session_counts_cache", return_value=cache),
+              patch.object(role_map, "ssh_role_map") as transport):
+            for roles in (("designer",), ("reviewer",), ("designer", "reviewer")):
+                with self.subTest(roles=roles):
+                    peer_counts["accounts"]["claude1"] = dict.fromkeys(roles, job)
+                    peer_counts["models"] = {"claude1": {"designer": [accounts.SessionModelCountDocument(
+                        model="claude-opus-5-5", effort="high", count=1)]}} if "designer" in roles else {}
+                    peer_counts["unknown_model_names"] = {"claude1": {"reviewer": ["reviewer"]}} if "reviewer" in roles else {}
+                    transport.return_value = json.dumps(peer_counts)
+                    self.assertEqual(fetch_session_counts(), 0)
+                    payload = decode_session_counts(cache.read_text(), "mac")
+                    self.assertEqual(tuple(payload["accounts"]["claude1"]), roles)
+                    self.assertEqual(bool(payload.get("models")), "designer" in roles)
+                    self.assertEqual(bool(payload.get("unknown_model_names")), "reviewer" in roles)
 
-                def transport(arguments: tuple[str, ...], *, machine: str) -> str:
-                    if "--decoder-revision" in arguments and machine not in upgraded:
-                        raise OSError("the old decoder has no revision command")
-                    code, output, errors = host_call(machine, *arguments)
-                    self.assertEqual((code, errors), (0, ""))
-                    return output
-
-                def fetch(host: str, expected: tuple[str, ...]) -> None:
-                    before = caches[host].read_bytes() if caches[host].exists() else b""
-                    self.assertEqual(host_call(host, "session-counts-fetch")[0], 0)
-                    current = caches[host].read_text()
-                    self.assertNotEqual(current.encode(), before)
-                    decoder = decode_session_counts if host in upgraded else _older_decode_session_counts
-                    payload = decoder(current, second if host == first else first)
-                    self.assertEqual(tuple(payload["accounts"]["claude1"]), ("workers", "spare", *expected))
-                    self.assertEqual(payload["accounts"]["claude1"]["workers"]["total"], sequence)
-                    self.assertEqual(bool(payload.get("models")), "designer" in expected)
-                    self.assertEqual(bool(payload.get("unknown_model_names")), "reviewer" in expected)
-
-                with patch.object(role_map, "ssh_role_map", side_effect=transport):
-                    for host in hosts:
-                        fetch(host, ())
-                    upgraded.add(first)
-                    for host in hosts:
-                        fetch(host, ())
-                    upgraded.add(second)
-                    for host in hosts:
-                        self.assertEqual(host_call(host, "session-counts-verify-decoders")[0], 0)
-                    for roles in (("designer",), ("reviewer",), model_roles):
-                        for host in hosts:
-                            fetch(host, roles)
-                    for changed in hosts:
-                        revisions[changed] = "c" * 40 if changed == first else "d" * 40
-                        for host in hosts:
-                            fetch(host, ())
-                        for host in hosts:
-                            self.assertEqual(host_call(host, "session-counts-verify-decoders")[0], 0)
-                        for host in hosts:
-                            fetch(host, model_roles)
-
-                    for host in hosts:
-                        before = caches[host].read_text()
-                        for defect in ("wrong total", "orphan model", "orphan name", "wrong model family"):
-                            with self.subTest(host=host, defect=defect):
-                                invalid = cast(accounts.MachineSessionCounts, json.loads(before))
-                                if defect == "wrong total":
-                                    invalid["accounts"]["claude1"]["designer"]["total"] += 1
-                                elif defect == "orphan model":
-                                    del invalid["accounts"]["claude1"]["designer"]
-                                elif defect == "orphan name":
-                                    del invalid["accounts"]["claude1"]["reviewer"]
-                                else:
-                                    self.assertIn("models", invalid)
-                                    invalid.get("models", {})["claude1"]["designer"][0]["model"] = "gpt-fixture"
-                                with patch.object(role_map, "ssh_role_map", return_value=json.dumps(invalid)):
-                                    self.assertEqual(host_call(host, "session-counts-fetch")[0], 1)
-                                self.assertEqual(caches[host].read_text(), before)
+            before = cache.read_text()
+            for defect in ("wrong total", "orphan model", "orphan name", "wrong model family"):
+                with self.subTest(defect=defect):
+                    invalid = cast(accounts.MachineSessionCounts, json.loads(before))
+                    if defect == "wrong total":
+                        invalid["accounts"]["claude1"]["designer"]["total"] += 1
+                    elif defect == "orphan model":
+                        del invalid["accounts"]["claude1"]["designer"]
+                    elif defect == "orphan name":
+                        del invalid["accounts"]["claude1"]["reviewer"]
+                    else:
+                        invalid.get("models", {})["claude1"]["designer"][0]["model"] = "gpt-fixture"
+                    transport.return_value = json.dumps(invalid)
+                    self.assertEqual(fetch_session_counts(), 1)
+                    self.assertEqual(cache.read_text(), before)
 
     def test_counts_read_uses_only_local_registries_and_shared_transport_selects_the_peer(self) -> None:
         from scripts.message import sessions
         peer = remote.other_machine()
         before = {path: path.read_bytes() for path in self.home.rglob("*") if path.is_file()}
         local = "mac" if peer == "natedev" else "natedev"
-        rollout = self.root / "verified-counts.json"
-        _ = rollout.write_text(json.dumps({local: "a" * 40, peer: "b" * 40}), encoding="utf-8")
         with (patch.object(sessions, "running_sessions", return_value=[]),
-              patch.object(accounts, "_session_counts_rollout", return_value=rollout),
-              patch.object(accounts, "_session_counts_decoder_revision", return_value="a" * 40),
               patch.object(role_map, "ssh_role_map", side_effect=AssertionError("role fetch")),
               patch.object(accounts, "account_statuses", side_effect=AssertionError("account read")),
               patch.object(subprocess, "run", side_effect=AssertionError("network or process probe"))):
