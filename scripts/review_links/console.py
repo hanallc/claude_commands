@@ -403,10 +403,10 @@ def _profile_capacity(choices: list[str], labels: dict[str, str],
         if bucket not in by_family:
             ready = accounts.profile_account_capacity(family, native, known, now)
             by_family[bucket] = [
-                ProfileAccountChoice(label=reason.label, picked=reason.status == "picked",
+                ProfileAccountChoice(label=reason.label, picked=reason.label == ready.picked,
                     left=f"{reason.weekly.left:.1f}%" if isinstance(reason.weekly, accounts.ReadingWindow) else "",
                     fable=f"{reason.fable.left:.0f}%" if isinstance(reason.fable, accounts.ReadingWindow) else "")
-                for reason in ready]
+                for reason in ready.choices]
         capacity[key] = by_family[bucket]
     return capacity
 
@@ -421,7 +421,7 @@ def accounts_move_data() -> dict[str, object]:
                     if isinstance(account := parse_account_label(row.label), NumberedAccountLabel)]
     members: list[dict[str, object]] = []
     role_defaults: list[dict[str, object]] = []
-    private_registry = moves.is_private_profile_registry(snapshot.path)
+    pilot_registry = moves.is_profile_pilot_registry(snapshot.path)
     for role, group, member_role, title in moves.PROFILE_ROLES:
         owner = models_registry.resolve_profile_owner(role, "", record)
         try:
@@ -443,7 +443,7 @@ def accounts_move_data() -> dict[str, object]:
                                 family=row.ownership.family if isinstance(row.ownership, staff.RecordedOwnership)
                                 else profile.settings.kind))
         role_defaults.append(dict(role=role, name=title, profile=value,
-                                  editable=private_registry and bool(value)))
+                                  editable=pilot_registry and bool(value)))
     model_keys = {key for row in snapshot.rows if row.section == "roles" and row.key
                   if (key := registry_rows.parse_role_key(row.key)).setting == "model"}
     receipts = _move_receipts()

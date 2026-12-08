@@ -786,11 +786,19 @@ PROFILE_ROLES: tuple[tuple[str, str, str, str], ...] = (
 )
 
 
-def is_private_profile_registry(path: Path) -> bool:
-    """Keep pilot defaults outside the installed registry."""
+PROFILE_PILOT_REGISTRY_ENV = "ACCOUNTS_PROFILE_PILOT_REGISTRY"
+
+
+def is_profile_pilot_registry(path: Path) -> bool:
+    """Allow default changes only in the configured pilot registry."""
     from scripts.lib import models_registry
 
-    return path.resolve() != models_registry.DEFAULT_PATH.resolve()
+    configured = Path(os.environ.get(PROFILE_PILOT_REGISTRY_ENV, ""))
+    if not configured.is_absolute():
+        return False
+    registry = path.resolve()
+    return (registry == configured.resolve() == models_registry.registry_path().resolve()
+            and registry != models_registry.DEFAULT_PATH.resolve())
 
 
 def profile_submission_inputs(scope: ProfileMoveScope, target: ProfileMoveTarget) -> str:

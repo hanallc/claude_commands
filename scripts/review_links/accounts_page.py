@@ -2501,24 +2501,30 @@ border-radius:5px;box-shadow:0 3px 12px var(--edge)}
 .move-model-options li{padding:6px 8px;overflow-wrap:anywhere;cursor:pointer}
 .move-model-options li[aria-selected=true],.move-model-options li:hover{background:var(--hover)}
 .role-profiles header,.profile-picker{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.role-profiles:has(.role-profile-table){box-sizing:border-box;width:592px;padding:18px 12px 10px 18px}
 .role-profiles header h2{margin:0}
-.role-profiles [data-pilot-profiles]{margin:8px 0 12px}
+.role-profiles [data-pilot-profiles]{margin-top:8px}
 .profile-picker{justify-content:flex-end;margin:0 0 8px}
 .profile-picker[hidden]{display:none}
 .profile-picker label{display:flex;align-items:center;gap:8px;max-width:100%}
 .profile-picker select{background:var(--bg);color:var(--ink);border:1px solid var(--line);border-radius:5px;
 padding:5px;min-width:0;font:inherit}
 .role-profile-table{width:100%;table-layout:auto;font-size:.86rem}
-.role-profile-table th,.role-profile-table td{text-align:left;padding:3px 8px 3px 0;white-space:normal}
+.role-profile-table :is(th,td){box-sizing:border-box;text-align:left;padding:1px 8px 1px 0;white-space:normal}
+.role-profile-table thead th{padding-block:3px 4px}
+.role-profile-table thead th:nth-child(1){width:28%}
+.role-profile-table thead th:nth-child(2){width:11%}
+.role-profile-table thead th:nth-child(3){width:24.5%}
+.role-profile-table thead th:nth-child(4){width:11.5%}
 .role-profile-table tbody :is(th,td){border:0}
 .role-profile-table tbody tr+tr{border-top:1px solid var(--line)}
 .role-profile-table :is(th,td):nth-child(3){padding-right:20px}
 .role-profile-table td:last-child{padding-right:0;white-space:nowrap}
 .role-profile-table [data-profile-override] th{padding-left:14px;font-weight:400}
 .role-profile-table small{color:var(--ink-2);white-space:nowrap}
-.role-profiles :is([data-pilot-profiles],header) button{margin-left:0;padding:3px 8px;border-radius:6px;
+.role-profiles :is([data-pilot-profiles],header) button{margin-left:0;padding:2px 7px;border-radius:6px;
 border:1px solid var(--filter-selected-bg);background:var(--filter-selected-bg);color:var(--filter-selected-ink);
-font:inherit;font-weight:600;cursor:pointer}
+font:inherit;font-size:.82rem;line-height:1.35;font-weight:600;cursor:pointer}
 .role-profiles [data-pilot-profiles] button+button{margin-left:6px}
 .role-profiles [data-pilot-profiles] button[data-move-profile-entry=remove]{border-color:var(--line);
 background:var(--card);color:var(--ink-2)}

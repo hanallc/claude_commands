@@ -1348,13 +1348,16 @@ The card expires after `accounts_moves_shown_after_end_minutes`, which defaults 
 
 The pilot view at `?view=move-form` uses the same dialog for profile changes and account moves.
 The Role profiles card lists the configured role defaults and test member overrides.
-A role change saves the default in a private pilot registry and applies it to test members that inherit it.
+The listener enables role default changes when `ACCOUNTS_PROFILE_PILOT_REGISTRY` names its active registry.
+The installed registry cannot serve as the pilot registry.
+A role change applies the new default to test members that inherit it.
 A member change saves a named row in `config/models.conf` through the registry resolver.
 Remove deletes the named row and uses the inherited profile.
 Named designer and reviewer changes supply the profile for the next job.
 
 The family, model, and effort identify the destination profile.
 A family change uses the Accounts picker to list accounts with capacity and select the destination.
+The list includes the picker's fallback when it selects one without fresh readings.
 Fable rows show the percent left in the Fable weekly window.
 The profile preview binds the member IDs, registry revision and destination.
 Accounts saves the original request and result in `profile-move-requests` beside the move journal.

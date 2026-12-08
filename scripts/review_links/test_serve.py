@@ -19342,8 +19342,9 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
                 _ = switch_fixture.enter_context(patch.object(stop_resume, "switch_profile", side_effect=switch))
                 _ = switch_fixture.enter_context(patch.object(restart, "prepare_profile_switch"))
                 _ = switch_fixture.enter_context(patch.object(set_model, "_profile_account_proof", side_effect=native_proof))
-                capacity = accounts.PickReason(destination, accounts.NoWindow(), accounts.NoWindow(), "picked", has_room=True)
-                _ = switch_fixture.enter_context(patch.object(accounts, "profile_account_capacity", return_value=(capacity,)))
+                choice = accounts.PickReason(destination, accounts.NoWindow(), accounts.NoWindow(), "picked", has_room=True)
+                capacity = accounts.ProfileAccountCapacity(destination, (choice,))
+                _ = switch_fixture.enter_context(patch.object(accounts, "profile_account_capacity", return_value=capacity))
             with (patch.object(models_registry, "DEFAULT_PATH", registry),
                   patch.dict(os.environ, {"CONF_DIR": str(config), "MODELS_CONFIG_FILE": str(registry),
                                          "MODELS_CONFIG_PUBLISH": "1"})):
@@ -19560,6 +19561,126 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
                 [proved] = cast(list[dict[str, object]], self.accounts_move_data(self.port)["receipts"])
                 self.assertEqual((proved["state"], proved["operation_id"]), ("proved", pending["operation_id"]))
 
+    def test_accounts_role_defaults_require_the_configured_pilot_registry(self) -> None:
+        from scripts.accounts import accounts, role_map
+        from scripts.lib.conf_fixture import APPROVED_MODEL_PROFILES
+        from scripts.lib.test_models_registry import write_registry
+
+        config = Path(os.environ["CONF_DIR"])
+        self.accounts_form_config(config)
+        registry = self.root / "models.conf"
+        _ = write_registry(registry, {"roles": {"unit.model": "claude:opus:high"}},
+                           base_text=MODEL_CONFIG_FIXTURE + APPROVED_MODEL_PROFILES)
+        reading = accounts.StatusReading((), (), (), timezone.utc, datetime.now(timezone.utc))
+        routes = role_map.RoleMap(role_map.StoredGroupSelections(units="claude1"), "codex2")
+        env = {"HOME": str(self.root), "MODELS_CONFIG_FILE": str(registry), "MODELS_LAUNCH_CONFIGURATION": "",
+               "MODELS_CONFIG_PUBLISH": "0", "MODELS_CONFIG_TIER_ONLY": "1"}
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.object(accounts, "read_status", return_value=reading),
+              patch.object(accounts, "read_authoritative_role_map", return_value=routes),
+              patch.dict(os.environ, env)):
+            with patch.dict(os.environ, {moves.PROFILE_PILOT_REGISTRY_ENV: str(registry)}):
+                valid = self.accounts_move_preview({"role": "unit"}, {"profile": "claude:opus:medium"})
+                roles = cast(list[dict[str, object]], self.accounts_move_data(self.port)["roles"])
+                self.assertTrue(next(row["editable"] for row in roles if row["role"] == "unit"))
+            original = registry.read_bytes()
+            for opt_in, installed in (("", registry.with_name("installed.conf")),
+                                      (str(registry.with_name("other.conf")), registry.with_name("installed.conf")),
+                                      (str(registry), registry)):
+                with (self.subTest(opt_in=opt_in, installed=installed.name),
+                      patch.dict(os.environ, {moves.PROFILE_PILOT_REGISTRY_ENV: opt_in}),
+                      patch.object(models_registry, "DEFAULT_PATH", installed)):
+                    data = self.accounts_move_data(self.port)
+                    roles = cast(list[dict[str, object]], data["roles"])
+                    self.assertFalse(any(row["editable"] for row in roles))
+                    for action in ("preview", "submit"):
+                        fields = {**valid, "action": action}
+                        if action == "preview":
+                            del fields["preview_id"]
+                        status, reply = self.accounts_move_post(fields)
+                        self.assertEqual((status, reply["state"]), (400 if action == "preview" else 409, "refused"), reply)
+                        self.assertIn("configured pilot registry", str(reply["reason"]))
+                    self.assertEqual(registry.read_bytes(), original)
+                    self.assertEqual(self.accounts_move_data(self.port)["receipts"], [])
+
+    def test_accounts_capacity_preselects_the_picker_fallback(self) -> None:
+        from scripts.accounts import accounts
+        from scripts.lib.conf_fixture import APPROVED_MODEL_PROFILES
+        from scripts.lib.test_models_registry import write_registry
+
+        config = Path(os.environ["CONF_DIR"])
+        self.accounts_form_config(config)
+        registry = self.root / "models.conf"
+        _ = write_registry(registry, {"roles": {"unit.model": "claude:opus:high"}},
+                           base_text=MODEL_CONFIG_FIXTURE + APPROVED_MODEL_PROFILES)
+        at = datetime.now(timezone.utc)
+        reading = accounts.StatusReading((), (), (), timezone.utc, at)
+        reasons = tuple(accounts.PickReason(label, accounts.NoWindow(), accounts.NoWindow(), "no fresh reading")
+                        for label in ("codex1", "codex2"))
+        fallback = accounts.PickedAccount("codex2", self.root / ".codex2", 0, accounts.NoResetKnown(), reasons)
+        parent = fixture_member("showrunner", name="i1716-fixture-5-fallback-parent")
+        _ = fixture_member("unit", name="i1716-fixture-5-fallback-unit", parent=parent.id)
+
+        def pick(tool: str, _now: datetime, **_options: object) -> accounts.PickedAccount | accounts.NoAccountWithRoom:
+            return fallback if tool == "codex" else accounts.NoAccountWithRoom(accounts.NoResetKnown(), ())
+
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.object(accounts, "read_status", return_value=reading),
+              patch.object(accounts, "pick", side_effect=pick),
+              patch.dict(os.environ, {"HOME": str(self.root), "MODELS_CONFIG_FILE": str(registry),
+                                      "MODELS_LAUNCH_CONFIGURATION": "", "MODELS_CONFIG_TIER_ONLY": "1"})):
+            choices = cast(dict[str, list[dict[str, object]]], self.accounts_move_data(self.port)["capacity"])
+            self.assertEqual(choices["codex:sol"], [{"label": "codex2", "left": "", "fable": "", "picked": True}])
+
+    def test_accounts_retries_a_published_switch_before_fencing(self) -> None:
+        from scripts.accounts import accounts, role_map
+        from scripts.agents import restart, stop_resume
+        from scripts.lib.conf_fixture import APPROVED_MODEL_PROFILES
+        from scripts.lib.test_models_registry import write_registry
+
+        config = Path(os.environ["CONF_DIR"])
+        self.accounts_form_config(config)
+        registry = self.root / "models.conf"
+        parent = fixture_member("showrunner", name="i1716-fixture-5-retry-parent")
+        director = fixture_member("unit", name="i1716-fixture-5-retry-unit", parent=parent.id)
+        _ = staff.set_home(director.id, staff.SessionHome(self.root / ".claude1"))
+        key = f"unit.{director.name}.model"
+        _ = write_registry(registry, {"roles": {key: "claude:opus:high"}},
+                           base_text=MODEL_CONFIG_FIXTURE + APPROVED_MODEL_PROFILES)
+        routes = role_map.RoleMap(role_map.StoredGroupSelections(units="claude1"), "codex2")
+        choice = accounts.PickReason("codex3", accounts.NoWindow(), accounts.NoWindow(), "picked", has_room=True)
+        attempts: list[tuple[str, str]] = []
+
+        def switch(_row: staff.StaffRow, _record: staff.StaffSnapshot, settings: models_registry.LaunchSettings,
+                   account: str, operation: str, _revision: str, before: models_registry.LaunchSettings, *,
+                   publish_profile: Callable[[], object], **_options: object) -> stop_resume.ProfileSwitchResult:
+            self.assertEqual((before.kind, settings.kind, account), ("claude", "codex", "codex3"))
+            attempts.append((operation, account))
+            if len(attempts) == 1:
+                _ = publish_profile()
+                return stop_resume.ProfileSwitchPending("Fixture interrupted before fencing.")
+            return stop_resume.ProfileSwitchConfirmed(director)
+
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.object(accounts, "read_authoritative_role_map", return_value=routes),
+              patch.object(accounts, "profile_account_capacity", return_value=accounts.ProfileAccountCapacity("codex3", (choice,))),
+              patch.object(restart, "prepare_profile_switch"),
+              patch.object(stop_resume, "switch_profile", side_effect=switch),
+              patch.object(stop_resume, "profile_switch_is_fenced", return_value=False),
+              patch.dict(os.environ, {"HOME": str(self.root), "MODELS_CONFIG_FILE": str(registry),
+                  "MODELS_CONFIG_PUBLISH": "0", "MODELS_CONFIG_TIER_ONLY": "1", "MODELS_LAUNCH_CONFIGURATION": ""})):
+            request = self.accounts_move_preview({"group": "units", "member": director.id},
+                                                 {"profile": "codex:sol:medium", "account": "codex3"})
+            status, pending = self.accounts_move_post(request)
+            self.assertEqual((status, pending["state"]), (200, "pending"), pending)
+            self.assertEqual(models_registry.parse_registry(registry.read_text())["roles"][key], "codex:sol:medium")
+            status, saved = self.accounts_move_post(request)
+            self.assertEqual((status, saved["state"], saved["operation_id"]),
+                             (200, "saved", pending["operation_id"]), saved)
+            self.assertEqual(attempts, [(str(pending["operation_id"]), "codex3")] * 2)
+            self.assertEqual(self.accounts_move_post(request), (200, saved))
+            self.assertEqual(len(attempts), 2)
+
     def test_accounts_http_profile_actions_use_current_registry_after_reload(self) -> None:
         from scripts.accounts import accounts, next_moves, role_map
         from scripts.agents import member_launch, shutdown
@@ -19604,6 +19725,7 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
               patch.object(accounts, "read_authoritative_role_map", return_value=routes),
               patch.object(next_moves, "next_moves_file", return_value=self.root / "next-moves.json"),
               patch.dict(os.environ, {"HOME": str(self.root), "MODELS_CONFIG_FILE": str(registry),
+                  moves.PROFILE_PILOT_REGISTRY_ENV: str(registry),
                   "MODELS_CONFIG_PUBLISH": "0", "MODELS_CONFIG_TIER_ONLY": "1", "MODELS_LAUNCH_CONFIGURATION": ""})):
             next_moves.write_next_moves((schedule,))
             initial = self.accounts_move_data(self.port)

@@ -76,10 +76,12 @@ Without a saved list, the terminal shows `Upcoming moves: unavailable; natedev u
 Run account operations in a terminal with `~/.claude/scripts/lib/py ~/.claude/scripts/accounts/accounts.py`.
 
 Open Accounts with `?view=move-form` to use the profile pilot.
-In Role profiles, select **Change** to change a role default in the private pilot registry.
+Set `ACCOUNTS_PROFILE_PILOT_REGISTRY` to the absolute path of the pilot listener's registry to enable role default changes.
+In Role profiles, select **Change** to change a role default.
 To set a member override, select **Add override**, select the member, and select **Choose profile**.
 Select the family, search for a model, and select the effort.
 A family change lists accounts with capacity for the selected model and selects the account that the Accounts picker chooses.
+If the picker uses a fallback because it has no fresh readings, the dialog selects that fallback.
 For Fable, the list shows the Fable percent left.
 Review the members and select **Save**.
 Accounts shows a saved override below its role with **Change** and **Remove** controls.

@@ -3164,11 +3164,20 @@ def pick(tool: Literal["claude", "codex"], now: datetime, *, exclude: frozenset[
     return replace(chosen, reasons=tuple(replace(reason, status="picked") if reason.label == chosen.label else reason for reason in reasons))
 
 
+@dataclass(frozen=True)
+class ProfileAccountCapacity:
+    picked: str
+    choices: tuple[PickReason, ...]
+
+
 def profile_account_capacity(tool: member_launch.Family, model: str, model_families: frozenset[str],
-                             now: datetime) -> tuple[PickReason, ...]:
-    """List accounts that the picker finds ready for this model."""
+                             now: datetime) -> ProfileAccountCapacity:
+    """List ready accounts and keep the account that the picker selects."""
     family = refusals.model_family(model, model_families) if tool == "claude" else refusals.UNKNOWN_FAMILY
-    return tuple(reason for reason in pick(tool, now, family=family).reasons if reason.has_room)
+    result = pick(tool, now, family=family)
+    picked = result.label if isinstance(result, PickedAccount) else ""
+    choices = tuple(reason for reason in result.reasons if reason.has_room or reason.label == picked)
+    return ProfileAccountCapacity(picked, choices)
 
 
 def codex_destination_uses_credits(chosen: PickedAccount, now: datetime) -> bool:
