@@ -429,6 +429,12 @@ def _reset_text(at: datetime, zone: tzinfo) -> str:
     return next_moves.reset_minute(at).astimezone(zone).strftime(next_moves.RESET_TIME_FORMAT)
 
 
+def _default_move_measure(group: accounts.ClaudeGroup) -> next_moves.QuotaMeasure:
+    if refusals.FABLE_FAMILY in accounts.group_model_families(group):
+        return next_moves.QuotaMeasure.FABLE
+    return next_moves.QuotaMeasure.ALL_MODELS
+
+
 def _next_cell(row: accounts.BoardRow, move: NextMove,
                labels: dict[str, accounts.BoardSpan], zone: tzinfo) -> str:
     """Render the selected group's target or the reason this line has no target."""
@@ -442,8 +448,8 @@ def _next_cell(row: accounts.BoardRow, move: NextMove,
     content = _next_text(move, labels, zone)
     if editable:
         group = editable["group"]
-        default_measure = (' data-move-default-measure="fable"'
-                           if move == "none" and refusals.FABLE_FAMILY in accounts.group_model_families(group) else "")
+        default_measure = (f' data-move-default-measure="{_default_move_measure(group).value}"'
+                           if move == "none" else "")
         content += (f'<button type="button" class="next-button" data-next-button data-next-target="{html.escape(target, quote=True)}" '
                     + f'data-move-account="{html.escape(editable["account"], quote=True)}" data-move-group="{group}"'
                     + default_measure + f' aria-label="Choose the next account for {group}" aria-haspopup="dialog" aria-expanded="false">'
@@ -1044,9 +1050,9 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
     targets_json = html.escape(json.dumps(targets), quote=True)
     first = reading.first_next_moves
     percent = next_moves.format_next_move_percent(next_moves.console_next_move_percent())
-    # A reset entry offers the configured percent for the percent choice.
-    # Its time shows until it passes; the entry then waits for room, and the dialog offers the target's next reset.
-    settings = ({group: [*((percent, next_moves.QuotaMeasure.ALL_MODELS.value) if isinstance(entry.at_reset, next_moves.TargetReset)
+    # A reset entry uses the default threshold and measure for the percent choice.
+    # After the saved reset time passes, the dialog offers the target's next reset.
+    settings = ({group: [*((percent, _default_move_measure(entry.group).value) if isinstance(entry.at_reset, next_moves.TargetReset)
                            else (next_moves.format_next_move_percent(entry.at_percent), entry.measure.value)),
                          *((entry.at_reset.at.isoformat(), _reset_text(entry.at_reset.at, reading.zone))
                            if isinstance(entry.at_reset, next_moves.TargetReset) and entry.at_reset.at > now

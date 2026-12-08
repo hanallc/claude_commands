@@ -5111,6 +5111,40 @@ fetch('/results',{method:'POST',body:JSON.stringify(errors)});
         self.assertEqual(firefox_probe_results(page.replace(b"</body>", probe + b"</body>")), [[]])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
+    def test_saved_reset_move_uses_the_role_model_for_the_percent_choice(self) -> None:
+        registry = Path(os.environ["MODELS_CONFIG_FILE"])
+        _ = registry.write_text("[claude.families]\nfable=fable\n[roles]\nunit.model=claude:fable:high\n",
+                                encoding="utf-8")
+        _ = write_config_fixture(conf.path("accounts"), "next_move_percent=2.5\n")
+        rows = (replace(status_row("claude1"), selected_roles=("units",)), status_row("claude2"))
+        entry = replace(claude_move("units", "claude2"), at_percent=0,
+                        at_reset=next_moves.TargetReset(AT + timedelta(hours=2)))
+        reading = accounts.StatusReading(rows, (), (), timezone.utc, AT, first_next_moves=first_moves(entry))
+        with patch.object(accounts, "read_status", return_value=reading):
+            page = accounts_page.page()
+        probe = b"""<script>
+const errors=[];
+try{
+ const dialog=document.querySelector('[data-move-dialog]'), form=dialog.querySelector('form');
+ const when=value=>form.querySelector('input[name="when"][value="'+value+'"]');
+ const reset=when('reset'), percent=when('percent');
+ document.querySelector('[data-next-button][data-move-group="units"]').click();
+ if(!dialog.open || !reset.checked || reset.dataset.reset!=='2026-11-15T17:00:00+00:00')
+  errors.push('The dialog must show the saved reset time.');
+ for(const choice of ['reset','now']){
+  when(choice).click();percent.click();
+  if(!percent.checked || form.elements.namedItem('percent').value!=='2.5' ||
+     form.elements.namedItem('measure').value!=='fable') errors.push('Percent must use the Fable default after '+choice+'.');
+ }
+ reset.click();
+ if(!reset.checked || reset.dataset.reset!=='2026-11-15T17:00:00+00:00')
+  errors.push('The reset choice must keep the saved time.');
+}catch(error){errors.push(String(error));}
+fetch('/results',{method:'POST',body:JSON.stringify(errors)});
+</script>"""
+        self.assertEqual(firefox_probe_results(page.replace(b"</body>", probe + b"</body>")), [[]])
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
     def test_dialog_edits_each_role_and_contains_the_keyboard_focus(self) -> None:
         rows = (replace(status_row("claude1"), selected_roles=("units",)),
                 replace(status_row("claude2"), roles=("showrunners",), selected_roles=("showrunners",)),
