@@ -531,12 +531,10 @@ class WorkerCommandTests(unittest.TestCase):
         pane_fixtures.idle_transcript(result.row)
         return result
 
-    def dispatch(self, name: str = "impl", role: staff.WorkerRole = "impl", dispatch_id: str = "", *,
-                 new_pass_instance_id: UUID | None = None) -> worker.DispatchSubmission | worker.ExitCode:
+    def dispatch(self, name: str = "impl", role: staff.WorkerRole = "impl", dispatch_id: str = "") -> worker.DispatchSubmission | worker.ExitCode:
         return worker.dispatch(self.fixture.parent.id, staff.WorkerName.parse(name), role, self.prompt, dispatch_id,
             session_dir=self.run_dir, slot="impl", phase="8", kind=role,
-            launcher_command=["assign.sh", "--phase", "8", "--prompt", str(self.prompt)], reply=self.reply,
-            new_pass_instance_id=new_pass_instance_id)
+            launcher_command=["assign.sh", "--phase", "8", "--prompt", str(self.prompt)], reply=self.reply)
 
     @contextmanager
     def rename_at_worker_lock(self, row: staff.StaffRow, name: str, *, replacement: staff.StaffRow | None = None
@@ -3669,7 +3667,6 @@ class WorkerCommandTests(unittest.TestCase):
         status = self.run_dir / f"{row.name}_status"
         retry_status = self.run_dir / "retry_status"
         atomic_file.write_text_atomic(retry_status, "running\n")
-        proposed = str(uuid4())
         first = str(uuid4())
         spawn = cast(Callable[[list[str], file_lock.ExclusiveLock, Path], None], getattr(worker, "_spawn_compaction"))
 
@@ -3690,7 +3687,7 @@ class WorkerCommandTests(unittest.TestCase):
 
             retrying = True
             with patch.dict(os.environ, {progress_history.ASSIGN_STATUS_FILE_ENV: str(retry_status)}):
-                code, output, errors = self.command(*command, "--new-pass-instance-id", proposed)
+                code, output, errors = self.command(*command, "--new-pass-instance-id", first)
             self.assertEqual(code, worker.ExitCode.REFUSED, errors)
             self.assertNotIn("submitted", output)
             self.assertIn(f"exit 1 before startup. Log {self.run_dir / f'compact-{first}.log'}", errors)
@@ -4124,27 +4121,35 @@ class WorkerCommandTests(unittest.TestCase):
         self.assert_reassignment_after_launcher_error(fail_notice=True)
 
     def test_the_same_prompt_can_start_a_new_dispatch(self) -> None:
+        command = ("assign", "impl", str(self.prompt), "--name", "impl", "--slot", "impl", "--phase", "8",
+                   "--kind", "assign", "--session-dir", str(self.run_dir), "--reply", str(self.reply),
+                   "--launcher-command", json.dumps(["assign.sh", "--to", "impl"]))
         first, second = uuid4(), uuid4()
         for count, instance in enumerate((first, second), start=1):
             with self.subTest(dispatch=instance):
-                self.assertIs(self.dispatch(dispatch_id=str(instance), new_pass_instance_id=instance),
-                              worker.DispatchSubmission.SUBMITTED)
+                arguments = (*command, "--new-pass-instance-id", str(instance))
+                code, output, errors = self.command(*arguments)
+                self.assertEqual(code, worker.ExitCode.OK, output + errors)
                 self.assertEqual(len(self.agent.submitted), count)
                 self.assertIn(f"DONE {instance}\n", self.agent.submitted[-1][1])
-                self.assertIs(self.dispatch(dispatch_id=str(instance)), worker.DispatchSubmission.SUBMITTED)
+                code, output, errors = self.command(*arguments)
+                self.assertEqual(code, worker.ExitCode.OK, output + errors)
                 self.assertEqual(len(self.agent.submitted), count)
                 self.assertIs(self.finish(), turn_end.TurnOutcome.DONE)
-                self.assertIs(self.dispatch(dispatch_id=str(instance)), worker.DispatchSubmission.SUBMITTED)
+                code, output, errors = self.command(*command, "--dispatch-id", str(instance))
+                self.assertEqual(code, worker.ExitCode.OK, output + errors)
                 self.assertEqual(len(self.agent.submitted), count)
 
         state = self.run_dir / "progress_history_state.json"
         before = state.read_bytes()
-        with redirect_stderr(io.StringIO()) as errors:
-            self.assertIs(self.dispatch(dispatch_id=str(first)), worker.ExitCode.BUSY)
-        self.assertEqual(errors.getvalue().splitlines(), [f"Dispatch {first} already has a recorded pass; no prompt sent"])
-        with redirect_stderr(io.StringIO()) as errors:
-            self.assertIs(self.dispatch(dispatch_id=f"{second}-2"), worker.ExitCode.REFUSED)
-        self.assertEqual(errors.getvalue(), "dispatch id differs from the recorded delivery\n")
+        code, output, errors = self.command(*command, "--new-pass-instance-id", str(first))
+        self.assertEqual(code, worker.ExitCode.BUSY)
+        self.assertNotIn("submitted", output)
+        self.assertEqual(errors.splitlines(), [f"Dispatch {first} already has a recorded pass; no prompt sent"])
+        code, output, errors = self.command(*command, "--dispatch-id", f"{second}-2")
+        self.assertEqual(code, worker.ExitCode.REFUSED)
+        self.assertNotIn("submitted", output)
+        self.assertEqual(errors, "dispatch id differs from the recorded delivery\n")
         self.assertEqual(state.read_bytes(), before)
         self.assertEqual(len(self.agent.submitted), 2)
 

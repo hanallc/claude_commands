@@ -802,6 +802,7 @@ def execute_herdr(args: Arguments, run: Path, phase: str, prompt: Path,
         return 3
     directory = phase_reservation.phase_directory(run, phase)
     launcher = launcher_command()
+    instance = uuid.uuid4()
     named = args.to or args.new_worker
     slot = named or role
     suffix = f"_{args.lens}_{args.pass_number}" if args.lens else f"_{args.pass_number}" if role == "review" else ""
@@ -840,15 +841,13 @@ def execute_herdr(args: Arguments, run: Path, phase: str, prompt: Path,
                 addition = artifacts.read(Path(style_directory) / "assignment.md")
                 if addition:
                     proposed += "\n" + addition
-        retry = staff_worker.admit_dispatch(parent.id, progress_history.DispatchTargetAtUse.FROM_LAUNCHER,
+        admission = staff_worker.admit_dispatch(parent.id, progress_history.DispatchTargetAtUse.FROM_LAUNCHER,
             role, candidate, session_dir=run, slot=slot, phase=phase, launcher_command=launcher,
-            work=work, prompt_source=proposed.encode("utf-8"), record=record)
-        if isinstance(retry, staff_worker.ExitCode):
-            return retry
+            work=work, prompt_source=proposed.encode("utf-8"), record=record, new_pass_instance_id=instance)
+        if isinstance(admission, staff_worker.ExitCode):
+            return admission
         if named:
             chosen = staff.WorkerName.parse(named)
-        elif isinstance(retry.action, pass_recorder.MatchedDispatch):
-            chosen = staff.WorkerName.parse(retry.action.worker_name)
         else:
             select_for_profile = configuration is None
             chosen = staff_worker.select_worker(parent.id, role, record, additional_runs=(run,),
@@ -874,7 +873,8 @@ def execute_herdr(args: Arguments, run: Path, phase: str, prompt: Path,
             candidate = directory / f"{slot}_prompt{suffix}.txt"
             proposed = content
         admission = staff_worker.admit_dispatch(parent.id, chosen, role, candidate, session_dir=run, slot=slot,
-            phase=phase, launcher_command=launcher, work=work, prompt_source=proposed.encode("utf-8"), record=record)
+            phase=phase, launcher_command=launcher, work=work, prompt_source=proposed.encode("utf-8"), record=record,
+            new_pass_instance_id=instance)
         if isinstance(admission, staff_worker.ExitCode):
             return admission
     if not enrolled:
@@ -890,14 +890,15 @@ def execute_herdr(args: Arguments, run: Path, phase: str, prompt: Path,
         return _execute_herdr(args, run, phase, role, paths, env, lock.fileno(), artifacts,
                               directory=directory, launcher=launcher, slot=slot, suffix=suffix, content=content,
                               bound_settings=bound_settings, record=record, select_for_profile=select_for_profile,
-                              parent=parent if isinstance(parent, staff.StaffRow) else None)
+                              parent=parent if isinstance(parent, staff.StaffRow) else None, instance=instance)
 
 
 def _execute_herdr(args: Arguments, run: Path, phase: str, role: staff.WorkerRole, paths: list[str],
                    env: dict[str, str], prompt_lock: int, artifacts: staff_worker.CompletionArtifacts, *,
                    directory: Path, launcher: list[str], slot: str,
                    suffix: str, content: str, bound_settings: models_registry.LaunchSettings | None = None,
-                   record: staff.StaffSnapshot, parent: staff.StaffRow | None, select_for_profile: bool) -> int:
+                   record: staff.StaffSnapshot, parent: staff.StaffRow | None, select_for_profile: bool,
+                   instance: uuid.UUID) -> int:
     from tempfile import TemporaryFile
 
     from scripts.direct import pass_record as pass_recorder
@@ -980,7 +981,6 @@ def _execute_herdr(args: Arguments, run: Path, phase: str, role: staff.WorkerRol
         actions = replace(actions, status_file=str(status))
     else:
         worker_env[progress_history.ASSIGN_STATUS_FILE_ENV] = str(status)
-    instance = uuid.uuid4()
     command += ["--launcher-command", json.dumps(launcher), "--completion-actions", json.dumps(asdict(actions)),
                 "--new-pass-instance-id", str(instance)]
     post_launch_board(artifacts, slot, "register", f"role={role}; status in {status}", env)
