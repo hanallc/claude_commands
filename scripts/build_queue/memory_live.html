@@ -3190,7 +3190,7 @@ function laneControl(value, setting, label) {
     ${pending ? 'aria-disabled="true"' : ""}>${text}</button>`;
   return `<span class="build-limit-control"${setting ? ` data-lane-key="${esc(setting.key)}" data-value="${value}"` : ""}>
     ${step(-1, "−", "Decrease", setting?.minimum != null && BigInt(value) <= BigInt(setting.minimum))}
-    <span class="build-limit-value" aria-label="${esc(label + " " + (value === "∞" ? "unlimited" : value))}">${value}</span>
+    <span class="build-limit-value" aria-label="${esc(label + " " + value)}">${value}</span>
     ${step(1, "+", "Increase", setting?.maximum != null && BigInt(value) >= BigInt(setting.maximum))}
   </span>`;
 }
@@ -3203,7 +3203,7 @@ function configuredLaneValue(cell, setting, saved) {
   return cell.parent_lane_closed ? 0 : saved?.value ?? setting?.value ?? cell.limit;
 }
 function laneValue(cell, setting, saved) {
-  return configuredLaneValue(cell, setting, saved) ?? (cell.policy === "no_limit" ? "∞" : "—");
+  return configuredLaneValue(cell, setting, saved) ?? "—";
 }
 function limitCell(cell, words, machine, label = words[machine] ?? machine, setting = null, saved = null, route = "") {
   const {used, other_used = 0, kept = 0, merge_above = [], waits = {}, note, show_marks = true} = cell;
@@ -3287,7 +3287,7 @@ function limitTooltipRows(key, limits) {
   const limit = configuredLaneValue(cell, setting, saved);
   const shared = sharesAwsGate(limits, machine, identity);
   const policyText = limit != null ? (used == null || shared ? limit : limitWords(words, "count", {used, limit}))
-    : cell.policy === "no_limit" ? words.no_limit : cell.policy === "configured" && !shared ? words.limit_set : "";
+    : cell.policy === "configured" && !shared ? words.limit_set : "";
   const count = machine === "mac" ? field("Places", limit == null || kept ? macClaimText(words, used ?? 0, kept) : "")
     : field("Run count", limit == null ? used || "" : "");
   const limitLabel = shared ? "Shared AWS gate limit" : machine === "aws" && identity === "hana" ? "CPU limit" : "Limit";

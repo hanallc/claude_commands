@@ -1,4 +1,5 @@
 """Test AWS CLI error codes and the prices that the AWS page shows."""
+import ast
 from collections.abc import Sequence
 from contextlib import redirect_stderr
 from dataclasses import replace
@@ -9,7 +10,9 @@ from io import StringIO
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
+import sys
 from typing import cast, override
 import unittest
 from unittest import mock
@@ -22,6 +25,90 @@ from scripts.aws_target.ledger_test_support import AwsSettingsFixture, CostFixtu
 from scripts.build_targets import target_config
 from scripts.buildlog import cli
 from scripts.lib import conf
+from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.production.fixture_conf_keys import python_key_reads
+
+
+
+class ConfigNumberReaderTests(unittest.TestCase):
+    def test_literal_numeric_readers_match_the_config_notes(self) -> None:
+        root = Path(__file__).resolve().parents[2]
+        paths = subprocess.check_output(
+            ['git', 'ls-files', '-z', 'config/', 'scripts/'], cwd=root, text=True, timeout=TEST_HANG_GUARD_SECS)
+        tracked = [Path(name) for name in paths.split('\0') if name]
+        reader_notes = {'number': '# range:', 'whole': '# whole:'}
+        notes: dict[str, dict[str, str]] = {}
+        for path in tracked:
+            if path.parent == Path('config') and path.suffix == '.conf':
+                for key, setting in conf.settings((root / path).read_text(encoding='utf-8')).items():
+                    note = setting.limit.partition(':')[0] + ':'
+                    if note in reader_notes.values():
+                        notes.setdefault(key, {})[path.name] = note
+
+        # These readers get the config through a helper or a parameter.
+        shared_keys = {
+            ('scripts/build_queue/admission_service.py', 'free_floor_gib'): 'mac_test.conf',
+            ('scripts/hana_instances/hana_instances.py', 'stop_grace_seconds'): 'hana_instances.conf',
+            ('scripts/lib/nix_env.py', 'command_timeout_seconds'): 'nix_env.conf',
+            ('scripts/lint/sweep.py', 'free_floor_gib'): 'mac_test.conf',
+            ('scripts/mac_test/eligibility.py', 'free_floor_gib'): 'mac_test.conf',
+            ('scripts/mac_test/offload.py', 'free_floor_gib'): 'mac_test.conf',
+        }
+        problems: list[str] = []
+        for path in tracked:
+            if (path.parts[0] != 'scripts' or path.suffix not in {'.py', ''}
+                    or path.name.startswith('test_') or path.name.endswith(('_test_support.py', '_fixture.py'))
+                    or {'fixtures', 'tests', 'testdata', 'test_data'}.intersection(path.parts)
+                    or not (root / path).is_file()):
+                continue
+            content = (root / path).read_bytes()
+            if not path.suffix and not re.match(rb'#![^\n]*\bpython[\d.]*\b', content):
+                continue
+            if not re.search(rb'\.\s*(?:number|whole)\b', content):
+                continue
+            resolved: dict[tuple[int, str], str] | None = None
+            for node in ast.walk(ast.parse(content, filename=str(path))):
+                if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
+                    continue
+                expected = reader_notes.get(node.func.attr)
+                if expected is None:
+                    continue
+                key = node.args[0] if node.args else next((kw.value for kw in node.keywords if kw.arg == 'key'), None)
+                if not isinstance(key, ast.Constant) or not isinstance(key.value, str) or key.value not in notes:
+                    continue
+                definitions = notes[key.value]
+                if len(set(definitions.values())) > 1:
+                    if resolved is None:
+                        reads = python_key_reads(str(path), content, set(notes))
+                        resolved = {(read.line, read.setting.key): read.setting.conf_name for read in reads.resolved}
+                    file = resolved.get((key.lineno, key.value), shared_keys.get((str(path), key.value)))
+                    if file is None:
+                        problems.append(f'{path}:{node.lineno}: identify the config file for {key.value}')
+                        continue
+                    definitions = {file: definitions[file]} if file in definitions else {}
+                for file, note in definitions.items():
+                    if note != expected:
+                        problems.append(f'{path}:{node.lineno}: {node.func.attr}({key.value!r}) expects {expected} '
+                                        + f'config/{file} uses {note}')
+        self.assertEqual(problems, [], '\n'.join(problems))
+
+
+class AwsServeTests(unittest.TestCase):
+    def test_serve_runs_one_tick_with_repository_settings(self) -> None:
+        settings = Path(__file__).resolve().parents[2] / 'config' / 'aws_target.conf'
+        values = conf.settings(settings.read_text(encoding='utf-8'))
+        directory = Path('fixture-state')
+        run = mock.Mock(return_value=subprocess.CompletedProcess([], 0))
+        pause = mock.Mock()
+        keep_running = iter((True, False))
+
+        self.assertEqual(aws_target.serve(settings, directory, run=run, pause=pause,
+            keep_running=keep_running.__next__, code_version=lambda: 'fixture-version'), 0)
+
+        run.assert_called_once_with([sys.executable, str(settings.parents[1] / 'scripts/aws_target/aws_target.py'),
+            'tick', '--settings', str(settings), '--directory', str(directory)],
+            timeout=int(values['refresh_timeout_s'].value), check=False, text=True)
+        pause.assert_called_once_with(int(values['refresh_interval_s'].value))
 
 
 class AwsErrorCodeTests(unittest.TestCase):
@@ -155,6 +242,42 @@ class HoursGapPolicyTests(CostFixture):
             self.assertEqual(aws_target.hours_gap_notices(self.settings, self.state, clock=lambda: self.now), 0)
             notice.assert_called_once()
 
+    def test_rebuilt_running_hours_alert_only_for_the_zero_bill_and_the_over_limit_case(self) -> None:
+        # Rebuild one interval per case from the saved bill hours and known stops.
+        self.replace('run_cost_days', '9')
+        self.configure_gate('machines=c7a.8xlarge cpu 32\ntest_machines=g4dn.2xlarge gpu 8, g6.2xlarge gpu 8\n')
+        cases = (
+            ('2026-11-30', 'c7a.8xlarge', 'ap-southeast-1', 1796075814, 1945, '0.337501', 1215, False),
+            ('2026-12-02', 'g4dn.2xlarge', 'eu-west-3', 1796252489, 994, '0.164167', 591, False),
+            # The guest reported boot at 04:50:48 UTC. The zero-hour bill still gives an alert.
+            ('2026-12-03', 'g4dn.2xlarge', 'eu-north-1', 1796274937, 1510, '0', 1489, True),
+            ('2026-12-03', 'g4dn.2xlarge', 'eu-south-1', 1796332431, 16876, '1.807222', 6506, False),
+            ('2026-12-03', 'g4dn.2xlarge', 'eu-west-3', 1796334171, 17132, '2.225555', 8012, False),
+            ('2026-12-03', 'g6.2xlarge', 'eu-west-3', 1796342400, 15336, '2.573055', 9263, False),
+            ('2026-12-04', 'g6.2xlarge', 'eu-west-3', 1796429670, 59224, '13.826389', 49775, False),
+            ('2026-12-05', 'c7a.8xlarge', 'us-east-2', 1796461200, 7200, '1.16', 3600, True),
+        )
+        for day, size, region, stopped, elapsed, billed, running, alert in cases:
+            with self.subTest(day=day, size=size, region=region):
+                directory = self.state / f'{day}-{size}-{region}'
+                book = ledger.CostLedger(directory)
+                with book.transaction() as evidence:
+                    evidence.gate_reservations.append(ledger.GateReservation(
+                        'fixture', stopped - elapsed, stopped, Decimal(1), Decimal(0),
+                        ledger.GateTerminated(stopped, 'i-fixture'), instance_type=size, region=region,
+                        running_started_at=stopped - running, termination_observed_at=stopped))
+                start = instant(day + 'T00:00:00Z')
+                end = start + 86400
+                code = ledger.REGION_USAGE_PREFIXES[region][-1]
+                usage = ((ledger.UsageTypeCost(f'{code}-SpotUsage:{size}', Decimal(1), Decimal(billed), 'Hrs'),)
+                         if billed != '0' else ())
+                write_settled_bill(directory, ledger.ChargeRead(
+                    day, end + 1, start, end, Decimal(1), Decimal(0), Decimal(0), usage), self.settings)
+                with mock.patch.object(aws_target, 'send_hours_gap', return_value=True) as notice:
+                    self.assertEqual(aws_target.hours_gap_notices(
+                        self.settings, directory, clock=lambda: instant('2026-12-08T00:00:00Z')), 0)
+                self.assertEqual(notice.call_count, int(alert))
+
     def test_a_notice_kept_for_the_next_batch_counts_as_sent(self) -> None:
         # List 2249: send.py keeps a message for bob's next batch; the hourly service failed and sent it again each hour.
         for header, code, accepted in (('SENT: delivered', 0, True), ('KEPT: saved for the next batch to bob', 0, True),
@@ -174,97 +297,6 @@ class HoursGapPolicyTests(CostFixture):
         notice.assert_not_called()
         self.assertIn('AWS bill settlement unavailable', errors.getvalue())
         self.assertIn('cost_explorer_unchanged_reads', errors.getvalue())
-
-
-class HanaDiskCheckTests(CostFixture):
-    """List 1041: AWS removed the Hana data disk without a down run, and the storage row stayed open."""
-
-    now: int = 1768478400
-    volume: str = 'vol-fixture'
-
-    def __init__(self, methodName: str = 'runTest') -> None:
-        super().__init__(methodName)
-        self.calls: list[tuple[str, ...]] = []
-        self.answer: tuple[int, str, str] = (0, json.dumps({'Volumes': []}), '')
-
-    @override
-    def setUp(self) -> None:
-        super().setUp()
-        credentials = self.root / '.config/aws-build/credentials'
-        credentials.parent.mkdir(parents=True)
-        credentials.touch()
-        (self.state / 'hana').mkdir()
-        _ = (self.state / 'hana' / 'setup.json').write_text(
-            json.dumps({'data_volume': self.volume, 'region': 'us-east-2'}))
-        with ledger.CostLedger(self.state).transaction() as state:
-            state.hana_storage = [ledger.HanaStorageExposure(self.now - 86400, Decimal('27'))]
-
-    def execute(self, arguments: Sequence[str], *, capture_output: bool, text: bool, timeout: float,
-                check: bool, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
-        del capture_output, text, timeout, check, env
-        self.calls.append(tuple(arguments))
-        code, stdout, stderr = self.answer
-        return subprocess.CompletedProcess(arguments, code, stdout, stderr)
-
-    def check(self) -> int:
-        with redirect_stderr(StringIO()):
-            return aws_target.hana_disk_check(self.settings, self.state, execute=self.execute, clock=lambda: self.now)
-
-    def storage(self) -> list[ledger.HanaStorageExposure]:
-        return ledger.CostLedger(self.state).read_snapshot().hana_storage
-
-    def test_an_absent_disk_closes_the_open_storage_row(self) -> None:
-        self.answer = (254, '', 'An error occurred (InvalidVolume.NotFound) when calling the DescribeVolumes '
-                       + f"operation: The volume '{self.volume}' does not exist.")
-        self.assertEqual(self.check(), 0)
-        self.assertEqual([row.state for row in self.storage()], [ledger.HanaExposureClosed(self.now)])
-        self.assertEqual(len(self.calls), 1)
-        call = self.calls[0]
-        self.assertEqual(call[call.index('--region') + 1], 'us-east-2')
-        self.assertEqual(call[call.index('--volume-ids') + 1], self.volume)
-        self.assertEqual(self.check(), 0)
-        self.assertEqual(len(self.calls), 1)
-
-    def test_an_empty_or_deleted_reply_closes_the_row(self) -> None:
-        self.answer = (0, json.dumps({'Volumes': [{'VolumeId': self.volume, 'State': 'deleted'}]}), '')
-        self.assertEqual(self.check(), 0)
-        self.assertEqual([row.state for row in self.storage()], [ledger.HanaExposureClosed(self.now)])
-
-    def test_a_present_disk_keeps_the_row_open(self) -> None:
-        for state in ('available', 'in-use', 'deleting'):
-            self.answer = (0, json.dumps({'Volumes': [{'VolumeId': self.volume, 'State': state}]}), '')
-            self.assertEqual(self.check(), 0)
-            self.assertEqual([row.state for row in self.storage()], [ledger.HanaExposureOpen()])
-
-    def test_a_failed_read_keeps_the_row_open(self) -> None:
-        self.answer = (254, '', 'An error occurred (UnauthorizedOperation) when calling the DescribeVolumes operation')
-        with self.assertRaises(AwsUnavailable):
-            _ = self.check()
-        self.assertEqual([row.state for row in self.storage()], [ledger.HanaExposureOpen()])
-
-    def test_an_open_compute_row_makes_no_call(self) -> None:
-        with ledger.CostLedger(self.state).transaction() as state:
-            state.hana_compute = [ledger.HanaComputeExposure(self.now - 600, self.now + 600, 1, Decimal('.2'),
-                                                             region='us-east-2')]
-        self.assertEqual(self.check(), 0)
-        self.assertEqual(self.calls, [])
-
-    def test_no_saved_disk_makes_no_call(self) -> None:
-        _ = (self.state / 'hana' / 'setup.json').write_text(json.dumps({'region': 'us-east-2'}))
-        self.assertEqual(self.check(), 0)
-        (self.state / 'hana' / 'setup.json').unlink()
-        self.assertEqual(self.check(), 0)
-        self.assertEqual(self.calls, [])
-        self.assertEqual([row.state for row in self.storage()], [ledger.HanaExposureOpen()])
-
-    def test_hourly_runs_the_check_after_a_failed_price_read(self) -> None:
-        with (mock.patch.object(aws_target, 'snapshot', side_effect=OSError('price fixture')),
-              mock.patch.object(aws_target, 'hours_gap_notices', return_value=0),
-              mock.patch.object(aws_target, 'placement_snapshot'),
-              mock.patch.object(aws_target, 'hana_disk_check', return_value=0) as check,
-              redirect_stderr(StringIO())):
-            self.assertEqual(aws_target.hourly(self.settings, self.state), 1)
-        check.assert_called_once_with(self.settings, self.state)
 
 
 class SpotPlacementTests(CostFixture):

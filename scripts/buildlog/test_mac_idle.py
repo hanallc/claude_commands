@@ -25,11 +25,12 @@ from zoneinfo import ZoneInfo
 
 
 from scripts.buildlog import index
+from scripts.build_hold.build_hold_test_support import fixture_hold_words
 from scripts.buildlog import mac_idle, mac_idle_alert, machine_watch
 from scripts.mac_test import eligibility, offload, mac_test
 from scripts.build_queue import admission_protocol as wire, admission_client
 from scripts.build_queue.admission_test_support import AdmissionFixture, caller_admission
-from scripts.buildlog.mac_idle_test_support import write_idle_alert
+from scripts.buildlog.mac_idle_test_support import UNRECORDED_WORDS, write_idle_alert
 from scripts.buildlog.mac_idle_test_support import NotificationGuardedTestCase, NotificationTransportBlocked, PrivateSenderAcceptance, private_sender_acceptance
 from scripts.build_targets import target_config
 from scripts.direct import step_record
@@ -39,6 +40,7 @@ from scripts.message import send
 from scripts.buildlog.test_index import use_test_log
 from scripts.direct.verify_mac_memory_retry_test_support import VerifyMacMemoryRetryFixture
 from scripts.lib.process_group import send_process_group
+from scripts.production import hold_words
 
 use_test_log()
 REAL_NOTIFY_OUTAGE = mac_idle.notify_outage
@@ -519,22 +521,37 @@ done
                                   mac_idle.NatedevJobOnMac)
             ci.assert_called_once()
 
-    def block(self, holder: str = "research", detail: str = "P15 F11 L0 run", *, terminal: bool = False) -> None:
+    def block(self, holder: str = "research", detail: str = "P15 F11 L0 run", *, terminal: bool = False,
+              words: hold_words.HoldWords | hold_words.WordsNotRecorded = UNRECORDED_WORDS) -> None:
         since = datetime.fromtimestamp(1000, timezone.utc)
         delivery = (mac_test.HolderQueue(holder) if terminal else
                     mac_test.RecordedSession(holder, holder))
         block = mac_test.ActiveMacBlock(holder, detail, since,
             since + timedelta(hours=4), delivery, mac_test.NO_SHOWRUNNER,
-            "off_before", mac_test.FREE_MESSAGE_NOT_NEEDED)
+            "off_before", mac_test.FREE_MESSAGE_NOT_NEEDED, words=words)
         mac_idle.write_record(self.paths.mac_state / "block.json", mac_test.block_record(block))
 
     def test_terminal_block_from_real_encoder_alerts_instead_of_becoming_unreadable(self) -> None:
-        self.block(terminal=True)
+        words = fixture_hold_words()
+        self.block(terminal=True, words=words)
         with mock.patch.object(mac_idle, "notify_outage", return_value=True) as notify:
             mac_idle.watch_once(self.paths, 1180)
         saved = mac_idle.read_record(self.paths.state / "alert.json")
         self.assertEqual((saved["state"], saved["cause"], saved["holder"]), ("idle", "blocked", "research"))
         notify.assert_called_once()
+        with mock.patch.dict(os.environ, {"USER_ZONE": "UTC"}):
+            line = mac_idle.view_alert_line(1180, ZoneInfo("UTC"))
+            self.assertIn(hold_words.words_line(words), line or "")
+
+        renewed_words = replace(words, quote="Keep the Mac on hold for the next render.")
+        self.block(terminal=True, words=renewed_words)
+        with mock.patch.dict(os.environ, {"USER_ZONE": "UTC"}):
+            zone = ZoneInfo("UTC")
+            self.assertIsNone(mac_idle.view_alert_line(1190, zone))
+            mac_idle.watch_once(self.paths, 1240)
+            renewed_line = mac_idle.view_alert_line(1240, zone) or ""
+            self.assertIn(hold_words.words_line(renewed_words), renewed_line)
+            self.assertNotIn(hold_words.words_line(words), renewed_line)
 
     def test_every_idle_pass_blocks_real_phone_and_showrunner_transports(self) -> None:
         for stage in ("notify_outage", "push_outage"):
@@ -811,46 +828,41 @@ done
         saved = mac_idle.read_record(self.paths.state / "alert.json")
         self.assertEqual((saved["messaged"], self.pushed()), (True, True))
 
-    def test_mac_off_on_purpose_sends_no_push_and_a_mac_in_use_still_pushes(self) -> None:
-        def offload_off() -> None:
-            _ = write_config_fixture(self.root / "build_targets.conf", "enabled.mac=off\n")
-
-        def offload_on() -> None:
-            _ = write_config_fixture(self.root / "build_targets.conf", "enabled.mac=on\n")
-
-        def mac_disabled() -> None:
-            _ = write_config_fixture(self.root / "build_targets.conf", "enabled.mac=off\n")
-
-        def mac_enabled() -> None:
-            _ = write_config_fixture(self.root / "build_targets.conf", "enabled.mac=on\n")
-
-        def unblock() -> None:
-            (self.paths.mac_state / "block.json").unlink()
-
+    def test_mac_switched_off_sends_no_message_and_a_switched_on_mac_pushes(self) -> None:
         push_at = self.push_at()
-        for signal_name, turn_off, turn_on in (("block", self.block, unblock), ("offload", offload_off, offload_on),
-                                               ("enabled", mac_disabled, mac_enabled)):
-            self.forget_outage()
-            turn_off()
-            self.begin_outage()
-            with self.subTest(signal=signal_name), \
-                 mock.patch.object(mac_idle, "notify_outage", return_value=True) as notify, \
-                 mock.patch.object(subprocess, "run",
-                                   return_value=subprocess.CompletedProcess[str]([], 0, "SENT", "")) as run:
-                for now in (1180, push_at, push_at + 60):
-                    self.watch(now)
-                run.assert_not_called()
-                notify.assert_called_once()
-                saved = mac_idle.read_record(self.paths.state / "alert.json")
-                self.assertEqual((saved["state"], self.pushed()), ("unreachable", False))
-                line = mac_idle_alert.alert_line(self.paths.state / "alert.json", push_at + 60, ZoneInfo("UTC"))
-                self.assertIn("MAC UNREACHABLE", line or "")
-                turn_on()
-                self.watch(push_at + 120)
-                run.assert_called_once()
-                command = cast(list[str], run.call_args.args[0])
-                self.assertEqual(command[command.index("--text-id") + 1], "mac_idle.unreachable")
-                self.assertTrue(self.pushed())
+        _ = write_config_fixture(self.root / "build_targets.conf", "enabled.mac=off\n")
+        self.begin_outage()
+        with mock.patch.object(mac_idle, "notify_outage", return_value=True) as notify, \
+             mock.patch.object(subprocess, "run",
+                               return_value=subprocess.CompletedProcess[str]([], 0, "SENT", "")) as run:
+            for now in (1180, push_at, push_at + 60):
+                self.watch(now)
+            run.assert_not_called()
+            # The machine switch is the one switch: enabled.mac=off sends no message (List 2531).
+            notify.assert_not_called()
+            saved = mac_idle.read_record(self.paths.state / "alert.json")
+            self.assertEqual((saved["state"], self.pushed()), ("unreachable", False))
+            line = mac_idle_alert.alert_line(self.paths.state / "alert.json", push_at + 60, ZoneInfo("UTC"))
+            self.assertIn("MAC UNREACHABLE", line or "")
+            _ = write_config_fixture(self.root / "build_targets.conf", "enabled.mac=on\n")
+            self.watch(push_at + 120)
+            run.assert_called_once()
+            command = cast(list[str], run.call_args.args[0])
+            self.assertEqual(command[command.index("--text-id") + 1], "mac_idle.unreachable")
+            self.assertTrue(self.pushed())
+
+    def test_a_blocked_mac_that_does_not_answer_still_pushes(self) -> None:
+        # A block stops work, not messages: with the switch on, an outage is an error (List 2531).
+        self.block()
+        self.begin_outage()
+        with mock.patch.object(mac_idle, "notify_outage", return_value=True) as notify, \
+             mock.patch.object(subprocess, "run",
+                               return_value=subprocess.CompletedProcess[str]([], 0, "SENT", "")) as run:
+            for now in (1180, self.push_at()):
+                self.watch(now)
+            notify.assert_called_once()
+            run.assert_called_once()
+        self.assertTrue(self.pushed())
 
     def test_a_push_ended_by_turning_the_mac_off_goes_again_when_the_mac_is_in_use(self) -> None:
         self.begin_outage()
@@ -1421,8 +1433,9 @@ done
             self.assertEqual(mac_idle.main(["cleared", "--since", "1000"]), 0)
             _ = write_config_fixture(self.root / "build_targets.conf", "enabled.mac=on\n")
             self.assertEqual(mac_idle.main(["cleared", "--since", "1000"]), 1)
+            # A block stops work, not messages: the push stays (List 2531).
             self.block()
-            self.assertEqual(mac_idle.main(["cleared", "--since", "1000"]), 0)
+            self.assertEqual(mac_idle.main(["cleared", "--since", "1000"]), 1)
 
 
     def test_alert_boundary_validates_fields_and_line_is_fast_without_subprocess(self) -> None:

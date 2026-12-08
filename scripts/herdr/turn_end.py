@@ -508,7 +508,7 @@ def _finish_completion(row: staff.StaffRow, parent: staff.StaffRow, run: Path, p
                        instance: str, delivery: pass_recorder.DispatchDelivery,
                        completion: progress_history.HookCompletion,
                        state: worker_panes.WorkerPane | worker_panes.WorkerNotObserved, *,
-                       pane: worker.CloseCompletedPane | worker.ReuseCompletedPane | worker.KeepCompletedPane = worker.CloseCompletedPane.CLOSE,
+                       pane: worker_panes.CloseCompletedPane | worker_panes.ReuseCompletedPane | worker_panes.KeepCompletedPane = worker_panes.CloseCompletedPane.CLOSE,
                        lock: worker_panes.WorkerLockHold | worker_panes.WorkerLockAtUse = worker_panes.WorkerLockAtUse.ACQUIRE,
                        after_pass_recorded: Callable[[], None] = _no_notice,
                        ) -> TurnDecision:
@@ -540,7 +540,7 @@ def _finish_completion(row: staff.StaffRow, parent: staff.StaffRow, run: Path, p
     decision = _prepare_notice(row.name, parent, run, {**passed, "hook_completion": asdict(completion)},
                                instance, outcome, path, reply, _completion_notice_details(completion),
                                notice_type=_result_notice_type(outcome, reply, delivery),
-                               defer_notice=not isinstance(pane, worker.CloseCompletedPane))
+                               defer_notice=not isinstance(pane, worker_panes.CloseCompletedPane))
     if outcome != TurnOutcome.LATE_DONE and passed.get("status") in ("active", "refused"):
         slot = str(passed.get("team_slot", row.name))
         progress_history.complete_dispatch(run, slot, instance,
@@ -548,7 +548,7 @@ def _finish_completion(row: staff.StaffRow, parent: staff.StaffRow, run: Path, p
         if outcome == TurnOutcome.DONE and progress_history.dispatch_completed(run, slot, instance):
             _clear_pending_done(run, row, instance, delivery)
     after_pass_recorded()
-    if isinstance(pane, worker.KeepCompletedPane):
+    if isinstance(pane, worker_panes.KeepCompletedPane):
         return decision
 
     def finalize(hold: worker_panes.WorkerLockHold) -> TurnOutcome:
@@ -563,7 +563,7 @@ def _finish_completion(row: staff.StaffRow, parent: staff.StaffRow, run: Path, p
                 or saved.finished or not _same_completion(saved, completion)):
             return outcome
         current_state = state
-        if (isinstance(lock, worker_panes.WorkerLockAtUse) and isinstance(pane, worker.CloseCompletedPane)
+        if (isinstance(lock, worker_panes.WorkerLockAtUse) and isinstance(pane, worker_panes.CloseCompletedPane)
                 and saved.pane_closed and isinstance(state, worker_panes.ClosedWorker)):
             current_state = worker_panes.observe_worker(parent.id, member, record)
         return _finalize_completion(member, parent, run, instance, delivery, saved, current_state, hold, pane)
@@ -583,7 +583,7 @@ def _finish_completion(row: staff.StaffRow, parent: staff.StaffRow, run: Path, p
 def _finalize_completion(row: staff.StaffRow, parent: staff.StaffRow, run: Path, instance: str,
                          delivery: pass_recorder.DispatchDelivery, completion: progress_history.HookCompletion,
                          state: worker_panes.WorkerPane | worker_panes.WorkerNotObserved,
-                         hold: worker_panes.WorkerLockHold, pane: worker.CloseCompletedPane | worker.ReuseCompletedPane,
+                         hold: worker_panes.WorkerLockHold, pane: worker_panes.CloseCompletedPane | worker_panes.ReuseCompletedPane,
                          ) -> TurnOutcome:
     from scripts.direct import assign
 
@@ -591,18 +591,18 @@ def _finalize_completion(row: staff.StaffRow, parent: staff.StaffRow, run: Path,
 
     try:
         name = staff.WorkerName.parse(row.name)
-        if (isinstance(pane, worker.ReuseCompletedPane) and not completion.role_released
+        if (isinstance(pane, worker_panes.ReuseCompletedPane) and not completion.role_released
                 and delivery.actions.held_role == pane.held_role):
             completion = replace(completion, role_released=True)
             progress_history.save_hook_completion(run, instance, completion)
-        if isinstance(pane, worker.ReuseCompletedPane) and not completion.pane_closed:
+        if isinstance(pane, worker_panes.ReuseCompletedPane) and not completion.pane_closed:
             if completion.outcome in (TurnOutcome.DONE, TurnOutcome.LATE_DONE):
                 evidence = worker.completion_close_evidence(row, delivery, run=run, reply_file=completion.reply_file)
                 if isinstance(evidence, worker_panes.Kept):
                     raise ValueError(evidence.blocker)
             completion = replace(completion, pane_closed=True)
             progress_history.save_hook_completion(run, instance, completion)
-        if isinstance(pane, worker.CloseCompletedPane) and not (
+        if isinstance(pane, worker_panes.CloseCompletedPane) and not (
                 completion.pane_closed and isinstance(state, worker_panes.ClosedWorker)):
             # Reuse can save the flag while the pane is still open.
             completion = replace(completion, pane_closed=False)
@@ -653,7 +653,7 @@ def _finalize_completion(row: staff.StaffRow, parent: staff.StaffRow, run: Path,
         progress_history.save_hook_completion(run, instance, completion)
     route = pass_notices.Route(instance, parent.id, row.name)
     sender = completion.sender_native_id or _native_sender(row)
-    if isinstance(pane, worker.CloseCompletedPane):
+    if isinstance(pane, worker_panes.CloseCompletedPane):
         pass_notices.import_legacy_diagnostics(run, route, sender)
     _ = pass_notices.stage_diagnostics(run, route, sender, pending)
     details = tuple(dict.fromkeys((*completion.details, *pending)))
@@ -665,7 +665,7 @@ def _finalize_completion(row: staff.StaffRow, parent: staff.StaffRow, run: Path,
         detached_runs.stage_worker_stop_results(run, row, instance)
     if stopped:
         _defer_stopped_diagnostics(hold, run, row.id)
-    elif isinstance(pane, worker.CloseCompletedPane):
+    elif isinstance(pane, worker_panes.CloseCompletedPane):
         hold.defer_until_unlock((run, instance, "completion diagnostics"),
                                 lambda: _deliver_completion_diagnostics(run, instance))
     if ready_to_finish:
@@ -678,7 +678,7 @@ def _finalize_completion(row: staff.StaffRow, parent: staff.StaffRow, run: Path,
             if (passed.get("instance_id") == instance
                     and detached_runs.acknowledge_worker_completion(run, row, passed) == detached_runs.CompletionReplay.RETRY):
                 return TurnOutcome.RETRY_EVIDENCE
-        if isinstance(pane, worker.CloseCompletedPane):
+        if isinstance(pane, worker_panes.CloseCompletedPane):
             _remove_completed_restart(row, delivery)
     return outcome
 
@@ -702,7 +702,7 @@ def _retry_saved_done_notice(run: Path, name: str, instance: str) -> None:
 
 def recover_completion(row: staff.StaffRow, parent: staff.StaffRow, run: Path,
                        hold: worker_panes.WorkerLockHold, *, record: staff.StaffSnapshot,
-                       pane: worker.CloseCompletedPane | worker.ReuseCompletedPane | worker.KeepCompletedPane = worker.CloseCompletedPane.CLOSE,
+                       pane: worker_panes.CloseCompletedPane | worker_panes.ReuseCompletedPane | worker_panes.KeepCompletedPane = worker_panes.CloseCompletedPane.CLOSE,
                        ) -> worker.CompletionRecovery:
     """Recover the pass before restore closes the pane or dispatch reuses it."""
     _defer_stopped_diagnostics(hold, run, row.id)
@@ -735,7 +735,7 @@ def recover_completion(row: staff.StaffRow, parent: staff.StaffRow, run: Path,
             if recovered == StoppedReplyRecovery.WAITING_ON_REAP:
                 return worker.CompletionRecovery.WAITING_ON_REAP
             completion = recovered if isinstance(recovered, progress_history.HookCompletion) else saved
-            close = isinstance(pane, worker.CloseCompletedPane)
+            close = isinstance(pane, worker_panes.CloseCompletedPane)
             _ = _stopped_notice(row, parent, run, passed, completion, defer_notice=not close).send_notice()
             if close and (reply_ended or isinstance(recovered, progress_history.HookCompletion)):
                 state = worker_panes.observe_worker(parent.id, row, record)
@@ -763,19 +763,19 @@ def recover_completion(row: staff.StaffRow, parent: staff.StaffRow, run: Path,
         raise ValueError(f"{row.name}: the saved DONE has no accepted dispatch receipt")
     if not isinstance(completion, progress_history.HookCompletion):
         return worker.CompletionRecovery.NO_PENDING_NOTICE
-    if isinstance(pane, worker.KeepCompletedPane):
+    if isinstance(pane, worker_panes.KeepCompletedPane):
         if passed.get("status") in ("active", "refused"):
             _ = _finish_completion(row, parent, run, passed, instance, delivery, completion,
                                    worker_panes.WorkerNotObserved.CURRENT, pane=pane, lock=hold)
         return worker.CompletionRecovery.NO_PENDING_NOTICE
     state = worker_panes.observe_worker(parent.id, row, record)
-    if saved_done and isinstance(pane, worker.ReuseCompletedPane) and isinstance(state, worker_panes.OpenWorker):
+    if saved_done and isinstance(pane, worker_panes.ReuseCompletedPane) and isinstance(state, worker_panes.OpenWorker):
         _retry_saved_done_notice(run, row.name, instance)
     if completion.finished:
-        if isinstance(pane, worker.CloseCompletedPane) and isinstance(state, worker_panes.ClosedWorker):
+        if isinstance(pane, worker_panes.CloseCompletedPane) and isinstance(state, worker_panes.ClosedWorker):
             _remove_completed_restart(row, delivery)
         return worker.CompletionRecovery.NO_PENDING_NOTICE
-    if isinstance(pane, worker.ReuseCompletedPane):
+    if isinstance(pane, worker_panes.ReuseCompletedPane):
         late = f"late result of pass {instance} in run {run.name}"
         if late not in completion.details:
             completion = replace(completion, details=(*completion.details, late))
@@ -983,7 +983,7 @@ def _record_stopped_reply(row: staff.StaffRow, parent: staff.StaffRow, run: Path
 
 def _stopped_reply_wait(recovery: StoppedReplyRecovery, state: worker_panes.WorkerPane | worker_panes.WorkerNotObserved,
                         receipt: progress_history.StoppedPassReceipt,
-                        pane: worker.CloseCompletedPane | worker.ReuseCompletedPane | worker.KeepCompletedPane,
+                        pane: worker_panes.CloseCompletedPane | worker_panes.ReuseCompletedPane | worker_panes.KeepCompletedPane,
                         ownership: StoppedPassPane = StoppedPassPane.CURRENT,
                         ) -> worker.CompletionRecovery | StoppedReplyCanEnd:
     if recovery == StoppedReplyRecovery.WAITING_ON_REAP:
@@ -995,7 +995,7 @@ def _stopped_reply_wait(recovery: StoppedReplyRecovery, state: worker_panes.Work
     if isinstance(state, (worker_panes.StoppedWorker, worker_panes.ClosedWorker)):
         return StoppedReplyCanEnd.ENDED
     if isinstance(state, worker_panes.OpenWorker) and state.status.idle:
-        if recovery == StoppedReplyRecovery.UNVERIFIED or (isinstance(pane, worker.ReuseCompletedPane)
+        if recovery == StoppedReplyRecovery.UNVERIFIED or (isinstance(pane, worker_panes.ReuseCompletedPane)
                 and isinstance(receipt.results, progress_history.LinkedResultsForStoppedPass)):
             return StoppedReplyCanEnd.ENDED
     return worker.CompletionRecovery.WAITING_ON_REPLY
@@ -1005,13 +1005,13 @@ def _finalize_stopped(row: staff.StaffRow, parent: staff.StaffRow, run: Path, in
                       delivery: progress_history.DispatchDelivery, receipt: progress_history.StoppedPassReceipt,
                       completion: progress_history.HookCompletion,
                       state: worker_panes.WorkerPane | worker_panes.WorkerNotObserved,
-                      hold: worker_panes.WorkerLockHold, pane: worker.CloseCompletedPane | worker.ReuseCompletedPane, *,
+                      hold: worker_panes.WorkerLockHold, pane: worker_panes.CloseCompletedPane | worker_panes.ReuseCompletedPane, *,
                       report: Callable[[str], None] | None = None,
                       ownership: StoppedPassPane = StoppedPassPane.CURRENT) -> worker.CompletionRecovery:
     if completion.finished:
         return worker.CompletionRecovery.NO_PENDING_NOTICE
     # A pending notice blocks only a close. A dispatch that reuses the pane continues.
-    if isinstance(pane, worker.CloseCompletedPane) and not pass_notices.is_settled(run, instance, TurnOutcome.STOPPED):
+    if isinstance(pane, worker_panes.CloseCompletedPane) and not pass_notices.is_settled(run, instance, TurnOutcome.STOPPED):
         return worker.CompletionRecovery.PENDING_CLOSE
     recovered = _record_stopped_reply(row, parent, run, receipt, completion)
     if isinstance(recovered, worker.DispatchEvidenceUnknown):
@@ -1024,7 +1024,7 @@ def _finalize_stopped(row: staff.StaffRow, parent: staff.StaffRow, run: Path, in
         progress_history.save_hook_completion(run, instance, completion)
     else:
         completion = recovered
-    if not completion.pane_closed and isinstance(pane, worker.CloseCompletedPane):
+    if not completion.pane_closed and isinstance(pane, worker_panes.CloseCompletedPane):
         name = staff.WorkerName.parse(row.name)
         try:
             with redirect_stderr(io.StringIO()):
@@ -1143,7 +1143,7 @@ def _close_stopped_after_notice(row: staff.StaffRow, parent: staff.StaffRow, run
 
 def _stopped_pane_use(row: staff.StaffRow, run: Path, receipt: progress_history.StoppedPassReceipt,
                       stopped: dict[str, object], record: staff.StaffSnapshot,
-                      ) -> tuple[worker.CloseCompletedPane | worker.ReuseCompletedPane, StoppedPassPane] | worker.DispatchEvidenceUnknown:
+                      ) -> tuple[worker_panes.CloseCompletedPane | worker_panes.ReuseCompletedPane, StoppedPassPane] | worker.DispatchEvidenceUnknown:
     try:
         current_run = worker_panes.worker_run(row, record=record)
         current = worker_panes.worker_pass(row, current_run, record=record)
@@ -1153,16 +1153,16 @@ def _stopped_pane_use(row: staff.StaffRow, run: Path, receipt: progress_history.
                 and isinstance(current_start, (int, float)) and isinstance(stopped_start, (int, float))
                 and current_start > stopped_start):
             held = progress_history.dispatch_delivery(current).actions.held_role
-            return worker.ReuseCompletedPane(held), StoppedPassPane.REPLACED
+            return worker_panes.ReuseCompletedPane(held), StoppedPassPane.REPLACED
         if (current_run.resolve() == run.resolve() and current_instance == receipt.instance_id
                 and (not receipt.worker_session or receipt.worker_session == row.current_session)):
-            return worker.CloseCompletedPane.CLOSE, StoppedPassPane.CURRENT
+            return worker_panes.CloseCompletedPane.CLOSE, StoppedPassPane.CURRENT
         if not current and receipt.worker_session and receipt.worker_session == row.current_session:
             last = progress_history.last_dispatch(row.id)
             if isinstance(last, progress_history.DispatchHistoryUnknown):
                 return worker.DispatchEvidenceUnknown(last.reason)
             if isinstance(last, progress_history.RecordedDispatch) and last.instance_id == receipt.instance_id:
-                return worker.CloseCompletedPane.CLOSE, StoppedPassPane.CURRENT
+                return worker_panes.CloseCompletedPane.CLOSE, StoppedPassPane.CURRENT
     except (OSError, ValueError, recorder_state.OldRecorderState) as error:
         return worker.DispatchEvidenceUnknown(str(error))
     return worker.DispatchEvidenceUnknown("the saved session and dispatch do not confirm pane ownership")
@@ -1234,8 +1234,7 @@ def recover_stopped_in_run(run: Path, identity: staff.StaffId, *,
 
 def close_interrupted_worker(run: Path, identity: staff.StaffId) -> None:
     """Recover a stopped pass or close its idle pane when no notice is pending."""
-    if recover_stopped_in_run(run, identity) is not worker.CompletionRecovery.NO_PENDING_NOTICE:
-        return
+    recovery = recover_stopped_in_run(run, identity)
     record = staff.snapshot()
     row = record.by_id(identity)
     if row is None or row.kind != "worker":
@@ -1245,9 +1244,13 @@ def close_interrupted_worker(run: Path, identity: staff.StaffId) -> None:
         return
     name = staff.WorkerName.parse(row.name)
     with worker_panes.worker_lock(parent.id, name, blocking=True) as hold:
-        if isinstance(hold, worker_panes.Kept) or not hold.owns(row) or worker_panes.worker_run(row) != run:
+        if isinstance(hold, worker_panes.Kept) or not hold.owns(row):
             return
-        _ = worker_panes.close(parent.id, name, lock=hold)
+        try:
+            worker_panes.release_interrupted_assignment_statuses(row, (run,), lock=hold)
+        finally:
+            if recovery is worker.CompletionRecovery.NO_PENDING_NOTICE and worker_panes.worker_run(row) == run:
+                _ = worker_panes.close(parent.id, name, lock=hold)
 
 
 def _defer_stopped_diagnostics(hold: worker_panes.WorkerLockHold, run: Path, worker_id: staff.StaffId) -> None:

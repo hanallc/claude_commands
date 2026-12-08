@@ -131,8 +131,15 @@ td.dearest, tbody tr:hover td.dearest { background: var(--dearest); color: var(-
 #accounts td { vertical-align: top; white-space: normal; }
 #accounts td:first-child { white-space: nowrap; }
 /* nate, List 951: a limit that is not in AWS yet says so until the List 950 deploy. */
-#accounts .later { margin-left: 6px; padding: 1px 6px; border: 1px solid var(--warning); border-radius: 4px;
+#accounts .later, #image-storage .replaced { margin-left: 6px; padding: 1px 6px; border: 1px solid var(--warning); border-radius: 4px;
   color: var(--warning); font-size: 0.78rem; white-space: nowrap; }
+#image-storage[hidden] { display: none; }
+#image-storage .image-read { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
+#image-storage .image-period { display: flex; align-items: center; gap: 8px; margin-top: 10px; }
+#image-storage .image-older { margin-top: 8px; }
+#image-storage .image-read-label { color: var(--ink-2); font-size: 0.86rem; }
+#image-storage .region-name { color: var(--ink-2); }
+#image-storage tfoot :is(th, td) { padding-top: 8px; color: var(--ink); font-weight: 700; border-bottom: 0; }
 #quota-help a, #quota-requests a { color: var(--ink); overflow-wrap: anywhere; }
 #quota-help p, .quota-requests p { margin: 0; color: var(--ink-2); }
 #quota-help p + p { margin-top: 4px; }
@@ -151,6 +158,31 @@ __PAGE_TITLE__
   <div class="tiles" id="spend-tiles"></div>
   <p class="note" id="spend-note"></p>
   <div id="limit-notes"></div>
+</section>
+<section class="card" id="image-storage" aria-labelledby="image-storage-heading" hidden>
+  <div class="card-head">
+    <h2 id="image-storage-heading">Image storage</h2>
+    <div class="image-read">
+      <span class="image-read-label">Last read <time></time></span>
+      <span class="filter"><button type="button" id="image-read-now">Read now</button></span>
+    </div>
+  </div>
+  <p class="note" id="image-read-status" role="status" hidden></p>
+  <div class="image-period">
+    <span class="regions-label" id="image-period-label">Period</span>
+    <div class="filter" role="group" aria-labelledby="image-period-label" id="image-periods"></div>
+  </div>
+  <p class="note">Estimated costs by UTC day. The total includes copies with a recorded price.</p>
+  <div class="scroll">
+    <table>
+      <thead><tr></tr></thead>
+      <tbody></tbody>
+      <tfoot><tr></tr></tfoot>
+    </table>
+  </div>
+  <div class="image-older" hidden>
+    <span class="filter"><button type="button" id="image-older">Show older days</button></span>
+  </div>
 </section>
 <nav class="regions" data-page-top-offset aria-label="AWS table filters">
   <span class="regions-label" id="geographies-label">Geography</span>
@@ -508,6 +540,96 @@ addEventListener("resize", markOverflow);
 
 function scopeCosts() {
   return data.runs.find(entry => entry.scope === scope) || data.runs[0];
+}
+
+const imagePeriods = [["day", "Day"], ["week", "Week"], ["month", "Month"], ["year", "Year"]];
+const imageShortDay = new Intl.DateTimeFormat("en-US", {timeZone: "UTC", month: "short", day: "numeric"});
+const imageMonth = new Intl.DateTimeFormat("en-US", {timeZone: "UTC", month: "short", year: "numeric"});
+const imageMoney = new Intl.NumberFormat("en-US", {style: "currency", currency: "USD"});
+let imagePeriod = "month";
+let imageShowAllDays = false;
+const imageControls = document.getElementById("image-periods");
+const imageOlder = document.getElementById("image-older");
+
+for (const [period, label] of imagePeriods) {
+  imageControls.appendChild(button(label, "period", period, next => {
+    imagePeriod = next;
+    drawImageStorage();
+    markOverflow();
+  }));
+}
+imageOlder.addEventListener("click", () => {
+  imageShowAllDays = !imageShowAllDays;
+  drawImageStorage();
+  markOverflow();
+});
+
+function imageCostHeading(day) {
+  const start = new Date(day + "T00:00:00Z");
+  if (imagePeriod === "year") return "Cost " + day.slice(0, 4);
+  if (imagePeriod === "month") return "Cost " + imageMonth.format(start);
+  return (imagePeriod === "week" ? "Cost week of " : "Cost ") + imageShortDay.format(start);
+}
+
+function drawImageStorage() {
+  const section = document.getElementById("image-storage");
+  const storage = data.image_storage;
+  section.hidden = !storage;
+  if (!storage) return;
+  for (const control of imageControls.children) {
+    control.setAttribute("aria-pressed", String(control.dataset.period === imagePeriod));
+  }
+  const stamp = section.querySelector("time");
+  stamp.dateTime = storage.last_read_at;
+  stamp.textContent = storage.last_read_label;
+  const dates = storage.periods[imagePeriod];
+  const olderDays = imagePeriod === "day" ? Math.max(0, dates.length - 14) : 0;
+  imageOlder.closest(".image-older").hidden = !olderDays;
+  imageOlder.textContent = imageShowAllDays ? "Show fewer days" :
+    `Show ${olderDays} older ${olderDays === 1 ? "day" : "days"}`;
+  const offset = imageShowAllDays ? 0 : olderDays;
+  const columns = ["Region", "Name", "Image", "Size", "Age"];
+  const headers = [...columns, ...dates.slice(offset).map(imageCostHeading)].map((label, index) => {
+    const cell = element("th", label, index >= 3 ? "n" : "");
+    cell.scope = "col";
+    return cell;
+  });
+  section.querySelector("thead tr").replaceChildren(...headers);
+  const totals = dates.slice(offset).map(() => 0);
+  const rows = storage.rows.map(image => {
+    const row = element("tr");
+    const name = element("td", image.name);
+    if (image.replaced) name.append(" ", element("span", "Replaced", "replaced"));
+    row.append(element("td", image.region), element("td", data.region_names[image.region] ?? "", "region-name"),
+      name, element("td", `${image.size_gib} GiB`, "n"), element("td", `${image.age_days} d`, "n"));
+    const costs = image.costs[imagePeriod];
+    totals.forEach((_, index) => {
+      const cents = costs?.[index + offset];
+      if (cents !== undefined) totals[index] += cents;
+      row.appendChild(element("td", cents === undefined ? "no price" : imageMoney.format(cents / 100), "n"));
+    });
+    return row;
+  });
+  for (const error of storage.errors) {
+    const row = element("tr");
+    const message = element("td", error.text);
+    message.colSpan = headers.length - 2;
+    row.append(element("td", error.region), element("td", data.region_names[error.region] ?? "", "region-name"), message);
+    rows.push(row);
+  }
+  if (!rows.length) {
+    const row = element("tr");
+    const message = element("td", "No images found.");
+    message.colSpan = headers.length;
+    row.appendChild(message);
+    rows.push(row);
+  }
+  section.querySelector("tbody").replaceChildren(...rows);
+  const total = element("th", "Total");
+  total.scope = "row";
+  total.colSpan = columns.length;
+  section.querySelector("tfoot tr").replaceChildren(total,
+    ...totals.map(cents => element("td", imageMoney.format(cents / 100), "n")));
 }
 
 function priceHeader(row, name, unit, className, sortColumn) {
@@ -935,6 +1057,7 @@ function drawHours() {
 }
 
 function draw() {
+  drawImageStorage();
   drawPrices();
   drawPlacementScores();
   fill(document.getElementById("gate-time-price"), data.gateTimePrice,
@@ -1084,7 +1207,37 @@ async function loadAws(supersede = false, current = () => true) {
   draw();
   return {readAt: data.read_at, renderSeconds: data.render_seconds};
 }
-createPageRefresh(loadAws,()=>0,()=>'',{readAt:data.read_at,renderSeconds:data.render_seconds});
+const updates = createPageRefresh(loadAws,()=>0,()=>'',{readAt:data.read_at,renderSeconds:data.render_seconds});
+const imageReadButton = document.getElementById("image-read-now");
+const imageReadStatus = document.getElementById("image-read-status");
+
+function showImageReadStatus(text) {
+  imageReadStatus.textContent = text;
+  imageReadStatus.hidden = !text;
+}
+
+imageReadButton.addEventListener("click", async () => {
+  const focused = imageReadButton === document.activeElement;
+  imageReadButton.disabled = true;
+  showImageReadStatus("Reading images…");
+  updates.abandon();
+  try {
+    const response = await fetch("/console/aws/image-read", {method: "POST",
+      headers: {"Content-Type": "application/x-www-form-urlencoded"},
+      body: new URLSearchParams({read_images: "now"})});
+    if (!response.ok) {
+      const result = await response.json().catch(() => ({}));
+      throw new Error(result.reason || "Image storage could not be read. Try again.");
+    }
+    await updates.refresh(true);
+    showImageReadStatus("");
+  } catch (error) {
+    showImageReadStatus(error.message || "Image storage could not be read. Try again.");
+  } finally {
+    imageReadButton.disabled = false;
+    if (focused && document.activeElement === document.body) imageReadButton.focus({preventScroll: true});
+  }
+});
 </script>
 </body>
 </html>

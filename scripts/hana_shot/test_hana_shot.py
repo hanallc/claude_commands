@@ -3035,6 +3035,19 @@ class MacConsoleTests(BuildLogIsolatedTest):
             self.assertIs(hana_shot.probe_mac_console(None, 0.5), hana_shot.MacConsole.UNLOCKED)
         run.assert_called_once_with(IOREG, stdin=subprocess.DEVNULL, capture_output=True, check=False, timeout=0.5)
 
+    def test_mac_switch_off_stops_the_lock_push_and_ends_an_open_one(self) -> None:
+        """List 2531: enabled.mac=off sends no Mac lock push, and its clear check then passes."""
+        session = cast(hana_shot.Session, mock.Mock(spec=hana_shot.Session, mac_lock_alert_sent=False))
+        with (
+            mock.patch("scripts.mac_test.mac_test.machine_switched_off", return_value=True) as switched_off,
+            mock.patch.object(push_texts, "send_user_push", side_effect=AssertionError("no push")),
+            mock.patch.object(process_start, "process_start", side_effect=AssertionError("no probe")),
+        ):
+            hana_shot.Session.send_mac_lock_alert(session)
+            self.assertTrue(session.mac_lock_alert_sent)
+            self.assertEqual(hana_shot.main(["--mac-lock-cleared", "123", "100", REMOTE_HOST]), 0)
+        switched_off.assert_called_with("mac")
+
     def test_mac_alert_clear_command_checks_the_process_identity_and_lock(self) -> None:
         ready, locked, unavailable = (
             hana_shot.MacConsole.UNLOCKED, hana_shot.MacConsole.LOCKED, hana_shot.MacConsole.UNAVAILABLE,
