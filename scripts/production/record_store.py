@@ -1347,10 +1347,11 @@ def record_number_lock(kind: RecordKind, *, wait: bool = True) -> Generator[None
 
 @contextmanager
 def record_numbers(kind: RecordKind, read_id: Callable[[Path], str], *,
-                   existing_only: bool = False) -> Generator[LockedRecordNumbers]:
+                   existing_only: bool = False, wait: bool = True) -> Generator[LockedRecordNumbers]:
     """Hold one sequence lock across its checks and native publication."""
     path = _sequence_path(kind)
-    lock = existing_writer_lock(path.with_suffix(".lock")) if existing_only else record_number_lock(kind)
+    lock = (existing_writer_lock(path.with_suffix(".lock")) if existing_only else
+            record_number_lock(kind) if wait else record_number_lock(kind, wait=False))
     with lock:
         yield LockedRecordNumbers(kind, read_id, _read_high_water(path))
 

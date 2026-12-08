@@ -26,7 +26,8 @@ The nightly run sends type diagnostics to the units that changed the code.
 The user receives a push after the nightly run or after sdlc assigns the fix.
 A failure before the checks start sends the reason and the next run time.
 Silence keeps the newest result.
-A unit checkpoint commit without its Change-Review line is refused before the merge. After the
+Before the merge, the gate requires a Change-Review line on each incoming non-merge commit.
+A commit that changes only Markdown or only tests can omit the line. After the
 push, each visible change becomes a row in the change-review list that --change-review names, or
 the production's top-level showrunner keeps (`change_review.list_path`), with the doc stamped into
 its frontmatter; the first row creates a missing list, and the list commits itself in its vault.
@@ -89,12 +90,14 @@ from scripts.lib import process_group
 from scripts.lib.process_start import Started, Unreadable, Zombie, process_start
 from scripts.copies import copies
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
-from scripts.lib import build_folders, cancellation, conf, git_files, land_main, unit_runs, waiting_rows
+from scripts.herdr.pane_launch import BERTH_SESSION_ENV, CODE_MODE_ENV
+from scripts.lib import build_folders, cancellation, conf, git_files, land_main, session_folder, unit_runs, waiting_rows
 from scripts.lib.atomic_file import create_text_atomic, write_text_atomic
 from scripts.lib.build_steps import (
     CLAIM_FAILURE_SUFFIX, gate_job_for_command, gate_job_from_process, gate_natedev_only_flag,
     gate_target_kind, read_step_names,
 )
+from scripts.lib.waiting_rows import matching_worktree_entries
 from scripts.lint import memory_admit
 from scripts.production import affected_modules, showrunners, staff  # noqa: E402
 from scripts.production.gate_modules import GateRefused, discover_test_modules, is_test_module, test_module_name
@@ -546,10 +549,9 @@ def gate_memory_limit_gib() -> float:
     return value
 
 
-# The Gate memory stop, Gate time limit and Nightly build sweep rows on the Alerts page (scripts/alerts/registry.py).
+# The Gate memory stop and Gate time limit rows on the Alerts page.
 MEMORY_STOP_ALERT = 61
 GATE_TIME_ALERT = 62
-NIGHTLY_SWEEP_ALERT = 63
 
 
 def tell_memory_stop(repo: Path, job: RunningGateJob, limit_gib: float,
@@ -1560,6 +1562,14 @@ def start_gate_job(suite: str, path: Path, argv: Sequence[str], repo: Path,
 
 
 GATE_MODULE_OWNER = "gate module"
+_MODULE_CALLER_VARIABLES = frozenset({
+    *copies.CALLER_ROUTE_VARIABLES,
+    CODE_MODE_ENV, BERTH_SESSION_ENV, session_folder.FOLDER_ENV,
+    "BASH_ENV", "CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "CLAUDE_SESSION_NAME", "CLAUDE_ENV_FILE",
+    "CODEX_THREAD_ID", "CODEX_SESSION_ID", "CODEX_TOOL_CALL_ID",
+    "HERDR_AGENT_PANE", "HERDR_ENV", "HERDR_PANE_ID", "HERDR_SESSION", "HERDR_SOCKET_PATH",
+    "HERDR_TAB_ID", "HERDR_WORKSPACE_ID", "TMUX", "TMUX_PANE", "TMP", "TEMP",
+})
 # One process imports each test module, so its bytecode file gives no gain.
 _TEST_MODULE_PATH = re.compile(r"(^|/)test_[^/]*[.]py$")
 # Flags 3 mark a bytecode file that checks the hash of its source at each import.
@@ -1620,7 +1630,10 @@ def compile_bytecode(repo: Path) -> None:
 
 
 def test_module_environment(root: Path, environment: dict[str, str]) -> dict[str, str]:
-    """Give a module a private build log, private roots, and tripwires for tools and live memory."""
+    """Use private roots and remove the caller's launch variables.
+
+    Set tripwires for build tools and live memory.
+    """
     root = root.absolute()
     buildlog = root / "buildlog"
     buildlog.mkdir()
@@ -1639,10 +1652,9 @@ raise SystemExit(99)
         _ = executable.write_text(script)
         executable.chmod(0o755)
     cargo = str(root / "target")
-    # A module that a gate box or a timer runs inherits no owner; its queue requests still name one.
-    owner = admission_records.named_owner(environment, GATE_MODULE_OWNER)
-    # A module can run gate code, so it gets none of the caller's gate targets or placement.
-    inherited = {name: value for name, value in environment.items() if name not in copies.CALLER_ROUTE_VARIABLES}
+    inherited = {name: value for name, value in environment.items() if name not in _MODULE_CALLER_VARIABLES}
+    # Keep an explicit queue owner. Otherwise, name the module as the owner of its requests.
+    owner = admission_records.named_owner(inherited, GATE_MODULE_OWNER)
     roots = private_roots(root)
     return {**inherited, **owner, "PYTHONDONTWRITEBYTECODE": "1",
             build_folders.GATE_MODULE_FOLDER_ENV: str(root),
@@ -2490,7 +2502,17 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
     plan = admission_client.caller_step_plan()
     if isinstance(plan, admission_records.NoStepPlan):
         plan = admission_records.StepPlan(1, 1)
-    with ((gate_recovery(repo) if shared else private_gate_recovery(repo, gate_parent)) as recovery, record_suite(),
+    box_gate = isinstance(suite_location, GateBoxParent)
+    # A custom box root can differ from its memory mount. Pass its checked boundary to the modules.
+    gate_info = gate_parent.stat() if box_gate and build_folders.gate_module_mount(gate_parent) != gate_parent else None
+    with ((build_folders.use_gate_publication_root(gate_parent) if box_gate else nullcontext()),
+          # The box account owns the box's host record, so a nested test box keeps its own record.
+          (build_folders.use_box_publication_home(Path.home()) if box_gate else nullcontext()),
+          (build_folders.use_guest_publication_home(suite_location.account_home)
+           if isinstance(suite_location, MacLinuxGuestGateParent) else nullcontext()),
+          (build_folders.verified_guest_removal_root(gate_parent, (gate_info.st_dev, gate_info.st_ino))
+           if gate_info is not None else nullcontext()),
+          (gate_recovery(repo) if shared else private_gate_recovery(repo, gate_parent)) as recovery, record_suite(),
           gate_temporary(recovery, folder_tool, gate_parent) as temporary,
           ExitStack() as module_folders,
           admission_client.declared_step(plan),
@@ -2817,7 +2839,7 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
 
 
 def promotion_edit_conflict(repo: Path, target: str, waiting: str = "") -> str:
-    """Name local edits on paths that the promotion changes.
+    """Name overlapping edits that differ from the target.
 
     Files that the pathspec `waiting` names hold waiting rows; the move keeps them.
     """
@@ -2825,26 +2847,30 @@ def promotion_edit_conflict(repo: Path, target: str, waiting: str = "") -> str:
     _ = environment.pop("GIT_INDEX_FILE", None)
     environment["GIT_OPTIONAL_LOCKS"] = "0"
 
-    def git(*arguments: str, index: str = "") -> bytes:
-        return subprocess.run(["git", *arguments], cwd=repo,
-                              env={**environment, **({"GIT_INDEX_FILE": index} if index else {})},
-                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True).stdout
+    def paths(*arguments: str, index: str = "") -> set[str]:
+        found = subprocess.run(["git", *arguments], cwd=repo, capture_output=True, check=True,
+                               env={**environment, **({"GIT_INDEX_FILE": index} if index else {})}).stdout
+        return set(os.fsdecode(found).split("\0")) - {""}
+
+    diff = ("diff", "--no-ext-diff", "--no-renames", "--name-only", "-z")
 
     try:
-        staged = git("diff", "--cached", "--no-ext-diff", "--no-renames", "--name-only", "-z", "HEAD", "--")
+        staged = paths(*diff, "--cached", "HEAD", "--")
+        kept = paths(*diff, "HEAD", "--", waiting) if waiting else set[str]()
+        promoted = paths(*diff, "HEAD", target, "--")
         # A fresh index exposes edits hidden by the live index flags.
         with tempfile.TemporaryDirectory(prefix="promotion-index-") as temporary:
             index = str(Path(temporary) / "index")
-            _ = git("read-tree", "HEAD", index=index)
-            files = git("diff", "--no-ext-diff", "--no-renames", "--name-only", "-z", "HEAD", "--", index=index)
-        promoted = git("diff", "--no-ext-diff", "--no-renames", "--name-only", "-z", "HEAD", target, "--")
-        kept: set[bytes] = set(git("diff", "--no-ext-diff", "--no-renames", "--name-only", "-z", "HEAD", "--",
-                                   waiting).split(b"\0")) if waiting else set()
-        conflicts = sorted(set((staged + files).split(b"\0")) & set(promoted.split(b"\0")) - kept - {b""})
+            _ = paths("read-tree", "HEAD", index=index)
+            files = paths(*diff, "HEAD", "--", index=index)
+        conflicts = ((staged | files) & promoted) - kept
+        different_index = (staged & paths(*diff, "--cached", target, "--")
+                           if staged & conflicts else set[str]())
+        conflicts.difference_update(matching_worktree_entries(repo, target, conflicts - different_index))
         if conflicts:
             return "promotion refused: tracked edits overlap promotion: " + "; ".join(
-                json.dumps(os.fsdecode(path)) for path in conflicts)
-    except (OSError, subprocess.SubprocessError) as error:
+                json.dumps(path) for path in sorted(conflicts))
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         return "promotion refused: tracked edit check failed: " + str(error)
     return ""
 
@@ -2918,7 +2944,8 @@ def check_promotion(repo: Path, target: str) -> None:
 
 
 # Send the same function to a Mac without repository Python modules.
-PROMOTION_TRACKED_CHECK = ("import json, os, subprocess, sys, tempfile\nfrom pathlib import Path\n"
+PROMOTION_TRACKED_CHECK = ("import json, os, stat, subprocess, sys, tempfile\nfrom pathlib import Path\n"
+                           + inspect.getsource(matching_worktree_entries)
                            + inspect.getsource(promotion_edit_conflict)
                            + "reason = promotion_edit_conflict(Path.cwd(), *sys.argv[1:3])\n"
                            + "if reason: print(reason)\nraise SystemExit(bool(reason))\n")
@@ -3269,8 +3296,7 @@ def merge_checkpoint(args: GateArguments, target: GateTarget) -> int:
     except change_review.ChangeReviewError as error:
         raise GateRefused(str(error)) from error
     if refused := change_review.missing(commits):
-        raise GateRefused(f"checkpoint commits without a {change_review.TRAILER} line: "
-                          + "; ".join(refused) + "; " + change_review.HELD_NEXT_STEP)
+        raise GateRefused(f"{change_review.refusal_summary(refused)}. {change_review.HELD_NEXT_STEP}")
     producer = change_review.unit_producer(args.unit)
     if review_list is not None:
         try:
@@ -3933,7 +3959,8 @@ def record_main_red(repo: Path, run: GateRun, *, owner_told: bool = False) -> No
     A run counts on an origin/main first-parent commit. A run on a main candidate, a commit whose
     first parent is on main such as a merge gate's merge commit, is kept; record_pushed_main counts
     it after the push. A team run on its own change does not count. A run stopped at its time limit
-    or by SIGTERM did not finish. A red on a newer main commit joins the open result of its module,
+    or by SIGTERM did not finish. A run of a checkout with uncommitted changes does not count: its
+    results are not those of the commit. A red on a newer main commit joins the open result of its module,
     and a pass on a later main commit closes it. With owner_told, the production owner already has
     the notice, so a red without a team gets no second one.
     """
@@ -3947,6 +3974,9 @@ def record_main_red(repo: Path, run: GateRun, *, owner_told: bool = False) -> No
         commit = checked_git(repo, "rev-parse", "HEAD")
         parent = git(repo, "rev-parse", "--verify", "-q", "HEAD^1").stdout.strip()
         if commit not in main and parent not in main:
+            return
+        if checked_git(repo, "status", "--porcelain", "--untracked-files=normal"):
+            print(f"Main red: the checkout at {commit[:10]} has uncommitted changes; its run does not count.", flush=True)
             return
         result = _main_run(repo, run, commit, parent)
         with main_red_lock(wait=True) as directory:
@@ -4563,7 +4593,8 @@ def gate_placement_targets(args: GateArguments, source: Path) -> placement.GateT
     from scripts.build_queue import first_step
     from scripts.build_targets.gate_targets import home_only_reason
 
-    requested = first_step.gate_targets(args.command, source)
+    # A direct gate cannot take AWS, so it keeps natedev and Mac Linux while AWS is on.
+    requested = first_step.gate_targets(args.command, source, aws_first=False)
     if not requested.names:
         return requested
     flag = gate_natedev_only_flag(args.command)
@@ -5129,45 +5160,8 @@ def run_tests_only(args: GateArguments, mode: SuiteMode, target: GateTarget) -> 
 def _sweep_nightly_build_folders() -> None:
     """Sweep unused build folders after the nightly run."""
     from scripts.lint import sweep
-    from scripts.message import send_budget, session_send
-    from scripts.worktree import worktree_records
-    for machine in ("natedev", "Mac"):
-        try:
-            if machine == "natedev":
-                if sweep.main(["--unused-folders"]):
-                    raise RuntimeError("the build folder sweep failed")
-            else:
-                scripts = Path(__file__).resolve().parents[1]
-                # The queue checks the installed script path.
-                mac_queue_run = worktree_records.main_checkout_path("claude") / "scripts/mac_test/mac_queue_run.py"
-                caller, lifetime = os.pipe()
-                with os.fdopen(caller, "rb"), os.fdopen(lifetime, "wb"):
-                    _ = subprocess.run([sys.executable, str(scripts / "lib/nix_env.py"), "exec",
-                                        sys.executable, str(mac_queue_run),
-                                        "--kind", "run", "--what", "Sweep unused Mac build folders", "--package", "claude",
-                                        # The queue requires a repository. Nightly runs from the home directory.
-                                        "--worktree", str(scripts.parent), "--caller-fd", str(caller), "--", "/bin/zsh", "-c",
-                                        '"$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/lint/sweep.py" --unused-folders'],
-                                       check=True, capture_output=True, text=True,
-                                       pass_fds=(caller,), start_new_session=True)
-        except (Exception, KeyboardInterrupt) as error:
-            reason = "interrupted by SIGINT" if isinstance(error, KeyboardInterrupt) else " ".join(str(error).splitlines())
-            detail = f"Nightly build folder sweep on {machine} failed: {reason}"
-            if isinstance(error, subprocess.CalledProcessError):
-                # The queue prints its refusal on stdout and the Mac queue prints its heading on stderr.
-                detail += " " + " ".join((cast(str, error.stderr or "") + cast(str, error.stdout or "")).splitlines())
-            print(detail, flush=True)
-            if switch.allowed(NIGHTLY_SWEEP_ALERT):
-                try:
-                    _ = subprocess.run(session_send.send_argv("--to", "builds", "--from", "nightly", "--text", detail, urgent=False),
-                                       check=True, capture_output=True, text=True, timeout=send_budget.seconds())
-                except (Exception, KeyboardInterrupt) as notice_error:
-                    print(f"Nightly build folder sweep on {machine}: notice failed: "
-                          + " ".join(str(notice_error).splitlines()), flush=True)
-                    if isinstance(notice_error, KeyboardInterrupt):
-                        raise
-            if isinstance(error, KeyboardInterrupt):
-                raise
+
+    _ = sweep.sweep_unused_folders_all_machines()
 
 
 class NightlyArguments(argparse.Namespace):

@@ -1168,6 +1168,21 @@ class MainRedTests(unittest.TestCase):
         path, = (self.root / "state/main-red").glob("*.json")
         return path
 
+    def test_a_red_run_of_a_dirty_checkout_at_the_main_tip_does_not_count(self) -> None:
+        commit = self.commit("fast-track(fixes): add the send test", main=True)
+        for name, change in (("tracked", "scripts/message/test_send.py"), ("untracked", "scripts/message/test_new.py")):
+            with self.subTest(change=name):
+                _ = (self.repo / change).write_text("import unittest\nassert False\n")
+                output = io.StringIO()
+                with mock.patch.object(showrunners, "tell", return_value="told builds") as notice, redirect_stdout(output):
+                    self.run_end(1)
+                notice.assert_not_called()
+                self.assertFalse((self.root / "state/main-red").exists())
+                self.assertIn(f"Main red: the checkout at {commit[:10]} has uncommitted changes; its run does not count.",
+                              output.getvalue())
+                _ = self.git("checkout", "--", ".")
+                _ = self.git("clean", "-fdq")
+
     def test_a_red_main_module_tells_the_author_team_once_until_a_later_main_passes(self) -> None:
         first = self.commit("fast-track(fixes): add the send test", main=True)
         with mock.patch.object(showrunners, "tell", return_value="told builds") as notice, redirect_stdout(io.StringIO()):

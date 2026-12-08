@@ -384,7 +384,7 @@ def _initialize_queue_client(client: _DaemonClient) -> None:
 
 
 def _queue_socket(socket_path: Path, thread_id: str, text: str, timeout: float,
-                  *, message_id: str = "", before_write: Callable[[], None] | None = None) -> QueueResult:
+                  *, message_id: str = "", before_request: Callable[[], None] | None = None) -> QueueResult:
     deadline = _OperationDeadline.starting_now(timeout)
     client: _DaemonClient | None = None
     before_queue: int | None = None
@@ -392,11 +392,18 @@ def _queue_socket(socket_path: Path, thread_id: str, text: str, timeout: float,
         client = _DaemonClient(socket_path, deadline)
         _initialize_queue_client(client)
         before_queue = client.writes
-        _ = client.call("thread/queue/add", {
+        request = {
             "threadId": thread_id,
             "clientUserMessageId": message_id or f"message-{os.urandom(16).hex()}",
             "input": [{"type": "text", "text": text}],
-        }, before_write=before_write)
+        }
+
+        def before_write() -> None:
+            _ = deadline.remaining_seconds()
+            if before_request is not None:
+                before_request()
+
+        _ = client.call("thread/queue/add", request, before_write=None if before_request is None else before_write)
         _ = deadline.remaining_seconds()
         return Queued()
     except (OSError, ValueError) as error:
@@ -406,7 +413,7 @@ def _queue_socket(socket_path: Path, thread_id: str, text: str, timeout: float,
                 return QueueUnconfirmed(f"Codex queue acceptance is unconfirmed after {timeout:g} s")
             return QueueTimedOut(timeout)
         reason = str(error).splitlines()[0] if str(error).splitlines() else type(error).__name__
-        refused = isinstance(error, _RequestRejected) and (before_write is None or error.refused_before_queue)
+        refused = isinstance(error, _RequestRejected) and (before_request is None or error.refused_before_queue)
         if message_id and submitted and not refused:
             return QueueUnconfirmed(reason)
         return QueueFailed(reason)
@@ -426,12 +433,13 @@ def queue(
     timeout: float | ConfiguredQueueTimeout = ConfiguredQueueTimeout.CURRENT,
     *,
     message_id: str = "",
-    before_write: Callable[[], None] | None = None,
+    before_request: Callable[[], None] | None = None,
 ) -> QueueResult:
     """Queue only through the live daemon that supplied the recipient's row."""
     seconds = queue_timeout_seconds() if isinstance(timeout, ConfiguredQueueTimeout) else timeout
-    if before_write is not None:
-        return _queue_socket(daemon.socket, thread_id, text, seconds, message_id=message_id, before_write=before_write)
+    if before_request is not None:
+        return _queue_socket(daemon.socket, thread_id, text, seconds, message_id=message_id,
+                             before_request=before_request)
     if message_id:
         return _queue_socket(daemon.socket, thread_id, text, seconds, message_id=message_id)
     return _queue_socket(daemon.socket, thread_id, text, seconds)

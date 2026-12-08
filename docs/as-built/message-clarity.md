@@ -103,10 +103,62 @@ An unreadable peer identity keeps the group pending for the same recipient.
 An uncertain send stays with its recorded recipient until a receipt confirms acceptance.
 Retirement removes an unread mailbox entry after the supervisor accepts its group.
 Retirement keeps its cleanup journal and the saved group while delivery is incomplete.
-The system archives an undeliverable group and sends one notice per saved sender staff ID.
+If the group has no verified recipient, the system archives it and sends one notice per saved sender staff ID.
 If staff admission reuses a sender's ID, the notice can reach the replacement (List 2315).
 If an older group lacks proof of a sender's staff ID, that notice stays pending.
 A failed release keeps the saved messages and lets the lifecycle operation continue.
+
+When a relay owner exits with a pending delivery, the next release scans the director's transcripts in all Claude accounts.
+At the saved limit, the release scans the transcripts for every pending claim, including claims that have not started writing.
+The release checks the claim before it reads the queue at the saved limit.
+The scan reads plain and compressed files and checks user records and queued prompts from peers.
+The scan reads each resolved file once and uses its suffix to select the decoder.
+The scan skips damaged transcript lines.
+Before the saved limit, each scan uses the earlier of the caller's deadline and the claim's saved limit.
+At the saved limit, the scan uses the delivery timeout, subject to the caller's deadline.
+The scan keeps the first error from account discovery, project listing, file checks, or transcript reads.
+It checks each project as the folder listing returns it.
+The scan continues with readable paths within its deadline.
+A decoder that cannot start counts as a scan error.
+A missing path during lookup or open counts as a miss.
+An error after a file or folder opens counts as a scan error.
+If the scan finds no receipt, a read error or an expired deadline makes the result incomplete.
+The release checks each scan result against the current claim under the message lock.
+A matching receipt settles the group, even if the match finishes after the deadline.
+A matching receipt remains valid if closing the transcript fails.
+A complete miss ends a due group, even if the scan starts before the saved limit.
+An incomplete scan can end a group only after one delivery timeout has passed since the saved limit.
+A shorter caller deadline prevents an incomplete scan from ending the group.
+While the group stays pending, the claim, saved limit, and queue stay in place.
+The next release scans again.
+Receipt queries leave pending director claims for the release to check.
+Before the saved limit, a queue row or pause marker can confirm acceptance.
+The release completes the group on the same thread with the existing immediate lock checks.
+The release restores the caller's deadline before routing a message or reserving the next group.
+After expiry, the release starts no further delivery of the group.
+The release saves the director's expiry decision before it writes the archive.
+The release saves the expired group with `relay_limit_reached` in one durable archive write.
+The release identifies the senders before it writes the archive mark.
+The archive permits at most one report attempt.
+The report includes the message log, standard error, the timer's standard output, and one notice per sender staff ID.
+The log append and each sender notice use a fresh deadline with the scan's timeout.
+If the sender's pause lock is busy, the sender loses the notice. The release keeps the line in `log.jsonl`.
+A process kill after the archive write can also prevent a notice.
+The release keeps any line it already wrote to `log.jsonl` and skips a second attempt.
+A failed directory sync can leave the mark visible before the report starts.
+A later timer skips the report when it finds the mark.
+The mailbox and receipt recovery skip a director group if its saved expiry decision or archive marks it as expired.
+The archive protects the group if the claim or reservation is unreadable.
+The mailbox also skips the row if the archive lookup, read, or validation fails.
+When a reservation identifies the owner, the lookup uses only that owner's archive.
+The reservation search continues after a read error.
+If the search cannot identify the owner after a read error, receipt queries leave the claim and its saved limit in place.
+When ownership is unknown, a producer-batch row waits while the batch directory, a reservation, or a director archive folder is unreadable.
+This wait can also apply after settlement clears a producer reservation.
+The drain continues with the other rows.
+The release settles the group after queue cleanup succeeds.
+A later timer retries cleanup or settlement when either step fails.
+The timer skips the report for an existing archive.
 
 **Known limits.** If direct delivery succeeds and its receipt write fails, a later release can send a second copy (List 2315).
 The recipient still receives the message.
@@ -127,13 +179,17 @@ A positive receipt settles the group.
 If the wait expires without a receipt, the release sends the group with the line "This notice may repeat."
 The warning stays with the group until delivery succeeds.
 An early timer schedules the current release time when necessary.
+An early director callback returns after it schedules the later release.
 If a director group timer cannot start, the new message uses normal delivery.
-Typed input updates producer and showrunner batches by staff ID.
+Typed input and session start update batches by staff ID. Director groups use separate keys.
 Session start arms a recurring timer for the director's staff ID before it tries delivery.
 The timer checks saved conversations for that staff ID in sent order.
 The release checks current staff ownership and the live process before it sends.
 An earlier pending group delays a later group.
-A busy lock or unreadable receipt keeps the timer active.
+The timer stops when the batch has no waiting group, reserved group, or pause transfer that needs recovery.
+A busy lock, a pending receipt or an unreadable receipt keeps the timer active.
+After a failed try, the timer tries again after `director_batch_retry_seconds`.
+A busy lock prints one `director group timer:` line to stderr.
 A timer start failure reports an error and keeps the saved groups.
 A normal send checks for a due group before it saves the new message.
 
@@ -227,6 +283,7 @@ The drain prints and flushes each completed result before it removes the entry.
 - A tag filter always includes `all`. That gives 11 rules for `push,all`, 8 for `question,all` and 7 for `reply,all`.
 - The loader is `zsh ~/.claude/scripts/ux_style/load-ux-style.sh --guide <dir> [--tags t1,t2] [--checklist]`, the same loader the UX guide uses. It prints each rule body, then a `=== UX_CHECKLIST ===` block with one `stem — title — test` line per rule. The header name only matters for display.
 - `commands/message_style.md` runs the loader on the whole guide and confirms the rule count. `/alert_user`, `/message`, `/message_review` and the `<Notify>` section of `commands/showrunner/produce.md` load it before their first message to the user in a session.
+- `/message_style` requires Simplified Technical English. The session hook loads the rule from `~/.claude/config/simplified-technical-english.md`.
 - Push form:
   - The header starts with `Session: <name>` when a session is present. It includes `Action: <what the user does>` when there is an action. Every order rule in the guide applies to the body.
   - On the phone, one empty line separates the header from the body. The phone post, its log line and the length checks use the empty line. Kept and held messages keep one line break. A reader of a saved header drops the empty line.
@@ -306,7 +363,7 @@ The gate permits only an exact match. A missing template id or failed gate check
 | `replay [--limit N]` | Reviews sent pushes again from `pushover.jsonl`, newest first. Logs `replay`. Posts nothing. |
 | `texts [--id X]… [--approve [--user-spec SOURCE]]` | Reviews each selected example. Uses any current user approval when `--approve` has no `--user-spec`. Exits 1 if any review fails. |
 | `texts --ask --id X` | Prints each example and saves an approval request for the current herdr pane and Claude session. |
-| `sample <transcripts…> [--limit 20] [--since ISO]` | Dry-reviews recent replies. See the nightly section. |
+| `sample <transcripts…> [--limit 20] [--since ISO]` | Reviews recent replies without sending them. Skips replies whose trimmed text is exactly `-` before selecting the sample or saving reply context. |
 | `release --identity I -- SOURCE` | Prints one `ReleaseOutcome` word. |
 | `due` | Posts expired holds (legacy, see below). |
 | `switch on\|off\|status` | Creates or removes `review_off`. This is the only way to turn the review off. `/message_review` wraps it. |

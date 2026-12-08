@@ -13,7 +13,7 @@ Remove those only with `copies.py remove --copy <path>` (see [Repository copies]
 
 ## When it applies
 
-This procedure applies only after nate answers who gives the yes for a removal. Until then, the hold of 2026-11-21 09:19 EST stays: remove no kept folder, by hand or by script. Keep all kept folders on disk.
+This procedure applies when nate or a showrunner gives the yes. A showrunner approves a written list of exact paths. Each path on the list must lose no work: it has no uncommitted change, and each commit in it is on main. A path that fails this check goes to nate for review.
 
 ## The four checks
 

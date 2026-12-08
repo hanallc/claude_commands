@@ -9,7 +9,7 @@ from importlib import import_module
 import io
 import ctypes
 from contextlib import contextmanager, nullcontext, redirect_stderr, redirect_stdout
-from collections.abc import Callable, Generator, Iterable, Mapping
+from collections.abc import Callable, Generator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
@@ -1625,14 +1625,14 @@ class PromptSubmissionTests(unittest.TestCase):
 
     def test_inaccessible_projects_directory_blocks_an_opening_send(self) -> None:
         self.submit_on_type = True
-        iterdir = Path.iterdir
+        scandir = os.scandir
 
-        def list_projects(path: Path) -> Iterable[Path]:
-            if path == self.transcript.config_dir / "projects":
+        def list_projects(path: str | os.PathLike[str]) -> object:
+            if Path(path) == self.transcript.config_dir / "projects":
                 raise PermissionError("fixture projects directory denied")
-            return iterdir(path)
+            return scandir(path)
 
-        with patch.object(Path, "iterdir", list_projects):
+        with patch.object(os, "scandir", side_effect=list_projects):
             outcome = self.submit(timeout_ms=1000)
         assert isinstance(outcome, herdr.PromptNotSubmitted)
         self.assertIn("transcript unreadable", outcome.reason)
@@ -5602,15 +5602,16 @@ class HerdrTests(unittest.TestCase):
         _ = shutil.copy2(Path(herdr.__file__).with_name("place.py"), isolated / "place.py")
         _ = shutil.copy2(Path(herdr.__file__).with_name("herdr_types.py"), isolated / "herdr_types.py")
         _ = shutil.copy2(Path(herdr.__file__).with_name("pane_launch.py"), isolated / "pane_launch.py")
+        _ = shutil.copy2(Path(herdr.__file__).with_name("launch_records.py"), isolated / "launch_records.py")
         _ = shutil.copy2(Path(herdr.__file__).with_name("message_proof.py"), isolated / "message_proof.py")
         message = isolated.parent / "message"
         copy_session_modules(message)
         _ = shutil.copytree(Path(herdr.__file__).resolve().parents[1] / "lib", isolated.parent / "lib", dirs_exist_ok=True,
                             ignore=shutil.ignore_patterns("__pycache__", "test_*"))
         for relative in ("accounts/moves.py", "accounts/role_map.py", "accounts/worker_names.py",
-                         "agents/member_launch.py", "agents/remote.py", "agents/stop_results.py",
+                         "agents/member_launch.py", "agents/remote.py", "agents/staff_record.py", "agents/stop_results.py",
                          "agents/worker_lifecycle.py", "message/session_send.py", "whoami/note_file.py",
-                         "production/production_doc.py", "production/production_names.py",
+                         "production/development_roles.py", "production/production_doc.py", "production/production_names.py",
                          "production/showrunners.py", "production/staff.py", "production/behavior_check.py"):
             destination = isolated.parent / relative
             destination.parent.mkdir(parents=True, exist_ok=True)
@@ -9492,7 +9493,7 @@ class SavedLayoutTests(unittest.TestCase):
             ("producer", "second-producer", "producers"))
         configuration = self.root / "configuration"
         configuration.mkdir()
-        _ = (configuration / "staff.conf").write_text("producer_workspace=producers\n")
+        _ = (configuration / "staff.conf").write_text("producer_workspace=producers\n# range: 1..\ndelivery_receipt_days=7\n")
         write_session_retries_fixture(configuration)
         _ = cast(object, self.enterContext(patch.dict(os.environ, {"CONF_DIR": str(configuration)})))
         for kind, name, workspace in cases:
@@ -9502,7 +9503,7 @@ class SavedLayoutTests(unittest.TestCase):
                 record = staff.StaffSnapshot((row,))
                 self.assertEqual(client.saved_row_tab(row.id, row.name, herdr.row_workspace(row, record, row.name)),
                                  herdr.NewTab(workspace, name))
-        _ = (configuration / "staff.conf").write_text("producer_workspace=crew\n")
+        _ = (configuration / "staff.conf").write_text("producer_workspace=crew\n# range: 1..\ndelivery_receipt_days=7\n")
         producer = staff.StaffRow(staff.StaffId("producer-row"), "producer", "custom-producer", staff.STAFF_ROOT,
                                   current_session=staff.StaffId("producer-current"))
         self.assertEqual(client.saved_row_tab(producer.id, producer.name,
@@ -9511,7 +9512,7 @@ class SavedLayoutTests(unittest.TestCase):
         self.assertEqual(client.saved_row_tab("missing-row", "unit", "production"),
                          herdr.NewTab("production", "unit"))
 
-        _ = (configuration / "staff.conf").write_text("producer_workspace=producers\n")
+        _ = (configuration / "staff.conf").write_text("producer_workspace=producers\n# range: 1..\ndelivery_receipt_days=7\n")
         owner = fixture_member("producer", name="owner")
         other = fixture_member("producer", name="other-owner")
         for case, binding, native, launch_owner in (

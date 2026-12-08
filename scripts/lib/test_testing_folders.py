@@ -153,6 +153,16 @@ class TestRunFolderTests(unittest.TestCase):
         for parent in (current, former, unit_root, former_unit_root, build):
             self.assertFalse(parent.exists())
 
+    def test_the_runner_tree_reads_the_scratch_root(self) -> None:
+        # The Mac Linux guest walk asks build_folders for the scratch root, so the runner tree needs its reader.
+        shim = self.checkout_shim(self.root / "runner")
+        check = ("from pathlib import Path; from scripts.lib import build_folders; "
+                 "build_folders._is_configured_scratch_root(Path('/'))")
+        result = subprocess.run([str(shim), "-B", "-c", check], cwd=self.root / "runner",
+                                env=without_user_test_manager(self.root, self.environment()),
+                                capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS, check=False)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_a_numbered_copy_run_uses_its_own_target(self) -> None:
         checkout = self.root / "build/claude/verify/7"
         self.assert_run_uses_output(self.checkout_shim(checkout), checkout / "target")
@@ -359,3 +369,18 @@ class Child(unittest.TestCase):
                 opened.reset_mock()
             self.assertEqual([call.args[0] for call in opened.call_args_list if call.args[0] == live], [])
             self.assertFalse(path.exists())
+
+
+class CopyCommandHoldTests(unittest.TestCase):
+    def test_a_command_with_the_copy_lease_puts_its_test_runs_outside_the_copy(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        checkout = root / "1"
+        checkout.mkdir()
+        lease = (root / "1.lock").open("w")
+        self.addCleanup(lease.close)
+        other = (root / "other.lock").open("w")
+        self.addCleanup(other.close)
+        for value, holds in ((str(lease.fileno()), True), (f"{other.fileno()},{lease.fileno()}", True),
+                             (str(other.fileno()), False), ("", False), ("x", False)):
+            with self.subTest(value=value), mock.patch.dict(os.environ, {testing_folders.COPY_COMMAND_LEASE_ENV: value}):
+                self.assertEqual(testing_folders._copy_command_holds(checkout), holds)  # pyright: ignore[reportPrivateUsage]

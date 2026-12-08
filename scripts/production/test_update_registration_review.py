@@ -51,14 +51,21 @@ class RegistrationTests(RegistrationFixture):
         self.assertEqual([path.read_bytes() for path in (outstanding, history, pending)], before)
         self.assertEqual(reviewer.call_args_list[0], mock.call(
             review.QuestionKey("example", "Retry build"), "## Retry build\n\n" + full, console_kind="question"))
-        with mock.patch.object(review, "review_question", side_effect=[
-                review.QuestionAccepted(full), review.QuestionAccepted("Use stable (recommended) or nightly?")]):
+        revision = "Use stable for this target or try nightly?"
+        state = self.question_state([{"text": "Retry build", "question": full},
+                                     {"text": "Choose compiler", "question": revision}])
+        with mock.patch.object(review, "review_question", side_effect=[review.QuestionAccepted(full)]) as reviewer:
             output = self.run_questions(state)
+        reviewer.assert_called_once_with(
+            review.QuestionKey("example", "Retry build"), "## Retry build\n\n" + full, console_kind="question")
         self.assertIn("reviewed question: " + full, output)
         rows = self.open_rows()
         question = next(row for row in rows if row["text"] == "Retry build")
         self.assertEqual(question["question"], full)
         self.assertEqual(question["reviewed"], full)
+        compiler = next(row for row in rows if row["text"] == "Choose compiler")
+        self.assertEqual(compiler["question"], revision)
+        self.assertEqual(compiler["reviewed"], revision)
         lines = [cast(dict[str, str], json.loads(line)) for line in history.read_text().splitlines()]
         self.assertEqual(lines[1]["reviewed"], full)
 
@@ -73,11 +80,9 @@ class RegistrationTests(RegistrationFixture):
         before = [path.read_bytes() for path in paths]
         original, rewritten = "Retry it?", "Retry build 42 (recommended) or stop?"
         state = self.question_state([{"text": "Retry build", "question": original}])
-        responses = iter([
-            review.VerdictRecord(verdict="rewrite", title="", action=None, body=rewritten, questions=[],
-                failed_rules=[{"rule": "reader-starts-cold", "quote": original}]),
-            review.VerdictRecord(verdict="send", title="", action=None, body="## Retry build\n\n" + rewritten,
-                questions=[], failed_rules=[])])
+        response = review.VerdictRecord(
+            verdict="rewrite", title="", action=None, body=rewritten, questions=[],
+            failed_rules=[{"rule": "reader-starts-cold", "quote": original}])
         calls: list[tuple[list[str], float, dict[str, str]]] = []
         def runner(argv: list[str], *, timeout: float,
                    env: dict[str, str]) -> subprocess.CompletedProcess[str]:
@@ -87,7 +92,7 @@ class RegistrationTests(RegistrationFixture):
             if argv[0] == "bash":
                 return subprocess.CompletedProcess(argv, 0, "agent=sonnet effort=high", "")
             self.assertEqual(Path(argv[0]).name, "claude")
-            return subprocess.CompletedProcess(argv, 0, json.dumps(next(responses)), "")
+            return subprocess.CompletedProcess(argv, 0, json.dumps(response), "")
         def question_review(key: review.QuestionKey, question: str, *, console_kind: str) -> review.QuestionOutcome:
             return real_review_question(key, question, runner=runner, console_kind=console_kind)
         with (mock.patch.dict(os.environ, {"NOTIFY_STATE_DIR": str(self.state / "notify")}),
@@ -104,10 +109,9 @@ class RegistrationTests(RegistrationFixture):
             self.assertIn("reviewed question: " + rewritten, self.run_questions(state))
             self.assertFalse(hold.exists())
         prompts = [call[0][-1] for call in calls if Path(call[0][0]).name == "claude"]
-        self.assertEqual(len(prompts), 2)
-        for prompt, revision, draft in zip(prompts, ("false", "true"), (original, rewritten), strict=True):
-            self.assertTrue(prompt.endswith(
-                f"Console text kind: question\nRevision: {revision}\nDraft:\n## Retry build\n\n{draft}"))
+        self.assertEqual(len(prompts), 1)
+        self.assertTrue(prompts[0].endswith(
+            f"Console text kind: question\nRevision: false\nDraft:\n## Retry build\n\n{original}"))
         self.assertTrue(all(0 < call[1] <= review.review_timeout_seconds() for call in calls))
 
     def test_later_registration_keeps_reviewed_and_unavailable_questions_and_recall_is_multiline(self) -> None:

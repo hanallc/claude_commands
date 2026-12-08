@@ -38,6 +38,9 @@ from scripts.review_links.question_path import NoLaterTime as NoLaterTime
 from scripts.review_links import question_path, efficiency_reviews, for_you, new_item_dialog, review_events, review_later, review_submissions
 from scripts.review_links import reply_proofs
 from scripts.review_links.review_events import ReviewLog as ReviewLog, ReviewMark
+from scripts.review_links.validation_log import (
+    LegacyValidationLog as LegacyValidationLog, ValidationLogStart as ValidationLogStart,
+)
 
 
 def source_stamp(path: Path) -> record_store.FileStamp:
@@ -608,6 +611,7 @@ def for_you_item(row: for_you.ForYouRow, members: staff.StaffSnapshot, *, zone: 
         member = members.resolve_member_reference(requester)
         if isinstance(member, staff.StaffRow):
             owner = member.id
+            row = replace(row, requester_chain=for_you.requester_chain(member, members))
     elif row.requester_reference:
         member = members.by_member_reference(row.requester_reference)
         if member is not None:
@@ -1056,7 +1060,8 @@ def question_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], *,
                 retain_moved_questions and any(list_move_event(event)
                                                for event in review_events.decode(record.item.get('review_log', '')))):
             return
-        if not selection.includes(record.path, 'question/'+record.owner+'/'+record.path.name):
+        if (not selection.includes(record.path, question_record_key(record))
+                and not selection.includes(record.path, f'question/{record.owner}/{record.path.name}')):
             return
         item = question_item(record, members, unowned=unowned, zone=zone)
         if item.type in kinds:
@@ -1238,15 +1243,6 @@ def list_reply(item: ReviewItem) -> str:
     return ''
 
 
-@dataclass(frozen=True)
-class ValidationLogStart:
-    first_result_index: int
-
-
-class LegacyValidationLog(StrEnum):
-    MOVE_MARKER = 'use the List move entry'
-
-
 def validation_request_words(feedback: str) -> str:
     return 'validate' + (': ' + feedback if feedback else '')
 
@@ -1375,11 +1371,10 @@ def issue_item(issue: Issue, owner: staff.StaffId, members: staff.StaffSnapshot,
 
 
 def question_record_key(record: update_registration.QuestionRecord) -> str:
-    return f"question/{record.owner}/{record.path.name}"
+    return update_registration.staff_question_source_key(record)
 
 
-def investigation_record_key(record: investigation.Investigation) -> str:
-    return f"investigation/{record.owner}/{record.id}"
+investigation_record_key = investigation.investigation_record_key
 
 
 def proposal_record_key(path: Path) -> str:
@@ -1724,6 +1719,10 @@ def read_reply_target(root: Path, key: str, members: staff.StaffSnapshot) -> Rev
         owner = staff.StaffId(identity)
         if re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*', identity) and name == Path(name).name:
             store = record_store.RecordKind(kind)
+            if store is record_store.RecordKind.QUESTION and update_registration.is_refusal_question_file(name):
+                record = update_registration.read_filed_staff_question(owner, name, members)
+                if isinstance(record, update_registration.QuestionRecord) and question_record_key(record) == key:
+                    return question_item(record, members, zone=zone)
             member = members.by_id(owner)
             doc = record_store.local_document(member)
             current: tuple[Path, ...] = ()

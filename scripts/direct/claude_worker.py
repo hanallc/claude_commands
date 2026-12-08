@@ -23,6 +23,7 @@ from scripts.lib import agent_program, conf, models_registry, nix_env, session_f
 from scripts.lib.transcripts import open_transcript
 from scripts.message import send_result, session_send, sessions
 from scripts.production import staff, worker_admission
+from scripts.production.development_roles import is_test_role
 from scripts.usage import agents_log
 
 
@@ -151,7 +152,7 @@ def _banner_identity(banner: str) -> str:
 
 
 def _prepare_launch(turn: ClaudeTurn, environment: dict[str, str], *,
-                    member: staff.StaffId | member_launch.LaunchWithoutStaff = member_launch.LAUNCH_WITHOUT_STAFF,
+                    member: staff.StaffRow | staff.StaffId | member_launch.LaunchWithoutStaff = member_launch.LAUNCH_WITHOUT_STAFF,
                     ) -> PreparedClaudeLaunch:
     role: staff.KnownWorkerRole | staff.WorkerRoleUnknown = staff.WorkerRoleUnknown()
     if turn.role in staff.WORKER_ROLES:
@@ -165,6 +166,10 @@ def _prepare_launch(turn: ClaudeTurn, environment: dict[str, str], *,
     try:
         if isinstance(role, staff.KnownWorkerRole):
             configuration = models_registry.launch_snapshot(environment)
+            if isinstance(member, str) and is_test_role(turn.name):
+                row = staff.local_snapshot().by_id(member)
+                if row is not None and is_test_role(row.name):
+                    member = row
             configured = member_launch.worker_launch(role.value, "claude", member=member, configuration=configuration)
             account = accounts.prepare_claude_launch(configured.account.label, resume=False)
             for key in account.remove:
