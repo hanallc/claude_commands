@@ -260,6 +260,31 @@ Brain's preview conditions (2026-12-07 17:10) must pass before brain takes go it
 
 **Follow-up (minor).** A fresh assignment with explicit options reads the registry again after a catalog refresh.
 
+**Old readers the 6b migration removes** (brain's list from the gomez 38dde6dc7e review; line numbers at that tip). Remove them in the last 6b step, after both hosts record proof of the new pair (spec 10). The compatible reader stays until then. gomez Phase 11 already removes the setting-less `[roles]` row reader and can move some lines.
+1. `scripts/lib/registry_rows.py:113-123` `role_row_key` (old `[roles]` row, `[role_service_tiers]`, `[compact_windows]`), `:175-182` `role_write_address` with `role_first=False`, and `:213`.
+2. `scripts/lib/models_registry.py:1272-1374`, the `COMPACT_WINDOWS` code and its old writer at `:1373-1374`; `:1856`; `approved_roles` at `:62` and `:1882-1886`.
+3. `scripts/agents/models_config.sh:327`, `:865`, `:1577-1587` and `:1607`.
+4. `scripts/agents/default_models.sh:149`.
+5. `scripts/agents/set_model.py:583-604`, `:728`, `:834` and `:1160`: the branches that are not role-first.
+6. `scripts/production/staff.py:4799`.
+
+Each legacy section, removed or kept:
+- `[producer_defaults]`, `[assignments]`, `[production.*]`, `[design_roles.*]` and `_legacy_tier`: removed. The migration carries each value into role-first rows, and spec 16 moves the `/default_models` writers.
+- `[direct.options] codex_service_tier` and its task forms: removed. Spec 4 carries them into the role-first tier rows.
+- `[direct.claude]` and `[direct.codex]`: kept. They are the only place for the alternate-family worker pairs (`models_config.sh:837`).
+- `claude_account` and `claude_account.TASK` in the options sections: kept. They hold account policy, not a role profile (`models_config.sh:870-871`).
+- `[claude.agents]`, `[codex.agents]`, `[claude.families]` and `[codex.families]`: kept. `models_config.sh` reads them for model checks and alias resolution (`:538`).
+- `[claude.context]`: kept. `scripts/hooks/context_usage.py:280` reads it.
+- `[producer_creations]`: kept. `scripts/agents/producer_creation.py:118` reads it.
+
+New refusals the preview and publication add (named for nate):
+1. `scripts/herdr/worker_panes.py:1640`: the preview refuses on a host that does not hold the role map, because worker account pins are unavailable there.
+2. `scripts/lib/models_registry.py:2305`: publication refuses when the requested base differs from its journal entry.
+3. `scripts/lib/models_registry.py:2347` and `:2363`: publication refuses when the local configuration revision differs from the preview.
+4. `scripts/lib/models_registry.py:1787`: the preview refuses a unit director default that resolves to a family other than Claude.
+
+The go ask states that a pass on natedev does not prove the Mac.
+
 Phase 5 supplies named launch and clone readers. morticia phase 2 protects named rows during rename and normal parent transfer. Both consume the compatibility reader from Phase 1.
 
 #### Work Order
@@ -273,7 +298,7 @@ Phase 5 supplies named launch and clone readers. morticia phase 2 protects named
 1. Exercise the quota refusal call and both registry writes at `scripts/whoami/quota_alert.py:3685,1240,1381`. Disable automatic family edits on refusal, credits-off exhaustion, scheduled fallback and recovery. Close pending legacy switches and restorations once. Record their original IDs or state identity and disposition. Suppress replay of their family edits. Preserve the currently saved family, including an operator edit since the fallback.
 2. Before publication, deploy the compatible quota handler, notice catalog, Codex pacer, catalog sync, both dispatch entries and Phase 5 Accounts reader on both hosts. Verify each active entry uses that revision. Drain earlier quota and catalog writers before taking the base snapshot. Keep manual family selection active through recovery. Preserve same-family account recovery. Only an operator request can change the saved family.
 3. Build `[roles]` with the four continuing role types and two ad hoc role defaults. Use the final keys `designer` and `reviewer` and retain `role.name` overrides. The config comment above the two rows says: A call for a designer or a reviewer asks for a high end design or a high end review. Preserve each effective family, model and effort during conversion. Keep catalogs, compact windows and unrelated settings. Move CLI-only choices into `config/cli.conf`. Use example overrides only in fixtures.
-4. Map role Codex tiers into `[role_service_tiers]` in `config/models.conf`. Map each old function default to its corresponding role defaults. Map each task override to its canonical role key. For example, `[direct.options] codex_service_tier=flex` becomes `worker=flex`. Its `codex_service_tier.impl=fast` becomes `worker.implement=fast`. Try the worker pass tier, then the worker default, then the native setting. Preserve explicit `default`, `pace` and dormant Codex tiers on Claude roles. The old reader uses `scripts/agents/models_config.sh:610–641`.
+4. Map role Codex tiers into role-first `[roles]` rows (`<role>[.<instance>].service_tier`) in `config/models.conf`. Map each old function default to its corresponding role defaults. Map each task override to its canonical role key. For example, `[direct.options] codex_service_tier=flex` becomes `worker.service_tier=flex`. Its `codex_service_tier.impl=fast` becomes `worker.implement.service_tier=fast`. Try the worker pass tier, then the worker default, then the native setting. Preserve explicit `default`, `pace` and dormant Codex tiers on Claude roles. The old reader uses `scripts/agents/models_config.sh:610–641`.
 5. Compare current and candidate settings offline for every installed profile, worker pass, exception and CLI task. Verify named launch, rename and transfer on both hosts. Preserve the ordinary unit default, unrelated drafts and staged files. Build both files against the same base. Move CLI family overrides and CLI tiers to `config/cli.conf`. Show both diffs and effective settings in the preview.
 6. Before publishing, run the real quota entry points against each private configuration format. Repeat with a pending switch and with a pending restoration. Seed saved Codex and Claude families in separate tests. Reload state between exhaustion and recovery. Compare the saved rows after each event. Require zero family edits and zero cross-family starts. Launch the next authorized worker from a fresh process. Match its native family to the saved row for each case. Supply the frozen account selection to the refusal handler. Fail the test on a second account lookup. Verify the supplied selection and saved family survive refusal. Replace the switch assertion at `scripts/whoami/test_quota_alert_claude.py:788–796`. Record the handler revision and proofs for both hosts. Hold publication if either proof is missing.
 7. Use a legacy fixture with different families for interactive and merge tasks. Interrupt before publication, after remote acceptance and between the two local file writes. From a fresh process, run `cli_agent.sh` and `cli_agent.sh merge_branch` with fixture native executables. Record the selected family and arguments before and after retry. Require the old or new complete pair and one migration commit. Test worker tier arguments against both formats before live publication.
@@ -286,7 +311,7 @@ Phase 5 supplies named launch and clone readers. morticia phase 2 protects named
 13. Capture `quota.codex_credits_forecast` and `quota.codex_refused` from the quota entry points before publication. Use `push_texts.render_entry` with the registered catalog. Check each title, body and action. Test paid credits with no eligible destination, an actual refusal, and retry of a saved notice. Compare the forecast log and sender values with the manual policy as well. Require zero claims of an automatic Claude switch or a failed Claude attempt. Test same-family recovery separately. Use fixture delivery on both hosts.
 14. Resolve the selected worker before the family and account hold checks in `scripts/direct/assign.py:1240` and `scripts/production/worker.py:4262`. Use the parent’s actual selection for named, automatic and retried dispatches. Keep a new worker’s pass default until it has a named override. Bind the selected staff ID, effective profile, account and revision through admission and native launch. Recheck live holds at admission. Preserve the global no-worker check and the `workers`, `codex` and account scopes at `scripts/production/hold_registry.py:90–95`.
 15. Derive `quota.codex_workers_stay` from observed work on first delivery and retry. Replace the configured units account lookup at `scripts/whoami/quota_alert.py:2895–2908,2981`. Name a destination only when a receipt proves which work that unit accepted on that native account. Without proof, report the observed wait or no-worker state. Preserve queued-move advice.
-16. Migrate the operator writers with the readers. `/default_models` still writes family choices to `[assignments]` and tiers to `[FUNCTION.options] codex_service_tier` (`scripts/agents/default_models.sh:8–19,132–154`). After migration, write family choices to `[roles]` and tiers to `[role_service_tiers]` through `scripts/agents/models_config.sh`. Keep the installed-format writes while the compatible reader runs. Drain stale operator editors with the quota and catalog writers before the base snapshot.
+16. Migrate the operator writers with the readers. `/default_models` still writes family choices to `[assignments]` and tiers to `[FUNCTION.options] codex_service_tier` (`scripts/agents/default_models.sh:8–19,132–154`). After migration, write family choices and tiers to role-first `[roles]` rows through `scripts/agents/models_config.sh`. Keep the installed-format writes while the compatible reader runs. Drain stale operator editors with the quota and catalog writers before the base snapshot.
 17. Fix these `/default_models` defects before any `[roles]` row goes live. Phase 9 (checkpoint `36b885948b`) left them open; brain listed them on 2026-12-07.
     - A tier edit must change the effective tier (`scripts/agents/models_config.sh:827–836,1574`). With `[role_service_tiers] worker=flex` and no `[roles] worker.test` row, `default_models.sh direct.test fast` prints a live receipt, but the task still resolves to `flex`. Select by the row that `_agents_stored_service_tier_from_table` reads. Correct the test that asserts the wrong result.
     - Give one answer for a production family change (`scripts/agents/models_config.sh:1141–1145,1330–1333`). With a `[roles] unit` row, `default_models.sh production codex` refuses, but `default_models.sh codex` moves the same role.
@@ -309,7 +334,7 @@ Phase 5 supplies named launch and clone readers. morticia phase 2 protects named
 - `scripts/production/worker.py` — impl owns the same target at worker admission.
 - `scripts/herdr/worker_panes.py` — impl owns hold and launch checks against the selected profile.
 - `scripts/agents/default_models.sh` — impl owns the migrated family and tier writes for `/default_models`.
-- `scripts/agents/models_config.sh` — impl owns the shell writers for `[roles]` and `[role_service_tiers]`.
+- `scripts/agents/models_config.sh` — impl owns the shell writers for role-first `[roles]` rows.
 - `commands/default_models.md` — test owns the migrated command examples.
 - `scripts/agents/test_models_config.sh` — test owns operator family and tier writes in both formats.
 - `scripts/herdr/test_worker_panes.py` — test owns native worker launch arguments in both formats.
