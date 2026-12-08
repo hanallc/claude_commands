@@ -283,7 +283,7 @@ _agents_role_profile_edits() {
     local family="$1" only="$2" agent="$3" output="$4" index task fn key profile pair target_pair
     local edits=""
     AGENT_KEPT_ROLE_NOTICES=""
-    _models_config_has_section roles || return 0
+    _models_config_roles_configured || return 0
     for index in "${!_models_role_keys[@]}"; do
         task="${_models_legacy_tasks[index]}"
         fn="${task%%.*}"
@@ -365,6 +365,10 @@ _agents_role_only_functions() {
 
 _models_config_has_section() {
     _models_registry_read _models_table_has_section "$@"
+}
+
+_models_config_roles_configured() {
+    _models_config_has_section roles
 }
 
 _models_table_has_section() {

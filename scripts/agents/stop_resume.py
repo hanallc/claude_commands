@@ -2955,9 +2955,10 @@ def _resume_once(session: str, *, why: str, to: str | None = None, requester: st
         configuration = None
         if row is not None and row.kind == "producer":
             configuration = models_registry.launch_snapshot()
-            settings = (models_registry.producer_launch_settings(name=row.name, configuration=configuration)
-                        if is_test_role(row.name) else models_registry.producer_launch_settings(configuration=configuration))
-            kind = settings.kind
+            if is_test_role(row.name):
+                kind = models_registry.producer_launch_settings(name=row.name, configuration=configuration).kind
+            else:
+                kind = models_registry.producer_launch_settings(configuration=configuration).kind
             current_kind = _producer_current_kind(row, entry)
             if isinstance(current_kind, str) and current_kind != kind:
                 request = _producer_start_request(row)
@@ -3065,14 +3066,13 @@ def _resume_once(session: str, *, why: str, to: str | None = None, requester: st
             entry["environment"] = {**entry["environment"], **account_environment}
         expectation = None
         if row is not None and row.kind == "producer":
-            assert configuration is not None
-            folder = Path(entry["cwd"])
-            if models_registry.producer_profile_is_bound(row.name, configuration):
+            if (is_test_role(row.name) and configuration is not None
+                    and models_registry.producer_profile_is_bound(row.name, configuration)):
                 profile = models_registry.producer_launch_settings(name=row.name, configuration=configuration)
                 expectation = pane_record.producer_launch_request(
-                    row, row.current_session, folder, target_dir, profile, configuration)
+                    row, row.current_session, Path(entry["cwd"]), target_dir, profile, configuration)
             else:
-                expectation = pane_launch.ProducerLaunchRequest(row.id, row.current_session, kind, folder, target_dir)
+                expectation = pane_launch.ProducerLaunchRequest(row.id, row.current_session, kind, Path(entry["cwd"]), target_dir)
             entry["environment"] = expectation.environment(entry["environment"])
         if row is None:
             entry["config_dir"] = str(target_dir)
@@ -4484,12 +4484,15 @@ def _read_move_source(member: ResolvedMoveMember, identity: str, record: StaffSn
     try:
         publication = pane_record.publication_for_session(identity, record=record)
         if owner is not None and owner.kind == "producer":
-            configuration = models_registry.launch_snapshot()
-            kind = models_registry.producer_launch_settings(name=owner.name, configuration=configuration).kind
-            if models_registry.producer_profile_is_bound(owner.name, configuration):
-                observed = _producer_current_kind(owner, publication.entry if publication is not None else None)
-                if isinstance(observed, str):
-                    kind = observed
+            if is_test_role(owner.name):
+                configuration = models_registry.launch_snapshot()
+                kind = models_registry.producer_launch_settings(name=owner.name, configuration=configuration).kind
+                if models_registry.producer_profile_is_bound(owner.name, configuration):
+                    observed = _producer_current_kind(owner, publication.entry if publication is not None else None)
+                    if isinstance(observed, str):
+                        kind = observed
+            else:
+                kind = models_registry.producer_launch_settings().kind
         elif publication is not None:
             kind = pane_launch.agent_kind(publication.entry, record=record)
         else:
