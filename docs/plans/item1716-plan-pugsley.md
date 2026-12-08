@@ -199,61 +199,11 @@ gomez phase 2 supplies the admitted operation, frozen profile and ownership fenc
 
 **Acceptance gate:** Restore both native families through assign.sh after removing the original phase directory from the fixture. Use distinct partial and final diffs. Have the ordinary review worker read the delivered path. Verify the final bytes, digest and unique line. Repeat import with the watchdog active. Require original IDs, one pending send, zero accepted-stage sends and zero sends for missing or changed bytes. Restore one delivery in each state and import it again. Require that newer evidence survives, accepted skips, prepared and rejected retry, and started without proof stays pending with zero sends. Check that the restored context holds the summary, where one exists, and the later turns. Put an older fixture marker before the last compaction. Require that the marker is absent from the restored context and the backup payload. Replay after the receipt cutoff and after a test row becomes live. Require zero duplicate stage sends and zero evidence imported into the live row. Interrupt the export between recorder and staff writes. Retry restore with both watchdog entry points active. Require that only a complete revision releases the fence. `impl` tests restored pass identity, stage-two relocation and recorder proof through the normal launcher. Use a live-named fixture with retained Phase 1 fields and verify the same reach, result and side effects as main. Run `./scripts/lib/py -m unittest scripts.backup.test_state_backup scripts.herdr.test_turn_end scripts.direct.test_assign_launcher scripts.direct.test_verify_python_starts scripts.direct.test_verify_wait_holder` and the affected gate.
 
-### Phase 4 — Resolve console owners and attribute usage  · status: todo
+### Phase 4 — Resolve console owners and attribute usage  · status: done
 
-**Depends on:** Phase 1, Phase 2
-
-Phase 1 supplies current staff reach, delivery identity and owner generations.
-
-#### Work Order
-
-**Goal:** Display the correct member and deliver each console action to its current owner.
-
-**Test roles.** Use a producer, showrunner, unit, ordinary worker and Mac caller in a private console and List store. Use dated designer and reviewer receipts on both hosts.
-
-**Spec:**
-
-1. Read owner and reach through the common staff resolver on every route in the inventory. Resolve native family and host at action time. Carry the action ID through retry. Preserve List redirects, question ownership and the deciding user. Use `resolve_owner` and `resolve_native_owner` at `scripts/production/staff.py:1129–1136`. A legacy row keeps its existing route. Include the saved retry and List delivery entry points in `scripts/review_links/serve.py` (`retry_review_delivery` at `serve.py:3699`, `deliver_list_notice` at `serve.py:5641`).
-2. Replace the Change page’s constructed Claude address. Preserve the Codex thread ID on a Mac New item submission. Forward the family-qualified caller and generation. Reject stale caller proof. Preserve author, assignee and return route. Resolve open cards again after transfer. Give each console action a staff delivery ID and pass it as the send delivery ID. `scripts/message/send.py:7675–7678` derives an ID only from some key types. Forward the caller from `scripts/review_links/new_item.py:925–950`. Reuse the saved action ID on retry, re-resolve the current test owner, and return the existing `DeliveryOutcome` variants. Keep the review key and the postmaster proof check at `scripts/review_links/change_page.py:2574–2604`. Return the existing `DeliveryOutcome` variants, not `Literal["skipped", "pending"] | None` (`change_page.py:2557`). Show the sender a delivery result for fenced, stopped and unproved owners. Keep raw generations and reservation tokens out of every display.
-3. Attribute historical usage to the role at event time. Deduplicate shared transcript files. Keep host totals and provider token categories separate. Enumerate configured and server-only routes, including pages with no role keywords.
-4. Add `producer`, `designer` and `reviewer` to the usage ledger’s role type and validator. See `scripts/usage/agents_log.py:25–27,60–63`. Import the producer’s dated native owner receipts from Phase 1. Record each document job’s role under its native ID and job ID. Use the original event time on delayed import. Keep historical role values readable. Keep ordinary `worker.review` distinct from high end review. The producer start receipts are the historical attribution input. `delivery_receipt_days` trims delivery evidence at `staff.py:4020–4034`, but not the start receipts that `_with_owner_receipt` records at `staff.py:4076–4084`. Share the collector’s three review-lens states (`KnownReviewLens`, `ReviewLensUnrecorded`, `LensNotApplicable` at `scripts/usage/collect.py:126–141`) with `agents_log`. Decode historical missing and `simplify` values at the ledger boundary.
-5. Provide a durable usage receipt writer keyed by job ID on the launch host. Store the host, role, family, native ID, outcome and dated usage per native turn. Keep turn timestamps, token categories and native turn keys. Save only numeric usage and identifying metadata. Keep the receipt outside the session store. Commit it atomically before cleanup. Repeated capture of a turn counts once. Preserve incomplete capture for retry and report any unmeasured interval. Distinguish complete usage capture from an unmeasured interval with distinct states. Keep that state through cleanup recovery.
-6. Import these receipts alongside ordinary transcripts in both local collection and Mac collection. The existing scans read native folders at `scripts/usage/collect.py:1104–1105,1211–1212`. Link the job ID to the same native turns when both sources cover them. Reuse the turn identity at `scripts/usage/collect.py:418–430`. Verify job identity and turn counts when importing each receipt. Expose totals by job, role, family and host after the native store disappears.
-
-**Files:**
-
-- `scripts/review_links/change_page.py` — impl owns deliver staff actions.
-- `scripts/review_links/new_item.py` — impl owns preserve caller identity on forwarding.
-- `scripts/review_links/list_page.py` — impl owns List owner actions.
-- `scripts/review_links/review_submissions.py` — impl owns deliver question and review actions.
-- `scripts/review_links/test_new_item.py` — impl owns regression coverage for new item.
-- `scripts/review_links/test_change_page.py` — impl owns regression coverage for change page.
-- `scripts/review_links/serve.py` — impl owns the saved retry and List delivery entry points.
-- `scripts/review_links/test_serve.py` — impl owns regression coverage for the server routes.
-- `scripts/review_links/page_frame.py` — impl owns the shared owner control (`page_frame.owner_control` at line 107) and checks its callers through `test_serve.py`.
-- `scripts/review_links/test_list_page_delivery.py` — impl owns regression coverage for List delivery.
-- `scripts/review_links/test_review_submissions.py` — impl owns regression coverage for question and review delivery.
-- `scripts/review_links/studio_page.py` — impl owns resolve studio owners.
-- `scripts/review_links/test_studio_page.py` — impl owns regression coverage for studio owners.
-- `scripts/review_links/org_chart.py` — impl owns resolve hierarchy and role labels.
-- `scripts/review_links/review_page.py` — impl owns resolve review owners.
-- `scripts/review_links/test_org_chart.py` — impl owns regression coverage for org chart.
-- `scripts/usage/agents_log.py` — test owns dated producer and document-job roles.
-- `scripts/usage/collect.py` — test owns the receipt writer, local and Mac imports, and turn deduplication.
-- `scripts/usage/test_agents_log.py` — test owns role validation and historical reads.
-- `scripts/usage/test_collect.py` — test owns local imports, retry and duplicate native turns.
-- `scripts/usage/test_collect_mac.py` — test owns delayed and repeated Mac imports.
-- `scripts/usage/usage_report.py` — test owns attribute usage at event time.
-- `scripts/usage/test_usage_report.py` — test owns regression coverage for usage report.
-
-**Workers:** 2 writers
-
-- `impl` — hub: `scripts/review_links/change_page.py`. Own the files marked impl for console routes, shared controls and their tests.
-- `test` — opens as impl. Own the files marked test for usage receipts, collection, reporting and their tests.
-
-**Constraints from prior phases:** Phase 1 resolves family, host, native reach and owner generation by staff ID. Keep native addresses scoped to their sessions. Use private numeric receipts to test the writer and both readers before Phase 5 integrates them. Phase 2 gates each new staff route with `is_test_role` (`scripts/production/development_roles.py`) on the current row. Preserve main’s route for live and legacy rows. A live row never holds a `pending_deliveries` entry. Import dated owner receipts for test producers only.
-
-**Acceptance gate:** Deliver and retry one staff action after a switch. File once from a Codex thread on the Mac. Verify one item, original author and current assignee. Check each inventory route, shared control and historical total on desktop and mobile. Verify the Change page reaches the current owner and reopened cards use the new assignee. Verify measured producer, designer and reviewer totals through the reporting command on both hosts. Seal fixture job usage, remove its native store, and collect again after restart. Compare every provider category by job and role with the original measurements. Include an overlapping native scan and peer replay. Require each turn once. Lose the reply of a console action after a switch. Require one delivery and an accurate pending or accepted result with no raw generation shown. Show the result for a fenced, stopped and unproved owner. Import a producer start receipt older than seven days late through both collectors. Require the original role, family and host totals in the reporting command. For each configured or server-only route, verify its owner action through the shared control, or record the code path that has no owner action. Lose the response and retry both saved Review and List actions. Require one delivery with the original author and deciding user. Use a live-named fixture with retained Phase 1 fields and verify the same reach, result and side effects as main. Run `./scripts/lib/py -m unittest scripts.review_links.test_change_page scripts.review_links.test_new_item scripts.review_links.test_org_chart scripts.review_links.test_serve scripts.review_links.test_list_page_delivery scripts.review_links.test_review_submissions scripts.review_links.test_studio_page scripts.usage.test_usage_report scripts.usage.test_agents_log scripts.usage.test_collect scripts.usage.test_collect_mac` and the affected gate.
+**As built:** on branch `pugsley-w4` (`4ea5b1017c`) from `32f2ce4370`. All new owner paths are for test roles; live console routes and the live usage report behave as on main.
+- `scripts/review_links/` (`change_page.py`, `new_item.py`, `list_page.py`, `review_submissions.py`, `serve.py`, `page_frame.py`, `studio_page.py`, `org_chart.py`, `review_page.py`, `branch_page.py`): owner and reach come from the staff resolver at action time for a test-role owner. One action keeps one saved delivery ID across retries; each explicit `resend-reply` takes a new one. A missing receipt is pending, never failed, and the redirected page shows pending, fenced, stopped and unproved results. A cached fence gives way to the active owner. A lost New item reply returns the first filing; the draft survives a 409. Mac forwarding keeps the Codex thread and generation; a named live caller does no staff read, and an unnamed live Codex caller does one silent local read with main's command, output and exit.
+- `scripts/usage/collect.py`, `agents_log.py`, `usage_report.py`: a job-keyed receipt writer and local and Mac imports attribute each native turn to its role, family and job at event time. Turn keys stay stable across hard links, path replacement and inode reuse. Receipts supply token counts and transcripts supply model, effort and first-edit data, so both import orders agree. A saved unmeasured gap is never narrowed. The ledger adds `producer`, `designer`, `reviewer` and the `rerun` lens and keeps missing, `simplify` and named lenses distinct. The report adds the `family` and `job` dimensions and five raw token metrics.
 
 ### Phase 5 — Replace persistent design sessions with ad hoc jobs  · status: todo
 
