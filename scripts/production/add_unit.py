@@ -529,7 +529,7 @@ def director_agent(request: UnitLaunchConfiguration, *,
                    member_launch.NO_UNIT_LAUNCH_INTENT) -> DirectorAgent:
     """Resolve the unit director in this script's checkout before any writes."""
     if isinstance(intent, member_launch.UnitLaunchIntent):
-        return verify_unit_profile(request, intent)
+        return verify_unit_profile(request, intent, check_capacity=True)
     try:
         with chdir(request.production.checkout):
             configuration = models_registry.current_launch_snapshot()
@@ -857,8 +857,9 @@ def unit_profile_snapshot() -> models_registry.ReadOnlyProfileSnapshot:
     return models_registry.preview_snapshot(environment)
 
 
-def verify_unit_profile(request: UnitLaunchConfiguration, intent: member_launch.UnitLaunchIntent) -> DirectorAgent:
-    """Check the account and published profile before staff admission."""
+def verify_unit_profile(request: UnitLaunchConfiguration, intent: member_launch.UnitLaunchIntent, *,
+                        check_capacity: bool) -> DirectorAgent:
+    """Check the account and profile. Check capacity only before launch."""
     from scripts.accounts import accounts
 
     pilot = read_pilot_approval(launch_intent_path(request))
@@ -888,6 +889,8 @@ def verify_unit_profile(request: UnitLaunchConfiguration, intent: member_launch.
         raise Refusal(f"{request.unit_id}: the published profile differs from the launch intent")
     if not isinstance(pilot, NoPilotLaunch):
         accounts.validate_unit_launch_account(intent)
+        if check_capacity and intent.account.tool == "codex":
+            _check_pilot_codex_capacity(intent.account.label)
     return DirectorAgent(profile.settings.model, Effort(profile.settings.effort),
                          models_registry.LaunchModelConfiguration(*snapshot))
 
@@ -901,15 +904,19 @@ def installed_pilot_commit(path: Path, intent: member_launch.UnitLaunchIntent,
         raise Refusal(f"{intent.name}: profile publication is pending: {error}") from error
 
 
-def check_pilot_codex_account(account: SelectableCodexAccount, settings: models_registry.LaunchSettings) -> None:
-    """Apply workers admission and check model support in the local cache."""
+def _check_pilot_codex_capacity(label: str) -> None:
     from scripts.herdr import worker_panes
     from scripts.whoami import quota_state
 
     if quota_state.no_worker_mode():
         raise Refusal(f"pilot start deferred: {quota_state.NO_WORKER_START}")
-    if held := worker_panes.start_hold(lambda: "codex", worker_panes.DestinationWorkerAccount(account.label)):
+    if held := worker_panes.start_hold(lambda: "codex", worker_panes.DestinationWorkerAccount(label)):
         raise Refusal(f"pilot start deferred: {held.refusal()}")
+
+
+def check_pilot_codex_account(account: SelectableCodexAccount, settings: models_registry.LaunchSettings) -> None:
+    """Check capacity and model support for the selected account."""
+    _check_pilot_codex_capacity(account.label)
     try:
         catalog = codex_models_cache.read_models_cache(account.home / "models_cache.json")
     except codex_models_cache.ModelsCacheUnreadable as error:
@@ -1396,7 +1403,7 @@ def publish_unit_director(request: UnitLaunch, transcript: herdr.SessionTranscri
                           *, launched_in_code_mode: bool = False,
                           ) -> None:
     if isinstance(intent, member_launch.UnitLaunchIntent):
-        _ = verify_unit_profile(request, intent)
+        _ = verify_unit_profile(request, intent, check_capacity=False)
         if intent.account.tool == "claude":
             require_claude_director(request, transcript, intent.profile.settings,
                                     launched_in_code_mode=launched_in_code_mode)
@@ -1429,16 +1436,11 @@ def launch_codex_director(space: str, name: str, agent: str, folder: Path, promp
     if isinstance(launched, herdr.nix_env.Refused):
         raise Refusal(launched.reason)
     place = herdr.HerdrPlace(host, launched.pane)
+    if remember_pending is not None and not isinstance(launched.outcome, herdr.AgentNotStarted):
+        remember_pending(place, at)
     if isinstance(launched.outcome, herdr.PromptNotSubmitted):
-        if remember_pending is not None and not isinstance(launched.outcome, herdr.AgentNotStarted):
-            remember_pending(place, at)
         return launched.outcome
-    try:
-        pane = verify_codex_director(place, home, folder, settings)
-    except (Refusal, OSError, ValueError, herdr_types.HerdrFailure):
-        if remember_pending is not None:
-            remember_pending(place, at)
-        raise
+    pane = verify_codex_director(place, home, folder, settings)
     if resume and pane.transcript.session_id != resume:
         raise Refusal(f"{resume}: the Codex pane resumed another session")
     _ = publish(pane.transcript)
@@ -1513,7 +1515,7 @@ def launch_session(
     launched_at = None
     if isinstance(intent, member_launch.UnitLaunchIntent):
         launched_at = datetime.now(UTC)
-        _ = verify_unit_profile(request, intent)
+        _ = verify_unit_profile(request, intent, check_capacity=True)
         environment[member_launch.UNIT_LAUNCH_INTENT_ENV] = str(launch_intent_path(request))
 
     if isinstance(selected, accounts.CodexWorkersAccount):

@@ -81,6 +81,17 @@ def decide(raw: str) -> int:
     except ValueError:
         return 0
     fields = cast(dict[str, object], payload) if isinstance(payload, dict) else {}
+    if os.environ.get("DOCUMENT_JOB"):
+        from scripts.astra import astra_work
+
+        try:
+            folder = astra_work.job_from_environment()
+            if folder is not None:
+                family = astra_work.read_document_job(folder).profile.family
+                reason = astra_work.document_job_tool_denial(folder, fields, family)
+                return _refuse(reason) if reason else 0
+        except Exception as error:
+            return _refuse(f"the document job check failed ({type(error).__name__})")
     tool_input = fields.get("tool_input")
     inputs = cast(dict[str, object], tool_input) if isinstance(tool_input, dict) else {}
     cwd = fields.get("cwd")

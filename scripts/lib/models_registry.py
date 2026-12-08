@@ -2060,6 +2060,21 @@ def _migration_worker_hold_settings(configuration: LaunchModelConfiguration, rec
     return settings
 
 
+def _role_window_comments(text: str) -> str:
+    """Put a format comment before each role compact window."""
+    windows = {row.line for row in registry_rows.records(text)
+               if row.section == "roles" and row.key.endswith(".compact_window")}
+    lines: list[str] = []
+    for line in text.splitlines(keepends=True):
+        if line.rstrip("\r\n") in windows and (not lines or not lines[-1].lstrip().startswith(
+                ("# whole:", "# range:", "# text:"))):
+            if lines and "=" in lines[-1].partition("#")[0]:
+                lines.append("\n")
+            lines.append("# text: auto or a token count\n")
+        lines.append(line)
+    return "".join(lines)
+
+
 def _role_migration_candidate(before: ConfigurationPair) -> ConfigurationPair:
     rows = registry_rows.values(before.models)
     canonical = registry_rows.role_values(before.models)
@@ -2116,7 +2131,8 @@ def _role_migration_candidate(before: ConfigurationPair) -> ConfigurationPair:
     replacements.extend(registry_rows.RowChange(section, key, f"{key}={value}" if value else "")
                         for (section, key), value in edits.items() if section not in removed)
     replacements.extend(windows)
-    return ConfigurationPair(registry_rows.replay(source, replacements, False) if replacements else source, cli)
+    models = registry_rows.replay(source, replacements, False) if replacements else source
+    return ConfigurationPair(_role_window_comments(models), cli)
 
 
 def _migration_named_owner(key: registry_rows.RoleKey, record: staff.StaffSnapshot) -> staff.StaffRow | None:
@@ -2501,7 +2517,8 @@ def _catalog_replay(before: str, written: str, catalog: list[registry_rows.RowCh
                  if current.get((row.section, row.key)) == catalog_values.get((row.section, row.key))]
         prior += [row for row in undo if current.get(key := (row.section, row.key)) == values.get(key) != committed.get(key)]
         ordinary = registry_rows.replay(local, prior, False)
-        return registry_rows.replay(registry_rows.replay_pending(head, ordinary, target), catalog, True)
+        merged = registry_rows.replay(registry_rows.replay_pending(head, ordinary, target), catalog, True)
+        return _role_window_comments(merged)
 
     return replay
 
@@ -2854,9 +2871,13 @@ def save_registry(registry: Path, before: str, after: str, description: str, *,
             before, after = latest, edit_latest(latest)
             changes = registry_rows.changes(before, after)
         result = registry_rows.replay(latest, changes, additive_catalog) if changes else latest
-        if changes and additive_catalog:
-            replay = _catalog_replay(latest, result, changes)
         changed = registry_rows.values(latest) != registry_rows.values(result)
+        if additive_catalog:
+            formatted = _role_window_comments(result)
+            if changes or formatted != result:
+                replay = _catalog_replay(latest, formatted, changes)
+            changed = changed or formatted != result
+            result = formatted
         if changed:
             if latest == before and not additive_catalog:
                 result = registry_rows.space_groups(after)

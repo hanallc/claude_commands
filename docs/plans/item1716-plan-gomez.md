@@ -362,11 +362,49 @@ familyplan 00:00 EST Dec 8, brain review of 164c5c13a5: "NOT go alone". Built on
 - Retry from a journal at `PANE_RESERVED` or `DESTINATION_PROVED` with no recorded export exports first.
 - A group submission saves `group_parents` before the first admission. Each partition's operation ID comes from the submission operation and the parent, so Retry reuses the admitted claims. There is one progress format.
 - An admission refusal for one member gives a pending result for that member only. No SWITCH claim exists without a journal.
-- Real peer tests run `set_model` to a completed switch for a unit, a worker group across two directors and a producer with no run, with no replaced recovery helpers.
+- Three real peer tests run `set_model` to a completed switch for a unit, a worker group across two directors and a producer with no run, with no replaced recovery helpers. The other switch tests replace the recovery helpers.
 
 **Files:**
 
 - `scripts/agents/set_model.py`, `scripts/agents/stop_resume.py` — the code.
 - `scripts/agents/test_set_model.py`, `scripts/agents/test_stop_resume.py`, `scripts/agents/test_shutdown_cli.py` — tests.
 
-**Binds later work:** deferred minor: a worker paused between its stop and the saved export gets a new operation ID on Retry.
+**Binds later work:** none. Phase 14 closed the paused-worker minor.
+
+### Phase 14 — Complete the test-role switch before the pilot  · status: done
+
+familyplan 00:04 PST Dec 8, showrunner order after brain's go for bddea0c034. Built on pugsley 3g d9d709ffe8 (merged in 8e3d437e5b). Checkpoint 530ceb9c7e.
+
+#### As-built
+
+- A test-role switch calls `state_backup_peer.preflight_for_switch(members=...)` before the fence and the first stop: a single member before admission, a group once per partition. A `BackupRefused` refuses the switch with its reason. It stops no member and writes no claim or fence. Retry at `STOPPED` or later skips the preflight.
+- A pending member does not hold its group down. Ready workers export and start; only the pending member waits.
+- Retry of the same submission completes a worker paused between its stop and its export. A later switch for it is admitted. A completed worker stays complete if it pauses later.
+- Retry reads main's `rollback_rows` progress and main's journals (no `exported` field). A switch that main started finishes by main's rules: no preflight, no export, no fence of a published successor.
+- `stop_resume._admit_profile_switch` is private.
+- `state_backup_peer._local_switch_recovery` notes that an operation has one revision. A test shows export and restore give the same host answer for a same-host and a cross-host switch.
+
+**Files:**
+
+- `scripts/agents/set_model.py`, `scripts/agents/stop_resume.py` — the code.
+- `scripts/agents/test_set_model.py`, `scripts/agents/test_stop_resume.py`, `scripts/agents/test_shutdown_cli.py`, `scripts/backup/test_state_backup.py` — tests.
+
+**Binds later work:** deferred minor: a worker that pauses after staging and before the group export can still start, because the pause write does not share the export lock.
+
+### Phase 15 — Clean up after the phase 14 review  · status: done
+
+familyplan 01:21 PST Dec 8, brain notes on 530ceb9c7e ("reviewed, go"). Checkpoint 0f242fffe5.
+
+#### As-built
+
+- Deferred recovery removes the old journal and work file after the claim points to the new operation.
+- `moves.replace_admitted_member_move_request` replaces the admitted request under the claim lock. `stop_resume` calls no private `moves` function.
+- The profile switch journal types live in `scripts/agents/profile_switch_journal.py`. `stop_resume` and `state_backup_peer` import them from there, so the two modules have no import cycle.
+- A test covers deferred recovery from `STOPPED`.
+
+**Files:**
+
+- `scripts/accounts/moves.py`, `scripts/agents/stop_resume.py`, `scripts/agents/profile_switch_journal.py`, `scripts/backup/state_backup_peer.py` (one import line), `docs/as-built/staff-accessors.md` — the code and its accessor entry.
+- `scripts/agents/test_stop_resume.py`, `scripts/accounts/test_moves.py` — tests.
+
+**Binds later work:** deferred minor: a power loss right after the old journal removal can restore the old files, and Retry does not repeat the cleanup.

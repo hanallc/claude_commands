@@ -13,7 +13,7 @@ from subprocess import run as run_process
 import tempfile
 import time
 import unittest
-from datetime import timedelta
+from datetime import datetime, timedelta, tzinfo
 from dataclasses import replace
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from collections.abc import Callable, Generator
@@ -236,8 +236,7 @@ class QualifiedRecoveryTests(StaffTestCase):
                     self.assertFalse(staff.delivery_recorded(director.id, failure.delivery_id))
             interrupted = options._replace(delivery_id=f"{prefix}-accepted")
             with patch.object(staff, "confirm_delivery", side_effect=OSError("receipt write interrupted")):
-                with self.assertRaisesRegex(OSError, "receipt write interrupted"):
-                    _ = send.send(interrupted)
+                self.assertEqual(send.send(interrupted).outcome, "pending")
             prepared = options._replace(delivery_id=f"{prefix}-prepared")
             with patch.object(send, "_send_with_review", side_effect=OSError("interrupted before transport")):
                 with self.assertRaisesRegex(OSError, "interrupted before transport"):
@@ -265,10 +264,10 @@ class QualifiedRecoveryTests(StaffTestCase):
             replaced = options._replace(delivery_id=f"{prefix}-replaced-before-input")
             start_delivery = staff.start_delivery
 
-            def replace_reservation(attempt: staff.DeliveryReservation) -> bool:
+            def replace_reservation(attempt: staff.DeliveryReservation, *, retention: staff.DeliveryStartRetention) -> bool:
                 updated = staff.reserve_delivery(owner, attempt.delivery_id)
                 self.assertIsInstance(updated, staff.DeliveryReservation)
-                return start_delivery(attempt)
+                return start_delivery(attempt, retention=retention)
 
             with (patch.object(roster, "roster", return_value=visible(first.current_session, "natedev", pane="w1:p1")),
                   patch.object(staff, "start_delivery", side_effect=replace_reservation),
@@ -315,6 +314,81 @@ class QualifiedRecoveryTests(StaffTestCase):
         assert isinstance(replacement.ownership, staff.RecordedOwnership)
         self.assertEqual(forwarded, [("mac", replacement.ownership.generation)] * 6)
         self.assertEqual([command[2] for command in world.commands if command[:2] == ("agent", "prompt")], ["w1:p2"])
+
+    def test_notice_proof_write_failure_blocks_retry_past_the_cutoff(self) -> None:
+        _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "machines.conf")
+        prefix = f"i1716-{uuid4().hex[:8]}-5a"
+        parent = fixture_member("showrunner", name=f"{prefix}-showrunner")
+        director = fixture_member("unit", name=f"{prefix}-director", parent=parent.id)
+        first = staff.publish_owner(director, director.current_session, "codex", "natedev", started_at=NOW)
+        owner = staff.resolve_owner(staff.snapshot(), director.id)
+        assert isinstance(owner, staff.StaffOwner)
+        daemon = codex_daemon.CodexDaemon(self.root / "daemon", self.root / "codex.sock")
+        delivered: list[str] = []
+        unproved: list[staff.DeliveryReservation] = []
+        delivery_id = f"{prefix}-notice"
+        options = send.parse(["--announcement", "--from", prefix, "--to", director.id, "--recipient-kind", "unit",
+                              "--delivery-id", delivery_id, "--text", "Fixture recovery notice"])
+
+        def visible(thread: str) -> roster.Roster:
+            return roster.Roster([roster.RosterEntry(
+                "natedev", "codex", "unit director", director.name, "idle",
+                roster.Messageable(f"codex:{thread}"), str(self.root), roster.NoShowrunner(),
+                roster.DirectsUnit(director.name), roster.NotAWorker(),
+                thread=roster.CodexThread(thread), daemon=daemon)], [])
+
+        def queue(_daemon: codex_daemon.CodexDaemon, thread: str, _text: str, *,
+                  before_request: Callable[[], None], **_options: object) -> codex_daemon.Queued:
+            before_request()
+            delivered.append(thread)
+            return codex_daemon.Queued()
+
+        def lose_proof(reservation: staff.DeliveryReservation, proof: staff.DeliveryProof) -> bool:
+            self.assertEqual(delivered, [first.current_session])
+            self.assertEqual((reservation.delivery_id, proof), (delivery_id, "accepted"))
+            unproved.append(reservation)
+            raise OSError("fixture could not save the acceptance proof")
+
+        with (patch.object(send, "STATE", self.root / "message"),
+              patch.object(send, "machine", return_value="natedev"),
+              patch.object(roster, "roster", return_value=visible(first.current_session)) as observed,
+              patch.object(codex_daemon, "queue", side_effect=queue)):
+            with patch.object(staff, "mark_delivery_proof", side_effect=lose_proof):
+                result = send.send(options)
+            self.assertEqual(delivered, [first.current_session])
+            reservation, = unproved
+            self.assertEqual(result.outcome, "pending", result.detail)
+            successor = staff.native_id(fixture_runtime_id(f"{prefix}-successor"))
+            current = staff.resolve_owner(staff.snapshot(), director.id)
+            assert isinstance(current, staff.StaffOwner)
+            self.assertEqual(current.generation, owner.generation)
+            _ = staff.publish_owner(self.fence_fixture_owner(current), successor, "codex", "natedev",
+                                    started_at=NOW + timedelta(minutes=1))
+            observed.return_value = visible(successor)
+            self.assertEqual(send.send(options).outcome, "pending")
+            saved = staff.snapshot().by_id(director.id)
+            assert saved is not None
+            witnessed_start = saved.pending_deliveries[delivery_id].started_at
+            self.assertNotIsInstance(witnessed_start, staff.UndatedDeliveryStart)
+            assert not isinstance(witnessed_start, staff.UndatedDeliveryStart)
+            after_cutoff = witnessed_start + timedelta(days=9)
+
+            class ReceiptClock(datetime):
+                @classmethod
+                @override
+                def now(cls, tz: tzinfo | None = None) -> datetime:
+                    return after_cutoff.astimezone(tz) if tz is not None else after_cutoff.replace(tzinfo=None)
+
+            with patch.object(staff, "datetime", ReceiptClock):
+                retry = send.send(options)
+                self.assertEqual(retry.outcome, "pending", retry.detail)
+                self.assertIn(delivery_id, retry.detail)
+                self.assertFalse(staff.delivery_recorded(director.id, delivery_id))
+                self.assertEqual(delivered, [first.current_session])
+                self.assertTrue(staff.mark_delivery_proof(reservation, "accepted"))
+                self.assertEqual(send.send(options).outcome, "skipped")
+                self.assertTrue(staff.delivery_recorded(director.id, delivery_id))
+        self.assertEqual(delivered, [first.current_session])
 
 
 @final

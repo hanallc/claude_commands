@@ -28,7 +28,7 @@ from typing import cast
 
 from scripts.accounts import moves
 from scripts.agents import remote
-from scripts.agents.stop_resume import ProfileSwitchJournal, ProfileSwitchStep
+from scripts.agents.profile_switch_journal import ProfileSwitchJournal, ProfileSwitchStep
 from scripts.agents.stop_results import shutdown_state_root
 from scripts.agents.staff_record import valid_staff_id
 from scripts.backup.state_backup import (SHA256, BackupRefused, archive_checksum, checksum_path, extract_archive,
@@ -410,18 +410,19 @@ def peer_copy_progress(archives: list[Path], verified: int) -> PeerCopyProgress 
 
 
 def copy_peer_revisions(state: Path, destination: PeerDestination) -> PeerCopyProgress | NoVerifiedPeerCopy:
-    """Copy completed revisions in order while the caller holds the backup lock."""
-    archives = queued_revisions(state)
-    after = peer_verified_count(archives, destination)
-    previous = archive_checksum(archives[after - 1]) if after else ""
-    for archive in archives[after:]:
-        revision = read_revision(archive)
-        if revision.previous != previous:
-            raise BackupRefused("the peer revision does not link to its predecessor")
-        predecessor = f"{previous}  {revision_name(revision.number - 1)}" if previous else ""
-        receive_archive(destination, archive, revision.digest, predecessor)
-        previous = revision.digest
-    return peer_copy_progress(archives, len(archives))
+    """Copy completed revisions in order under the copy lock."""
+    with file_lock.exclusive(state / "copy.lock"):
+        archives = queued_revisions(state)
+        after = peer_verified_count(archives, destination)
+        previous = archive_checksum(archives[after - 1]) if after else ""
+        for archive in archives[after:]:
+            revision = read_revision(archive)
+            if revision.previous != previous:
+                raise BackupRefused("the peer revision does not link to its predecessor")
+            predecessor = f"{previous}  {revision_name(revision.number - 1)}" if previous else ""
+            receive_archive(destination, archive, revision.digest, predecessor)
+            previous = revision.digest
+        return peer_copy_progress(archives, len(archives))
 
 
 def print_peer_progress(progress: PeerCopyProgress | NoVerifiedPeerCopy, pending: int = 0) -> None:
@@ -629,24 +630,46 @@ def _check_export_rows(record: staff.StaffSnapshot, members: tuple[staff.StaffRo
         raise BackupRefused("the selected staff or assignment changed during export")
 
 
+def _read_export_recorder(run_path: Path) -> tuple[bytes, dict[str, object]]:
+    state_file = pass_record.state_path(run_path)
+    recorder_bytes = approved_file(state_file, run_path)
+    state = read_object(recorder_bytes, "recorder state")
+    recorder_state.require_current_shape(state_file, state)
+    return recorder_bytes, state
+
+
+def _export_run_owner(state: Mapping[str, object], record: staff.StaffSnapshot, members: tuple[staff.StaffRow, ...],
+                      *, managed: bool, work_orders: tuple[Path, ...] | RecorderWorkOrders) -> staff.StaffRow:
+    run_owner = unit_runs.recorded_run_owner(state, record)
+    if not isinstance(run_owner, staff.StaffRow) or run_owner.kind != "unit" or not is_test_role(run_owner.name):
+        raise BackupRefused("the run has no selected test unit director")
+    if all(row.id != run_owner.id for row in members):
+        matches = tuple(row for row in members if row.kind == "worker" and row.reports_to(run_owner.id))
+        if not managed or not matches or (work_orders is not RecorderWorkOrders.DERIVE and len(matches) != len(members)):
+            raise BackupRefused("the run has no selected test unit director")
+    return run_owner
+
+
+def _capture_export_assignments(run: Path, members: tuple[staff.StaffId, ...], *, read_only: bool = False
+                                ) -> Generator[progress_history.SavedAssignment]:
+    for key in progress_history.assignment_recovery_keys(run, read_only=read_only):
+        if key.staff_id not in members:
+            continue
+        saved = progress_history.capture_assignment(run, key, read_only=read_only)
+        if isinstance(saved, progress_history.NoVerifiedRevision):
+            raise BackupRefused(saved.reason)
+        yield saved
+
+
 def export_peer_files(request: PeerExport) -> dict[str, bytes]:
     run_path = request.run.resolve(strict=True)
     record = staff.authority_snapshot()
     members = tuple(peer_member(record, member) for member in request.members)
     if not members or len(set(request.members)) != len(members):
         raise BackupRefused("select distinct continuing test roles to export")
-    state_file = pass_record.state_path(run_path)
-    recorder_bytes = approved_file(state_file, run_path)
-    state = read_object(recorder_bytes, "recorder state")
-    recorder_state.require_current_shape(state_file, state)
-    run_owner = unit_runs.recorded_run_owner(state, record)
-    if not isinstance(run_owner, staff.StaffRow) or run_owner.kind != "unit" or not is_test_role(run_owner.name):
-        raise BackupRefused("the run has no selected test unit director")
-    if run_owner.id not in request.members:
-        matches = tuple(row for row in members if row.kind == "worker" and row.reports_to(run_owner.id))
-        if (not isinstance(request.mode, ManagedPeerExport) or not matches
-                or (request.work_orders is not RecorderWorkOrders.DERIVE and len(matches) != len(members))):
-            raise BackupRefused("the run has no selected test unit director")
+    recorder_bytes, state = _read_export_recorder(run_path)
+    managed = isinstance(request.mode, ManagedPeerExport)
+    run_owner = _export_run_owner(state, record, members, managed=managed, work_orders=request.work_orders)
     files: dict[str, bytes] = {}
     profiles: dict[staff.StaffId, list[dict[str, object]]] = {member.id: [] for member in members}
     director_profile = pass_record.object_dict(state.get("frozen_main_agent")) or pass_record.object_dict(state.get("main_agent"))
@@ -655,15 +678,10 @@ def export_peer_files(request: PeerExport) -> dict[str, bytes]:
     prefixes: list[str] = []
     work_orders = (_recorded_work_orders(run_path, state, run_owner.id, record)
                    if request.work_orders is RecorderWorkOrders.DERIVE and run_owner.id in request.members else {})
-    keys = progress_history.assignment_recovery_keys(run_path)
     contexts: dict[staff.StaffId, bytes] = {}
-    for key in keys:
-        if key.staff_id not in request.members:
-            continue
-        saved = progress_history.capture_assignment(run_path, key)
-        if isinstance(saved, progress_history.NoVerifiedRevision):
-            raise BackupRefused(saved.reason)
-        if isinstance(request.mode, ManagedPeerExport) and isinstance(saved.catch_up, progress_history.NoSavedCatchUp):
+    for saved in _capture_export_assignments(run_path, request.members):
+        key = saved.key
+        if managed and isinstance(saved.catch_up, progress_history.NoSavedCatchUp):
             if key.staff_id not in contexts:
                 contexts[key.staff_id] = worker_admission.catch_up_context(peer_member(record, key.staff_id))
             if context := contexts[key.staff_id]:
@@ -706,7 +724,7 @@ def export_peer_files(request: PeerExport) -> dict[str, bytes]:
         files[name] = approved_file(path, run_path)
         run_artifacts[str(path.relative_to(run_path))] = name
     _check_export_rows(staff.authority_snapshot(), members)
-    if approved_file(state_file, run_path) != recorder_bytes:
+    if approved_file(pass_record.state_path(run_path), run_path) != recorder_bytes:
         raise BackupRefused("the selected staff or assignment changed during export")
     scope: dict[str, object] = {
         "source_run": str(run_path), "members": list(request.members), "assignments": prefixes,
@@ -738,7 +756,7 @@ def backup_peer(state: Path, request: PeerExport) -> None:
                 _ = _verified_operation_members(revision, fence)
         else:
             _ = stage_revision(state, export_peer_files(request))
-        print_peer_progress(copy_peer_revisions(state, destination))
+    print_peer_progress(copy_peer_revisions(state, destination))
 
 
 def _staged_operation_revision(archives: list[Path], operation: str) -> tuple[VerifiedRevision, dict[str, object]] | None:
@@ -1067,7 +1085,8 @@ def _import_verified_recovery(recovery: VerifiedRecovery, members: VerifiedOpera
         restored.append(result)
     if not progress_history.has_peer_revision(run, digest, keys):
         raise BackupRefused("the recorder does not prove the complete recovery revision")
-    _restore_run_artifacts(recovery, run, paths)
+    if not allow_in_place:
+        _restore_run_artifacts(recovery, run, paths)
     return tuple(restored)
 
 
@@ -1198,51 +1217,116 @@ def _switch_directors(record: staff.StaffSnapshot, rows: tuple[staff.StaffRow, .
     return tuple(directors.values())
 
 
+def _switch_export_members(record: staff.StaffSnapshot, members: tuple[staff.StaffId, ...]) -> tuple[staff.StaffRow, ...]:
+    other_members: list[str] = []
+    for identity in members:
+        row = record.by_id(identity)
+        if row is None:
+            other_members.append(identity)
+        elif not is_test_role(row.name):
+            other_members.append(row.name)
+    if len(other_members) == len(members):
+        return ()
+    if other_members:
+        raise BackupRefused(f"the switch mixes test roles with live or unknown members: {', '.join(other_members)}")
+    if len(members) != len(set(members)):
+        raise BackupRefused("the recovery operation needs distinct test members")
+    return tuple(peer_member(record, member) for member in members)
+
+
+def _switch_export_directors(record: staff.StaffSnapshot, selected: tuple[staff.StaffRow, ...]) -> tuple[staff.StaffRow, ...]:
+    directors = _switch_directors(record, selected)
+    if any(not is_test_role(director.name) for director in directors):
+        raise BackupRefused("the switch has a worker with a live unit director")
+    return directors
+
+
+def _switch_export_run(directors: tuple[staff.StaffRow, ...]) -> staff.OpenRun | staff.NoRun:
+    runs = [row.run for row in directors if isinstance(row.run, staff.OpenRun)]
+    if len(runs) > 1:
+        raise BackupRefused("the switch has no unique source run for the peer revision")
+    return runs[0] if runs else staff.NoRun()
+
+
+def _switch_crosses_hosts(record: staff.StaffSnapshot, members: tuple[staff.StaffRow, ...]) -> bool:
+    for row in members:
+        launch_host = staff.member_machine(row)
+        if not launch_host and row.kind == "worker" and (parent := record.parent_of(row)) is not None:
+            launch_host = staff.worktree_machine(parent)
+        if launch_host and isinstance(row.ownership, staff.RecordedOwnership):
+            if not staff.same_worktree_host(launch_host, row.ownership.host):
+                return True
+    return False
+
+
+def _check_switch_peer() -> None:
+    connection = peer_destination().connection
+    try:
+        result = subprocess.run(ssh_command(connection, "true"), stdin=subprocess.DEVNULL,
+                                capture_output=True, timeout=ceil(connection.connect_timeout_s), check=False)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise BackupRefused(f"the switch peer {connection.host} is unreachable") from error
+    if result.returncode:
+        raise BackupRefused(f"the switch peer {connection.host} is unreachable")
+
+
+def preflight_for_switch(*, members: tuple[staff.StaffId, ...]) -> None:
+    """Verify the export inputs before stopping a test role."""
+    try:
+        record = staff.authority_snapshot()
+        selected = _switch_export_members(record, members)
+        if not selected:
+            return
+        run = _switch_export_run(_switch_export_directors(record, selected))
+        if isinstance(run, staff.OpenRun):
+            path = run.path.resolve(strict=True)
+            _, state = _read_export_recorder(path)
+            _ = _export_run_owner(state, record, selected, managed=True, work_orders=RecorderWorkOrders.DERIVE)
+            for _ in _capture_export_assignments(path, members, read_only=True):
+                pass
+        if _switch_crosses_hosts(record, selected):
+            _check_switch_peer()
+    except (OSError, ValueError, RuntimeError, KeyError, staff.StaffRefused) as error:
+        if isinstance(error, BackupRefused):
+            raise
+        raise BackupRefused(str(error)) from error
+
+
 def export_for_switch(*, operation: str, members: tuple[staff.StaffId, ...]) -> None:
     """Export the stopped test members before the switch starts a destination."""
     try:
-        record = staff.authority_snapshot()
-        other_members: list[str] = []
-        for identity in members:
-            row = record.by_id(identity)
-            if row is None:
-                other_members.append(identity)
-            elif not is_test_role(row.name):
-                other_members.append(row.name)
-        if other_members:
-            if len(other_members) == len(members):
-                return
-            raise BackupRefused(f"the switch mixes test roles with live or unknown members: {', '.join(other_members)}")
-        _check_recovery_members(members)
+        if not _switch_export_members(staff.authority_snapshot(), members):
+            return
         mode = ManagedPeerExport(operation)
-        destination = peer_destination()
         state = _peer_state_folder()
         state.mkdir(mode=0o700, parents=True, exist_ok=True)
         with file_lock.exclusive(state / "run.lock"):
             record = staff.authority_snapshot()
             selected = tuple(peer_member(record, member) for member in members)
-            directors = _switch_directors(record, selected)
-            if any(not is_test_role(director.name) for director in directors):
-                raise BackupRefused("the switch has a worker with a live unit director")
+            directors = _switch_export_directors(record, selected)
+            crosses_hosts = _switch_crosses_hosts(record, selected)
             archives = queued_revisions(state)
             staged = _staged_operation_revision(archives, operation)
             if staged is not None:
-                revision, scope = staged
+                _, scope = staged
                 if set(pass_record.string_list(scope.get("members"))) != set(members):
                     raise BackupRefused("a verified export already uses this recovery operation")
-                if peer_verified_count(archives[:revision.number], destination) == revision.number:
-                    return
-                fence = _admitted_export_claim(operation, members)
-                _ = _verified_operation_members(revision, fence)
             else:
                 fence = _admitted_export_claim(operation, members)
-                runs = [row.run.path for row in directors if isinstance(row.run, staff.OpenRun)]
-                if len(runs) > 1:
-                    raise BackupRefused("the switch has no unique source run for the peer revision")
-                request = (PeerExport(runs[0], members, RecorderWorkOrders.DERIVE, mode)
-                           if runs else MemberOnlyExport(members))
+                run = _switch_export_run(directors)
+                request = (PeerExport(run.path, members, RecorderWorkOrders.DERIVE, mode)
+                           if isinstance(run, staff.OpenRun) else MemberOnlyExport(members))
                 _stage_fenced_export(state, request, fence)
-            _ = copy_peer_revisions(state, destination)
+        if not crosses_hosts:
+            return
+        destination = peer_destination()
+        if staged is not None:
+            revision, _ = staged
+            if peer_verified_count(archives[:revision.number], destination) == revision.number:
+                return
+            fence = _admitted_export_claim(operation, members)
+            _ = _verified_operation_members(revision, fence)
+        _ = copy_peer_revisions(state, destination)
     except (OSError, ValueError, RuntimeError, KeyError, tarfile.TarError, subprocess.TimeoutExpired,
             staff.StaffRefused) as error:
         if isinstance(error, BackupRefused):
@@ -1250,16 +1334,39 @@ def export_for_switch(*, operation: str, members: tuple[staff.StaffId, ...]) -> 
         raise BackupRefused(str(error)) from error
 
 
-def _switch_recovery_revision(operation: str) -> VerifiedRecovery | VerifiedMemberOnlyRecovery:
+def _decode_switch_recovery(revision: VerifiedRevision, scope: dict[str, object]) -> VerifiedRecovery | VerifiedMemberOnlyRecovery:
+    if scope.get("switch_export") is True and "source_run" not in scope:
+        return VerifiedMemberOnlyRecovery(revision, scope)
+    return _decode_recovery(revision, scope)
+
+
+def _local_switch_recovery(operation: str) -> VerifiedRecovery | VerifiedMemberOnlyRecovery:
+    # Each switch operation has one revision.
+    previous = ""
+    try:
+        for archive in queued_revisions(_peer_state_folder()):
+            revision = read_revision(archive)
+            if revision.previous != previous:
+                raise BackupRefused("the revision does not link to its predecessor")
+            scope = read_object(revision.files[RECOVERY_SCOPE], "recovery scope")
+            if scope.get("operation") == operation:
+                return _decode_switch_recovery(revision, scope)
+            previous = revision.digest
+    except (OSError, ValueError, RuntimeError, KeyError, tarfile.TarError) as error:
+        raise BackupRefused(f"local switch revision verification failed: {error}") from error
+    raise BackupRefused("the switch has no verified local revision")
+
+
+def _switch_recovery_revision(operation: str, *, same_host: bool) -> VerifiedRecovery | VerifiedMemberOnlyRecovery:
+    if same_host:
+        return _local_switch_recovery(operation)
     destination = peer_destination()
     digests = verified_peer_digests(destination)
     for number in range(len(digests), 0, -1):
         revision = _peer_revision(destination, digests, number)
         scope = read_object(revision.files[RECOVERY_SCOPE], "recovery scope")
         if scope.get("operation") == operation:
-            if scope.get("switch_export") is True and "source_run" not in scope:
-                return VerifiedMemberOnlyRecovery(revision, scope)
-            return _decode_recovery(revision, scope)
+            return _decode_switch_recovery(revision, scope)
     raise BackupRefused("the switch has no verified peer revision")
 
 
@@ -1301,7 +1408,10 @@ def restore_for_switch(*, member: staff.StaffId, destination: staff.StaffId, nat
             raise BackupRefused("the proved destination account home must be absolute")
         claim = _switch_recovery_claim(current, destination, proof)
         operation = claim.request.operation
-        recovery = _switch_recovery_revision(operation)
+        source_owner = _switch_journal(current, operation).source.ownership
+        same_host = (isinstance(source_owner, staff.RecordedOwnership)
+                     and staff.same_worktree_host(proof.host, source_owner.host))
+        recovery = _switch_recovery_revision(operation, same_host=same_host)
         with _verified_recovery_operation(recovery) as fence:
             if fence.claims.get(member) != claim.generation:
                 raise BackupRefused("the switch claim generation changed")
@@ -1319,9 +1429,7 @@ def restore_for_switch(*, member: staff.StaffId, destination: staff.StaffId, nat
                 _import_member_only_recovery(recovery.revision, members.rows)
             else:
                 run = _switch_recovery_run(recovery, members.rows)
-                source_owner = journal.source.ownership
-                in_place = (run == recovery.source and isinstance(source_owner, staff.RecordedOwnership)
-                            and staff.worktree_host(proof.host) == staff.worktree_host(source_owner.host))
+                in_place = run == recovery.source and same_host
                 _check_relocation(recovery.source, run, {}, allow_in_place=in_place)
                 result = _import_verified_recovery(recovery, members, run, {}, allow_in_place=in_place)
                 if not isinstance(result, tuple):
@@ -1370,8 +1478,7 @@ def main(argv: list[str]) -> int:
             return 0
         if command == "peer-copy":
             peer_state.mkdir(mode=0o700, parents=True, exist_ok=True)
-            with file_lock.exclusive(peer_state / "run.lock"):
-                _ = copy_peer_revisions(peer_state, peer_destination())
+            _ = copy_peer_revisions(peer_state, peer_destination())
             return 0
         if command == "peer-status":
             archives = queued_revisions(peer_state)

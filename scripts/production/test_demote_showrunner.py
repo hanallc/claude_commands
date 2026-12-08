@@ -20,7 +20,7 @@ from uuid import uuid4
 
 from scripts.accounts import accounts
 from scripts.herdr import herdr
-from scripts.lib import build_folders, conf, models_registry, registry_rows
+from scripts.lib import build_folders, conf, conf_fixture, models_registry, registry_rows
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lib.shell_test_support import fixture_zsh_environment
@@ -1061,8 +1061,7 @@ class ProfileDemotionTests(unittest.TestCase):
             models = case.root / "models.conf"
             _ = case.enterContext(cast(AbstractContextManager[object],
                                       mock.patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(models)})))
-            defaults = (Path(__file__).resolve().parents[2] / "config/models.conf").read_text()
-            write_text_atomic(models, defaults)
+            write_text_atomic(models, conf_fixture.TEST_CONFIG_DEFAULTS["models.conf"])
             yield case
         finally:
             case.doCleanups()
