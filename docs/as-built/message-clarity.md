@@ -224,6 +224,7 @@ The queue reader checks the current native owner before it prints the message.
 An explicit staff queue request reads the queue for that staff ID.
 The reader preserves the original bytes of entries with invalid, ambiguous, or conflicting recipient fields.
 An ordinary staff send uses the staff queue whenever routing cannot prove a live owner.
+An unreadable Claude registry or an unavailable messaging socket can send the message to this queue.
 A failure to read the staff record still stops the lookup.
 The restarted session reads the message from the staff queue after its registry record is current.
 SSH forwards native session addresses as conversations and staff addresses as staff IDs.

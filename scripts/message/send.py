@@ -4496,6 +4496,7 @@ def resolve_recipient(
         if isinstance(result, (RecipientClosed, RecipientAbsent)):
             return result
         problems = result.problems
+        ordinary_staff = not isinstance(target, FixedStaffLookup) and not to.startswith(("codex:", "worker:"))
         if isinstance(result, RecipientMatches) and result.entries:
             if check_closed and len(result.entries) == 1:
                 entry = result.entries[0]
@@ -4511,6 +4512,12 @@ def resolve_recipient(
                     return RemoteDelivery(result.destination.host, to if native else staff_queue_key(director.id),
                                           selected_conversation=native)
                 return RecipientLookupFailed(result.entries[0].reach.reason)
+            if ordinary_staff and isinstance(member, staff.StaffRow) and len(result.entries) == 1:
+                entry = result.entries[0]
+                if entry.kind == "claude" and isinstance(entry.reach, roster.CannotReceiveMessages):
+                    if isinstance(result.destination, NamedMachine):
+                        return RemoteDelivery(result.destination.host, staff_queue_key(member.id))
+                    return ClaudeRecipient(f"session:{member.current_session}")
             route = _matched_recipient(to, result.entries, result.destination)
             if (isinstance(route, RemoteDelivery) and route.selected_conversation
                     and isinstance(member, staff.StaffRow)):
@@ -4522,7 +4529,7 @@ def resolve_recipient(
             for workstation in machines.workstations():
                 if workstation.alias != here and _peer_has_live_session(workstation.alias, to):
                     return RemoteDelivery(workstation.alias, to, selected_conversation=True)
-        if isinstance(result, LocalRosterIncomplete):
+        if isinstance(result, LocalRosterIncomplete) and not (ordinary_staff and isinstance(member, staff.StaffRow)):
             usage_error(f"absence of {to} here is not proven; use an address or --machine")
         if isinstance(result, RecipientSearchFailed):
             related = _recipient_roster_problems(to, problems, observed, membership)

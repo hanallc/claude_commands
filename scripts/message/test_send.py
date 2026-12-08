@@ -7810,14 +7810,31 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
     def test_staff_send_queues_when_the_registry_is_unreadable(self) -> None:
         self.staff_member("offline", "Offline")
         registry = sessions.RegistryRead((), (self.root / "sessions" / "unreadable.json",))
+        observed = roster.Roster([], [roster.UnreadableSessionRecordProblem("Claude session records: cannot read fixture")])
         with (mock.patch.object(sessions, "read_registry", return_value=registry),
+              mock.patch.object(roster, "roster", return_value=observed),
               mock.patch.object(unit_lookup, "checked_conversation",
                                 return_value=unit_lookup.ProvedAbsentUnit())):
-            result = self.send("--to", "staff:offline", "--text", "Keep this message.")
+            result = send.send(send.parse(["--to", "staff:offline", "--from", "fixture", "--text", "Keep this message."]))
         self.assertEqual(result.outcome, "queued", result.detail)
         self.assertEqual(self.relayed, [])
         self.session("offline", "Offline")
         self.assertEqual(send.pending("session:offline").count("Keep this message."), 1)
+
+    def test_staff_send_queues_when_the_new_process_has_no_socket(self) -> None:
+        entry = self.claude_row("recipient", "Recipient")
+        fixture = self.root / "sessions" / "recipient.json"
+        record = sessions.read_session(fixture)
+        assert not isinstance(record, sessions.UnreadableSessionRecord)
+        _ = fixture.write_text(json.dumps({**record, "messagingSocketPath": ""}))
+        observed = roster.Roster([replace(entry, reach=roster.CannotReceiveMessages("no messaging socket"))], [])
+        with mock.patch.object(roster, "roster", return_value=observed):
+            result = send.send(send.parse(["--to", "Recipient", "--from", "fixture", "--text", "Keep until the socket opens."]))
+        self.assertEqual(result.outcome, "queued", result.detail)
+        self.assertEqual(self.relayed, [])
+        _ = fixture.write_text(json.dumps(record))
+        self.assertEqual(send.pending("session:recipient").count("Keep until the socket opens."), 1)
+        self.assertEqual(send.pending("session:recipient"), "")
 
     def test_staff_send_queues_when_the_recipient_restarts_during_lookup(self) -> None:
         self.session("recipient", "Recipient")
@@ -7835,7 +7852,6 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         new_place = HerdrPlace(place.session, "w1:p2")
         process = herdr.HerdrProcess(old_pid, place, {"CLAUDE_CODE_SESSION_ID": "recipient"}, "claude", "")
         successor = replace(process, pid=new_pid, place=new_place)
-        options = local_options(["--to", "Recipient", "--from", "fixture", "--urgent", "--text", "Restart message"])
         read_liveness = sessions.process_liveness
 
         def read_native(pid: int, *_arguments: object) -> herdr.NativeAgentProcess:
@@ -7847,6 +7863,8 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
 
         for change in ("pane closed", "process exited", "new process", "pane closed before scan", "shell", "new pane"):
             with self.subTest(change=change):
+                body = f"Restart message for {change}."
+                options = local_options(["--to", "Recipient", "--from", "fixture", "--urgent", "--text", body])
                 _ = old_file.write_text(json.dumps({**replacement, "pid": old_pid, "procStart": old_start}))
 
                 def scan_processes(*, inherited_marks_only: bool) -> list[herdr.HerdrProcess]:
@@ -7903,13 +7921,13 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
                 self.assertEqual(result.outcome, "queued", result.detail)
                 self.assertEqual(self.relayed, [])
                 entry, = send.read_queue(send.queue_for("staff:recipient"))
-                self.assertEqual(entry["text"], "Restart message")
+                self.assertEqual(entry["text"], body)
                 with mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": "recipient"}):
                     if change != "new pane":
                         with self.assertRaisesRegex(ValueError, "runs inside a live Claude session"):
                             _ = send.pending(None)
                         _ = new_file.write_text(json.dumps(replacement))
-                    self.assertEqual(send.pending(None).count("Restart message"), 1)
+                    self.assertEqual(send.pending(None).count(body), 1)
                     self.assertEqual(send.pending(None), "")
                 new_file.unlink(missing_ok=True)
 
