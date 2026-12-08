@@ -5886,6 +5886,7 @@ def finished_worktree_rows(plan: removal_guard.RemovalList | removal_guard.ListM
                             and assessment.reason is finished_worktrees.WorktreeKeepReason.DIRTY):
                         notices.unsafe_worktrees[path] = assessment.reason
                 if isinstance(assessment, finished_worktrees.KeptWorktree):
+                    print(f"kept {path}: {assessment.reason.value}")
                     continue
                 rows.append(FinishedWorktree(source, unit_folder, path))
                 print(f"kept for a manual removal list: {path} (sweep, {FINISHED_WORKTREE_REASON})")
