@@ -21,9 +21,15 @@ The configuration files remain the source for cap values.
 The spending guard reads `notification_recipient` and `notification_timeout_s` for each limit notice it attempts to send.
 The ledger keeps the recipient and timeout from when the guard created the notice.
 Each notice names the day or month that reached the limit.
-A refused gate booking also saves and sends the notice, after the ledger lock is released.
+A placement refusal, booking refusal, or launch recheck saves the notice before delivery starts.
+Delivery runs after the ledger releases its lock.
+The notice shows the estimate and limit to two decimal places.
+The ledger keeps the exact amounts.
 One notice is saved for each limit and period, so a second refusal on the same day sends nothing.
 The guard retries a failed notice after its saved retry deadline if the accounting period is still open.
+An attempt interrupted before confirmation can retry with the same key after the period ends.
+The account refresh attempts pending spending notices before it starts a Cost Explorer read.
+The tick uses one deadline for delivery and the paid read.
 The guard rounds the saved retry deadline up to a whole second for older readers.
 When a notice's period ends in `accounting_zone`, the guard marks the pending notice as expired on its next check.
 The ledger records an expired notice as `"delivery": "delivered"` with `"expired": true`.
@@ -787,14 +793,24 @@ The adjustment preserves query fees and any open gate allowances or reservations
 
 Each scheduled Cost Explorer read requests the last `cost_explorer_watch_days=45` completed UTC days.
 The watch must cover at least `cost_explorer_lookback_days=7`.
-The reader makes one scheduled query each day. Only the hourly account refresh reads; a gate start and a trial reconcile the saved bills and make no paid read.
+The account refresh makes one scheduled query each day.
+The setup probe shares the same limit for paid requests.
+A gate start and a trial reconcile the saved bills.
 A failed read keeps the last good bill, and the next hourly refresh reads again.
 It saves the lookback days before it saves the older days.
 It logs a save error for an older day and continues with the other days.
 The query groups costs and quantities by usage type.
 AWS charges USD 0.01 for each page of the answer.
 The 45-day answer can take more than one page.
-The ledger records the actual fee for each read.
+The ledger records the actual fee for each request.
+Each page and retry counts separately.
+The request count resets at 00:00 UTC.
+The request that reaches the cap starts one notice for that UTC day.
+Alert 69 reports a failed read once per streak.
+A successful read ends the streak.
+Alert 70 reports an overdue read after the read interval plus two refresh intervals.
+The next recorded read result ends the overdue streak.
+The minute machine watch checks for overdue reads without calling AWS.
 The watch derives the first settled amount from the first sequence of equal counted reads.
 The last section of the AWS page, `Late bill changes`, gives one summary line: the count of changed days, the total change and the largest change.
 Its day table lists each day with a different current amount and stays closed until it is opened.
