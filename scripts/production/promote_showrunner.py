@@ -510,9 +510,19 @@ def _main(argv: list[str]) -> int:
         if not was_pending:
             save_promotion(promotion, target_directory)
         codex = isinstance(promotion.native, BoundCodexDirector)
-        takeover_retry = (was_pending and not codex and saved_owner is not None and saved_owner.kind == "showrunner"
-                          and saved_owner.current_session != promotion.native.session_id)
         try:
+            opening: code_mode.PendingDirectorOpening | code_mode.DirectorOpeningDelivery = (
+                code_mode.DirectorOpeningDelivery.COMPLETE)
+            takeover_retry = False
+            if was_pending and not codex and saved_owner is not None and saved_owner.kind == "showrunner":
+                opening = stop_resume.pending_director_opening(saved_owner)
+                takeover_retry = (isinstance(opening, code_mode.PendingDirectorOpening)
+                                  or saved_owner.current_session != promotion.native.session_id)
+                if isinstance(opening, code_mode.PendingDirectorOpening) and (
+                        opening.source != promotion.native.session_id or saved_owner.name != child_name
+                        or saved_owner.parent != staff.ReportsTo(parent_row.id)
+                        or saved_owner.doc != staff.LiveDoc(remote.local_machine(), promotion.child.doc.resolve())):
+                    raise Refusal(f"{child_name}: the pending takeover belongs to another launch")
             if takeover_retry or (codex and was_pending and retained is not None and retained.kind == "showrunner"):
                 stopped = True
             else:
@@ -550,10 +560,7 @@ def _main(argv: list[str]) -> int:
             showrunner_parent.save_notice(promotion.child.name, showrunner_parent.PendingParentNotice("attach", promotion.parent.name))
             if takeover_retry:
                 assert saved_owner is not None
-                opening = stop_resume.pending_director_opening(saved_owner)
                 if isinstance(opening, code_mode.PendingDirectorOpening):
-                    if opening.source != promotion.native.session_id or opening.session != saved_owner.current_session:
-                        raise Refusal(f"{child_name}: the pending takeover belongs to another launch")
                     resumed = stop_resume.resume(saved_owner.id, keep_workers=True)
                     if not isinstance(resumed, stop_resume.ClaudeUp) or resumed.session_id != opening.session:
                         reason = resumed.reason if isinstance(resumed, stop_resume.ResumeFailed) else "takeover not confirmed"

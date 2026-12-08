@@ -1004,6 +1004,7 @@ def preflight(request: RequestedUnitLaunch, selected: ClaudeLaunchAccount | Code
               record: staff.StaffSnapshot | None = None, director: DirectorAgent | None = None) -> ReadyToLaunch:
     from scripts.accounts import accounts
 
+    record = staff.initial_snapshot() if record is None else record
     handoff: NoSessionHandoff | RunningSessionHandoff = NoSessionHandoff()
     resuming_opening = False
     if isinstance(request.session, ResumedSession) and isinstance(selected, accounts.CodexWorkersAccount):
@@ -1019,7 +1020,9 @@ def preflight(request: RequestedUnitLaunch, selected: ClaudeLaunchAccount | Code
         session_id = request.session.session_id
         observed = sessions.session_liveness(session_id)
         resuming_opening = (isinstance(observed, sessions.LiveSessionProcess)
-                            and pending_opening(request.production, request.unit, session_id))
+                            and (pending_opening(request.production, request.unit, session_id)
+                                 or (isinstance(request.session.handoff, ResumeStoppedSession)
+                                     and pending_unit_takeover(request.production, request.unit, session_id, record) is not None)))
         if isinstance(observed, sessions.SessionLivenessUnknown):
             raise Refusal(f"cannot tell whether session {session_id} runs: {observed.reason}")
         if isinstance(request.session.handoff, AttachRunningSession):
@@ -1031,7 +1034,6 @@ def preflight(request: RequestedUnitLaunch, selected: ClaudeLaunchAccount | Code
             raise Refusal(f"session {session_id} already runs as pid {observed.pid}; "
                           + f"to make it this unit, run add_unit with --attach {session_id}")
     production = request.production
-    record = staff.initial_snapshot() if record is None else record
     member = checked_unit_member(production, request.unit, record,
                                  identity=(session_staff.LiveSession(request.session.session_id)
                                            if isinstance(request.session, ResumedSession) else session_staff.NO_SESSION),
@@ -1625,6 +1627,10 @@ def pending_opening(production: Production, unit: str, session_id: str) -> bool:
 
 def pending_takeover_session(production: Production, unit: str, source: str, record: staff.StaffSnapshot) -> str:
     """Resolve the original ID while its replacement still has a pending opening."""
+    takeover = pending_unit_takeover(production, unit, source, record)
+    if takeover is not None:
+        row, _ = takeover
+        return row.current_session
     fields = read_opening(opening_record(production, unit))
     replacement = fields.get("session_id", "")
     if (fields.get("takeover") != "true" or not replacement or replacement == source
@@ -1633,16 +1639,21 @@ def pending_takeover_session(production: Production, unit: str, source: str, rec
     row = record.by_current_session(replacement)
     if (row is None or row.kind != "unit" or row.name != unit or row.parent != staff.ReportsTo(production.owner.id)):
         return source
-    if fields.get("resume") == source:
-        return replacement
+    return replacement if fields.get("resume") == source else source
 
+
+def pending_unit_takeover(production: Production, unit: str, reference: str, record: staff.StaffSnapshot
+                          ) -> tuple[staff.StaffRow, code_mode.PendingDirectorOpening] | None:
+    """Find the takeover receipt for this unit and conversation."""
     from scripts.agents import stop_resume
 
+    row = code_mode.director_commands().resume_owner(reference, record)
+    if row is None or row.kind != "unit" or row.name != unit or row.parent != staff.ReportsTo(production.owner.id):
+        return None
     pending = stop_resume.pending_director_opening(row)
-    if (isinstance(pending, code_mode.PendingDirectorOpening) and pending.source == source
-            and pending.session == replacement and pending.text == fields.get("prompt")):
-        return replacement
-    return source
+    if isinstance(pending, code_mode.PendingDirectorOpening) and reference in (pending.source, pending.session):
+        return row, pending
+    return None
 
 
 def read_opening(path: Path) -> dict[str, str]:
@@ -2273,10 +2284,14 @@ def _main(argv: list[str]) -> int:
                                staff.authority_snapshot() if named_launch else staff.initial_snapshot())
             request = (launch_request(args, record=identity_record, allow_namesakes=True) if named_launch else
                        launch_request(args, record=identity_record))
+            source = cast(str | None, args.resume)
+            saved_takeover = (pending_unit_takeover(request.production, request.unit, source, identity_record)
+                              if source else None)
             explicit_autocompact = cast(str, args.autocompact)
             if (explicit_autocompact and isinstance(request.session, ResumedSession)
                     and isinstance(request.session.handoff, ResumeStoppedSession)
                     and registered_unit(request, identity_record)
+                    and saved_takeover is None
                     and not pending_opening(request.production, request.unit, request.session.session_id)):
                 # Setting a registered unit's window is not new work: no new-work check or launch applies.
                 set_autocompact(request, request.session.session_id, explicit_autocompact)
@@ -2392,7 +2407,9 @@ def _main(argv: list[str]) -> int:
                 print(f"{request.unit_id} started: {attach_hint(request)}")
                 return 0
             pending = _pending_launch(request)
-            stopped_takeover: staff.StaffRow | None = None
+            takeover_row: staff.StaffRow | None = None
+            if isinstance(pending, NoOpeningRecord) and saved_takeover is not None:
+                takeover_row = saved_takeover[0]
             if isinstance(pending, DeadPendingOpening):
                 fields = read_opening(pending.record)
                 if fields.get("takeover") == "true":
@@ -2401,12 +2418,13 @@ def _main(argv: list[str]) -> int:
                     if (candidate is not None and candidate.kind == "unit" and candidate.name == request.unit_id
                             and candidate.parent == staff.ReportsTo(request.production.owner.id)
                             and candidate.current_session == fields.get("session_id")):
-                        stopped_takeover = candidate
+                        takeover_row = candidate
                     else:
                         raise Refusal(f"{request.unit_id}: a takeover remains pending for {fields.get('session_id', '')}")
                 else:
                     pending.record.unlink()
-            labeled_session = launched_unit(request)
+            labeled_session = (NoLabeledSession() if takeover_row is not None and isinstance(pending, NoOpeningRecord)
+                               else launched_unit(request))
             stopped_tab: LabeledSessionFound | NoLabeledSession = NoLabeledSession()
             if (
                 isinstance(request.session, ResumedSession)
@@ -2433,7 +2451,7 @@ def _main(argv: list[str]) -> int:
                                   + f"end that session, then run {retry}")
             reservation = reserve_admission(request, identity_record, publication_scope)
             _ = publish_unit(ready, record=identity_record)
-            if isinstance(stopped_tab, LabeledSessionFound) and stopped_takeover is None:
+            if isinstance(stopped_tab, LabeledSessionFound) and takeover_row is None:
                 place = stopped_tab.unit.place
                 try:
                     herdr.close_agent(place.session, place.pane)
@@ -2441,26 +2459,29 @@ def _main(argv: list[str]) -> int:
                     raise Refusal(f"cannot end session {place.session}: {error}") from error
             if cast(str, args.autocompact) and isinstance(request.session, ResumedSession):
                 autocompact.record(request.session.session_id, cast(str, args.autocompact))
-            if stopped_takeover is not None:
+            if takeover_row is not None:
                 from scripts.agents import stop_resume
 
-                assert isinstance(pending, DeadPendingOpening)
-                saved = stop_resume.pending_director_opening(stopped_takeover)
-                replacement = stopped_takeover.current_session
-                fields = read_opening(pending.record)
-                if isinstance(saved, code_mode.PendingDirectorOpening):
-                    opening_valid = saved.session == replacement and saved.text == fields.get("prompt")
+                saved = stop_resume.pending_director_opening(takeover_row)
+                replacement = saved.session if isinstance(saved, code_mode.PendingDirectorOpening) else takeover_row.current_session
+                if isinstance(pending, DeadPendingOpening):
+                    fields = read_opening(pending.record)
+                    if isinstance(saved, code_mode.PendingDirectorOpening):
+                        opening_valid = saved.session == fields.get("session_id") and saved.text == fields.get("prompt")
+                    else:
+                        transcript = herdr.SessionTranscript(Path(fields["config_dir"]), replacement)
+                        at = datetime.fromisoformat(fields["launched_at"])
+                        opening_valid = isinstance(herdr.submitted_prompt(transcript, fields["prompt"], at), herdr.PromptSubmitted)
                 else:
-                    transcript = herdr.SessionTranscript(Path(fields["config_dir"]), replacement)
-                    at = datetime.fromisoformat(fields["launched_at"])
-                    opening_valid = isinstance(herdr.submitted_prompt(transcript, fields["prompt"], at), herdr.PromptSubmitted)
+                    opening_valid = isinstance(saved, code_mode.PendingDirectorOpening) and saved_takeover == (takeover_row, saved)
                 if not opening_valid:
                     raise Refusal(f"{request.unit_id}: the saved takeover opening is unavailable")
-                resumed = stop_resume.resume(stopped_takeover.id, keep_workers=True)
+                resumed = stop_resume.resume(takeover_row.id, keep_workers=True)
                 if not isinstance(resumed, stop_resume.ClaudeUp) or resumed.session_id != replacement:
                     reason = resumed.reason if isinstance(resumed, stop_resume.ResumeFailed) else "takeover not confirmed"
                     raise Refusal(f"{request.unit_id}: {reason}")
-                pending.record.unlink(missing_ok=True)
+                if isinstance(pending, DeadPendingOpening):
+                    pending.record.unlink(missing_ok=True)
                 recovered_in_code_mode = True
                 outcome = herdr.PromptSubmitted(datetime.now(UTC))
             elif isinstance(labeled_session, NoLabeledSession):

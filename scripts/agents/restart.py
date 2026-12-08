@@ -1574,9 +1574,11 @@ def _place_conversation(row: staff.StaffRow, folder: Path) -> None:
                 print(f"{row.name}: conversation moved to the project folder of {folder}")
 
 
-def _finish_takeover_source(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.Herdr,
-                            pending: code_mode.PendingDirectorOpening, pane: str,
-                            resume_checks: DirectorResumeChecks | NoDirectorResumeChecks) -> None:
+def finish_takeover_source(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.Herdr,
+                           pending: code_mode.PendingDirectorOpening, pane: str,
+                           resume_checks: DirectorResumeChecks | NoDirectorResumeChecks = NoDirectorResumeChecks.CURRENT
+                           ) -> None:
+    """Retire the proved source pane after the opening is confirmed."""
     source = pending.source_pane
     if not isinstance(source, code_mode.TakeoverSourcePane) or (source.server == client.session and source.pane == pane):
         return
@@ -1657,7 +1659,7 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
 
     def finish_takeover(pane: str, pending: code_mode.PendingDirectorOpening,
                         check: DirectorResumeCheck | NoDirectorResumeChecks = NoDirectorResumeChecks.CURRENT) -> str:
-        _finish_takeover_source(row, record, client, pending, pane, resume_checks)
+        finish_takeover_source(row, record, client, pending, pane, resume_checks)
         result = finish_start(pane, check, takeover_confirmed=True)
         pending.confirm()
         return result
@@ -1809,7 +1811,9 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
         if isinstance(pending, code_mode.PendingDirectorOpening):
             saved_transcript = transcript_paths(pending.home / "projects", f"*/{pending.session}.jsonl")
             selector = "--resume" if saved_transcript else "--session-id"
-            arguments = [selector, pending.session, *code_mode.fresh_arguments(arguments),
+            saved_options = pending.launch_options()
+            options = code_mode.fresh_arguments(arguments) if saved_options is None else saved_options
+            arguments = [selector, pending.session, *options,
                          *code_mode.launch_form(mode, row.name, remote_control=False)]
             opening = NO_RESTART_MESSAGE
         elif isinstance(switch, code_mode.CodeModeSwitch):

@@ -58,9 +58,12 @@ class UnitResumeCommandTests(StaffTestCase):
         self.check_terminal_director_relaunch()
 
     def test_terminal_continue_uses_the_directors_current_conversation(self) -> None:
-        self.check_terminal_director_relaunch(continue_session=True)
+        self.check_terminal_director_relaunch(current_selection="-c")
 
-    def check_terminal_director_relaunch(self, *, continue_session: bool = False) -> None:
+    def test_terminal_bare_resume_uses_the_directors_current_conversation(self) -> None:
+        self.check_terminal_director_relaunch(current_selection="-r")
+
+    def check_terminal_director_relaunch(self, *, current_selection: str = "") -> None:
         from datetime import datetime, timezone
 
         from scripts.agents import code_mode, member_launch
@@ -93,6 +96,7 @@ class UnitResumeCommandTests(StaffTestCase):
                     self.assertEqual(prepared.env[code_mode.CODE_MODE_ENV], "1")
                     self.assertEqual(prepared.env["CLAUDE_CONFIG_DIR"], str(home))
                     self.assertNotIn("--resume", arguments)
+                    self.assertNotIn("-r", arguments)
                     self.assertNotIn("-c", arguments)
                     self.assertNotIn("--remote-control", arguments)
                     self.assertIn(f"Take over session {row.current_session}.", opening.text)
@@ -100,7 +104,7 @@ class UnitResumeCommandTests(StaffTestCase):
                     _ = opening.before_prompt(herdr.SessionTranscript(home, replacement))
                     return herdr.AgentLaunched("w1:p1", herdr.PromptSubmitted(datetime.now(timezone.utc)))
 
-                selection = ["-c"] if continue_session else ["--resume", row.current_session]
+                selection = [current_selection] if current_selection else ["--resume", row.current_session]
                 with (patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry), "STAFF_ID": row.id,
                         "SHUTDOWN_STATE_DIR": str(self.root / "shutdown"), "CLAUDE_CONFIG_DIR": str(home),
                         "RELAUNCH_AGENT_TOOL": "claude", "RELAUNCH_PROMPT_DELIVERY": ""}),
@@ -120,6 +124,7 @@ class UnitResumeCommandTests(StaffTestCase):
                     child.assert_called_once()
                     arguments = cast(list[str], child.call_args.args[0])
                     self.assertEqual(arguments[arguments.index("--resume") + 1], row.current_session)
+                    self.assertNotIn("-r", arguments)
                     self.assertNotIn("-c", arguments)
                     self.assertEqual(arguments[arguments.index("-n") + 1], row.name)
                     self.assertNotIn("--remote-control", arguments)

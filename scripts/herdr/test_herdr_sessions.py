@@ -14,7 +14,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from dataclasses import replace
 from pathlib import Path
 from scripts.lib import autocompact, models_registry
@@ -1154,9 +1154,13 @@ class StandaloneLaunchTests(unittest.TestCase):
     def test_resume_uses_the_saved_opening_when_the_prompt_file_has_invalid_utf8(self) -> None:
         self.check_code_mode_takeover("Review the staging log.\n", retry=True, corrupt_file=True)
 
+    def test_resume_retires_the_source_pane_before_clearing_the_takeover(self) -> None:
+        self.check_code_mode_takeover(retire_source=True)
+
     def check_code_mode_takeover(self, extra_prompt: str = "", *, retry: bool = False,
-                                 remove_file: bool = False, corrupt_file: bool = False) -> None:
-        from scripts.agents import code_mode, stop_resume
+                                 remove_file: bool = False, corrupt_file: bool = False,
+                                 retire_source: bool = False) -> None:
+        from scripts.agents import code_mode, pane_record, stop_resume
 
         account = self.numbered_account()
         document = self.root / "production.md"
@@ -1181,6 +1185,17 @@ class StandaloneLaunchTests(unittest.TestCase):
             write_text_atomic(prompt_file, extra_prompt)
             options.extend(("--prompt-file", str(prompt_file)))
         self.destination()
+        source_pane = "w9:p1"
+        terminal = "source-terminal"
+        source: herdr.PaneIdentity = {"pane_id": source_pane, "workspace_id": "w9", "session_id": None,
+                                     "terminal_id": terminal}
+        entry = pane_record.launch(source_pane, old, str(self.root), {"CLAUDE_CONFIG_DIR": str(account)},
+                                   ["claude", "-n", row.name])
+
+        def close(pane: str, *, terminal: str) -> bool:
+            self.assertEqual((pane, terminal), (source_pane, source["terminal_id"]))
+            self.assertIsInstance(stop_resume.pending_director_opening(row), code_mode.PendingDirectorOpening)
+            return True
 
         def launch(session: str, destination: herdr.NewTab, prepared: herdr.PreparedAgentEnvironment,
                    kind: str, agent_arguments: list[str], opening: herdr.OpeningPrompt, timeout_ms: int, *,
@@ -1207,6 +1222,11 @@ class StandaloneLaunchTests(unittest.TestCase):
             pending = stop_resume.pending_director_opening(row)
             assert isinstance(pending, code_mode.PendingDirectorOpening)
             self.assertEqual(pending.text, opening.text)
+            if retire_source:
+                write_text_atomic(transcript.with_name(f"{fresh}.jsonl"), '{"type":"repl-mode","replMode":true}\n')
+                replacement = pane_record.launch("w1:p1", fresh, str(self.root),
+                    {"CLAUDE_CONFIG_DIR": str(account)}, ["claude", "-n", row.name])
+                pane_record.save("agents", {source_pane: entry, "w1:p1": replacement}, record=staff.initial_snapshot())
             if retry:
                 return herdr.AgentLaunched("w1:p1", herdr.PromptNotSubmitted("fixture opening interrupted"))
             return herdr.AgentLaunched("w1:p1", herdr.PromptSubmitted(datetime.now(timezone.utc)))
@@ -1222,10 +1242,19 @@ class StandaloneLaunchTests(unittest.TestCase):
             pending.confirm()
             return stop_resume.ClaudeUp(fresh, "w1:p1", "claude4")
 
-        with (patch.dict(os.environ, {"SHUTDOWN_STATE_DIR": str(self.root / "shutdown")}),
+        with (ExitStack() as panes,
+              patch.object(pane_record, "RECORD_DIR", self.root / "pane-records"),
+              patch.object(herdr.Herdr, "close_tab_confirmed", side_effect=close) as closed,
+              patch.dict(os.environ, {"SHUTDOWN_STATE_DIR": str(self.root / "shutdown")}),
               patch.object(herdr, "read_conversation", return_value=herdr.StoppedConversation()),
               patch.object(herdr, "launch_prepared_agent", side_effect=launch) as started,
               patch.object(stop_resume, "resume", side_effect=resume) as resumed):
+            if retire_source:
+                _ = subprocess.run(["git", "init", "-q", str(self.root)], check=True, capture_output=True)
+                _ = panes.enter_context(patch.object(herdr.Herdr, "panes", return_value=[source]))
+                _ = panes.enter_context(patch.object(herdr.Herdr, "pane_activity", return_value=herdr.PaneAtShell()))
+                _ = panes.enter_context(patch.object(pane_launch, "native_sessions", return_value=set()))
+                pane_record.save("agents", {source_pane: entry}, record=staff.initial_snapshot())
             arguments = ("resume", row.name, "--session-id", old, "--cwd", str(self.root),
                          "--config-dir", str(account), *options, "--", "--remote-control", "old name")
             result = self.call(*arguments)
@@ -1240,6 +1269,10 @@ class StandaloneLaunchTests(unittest.TestCase):
             else:
                 self.assertEqual(result, (0, ""))
                 resumed.assert_not_called()
+            if retire_source:
+                closed.assert_called_once_with(source_pane, terminal=terminal)
+                self.assertEqual(set(pane_record.read_strict("agents")), {"w1:p1"})
+                self.assertIs(stop_resume.pending_director_opening(row), code_mode.DirectorOpeningDelivery.COMPLETE)
         started.assert_called_once()
         self.assertEqual(transcript.read_text(), original)
 

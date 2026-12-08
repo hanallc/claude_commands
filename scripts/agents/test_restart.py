@@ -6332,9 +6332,33 @@ class CodeModeTakeoverTests(RestartTestCase):
         self.assertFalse(pending.path.exists())
 
     def test_resume_command_replays_the_saved_opening_for_a_stopped_unbound_takeover(self) -> None:
+        from scripts.lib import relaunch
+
         row = self.director("unit")
         extra_prompt = "Review the fixture log.\n\nReport the result."
-        pending = self.interrupt_opening(row, before_bind=True, extra_prompt=extra_prompt)
+        restrictions = ["--permission-mode", "plan", "--disallowedTools", "Edit,Write"]
+
+        def interrupt(_server: str, _pane: herdr.NewTab, _prepared: herdr.PreparedAgentEnvironment,
+                      _kind: str, arguments: list[str], opening: herdr.OpeningPrompt,
+                      _timeout: int, **_options: object) -> herdr.AgentLaunched:
+            self.assertEqual(arguments[:len(restrictions)], restrictions)
+            with patch.object(staff, "update_current_session", side_effect=InterruptedError("launcher stopped")):
+                _ = opening.before_prompt(herdr.SessionTranscript(self.account, self.takeover_session))
+            raise AssertionError("the fixture bind must fail")
+
+        with (patch.object(herdr, "restore_server"),
+              patch.object(code_mode, "ensure_launch"),
+              patch.dict(os.environ, {"RELAUNCH_AGENT_TOOL": "claude", "RELAUNCH_PROMPT_DELIVERY": ""}),
+              patch.object(relaunch, "child_launch", side_effect=AssertionError("takeover bypassed")),
+              patch.object(herdr, "launch_prepared_agent", side_effect=interrupt),
+              redirect_stderr(io.StringIO()) as errors):
+            self.assertEqual(relaunch.main(["run", "--", "claude", "--resume", row.current_session,
+                                            *restrictions, "--", extra_prompt]), 1)
+        self.assertIn("launcher stopped", errors.getvalue())
+        pending = stop_resume.pending_director_opening(row)
+        assert isinstance(pending, code_mode.PendingDirectorOpening)
+        self.assertEqual(staff.by_id(row.id), row)
+        self.assertIsNone(pane_record.publication_for_session(row.current_session, record=staff.initial_snapshot()))
         self.assertTrue(pending.text.endswith("\n\n" + extra_prompt))
         transport = self.prompt_transport(pending.session)
         transcript = self.transcript(pending.session)
@@ -6353,6 +6377,7 @@ class CodeModeTakeoverTests(RestartTestCase):
             self.assertEqual(prepared.env[code_mode.CODE_MODE_ENV], "1")
             self.assertNotIn("--resume", arguments)
             self.assertEqual(arguments[arguments.index("--session-id") + 1], pending.session)
+            self.assertEqual(arguments[2:2 + len(restrictions)], restrictions)
             self.assertIsInstance(opening, herdr.NoOpeningPrompt)
             self.assertEqual(stop_resume.pending_director_opening(row), pending)
             transcript.touch()
@@ -6369,6 +6394,7 @@ class CodeModeTakeoverTests(RestartTestCase):
         transport.assert_called_once_with("w1:p9", script_prompt(pending.text))
         self.assertEqual(staff.by_id(row.id), replace(row, current_session=pending.session))
         self.assertFalse(pending.path.exists())
+        self.assertFalse(pending.path.with_suffix(".options").exists())
 
     def test_retry_restarts_the_bound_takeover_session_and_sends_the_prompt_once(self) -> None:
         row = self.director("unit")

@@ -200,7 +200,7 @@ def director_command(row: staff.StaffRow, record: staff.StaffSnapshot, arguments
     options = arguments[:end]
     if row.kind not in ("unit", "showrunner") or "--fork-session" in options or code_mode.print_command(arguments):
         return arguments, environment
-    if not reference and code_mode.continue_command(options):
+    if not reference and code_mode.current_resume_command(arguments):
         reference = row.current_session
     if reference and reference != row.current_session and resume_owner(reference, record) != row:
         return arguments, environment
@@ -287,7 +287,7 @@ def _start_takeover(row: staff.StaffRow, record: staff.StaffSnapshot, prepared: 
                     arguments: list[str], home: Path, switch: code_mode.CodeModeSwitch, shared: str,
                     configured: member_launch.ConfiguredLaunch | member_launch.LaunchWithoutStaff, *,
                     extra_prompt: str = "") -> code_mode.DirectorTakeoverStarted:
-    from scripts.agents import pane_record, stop_resume
+    from scripts.agents import pane_record, restart, stop_resume
 
     observed = herdr.read_conversation(row.current_session, "claude")
     if not isinstance(observed, herdr.StoppedConversation):
@@ -296,9 +296,14 @@ def _start_takeover(row: staff.StaffRow, record: staff.StaffSnapshot, prepared: 
     publication = pane_record.publication_for_session(row.current_session, record=record)
     opening = stop_resume.code_mode_opening(row, record, prepared.directory, home, switch,
         source_pane=stop_resume.takeover_source_pane(publication), extra_prompt=extra_prompt)
+
+    def publish(transcript: herdr.SessionTranscript) -> None:
+        code_mode.save_takeover_options(row, transcript.session_id, arguments)
+        _ = opening.before_prompt(transcript)
+
     destination = herdr.NewTab(herdr.row_workspace(row, record, row.name), row.name)
     launched = herdr.launch_prepared_agent(shared, destination, prepared, "claude",
-        [*arguments, "-n", row.name], opening, 90_000, agent=row.current_session,
+        [*arguments, "-n", row.name], replace(opening, before_prompt=publish), 90_000, agent=row.current_session,
         agent_name=row.name, configured=configured)
     outcome = launched.outcome
     if not isinstance(outcome, herdr.PromptSubmitted) or outcome.publication_error is not None:
@@ -310,6 +315,7 @@ def _start_takeover(row: staff.StaffRow, record: staff.StaffSnapshot, prepared: 
     if (not isinstance(saved, code_mode.PendingDirectorOpening) or current is None or current.current_session != saved.session
             or saved.source != row.current_session or saved.home != home):
         raise OSError(f"{row.name}: the takeover binding is unavailable")
+    restart.finish_takeover_source(row, record, herdr.Herdr(shared), saved, launched.pane)
     saved.confirm()
     return code_mode.DirectorTakeoverStarted(saved.session, launched.pane)
 

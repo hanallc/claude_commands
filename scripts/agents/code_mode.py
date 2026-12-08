@@ -153,8 +153,35 @@ class PendingDirectorOpening:
     source: staff.StaffId
     source_pane: TakeoverSourcePane | NoTakeoverSourcePane = NoTakeoverSourcePane.CURRENT
 
+    def launch_options(self) -> list[str] | None:
+        """Read the options saved for this replacement."""
+        path = self.path.with_suffix(".options")
+        try:
+            fields = _object(cast(object, json.loads(path.read_text(encoding="utf-8"))))
+        except FileNotFoundError:
+            return None
+        if fields.get("session") != self.session:
+            return None
+        options = fields.get("options")
+        if not isinstance(options, list) or not all(isinstance(item, str) for item in cast(list[object], options)):
+            raise ValueError(f"{path}: invalid takeover launch options")
+        return cast(list[str], options)
+
     def confirm(self) -> None:
         self.path.unlink(missing_ok=True)
+        self.path.with_suffix(".options").unlink(missing_ok=True)
+
+
+def save_takeover_options(row: staff.StaffRow, session: str, options: Sequence[str]) -> None:
+    """Save the launch options before the opening receipt can bind the replacement."""
+    from scripts.agents.stop_results import shutdown_state_root
+
+    identity = staff.native_id(session)
+    if identity == row.current_session:
+        raise ValueError("Claude returned the old conversation ID")
+    path = shutdown_state_root() / "code-mode-openings" / f"{row.id}.options"
+    fields = {"session": identity, "options": list(options)}
+    atomic_file.write_text_atomic(path, json.dumps(fields) + "\n", new_file_mode=0o600)
 
 
 class DirectorOpeningDelivery(Enum):
@@ -257,10 +284,14 @@ def print_command(arguments: Sequence[str]) -> bool:
     return any(argument in ("--print", "-p") for argument in arguments[:end])
 
 
-def continue_command(arguments: Sequence[str]) -> bool:
-    """Check whether Claude must resume the last conversation."""
+def current_resume_command(arguments: Sequence[str]) -> bool:
+    """Check whether Claude selects a conversation without an explicit ID."""
+    from scripts.lib import claude_flags
+
+    parsed = claude_flags.parse_claude_flags(arguments)
     end = arguments.index("--") if "--" in arguments else len(arguments)
-    return any(argument in ("--continue", "-c") for argument in arguments[:end])
+    return (any(argument in ("--continue", "-c") for argument in arguments[:end])
+            or any(parsed.values.get(flag) == "" for flag in claude_flags.RESUME_FLAGS))
 
 
 def director_arguments(arguments: Sequence[str], name: str, *, resume: str = "") -> list[str]:

@@ -3531,9 +3531,12 @@ class AccountsTests(unittest.TestCase):
                                           prompt="Read the fixture log.")
 
     def test_exec_continue_checks_the_directors_transcript(self) -> None:
-        self.check_exec_code_mode_takeover(continue_session=True)
+        self.check_exec_code_mode_takeover(current_selection="--continue")
 
-    def check_exec_code_mode_takeover(self, *, continue_session: bool = False,
+    def test_exec_bare_resume_checks_the_directors_transcript(self) -> None:
+        self.check_exec_code_mode_takeover(current_selection="--resume")
+
+    def check_exec_code_mode_takeover(self, *, current_selection: str = "",
                                       launch_options: tuple[str, ...] = (), prompt: str = "") -> None:
         from scripts.agents import code_mode, member_launch
         from scripts.production.staff_test_support import fixture_runtime_id
@@ -3572,9 +3575,9 @@ class AccountsTests(unittest.TestCase):
             self.assertEqual(current.current_session, replacement)
             return herdr.AgentLaunched("w1:p1", herdr.PromptSubmitted(datetime.now(timezone.utc)))
 
-        selection = ("--continue",) if continue_session else ("--resume", row.current_session)
+        selection = (current_selection,) if current_selection else ("--resume", row.current_session)
         environment = {"SHUTDOWN_STATE_DIR": str(self.root / "shutdown")}
-        if continue_session:
+        if current_selection:
             environment["STAFF_ID"] = row.id
         with (patch.dict(os.environ, environment),
               patch.object(member_launch, "configured_launch", return_value=configured),

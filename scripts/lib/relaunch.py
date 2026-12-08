@@ -198,7 +198,7 @@ def run(argv: list[str]) -> int:
     arguments = argv[1:]
     identity = pane_record.parse_claude_arguments(argv).value(pane_record.RESUME_FLAGS) if family == "claude" else ""
     if (family == "claude" and environment.get("RELAUNCH_PROMPT_DELIVERY") != "pane"
-            and not code_mode.print_command(arguments) and (identity or code_mode.continue_command(arguments))):
+            and not code_mode.print_command(arguments) and (identity or code_mode.current_resume_command(arguments))):
         try:
             record = staff.local_snapshot()
         except staff.StaffAbsent:

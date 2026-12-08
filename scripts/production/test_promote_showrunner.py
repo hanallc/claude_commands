@@ -16,7 +16,7 @@ import os
 import subprocess
 import tempfile
 import unittest
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import nullcontext, redirect_stderr, redirect_stdout
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Callable, cast, final, override
@@ -921,6 +921,12 @@ class PromoteShowrunnerTests(unittest.TestCase):
         self.assertIn(str(selected.dir), start)
 
     def test_promotion_uses_the_destination_showrunner_code_mode(self) -> None:
+        self.check_promotion_takeover()
+
+    def test_promotion_retries_a_takeover_when_the_bind_fails(self) -> None:
+        self.check_promotion_takeover(bind_fails=True)
+
+    def check_promotion_takeover(self, *, bind_fails: bool = False) -> None:
         from scripts.agents import code_mode, member_launch
         from scripts.lib.test_models_registry import write_registry
         from scripts.production.staff_test_support import ClaudeBackendFixture
@@ -942,7 +948,10 @@ class PromoteShowrunnerTests(unittest.TestCase):
             member_launch.ModelId("opus"), member_launch.Effort("high"), selected.dir)
 
         def interrupt(*args: object, **kwargs: object) -> herdr.AgentLaunched:
-            _ = cast(Callable[..., object], backend.launch)(*args, **kwargs)
+            binding = (mock.patch.object(staff, "update_current_session", side_effect=InterruptedError("fixture bind failed"))
+                       if bind_fails else nullcontext())
+            with binding:
+                _ = cast(Callable[..., object], backend.launch)(*args, **kwargs)
             return herdr.AgentLaunched("w1:p1", herdr.PromptNotSubmitted("fixture opening interrupted"))
 
         def resume(identity: str, *, keep_workers: bool) -> stop_resume.ClaudeUp:
@@ -952,6 +961,9 @@ class PromoteShowrunnerTests(unittest.TestCase):
             pending = stop_resume.pending_director_opening(current)
             assert isinstance(pending, code_mode.PendingDirectorOpening)
             self.assertEqual((pending.source, pending.session), (SESSION, replacement))
+            self.assertEqual(current.current_session, SESSION if bind_fails else replacement)
+            if bind_fails:
+                _ = staff.update_current_session(current.current_session, pending.session)
             pending.confirm()
             return stop_resume.ClaudeUp(replacement, "w1:p1", selected.label)
 
@@ -967,7 +979,7 @@ class PromoteShowrunnerTests(unittest.TestCase):
               mock.patch.object(showrunners, "main", return_value=0) as attach):
             code, output, errors = self.run_main()
             self.assertEqual(code, 1, output + errors)
-            self.assertIn("fixture opening interrupted", errors)
+            self.assertIn("fixture bind failed" if bind_fails else "fixture opening interrupted", errors)
             code, output, errors = self.run_main()
         self.assertEqual(code, 0, output + errors)
         start.assert_called_once()
