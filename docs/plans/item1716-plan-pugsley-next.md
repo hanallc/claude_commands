@@ -32,3 +32,8 @@ nate's rule limits each phase to three repair rounds. These rare cases are no wo
   - Why needed: under manual family selection, a failed phone push leaves the refusal unmarked, so the turn-end watcher retries it.
   - Completion condition: decide the retry rule for a failed push in manual mode, and prove that one refusal gives one phone push and one director relay.
   - Revealed by: brain review of checkpoint ab2bff120c (phase 6b), 2026-12-07.
+- [ ] **`production codex` omits the legacy kept line** (brain, part A review)
+  - Target: `scripts/agents/models_config.sh`, `scripts/agents/test_models_config.sh`
+  - Why needed: with a unit role row and a legacy showrunner row, `production codex` prints only the role notice, while bare `codex` also prints the legacy kept line (inferred by brain).
+  - Completion condition: both forms print the same kept lines, with a test.
+  - Revealed by: brain review of checkpoint 1c278dfdb9 (phase 6a), 2026-12-07.
