@@ -18,6 +18,7 @@ import time
 from typing import Literal, TypedDict, cast
 
 from scripts.accounts import account_faults, accounts, login_sittings, moves, next_moves, role_activity, session_state
+from scripts.agents import remote
 from scripts.hooks import context_usage
 from scripts.lib import atomic_file, autocompact, conf, file_lock, live_settings, models_registry, registry_rows, waiting_rows
 from scripts.production import staff
@@ -1358,7 +1359,7 @@ def board(reading: accounts.StatusReading, alerts: Mapping[str, QuotaAlert] | No
 
 @dataclass(frozen=True)
 class DocumentJobSessions:
-    """Local observations and staff IDs for the private move page."""
+    """Local observations and staff IDs for Accounts document jobs."""
 
     membership: staff.StaffSnapshot
     observed: accounts.LocalRoleSessions
@@ -1366,6 +1367,54 @@ class DocumentJobSessions:
 
 class DocumentJobDisplay(StrEnum):
     LIVE_ROLES = "live roles"
+
+
+def _local_document_jobs(reading: accounts.StatusReading) -> DocumentJobSessions | DocumentJobDisplay:
+    """Use local session observations and the current native owner to identify document jobs."""
+    worker_rows = [row for row in reading.rows if row.sessions and "workers" in row.roles
+                   and set(DOCUMENT_ROLES).isdisjoint(row.roles)
+                   and (row.tool != "claude" or not reading.claude_registry_unreadable)]
+    if not worker_rows:
+        return DocumentJobDisplay.LIVE_ROLES
+    try:
+        record = staff.local_snapshot()
+    except staff.StaffUnreadable:
+        return DocumentJobDisplay.LIVE_ROLES
+
+    machine = remote.local_machine()
+    jobs: dict[staff.StaffId, staff.StaffRow] = {}
+    counts: dict[tuple[Path, str], dict[str, session_state.SessionState]] = {}
+    models: dict[tuple[Path, str], accounts.ObservedSessionModel] = {}
+    names: dict[tuple[Path, str], str] = {}
+    model_reader = accounts.SessionModelReader()
+    for row in worker_rows:
+        folder = Path(row.folder).expanduser()
+        workers: list[tuple[staff.StaffRow, session_state.SessionState]] = [
+            (member, session["state"]) for session in row.sessions
+            if (member := record.by_current_session(session["session"])) is not None and member.kind == "worker"]
+        row_jobs = [member for member, _ in workers if isinstance(member.role, staff.KnownWorkerRole)
+                    and member.role.value in ("astra-designer", "astra-reviewer")
+                    and isinstance(owner := staff.resolve_native_owner(record, member.current_session), staff.StaffOwner)
+                    and owner.family == row.tool and staff.same_worktree_host(owner.host, machine)]
+        if not row_jobs:
+            continue
+        jobs.update((member.id, member) for member in row_jobs)
+        counts[folder, "workers"] = {str(member.current_session): state for member, state in workers}
+        name_counts = Counter(member.name for member, _ in workers)
+        worker_models = {name: model for model, sessions in row.model_names_by_role.get("workers", {}).items()
+                         if isinstance(model, accounts.ObservedSessionModel) for name in sessions.names}
+        for member, _ in workers:
+            identity = member.current_session
+            names[folder, identity] = member.name
+            # Two workers can have the same display name under different parents.
+            model = (model_reader.worker(folder, identity, row.tool) if name_counts[member.name] > 1
+                     else worker_models.get(member.name))
+            if isinstance(model, accounts.ObservedSessionModel):
+                models[folder, identity] = model
+    if not jobs:
+        return DocumentJobDisplay.LIVE_ROLES
+    return DocumentJobSessions(staff.StaffSnapshot(tuple(jobs.values())),
+        accounts.LocalRoleSessions(counts, {}, (), (), (), False, frozenset(), models, names))
 
 
 def _document_role_row(row: accounts.StatusRow, sessions: DocumentJobSessions) -> accounts.StatusRow:
@@ -2166,6 +2215,8 @@ def page(*, document_jobs: DocumentJobSessions | DocumentJobDisplay = DocumentJo
     with snapshot.share():
         reading = accounts.read_status(source=accounts.StoredUsageOnly(), include_models=True, include_upcoming_move_lines=False)
     private_move = isinstance(document_jobs, DocumentJobSessions) or isinstance(profile_revision, int)
+    if isinstance(document_jobs, DocumentJobDisplay):
+        document_jobs = _local_document_jobs(reading)
     if isinstance(document_jobs, DocumentJobSessions):
         reading = replace(reading, rows=tuple(_document_role_row(row, document_jobs) for row in reading.rows))
     try:

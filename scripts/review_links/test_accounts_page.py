@@ -754,6 +754,8 @@ class AccountsPageTests(unittest.TestCase):
         configuration = scratch / "config"
         self.review_root = scratch / "review"
         self.reminder_state = scratch / "login_sittings.json"
+        staff_file = scratch / "staff.json"
+        _ = staff_file.write_text(staff.StaffSnapshot(()).encode(), encoding="utf-8")
         _ = self.enterContext(patch.object(login_sittings, "reminder_state_path", return_value=self.reminder_state))
         _ = self.enterContext(patch.object(remote, "local_machine", return_value="natedev"))
         _ = self.enterContext(patch.object(machines, "sys", SimpleNamespace(platform="linux")))
@@ -772,7 +774,7 @@ class AccountsPageTests(unittest.TestCase):
             encoding="utf-8")
         _ = cast(object, self.enterContext(patch.dict(os.environ, {
             "CONF_DIR": str(configuration), "REVIEW_LINKS_ROOT": str(self.review_root),
-            "MODELS_CONFIG_FILE": str(registry),
+            "MODELS_CONFIG_FILE": str(registry), "STAFF_FILE": str(staff_file),
             "HOME": str(scratch / "fixture-home"), "AGENT_NOTES_DIR": str(scratch / "agents"),
         })))
 
@@ -5634,17 +5636,56 @@ window.accountsMoveAdapter={
         reading = accounts.StatusReading(without_peer.rows, without_peer.problems, (), timezone.utc, AT)
         with (patch.object(accounts, "read_status", return_value=reading),
               patch.object(quota_state, "no_worker_mode", return_value=False),
-              staff.supplied_snapshot(membership)):
-            live = accounts_page.page().decode()
+              patch.object(staff, "local_snapshot", return_value=membership)):
+            legacy = accounts_page.page().decode()
+
+        local_jobs = tuple(replace(member, ownership=staff.RecordedOwnership(1, "codex", "natedev"))
+                           for member in (designer, reviewer))
+        peer_job = replace(peer, ownership=staff.RecordedOwnership(1, "codex", "mac"))
+        verified = staff.StaffSnapshot((showrunner, director, second_director, ordinary, *local_jobs, peer_job))
+        peer_row = replace(with_peer.rows[1], role_counts_by_machine={
+            "mac": {"designer": {"busy": 1, "idle": 0, "paused": 0, "exited": 0, "total": 1}},
+        })
+
+        def render_page() -> accounts_page.AccountsRender:
+            return accounts_page.AccountsRender(accounts_page.page(), .1, time.time())
+
+        def read_same_name_model(home: Path, identity: str, _family: str) -> accounts.ObservedSessionModel:
+            return observed.models[home, identity]
+
+        with (patch.object(accounts, "read_status", return_value=replace(reading, rows=(with_peer.rows[0], peer_row))) as read,
+              patch.object(quota_state, "no_worker_mode", return_value=False),
+              patch.object(staff, "local_snapshot", return_value=verified),
+              patch.object(accounts.SessionModelReader, "worker", side_effect=read_same_name_model) as same_name,
+              patch.object(serve, "loaded_module_stamps", return_value={}),
+              patch.object(accounts_page, "render_with_facts", side_effect=render_page),
+              started_review_server(("127.0.0.1", 0), self.review_root) as server):
+            worker_thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+            worker_thread.start()
+            connection = HTTPConnection("127.0.0.1", server.server_port, timeout=TEST_HANG_GUARD_SECS)
+            try:
+                connection.request("GET", accounts_page.PAGE_PATH)
+                response = connection.getresponse()
+                live = response.read().decode()
+                self.assertEqual(response.status, 200, live)
+            finally:
+                connection.close()
+                server.shutdown()
+                worker_thread.join(TEST_HANG_GUARD_SECS)
+        read.assert_called_once()
+        self.assertEqual(same_name.call_args_list,
+                         [call(folder, member.current_session, "codex") for member in (designer, ordinary)])
+        self.assertNotIn('<section class="card role-profiles"', live)
 
         for heading in ("Roles", "Models"):
             table = re.compile(rf'<table\b[^>]* aria-label="{heading}">.*?</table>', re.S)
             visible, = cast(list[str], table.findall(available))
             self.assertEqual([visible], cast(list[str], table.findall(unavailable)))
             self.assertNotIn(peer.name, visible)
-            live_table, = cast(list[str], table.findall(live))
-            self.assertNotIn(">designer<", live_table)
-            self.assertNotIn(">reviewer<", live_table)
+            self.assertEqual([visible], cast(list[str], table.findall(live)))
+            legacy_table, = cast(list[str], table.findall(legacy))
+            self.assertNotIn(">designer<", legacy_table)
+            self.assertNotIn(">reviewer<", legacy_table)
 
         incomplete_counts = (
             ("missing worker count", replace(fixture, role_counts=(accounts.NoRoleCount(),))),

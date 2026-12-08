@@ -823,6 +823,72 @@ class SettingsRegistrationTests(IsolatedHookTests):
 
 
 class DispatcherRepairTests(IsolatedHookTests):
+    def test_active_first_codex_stop_saves_receipt_and_filters_replay(self) -> None:
+        session = fixture_runtime_id("first-active-stop")
+        payload = {"hook_event_name": "Stop", "session_id": session, "turn_id": "first",
+                   "stop_hook_active": True, "session_crons": [{"id": "scheduled"}]}
+        called: list[str] = []
+
+        def record_hook(path: Path, data: str, _timeout: float) -> hook_dispatch.HookResult:
+            called.append(data)
+            return hook_dispatch.HookResult(path.name, 0, "", "")
+
+        with mock.patch.object(hook_dispatch, "run_hook", record_hook):
+            first = call_main(hook_dispatch.main, [DISPATCH, "codex_stop"], env=self.environment, cwd=self.root,
+                              input=json.dumps(payload))
+            second = call_main(hook_dispatch.main, [DISPATCH, "codex_stop"], env=self.environment, cwd=self.root,
+                               input=json.dumps(payload))
+        self.assertEqual((first.returncode, second.returncode), (0, 0))
+        receipts = self.root / "pause/codex-stops"
+        folder = hook_dispatch.codex_stop_directory(receipts, session)
+        self.assertEqual([path.read_text() for path in folder.iterdir()], ["first\n"])
+        self.assertEqual(len(called), 4)
+        self.assertEqual(json.loads(called[0]), payload)
+        replay = object_fields(cast(object, json.loads(called[2])))
+        self.assertNotIn("session_crons", replay)
+        self.assertIs(replay["stop_hook_active"], True)
+
+    def test_codex_session_end_removes_only_its_turn_receipts(self) -> None:
+        ending = fixture_runtime_id("ending-session")
+        other = fixture_runtime_id("other-session")
+        receipts = self.root / "pause/codex-stops"
+        with mock.patch.dict(os.environ, self.environment, clear=True):
+            self.assertFalse(hook_dispatch.duplicate_codex_stop(ending, "shared"))
+            self.assertFalse(hook_dispatch.duplicate_codex_stop(ending, "last"))
+            self.assertFalse(hook_dispatch.duplicate_codex_stop(other, "shared"))
+            old = receipts / hook_dispatch.codex_stop_key(ending, "old")
+            _ = old.write_text("old\n")
+            self.assertTrue(hook_dispatch.duplicate_codex_stop(ending, "old"))
+        (hook_dispatch.codex_stop_directory(receipts, ending) / "incomplete").touch()
+        (receipts / "unrelated").touch()
+        for _ in range(2):
+            result = call_main(hook_dispatch.main, [DISPATCH, "codex_session_end"], env=self.environment,
+                               cwd=self.root, input=json.dumps({"hook_event_name": "SessionEnd", "session_id": ending}))
+            self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
+        remaining = hook_dispatch.codex_stop_directory(receipts, other)
+        self.assertEqual(set(receipts.iterdir()), {remaining, receipts / "unrelated"})
+        self.assertEqual((remaining / hook_dispatch.codex_stop_key(other, "shared")).read_text(), "shared\n")
+
+    def test_bad_stdin_reports_the_error_and_preserves_the_exit_code(self) -> None:
+        called: list[str] = []
+
+        def refuse(_event: str, _hooks: Sequence[hook_dispatch.HookRegistration], payload: str) -> hook_dispatch.DispatchResult:
+            called.append(payload)
+            return hook_dispatch.DispatchResult(2, "", "Hook refusal")
+
+        with (mock.patch.dict(hook_dispatch.EVENTS, {"stop": ()}),
+              mock.patch.object(hook_dispatch, "_run_hooks", refuse)):
+            main = call_main(hook_dispatch.main, [DISPATCH, "stop"], env=self.environment, cwd=self.root, input="{")
+        self.assertEqual((main.returncode, main.stdout), (2, ""))
+        self.assertIn("invalid stdin JSON", main.stderr)
+        self.assertIn("Hook refusal", main.stderr)
+        self.assertEqual(called, ["{"])
+        for event, code in (("codex_role_start", 1), ("codex_stop", 0)):
+            with self.subTest(event=event):
+                native = call_main(hook_dispatch.main, [DISPATCH, event], env=self.environment, cwd=self.root, input="{")
+                self.assertEqual((native.returncode, native.stdout), (code, ""))
+                self.assertIn("invalid stdin JSON", native.stderr)
+
     def run_repair_fakes(self, event: str, hooks: Sequence[FakeHook]) -> EventOutcome:
         specs: list[hook_dispatch.HookSpec] = []
         for index, hook in enumerate(hooks):
