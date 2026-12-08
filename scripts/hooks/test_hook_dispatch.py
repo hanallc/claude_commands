@@ -878,11 +878,10 @@ class DispatcherRepairTests(IsolatedHookTests):
 
         with (mock.patch.dict(hook_dispatch.EVENTS, {"stop": ()}),
               mock.patch.object(hook_dispatch, "_run_hooks", refuse)):
-            main = call_main(hook_dispatch.main, [DISPATCH, "stop"], env=self.environment, cwd=self.root, input="{")
-        self.assertEqual((main.returncode, main.stdout), (2, ""))
-        self.assertIn("invalid stdin JSON", main.stderr)
-        self.assertIn("Hook refusal", main.stderr)
-        self.assertEqual(called, ["{"])
+            for payload in ("{", "[]"):
+                main = call_main(hook_dispatch.main, [DISPATCH, "stop"], env=self.environment, cwd=self.root, input=payload)
+                self.assertEqual((main.returncode, main.stdout, main.stderr), (2, "", "Hook refusal\n"))
+        self.assertEqual(called, ["{", "[]"])
         for event, code in (("codex_role_start", 1), ("codex_stop", 0)):
             with self.subTest(event=event):
                 native = call_main(hook_dispatch.main, [DISPATCH, event], env=self.environment, cwd=self.root, input="{")

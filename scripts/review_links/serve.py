@@ -1923,7 +1923,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 return None
             try:
                 if route.query == "view=move-form":
-                    content = accounts_page.page(serve_move_form=True)
+                    with server.staff_read_scope():
+                        content = accounts_page.page(document_jobs=staff.initial_snapshot(), serve_move_form=True)
                     notes = console.accounts_move_notes()
                     if notes:
                         warning = '<section class="card" aria-label="Accounts warnings">' + "".join(

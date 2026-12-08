@@ -765,7 +765,10 @@ class AccountsPageTests(unittest.TestCase):
         _ = self.enterContext(patch.object(machines, "sys", SimpleNamespace(platform="linux")))
         _ = self.enterContext(patch.object(usage_store, "store_file", return_value=scratch / "home" / "usage.json"))
         _ = self.enterContext(patch.object(moves, "store_file", return_value=scratch / "moves.jsonl"))
-        if self._testMethodName == self.test_document_jobs_show_local_counts_and_names_independently_of_the_peer.__name__:
+        if self._testMethodName in (
+            self.test_live_astra_designer_appears_in_the_move_form_designer_column.__name__,
+            self.test_document_jobs_show_local_counts_and_names_independently_of_the_peer.__name__,
+        ):
             _ = write_accounts_console_config(configuration)
             _ = self.enterContext(patch.object(accounts_page, "active_faults", return_value=""))
             _ = self.enterContext(patch.object(github_unlock, "read_all", return_value=()))
@@ -5587,6 +5590,47 @@ window.accountsMoveAdapter={
         page = initial.replace("<script>", setup + adapter + "<script>", 1).replace("</body>", probe + "</body>")
         results = firefox_probe_results(page.encode())
         self.assertEqual(results, [[]], str(results))
+
+    def test_live_astra_designer_appears_in_the_move_form_designer_column(self) -> None:
+        config = Path(os.environ["CONF_DIR"]) / "review_links.conf"
+        with config.open("a", encoding="utf-8") as settings:
+            _ = settings.write("# range: 0..60\nstaff_snapshot_seconds=15\n")
+        director = staff.StaffRow(staff.StaffId(str(uuid4())), "unit", "fixture-director", staff.StaffRoot(),
+                                  current_session=staff.StaffId(str(uuid4())),
+                                  unit_type=staff.UnitDetails("direct"))
+        worker = staff.StaffRow(staff.StaffId(str(uuid4())), "worker", "fixture-designer", staff.ReportsTo(director.id),
+                                current_session=staff.StaffId(str(uuid4())), role=staff.KnownWorkerRole("astra-designer"))
+        model = accounts.ObservedSessionModel("gpt-6.2-astra", "xhigh")
+        home = self.review_root.parent / "codex1"
+        observed = accounts.LocalRoleSessions({(home, "workers"): {worker.current_session: "busy"}}, {}, (), (), (),
+                                              False, frozenset(), models={(home, worker.current_session): model},
+                                              model_session_names={(home, worker.current_session): worker.name})
+        row = replace(status_row("codex1"), tool="codex", folder=str(home), roles=("workers",))
+        rows, _ = accounts._count_role_sessions((row,), observed)  # pyright: ignore[reportPrivateUsage]
+        reading = accounts.StatusReading(rows, (), (), timezone.utc, AT, local_sessions=observed)
+        with (patch.object(accounts, "read_status", return_value=reading) as read,
+              patch.object(quota_state, "no_worker_mode", return_value=False),
+              patch.object(serve, "loaded_module_stamps", return_value={}),
+              started_review_server(("127.0.0.1", 0), self.review_root) as server,
+              patch.object(staff, "is_owner", return_value=False),
+              patch.object(staff, "authority_snapshot", return_value=staff.StaffSnapshot((director, worker))) as authority):
+            thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+            thread.start()
+            connection = HTTPConnection("127.0.0.1", server.server_port, timeout=TEST_HANG_GUARD_SECS)
+            try:
+                connection.request("GET", accounts_page.PAGE_PATH + "?view=move-form")
+                response = connection.getresponse()
+                markup = response.read().decode()
+                self.assertEqual(response.status, 200, markup)
+            finally:
+                connection.close()
+                server.shutdown()
+                thread.join(TEST_HANG_GUARD_SECS)
+        read.assert_called_once()
+        authority.assert_called_once()
+        self.assertIn('id="model-count-gpt-6.2-astra-xhigh-designer" tabindex="0"'
+                      + ' aria-label="1: fixture-designer"', markup)
+        self.assertNotIn('id="model-count-gpt-6.2-astra-xhigh-workers"', markup)
 
     def test_document_jobs_show_local_counts_and_names_independently_of_the_peer(self) -> None:
         models = Path(os.environ["MODELS_CONFIG_FILE"])

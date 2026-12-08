@@ -20,6 +20,7 @@ from typing import Literal, TypedDict, cast
 from scripts.accounts import account_faults, accounts, login_sittings, moves, next_moves, role_activity, session_state
 from scripts.hooks import context_usage
 from scripts.lib import atomic_file, autocompact, conf, file_lock, live_settings, models_registry, registry_rows, waiting_rows
+from scripts.production import development_roles, staff
 from scripts.review_links import change_page, console_theme, console_tune, page_frame, page_version, review_link, setting_controls
 from scripts.review_links.console_tune import Refused as Refused, Saved as Saved, SaveFailed as SaveFailed
 from scripts.review_links.quota_badge import QuotaLevel as QuotaLevel, quota_icon as quota_icon
@@ -1361,6 +1362,37 @@ class DocumentJobDisplay(StrEnum):
     LIVE_ROLES = "live roles"
 
 
+def _move_form_document_jobs(reading: accounts.StatusReading, record: staff.StaffSnapshot) -> accounts.LocalRoleSessions:
+    observed = reading.local_sessions
+    if isinstance(observed, accounts.LocalSessionsNotObserved):
+        observed = accounts.LocalRoleSessions({}, {}, reading.session_inputs, (), (), reading.claude_registry_unreadable,
+                                              frozenset())
+    counts = observed.counts.copy()
+    models = observed.models.copy()
+    names = observed.model_session_names.copy()
+    jobs = observed.document_workers.copy()
+    for row in reading.rows:
+        folder = Path(row.folder).expanduser()
+        worker_states = counts.get((folder, "workers"), {}).copy()
+        for session in row.sessions:
+            identity = session["session"]
+            member = record.by_current_session(identity)
+            if member is None or member.kind != "worker" or development_roles.is_test_role(member.name):
+                continue
+            worker_states[identity] = session["state"]
+            names[folder, identity] = member.name
+            for model, model_sessions in row.model_names_by_role.get("workers", {}).items():
+                if isinstance(model, accounts.ObservedSessionModel) and member.name in model_sessions.names:
+                    models[folder, identity] = model
+            if isinstance(member.role, staff.KnownWorkerRole):
+                role = member.role.value.removeprefix("astra-")
+                if role == "designer" or role == "reviewer":
+                    jobs[identity] = accounts.DocumentJobSession(role, member.name)
+        if worker_states:
+            counts[folder, "workers"] = worker_states
+    return replace(observed, counts=counts, models=models, model_session_names=names, document_workers=jobs)
+
+
 def _document_role_row(row: accounts.StatusRow, observed: accounts.LocalRoleSessions) -> accounts.StatusRow:
     if row.tool == "claude" and observed.claude_registry_unreadable:
         return row
@@ -2144,7 +2176,7 @@ def _role_profiles(registry: str, revision: int | NextJobProfileRevision) -> str
             + '<p data-move-counts role="status"></p><ul data-move-result-rows></ul></section>')
 
 
-def page(*, document_jobs: accounts.LocalRoleSessions | DocumentJobDisplay = DocumentJobDisplay.LIVE_ROLES,
+def page(*, document_jobs: accounts.LocalRoleSessions | staff.StaffSnapshot | DocumentJobDisplay = DocumentJobDisplay.LIVE_ROLES,
          profile_revision: int | NextJobProfileRevision = NextJobProfileRevision.UNVERSIONED,
          serve_move_form: bool = False) -> bytes:
     """Read the stored accounts status, then render the page."""
@@ -2155,9 +2187,11 @@ def page(*, document_jobs: accounts.LocalRoleSessions | DocumentJobDisplay = Doc
         raise ValueError(f"Cannot read max context from the model registry. {error}") from error
     with snapshot.share():
         reading = accounts.read_status(source=accounts.StoredUsageOnly(), include_models=True, include_upcoming_move_lines=False)
-    private_move = serve_move_form or isinstance(document_jobs, accounts.LocalRoleSessions) or isinstance(profile_revision, int)
+    private_move = serve_move_form or not isinstance(document_jobs, DocumentJobDisplay) or isinstance(profile_revision, int)
     observed = reading.local_sessions
-    if isinstance(document_jobs, DocumentJobDisplay) and isinstance(observed, accounts.LocalRoleSessions) and observed.document_workers:
+    if isinstance(document_jobs, staff.StaffSnapshot):
+        document_jobs = _move_form_document_jobs(reading, document_jobs)
+    elif isinstance(document_jobs, DocumentJobDisplay) and isinstance(observed, accounts.LocalRoleSessions) and observed.document_workers:
         document_jobs = observed
     if isinstance(document_jobs, accounts.LocalRoleSessions):
         reading = replace(reading, rows=tuple(_document_role_row(row, document_jobs) for row in reading.rows))

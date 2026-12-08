@@ -11,10 +11,8 @@ try:
 except FileNotFoundError:
     pass
 
-import io
 import json
 import os
-import runpy
 import subprocess
 import sys
 from pathlib import Path
@@ -109,6 +107,9 @@ def _record_codex(payload: HookInput, pane: str, environment: Mapping[str, str])
 
 
 def restore_private_claude_role() -> None:
+    import io
+    import runpy
+
     from scripts.hooks.direct_run import active_run
 
     source = sys.stdin
