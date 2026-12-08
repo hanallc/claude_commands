@@ -443,11 +443,11 @@ class ForYouStudioTests(ListPageFixture):
     def test_studio_filing_fault_shows_the_latest_reason_until_retry(self) -> None:
         unit, draft = self.refusal_draft()
         path = self.root / "private-list.md"
-        locked = BlockingIOError(EAGAIN, "Another writer holds the lock", str(path))
+        locked = BlockingIOError(EAGAIN, "The lock is busy", str(self.root / "question-numbers.lock"))
         permission = PermissionError(EACCES, "Permission denied", str(path))
         unreadable = the_list.IncompleteListScan(str(permission))
         unreadable.__cause__ = permission
-        for error, reason in ((locked, "The List file is locked by another writer."),
+        for error, reason in ((locked, "Another process holds a lock."),
                               (unreadable, "The List file could not be read.")):
             with (patch.object(the_list, "scan_list_records", side_effect=error),
                   self.assertRaises(OSError) as raised):

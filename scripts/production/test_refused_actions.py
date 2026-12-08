@@ -431,21 +431,29 @@ class RefusedActionTests(RefusedActionFixture):
         self.assertEqual(archived.readlink(), missing)
         file.assert_not_called()
 
-    def test_file_skips_an_unreadable_refusal_with_a_legacy_name(self) -> None:
+    def test_file_waits_for_an_unreadable_refusal_with_a_legacy_name(self) -> None:
         self.call("old", "mv old archive", NOW - MINUTE)
         self.file("old")
         question, = self.questions()
         old = question.path.with_name(f"question-{UNIT.id}-refusal-aabbccddeeff4455aa11223344556677.md")
         missing = old.with_name("missing.md")
+        contents = question.path.read_bytes()
         question.path.unlink()
         old.symlink_to(missing)
         self.call("new", "mv new archive", NOW - 30)
 
-        with redirect_stderr(io.StringIO()) as errors:
-            self.file("new")
+        with (staff.supplied_snapshot(self.members), patch.object(time, "time", return_value=NOW),
+              redirect_stderr(io.StringIO()) as errors):
+            self.assertEqual(refused_actions.main(self.file_words("new")), 1)
 
         self.assertIn(f"cannot read a refusal question at {old}", errors.getvalue())
+        self.assertIn("An older question could not be read", errors.getvalue())
         self.assertEqual(old.readlink(), missing)
+        self.assertEqual(list(old.parent.glob("*.md")), [old])
+
+        old.unlink()
+        _ = old.write_bytes(contents)
+        self.file("new")
         path, = [path for path in old.parent.glob("*.md") if path != old]
         new = update_registration.read_question_record(path, question.owner)
         self.assertEqual(new.item.get("permission_refusals"), [self.identity("new")])

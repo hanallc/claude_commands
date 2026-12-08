@@ -1335,6 +1335,9 @@ def _question_records(issues: list[Issue], *, legacy_owner: str = "") -> list[Qu
         except (InputError, ValueError) as error:
             raise RegistrationFailure("questions", f"{path}: invalid question registration: {error}") from error
         item = cast(OutstandingItem, cast(object, fields))
+        if item.get("studio_filing_error") == "The List file is locked by another writer.":
+            # The old reason did not identify the lock.
+            item["studio_filing_error"] = StudioFilingReason.LOCK_BUSY
         asker = item.get("asked_by", "")
         if not asker or asker != issue.value("asked_by"):
             raise RegistrationFailure("questions", f"{path}: invalid question asker")
@@ -1627,6 +1630,8 @@ def _refusal_filename(asker: staff.StaffId, identity: str) -> str:
 
 def _saved_refusal_question(asker: staff.StaffId, identity: str) -> QuestionRecord | None:
     filename = _refusal_filename(asker, identity)
+    stem = filename.removesuffix(".md")
+    unreadable_candidate = False
     for owner, paths in _refusal_paths_by_owner(asker):
         for path in paths:
             try:
@@ -1635,11 +1640,18 @@ def _saved_refusal_question(asker: staff.StaffId, identity: str) -> QuestionReco
                 print(f"refused-actions: cannot read a refusal question at {path}: {error}", file=sys.stderr)
                 if path.name == filename:
                     raise OSError("The saved question for this refusal could not be read.") from None
+                if is_refusal_question_file(path.name):
+                    # Only a stable name can rule out this refusal.
+                    suffix = path.stem.rsplit("-refusal-", 1)[-1]
+                    stable_name = suffix[12] == "8"
+                    unreadable_candidate |= not stable_name or path.stem.startswith(stem)
                 continue
             if _covers_refusal(record, asker, identity):
                 return record
             if path.name == filename:
                 raise OSError("The saved question has a different refusal ID.")
+    if unreadable_candidate:
+        raise OSError("An older question could not be read. It may already cover this refusal.")
     return None
 
 
@@ -1679,7 +1691,8 @@ def file_studio_refusal_end(record: QuestionRecord, members: staff.StaffSnapshot
 class StudioFilingReason(StrEnum):
     NONE = ""
     READ_LIST = "The List file could not be read."
-    LIST_LOCKED = "The List file is locked by another writer."
+    LIST_LOCKED = "Another process has locked the List file."
+    LOCK_BUSY = "Another process holds a lock."
     SAVE_ITEM = "The List item could not be saved."
 
 
@@ -1688,12 +1701,17 @@ def studio_filing_reason(error: Exception, *, reading: bool = False) -> StudioFi
     list_module = import_module("scripts.production.the_list")
     read_errors = (cast(type[OSError], list_module.IncompleteListScan),
                    cast(type[OSError], list_module.SavedReadFailed))
+    reason = StudioFilingReason.NONE
     cause: BaseException | None = error
     while cause is not None:
-        if isinstance(cause, BlockingIOError):
+        if isinstance(cause, record_store.ListWriteLockBusy):
             return StudioFilingReason.LIST_LOCKED
+        if isinstance(cause, BlockingIOError):
+            reason = StudioFilingReason.LOCK_BUSY
         reading |= isinstance(cause, read_errors)
         cause = cause.__cause__
+    if reason:
+        return reason
     return StudioFilingReason.READ_LIST if reading else StudioFilingReason.SAVE_ITEM
 
 
