@@ -512,11 +512,13 @@ def insert_next_move(entry: NextMove, insertion: AppendToGroup | InsertAt = APPE
 
 
 def new_next_move(group: NextMoveGroup, at_percent: float, to: str, hold_minutes: float | HoldMode = 0, *,
-                  fallback_targets: tuple[str, ...] = (), measure: QuotaMeasure = QuotaMeasure.ALL_MODELS) -> NextMove:
+                  fallback_targets: tuple[str, ...] = (), measure: QuotaMeasure = QuotaMeasure.ALL_MODELS,
+                  at_reset: TargetReset | NoTargetReset = NO_TARGET_RESET) -> NextMove:
     # All text-to-domain conversions use the same boundary as file and remote reads.
     return decode_next_moves(json.dumps([dict(id=uuid4().hex, group=group, at_percent=at_percent,
         **encode_hold_mode(hold_minutes if isinstance(hold_minutes, (FixedHold, HalfPointHold)) else FixedHold(hold_minutes)),
-        to=to, measure=measure.value, **{"else": fallback_targets}, added_at=datetime.now(timezone.utc).isoformat())]))[0]
+        to=to, measure=measure.value, **{"else": fallback_targets}, added_at=datetime.now(timezone.utc).isoformat(),
+        **({"at_reset": at_reset.at.isoformat()} if isinstance(at_reset, TargetReset) else {}))]))[0]
 
 
 def _write_remote_next_move(entry: NextMove, *options: str) -> NextMove:
@@ -548,12 +550,11 @@ def console_next_move_percent() -> float:
     return conf.read("accounts").number("next_move_percent")
 
 
-def set_first_next_move(group: role_map.ClaudeGroup, at_percent: float, to: str, *,
+def set_first_next_move(group: NextMoveGroup, at_percent: float, to: str, *,
                         measure: QuotaMeasure = QuotaMeasure.ALL_MODELS,
                         at_reset: TargetReset | NoTargetReset = NO_TARGET_RESET) -> NextMove:
     """Set the target and the trigger of the group's first entry."""
-    entry = ClaudeGroupMove(uuid4().hex, group, at_percent, 0, to, datetime.now(timezone.utc), measure=measure,
-                            at_reset=at_reset)
+    entry = new_next_move(group, at_percent, to, measure=measure, at_reset=at_reset)
     if not role_map.is_role_map_host():
         try:
             return _write_remote_next_move(entry, "--replace-first")
@@ -566,7 +567,13 @@ def set_first_next_move(group: role_map.ClaudeGroup, at_percent: float, to: str,
         with watcher.editing_next_moves() as edit:
             entries = list(read_next_moves())
             for index, saved in enumerate(entries):
-                if isinstance(saved, ClaudeGroupMove) and saved.group == group:
+                if saved.group != group:
+                    continue
+                if isinstance(saved, WorkersMove) and isinstance(entry, WorkersMove):
+                    if (saved.to, saved.at_percent) == (entry.to, at_percent):
+                        return saved
+                    entry = replace(saved, id=entry.id, to=entry.to, at_percent=at_percent)
+                elif isinstance(saved, ClaudeGroupMove):
                     if (saved.to, saved.at_percent, saved.measure, saved.at_reset) == (to, at_percent, measure, at_reset):
                         return saved
                     # A reset entry has no hold or else target.
@@ -574,9 +581,9 @@ def set_first_next_move(group: role_map.ClaudeGroup, at_percent: float, to: str,
                     entry = replace(saved, id=entry.id, to=to, at_percent=at_percent, measure=measure, at_reset=at_reset,
                                     hold_mode=FixedHold(0) if at_target_reset else saved.hold_mode,
                                     fallback_targets=() if at_target_reset else saved.fallback_targets)
-                    entries[index] = entry
-                    edit.commit_rule_replacement(tuple(entries), saved.id)
-                    return entry
+                entries[index] = entry
+                edit.commit_rule_replacement(tuple(entries), saved.id)
+                return entry
             entries.append(entry)
             edit.commit(tuple(entries))
     except OSError as error:
