@@ -1,8 +1,8 @@
 #!/usr/bin/env -S ${HOME}/.claude/scripts/lib/py
 """Prepare local evidence and deploy resources only through an explicit user command.
 
-Commands that take the account stack lock retry if it is busy.
-They refuse before any passphrase prompt if the wait in aws_target.conf expires.
+Commands that need the account stack lock try it once.
+If the lock is busy, they refuse before any passphrase prompt.
 """
 from __future__ import annotations
 try:
@@ -39,7 +39,7 @@ from typing import ClassVar, TypedDict, cast, final
 from uuid import uuid4
 
 
-from scripts.aws_target.controller_lock import StackLockWait, account_stack_lock, control_lock
+from scripts.aws_target.controller_lock import account_stack_lock, control_lock
 from scripts.aws_target import admin_secrets, aws_test_identity, box, gate_probe, gate_retirement, hana_image, ledger, machines, plan_identity, plan_run, quota_requests, remote, teardown
 from scripts.aws_target.quota_amounts import REGION as REGION_NAME
 from scripts.aws_target.aws_cli import aws_error_code, command_arguments
@@ -698,22 +698,9 @@ class Deployment:
 
     @contextmanager
     def _require_account_stack(self, command: str) -> Generator[None]:
-        config = conf.read(self.settings_path)
-        defaults = conf.read(conf.repository_root() / 'config/aws_target.conf')
-        keys = config.keys()
-        timeout_key = 'account_stack_lock_timeout_s'
-        retry_key = 'account_stack_lock_retry_s'
-        timeout_s = (config if config.effective_key(timeout_key) in keys else defaults).whole(timeout_key)
-        retry_s = (config if config.effective_key(retry_key) in keys else defaults).number(retry_key)
-
-        def announce_wait() -> None:
-            print(f'Waiting for AWS gate launches to end (up to {timeout_s} s)', file=sys.stderr, flush=True)
-
-        with account_stack_lock(self.directory, wait=StackLockWait(timeout_s, retry_s), on_wait=announce_wait) as access:
+        with account_stack_lock(self.directory) as access:
             if access is LockResult.BUSY:
-                raise DeploymentRefused(f'{command}: Another command is using the AWS account stack. '
-                                        + f'Waited {timeout_s} s. '
-                                        + 'Run the same command again when that command ends.')
+                raise DeploymentRefused(f'{command}: The AWS account lock is busy. Try again in a minute.')
             yield
 
     def cpu_gate_image(self, result: Path, *, approve_resources: bool = False) -> bool:

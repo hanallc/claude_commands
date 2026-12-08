@@ -174,13 +174,11 @@ deploy.py up --workload gates --plan
 ```
 
 The plan checks the home StackId, account, region, deployment parameters, and installed scaler credentials.
-The gate plan, approved gate setup, `apply`, and `gate-image` take the exclusive account stack lock at `gate-up/controller.lock`.
-Approved `remove-images`, `retire-gate-regions`, and `down` also take this lock.
+The gate plan takes the exclusive account stack lock at `gate-up/controller.lock`.
+Approved gate setup, `apply`, `gate-image`, `remove-images`, `retire-gate-regions`, and `down` also take this lock.
 This lock protects the account stack, regional gate stacks, and `gate-deployment.json`.
-If the lock is busy, the command prints one line and retries.
-By default it retries every 0.25 seconds for up to 120 seconds.
-Set these times in `aws_target.conf` with `account_stack_lock_retry_s` and `account_stack_lock_timeout_s`.
-If the wait expires, the command reports the wait time and refuses before it prompts for credentials or contacts AWS.
+Each command tries the lock once.
+If the lock is busy, the command prints one line and refuses before it prompts for credentials or contacts AWS.
 The plan builds the same template and parameter values as approved gate setup.
 The plan previews updates in the home region and in each configured gate region.
 It removes each change set and confirms removal before it checks scaler permissions.

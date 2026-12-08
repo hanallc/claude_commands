@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Generator, Mapping, Sequence
-from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from dataclasses import replace
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -1161,77 +1161,33 @@ sys.exit(7)
                          ['describe-snapshots', 'describe-images', 'delete-snapshot', 'delete-snapshot'])
         stack_lock.assert_not_called()
 
-    def test_approved_retirement_retries_after_a_gate_releases_the_lock(self) -> None:
-        self.configure('# whole: 1..600\naccount_stack_lock_timeout_s=2\n'
-                       + '# range: 0.01..5\naccount_stack_lock_retry_s=0.25')
-        subject = self.deployment()
-        now = 0.0
-        pauses: list[float] = []
-        with ExitStack() as gate:
-            access = gate.enter_context(account_stack_lock(self.state, shared=True))
-            self.assertIs(access, file_lock.LockResult.ACQUIRED)
-
-            def clock() -> float:
-                return now
-
-            def pause(seconds: float) -> None:
-                nonlocal now
-                pauses.append(seconds)
-                now += seconds
-                if len(pauses) == 2:
-                    gate.close()
-
-            with (mock.patch('scripts.aws_target.controller_lock.monotonic', side_effect=clock),
-                  mock.patch('scripts.aws_target.controller_lock.sleep', side_effect=pause),
-                  redirect_stderr(StringIO()) as errors, redirect_stdout(StringIO()) as output):
-                subject.retire_gate_regions(approve_destroy=True)
-        self.assertEqual(pauses, [0.25, 0.25])
-        self.assertEqual(errors.getvalue(), 'Waiting for AWS gate launches to end (up to 2 s)\n')
-        self.assertEqual(output.getvalue(), 'Retire gate regions: none\n')
-
-    def test_stack_lock_timeout_refuses_approved_commands_before_credentials(self) -> None:
-        self.configure('# whole: 1..600\naccount_stack_lock_timeout_s=1\n'
-                       + '# range: 0.01..5\naccount_stack_lock_retry_s=0.375')
+    def test_busy_stack_lock_refuses_approved_commands_before_credentials(self) -> None:
         self.replace('region', 'us-east-2')
         self.replace('availability_zone', 'us-east-2a')
-        subject = self.deployment()
-        operations: tuple[tuple[str, Callable[[], object]], ...] = (
-            ('remove-images', lambda: subject.remove_images(approve_destroy=True)),
-            ('retire-gate-regions', lambda: subject.retire_gate_regions(approve_destroy=True)),
-            ('down', lambda: subject.down(approve_destroy=True)),
-            ('gate-image', lambda: subject.cpu_gate_image(self.bundle, approve_resources=True)),
-            ('apply', lambda: subject.apply(approve_resources=True)),
-            ('up --workload gates', lambda: subject.gate_up(approve_resources=True)),
-            ('up --trial-instance-types-only', lambda: subject.gate_trial_types((), approve_resources=True)),
+        commands: tuple[tuple[str, tuple[str, ...]], ...] = (
+            ('remove-images', ('remove-images', '--approve-destroy')),
+            ('retire-gate-regions', ('retire-gate-regions', '--approve-destroy')),
+            ('down', ('down', '--approve-destroy')),
+            ('gate-image', ('gate-image', '--approve-resources', '--image', str(self.bundle))),
+            ('apply', ('apply', '--approve-resources')),
+            ('up --workload gates', ('up', '--workload', 'gates', '--approve-resources')),
+            ('up --trial-instance-types-only',
+             ('up', '--workload', 'gates', '--trial-instance-types-only', '--approve-resources')),
         )
-        now = 0.0
-        pauses: list[float] = []
-
-        def clock() -> float:
-            return now
-
-        def pause(seconds: float) -> None:
-            nonlocal now
-            pauses.append(seconds)
-            now += seconds
-
         with (account_stack_lock(self.state, shared=True) as access,
-              mock.patch('scripts.aws_target.controller_lock.monotonic', side_effect=clock),
-              mock.patch('scripts.aws_target.controller_lock.sleep', side_effect=pause),
               mock.patch.object(aws_trial, 'host_nixpkgs_revision', return_value='fixture'),
-              mock.patch.object(subject, '_check_credentials') as credentials,
-              mock.patch.object(subject, '_api') as api,
+              mock.patch.object(deploy.Deployment, '_check_credentials') as credentials,
+              mock.patch.object(deploy.Deployment, '_api') as api,
               mock.patch.object(admin_secrets, 'read_hidden') as prompt):
             self.assertIs(access, file_lock.LockResult.ACQUIRED)
-            for command, run in operations:
-                with self.subTest(command=command), redirect_stderr(StringIO()) as errors:
-                    pauses.clear()
-                    with self.assertRaises(deploy.DeploymentRefused) as refused:
-                        _ = run()
-                    self.assertEqual(pauses, [0.375, 0.375, 0.25])
-                    self.assertEqual(errors.getvalue(), 'Waiting for AWS gate launches to end (up to 1 s)\n')
-                    self.assertEqual(str(refused.exception), f'{command}: Another command is using the AWS account stack. '
-                                     + 'Waited 1 s. Run the same command again when that command ends.')
+            for command, arguments in commands:
+                argv = ['deploy.py', *arguments, '--settings', str(self.settings), '--directory', str(self.state)]
+                with (self.subTest(command=command), mock.patch.object(sys, 'argv', argv),
+                      redirect_stderr(StringIO()) as errors, redirect_stdout(StringIO()) as output):
+                    self.assertEqual(deploy.main(), 1)
+                    self.assertEqual(errors.getvalue(),
+                                     f'aws_deploy: {command}: The AWS account lock is busy. Try again in a minute.\n')
+                    self.assertEqual(output.getvalue(), '')
         credentials.assert_not_called()
         api.assert_not_called()
         prompt.assert_not_called()

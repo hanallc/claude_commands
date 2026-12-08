@@ -2,7 +2,6 @@
 from collections.abc import Callable, Sequence
 from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
-from itertools import count
 import json
 from pathlib import Path
 import subprocess
@@ -666,19 +665,15 @@ shared_usd_per_month=1
                 self.assertEqual(self.calls_in(region), calls)
 
     def test_busy_account_stack_lock_refuses_the_plan_before_aws(self) -> None:
-        self.configure('# whole: 1..600\naccount_stack_lock_timeout_s=1')
-        with (account_stack_lock(self.state, shared=True) as access,
-              mock.patch('scripts.aws_target.controller_lock.monotonic', side_effect=count())):
+        with account_stack_lock(self.state, shared=True) as access:
             self.assertIs(access, LockResult.ACQUIRED)
             status, output = self.run_plan()
         self.assertEqual(status, 1, output)
         self.assertEqual(output, 'plan run: refused: up --workload gates --plan: '
-                                 + 'Another command is using the AWS account stack. '
-                                 + 'Waited 1 s. Run the same command again when that command ends.\n')
+                                 + 'The AWS account lock is busy. Try again in a minute.\n')
         self.assertEqual(self.calls, [])
 
     def test_account_stack_lock_excludes_writes(self) -> None:
-        self.configure('# whole: 1..600\naccount_stack_lock_timeout_s=1')
         unexpected = mock.Mock(side_effect=AssertionError('Unexpected AWS call'))
         approved = deploy.Deployment(self.settings, self.state, self.root / 'output', execute=unexpected)
         operations: tuple[tuple[str, Callable[[], object]], ...] = (
@@ -695,13 +690,11 @@ shared_usd_per_month=1
             for command, run in operations:
                 with self.subTest(command=command), self.assertRaises(deploy.DeploymentRefused) as error:
                     _ = run()
-                self.assertEqual(str(error.exception), f'{command}: Another command is using the AWS account stack. '
-                                 + 'Waited 1 s. Run the same command again when that command ends.')
+                self.assertEqual(str(error.exception), f'{command}: The AWS account lock is busy. Try again in a minute.')
                 refused.append(command)
 
         self.on_aws_call = check_exclusion
-        with mock.patch('scripts.aws_target.controller_lock.monotonic', side_effect=count()):
-            status, output = self.run_plan()
+        status, output = self.run_plan()
         self.assertEqual(status, 0, output)
         self.assertEqual(refused, [command for command, _run in operations])
         unexpected.assert_not_called()
