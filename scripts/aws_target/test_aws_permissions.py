@@ -73,7 +73,7 @@ def aws_calls(path: Path) -> frozenset[tuple[str, str]]:
         for keyword in node.keywords:
             if keyword.arg == 'service' and isinstance(keyword.value, ast.Constant) and isinstance(keyword.value.value, str):
                 service = keyword.value.value
-        if '-' in operation or service == 's3':
+        if '-' in operation or service in ('s3', 'lambda'):
             found.add((service, operation))
     return frozenset(found)
 

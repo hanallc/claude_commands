@@ -509,7 +509,7 @@ def deployment_parameters(path: Path, settings: DeploymentSettings,
         'CostTagValue': spending.cost_explorer_tag_value, 'ScalerUserName': settings.scaler_user_name,
         'DeploymentId': deployment_id,
         'GateExpiryMinutes': str(gates.whole('expiry_schedule_minutes')),
-        'GateLaunchStopLimit': str(gates.whole('launch_stop_machine_limit')),
+        'GateLaunchStopLimit': str(launch_stop_machine_limit(gates)),
     }
 
 
@@ -2600,6 +2600,12 @@ def _gate_image_read_regions(candidates: tuple[str, ...]) -> str:
     return ','.join(region for region in candidates if REGION_NAME.fullmatch(region))
 
 
+def launch_stop_machine_limit(values: conf.ConfigRead) -> int:
+    """Use the committed limit when an older configuration has no key."""
+    return replace(values, repository_allowed=True).value(
+        'launch_stop_machine_limit', conf.positive_whole, recover_invalid=False)
+
+
 def gate_parameters(settings: DeploymentSettings, values: conf.ConfigRead, partition: str, account: str,
                     deployment_id: str, networks: list[RegionalNetwork], gpu_types: list[str]) -> dict[str, str]:
     from scripts.aws_target.cloud_gate import CPU_TRIAL_VCPUS
@@ -2628,7 +2634,7 @@ def gate_parameters(settings: DeploymentSettings, values: conf.ConfigRead, parti
         'GateSpotMaxPrice': str(gate_spot_policy(values).cap),
         'GateArtifactDays': str(values.whole('artifact_days')), 'GateLogDays': str(values.whole('log_days')),
         'GateExpiryMinutes': str(values.whole('expiry_schedule_minutes')),
-        'GateLaunchStopLimit': str(values.whole('launch_stop_machine_limit')),
+        'GateLaunchStopLimit': str(launch_stop_machine_limit(values)),
         'GateLaunchStopRegions': ','.join((settings.region, *(network.region for network in networks))),
         'GateExpiryTimeout': str(values.whole('expiry_timeout_s')),
         'GateExpiryMemory': str(values.whole('expiry_memory_mib')),
