@@ -181,6 +181,10 @@ gomez's switch review found three blockers in `restore_for_switch`. Fix them in 
 
 **As built:** on branch `pugsley-w3f` (`c415cc214f`) from Phase 3e (`fdd9b5f2df`). The inbox export and import are removed. `export_for_switch` returns at once only when no member is a test role and refuses a group that mixes test members with live or unknown members. `export_for_switch` and `restore_for_switch` both run on the member host.
 
+### Phase 3g — Same-host switch without the peer  · status: todo
+
+On branch `pugsley-w3g` from Phase 3f (`c415cc214f`). A switch whose source and destination are on the same host stages the revision and restores from the local staged revision with its checksum. The Mac copy becomes a later backup that does not block the switch. A cross-host switch keeps the Mac route. Tests cover a same-host switch with the peer unreachable.
+
 ### Phase 4 — Resolve console owners and attribute usage  · status: done
 
 **As built:** on branch `pugsley-w4` (`b52d1ef39c`) from `32f2ce4370`. All new owner paths are for test roles; live console routes and the live usage report behave as on main.
