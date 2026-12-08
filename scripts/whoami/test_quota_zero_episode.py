@@ -135,6 +135,7 @@ class WorkersFamilyPolicyTests(unittest.TestCase):
             _ = scope.enter_context(mock.patch("socket.gethostname", return_value=role_map.ROLE_MAP_HOST))
             _ = cast(object, scope.enter_context(mock.patch.dict(os.environ, {"QUOTA_TEST_ROLE": ""})))
             support.set_workers_move_to_claude("off")
+            support.save_default_claude_workers_target(80, case.now)
             entry = next_moves.add_next_move("workers", 1, "claude")
             note = case.note(1, "off", left=2)
 

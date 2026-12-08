@@ -585,16 +585,15 @@ always=director
         source = self.account(1)
         readings = self.readings(source, self.report(source))
         head = next_moves.add_next_move("workers", 1, "claude")
-        write_route = role_map.write_role_map
+        edit_registry = quota_alert.edit_registry
 
-        def change_showrunners(change: role_map.RoleMapChange | role_map.WorkersClaudeRouteChange) -> None:
-            write_route(change)
-            if isinstance(change, role_map.WorkersClaudeRouteChange) and change.why == f"auto: {head.id}":
-                accounts.write_role_map(role_map.RoleMapChange(
-                    "showrunners", "claude5", "fixture", self.now.isoformat(), move_id="fixture-new-showrunners"))
+        def change_showrunners(editor: str, *arguments: str, **conditions: str) -> str | None:
+            accounts.write_role_map(role_map.RoleMapChange(
+                "showrunners", "claude5", "fixture", self.now.isoformat(), move_id="fixture-new-showrunners"))
+            return edit_registry(editor, *arguments, **conditions)
 
         output = io.StringIO()
-        with (patch.object(role_map, "write_role_map", side_effect=change_showrunners), redirect_stdout(output),
+        with (patch.object(quota_alert, "edit_registry", side_effect=change_showrunners), redirect_stdout(output),
               patch.object(quota_alert, "tell_user", return_value=quota_alert.PushFailed("phone offline")) as phone):
             _ = quota_alert.alert([self.note(1, "active", 1)], self.now, codex_readings=readings)
         phone.assert_called_once()

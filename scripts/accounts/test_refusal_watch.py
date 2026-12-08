@@ -175,6 +175,7 @@ class RefusalWatchTests(unittest.TestCase):
         _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "agent_notes.conf",
             "watchdog.dispatch_seconds=5\nwatchdog.recovery_seconds=240\n"
             + "watchdog.pass_dispatch_seconds=30\nwatchdog.result_seconds=300\n")
+        self.write_models()
         write_machine_config(Path(os.environ["CONF_DIR"]))
         for name in ("send", "postmaster", "codex_daemon", "shutdown"):
             _ = copy_config_file_fixture(Path(__file__).resolve().parents[2] / "config" / f"{name}.conf",
@@ -1204,8 +1205,7 @@ class RefusalWatchTests(unittest.TestCase):
         for change_during_pass in (False, True):
             with self.subTest(change_during_pass=change_during_pass):
                 self.reading(TARGET_LOGIN, 80, five=50 if change_during_pass else 0)
-                with (patch.object(accounts, "group_model_families", return_value=frozenset()),
-                      patch.object(refusal_watch, "_action_group_members", side_effect=exhaust_destination) as members):
+                with patch.object(refusal_watch, "_action_group_members", side_effect=exhaust_destination) as members:
                     lines = refusal_watch.run_auto_moves(NOW)
                 self.assertEqual(members.call_count, int(change_during_pass))
                 self.assertTrue(any("5-hour 0% left" in line for line in lines), lines)
