@@ -20,7 +20,7 @@ from threading import Barrier
 from collections.abc import Callable, Sequence
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
-from typing import final, override
+from typing import cast, final, override
 from unittest.mock import patch
 
 from scripts.whoami import agent_accounts, usage_store
@@ -242,10 +242,92 @@ class SharedUsageReadTests(unittest.TestCase):
     def test_usage_http_request_reads_the_account_timeout(self) -> None:
         config = self.enterContext(scratch_accounts_config()) / "accounts.conf"
         _ = config.write_text(config.read_text().replace("claude_usage_timeout_seconds=15", "claude_usage_timeout_seconds=23"))
-        with patch.object(urllib.request, "urlopen", return_value=self.response(
-                urllib.request.Request("https://example.invalid"), timeout=15)) as request:
-            self.assertEqual(self.read().usage_read_outcome, agent_accounts.UsageReadOutcome.OK)
-        self.assertEqual(request.call_args.kwargs["timeout"], 23)
+        install = self.home / ".local"
+        command = install / "bin" / "claude"
+        command.parent.mkdir(parents=True)
+        for entry, version in (("share/claude/versions/2.1.999", "2.1.999"),
+                               ("lib/node_modules/@anthropic-ai/claude-code/cli.js", "2.1.998")):
+            with self.subTest(entry=entry):
+                program = install / entry
+                program.parent.mkdir(parents=True)
+                _ = program.write_text(f"#!/bin/sh\n[ \"$1\" = --version ] || exit 2\nprintf '%s\\n' '{version} (Claude Code)'\n")
+                program.chmod(0o700)
+                command.unlink(missing_ok=True)
+                command.symlink_to(program)
+                self.now += timedelta(minutes=2)
+                with patch.object(urllib.request, "urlopen", return_value=self.response(
+                        urllib.request.Request("https://example.invalid"), timeout=15)) as request:
+                    self.assertEqual(self.read().usage_read_outcome, agent_accounts.UsageReadOutcome.OK)
+                self.assertEqual(request.call_args.kwargs["timeout"], 23)
+                outbound = cast(urllib.request.Request, request.call_args.args[0])
+                self.assertEqual(outbound.get_header("User-agent"), f"claude-cli/{version} (external, cli)")
+
+    def test_claude_usage_reads_normal_and_fable_reset_counts(self) -> None:
+        cases: tuple[tuple[dict[str, object], tuple[int | None, int | None]], ...] = (
+            ({"cedar_ember": {"grants": [
+                {"type": "full", "resets_left": 2},
+                {"type": "weekly", "resets_left": 8},
+                {"type": "full", "gives_back_weekly": False, "resets_left": 7},
+                {"type": "full", "gives_back_weekly": True, "resets_left": 1},
+            ]}}, (8, 10)),
+            ({"cedar_ember": {"grants": [{"resets_left": 2}]}}, (None, None)),
+            ({"cedar_ember": {"grants": [
+                {"type": "weekly", "resets_left": 2},
+                {"type": "weekly", "resets_left": "4"},
+                {"type": "full", "resets_left": 7},
+                {"type": "weekly", "resets_left": 3},
+            ]}}, (None, 7)),
+            ({"cedar_ember": {"grants": [
+                {"type": "weekly", "resets_left": 8},
+                {"type": "full", "resets_left": -1},
+            ]}}, (8, None)),
+            ({"cedar_ember": {"grants": []}}, (0, 0)),
+            ({"cedar_ember": {"grants": [], "ineligible_reason": "cli_version"}}, (0, 0)),
+            ({"cedar_ember": {"ineligible_reason": "cli_version", "grants": [
+                {"type": "weekly", "gives_back_weekly": False, "resets_left": 2},
+                {"type": "weekly", "gives_back_weekly": False, "resets_left": 3},
+            ]}}, (5, 0)),
+            ({"cedar_ember": {"grants": {}}}, (None, None)),
+            ({"cedar_ember": False}, (None, None)),
+            ({}, (None, None)),
+        )
+        for fields, expected in cases:
+            with self.subTest(fields=fields):
+                self.now += timedelta(minutes=2)
+                payload = {**fields, "seven_day": {"utilization": 25, "resets_at": "2026-10-25T12:00:00Z"}}
+                with patch.object(urllib.request, "urlopen", return_value=io.BytesIO(json.dumps(payload).encode())) as request:
+                    report = self.read()
+                request.assert_called_once()
+                weekly, fable = expected
+                unavailable = agent_accounts.ClaudeResetCountUnavailable.UNAVAILABLE
+                self.assertEqual(report.claude_reset_counts, agent_accounts.ClaudeResetCounts(
+                    weekly=unavailable if weekly is None else weekly, fable=unavailable if fable is None else fable))
+                self.assertIsNone(report.limit_reset_count)
+                self.assertEqual(report.weekly_remaining, 75)
+                stored, = usage_store.load().values()
+                self.assertEqual((stored.get("weekly_reset_count"), stored.get("fable_reset_count")), expected)
+
+    def test_claude_reset_counts_require_a_recognized_type_for_every_grant(self) -> None:
+        known = [{"type": "weekly", "resets_left": 3}, {"type": "full", "resets_left": 5}]
+        for grant in (None, {"resets_left": 2}, {"type": 0}, {"type": ""}, {"type": "other"}):
+            with self.subTest(grant=grant):
+                usage = {"cedar_ember": {"grants": [*known, grant]}}
+                self.assertEqual(agent_accounts.claude_reset_counts(usage), agent_accounts.ClaudeResetCounts())
+        empty = agent_accounts.claude_reset_counts({"cedar_ember": {"grants": []}})
+        self.assertEqual(empty, agent_accounts.ClaudeResetCounts(weekly=0, fable=0))
+
+    def test_claude_reset_counts_name_each_unavailable_count(self) -> None:
+        unavailable = agent_accounts.ClaudeResetCountUnavailable.UNAVAILABLE
+        counts = agent_accounts.claude_reset_counts({})
+        self.assertEqual(counts, agent_accounts.ClaudeResetCounts(weekly=unavailable, fable=unavailable))
+        for invalid in (True, 1.0, None):
+            with self.subTest(invalid=invalid):
+                counts = agent_accounts.claude_reset_counts({"cedar_ember": {"grants": [
+                    {"type": "weekly", "resets_left": 0},
+                    {"type": "full", "resets_left": invalid},
+                ]}})
+                self.assertEqual(counts.weekly, 0)
+                self.assertIs(counts.fable, unavailable)
 
     def test_claude_credit_usage_comes_from_the_same_response_as_weekly_usage(self) -> None:
         for case in CLAUDE_CREDIT_CASES:

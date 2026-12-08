@@ -5,7 +5,7 @@ import sys
 from pathlib import Path
 from types import SimpleNamespace
 from concurrent.futures import ThreadPoolExecutor
-from threading import Event
+from threading import Event, Semaphore
 
 
 from scripts.whoami.note_file import note_name
@@ -35,8 +35,10 @@ from typing import TYPE_CHECKING, Literal, Self, cast, final, override
 from unittest.mock import ANY, Mock, call, patch
 
 from scripts.lib import conf, transcripts
+from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.transcript_test_support import compressed_copy
 from scripts.accounts.home_test_support import scratch_account_home
+from scripts.accounts.test_stop_move import stage_group_move
 from scripts.lint.memory_test_support import copy_config_file_fixture, write_config_fixture
 from scripts.accounts import accounts, moves, next_moves, refusal_watch, refusals, role_map
 from scripts.accounts.move_test_support import FakeSessionMoves, MoveCall, write_claude_move_credentials
@@ -166,6 +168,7 @@ class RefusalWatchTests(unittest.TestCase):
         _ = cast(object, self.enterContext(scratch_account_home(self.home, {
             "PATH": os.defpath, "AGENT_NOTES_DIR": str(self.home / "notes"),
             "SHUTDOWN_STATE_DIR": str(self.home / "shutdown"),
+            "XDG_STATE_HOME": str(self.home / "state"),
             "NOTIFIER_SESSIONS_DIR": str(self.home / "sessions"), "USER_ZONE": "America/New_York",
         }, clear=True)))
         _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "agent_notes.conf",
@@ -494,7 +497,7 @@ class RefusalWatchTests(unittest.TestCase):
         probe.assert_called_once()
         self.assertIn("claude2 login renewal failed: probe exited with status 7", first)
         blocked = ("units 1 → claude2 due, claude2's login expired, and a probe session on it failed "
-                   "(probe exited with status 7). Log in on claude2 by hand.")
+                   "(probe exited with status 7). Run claude2 login in a terminal.")
         self.assertIn(blocked, first)
         self.assertNotIn("login renewal failed:", "\n".join(later))
         self.assertEqual(stored_group_labels(path)["units"], "claude1")
@@ -1568,7 +1571,56 @@ class RefusalWatchTests(unittest.TestCase):
 
         plan = refusal_watch.decode_completion_plan(output.getvalue())
         self.assertEqual(plan, refusal_watch.CompletionPlan(NOW, {"showrunners": refusal_watch.PlannedCompletion(
-            "claude3", "by hand", "complete showrunners move to claude3", NOW - timedelta(minutes=5))}))
+            "claude3", "by hand", "complete showrunners move to claude3", NOW - timedelta(minutes=5), "newer-choice")}))
+
+    def test_stopping_a_move_pauses_completion_on_both_machines_until_a_new_selection(self) -> None:
+        _ = self.groups(showrunners="claude3")
+        runner = self.owner("moved-before-stop", host="herdr", label="claude1")
+        batch = "b" * 32
+        stage_group_move("showrunners", "claude1", batch, NOW - timedelta(minutes=1))
+        with (patch.object(moves, "group_batch_live", return_value=False),
+              patch.object(accounts, "datetime", datetime)):
+            self.assertEqual(accounts.main(["stop-move", "showrunners"]), 0)
+        moves.finish_move_progress(moves.read_tracked_move(batch))
+        self.assertEqual(accounts.group_accounts().get("showrunners"), "claude3")
+
+        def saved_plan(at: datetime) -> str:
+            _ = refusal_watch.run(at, recover_units=False)
+            output = io.StringIO()
+            with redirect_stdout(output):
+                self.assertEqual(accounts.main(["completion-plan-read"]), 0)
+            return output.getvalue()
+
+        plan_text = saved_plan(NOW)
+        self.assertEqual(self.moves.calls, [])
+        self.assertNotIn("showrunners", refusal_watch.decode_completion_plan(plan_text).groups)
+        reads: list[tuple[str, ...]] = []
+
+        def natedev(arguments: tuple[str, ...], *, machine: str = role_map.ROLE_MAP_HOST) -> str:
+            self.assertEqual(machine, "natedev")
+            self.assertEqual(arguments, ("completion-plan-read",))
+            reads.append(arguments)
+            return plan_text
+
+        with self.mac_usage_job(natedev):
+            self.assertEqual(refusal_watch.complete_local_groups(NOW, max_age=timedelta(minutes=6)), [])
+            agent_notes.usage_only(poll_seconds=30)
+        self.assertEqual(reads, [("completion-plan-read",)] * 2)
+        self.assertEqual(self.moves.calls, [])
+        self.assertEqual(runner.get("config_dir"), str(accounts.account_dir("claude1")))
+
+        reselected = NOW + timedelta(minutes=3)
+        WatchTime.at = reselected
+        _ = accounts.set_group_account("showrunners", "claude3", why="Select the account again.", now=reselected)
+        current = saved_plan(reselected)
+        self.assertIn("showrunners", refusal_watch.decode_completion_plan(current).groups)
+        self.assertEqual([(call.session_id, call.target) for call in self.moves.calls], [("moved-before-stop", "claude3")])
+        runner["config_dir"] = str(accounts.account_dir("claude1"))
+        plan_text = current
+        with self.mac_usage_job(natedev):
+            agent_notes.usage_only(poll_seconds=30)
+        self.assertEqual(reads, [("completion-plan-read",)] * 3)
+        self.assertEqual([(call.session_id, call.target) for call in self.moves.calls], [("moved-before-stop", "claude3")] * 2)
 
     def test_completion_plan_drops_only_the_group_whose_family_the_target_refused(self) -> None:
         self.write_models()
@@ -1615,7 +1667,7 @@ class RefusalWatchTests(unittest.TestCase):
     def plan(self, *, at: datetime = NOW) -> str:
         return json.dumps({"at": at.isoformat(), "groups": {"showrunners": {
             "target": "claude3", "cause": "by hand", "why": "complete showrunners move to claude3",
-            "selected_at": (NOW - timedelta(minutes=5)).isoformat()}}})
+            "selected_at": (NOW - timedelta(minutes=5)).isoformat(), "selection_id": "fixture-selection"}}})
 
     @contextmanager
     def mac_usage_job(self, natedev: Callable[..., str], *, refusal_schedule_present: bool = True) -> Generator[None]:
@@ -1654,7 +1706,8 @@ class RefusalWatchTests(unittest.TestCase):
             return self.plan()
 
         self.moves.failures["mac-runner"] = "fixture stop failed"
-        with self.mac_usage_job(natedev):
+        with (self.mac_usage_job(natedev),
+              patch.object(accounts, "move_sessions", wraps=accounts.move_sessions) as move):
             agent_notes.usage_only(poll_seconds=30)
             WatchTime.at = NOW + timedelta(seconds=30)
             agent_notes.usage_only(poll_seconds=30)
@@ -1665,6 +1718,9 @@ class RefusalWatchTests(unittest.TestCase):
         completion = MoveCall("mac-runner", "claude3", "complete showrunners move to claude3")
         self.assertEqual(self.moves.calls, [completion, completion])
         self.assertEqual(reads, [("completion-plan-read",)] * 2)
+        intent = moves.SelectedGroupMove("showrunners", "fixture-selection")
+        intents = [cast(dict[str, object], invocation.kwargs)["intent"] for invocation in move.call_args_list]
+        self.assertEqual(intents, [intent, intent])
         self.assertEqual(mac_runner.get("config_dir"), str(accounts.account_dir("claude3")))
         self.assertEqual(natedev_runner.get("config_dir"), str(accounts.account_dir("claude1")))
 
@@ -1749,20 +1805,29 @@ class RefusalWatchTests(unittest.TestCase):
         path = self.groups()
         _ = self.owner("off-target", host="unit", label="claude2")
         checked = refusal_watch._target_refused  # pyright: ignore[reportPrivateUsage]
-        hand_history: list[bytes] = []
+        for stop, expected in ((False, "claude3"), (True, "claude1")):
+            with self.subTest(stop=stop):
+                _ = self.groups()
+                hand_history: list[bytes] = []
 
-        def choose_by_hand(target: str, group: accounts.ClaudeGroup, now: datetime, stale_after: timedelta) -> bool:
-            if group == "units":
-                self.assertEqual(target, "claude1")
-                _ = Context().run(accounts.set_group_account, group, "claude3", why="operator selection", now=now)
-                hand_history.append(accounts.roles_history_file().read_bytes())
-            return checked(target, group, now, stale_after)
+                def choose_by_hand(target: str, group: accounts.ClaudeGroup, now: datetime, stale_after: timedelta) -> bool:
+                    if group == "units":
+                        self.assertEqual(target, "claude1")
+                        if stop:
+                            Context().run(stage_group_move, group, "claude3", "f" * 32, now)
+                            with (patch.object(moves, "group_batch_live", return_value=False),
+                                  patch.object(accounts, "datetime", datetime)):
+                                self.assertEqual(Context().run(accounts.main, ["stop-move", group]), 0)
+                        else:
+                            _ = Context().run(accounts.set_group_account, group, "claude3", why="operator selection", now=now)
+                        hand_history.append(accounts.roles_history_file().read_bytes())
+                    return checked(target, group, now, stale_after)
 
-        with patch.object(refusal_watch, "_target_refused", side_effect=choose_by_hand):
-            self.assertEqual(refusal_watch.run(NOW, recover_units=False), [])
-        self.assertEqual(stored_group_labels(path)["units"], "claude3")
-        self.assertEqual([accounts.roles_history_file().read_bytes()], hand_history)
-        self.assertEqual(self.moves.calls, [])
+                with patch.object(refusal_watch, "_target_refused", side_effect=choose_by_hand):
+                    self.assertEqual(refusal_watch.run(NOW, recover_units=False), [])
+                self.assertEqual(stored_group_labels(path)["units"], expected)
+                self.assertEqual([accounts.roles_history_file().read_bytes()], hand_history)
+                self.assertEqual(self.moves.calls, [])
 
     def test_direct_and_watcher_moves_stop_each_group_member_once(self) -> None:
         _ = self.groups()
@@ -1978,6 +2043,7 @@ class RefusalWatchTests(unittest.TestCase):
         with (patch.object(herdr, "_scan_herdr_processes", side_effect=lambda: list(processes)),
               patch.object(inventory, "inventory", side_effect=observed),
               patch.object(accounts, "placement", wraps=accounts.placement) as placement,
+              self.automatic_startup_record("units", "claude3"),
               herdr.process_snapshot()):
             self.assertEqual(herdr.herdr_processes(), [])
             processes.append(fresh)
@@ -2948,12 +3014,30 @@ class RefusalWatchTests(unittest.TestCase):
                 field: {"rate_limit_info": info} if field == "apiErrorParams" else info,
                 "message": {"model": "<synthetic>", "content": [{"type": "text", "text": text}]}}
 
-    def write_models(self) -> None:
+    def write_models(self, *, director: str = "opus") -> None:
         registry = conf.path("models")
         _ = registry.write_text("\n".join((
             "[claude.families]", *(f"{name}={name}" for name in sorted(CLAUDE_FAMILIES)), "",
-            "[producers]", "brain=claude:fable:high", "morty=claude:fable:high", "",
-            "[production.claude]", "director=opus:xhigh", "showrunner=opus:high", "")))
+            "[producer_defaults]", "model=claude:fable:high", "",
+            "[production.claude]", f"director={director}:xhigh", "showrunner=opus:high", "")))
+
+    def test_group_model_families_use_role_defaults_and_named_profiles(self) -> None:
+        self.write_models()
+        with conf.path("models").open("a") as registry:
+            _ = registry.write("\n".join((
+                "", "[roles]", "unit.model=codex:gpt-test:high",
+                "unit.i1716-00e4a339-9-east.model=claude:sonnet:high", "unit.i1716-00e4a339-9-west.model=claude:fable:high",
+                "showrunner.model=claude:haiku:medium", "showrunner.i1716-00e4a339-9-ops.model=codex:gpt-test:medium",
+                "producer.i1716-00e4a339-9-brain.model=codex:gpt-test:high", "",
+            )))
+        cases: tuple[tuple[accounts.ClaudeGroup, tuple[str, ...]], ...] = (
+            ("units", ("sonnet", "fable")),
+            ("showrunners", ("haiku",)),
+            ("producers", ("fable",)),
+        )
+        for group, names in cases:
+            with self.subTest(group=group):
+                self.assertEqual(accounts.group_model_families(group), frozenset(refusals.ModelFamily(name) for name in names))
 
     def test_fable_overage_refusal_entry_gives_a_fable_family_refusal_with_its_reset(self) -> None:
         self.write_models()
@@ -3074,7 +3158,7 @@ class RefusalWatchTests(unittest.TestCase):
         stored = refusals.load()[f"claude:{SOURCE_LOGIN}:fable"]
         self.assertEqual(stored.window, refusals.FableWeeklyWindow())
 
-    def test_group_member_on_another_family_places_the_group_with_an_unknown_family(self) -> None:
+    def test_group_member_on_another_family_does_not_change_the_group_placement_family(self) -> None:
         self.write_models()
         _ = self.groups()
         _ = self.owner("opus-unit", host="unit")
@@ -3094,7 +3178,34 @@ class RefusalWatchTests(unittest.TestCase):
         self.assertEqual(accounts.group_family("units"), refusals.ModelFamily("opus"))
         with patch.object(accounts, "placement", side_effect=place):
             _ = self.cli()
-        self.assertEqual(families, [refusals.UNKNOWN_FAMILY])
+        self.assertEqual(families, [refusals.ModelFamily("opus")])
+
+    def test_fable_refusals_keep_opus_units_on_their_account_and_notify_each_showrunner_once(self) -> None:
+        self.write_models()
+        path = self.groups()
+        _ = self.enterContext(staff_test_support.isolated_staff_file(self.home / "staff.json", {}))
+        self.reading(SOURCE_LOGIN, 36, fable_left=0)
+        self.reading(TARGET_LOGIN, 1, reset=NOW + timedelta(days=1), fable_left=1)
+        expected: list[tuple[str, str]] = []
+        for unit, showrunner in (("cargo-liner-style", "cargo"), ("tonnage", "ships")):
+            parent = staff_test_support.fixture_member("showrunner", name=showrunner)
+            member = staff_test_support.fixture_member("unit", name=unit, parent=parent.id)
+            owner = self.owner(member.current_session, host="unit")
+            owner["name"] = unit
+            _ = self.family_transcript(member.current_session, assistant_entry("claude-fable-5-2"),
+                self.family_refusal_entry(entry_id=f"{unit}-refusal", resets_at=int(WEEKLY_RESET.timestamp())))
+            line = f"{unit} refused on Fable until Fri 2026-10-16 08:00 EDT; units launch on Opus and stay on claude1."
+            expected.append((f"staff:{parent.id}", line))
+
+        for tick in (NOW, NOW + timedelta(minutes=2)):
+            with self.subTest(tick=tick):
+                WatchTime.at = tick
+                code, _, error = self.cli()
+                self.assertEqual((code, error), (0, ""))
+                self.assertEqual(stored_group_labels(path), {"units": "claude1", "showrunners": "claude3"})
+                self.assertEqual(self.moves.batches, [])
+                self.assertEqual(moves.read_moves(), [])
+                self.assertCountEqual([(job.recipient, job.text) for jobs in self.head_deliveries for job in jobs], expected)
 
     def test_producers_next_move_skips_a_fable_refused_account_and_showrunners_next_move_uses_it(self) -> None:
         self.write_models()
@@ -3346,6 +3457,37 @@ class RefusalWatchTests(unittest.TestCase):
         self.assertEqual([move.target for move in self.moves.calls], ["claude2"])
         self.assertEqual(next_moves.read_next_moves(), ())
 
+    def test_stop_before_publication_pauses_completion_and_consumes_the_scheduled_move(self) -> None:
+        path = self.groups()
+        _ = self.owner("unit", host="unit", label="claude2")
+        self.next_entries(self.low_rule())
+        self.reading("main@example.invalid", 0, at=NOW - timedelta(minutes=2), reset=NOW - timedelta(seconds=4))
+        write = accounts.write_role_map
+        stopped: list[str] = []
+
+        def stop_before_selection(change: accounts.RoleMapChange | role_map.WorkersClaudeRouteChange, *,
+                                  completion: bool = False) -> None:
+            if isinstance(change, accounts.RoleMapChange) and change.cause == "auto":
+                self.assertEqual(stored_group_labels(path)["units"], "claude1")
+                staged, = moves.open_group_batches("units")
+                self.assertEqual(staged.progress.selection_id, change.move_id)
+                with patch.object(moves, "group_batch_live", return_value=False):
+                    self.assertEqual(accounts.main(["stop-move", "units"]), 0)
+                stopped.append(staged.progress.batch_id)
+            write(change, completion=completion)
+
+        with (patch.object(agent_accounts, "claude_live", side_effect=self.save_reset_target_reading),
+              patch.object(accounts, "write_role_map", side_effect=stop_before_selection)):
+            lines = refusal_watch.run_auto_moves(NOW)
+
+        self.assertEqual(len(stopped), 1)
+        self.assertTrue(any(moves.USER_STOP_REASON in line for line in lines), lines)
+        self.assertEqual(next_moves.read_next_moves(), ())
+        self.assertEqual(stored_group_labels(path)["units"], "claude1")
+        self.assertTrue(accounts.group_completion_paused("units"))
+        _ = refusal_watch.run(NOW, recover_units=False)
+        self.assertEqual(self.moves.calls, [])
+
     def test_due_groups_share_one_read_after_the_pass_starts(self) -> None:
         path = self.groups(showrunners="claude1")
         _ = self.owner("unit", host="unit")
@@ -3501,11 +3643,14 @@ class RefusalWatchTests(unittest.TestCase):
         def select_while_locked(group: accounts.ClaudeGroup, label: str, *, why: str,
                                 now: datetime | accounts.AccountDecisionNow = accounts.ACCOUNT_DECISION_NOW,
                                 origin: accounts.MoveOrigin = accounts.HAND_ORIGIN,
+                                move_id: str = "", hand_wait: moves.HandMoveWait | None = None,
+                                keep_claim: ExitStack | None = None,
                                 held_claim: accounts.GroupSelectionClaim | accounts.AcquireGroupSelectionClaim =
                                     accounts.ACQUIRE_GROUP_SELECTION_CLAIM) -> accounts.GroupTransition:
             self.assertTrue(lock_held, "automatic group selection escaped the refusal lock")
             self.assertIsInstance(held_claim, accounts.GroupSelectionClaim)
-            return select(group, label, why=why, now=now, origin=origin, held_claim=held_claim)
+            return select(group, label, why=why, now=now, origin=origin, held_claim=held_claim,
+                          move_id=move_id, hand_wait=hand_wait, keep_claim=keep_claim)
         with (patch.object(refusal_watch, "_watch_lock", side_effect=locked),
               patch.object(accounts, "set_group_account", side_effect=select_while_locked) as selected):
             _ = self.cli()
@@ -3902,40 +4047,125 @@ class RefusalWatchTests(unittest.TestCase):
 
     def test_forwarded_move_by_hand_waits_for_the_quota_check_and_refuses_for_a_move(self) -> None:
         path = self.groups()
-        _ = write_config_fixture(conf.path("accounts"), "role_map_busy_retry_seconds=0.1\n")
+        _ = write_config_fixture(conf.path("accounts"),
+                                 "role_map_busy_retry_seconds=60\nremote_group_registration_expiry_seconds=90\n")
         refusals: list[str] = []
-        held = [accounts.claim_group_selection("units", moves.GroupLockHolder.QUOTA_CHECK)]
+        held = [accounts.claim_group_selection("units", moves.GroupLockHolder.QUOTA_CHECK) for _ in range(2)]
+        mac_home = self.home / "mac"
+        mac_state = {"HOME": str(mac_home), "XDG_STATE_HOME": str(mac_home / "state")}
+        host_state = {"HOME": str(self.home), "XDG_STATE_HOME": str(self.home / "state")}
+        staged_ids: list[str] = []
+        expiries: list[datetime] = []
+        host_time = NOW
+        renewal_due = Semaphore(0)
+        renewed = Semaphore(0)
+        finish = Event()
+
+        def advance(seconds: float) -> None:
+            nonlocal host_time
+            host_time += timedelta(seconds=seconds)
+            renewal_due.release()
+            self.assertTrue(renewed.acquire(timeout=TEST_HANG_GUARD_SECS), "The waiting Mac batch did not renew.")
+
+        def renewal_wait(_seconds: float) -> bool:
+            return not renewal_due.acquire(timeout=TEST_HANG_GUARD_SECS) or finish.is_set()
+
+        def finish_renewal() -> None:
+            finish.set()
+            renewal_due.release()
 
         def transport(arguments: tuple[str, ...]) -> str:
-            if held:
+            if arguments[0] == "role-map-write":
+                progress, = moves.read_move_progress()
+                row, = progress.members
+                self.assertIs(row.kind, moves.MoveMemberKind.REQUEST)
+                previous = moves.PreviousExplicitSelection("claude1", "claude1")
+                self.assertEqual(progress.previous_selection, previous)
+                staged_ids.append(progress.batch_id)
+                with patch.dict(os.environ, host_state):
+                    registered, = moves.remote_group_batches("units")
+                    self.assertEqual(registered.batch_id, progress.batch_id)
+                    host_record = moves.read_tracked_move(registered.batch_id)
+                    self.assertEqual(host_record.progress.previous_selection, previous)
+                    self.assertEqual([name for name, *_ in moves.progress_revision()], [f"{registered.batch_id}.json"])
+                    self.assertGreater(registered.expires, host_time)
+                    expiries.append(registered.expires)
+                if len(staged_ids) == 1:
+                    self.assertIsInstance(row.state, moves.MoveQueued)
+                else:
+                    self.assertIsInstance(row.state, moves.MemberWaiting)
+                    self.assertEqual(cast(moves.MemberWaiting, row.state).holder, "the quota check")
+                if held:
+                    with patch.dict(os.environ, host_state), held.pop():
+                        return Context().run(self.forwarded, arguments, refusals)
+            if arguments[0] == "group-move-register":
+                with (patch.dict(os.environ, host_state), patch.object(WatchTime, "at", host_time),
+                      patch.object(moves, "datetime", WatchTime)):
+                    result = Context().run(self.forwarded, arguments, refusals)
+                if host_time > NOW:
+                    renewed.release()
+                return result
+            with patch.dict(os.environ, host_state):
+                return Context().run(self.forwarded, arguments, refusals)
+
+        ready = accounts.MoveTargetReady(accounts.NamedAccount("claude2", mac_home / ".claude2"))
+        members = accounts.GroupMoveMembers((), (), False, frozenset())
+        with (patch.object(role_map, "is_role_map_host", return_value=False),
+              patch.object(accounts, "check_move_target", return_value=ready),
+              patch.object(accounts, "group_move_members", return_value=members),
+              patch.object(accounts, "Event", side_effect=lambda: Mock(wait=renewal_wait, set=finish_renewal, is_set=finish.is_set)),
+              patch.object(stop_resume, "record_refused_hand_move") as record_refusal):
+            with (patch.dict(os.environ, mac_state), patch.object(role_map, "ssh_role_map", side_effect=transport),
+                  patch("scripts.accounts.accounts.time.sleep", side_effect=advance),
+                  patch("scripts.accounts.accounts.time.monotonic", side_effect=lambda: host_time.timestamp())):
+                self.assertIsInstance(accounts.move_group("units", "claude2"), accounts.GroupMoveStarted)
                 self.assertEqual(moves.read_move_progress(), ())
-                with held.pop():
-                    return self.forwarded(arguments, refusals)
-            waiting, = moves.read_move_progress()
-            row, = waiting.members
-            self.assertIsInstance(row.state, moves.MemberWaiting)
-            self.assertEqual(cast(moves.MemberWaiting, row.state).holder, "the quota check")
-            return self.forwarded(arguments, refusals)
+            self.assertEqual(len(staged_ids), 3)
+            self.assertEqual(len(set(staged_ids)), 1)
+            self.assertEqual(expiries[0], NOW + timedelta(seconds=90))
+            self.assertGreater(expiries[-1], expiries[0])
+            self.assertGreater(host_time, expiries[0])
+            self.assertEqual(refusals, [moves.QUOTA_CHECK_HOLDS_REASON] * 2)
+            self.assertEqual(stored_group_labels(path)["units"], "claude2")
 
-        with (patch.object(role_map, "is_role_map_host", return_value=False),
-              patch.object(role_map, "ssh_role_map", side_effect=transport)):
-            _ = accounts.set_group_account("units", "claude2", why="forwarded move",
-                                           hand_wait=moves.HandMoveWait("units", "claude2", moves.MoveInitiator.HAND))
-        self.assertEqual(refusals, [moves.QUOTA_CHECK_HOLDS_REASON])
-        self.assertEqual(moves.read_move_progress(), ())
+            def move_holds(arguments: tuple[str, ...]) -> str:
+                with patch.dict(os.environ, host_state):
+                    return Context().run(self.forwarded, arguments, refusals)
+
+            with (accounts.claim_group_selection("units"), patch.dict(os.environ, mac_state),
+                  patch.object(role_map, "ssh_role_map", side_effect=move_holds)):
+                self.assertEqual(accounts.move_group("units", "claude3"), accounts.MoveRefused(moves.GROUP_MOVE_BUSY_REASON))
+                self.assertEqual(moves.read_move_progress(), ())
+            record_refusal.assert_called_once()
+        self.assertEqual(refusals, [moves.QUOTA_CHECK_HOLDS_REASON] * 2 + [moves.GROUP_MOVE_BUSY_REASON])
         self.assertEqual(stored_group_labels(path)["units"], "claude2")
 
-        def move_holds(arguments: tuple[str, ...]) -> str:
-            return self.forwarded(arguments, refusals)
+        for initiator, target, batch_id, selection_id in (
+            (moves.MoveInitiator.HAND, "claude3", "a" * 32, "a" * 32),
+            (moves.MoveInitiator.CONSOLE, "claude2", "b" * 32, "c" * 32),
+        ):
+            direct = moves.HandMoveWait("units", target, initiator, batch_id)
 
-        with (patch.object(role_map, "is_role_map_host", return_value=False),
-              patch.object(role_map, "ssh_role_map", side_effect=move_holds),
-              accounts.claim_group_selection("units"), self.assertRaises(accounts.GroupMoveBusy)):
-            _ = accounts.set_group_account("units", "claude3", why="forwarded move",
-                                           hand_wait=moves.HandMoveWait("units", "claude3", moves.MoveInitiator.HAND))
-        self.assertEqual(refusals, [moves.QUOTA_CHECK_HOLDS_REASON, moves.GROUP_MOVE_BUSY_REASON])
-        self.assertEqual(moves.read_move_progress(), ())
-        self.assertEqual(stored_group_labels(path)["units"], "claude2")
+            def direct_transport(arguments: tuple[str, ...]) -> str:
+                if arguments[0] == "role-map-write":
+                    self.assertEqual(moves.read_tracked_move(batch_id).progress.selection_id, selection_id)
+                    with patch.dict(os.environ, host_state):
+                        self.assertEqual(moves.read_tracked_move(batch_id).progress.selection_id, selection_id)
+                with patch.dict(os.environ, host_state):
+                    return Context().run(self.forwarded, arguments, refusals)
+
+            with (self.subTest(initiator=initiator), patch.dict(os.environ, mac_state),
+                  patch.object(role_map, "is_role_map_host", return_value=False),
+                  patch.object(socket, "gethostname", return_value="mac.fixture"),
+                  patch.object(role_map, "ssh_role_map", side_effect=direct_transport)):
+                transition = accounts.set_group_account("units", direct.target, why="Direct selection.",
+                                                        move_id=selection_id, hand_wait=direct)
+                self.assertEqual(transition.move_id, selection_id)
+                with self.assertRaises(FileNotFoundError):
+                    _ = moves.read_tracked_move(batch_id)
+            with self.assertRaises(FileNotFoundError):
+                _ = moves.read_tracked_move(batch_id)
+            self.assertEqual(stored_group_labels(path)["units"], target)
 
     def forwarded(self, arguments: tuple[str, ...], refusals: list[str]) -> str:
         """Run the forwarded command as the role map host; keep and raise its refusal as ssh does."""
@@ -4025,7 +4255,15 @@ class RefusalWatchTests(unittest.TestCase):
         outcomes = (stop_resume.ClaudeUp("moved", "pane", "claude3"),
                     moves.MoveInProgress("waiting", "claude3"),
                     accounts.SessionMoveRefused("failed", "fixture failed"))
-        with patch.object(accounts, "move_sessions", return_value=outcomes) as move:
+        staged: list[str] = []
+
+        def request(*args: object, **options: object) -> tuple[accounts.SessionMoveOutcome, ...]:
+            del args, options
+            startup, = moves.open_group_batches("units")
+            staged.append(startup.progress.batch_id)
+            return outcomes
+
+        with patch.object(accounts, "move_sessions", side_effect=request) as move:
             first = accounts.move_group("units", "claude3")
             second = accounts.move_group("units", "claude3")
         assert isinstance(first, accounts.GroupMoveStartFailed)
@@ -4036,7 +4274,17 @@ class RefusalWatchTests(unittest.TestCase):
         self.assertIn("owner failed: not moved: fixture failed", first.stderr)
         self.assertEqual(move.call_count, 2)
         first_call, second_call = move.call_args_list
-        self.assertEqual(first_call, second_call)
+        transition = accounts.group_transition("units")
+        assert isinstance(transition, accounts.GroupTransition)
+        selection = moves.SelectedGroupMove("units", transition.move_id, transition.move_id)
+        arguments = cast(tuple[object, ...], first_call.args)
+        first_options = cast(dict[str, object], first_call.kwargs)
+        self.assertEqual(first_options["intent"], selection)
+        first_batch, second_batch = staged
+        self.assertEqual(first_batch, transition.move_id)
+        self.assertNotEqual(first_batch, second_batch)
+        self.assertEqual(second_call, call(*arguments, **(first_options | {
+            "intent": replace(selection, initial_batch=second_batch)})))
 
     def test_partially_moved_group_preview_uses_only_the_new_refusal_destination(self) -> None:
         path = self.groups(units="claude3")
@@ -4109,16 +4357,37 @@ class RefusalWatchTests(unittest.TestCase):
         self.assertEqual({command.session_id for command in self.moves.calls}, {first.id, second.id})
 
     def test_refusal_of_one_unit_moves_every_live_unit_and_leaves_showrunners(self) -> None:
-        path = self.groups()
-        _ = self.owner("refused-unit", host="unit")
-        _ = self.owner("healthy-unit", host="unit")
+        refused = self.owner("refused-unit", host="unit")
+        healthy = self.owner("healthy-unit", host="unit")
         _ = self.owner("healthy-showrunner", host="herdr", label="claude3")
-        _ = self.transcript("refused-unit")
-        _ = self.cli()
-        self.assertEqual(len(self.moves.calls), 2)
-        self.assertEqual({command.session_id for command in self.moves.calls}, {"refused-unit", "healthy-unit"})
-        self.assertEqual({command.target for command in self.moves.calls}, {"claude3"})
-        self.assertEqual(stored_group_labels(path), {"units": "claude3", "showrunners": "claude3"})
+        self.reading(SOURCE_LOGIN, 36, fable_left=0)
+        self.reading("main@example.invalid", 80, reset=NOW + timedelta(days=6), fable_left=80)
+        self.reading(TARGET_LOGIN, 1, reset=NOW + timedelta(days=1), fable_left=1)
+        for director, limit, message, window in (("opus", "seven_day", "weekly limit", "weekly"),
+                                                 ("fable", "seven_day_fable", FABLE_LIMIT_TEXT, "weekly_fable")):
+            with self.subTest(director=director, limit=limit):
+                self.write_models(director=director)
+                path = self.groups()
+                for member in (refused, healthy):
+                    member["config_dir"] = str(accounts.account_dir("claude1"))
+                refusals.store_file().unlink(missing_ok=True)
+                self.moves.calls.clear()
+                _ = self.family_transcript("refused-unit", assistant_entry("claude-fable-5-2"),
+                    self.family_refusal_entry(entry_id=limit, limit=limit, text=message,
+                                              resets_at=int(WEEKLY_RESET.timestamp())))
+                _ = self.cli()
+                self.assertEqual(len(self.moves.calls), 2)
+                self.assertEqual({command.session_id for command in self.moves.calls}, {"refused-unit", "healthy-unit"})
+                self.assertEqual({command.target for command in self.moves.calls}, {"claude3"})
+                self.assertEqual(stored_group_labels(path), {"units": "claude3", "showrunners": "claude3"})
+                history = accounts.roles_history_file().read_text().splitlines()
+                row = cast(dict[str, object], json.loads(history[-1]))
+                self.assertEqual((row["group"], row["label"], row["window"], row["reset"]),
+                                 ("units", "claude3", window, WEEKLY_RESET.isoformat()))
+                transition = accounts.group_transition("units")
+                assert isinstance(transition, accounts.GroupTransition)
+                assert isinstance(transition.origin, accounts.RefusalOrigin)
+                self.assertEqual(transition.origin.window, window)
 
     def test_classified_showrunner_without_update_timer_moves_with_its_group(self) -> None:
         path = self.groups(showrunners="claude1")
@@ -5364,10 +5633,30 @@ class RefusalWatchTests(unittest.TestCase):
         _ = self.owner("unit", host="unit")
         self.next_entries(self.low_rule())
         self.reading(SOURCE_LOGIN, 1)
-        with patch.object(accounts, "move_sessions", wraps=accounts.move_sessions) as move:
+        with (self.automatic_startup_record("units", "claude2"),
+              patch.object(accounts, "move_sessions", wraps=accounts.move_sessions) as move):
             _ = self.cli()
         move.assert_called_once()
         self.assertEqual(move.call_args.kwargs["cause"], "auto")
+
+    @contextmanager
+    def automatic_startup_record(self, group: accounts.ClaudeGroup, target: str) -> Generator[None]:
+        write = role_map.write_role_map
+
+        def publish(change: role_map.RoleMapChange | role_map.WorkersClaudeRouteChange, *,
+                    resolve_legacy_group_source: role_map.LegacyGroupSourceResolver) -> None:
+            assert isinstance(change, role_map.RoleMapChange)
+            self.assertEqual(change.role, group)
+            self.assertNotEqual(accounts.group_accounts(fresh=True).get(group), target)
+            record, = moves.open_group_batches(group)
+            self.assertEqual((record.progress.selection_id, record.progress.target), (change.move_id, target))
+            self.assertIs(record.progress.initiator, moves.MoveInitiator.AUTOMATIC)
+            self.assertIsNotNone(record.progress.previous_selection)
+            write(change, resolve_legacy_group_source=resolve_legacy_group_source)
+
+        with patch.object(role_map, "write_role_map", side_effect=publish) as publish_selection:
+            yield
+        publish_selection.assert_called_once()
 
     def test_auto_move_keeps_each_members_live_source_and_the_selected_destination(self) -> None:
         _ = self.groups(units="claude1")
@@ -5396,7 +5685,8 @@ class RefusalWatchTests(unittest.TestCase):
         assert isinstance(transition, accounts.GroupTransition)
         move.assert_called_once_with((first.id, second.id), "claude3",
                                      why="weekly refusal", account_config=ANY,
-                                     intent=moves.FollowGroupAccount("showrunners"), staff_members=(first, second),
+                                     intent=moves.SelectedGroupMove("showrunners", transition.move_id, transition.move_id),
+                                     staff_members=(first, second),
                                      user_command=True, initiator=moves.MoveInitiator.HAND)
 
     def test_named_window_without_known_reset_moves(self) -> None:

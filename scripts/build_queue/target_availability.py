@@ -18,6 +18,7 @@ from scripts.build_targets.target_config import ConfigError, ExcludedTarget, Ssh
 from scripts.direct import step_record
 from scripts.lib import conf
 from scripts.message import unit_labels
+from scripts.production import hold_words
 
 if TYPE_CHECKING:
     from scripts.mac_test import mac_test
@@ -86,7 +87,8 @@ def availability_rows(snapshots: Snapshots, labels: Mapping[str, unit_labels.Uni
             if isinstance(state, targets.Held):
                 identity = holder_labels(state, labels)
                 rows.append({"target": name, "state": "Blocked" if isinstance(snapshot.target, SshTarget) else "Held",
-                             "reason": state.reason, "holder": state.holder, "unit": identity.unit,
+                             "reason": " | ".join(part for part in (state.reason, hold_words.words_line(state.words)) if part),
+                             "holder": state.holder, "unit": identity.unit,
                              "showrunner": identity.showrunner,
                              "since": targets.start_text(state.since, zone), "until": targets.end_text(state.end, zone)})
             elif isinstance(state, (targets.Unreachable, targets.StateUnreadable)):
@@ -271,7 +273,8 @@ class MacRoutes:
         if isinstance(state, targets.Held):
             # The user, 2026-11-15: a block is a build hold that a unit put on the Mac, so say so.
             text = f"build hold by {self.owner(state)} {targets.end_text(state.end, self.zone)}"
-            return text + (f" — {state.reason}" if state.reason else "")
+            detail = f" — {state.reason}" if state.reason else ""
+            return text + detail + " | " + hold_words.words_line(state.words)
         fit = self.state_fit(mac)
         return fit.note if isinstance(fit, Allowed) else ""
 
@@ -298,7 +301,8 @@ class MacRoutes:
     def state_fit(self, mac: targets.TargetSnapshot) -> TargetFit:
         state = mac.states[0]
         if isinstance(state, targets.Held):
-            return Allowed(f"blocked by {self.owner(state)} {targets.end_text(state.end, self.zone)}")
+            return Allowed(f"blocked by {self.owner(state)} {targets.end_text(state.end, self.zone)}"
+                           + " | " + hold_words.words_line(state.words))
         if isinstance(state, targets.Unreachable):
             return Allowed("unreachable, " + state.reason)
         if isinstance(state, targets.StateUnreadable):
