@@ -6577,6 +6577,9 @@ class ReviewHeadingTests(unittest.TestCase):
         self.assertEqual(change_page.review_heading({"#": "C7", change_review.ITEM: "L2290"}), "Change review #2290")
         self.assertEqual(change_page.review_heading({"#": "C7"}), "Change review")
         self.assertEqual(change_page.review_heading({"#": "C7", change_review.ITEM: "C7"}), "Change review")
+        self.assertEqual(change_page.change_details({"#": "C7", change_review.ITEM: "L2290"}),
+                         '<dl class="change-details"><dt>item:</dt><dd>#2290</dd></dl>')
+        self.assertEqual(change_page.change_details({"#": "C7"}), '<dl class="change-details"></dl>')
 
 
 if __name__ == "__main__":

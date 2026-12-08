@@ -223,10 +223,10 @@ def record_efficiency_decision(item: the_list.ListItem, evidence_key: str, decis
             return
         if decision is the_list.ListDecision.DECLINED:
             _ = candidates.record_ledger_outcome(identity, "declined", "", ledger)
-            _ = efficiency_reviews.record(ledger, identity, f"Decline: List item {item.number} closed", NoMark())
+            _ = efficiency_reviews.record(ledger, identity, f"Decline: #{item.number} closed", NoMark())
         elif not isinstance(item.owner, the_list.UnassignedOwner):
             owner = staff.snapshot().page_name(item.owner)
-            _ = efficiency_reviews.record(ledger, identity, f"Approve: List item {item.number} assigned to {owner}",
+            _ = efficiency_reviews.record(ledger, identity, f"Approve: #{item.number} assigned to {owner}",
                                           ReviewMark.DONE)
 
 
@@ -248,7 +248,7 @@ def record_proposal_decision(item: the_list.ListItem, path: Path, decision: the_
     day = datetime.now(user_zone()).date()
     if decision is the_list.ListDecision.DECLINED:
         _ = proposal_issue.edit(path, {"style_answer": "declined", "style_answer_words": item.closing_words}, day, check=check)
-        _ = proposal_issue.record_review(path, (f"Decline: List item {item.number} closed",), NoMark(), day)
+        _ = proposal_issue.record_review(path, (f"Decline: #{item.number} closed",), NoMark(), day)
         return
     if isinstance(item.owner, the_list.UnassignedOwner):
         return

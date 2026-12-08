@@ -1192,9 +1192,7 @@ class ReviewSnapshotCache:
             current = self._snapshot
         if isinstance(current, ReviewSnapshot) and key in current.records:
             item = current.records[key]
-            if item.id and item.id != key:
-                return f'{item.id} · {item.title} ({key})'
-            return f'{key} · {item.title}'
+            return item.title
         return key
 
     def save(self, body: str, status: change_page.DeliveryStatus, *,

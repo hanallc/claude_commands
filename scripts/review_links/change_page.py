@@ -2161,28 +2161,28 @@ _ADDED = re.compile(r"^(\d{4}-\d{2}-\d{2})(?: (\d{2}:\d{2}))?$")
 @dataclass(frozen=True)
 class ChangeDetails:
     """The facts shown under a change's buttons; an empty value is unknown."""
-    change: str
+    item: str
     date: str
     time: str
     commit: str
     kind: str
 
     @classmethod
-    def read(cls, row: dict[str, str], key: str) -> ChangeDetails:
+    def read(cls, row: dict[str, str]) -> ChangeDetails:
         """Split the Merged cell `<date>[ <HH:MM>][ · <commit>]` into its parts."""
         parts = [part.strip() for part in row.get("Merged", "").split(" · ")]
         added = _ADDED.match(parts[0])
         commit = parts[-1] if len(parts) > 1 and _COMMIT.match(parts[-1]) else ""
-        return cls(key, added[1] if added else "", (added[2] or "") if added else "", commit, row.get(change_review.KIND, ""))
+        return cls(item_number(row), added[1] if added else "", (added[2] or "") if added else "", commit, row.get(change_review.KIND, ""))
 
     def lines(self) -> list[tuple[str, str]]:
-        return [(label, value) for label, value in (("change", self.change), ("date", self.date), ("time", self.time),
+        return [(label, value) for label, value in (("item", self.item), ("date", self.date), ("time", self.time),
                                                     ("commit", self.commit), ("kind", self.kind)) if value]
 
 
-def change_details(row: dict[str, str], key: str, *, validating: bool = False) -> str:
+def change_details(row: dict[str, str], *, validating: bool = False) -> str:
     """Show the change's facts as aligned lines, always open."""
-    details = ChangeDetails.read(row, key).lines()
+    details = ChangeDetails.read(row).lines()
     if verdict := row.get("Verdict"):
         details.append(("verdict", verdict))
     elif validating:
@@ -2445,7 +2445,7 @@ def render(page: ReviewPage, delivery: DeliveryStatus, notice: AnswerNotice = NO
 <h1>{html.escape(row["Change"])}</h1>
 <h2>{proof_title}</h2>{review_html(row[change_review.CHECK])}
 {question_html(question, failed=failed, names=names)}{answer}
-{change_details(row, change_review.display_id(row, route_owner(page, row).tab), validating=slots.validation_requested)}'''
+{change_details(row, validating=slots.validation_requested)}'''
         sections.append(f'<section id="{row_id}" data-change-card>' + change_content(row, content) + '</section>')
     if notice.reason and not notice.row:
         sections.insert(0, page_frame.action_failure("change-save-failure", "Not saved: " + notice.reason))
@@ -3059,10 +3059,14 @@ def message_production(page: ReviewPage) -> str:
     return unit_lookup.doc_owner(page.production, staff.snapshot()).name
 
 
-def review_heading(row: dict[str, str]) -> str:
-    """Name a change by the List item that holds it, as '#2290'; a change with no item shows no number (List 2304)."""
+def item_number(row: dict[str, str]) -> str:
+    """Name the List item that holds a change as '#2290'; a change with no item has no number (List 2304)."""
     item = row.get(change_review.ITEM, "").strip()
-    return f"Change review #{item[1:]}" if re.fullmatch(r"L[1-9][0-9]*", item) else "Change review"
+    return f"#{item[1:]}" if re.fullmatch(r"L[1-9][0-9]*", item) else ""
+
+
+def review_heading(row: dict[str, str]) -> str:
+    return f"Change review {number}" if (number := item_number(row)) else "Change review"
 
 
 def verdict_message(page: ReviewPage, row: dict[str, str], production: str, headline: str, *details: str) -> str:
