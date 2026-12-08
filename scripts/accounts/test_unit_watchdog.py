@@ -181,6 +181,56 @@ class QualifiedRecoveryTests(StaffTestCase):
                                          operation="fixture-move")
             resume.assert_not_called()
 
+    def test_watchdog_recovers_the_saved_move_after_the_source_host_is_lost(self) -> None:
+        prefix = f"i1716-{uuid4().hex[:8]}-1"
+        parent = fixture_member("showrunner", name=f"{prefix}-showrunner")
+        director = fixture_member("unit", name=f"{prefix}-director", parent=parent.id)
+        first = staff.publish_owner(director, director.current_session, "claude", "natedev", started_at=NOW)
+        original = staff.resolve_owner(staff.snapshot(), director.id)
+        assert isinstance(original, staff.StaffOwner)
+        operation = uuid4().hex
+        request = moves.MemberMoveRequest(operation, "fixture-revision", "claude2",
+                                          moves.NativeGroupMove(director.id, director.current_session))
+        _ = moves.queue_member_move(director.id, request)
+        claim = moves.admit_member_move(director.id, request, request.revision, source_account="claude1")
+        assert isinstance(claim, moves.MemberMoveClaim)
+        moves.write_latest_request(director.current_session,
+            moves.LatestMoveRequest(operation, "claude2", explicit_group_scope=True), name=director.name)
+        restart = unit_watchdog._restart  # pyright: ignore[reportPrivateUsage]
+        with (patch.object(unit_watchdog, "local_machine", return_value="mac"),
+              patch.object(sessions, "session_liveness", return_value=sessions.SessionNotLive()) as live,
+              patch.object(stop_resume, "resume") as resume,
+              patch.object(stop_resume, "move_sessions") as move):
+            self.assertIn("recovery owner changed", restart("claude1", first.current_session, first.id, original.generation))
+            live.assert_not_called()
+            move.assert_not_called()
+            self.assertEqual(moves.read_member_move_claims(first.id).admitted, claim)
+            fenced = self.fence_fixture_owner(original)
+            adopted = staff.publish_owner(fenced, first.current_session, "claude", "mac",
+                                          started_at=NOW + timedelta(minutes=1))
+            owner = staff.resolve_owner(staff.snapshot(), adopted.id)
+            assert isinstance(owner, staff.StaffOwner)
+            observed = session_staff.LabeledProductions({}, members={parent.name: (adopted.name,)},
+                                                        staff_owners={parent.name: {adopted.name: owner}})
+            with (patch.object(remote, "local_machine", return_value="mac"),
+                  patch.object(unit_lookup, "every_labeled_session", return_value=observed)):
+                for outcome, expected in (
+                    (stop_results.StopFailed(adopted.current_session, "the stop failed"), "the stop failed"),
+                    (stop_results.ResumeFailed(adopted.current_session, "the launch failed"), "the launch failed"),
+                    (stop_results.ResumePending(adopted.current_session, "claude2", "the launch is pending"),
+                     "account move pending: the launch is pending"),
+                    (stop_results.ClaudeUp(adopted.current_session, "w1:p1", "claude2"), ""),
+                ):
+                    with self.subTest(outcome=outcome):
+                        move.reset_mock()
+                        move.return_value = [outcome]
+                        pending = moves.read_pending_move_request(adopted.current_session)
+                        self.assertEqual(restart("claude1", adopted.current_session, adopted.id, owner.generation), expected)
+                        move.assert_called_once_with([adopted.current_session], "claude2", why=unit_watchdog.RECOVERY_REASON,
+                                                     request=pending, intent=moves.ExplicitMoveTarget.GROUP_ACCOUNT,
+                                                     operation=operation)
+            resume.assert_not_called()
+
     def test_quota_signal_rechecks_the_move_claim_and_account_capacity(self) -> None:
         prefix = f"i1716-{uuid4().hex[:8]}-1"
         parent = fixture_member("showrunner", name=f"{prefix}-showrunner")
@@ -208,6 +258,14 @@ class QualifiedRecoveryTests(StaffTestCase):
             send_signal.assert_not_called()
             guard(process)
             send_signal.assert_called_once_with(process)
+            send_signal.reset_mock()
+            with patch.object(codex_hard_stop, "leader_session",
+                              return_value=codex_hard_stop.CodexSessionUnreadable.CURRENT):
+                unknown = codex_hard_stop._owner_stop_signal(  # pyright: ignore[reportPrivateUsage]
+                    self.root / ".codex1", "codex", (process,), send_signal)
+                with self.assertRaisesRegex(PermissionError, "native identity is unreadable"):
+                    unknown(process)
+            send_signal.assert_not_called()
 
     def test_mac_recovery_timeout_publishes_the_failure_for_the_next_pass(self) -> None:
         result_path = self.root / "mac-result.json"

@@ -11,11 +11,13 @@ import time
 import unittest
 from collections.abc import Callable, Generator, Sequence
 from contextlib import contextmanager, nullcontext, redirect_stdout
+from dataclasses import replace
 from pathlib import Path
 from threading import Barrier, Event, Lock
 from typing import cast, override
 from unittest import mock
 
+from scripts.accounts import accounts
 from scripts.agents import detached_runs, remote, restart, shutdown_record
 from scripts.direct import progress_history
 from scripts.herdr import herdr, herdr_types, pane_launch, turn_end, worker_panes
@@ -271,6 +273,17 @@ class WorkerCapacityTests(StaffTestCase):
                 self.assertEqual(self.sent, [(str(self.parent.id), worker_capacity.SENDER, "\n".join([
                     HEADING, "Stopped: implementer.",
                     "Passes ended as canceled: implementer. Continue that work yourself from the worktree."]))])
+
+    def test_no_worker_mode_stops_a_continuing_worker_and_cancels_its_pass(self) -> None:
+        member = replace(self.codex, name="i1716-fixture-worker")
+        opened = self.open_worker(member)
+        stopped = worker_panes.StoppedWorker(member, "p1", "t1")
+        with (mock.patch.object(worker_panes, "worker_lock", return_value=nullcontext(self.lock)),
+              mock.patch.object(accounts, "move_profile_account") as move):
+            self.assertEqual(self.stop([opened], opened, stopped), 0)
+        move.assert_not_called()
+        self.assertEqual([call.args[0] for call in self.stop_row.call_args_list], [member])
+        self.cancel.assert_called_once_with(self.run_dir, member.id)
 
     def test_a_stop_that_passes_its_deadline_gets_a_second_attempt(self) -> None:
         opened = self.open_worker()

@@ -87,6 +87,82 @@ local_codex_processes = cast(Callable[[], dict[str | int, accounts.CodexRoleProc
     getattr(accounts, "_local_codex_processes"))
 
 
+def _older_decode_model_count(value: object, total: int) -> list[accounts.SessionModelCountDocument]:
+    """Keep optional model evidence only if it fits the verified role total."""
+    if not isinstance(value, list):
+        return []
+    models: list[accounts.SessionModelCountDocument] = []
+    for item in cast(list[object], value):
+        fields = accounts._model_fields(item)  # pyright: ignore[reportPrivateUsage]
+        model, effort, count = fields.get("model"), fields.get("effort"), fields.get("count")
+        if (not isinstance(model, str) or not accounts._full_session_model(model)  # pyright: ignore[reportPrivateUsage]
+                or not isinstance(effort, str) or effort not in accounts.MODEL_EFFORTS
+                or not isinstance(count, int) or isinstance(count, bool) or not 0 < count <= total):
+            return []
+        entry = accounts.SessionModelCountDocument(model=model, effort=effort, count=count)
+        if fields.get("launch_only") is True:
+            entry["launch_only"] = True
+        if names := accounts._decode_model_names(fields.get("names"), count):  # pyright: ignore[reportPrivateUsage]
+            entry["names"] = names
+        models.append(entry)
+        total -= count
+    return models
+
+
+def _older_decode_session_counts(text: str, machine: str) -> accounts.MachineSessionCounts:
+    """Decode with the implementation from 736d4d0ac3."""
+    value = cast(object, json.loads(text))
+    if not isinstance(value, dict):
+        raise ValueError("invalid session counts")
+    fields = cast(dict[str, object], value)
+    stamp, raw_accounts = fields.get("at"), fields.get("accounts")
+    if fields.get("machine") != machine or not isinstance(stamp, str) or accounts._stored_time(stamp) is None or not isinstance(raw_accounts, dict):  # pyright: ignore[reportPrivateUsage]
+        raise ValueError("invalid session counts")
+    claude_registry_unreadable = fields.get("claude_registry_unreadable") is True
+    checked: dict[str, dict[str, accounts.RoleSessionCountsDocument]] = {}
+    for label, roles in cast(dict[str, object], raw_accounts).items():
+        if not re.fullmatch(r"(?:claude|codex)[1-9][0-9]*", label) or not isinstance(roles, dict):
+            raise ValueError("invalid account counts")
+        if claude_registry_unreadable and label.startswith("claude"):
+            continue
+        checked[label] = {}
+        for role, raw in cast(dict[str, object], roles).items():
+            if role not in (*accounts.MODEL_ROLES, "spare") or not isinstance(raw, dict):
+                raise ValueError("invalid role counts")
+            count = cast(dict[str, object], raw)
+            starting = count.get("starting", 0)
+            busy, idle, paused, exited, total = (count.get(key) for key in ("busy", "idle", "paused", "exited", "total"))
+            if any(type(value) is not int for value in (busy, starting, idle, paused, exited, total)):
+                raise ValueError("invalid activity counts")
+            starting = cast(int, starting)
+            busy, idle, paused, exited, total = (cast(int, value) for value in (busy, idle, paused, exited, total))
+            if min(busy, starting, idle - starting, paused, exited, total) < 0 or busy + idle + paused + exited != total:
+                raise ValueError("invalid count total")
+            checked[label][role] = accounts.RoleSessionCountsDocument(busy=busy + starting, idle=idle - starting, paused=paused, exited=exited, total=total)
+    document = accounts.MachineSessionCounts(machine=machine, at=stamp, accounts=checked)
+    if claude_registry_unreadable:
+        document["claude_registry_unreadable"] = True
+    payload = accounts._model_fields(fields.get("models"))  # pyright: ignore[reportPrivateUsage]
+    names_payload = accounts._model_fields(fields.get("unknown_model_names"))  # pyright: ignore[reportPrivateUsage]
+    models: dict[str, dict[str, list[accounts.SessionModelCountDocument]]] = {}
+    unknown_names: dict[str, dict[str, list[str]]] = {}
+    for label, roles in checked.items():
+        model_roles = accounts._model_fields(payload.get(label))  # pyright: ignore[reportPrivateUsage]
+        name_roles = accounts._model_fields(names_payload.get(label))  # pyright: ignore[reportPrivateUsage]
+        for role, count in roles.items():
+            entries = _older_decode_model_count(model_roles.get(role), count["total"])
+            if entries:
+                models.setdefault(label, {})[role] = entries
+            remainder = count["total"] - sum(entry["count"] for entry in entries)
+            if names := accounts._decode_model_names(name_roles.get(role), remainder):  # pyright: ignore[reportPrivateUsage]
+                unknown_names.setdefault(label, {})[role] = names
+    if models:
+        document["models"] = models
+    if unknown_names:
+        document["unknown_model_names"] = unknown_names
+    return document
+
+
 class PaneMoveFixture(Protocol):
     session: str
     locations: dict[str, dict[str, object]]
@@ -2485,6 +2561,29 @@ class AccountsTests(unittest.TestCase):
         with patch.object(subprocess, "Popen", side_effect=OSError("cannot detach")):
             self.assertFalse(start_session_counts_fetch())
 
+    def test_legacy_publication_keeps_the_selected_account_for_an_inactive_claude_producer(self) -> None:
+        identity = staff.StaffId("56c41448-ddcd-4d75-b53e-bf93687b217a")
+        producer = staff.StaffRow(identity, "producer", "fixture-inactive-producer", staff.STAFF_ROOT,
+                                  current_session=identity, home=staff.SessionHome(self.home / ".claude1"),
+                                  exited=staff.Exited(datetime.now(timezone.utc).isoformat(), "fixture", "fixture stop"))
+        read_counts = cast(Callable[..., accounts.LocalRoleSessions], getattr(accounts, "_local_session_counts"))
+        with (patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot((producer,))),
+              patch.object(sessions, "running_sessions", return_value=[]),
+              patch.object(accounts, "group_accounts", return_value=accounts.GroupAccounts(producers="claude2")),
+              patch.object(accounts, "producer_settings",
+                           return_value=models_registry.LaunchSettings("claude", "opus", "high", "")),
+              patch.object(accounts, "_local_codex_processes", return_value={})):
+            code, output, errors = self.run_cli("session-counts-read")
+            observed = read_counts(include_models=True)
+        self.assertEqual((code, errors), (0, ""))
+        document = cast(accounts.MachineSessionCounts, json.loads(output))
+        expected = accounts.MachineSessionCounts(machine=document["machine"], at=document["at"],
+            accounts={"claude2": {"producers": accounts.RoleSessionCountsDocument(
+                busy=0, idle=0, paused=0, exited=1, total=1)}},
+            unknown_model_names={"claude2": {"producers": [producer.name]}})
+        self.assertEqual(output, json.dumps(expected) + "\n")
+        self.assertEqual(observed.counts[self.home / ".claude1", "producers"], {producer.current_session: "exited"})
+
     def test_session_counts_during_both_decoder_upgrade_orders(self) -> None:
         hosts = ("natedev", "mac")
         home = self.home / ".claude1"
@@ -2507,7 +2606,11 @@ class AccountsTests(unittest.TestCase):
                           patch.object(accounts, "_session_counts_cache", return_value=caches[host]),
                           patch.object(models_registry, "deployed_reader_revision", return_value=revisions[host])):
                         if arguments == ("session-counts-fetch",):
-                            return fetch_session_counts(), "", ""
+                            decoder = decode_session_counts if host in upgraded else _older_decode_session_counts
+                            with patch.object(accounts, "_decode_session_counts", side_effect=decoder) as decoded:
+                                code = fetch_session_counts()
+                            decoded.assert_called_once()
+                            return code, "", ""
                         if arguments == ("session-counts-read",):
                             sequence += 1
                         workers: dict[str, session_state.SessionState] = {
@@ -2532,11 +2635,10 @@ class AccountsTests(unittest.TestCase):
                     self.assertEqual(host_call(host, "session-counts-fetch")[0], 0)
                     current = caches[host].read_text()
                     self.assertNotEqual(current.encode(), before)
-                    payload = decode_session_counts(current, second if host == first else first)
+                    decoder = decode_session_counts if host in upgraded else _older_decode_session_counts
+                    payload = decoder(current, second if host == first else first)
                     self.assertEqual(tuple(payload["accounts"]["claude1"]), ("workers", "spare", *expected))
                     self.assertEqual(payload["accounts"]["claude1"]["workers"]["total"], sequence)
-                    if host not in upgraded:
-                        self.assertFalse(set(payload["accounts"]["claude1"]) & set(model_roles))
                     self.assertEqual(bool(payload.get("models")), "designer" in expected)
                     self.assertEqual(bool(payload.get("unknown_model_names")), "reviewer" in expected)
 
@@ -2563,11 +2665,21 @@ class AccountsTests(unittest.TestCase):
 
                     for host in hosts:
                         before = caches[host].read_text()
-                        invalid = cast(accounts.MachineSessionCounts, json.loads(before))
-                        invalid["accounts"]["claude1"]["designer"]["total"] += 1
-                        with patch.object(role_map, "ssh_role_map", return_value=json.dumps(invalid)):
-                            self.assertEqual(host_call(host, "session-counts-fetch")[0], 1)
-                        self.assertEqual(caches[host].read_text(), before)
+                        for defect in ("wrong total", "orphan model", "orphan name", "wrong model family"):
+                            with self.subTest(host=host, defect=defect):
+                                invalid = cast(accounts.MachineSessionCounts, json.loads(before))
+                                if defect == "wrong total":
+                                    invalid["accounts"]["claude1"]["designer"]["total"] += 1
+                                elif defect == "orphan model":
+                                    del invalid["accounts"]["claude1"]["designer"]
+                                elif defect == "orphan name":
+                                    del invalid["accounts"]["claude1"]["reviewer"]
+                                else:
+                                    self.assertIn("models", invalid)
+                                    invalid.get("models", {})["claude1"]["designer"][0]["model"] = "gpt-fixture"
+                                with patch.object(role_map, "ssh_role_map", return_value=json.dumps(invalid)):
+                                    self.assertEqual(host_call(host, "session-counts-fetch")[0], 1)
+                                self.assertEqual(caches[host].read_text(), before)
 
     def test_counts_read_uses_only_local_registries_and_shared_transport_selects_the_peer(self) -> None:
         from scripts.message import sessions

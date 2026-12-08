@@ -5,6 +5,7 @@ from __future__ import annotations
 import fcntl
 import json
 import os
+import signal
 import socket
 import subprocess
 import shutil
@@ -19,8 +20,10 @@ from datetime import datetime, timedelta
 from io import StringIO
 from pathlib import Path
 from typing import Literal, cast
+from uuid import uuid4
 from unittest import mock
 
+from scripts.agents import remote, stop_results
 from scripts.lib import conf
 from scripts.lib.test_models_registry import write_registry
 from scripts.whoami import quota_alert_test_support as support
@@ -108,6 +111,39 @@ class WeeklyZeroHardStopTests(support.CodexZeroEpisodeFixture):
         self.assertEqual(len(summary), 1)
         self.assertRegex(summary[0], r"^quota-alert: codex1: 2 unverified processes \(first pid 3400[12]\); skipped\.$")
         self.assertNotIn("sent SIGKILL", output.getvalue())
+
+    def test_raw_stop_attempts_recovery_on_an_exhausted_unselected_account(self) -> None:
+        _ = self.note(2, "off")
+        source = self.root / ".codex"
+        destination = self.root / ".codex3"
+        (source / "sessions").mkdir(exist_ok=True)
+        prefix = f"i1716-{uuid4().hex[:8]}-1"
+        parent = fixture_member("showrunner", name=f"{prefix}-showrunner")
+        director = fixture_member("unit", name=f"{prefix}-director", parent=parent.id)
+        director = staff.publish_owner(director, director.current_session, "codex", "natedev", started_at=self.now)
+        chosen = accounts.PickedAccount("codex3", destination, 50, accounts.NoResetKnown())
+        stopped = stop_results.ResumePending(director.current_session, "codex3", "fixture resume pending")
+
+        def move(member: staff.StaffRow, _record: staff.StaffSnapshot, target: str,
+                 _operation: str, source_label: str) -> stop_results.ResumePending:
+            self.assertEqual((member.id, source_label, target), (director.id, "codex2", "codex3"))
+            self.assert_quota_state_unlocked()
+            return stopped
+
+        with (isolated_hard_stop() as proc,
+              mock.patch.object(socket, "gethostname", return_value=role_map.ROLE_MAP_HOST),
+              mock.patch.object(remote, "local_machine", return_value="natedev"),
+              mock.patch.object(codex_hard_stop, "pin_process", return_value=nullcontext(7)),
+              mock.patch.object(signal, "pidfd_send_signal", create=True) as kill,
+              mock.patch.object(accounts, "account_quota_available", return_value=False),
+              mock.patch.object(accounts, "quota_recovery_target", return_value=chosen) as pick,
+              mock.patch.object(accounts, "move_profile_account", side_effect=move) as recover):
+            _ = write_process(proc, 34002, 1, b"/opt/codex", b"CODEX_HOME=" + os.fsencode(source))
+            self.write_rollout_descriptor(proc, 34002, source, director.current_session)
+            _ = self.alert(left=50, spare_accounts=((3, 50, "0"),))
+        pick.assert_called_once()
+        recover.assert_called_once()
+        kill.assert_not_called()
 
     def test_weekly_zero_stops_the_same_login_on_the_mac(self) -> None:
         _ = self.note(1, "off")

@@ -336,8 +336,12 @@ def _restart(label: str, identity: str, source: str, generation: int = 0) -> str
                                      intent=moves.ExplicitMoveTarget.GROUP_ACCOUNT, operation=claim.request.operation)
                 if isinstance(moved, stop_results.ClaudeUp):
                     return ""
-                if isinstance(moved, (stop_results.ResumeFailed, stop_results.ResumePending, stop_results.StopFailed)):
+                if isinstance(moved, stop_results.MoveHandedOff):
+                    return MOVE_PENDING
+                if isinstance(moved, (stop_results.ResumePending, moves.MoveWaitingForRow)):
                     return f"{MOVE_PENDING}: {moved.reason}"
+                if isinstance(moved, (stop_results.ResumeFailed, stop_results.StopFailed)):
+                    return moved.reason
                 return MOVE_PENDING
             if isinstance(ownership, staff.StaffOwner) and isinstance(member.home, staff.SessionHome):
                 from scripts.accounts import accounts
@@ -355,7 +359,10 @@ def _restart(label: str, identity: str, source: str, generation: int = 0) -> str
                     if not preview["eligible"]:
                         return f"{MOVE_PENDING}: {preview['reason']}"
                     submission = accounts.apply_move(preview["preview_id"], request_id, scope=scope, target=target)
-                    return f"{MOVE_PENDING}: {submission.report['reason']}" if submission.exit_code else ""
+                    reason = submission.report["reason"]
+                    if submission.report.get("status") == "pending":
+                        return f"{MOVE_PENDING}: {reason}" if reason else MOVE_PENDING
+                    return reason if submission.exit_code else ""
             resume = cast(ResumeUnit, native.resume)
             result = resume(identity, why=RECOVERY_REASON, to=None if codex or test_role and generation else label)
         if isinstance(result, stop_results.ClaudeUp):

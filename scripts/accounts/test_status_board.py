@@ -22,7 +22,7 @@ from scripts.agents import pane_record, remote
 from scripts.herdr import herdr, herdr_types, pane_launch, worker_panes
 from scripts.lib import conf, models_registry, process_start
 from scripts.lint.memory_test_support import write_config_fixture
-from scripts.message import process_table, sessions
+from scripts.message import process_table, session_records, sessions
 from scripts.message.codex_test_support import write_codex_account
 from scripts.production import session_staff, staff
 from scripts.whoami import account, agent_accounts
@@ -255,7 +255,7 @@ class StatusBoardTests(unittest.TestCase):
                        replace(codex_roles[1], role=staff.KnownWorkerRole("review")),
                        *(replace(member, ownership=staff.RecordedOwnership(1, "codex", workspace.machine))
                          for member in codex_roles[2:4]), *codex_roles[4:])
-        membership = staff.StaffSnapshot((*claude_roles, *codex_roles, open_worker))
+        members = (*claude_roles, *codex_roles, open_worker)
         claude_models = ("claude-opus-5-5", "claude-opus-5-5", "claude-fable-5-1", "claude-opus-5-5")
         claude_labels = ("Opus 5.5", "Opus 5.5", "Fable 5.1", "Opus 5.5")
         efforts = ("xhigh", "max", "high", "medium")
@@ -281,6 +281,10 @@ class StatusBoardTests(unittest.TestCase):
         live = [sessions.SessionRecord(pid=990001 + index, sessionId=member.current_session, name=member.name,
             messagingSocketPath="", updatedAt=1, tmux="", formerNames=[], cwd=str(workspace.path), status="busy")
             for index, member in enumerate(claude_roles)]
+        def running(*, registry: session_records.RegistryRead) -> list[sessions.SessionRecord]:
+            del registry
+            return list(live)
+
         backends = {member.id: staff.CodexBackend(codex_home) for member in (*codex_roles[1:4], open_worker)}
         read = cast(Callable[..., accounts.LocalRoleSessions], getattr(accounts, "_read_local_role_sessions"))
         codex_threads = {990011 + index: member.current_session
@@ -292,12 +296,18 @@ class StatusBoardTests(unittest.TestCase):
         def codex_account(pid: int) -> account.ProcessCodexHome:
             return account.ProcessCodexHome(second_codex_home if pid == 990016 else codex_home)
 
-        # Keep the other directors and workers visible when one process is unreadable.
-        cases: tuple[tuple[Literal["claude", "codex"], str], ...] = (
-            ("claude", ""), ("codex", ""), ("codex", "arguments"), ("codex", "identity"))
-        for family, unreadable in cases:
-            designer = codex_roles[2] if family == "claude" else claude_roles[3]
-            reviewer = codex_roles[3]
+        cases: tuple[tuple[Literal["claude", "codex"], str, str], ...] = (
+            ("claude", "", "natedev"), ("codex", "", "mac"),
+            ("codex", "arguments", "mac"), ("codex", "identity", "mac"))
+        for family, unreadable, host in cases:
+            membership = staff.StaffSnapshot(tuple(
+                replace(member,
+                    ownership=replace(member.ownership, host=host)
+                    if isinstance(member.ownership, staff.RecordedOwnership) else member.ownership,
+                    worktree=replace(member.worktree, machine=host)
+                    if isinstance(member.worktree, staff.PresentWorktree) else member.worktree)
+                for member in members))
+            designer, reviewer = (codex_roles[2], claude_roles[3]) if host == "natedev" else (claude_roles[3], codex_roles[3])
             jobs = {designer.current_session: ActiveJob(Binding("designer")),
                     reviewer.current_session: ActiveJob(Binding("reviewer"))}
 
@@ -318,7 +328,7 @@ class StatusBoardTests(unittest.TestCase):
                   patch.multiple(staff, local_snapshot=lambda: membership, resolve_document_job=resolve_job,
                                  ActiveDocumentJob=ActiveJob, create=True),
                   patch.object(staff.StaffSnapshot, "backends", new_callable=PropertyMock, return_value=backends),
-                  patch.object(sessions, "running_sessions", return_value=live),
+                  patch.object(sessions, "running_sessions", side_effect=running),
                   patch.object(sessions, "sessions_dir", return_value=root / "registry"),
                   patch.object(pane_launch, "record_directory", return_value=root / "launches"),
                   patch.object(session_staff, "pane_parents", return_value=(unit,)),
@@ -327,7 +337,7 @@ class StatusBoardTests(unittest.TestCase):
                   patch.object(session_state, "running_detached_work", return_value=session_state.NO_DETACHED_WORK),
                   patch.object(accounts, "producer_settings",
                                return_value=models_registry.LaunchSettings(family, "different-launch-model", "low", "")),
-                  patch.object(accounts, "_session_counts_machine", return_value=workspace.machine),
+                  patch.object(accounts, "_session_counts_machine", return_value=host),
                   patch.object(accounts, "_session_config_dir", return_value=account.ConfiguredClaudeFolder(claude_home)),
                   patch.object(herdr.Herdr, "agents", return_value=[]),
                   patch.object(process_table, "snapshot", return_value=commands),
@@ -338,7 +348,22 @@ class StatusBoardTests(unittest.TestCase):
                                return_value=herdr.CodexLaunchIdentityUnknown("fixture native identity is unavailable")),
                   patch.object(account, "process_codex_home", side_effect=codex_account),
                   shown_footers(footers)):
-                observed = read(accounts.GroupAccounts(units="claude1", showrunners="claude1"), include_models=True)
+                groups = accounts.GroupAccounts(units="claude1", showrunners="claude1")
+                observed = read(groups, include_models=True)
+                after = observed
+                if not unreadable:
+                    self.assertEqual(read(groups, include_models=True).counts, observed.counts)
+                    designer_process = next((pid for pid, identity in codex_threads.items()
+                                             if identity == designer.current_session), None)
+                    finished = commands.pop(designer_process) if designer_process is not None else None
+                    previous_live = live[:]
+                    live[:] = [entry for entry in live if entry["sessionId"] != designer.current_session]
+                    del jobs[designer.current_session]
+                    after = read(groups, include_models=True)
+                    if designer_process is not None and finished is not None:
+                        commands[designer_process] = finished
+                    live[:] = previous_live
+
             expected = {
                 (home, member.current_session): accounts.ObservedSessionModel(model, effort)
                 for home, members, models, model_efforts in (
@@ -366,8 +391,33 @@ class StatusBoardTests(unittest.TestCase):
             self.assertEqual(set(observed.counts[codex_home, "producers"]), {codex_roles[0].current_session})
             designer_home = codex_home if family == "claude" else claude_home
             self.assertEqual(set(observed.counts[designer_home, "designer"]), {designer.current_session})
-            self.assertEqual(set(observed.counts[codex_home, "reviewer"]), {reviewer.current_session})
+            reviewer_home = claude_home if host == "natedev" else codex_home
+            self.assertEqual(set(observed.counts[reviewer_home, "reviewer"]), {reviewer.current_session})
             self.assertIn(codex_roles[1].current_session, observed.counts[codex_home, "workers"])
+            if unreadable:
+                continue
+            self.assertEqual(after.counts, {key: value for key, value in observed.counts.items()
+                                            if key != (designer_home, "designer")})
+            self.assertEqual(after.models, {key: model for key, model in observed.models.items()
+                                             if key != (designer_home, designer.current_session)})
+            self.assertEqual(after.model_session_names, {key: name for key, name in observed.model_session_names.items()
+                                                         if key != (designer_home, designer.current_session)})
+
+            initial_rows = (replace(row("claude1", (), (), None, None, None), folder=str(claude_home)),
+                            replace(row("codex1", (), (), None, None, None), folder=str(codex_home), tool="codex"),
+                            replace(row("codex2", (), (), None, None, None), folder=str(second_codex_home), tool="codex"))
+            project = cast(Callable[..., tuple[tuple[accounts.StatusRow, ...], tuple[str, ...]]],
+                           getattr(accounts, "_count_role_sessions"))
+            before_rows, _ = project(initial_rows, observed)
+            after_rows, _ = project(initial_rows, after)
+            before = accounts.StatusReading(before_rows, (), (), ZONE, NOW)
+            completed = accounts.StatusReading(after_rows, (), (), ZONE, NOW)
+            self.assertEqual(int(text(accounts.status_board(before)["rows"][-1]["cells"]["total"])),
+                             int(text(accounts.status_board(completed)["rows"][-1]["cells"]["total"])) + 1)
+            before_models = accounts.models_board(before, {})
+            after_models = accounts.models_board(completed, {})
+            self.assertEqual(int(text(before_models.rows[-1]["cells"]["total"])),
+                             int(text(after_models.rows[-1]["cells"]["total"])) + 1)
 
     def test_an_effort_change_with_no_new_turn_shows_the_new_effort(self) -> None:
         footers = {"fixture": (False, ("  fixture | Opus 5.5 high | 1,000 | weekly 80% left",))}
