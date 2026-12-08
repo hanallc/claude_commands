@@ -16,6 +16,8 @@ from typing import cast, final, override
 from unittest import mock
 from zoneinfo import ZoneInfo
 
+from scripts.console_text.test_support import accepting_console_text
+from scripts.notify import review
 from scripts.nightly_review import candidates
 from scripts.nightly_review.candidates import Candidate, TimeGain, TokenGain, Unmeasured
 from scripts.production import staff, the_list
@@ -72,6 +74,7 @@ class CandidatesTests(unittest.TestCase):
 
     @override
     def setUp(self) -> None:
+        self.enterContext(accepting_console_text())
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.root = Path(folder.name)
@@ -115,6 +118,23 @@ class CandidatesTests(unittest.TestCase):
         self.assertEqual(code, 0, errors)
         self.assertIn("Check the display sooner", ledger.read_text())
         self.assertIn("Keep the display visible", ledger.read_text())
+
+    def test_record_saves_an_edited_candidate_after_one_model_refusal(self) -> None:
+        report = self.root / "2026-10-12" / "report.md"
+        report.parent.mkdir()
+        ledger = self.root / "ledger.md"
+        _ = report.write_text("# Check sooner\n**Target:** Display\n")
+        with mock.patch.object(review, "review_question",
+                               return_value=review.QuestionReviewFailed("", ("Name the check.",))) as reader:
+            code, _, errors = self.run_main(["record", str(report)])
+            self.assertEqual(code, 1)
+            self.assertIn("Name the check.", errors)
+            self.assertFalse(ledger.exists())
+            _ = report.write_text("# Check the display sooner\n**Target:** Display\n")
+            code, _, errors = self.run_main(["record", str(report)])
+            self.assertEqual(code, 0, errors)
+            reader.assert_called_once()
+        self.assertIn("Check the display sooner", ledger.read_text())
 
     def test_record_repairs_an_interrupted_last_heading_before_queueing_it(self) -> None:
         report = self.root / "2026-10-12/report.md"

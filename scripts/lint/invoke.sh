@@ -651,9 +651,16 @@ sweep_after_step() {
         # An assignment, not unset: unset can uncover an exported value below a call prefix.
         LINT_CONFIG_FORCE=0
         if [[ "${RUN_LOG_STDERR:-}" == 76 ]]; then exec 76>&-; fi
-        local pin=""
+        local pin="" pin_identity=""
+        local -a cleanup_python=()
         if [[ -n "${VERIFY_SCRIPT_PIN:-}" && "$BUILD_HELPER_ROOT" == "$VERIFY_SCRIPT_PIN/scripts" ]]; then
             pin="$VERIFY_SCRIPT_PIN"
+            cleanup_python=("$BASH" "$pin/scripts/lib/py")
+            pin_identity="${VERIFY_SCRIPT_PIN_IDENTITY:-}"
+            if [[ -z "$pin_identity" ]]; then
+                pin_identity="$("${cleanup_python[@]}" -c \
+                    'import os, sys; info = os.lstat(sys.argv[1]); print(f"{info.st_dev}:{info.st_ino}")' "$pin")" || exit 2
+            fi
             exec 75<"$pin/.sweep-lock" || exit 2
             flock -s 75 || exit 2
         fi
@@ -678,7 +685,8 @@ sweep_after_step() {
                     exec 75<&-
                     # Verify leaves this marker when the sweep holds the copy.
                     if [[ -f "$pin/.removing" ]]; then
-                        flock -x -F "$pin/.sweep-lock" rm -rf -- "$pin" || true
+                        "${cleanup_python[@]}" "$pin/scripts/lib/build_folders.py" \
+                            remove-verify-pin "$pin" 0 "$pin_identity" --phase sweep || true
                     fi
                 ' EXIT
                 trap 'stop_pin_sweep INT 130' INT

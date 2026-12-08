@@ -248,14 +248,19 @@ def register(image: Path, title: str, owner: staff.StaffId, subject: str,
         layout = "picture with two halves"
     elif sequence:
         layout = "sequence of images"
-    console_text.require(caption.text, "image caption", caption_layout=layout,
-                         prepare_rewrite=lambda draft: _prepare_caption_rewrite(draft, limit))
+    directory = images_root(review_link.review_root().resolve())
+    files = (image, *(path for path, _ in sequence), *((before,) if before is not None else ()))
+    key = console_text.draft_key("image-caption", str(directory), owner, list_item or "", layout,
+                                 *(str(path.resolve()) for path in files))
     console_text.require(names, "list field")
+    console_text.require(caption.text, "image caption", identity=key, caption_layout=layout,
+                         prepare_rewrite=lambda draft: _prepare_caption_rewrite(draft, limit))
     with record_store.list_destination_lock() if list_item is not None else nullcontext():
         keeper = the_list.image_list_keeper(list_item) if list_item is not None else None
-        return image_store.register_file(image, images_root(review_link.review_root().resolve()),
-                                         caption.title, str(owner), subject, look_for=caption.look_for, before=before,
-                                         list_item=list_item, list_keeper=keeper, sequence=sequence)
+        record = image_store.register_file(image, directory, caption.title, str(owner), subject, look_for=caption.look_for, before=before,
+                                           list_item=list_item, list_keeper=keeper, sequence=sequence)
+    console_text.clear_refusal(key)
+    return record
 
 
 def delete(root: Path, identity: str) -> None:
@@ -894,11 +899,12 @@ def ask_question(root: Path, identity: str, words: str, status: change_page.Deli
 class ImageReplyStore(image_store.ImageQuestionStore):
     @override
     def set_answer(self, item: str, question_id: str, answer: question_record.Answer) -> None:
-        console_text.require(answer.text, "reply", identity=f"image/{item}/{question_id}",
-                             refusal=question_record.AnswerRefused,
-                             prepare_rewrite=lambda draft: replace(
-                                 draft, text=page_question.prepare_answer_text(draft.text)))
+        key = console_text.key_for_identity("reply", f"image/{item}/{question_id}")
+        # List 2495: an answer to a question of nate saves at the first call, in its simple form when it fails.
+        answer = replace(answer, text=console_text.settle(
+            answer.text, "reply", key=key, prepare_rewrite=lambda draft: replace(draft, text=draft.text.strip())).words)
         super().set_answer(item, question_id, answer)
+        console_text.clear_refusal(key)
 
 
 def answer_question(root: Path, identity: str, question_id: str, text: str) -> None:

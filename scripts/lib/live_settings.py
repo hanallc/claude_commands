@@ -14,6 +14,7 @@ import json
 import os
 import platform
 from pathlib import Path, PurePosixPath
+import re
 import shlex
 import sys
 import tempfile
@@ -246,6 +247,7 @@ def stage_credit_use(label: str, enabled: bool, *,
 
 def _record_save(pending: LockedJournal, change: WaitingChange,
                  setting: ExistingSetting | NewModelColor | NamedRow | CliTierSetting) -> StagedSave:
+    """Record and apply a validated row change under the journal lock."""
     stem, key, value = change.stem, change.key, change.value
     order = pending.last_order + 1
     _ = pending.accept(stem, key, AcceptedSave(order, value, action=change.action))
@@ -428,10 +430,42 @@ def _seconds(key: str) -> int:
     return conf.read_or_repository("live_settings").whole(key)
 
 
+def _edit_cli_family(family: str, reason: str, *, apply: bool, sweep: bool) -> bool:
+    path = conf.path("cli")
+    with ExitStack() as stack:
+        pending = None
+        if apply:
+            checkout = main_publish.checkout_of(path)
+            pending = stack.enter_context(locked_journal(journal_path()))
+            pending.restore(checkout, "HEAD")
+        settings = conf.settings(live_text(path) or "")
+        keys = [key for key in settings
+                if key == "family" or (sweep and re.fullmatch(r"[a-z][a-z0-9_]*\.family", key))]
+        if not keys:
+            raise ValueError(f"{path}: family: exact stored key is missing")
+        if pending is None:
+            return False
+        changed = False
+        for key in keys:
+            setting = settings[key]
+            if setting.value == family:
+                continue
+            message = f"tune(cli): {key} {setting.value} -> {family}\n\n{reason}"
+            change = WaitingChange("cli", key, family, message)
+            _ = _record_save(pending, change, ExistingSetting(setting.line, setting.value))
+            changed = True
+        return changed
+
+
 def _cli_edit(command: str, action_word: str, reason: str, *rows: str) -> int:
     action = SaveAction(action_word)
     if len(rows) < 2 or len(rows) % 2:
         raise ValueError("CLI changes need key and value pairs")
+    family_edit = rows[0] in ("family", "family-sweep")
+    changed = False
+    if family_edit:
+        changed = _edit_cli_family(rows[1], reason, apply=command == "cli-save", sweep=rows[0] == "family-sweep")
+        rows = rows[2:]
     changes = [WaitingChange("cli", key, value, "", action=action)
                for key, value in zip(rows[::2], rows[1::2], strict=True)]
     if command == "cli-check":
@@ -440,8 +474,10 @@ def _cli_edit(command: str, action_word: str, reason: str, *rows: str) -> int:
         return 0
     for change in changes:
         value_label = change.value if change.action == SaveAction.SET else "inherit"
-        _ = stage_save(change, describe=lambda old: f"tune(cli): {change.key} {old} -> {value_label}\n\n{reason}")
-    print("main: waiting; the next merge or the notes timer adds this row")
+        saved = stage_save(change, describe=lambda old: f"tune(cli): {change.key} {old} -> {value_label}\n\n{reason}")
+        changed = isinstance(saved, StagedSave) or changed
+    if changed or not family_edit:
+        print("main: waiting; the next merge or the notes timer adds this row")
     return 0
 
 

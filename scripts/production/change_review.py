@@ -4,7 +4,7 @@
 A visible trailer requires three fields and a final image <id>, with optional after <step> before the image.
 An invisible change uses Change-Review: none — <reason>.
 Every supplied review line must parse, whatever the commit subject.
-Only checkpoints that change more than Markdown require a review line.
+Each incoming non-merge commit requires a review line unless every changed file is Markdown or matches a test path.
 See commands/change_review.md for actions, list selection, urgency, verdicts, and scratch folders.
 
 An open Production cell holds its unit's fixed staff id or its showrunner's fixed staff id.
@@ -53,7 +53,7 @@ from importlib import import_module
 from itertools import combinations
 from pathlib import Path
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Literal, NotRequired, Protocol, TypedDict, TypeVar, cast
+from typing import TYPE_CHECKING, Literal, NamedTuple, NotRequired, Protocol, TypedDict, TypeVar, cast
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
@@ -73,18 +73,20 @@ from scripts.production.production_doc import (
     EnrolledPaths, LegacyProduction, ProductionDocument, ProductionPathsError, Refusal, production_field,
     resolve_production_paths,
 )
-from scripts.review_links import image_store, question_path, review_events, review_later
+from scripts.review_links import image_store, question_path, review_events, review_keys, review_later
+from scripts.review_links.review_keys import CHANGE_ROW as _NUMBER
+from scripts.review_links.review_keys import split_row_key as split_row_key
 from scripts.agents import remote
 
 if TYPE_CHECKING:
+    from scripts.notify import review
     from scripts.production import the_list
 
 TRAILER = "Change-Review"
 COVERS = f"{TRAILER}-Covers"
 WORK_ITEM_TRAILER = f"{TRAILER}-Item"
-HELD_NEXT_STEP = (f"commit a checkpoint (a plain commit, not a merge: a merge may carry only `{TRAILER}: none` lines) "
-                  + f"whose {TRAILER} lines describe the change and that names each "
-                  + f"listed commit in a `{COVERS}: <hash>` line, push it, and send its hash")
+HELD_NEXT_STEP = (f"Make a plain commit with {TRAILER} lines that describe the change. "
+                  + f"Add a `{COVERS}: <hash>` line for each listed commit. Push the commit and send its hash")
 LIST_HEADER = "- **Change review:**"
 SECTION = "## To review"
 REVIEWED = "## Reviewed"
@@ -121,7 +123,6 @@ _WORK_ITEM_LINE = re.compile(rf"^{WORK_ITEM_TRAILER}:[ \t]*(.*)$", re.MULTILINE)
 _FAST_TRACK_SUBJECT = re.compile(r"^fast-track\(([^)]+)\): ([^\n]*)")
 _COVERS = re.compile(rf"^{COVERS}:\s*(?P<sha>[0-9a-f]{{7,40}})\s*$", re.MULTILINE)
 _BODY_TRAILER = re.compile(r"(?m)^[\w.-]+[ \t]*:[^\n]*(?:\n[ \t]+[^\n]*)*")
-_NUMBER = re.compile(r"^\| C(\d+) \|", re.MULTILINE)
 _ROW = re.compile(r"^[A-Z]\d+$")
 _LANDS = re.compile(r"^\s*(?:(?:okay|ok)\s+)?(?:c\d+\s+)?(?:works|fine)\b", re.IGNORECASE)
 # A cell boundary is a `|` that _cell did not escape.
@@ -150,7 +151,7 @@ TRY_FOLDER_NOT_CHECKED = "try folder not checked:"
 # A verdict intent stays for a retry while a line starts with one of these.
 RETRY_PREFIXES = (SCRATCH_NOT_REMOVED, TRY_FOLDER_NOT_CHECKED)
 lists_directory = change_routing.lists_directory
-PREFIX = "change-review - "
+PREFIX = review_keys.CHANGE_LIST_PREFIX
 FENCE = "---"
 PRODUCTIONS = "productions"
 JOINED_ROWS = "joined_rows"
@@ -293,9 +294,20 @@ def checkpoint_changes(message: str) -> tuple[str, ...]:
     return tuple(item.change for item in entries(message) if isinstance(item, Visible))
 
 
-def needs_trailer(subject: str, files: tuple[str, ...]) -> bool:
-    """A checkpoint(...) commit needs one unless every file it changes is Markdown."""
-    return subject.startswith("checkpoint(") and not (files and all(name.endswith(".md") for name in files))
+def _test_path(name: str) -> bool:
+    *folders, filename = name.split("/")
+    return ((filename.startswith("test_") and filename.endswith(".py"))
+            or filename.endswith(("_test_support.py", ".fixture"))
+            or any(folder in ("fixtures", "test_fixtures", "testdata") for folder in folders))
+
+
+def needs_trailer(_subject: str, files: tuple[str, ...]) -> bool:
+    """Require a line unless every changed file is Markdown or matches a test path."""
+    return not files or any(not name.endswith(".md") and not _test_path(name) for name in files)
+
+
+def refusal_summary(refused: list[str]) -> str:
+    return f"commits without a {TRAILER} line: " + "; ".join(refused)
 
 
 def _work_item(value: str, field: str) -> WorkListItem:
@@ -575,29 +587,49 @@ def _line_value(doc: Path, *, sources: list[Path] | None = None,
     return None
 
 
+class ResolvedPublicationList(NamedTuple):
+    path: Path
+
+
+class NoPublicationList(NamedTuple):
+    pass
+
+
 def list_path(doc: Path, *,
               record: staff.StaffSnapshot | None = None, sources: list[Path] | None = None) -> Path | None:
-    """Return the root showrunner's list, or the document's path when its owner cannot be resolved.
+    """Read the document and resolve its review list."""
+    try:
+        lines = doc.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeError):
+        if sources is not None:
+            sources.append(doc)
+        raise
+    result = list_path_from_lines(doc, lines, record=record, sources=sources)
+    return result.path if isinstance(result, ResolvedPublicationList) else None
 
-    Return None when the document has no Change review line.
-    Report a different path in that line.
+
+def list_path_from_lines(doc: Path, lines: list[str], *,
+                         record: staff.StaffSnapshot | None = None,
+                         sources: list[Path] | None = None) -> ResolvedPublicationList | NoPublicationList:
+    """Resolve the root showrunner's review list from the document lines.
+
+    Use the path in the Change review field if the lookup fails.
+    Warn if the field and the resolved list name different paths.
     """
-    value = _line_value(doc, sources=sources)
+    value = _line_value(doc, sources=sources, lines=lines)
     if value is None:
-        return None
+        return NoPublicationList()
     named = Path(value).expanduser() if value else None
     try:
         derived = list_file(showrunner_of(doc, record=record), sources=sources)
-    except OSError:
-        if sources is not None:
+    except (OSError, ChangeReviewError) as error:
+        if isinstance(error, OSError) and sources is not None:
             raise
-        return named
-    except ChangeReviewError:
-        return named
+        return ResolvedPublicationList(named) if named is not None else NoPublicationList()
     if named is not None and named.absolute() != derived.absolute():
         print(f"change review: {doc} names {named} in its Change review line; the list is {derived}",
               file=sys.stderr)
-    return derived
+    return ResolvedPublicationList(derived)
 
 
 def next_number(text: str) -> int:
@@ -3869,14 +3901,6 @@ def _backfill_locks(paths: Sequence[Path], review_folder: Path) -> Generator[Non
         yield
 
 
-def split_row_key(key: str) -> tuple[str, str] | None:
-    """Read the owner and row from a change review key."""
-    owner, separator, row = key.rpartition("/")
-    if not separator or not owner or "/" in owner or not _NUMBER.fullmatch(f"| {row} |"):
-        return None
-    return owner, row
-
-
 _held_review_locks: ContextVar[frozenset[Path]] = ContextVar("held_review_locks", default=frozenset())
 
 
@@ -5663,7 +5687,8 @@ def _changes(text: str) -> list[dict[str, str]]:
 
 
 def _files(repo: Path, sha: str) -> tuple[str, ...]:
-    return tuple(_git(repo, "diff-tree", "--no-commit-id", "--name-only", "-r", sha).split())
+    paths = _git(repo, "diff-tree", "--no-commit-id", "--name-only", "--no-renames", "-r", "-z", sha)
+    return tuple(filter(None, paths.split("\0")))
 
 
 class CommandLine(argparse.Namespace):
@@ -5738,12 +5763,17 @@ def _prepare_change_rewrite(draft: ConsoleDraft) -> ConsoleDraft:
         raise ValueError(str(error)) from error
 
 
-def _visible(options: CommandLine, identity: str) -> Visible:
+def _visible(options: CommandLine, key: review.QuestionKey) -> Visible:
     """Read the change, check steps, and result from the command line."""
     item = _visible_fields(options.change, options.check, options.see)
     draft = _visible_draft(item)
-    console_text.require(draft.text, "change", identity=identity, title=draft.title,
-                         refusal=ChangeReviewError, prepare_rewrite=_prepare_change_rewrite)
+    try:
+        console_text.require(draft.text, "change", identity=key, title=draft.title,
+                             refusal=ChangeReviewError, prepare_rewrite=_prepare_change_rewrite)
+    except ChangeReviewError as error:
+        if not options.request_id:
+            raise
+        raise ChangeReviewError(f"{error}\nRepeat the add with --request-id {options.request_id}.") from error
     return item
 
 
@@ -5959,8 +5989,9 @@ def _batch_item(value: object, index: int, day: date, review_root: Path,
     if operation == "edit":
         options.change, options.check, options.see = text("change"), text("check"), text("see")
         options.image, options.output = text("image"), text("output")
+        key = console_text.key_for_identity("change", f"{path}/{target.row}")
         item = (KeepRowText() if (options.image or options.output) and not any((options.change, options.check, options.see))
-                else _visible(options, f"{path}/{target.row}"))
+                else _visible(options, key))
         existing = next((row for row in review_rows(path) if row["#"] == target.row), None)
         if existing is None:
             raise RowNotListed(f"{target.row} is not on the list to review")
@@ -5979,6 +6010,8 @@ def _batch_item(value: object, index: int, day: date, review_root: Path,
             cells = dict(zip(columns, _cells(written)))
 
             def after() -> list[str]:
+                if isinstance(item, Visible):
+                    console_text.clear_refusal(key)
                 change.after()
                 final_columns, _, _ = _table(path, lines, SECTION)
                 return [_row(path, final_columns, {**dict.fromkeys(final_columns, ""), **cells})]
@@ -6157,7 +6190,9 @@ def _run(options: CommandLine) -> int:
             if merged:
                 _require_main(repo, merged)
             path = _list(options)
-            item, rank = _visible(options, f'{path.resolve()}/add'), _rank_option(options, path)
+            refusal_scope = options.request_id or f"caller:{staff.caller_identity()}"
+            key = replace(console_text.key_for_identity("change", f"{path.resolve()}/add"), refusal_scope=refusal_scope)
+            item, rank = _visible(options, key), _rank_option(options, path)
             record = staff.snapshot()
             production = production_doc(options.production, record=record)
             requested_item = _work_item(options.item.strip(), "--item") if options.item else NoWorkListItem.UNNAMED
@@ -6176,6 +6211,7 @@ def _run(options: CommandLine) -> int:
                                producers=[producer_at(repo, record)], record=record, repo=repo, added_at=stamp,
                                bind_items=True, request_id=request_id, automatic_image=automatic_image,
                                requested_item=requested_item)
+            console_text.clear_refusal(key)
             row = row_id(rows[0])
             print(row)
             for line in hold_for_row(path, row, options.hold or []):
@@ -6214,10 +6250,14 @@ def _run(options: CommandLine) -> int:
                 print(line)
         case "edit":
             target = _row_option(options)
+            key = console_text.key_for_identity("change", f"{target.path.resolve()}/{target.row}")
             edited_item = (KeepRowText() if (options.image or options.output) and not any((options.change, options.check, options.see))
-                           else _visible(options, f"{target.path.resolve()}/{target.row}"))
+                           else _visible(options, key))
             image = _register_image(options.image, options.output) if options.image or options.output else ""
-            print(edit_row(target.path, target.row, edited_item, today(), production_doc(options.production), image=image))
+            saved = edit_row(target.path, target.row, edited_item, today(), production_doc(options.production), image=image)
+            if isinstance(edited_item, Visible):
+                console_text.clear_refusal(key)
+            print(saved)
         case "show":
             if options.row:
                 target = _row_option(options)

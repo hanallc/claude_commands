@@ -330,8 +330,8 @@ def _exec_in_environment(arguments: list[str]) -> int:
         print("nix_env: exec requires an absolute program path", file=sys.stderr)
         return 2
     pin = verify_script_pin.from_code_root(Path(__file__).resolve().parents[2])
-    verify_reexec = isinstance(pin, verify_script_pin.VerifyScriptPin) and program == pin.folder / verify_script_pin.VERIFY_ENTRY
-    previous_handlers = {number: signal.getsignal(number) for number in CANCELLATION_SIGNALS} if verify_reexec else {}
+    reexec_pin = pin if isinstance(pin, verify_script_pin.VerifyScriptPin) and program == pin.folder / verify_script_pin.VERIFY_ENTRY else None
+    previous_handlers = {number: signal.getsignal(number) for number in CANCELLATION_SIGNALS} if reexec_pin else {}
 
     def end_setup(number: int, _frame: object) -> None:
         raise SystemExit(128 + number)
@@ -343,8 +343,8 @@ def _exec_in_environment(arguments: list[str]) -> int:
         if isinstance(environment, Refused):
             print(environment.reason, file=sys.stderr)
             return 1
-        if verify_reexec:
-            environment.update({key: os.environ[key] for key in verify_script_pin.PIN_ENV})
+        if reexec_pin is not None:
+            environment.update(reexec_pin.environment())
         environment = agent_environment(environment)
         if is_codex_process(arguments):
             return _accounts_gate().exec_prepared_agent("codex", arguments[0], arguments[1:], environment)

@@ -443,12 +443,11 @@ def make_plan(state: State, notes: Sequence[AgentNote], registry: str, now: date
 
 
 def registry_tier() -> str:
-    """The worker rows' stored tier: what the bulk of codex launches carry."""
+    """Read the worker tier from models.conf."""
     try:
-        rows = models_registry.parse_registry(models_registry.registry_text())
+        return models_registry.worker_registry_tier(models_registry.registry_text())
     except OSError:
         return ""
-    return rows.get("direct.options", {}).get("codex_service_tier", "")
 
 
 def config_tier() -> str:

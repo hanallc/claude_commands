@@ -13,8 +13,9 @@ from scripts.lib.build_steps import (
 )
 from scripts.mac_test.claim_state import WHOLE_MAC
 
-PARENT_RESERVATION = "the gate uses its parent reservation"
+PARENT_RESERVATION = "runs on the machine of its main run"
 TARGET_NOT_CONFIGURED = "the target is not configured"
+AWS_FIRST_REASON = "AWS is on; natedev and Mac Linux take Claude gates only while AWS is off"
 
 
 SSH_CONNECT_TIMEOUT_SECONDS = 8
@@ -94,8 +95,13 @@ def is_claude_gate_source(repo_root: Path) -> bool:
         return False
 
 
-def eligible_gate_targets(repo_root: Path, command: tuple[str, ...]) -> placement.GateTargets | NoEnabledTarget:
-    """Select the enabled targets that can run a Claude gate."""
+def eligible_gate_targets(repo_root: Path, command: tuple[str, ...], *,
+                          aws_first: bool = True) -> placement.GateTargets | NoEnabledTarget:
+    """Select the enabled targets that can run a Claude gate.
+
+    With aws_first, a gate goes to AWS while AWS is on, and to natedev or Mac Linux only while AWS is off (List 2521).
+    A gate that cannot take AWS passes aws_first=False and keeps the local targets.
+    """
     if (flag := natedev_only_flag(command)) is not None:
         return placement.GateTargets((), tuple((machine, home_only_reason(flag))
             for machine in placement.GATE_MACHINES if machine != "natedev"))
@@ -147,5 +153,9 @@ def eligible_gate_targets(repo_root: Path, command: tuple[str, ...]) -> placemen
             reasons[kind] = candidate.eligibility.reason
     if not names:
         return NoEnabledTarget(". ".join(configuration_errors)) if configuration_errors else NoEnabledTarget()
+    if aws_first and "aws" in eligible:
+        names = [name for name in names if gate_target_kind(name) is None]
+        reasons.update((kind, AWS_FIRST_REASON) for kind in eligible - {"aws"})
+        eligible = {"aws"}
     return placement.GateTargets(tuple(names), tuple((machine, reason)
         for machine, reason in reasons.items() if machine not in eligible))

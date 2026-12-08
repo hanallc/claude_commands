@@ -16,9 +16,9 @@ from scripts.lib.file_lock import exclusive
 from scripts.lib.git_exclude import ExcludeRefused, require_untracked_ignored
 from scripts.production import session_staff, staff
 from scripts.production.production_doc import (
-    LegacyProduction, Production, ProductionDocument, Refusal, read_guard_ready, read_new_production,
+    LegacyProduction, Production, ProductionDocument, Refusal, read_new_production,
 )
-from scripts.production.production_names import GUARD_READY_FILE, MERGE_CHECKOUT_FIELD
+from scripts.production.production_names import MERGE_CHECKOUT_FIELD
 from scripts.production.record_store import state_root
 
 
@@ -148,14 +148,7 @@ def _parse_renames(raw: object, source: Path) -> tuple[DocumentRename, ...]:
     return tuple(renames)
 
 
-def require_guard_ready() -> None:
-    """Require the installed guard proof before a production starts."""
-    if read_guard_ready() is None:
-        raise Refusal(f"new production creation requires a valid {GUARD_READY_FILE}")
-
-
 def require_new_document(document: ProductionDocument) -> None:
-    require_guard_ready()
     if isinstance(document.enrolled_main, LegacyProduction):
         raise Refusal(f"{document.doc}: new productions require {MERGE_CHECKOUT_FIELD}")
     main = session_staff.production_session_directory(document.doc)

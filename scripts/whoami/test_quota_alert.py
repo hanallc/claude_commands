@@ -5,6 +5,7 @@ from __future__ import annotations
 import fcntl
 import json
 import os
+import signal
 import socket
 import subprocess
 import shutil
@@ -12,16 +13,18 @@ import tempfile
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager, nullcontext, redirect_stdout
+from contextlib import AbstractContextManager, contextmanager, nullcontext, redirect_stdout
 from collections.abc import Generator
 from threading import Event
 from datetime import datetime, timedelta
 from io import StringIO
 from pathlib import Path
 from typing import Literal, cast
+from uuid import uuid4
 from unittest import mock
 
-from scripts.lib import conf
+from scripts.agents import remote, stop_results
+from scripts.lib import conf, file_lock
 from scripts.lib.test_models_registry import write_registry
 from scripts.whoami import quota_alert_test_support as support
 from scripts.whoami import quota_alert, quota_state
@@ -35,6 +38,7 @@ from scripts.whoami import agent_accounts
 from scripts.whoami.agent_accounts import Quota, Report
 from scripts.whoami import usage_store
 from scripts.whoami.agent_notes import local_reset
+from scripts.whoami.quota_alert import registry_assignments
 from scripts.accounts import accounts, moves, next_moves, refusals, role_map
 from scripts.message import send_budget
 from scripts.message.send_result import SEND_ABSENT_EXIT, SEND_CLOSED_EXIT
@@ -107,6 +111,127 @@ class WeeklyZeroHardStopTests(support.CodexZeroEpisodeFixture):
         self.assertEqual(len(summary), 1)
         self.assertRegex(summary[0], r"^quota-alert: codex1: 2 unverified processes \(first pid 3400[12]\); skipped\.$")
         self.assertNotIn("sent SIGKILL", output.getvalue())
+
+    def test_raw_stop_recovers_an_unselected_account_with_a_move_queued_for_the_selected_account(self) -> None:
+        _ = self.note(2, "off")
+        queued = next_moves.WorkersMove("fixture-next", 0, next_moves.CodexWorkersTarget("codex3"), self.now)
+        next_moves.write_next_moves((queued,))
+        source = self.root / ".codex"
+        destination = self.root / ".codex3"
+        (source / "sessions").mkdir(exist_ok=True)
+        prefix = f"i1716-{uuid4().hex[:8]}-1"
+        parent = fixture_member("showrunner", name=f"{prefix}-showrunner")
+        director = fixture_member("unit", name=f"{prefix}-director", parent=parent.id)
+        director = staff.publish_owner(director, director.current_session, "codex", "natedev", started_at=self.now)
+        chosen = accounts.PickedAccount("codex3", destination, 50, accounts.NoResetKnown())
+        stopped = stop_results.ResumePending(director.current_session, "codex3", "fixture resume pending")
+
+        def move(member: staff.StaffRow, _record: staff.StaffSnapshot, target: str,
+                 _operation: str, source_label: str) -> stop_results.ResumePending:
+            self.assertEqual((member.id, source_label, target), (director.id, "codex2", "codex3"))
+            self.assert_quota_state_unlocked()
+            return stopped
+
+        with (isolated_hard_stop() as proc,
+              mock.patch.object(socket, "gethostname", return_value=role_map.ROLE_MAP_HOST),
+              mock.patch.object(remote, "local_machine", return_value="natedev"),
+              mock.patch.object(codex_hard_stop, "pin_process", return_value=nullcontext(7)),
+              mock.patch.object(signal, "pidfd_send_signal", create=True) as kill,
+              mock.patch.object(accounts, "account_quota_available", return_value=True),
+              mock.patch.object(accounts, "pick", return_value=chosen) as pick,
+              mock.patch.object(accounts, "move_profile_account", side_effect=move) as recover):
+            _ = write_process(proc, 34002, 1, b"/opt/codex", b"CODEX_HOME=" + os.fsencode(source))
+            self.write_rollout_descriptor(proc, 34002, source, director.current_session)
+            _ = self.alert(left=50, spare_accounts=((3, 50, "0"),))
+        pick.assert_called_once()
+        recover.assert_called_once()
+        kill.assert_not_called()
+        self.assertEqual(next_moves.read_next_moves(), (queued,))
+
+    def test_live_stop_precedes_a_test_role_recovery_that_times_out(self) -> None:
+        _ = self.note(2, "off")
+        home = self.root / ".codex"
+        (home / "sessions").mkdir()
+        parent = fixture_member("showrunner", name="fixture-quota-showrunner")
+        live = fixture_member("unit", name="fixture-live-unit", parent=parent.id)
+        test = fixture_worker("i1716-fixture-quota-worker", parent.id, backend=staff.CodexBackend(home))
+        test = staff.publish_owner(test, test.current_session, "codex", "natedev", started_at=self.now)
+        signals: list[int] = []
+        require_owner = staff.require_current_owner
+        stop_account = accounts.quota_stop_account
+        read_leader = codex_hard_stop.leader_session
+        read_process = codex_hard_stop._stop_process  # pyright: ignore[reportPrivateUsage]
+        read_staff = staff.local_snapshot
+
+        def assert_reads_are_unlocked() -> None:
+            self.assertEqual(signals, [7])
+            self.assert_quota_state_unlocked()
+            with accounts.hold_workers_move_for_stop() as held:
+                self.assertIs(held, file_lock.LockResult.ACQUIRED)
+            with staff.slot_operation(test.id, test.name, join=False):
+                pass
+            with worker_panes.worker_id_lock(test.id):
+                pass
+            claim_file = moves.latest_request_path("").parent.with_name("latest-requests.lock")
+            claim_file.parent.mkdir(parents=True, exist_ok=True)
+            with claim_file.open("a") as claim:
+                fcntl.flock(claim, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+        def leader_session(path: Path, leader: ProcessLifetime) -> codex_hard_stop.RecordedCodexSession | codex_hard_stop.CodexSessionUnreadable:
+            if signals == [7]:
+                assert_reads_are_unlocked()
+            return read_leader(path, leader)
+
+        def stop_process(root: Path, pid: int, account: codex_hard_stop.AccountDirectory | codex_hard_stop.ClaudeAccountDirectories,
+                         agent: codex_hard_stop.AgentKind) -> codex_hard_stop.AccountStopProcess | codex_hard_stop.ProcessNotEligible:
+            if signals == [7]:
+                assert_reads_are_unlocked()
+            return read_process(root, pid, account, agent)
+
+        def snapshot() -> staff.StaffSnapshot:
+            if signals == [7]:
+                assert_reads_are_unlocked()
+            return read_staff()
+
+        def read_owner(owner: staff.StaffOwner) -> None:
+            assert_reads_are_unlocked()
+            require_owner(owner)
+
+        def read_stop_account(family: Literal["claude", "codex"], path: Path, now: datetime) -> str:
+            assert_reads_are_unlocked()
+            return stop_account(family, path, now)
+
+        def recover(owner: staff.StaffOwner, _record: staff.StaffSnapshot, _home: Path, _now: datetime) -> bool:
+            self.assertEqual(owner.row, test)
+            self.assertEqual(signals, [7])
+            self.assert_quota_state_unlocked()
+            raise subprocess.TimeoutExpired("fixture account move", 1)
+
+        def record_signal(descriptor: int, _signal: int) -> None:
+            signals.append(descriptor)
+
+        def pin(process: ProcessLifetime) -> AbstractContextManager[int]:
+            return nullcontext({34001: 7, 34002: 8}[process.pid])
+
+        with (isolated_hard_stop() as proc,
+              mock.patch.object(socket, "gethostname", return_value=role_map.ROLE_MAP_HOST),
+              mock.patch.object(remote, "local_machine", return_value="natedev"),
+              mock.patch.object(codex_hard_stop, "pin_process", side_effect=pin),
+              mock.patch.object(codex_hard_stop, "leader_session", side_effect=leader_session),
+              mock.patch.object(codex_hard_stop, "_stop_process", side_effect=stop_process),
+              mock.patch.object(staff, "local_snapshot", side_effect=snapshot),
+              mock.patch.object(signal, "pidfd_send_signal", create=True, side_effect=record_signal),
+              mock.patch.object(staff, "require_current_owner", side_effect=read_owner) as authority,
+              mock.patch.object(accounts, "quota_stop_account", side_effect=read_stop_account) as capacity,
+              mock.patch.object(accounts, "try_quota_member_move", side_effect=recover) as recovery):
+            for pid, member in ((34001, live), (34002, test)):
+                _ = write_process(proc, pid, 1, b"/opt/codex", b"CODEX_HOME=" + os.fsencode(home))
+                self.write_rollout_descriptor(proc, pid, home, member.current_session)
+            _ = self.alert(left=50, spare_accounts=((3, 50, "0"),))
+        recovery.assert_called_once()
+        authority.assert_called_once()
+        capacity.assert_called_once()
+        self.assertEqual(signals, [7, 8])
 
     def test_weekly_zero_stops_the_same_login_on_the_mac(self) -> None:
         _ = self.note(1, "off")
@@ -199,6 +324,43 @@ class WeeklyZeroHardStopTests(support.CodexZeroEpisodeFixture):
 
                 stop.assert_not_called()
 
+    def test_weekly_zero_recovery_reads_usage_after_the_state_lock(self) -> None:
+        _ = self.note(1, "off")
+        home = self.root / ".codex1"
+        owner = agent_accounts.codex_account(home)
+        assert isinstance(owner, agent_accounts.KnownCodexAccount)
+        clock = self.now + timedelta(seconds=1)
+        exhausted = self.readings(self.now).checked_homes[0].report
+        recovered = self.readings(clock, left=50).checked_homes[0].report
+        usage_store.save([exhausted], self.now)
+        lifetime = ProcessLifetime(34001, "fixture-start")
+        member = codex_hard_stop.AccountProcess(lifetime, "/opt/codex", ("codex",))
+        state_file = quota_alert.state_file
+        stop_account = quota_alert._stop_codex_account  # pyright: ignore[reportPrivateUsage]
+        signals: list[ProcessLifetime] = []
+
+        @contextmanager
+        def lock_state(*, stop_on_mode_entry: bool = True) -> Generator[quota_alert.State]:
+            with state_file(stop_on_mode_entry=stop_on_mode_entry) as state:
+                usage_store.save([recovered], clock)
+                yield state
+
+        def stop_live(_home: Path, *, before_signal: codex_hard_stop.AccountCleanupStep,
+                      after_signals: codex_hard_stop.AccountSignalStep, recovery: tuple[ProcessLifetime, ...],
+                      ) -> codex_hard_stop.HardStopReport:
+            self.assertEqual(recovery, (lifetime,))
+            before_signal((codex_hard_stop.CodexTreeProcess(member, lifetime),))
+            signals.append(lifetime)
+            after_signals((lifetime,))
+            return codex_hard_stop.HardStopReport((lifetime.pid,), ())
+
+        with (mock.patch.object(quota_alert, "state_file", side_effect=lock_state),
+              mock.patch.object(codex_hard_stop, "stop_live", side_effect=stop_live)):
+            report = stop_account(owner, lambda: clock, recovery=(lifetime,))
+
+        self.assertEqual(signals, [])
+        self.assertIsNone(report)
+
     def test_weekly_zero_kills_all_accounts_before_owner_lookup_with_the_state_unlocked(self) -> None:
         first, second = self.root / ".codex1", self.root / ".codex"
         for number in (1, 2):
@@ -211,8 +373,9 @@ class WeeklyZeroHardStopTests(support.CodexZeroEpisodeFixture):
         looked_up: list[Path] = []
 
         def stop_live(home: Path, *, before_signal: codex_hard_stop.AccountCleanupStep,
-                      after_signals: codex_hard_stop.AccountSignalStep
+                      after_signals: codex_hard_stop.AccountSignalStep, recovery: tuple[ProcessLifetime, ...],
                       ) -> codex_hard_stop.HardStopReport:
+            self.assertEqual(recovery, ())
             pid = next(pid for pid, owner in homes.items() if owner == home)
             lifetime = ProcessLifetime(pid, str(pid))
             member = codex_hard_stop.AccountProcess(lifetime, "/opt/codex", ("/opt/codex",))
@@ -421,9 +584,10 @@ class WeeklyZeroHardStopTests(support.CodexZeroEpisodeFixture):
                     return progress_history.ActiveDispatch(pass_id, ("fixture",))
 
                 def stop_live(home: Path, *, before_signal: codex_hard_stop.AccountCleanupStep,
-                              after_signals: codex_hard_stop.AccountSignalStep
+                              after_signals: codex_hard_stop.AccountSignalStep, recovery: tuple[ProcessLifetime, ...],
                               ) -> codex_hard_stop.HardStopReport:
                     nonlocal pass_id, process
+                    self.assertEqual(recovery, ())
                     attempts.append(home)
                     attempt = len(attempts)
                     signalled.clear()
@@ -886,7 +1050,7 @@ always=always-there
         accounts.set_role("workers", "codex2")
         readings = self.alert_readings([outgoing, current], self.now)
         refusing = agent_accounts.KnownCodexAccount(self.root / "outgoing", "old@example.invalid", "codex1")
-        lines = quota_alert.blocked([outgoing, current], refusing, self.now, codex_readings=readings)
+        lines = quota_alert.blocked([outgoing, current], refusing, self.now, selection=readings).lines
         self.assertEqual((self.pushed, self.sent), ([], []))
         self.assertIn("quota status codex1: Codex refused work on codex1, the outgoing account. Nothing switched to Claude.", lines)
         with quota_alert.state_file() as state:
@@ -1008,13 +1172,24 @@ always=always-there
         self.assertEqual(len(self.noted), 1)
         self.assertIsNone(quota_alert.notice(lambda: "natedev"))
 
+    def test_codex_work_includes_legacy_and_canonical_worker_profiles(self) -> None:
+        registry = conf.path("models")
+        self.assertTrue(registry.resolve().is_relative_to(self.root.resolve()))
+        for configuration, expected in (
+            ("[assignments]\ndirect=codex\n[direct.claude]\nimpl=opus:high\n", ["direct"]),
+            ("[roles]\nworker.implement.model=codex:sol:high\nworker.test.model=claude:opus:high\nworker.service_tier=flex\n", ["worker.implement"]),
+        ):
+            with self.subTest(configuration=configuration):
+                _ = registry.write_text(configuration)
+                self.assertEqual(quota_alert.codex_work(quota_alert.registry_assignments()), expected)
+
 
 class QuotaAlertRerunTests(support.CodexRerunFixture):
     def partially_restore(self) -> None:
         owner = self.readings(self.now).selected_account
         assert isinstance(owner, agent_accounts.KnownCodexAccount)
         with mock.patch.object(accounts, "pick", return_value=accounts.NoAccountWithRoom(accounts.NoResetKnown(), ())):
-            _ = quota_alert.blocked([self.note(1)], owner, self.now, codex_readings=self.readings(self.now))
+            _ = quota_alert.blocked([self.note(1)], owner, self.now, selection=self.readings(self.now))
 
         def fail_one(editor: str, *arguments: str) -> str | None:
             if arguments == ("design_roles", "codex"):
@@ -1057,8 +1232,8 @@ class QuotaAlertRerunTests(support.CodexRerunFixture):
         with mock.patch.object(accounts, "pick", return_value=accounts.NoAccountWithRoom(accounts.NoResetKnown(), ())):
             with mock.patch.object(quota_alert, "_record_claude_switch", side_effect=Killed()):
                 with self.assertRaises(Killed):
-                    _ = quota_alert.blocked([self.note(1)], owner, later, codex_readings=self.readings(later))
-            _ = quota_alert.blocked([self.note(1)], owner, later, codex_readings=self.readings(later))
+                    _ = quota_alert.blocked([self.note(1)], owner, later, selection=self.readings(later))
+            _ = quota_alert.blocked([self.note(1)], owner, later, selection=self.readings(later))
         self.assertEqual(self.read_assignments()["direct"], "claude")
         with quota_alert.state_file() as state:
             fallback = state["fallback"]
@@ -1077,7 +1252,7 @@ class QuotaAlertRerunTests(support.CodexRerunFixture):
                 owner = self.readings(at).selected_account
                 assert isinstance(owner, agent_accounts.KnownCodexAccount)
                 with mock.patch.object(accounts, "pick", return_value=accounts.NoAccountWithRoom(accounts.NoResetKnown(), ())):
-                    _ = quota_alert.blocked([self.note(1)], owner, at, codex_readings=self.readings(at))
+                    _ = quota_alert.blocked([self.note(1)], owner, at, selection=self.readings(at))
                 before = len([row for row in moves.read_journal() if row["kind"] == "routed back"])
                 later = at + timedelta(minutes=1)
                 with mock.patch.object(moves, "append_routing", side_effect=fault):
@@ -1104,7 +1279,7 @@ class QuotaAlertRerunTests(support.CodexRerunFixture):
         owner = self.readings(self.now).selected_account
         assert isinstance(owner, agent_accounts.KnownCodexAccount)
         with mock.patch.object(accounts, "pick", return_value=accounts.NoAccountWithRoom(accounts.NoResetKnown(), ())):
-            _ = quota_alert.blocked([self.note(1)], owner, self.now, codex_readings=self.readings(self.now))
+            _ = quota_alert.blocked([self.note(1)], owner, self.now, selection=self.readings(self.now))
         _ = quota_alert.notice(lambda: quota_alert.OWNER)
         append = moves.append_routing
 
@@ -1224,6 +1399,22 @@ class QuotaAlertRerunTests(support.CodexRerunFixture):
         self.assertEqual((routing[0]["fallback_at"], routing[0]["moved"], routing[0]["why"]),
                          (stamp, ["direct", "design_roles"], "auto: rerun-entry"))
         self.assertEqual(routing[0].get("claude_account"), "claude4")
+
+        with (self.subTest(registry="canonical worker profiles"),
+              tempfile.TemporaryDirectory(dir=self.root) as directory):
+            registry = Path(directory) / "models.conf"
+            self.assertTrue(registry.resolve().is_relative_to(self.root.resolve()))
+            canonical = "[roles]\nworker.implement.model=codex:sol:high\n"
+            _ = registry.write_text(canonical)
+            with (mock.patch.dict(os.environ, {"CONF_DIR": directory, "MODELS_CONFIG_FILE": str(registry)}),
+                  mock.patch.object(quota_alert, "registry_assignments", new=registry_assignments),
+                  mock.patch.object(role_map, "write_role_map", wraps=role_map.write_role_map) as write_route,
+                  quota_alert.state_file() as state):
+                outcome = quota_alert.switch_to_claude(state, note, stamp, owner, hold=hold,
+                    why="auto: rerun-entry", claude_account=destination)
+            write_route.assert_not_called()
+            self.assertEqual(outcome, quota_alert.NoWorkOnCodex(note.label))
+            self.assertEqual(registry.read_text(), canonical)
 
     def test_failed_restore_keeps_only_failed_keys_for_the_next_pass(self) -> None:
         class Killed(BaseException):

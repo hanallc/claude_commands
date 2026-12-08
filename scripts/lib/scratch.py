@@ -92,7 +92,7 @@ from typing import Literal, Protocol, TypedDict, cast
 from urllib.parse import unquote, unquote_to_bytes, urlsplit
 
 from scripts.lib import build_folder_lock, build_folders, cargo_output, conf, copy_record, git_files, removal_guard, session_folder, time_limit  # noqa: E402
-from scripts.direct import recorder_state  # noqa: E402
+from scripts.lib import recorder_snapshot  # noqa: E402
 from scripts.lib.conf import UseConfiguredValue
 from scripts.lib.copy_record import RemovalIntentAccess as RemovalIntentAccess
 
@@ -133,6 +133,8 @@ class _HeldRemovalLock:
     thread: int
     lease: FolderRemovalLease
     marks: BusyMarkScope
+    recovery_stage: Path | None
+    next_stage: Path
     active: bool = True
     staged: build_folders.CheckedRemovalTree | None = None
     source: build_folders.AuthorizedRemovalParent | None = None
@@ -182,7 +184,7 @@ def mark_cargo_cache(target: Path) -> None:
     """Tag a lasting Cargo cache and refresh its one use stamp."""
     from scripts.lib.atomic_file import write_text_atomic
 
-    with build_folders.build_folder_creation(target):
+    with build_folders.hold_path_changes((target,)), build_folders.build_folder_creation(target):
         target.mkdir(parents=True, exist_ok=True)
         tag = target / CACHE_TAG
         if not tag.exists():
@@ -410,7 +412,8 @@ def copy_record_lock(path: Path, *,
     if (copy_record.is_numbered_copy_path(path) if parent is None
             else isinstance(parent.form(path), build_folders.BuildCopy)):
         raise ScratchError(f"{path}: the copy lease owns this record")
-    with directory_record_lock(path, wait=True, scratch_settings=scratch_settings):
+    with (build_folders.hold_path_changes((path,)),
+          directory_record_lock(path, wait=True, scratch_settings=scratch_settings)):
         yield
 
 
@@ -603,9 +606,18 @@ def _checked_source_record(path: Path, parent: build_folders.AuthorizedRemovalPa
         return read_checked_task_record(tree, copy_record.RECORD)
 
 
+def saved_removal_stage(path: Path, parent: build_folders.AuthorizedRemovalParent) -> Path | None:
+    pending = read_checked_task_record(parent, removal_mark(path).name)
+    if not isinstance(pending, copy_record.Registered):
+        return None
+    stage = build_folders.StagedRemoval.read(pending.fields)
+    return stage.path_for(path) if stage is not None else None
+
+
 @contextmanager
 def removal_lock(path: Path, *, reserve_name: bool = False,
-                 parent: build_folders.AuthorizedRemovalParent | None = None) -> Generator[bool]:
+                 parent: build_folders.AuthorizedRemovalParent | None = None,
+                 saved_stage: Path | None = None, reserved_stage: Path | None = None) -> Generator[bool]:
     """Claim the lease locks and the busy mark, even when absent, and hold them through removal.
     A held lease on the folder or on any folder below it is busy, and the busy mark is then
     not created."""
@@ -614,21 +626,40 @@ def removal_lock(path: Path, *, reserve_name: bool = False,
         yield False
         return
     if held := _held_removal_lock(key):
-        yield isinstance(held.lease, build_folders.AuthorizedFolderRemovalLease)
+        yield (isinstance(held.lease, build_folders.AuthorizedFolderRemovalLease)
+               and (saved_stage is None or saved_stage in (held.recovery_stage, held.next_stage))
+               and (reserved_stage is None or reserved_stage == held.next_stage))
         return
-    waiting = not (removal_mark(path).is_file() if parent is None else parent.contains(removal_mark(path).name))
-    with folder_removal_lease(path, children=True, wait=waiting, create=True,
-                              transient_lock=not reserve_name, authorize_removal=True, parent=parent) as lease:
-        free = isinstance(lease, build_folders.AuthorizedFolderRemovalLease)
-        marks = BusyMarkScope()
-        held = _HeldRemovalLock(key, os.getpid(), get_ident(), lease, marks)
-        token = _REMOVAL_LOCKS.set((*_REMOVAL_LOCKS.get(), held))
+    with ExitStack() as scope:
         try:
-            with busy_locks(path, create=free, scope=marks) as idle:
-                yield free and idle
-        finally:
-            held.active = False
-            _REMOVAL_LOCKS.reset(token)
+            if parent is None:
+                parent = scope.enter_context(build_folders.authorized_removal_parent(path))
+            stage = saved_removal_stage(path, parent)
+            recovery = saved_stage if saved_stage is not None else stage
+            next_stage = reserved_stage if reserved_stage is not None else build_folders.removal_stage_path(path)
+            paths = (path, next_stage) if recovery is None else (path, next_stage, recovery)
+            names = build_folders.removal_publication_names(parent, *paths)
+            _ = scope.enter_context(build_folders.hold_publication_names(names, extend=True))
+            if names:
+                parent.recheck(path)
+            if saved_removal_stage(path, parent) != stage:
+                raise ScratchError(f"{path}: the saved removal stage changed")
+        except (OSError, ValueError, ScratchError):
+            yield False
+            return
+        waiting = not parent.contains(removal_mark(path).name)
+        with folder_removal_lease(path, children=True, wait=waiting, create=True,
+                                  transient_lock=not reserve_name, authorize_removal=True, parent=parent) as lease:
+            free = isinstance(lease, build_folders.AuthorizedFolderRemovalLease)
+            marks = BusyMarkScope()
+            held = _HeldRemovalLock(key, os.getpid(), get_ident(), lease, marks, recovery, next_stage)
+            token = _REMOVAL_LOCKS.set((*_REMOVAL_LOCKS.get(), held))
+            try:
+                with busy_locks(path, create=free, scope=marks) as idle:
+                    yield free and idle
+            finally:
+                held.active = False
+                _REMOVAL_LOCKS.reset(token)
 
 
 @contextmanager
@@ -794,7 +825,8 @@ def hand_over(path: Path, owner: str, task: str, *, run_dir: str = "", land_targ
 
     try:
         staff.precheck_copy_owner(owner)
-        with (locked_holds(scratch_settings=scratch_settings) as found,
+        with (build_folders.hold_path_changes((path,)),
+              locked_holds(scratch_settings=scratch_settings) as found,
               copy_lock(path, scratch_settings=scratch_settings),
               copy_record_lock(path, scratch_settings=scratch_settings)):
             current = task_of(path, scratch_settings=scratch_settings)
@@ -957,7 +989,7 @@ def checked_task(task: str) -> re.Match[str]:
 def registered_plan(unit: str) -> Path:
     """Resolve the plan from the unit's staff parent and production record."""
     from scripts.direct import phase_table
-    from scripts.production import proposals_table, staff, unit_lookup
+    from scripts.production import staff, unit_lookup
     from scripts.production.production_doc import Refusal
 
     try:
@@ -968,13 +1000,13 @@ def registered_plan(unit: str) -> Path:
     if not isinstance(value, dict):
         raise ScratchError(f"{unit}: production plan records are not an object")
     records = cast(dict[str, object], value)
-    plans = proposals_table.unit_plan_paths(records)
-    if unit not in plans:
-        record = records.get(unit)
-        cause = cast(dict[str, object], record).get("unavailable") if isinstance(record, dict) else None
-        raise ScratchError(f"{unit}: no registered plan in production {parent.doc}: "
-                           + (str(cause) if cause else "no staff row or plan"))
-    return plans[unit]
+    record = records.get(unit)
+    fields: dict[str, object] = cast(dict[str, object], record) if isinstance(record, dict) else {}
+    if isinstance(plan := fields.get("plan"), str):
+        return Path(plan)
+    cause = fields.get("unavailable")
+    raise ScratchError(f"{unit}: no registered plan in production {parent.doc}: "
+                       + (str(cause) if cause else "no staff row or plan"))
 
 
 def validate_phase_task(match: re.Match[str]) -> None:
@@ -1085,7 +1117,8 @@ def new(task: str = "", word: str = "", now: float | None = None, *,
     task = task_or_default(task, moment, scratch_settings=scratch_settings)
     while True:
         path = target(task, word, scratch_settings=scratch_settings)
-        with build_folders.build_folder_creation(path):
+        stage = build_folders.removal_stage_path(path)
+        with build_folders.hold_path_changes((path, stage)), build_folders.build_folder_creation(path):
             path.parent.mkdir(parents=True, exist_ok=True)
             try:
                 path.mkdir()
@@ -1098,7 +1131,7 @@ def new(task: str = "", word: str = "", now: float | None = None, *,
                 index_in_session(path, task, scratch_settings=scratch_settings)
             except BaseException:
                 with suppress(OSError):
-                    _ = build_folders.remove_build_folder(path, wait=False)
+                    _ = build_folders.remove_build_folder(path, wait=False, reserved_stage=stage)
                 raise
             return path
 
@@ -1142,7 +1175,8 @@ def new_worker(word: str = "", *,
         raise ScratchError("--worker names must contain letters, digits, - and _")
     parent = inherited_temporary_parent().resolve()
     path = parent / "-".join((*parts, random_suffix(scratch_settings), *([word] if word else [])))
-    with build_folders.build_folder_creation(path):
+    stage = build_folders.removal_stage_path(path)
+    with build_folders.hold_path_changes((path, stage)), build_folders.build_folder_creation(path):
         parent.mkdir(parents=True, exist_ok=True)
         path.mkdir()
         try:
@@ -1150,7 +1184,7 @@ def new_worker(word: str = "", *,
             write_record(path, task, time.time(), throwaway=True, scratch_settings=scratch_settings)
             _ = hold(path, task, "worker assignment folder", scratch_settings=scratch_settings)
         except BaseException:
-            _ = build_folders.remove_build_folder(path, wait=False)
+            _ = build_folders.remove_build_folder(path, wait=False, reserved_stage=stage)
             raise
     return path
 
@@ -1161,7 +1195,12 @@ def adopt(source: Path, task: str, word: str = "", now: float | None = None, *,
     """Move a loose folder into a scratch root and record its task."""
     if isinstance(scratch_settings, UseConfiguredValue):
         scratch_settings = conf.read("scratch")
-    if source.is_symlink() or not source.is_dir():
+    source = source.absolute()
+    try:
+        observed = source.lstat()
+    except FileNotFoundError:
+        raise ScratchError(f"{source} is no folder") from None
+    if not stat.S_ISDIR(observed.st_mode):
         raise ScratchError(f"{source} is no folder")
     if protected_build_path(source) or os.path.lexists(source / ".git"):
         raise ScratchError(f"{source}: use worktrees.py make <repo> <unit> <short-name> for editable work")
@@ -1172,9 +1211,12 @@ def adopt(source: Path, task: str, word: str = "", now: float | None = None, *,
     moment = time.time() if now is None else now
     task = task_or_default(task, moment, scratch_settings=scratch_settings)
     path = target(task, word, scratch_settings=scratch_settings)
-    with build_folders.build_folder_creation(path):
+    stage = build_folders.removal_stage_path(path)
+    with build_folders.hold_path_changes((source, path, stage)), build_folders.build_folder_creation(path):
+        if source.is_symlink() or not source.is_dir() or os.path.lexists(source / ".git"):
+            raise ScratchError(f"{source}: the folder changed during hold acquisition")
         path.parent.mkdir(parents=True, exist_ok=True)
-        _ = shutil.move(str(source), str(path))
+        build_folders.rename_checked(source, path, (observed.st_dev, observed.st_ino), stage=stage)
         write_record(path, task, moment, scratch_settings=scratch_settings)
         index_in_session(path, task, scratch_settings=scratch_settings)
     return path
@@ -1802,9 +1844,9 @@ def record_lifetime(path: Path, now: float, ending_task: str = "", *,
         run, phase = record.fields.get("run_dir"), record.fields.get("phase_id")
         if not isinstance(run, str) or not run or not isinstance(phase, str) or not phase:
             return Unknown(f"repair record {path / copy_record.RECORD}: phase needs run_dir and phase_id")
-        progress = Path(run) / recorder_state.STATE_FILENAME
+        progress = Path(run) / recorder_snapshot.STATE_FILENAME
         try:
-            state = recorder_state.read_state(progress)
+            state = recorder_snapshot.read_state(progress)
             current = state.get("phase")
             opened = state.get("open_phases", [])
             if (current is not None and not isinstance(current, dict)) or not isinstance(opened, list):
@@ -1823,7 +1865,7 @@ def record_lifetime(path: Path, now: float, ending_task: str = "", *,
             if record.task == ending_task or task_has_end_evidence(record):
                 return Ended(f"task {record.task} ended; phase is no longer open in {progress}") if isinstance(protection, Ended) else protection
             raise ValueError(f"phase {phase} has no end record")
-        except recorder_state.OldRecorderState as error:
+        except recorder_snapshot.OldRecorderState as error:
             return Unknown(str(error))
         except (OSError, ValueError, UnicodeError) as error:
             return Unknown(f"repair progress file {progress}: {error}")
@@ -2736,7 +2778,10 @@ def recover_removal_stage(path: Path, stage: build_folders.StagedRemoval,
                           scratch_settings: conf.ConfigRead, parent: build_folders.AuthorizedRemovalParent, *,
                           prepare_staged: Callable[[], None] | None = None) -> bool:
     """Check for borrowers with the source, stage and child leases held."""
-    with removal_lock(path, parent=parent) as idle:
+    stage_path = stage.path_for(path)
+    if stage_path is None:
+        return False
+    with removal_lock(path, parent=parent, saved_stage=stage_path) as idle:
         if not idle:
             return False
         def delete(tree: build_folders.CheckedRemovalTree) -> None:
@@ -2753,8 +2798,11 @@ def finish_removal(path: Path, *, cargo_cleaned: bool = False, source_replaced: 
                    prepare_staged: Callable[[], None] | None = None) -> None:
     """Finish staged source, Git and Cargo cleanup before clearing the intent."""
     task_mark, cargo_mark = removal_mark(path), cargo_removal_mark(path)
-    held = _held_removal_parent(path)
-    with (nullcontext(held) if held is not None else build_folders.authorized_removal_parent(path)) as parent:
+    held_parent = _held_removal_parent(path)
+    with (nullcontext(held_parent) if held_parent is not None else
+          build_folders.authorized_removal_parent(path)) as parent, removal_lock(path, parent=parent) as idle:
+        if not idle:
+            raise ScratchError(f"{path}: {BUSY_REASON}")
         if not source_replaced and parent.contains(path.name):
             raise ScratchError(f"{path}: source still exists; removal completion refused")
         pending = read_checked_task_record(parent, task_mark.name)
@@ -2766,7 +2814,12 @@ def finish_removal(path: Path, *, cargo_cleaned: bool = False, source_replaced: 
             except ValueError as error:
                 raise ScratchError(f"{path}: {error}") from error
             registration = WorktreeRemoval.read(pending.fields)
-            if stage is not None:
+            held = _held_removal_lock(path)
+            stage_path = stage.path_for(path) if stage is not None else None
+            removed_here = (held is not None and stage_path is not None and stage_path == held.next_stage
+                            and not any(parent.contains(stage_path.name + suffix)
+                                        for suffix in ("", ".lock", ".lease.json")))
+            if stage is not None and not removed_here:
                 if isinstance(scratch_settings, UseConfiguredValue):
                     scratch_settings = conf.read("scratch")
                 prepare = prepare_staged if registration is None else None
@@ -2823,6 +2876,7 @@ def remove_folder(path: Path, request: TaskRemoval | SelectedCopyRemoval | Folde
                   prepare_staged: Callable[[], None] | None = None,
                   removal_parent: build_folders.AuthorizedRemovalParent | None = None,
                   expected_source: os.stat_result | None = None,
+                  reserved_stage: Path | None = None,
 ) -> RemovedCopy | KeptFolder:
     """Own removal locks, safety checks, preparation, deletion intent, source deletion, and completion."""
     if isinstance(scratch_settings, UseConfiguredValue):
@@ -2840,7 +2894,8 @@ def remove_folder(path: Path, request: TaskRemoval | SelectedCopyRemoval | Folde
     if removal_parent is None and protected_build_path(path):
         return KeptFolder(path, "the build folder owner handles removal")
     scope = BusyMarkScope()
-    lock = judgment_lock(path, scope=scope) if dry_run else removal_lock(path, parent=removal_parent)
+    lock = (judgment_lock(path, scope=scope) if dry_run else
+            removal_lock(path, parent=removal_parent, reserved_stage=reserved_stage))
     with lock as idle:
         if not idle:
             if removal_parent is not None:
@@ -2856,7 +2911,7 @@ def remove_folder(path: Path, request: TaskRemoval | SelectedCopyRemoval | Folde
             if isinstance(git, git_files.MissingReferencedGitDirectory):
                 return KeptFolder(path, f"ambiguous source: Git metadata is incomplete in {path}")
             if isinstance(request, TaskRemoval) and not dry_run and path.is_dir() and isinstance(pending, copy_record.NotRegistered):
-                with copy_record_lock(path, scratch_settings=scratch_settings):
+                with suppress(build_folders.PublicationNameHeld), copy_record_lock(path, scratch_settings=scratch_settings):
                     record = task_of(path, scratch_settings=scratch_settings)
                     if (isinstance(record, copy_record.Registered) and record.task == request.task
                             and not task_has_end_evidence(record)
@@ -3121,7 +3176,7 @@ def remove_folder(path: Path, request: TaskRemoval | SelectedCopyRemoval | Folde
                 return KeptFolder(path, "source identity changed before removal")
             try:
                 if not held.lease.remove_tree(path, expected, wait=False, repair_access=True,
-                                              delete=delete, before_stage=record_stage):
+                                              delete=delete, before_stage=record_stage, reserved_stage=held.next_stage):
                     return KeptFolder(path, alternate_change or BUSY_REASON)
             except WorktreeRegistrationMoved as error:
                 return KeptFolder(path, str(error))
@@ -3136,9 +3191,11 @@ def remove_with_cargo_output(path: Path, *, prepare_staged: Callable[[], None] |
     remove_marked(path, prepare_staged=prepare_staged)
 
 
-def _remove_worktree_registration(path: Path, registration: Path) -> None:
-    _ = subprocess.run(["git", "--git-dir", str(registration), "worktree", "remove",
-                        "--force", "--force", str(path)], capture_output=True, check=False)
+def _remove_worktree_registration(path: Path, checkout: git_files.Checkout) -> None:
+    with build_folders.child_publication_descriptors((path, checkout.git_dir)) as descriptors:
+        _ = subprocess.run(["git", "--git-dir", str(checkout.common_dir), "worktree", "remove",
+                            "--force", "--force", str(path)], capture_output=True, check=False,
+                           pass_fds=descriptors)
 
 
 def remove(source: Path) -> None:
@@ -3155,23 +3212,30 @@ def remove(source: Path) -> None:
             info = parent.check_entry(source.name)
         except FileNotFoundError:
             return
-        if not stat.S_ISDIR(info.st_mode):
-            os.unlink(source.name, dir_fd=parent.directory)
-            return
-        git = git_directory(source) if (source / ".git").is_file() else NoGitDirectory()
-        build_folders.CheckedRemovalTree(source, parent, info).remove(metadata_last=(copy_record.RECORD,))
-        if isinstance(git, GitDirectory) and not os.path.lexists(source):
-            _remove_worktree_registration(source, git.checkout.common_dir)
+        directory = stat.S_ISDIR(info.st_mode)
+        git = git_directory(source) if directory and (source / ".git").is_file() else NoGitDirectory()
+        names = build_folders.path_change_names((git.checkout.git_dir,)) if isinstance(git, GitDirectory) else ()
+        with (build_folders.hold_publication_names(names, extend=True),
+              build_folders.hold_removal_names(source, parent)):
+            if not os.path.samestat(info, parent.check_entry(source.name)):
+                raise ScratchError(f"{source}: the folder changed during hold acquisition")
+            if not directory:
+                os.unlink(source.name, dir_fd=parent.directory)
+                return
+            build_folders.CheckedRemovalTree(source, parent, info).remove(metadata_last=(copy_record.RECORD,))
+            if isinstance(git, GitDirectory) and not os.path.lexists(source):
+                _remove_worktree_registration(source, git.checkout)
 
 
 def remove_marked(path: Path, *, source_deletion: SourceDeletion = SourceDeletion.STANDARD,
                   scratch_settings: conf.ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT,
                   prepare_staged: Callable[[], None] | None = None,
                   removal_parent: build_folders.AuthorizedRemovalParent | None = None,
-                  expected_source: os.stat_result | None = None) -> None:
+                  expected_source: os.stat_result | None = None, reserved_stage: Path | None = None) -> None:
     """Remove one folder through the coordinator or report why the folder stays."""
     result = remove_folder(path, source_deletion=source_deletion, scratch_settings=scratch_settings,
-                           prepare_staged=prepare_staged, removal_parent=removal_parent, expected_source=expected_source)
+                           prepare_staged=prepare_staged, removal_parent=removal_parent, expected_source=expected_source,
+                           reserved_stage=reserved_stage)
     if isinstance(result, KeptFolder):
         raise ScratchError(f"{path}: kept: {result.reason}")
 
@@ -3918,9 +3982,13 @@ def main(argv: list[str]) -> int:
             path = Path(cast(str, arguments.path)).resolve()
             if protected_build_path(path):
                 raise ScratchError(f"{path}: the build folder owner handles Cargo output")
-            saved = save_cargo_outputs(path)
-            if command == "cargo-clean":
-                with build_folders.authorized_removal_parent(path) as parent:
+            if command == "cargo-save":
+                with build_folders.hold_path_changes((path, cargo_removal_mark(path))):
+                    _ = save_cargo_outputs(path)
+            else:
+                with (build_folders.authorized_removal_parent(path) as parent,
+                      build_folders.hold_removal_names(path, parent, cargo_removal_mark(path))):
+                    saved = save_cargo_outputs(path)
                     clean_cargo_outputs(path, saved)
                     parent.unlink(cargo_removal_mark(path).name)
         elif command == "new":

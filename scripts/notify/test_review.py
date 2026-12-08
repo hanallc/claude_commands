@@ -1226,39 +1226,32 @@ class LocalReviewTests(unittest.TestCase):
                         self.assertEqual(outcome, review.QuestionReviewFailed(draft.body, (), (review.RuleFailure(**failure),)))
 
     def test_console_edited_draft_can_file_during_a_model_outage(self) -> None:
-        from scripts.console_text import check as console_text
-
         draft = replace(self.draft, title="", action=NoActionRequired(), body="In phase 4, the panel opens.")
         failure = review.RuleFailureRecord(rule="console-standard-5", quote="phase 4")
-        runner = ConsoleEditingReviewer((verdict(draft, "rewrite", failed_rules=[failure]), "timeout", "timeout"))
-        key = review.QuestionKey("demo", "panel")
+        runner = ConsoleEditingReviewer((verdict(draft, "rewrite", failed_rules=[failure]), "timeout"))
+        key = review.QuestionKey("demo", "panel", console_filing=True)
         revised = draft.body + " Both labels fit."
-        with (mock.patch.object(review, "review_question", new=partial(review.review_question, runner=runner)),
-              mock.patch.object(review, "run_process", new=runner)):
-            self.assertEqual(console_text.check(draft.body, "reply", key=key),
-                             review.QuestionReviewFailed(draft.body, (), (review.RuleFailure(**failure),)))
-            self.assertEqual(console_text.check(revised, "reply", key=key),
-                             review.QuestionReviewUnavailable(revised, "timeout"))
-        self.assertEqual(len(runner.prompts), 3)
+        self.assertEqual(review.review_question(key, draft.body, runner=runner, console_kind="reply"),
+                         review.QuestionReviewFailed(draft.body, (), (review.RuleFailure(**failure),)))
+        self.assertEqual(review.review_question(key, revised, runner=runner, console_kind="reply"),
+                         review.QuestionReviewUnavailable(revised, "timeout"))
+        self.assertEqual(len(runner.prompts), 2)
 
     def test_console_does_not_reopen_a_passed_sentence_after_a_refusal(self) -> None:
-        from scripts.console_text import check as console_text
-
         first = replace(self.draft, title="", action=NoActionRequired(), body="The report is ready.")
         second = replace(first, body=first.body + "\nPhase 4 is complete.")
         third = replace(second, body=second.body + "\nThe panel opens.")
         passed = review.RuleFailureRecord(rule="console-standard-5", quote=first.body)
         failed = review.RuleFailureRecord(rule="console-standard-5", quote="Phase 4")
-        runner = ConsoleEditingReviewer((verdict(first), verdict(second, "rewrite", failed_rules=[failed]), "timeout",
-                                         verdict(third, "rewrite", failed_rules=[passed, failed]), "timeout"))
-        key = review.QuestionKey("demo", "panel")
-        with (mock.patch.object(review, "review_question", new=partial(review.review_question, runner=runner)),
-              mock.patch.object(review, "run_process", new=runner)):
-            self.assertEqual(console_text.check(first.body, "reply", key=key), review.QuestionAccepted(first.body))
-            for draft in (second, third):
-                self.assertEqual(console_text.check(draft.body, "reply", key=key),
-                                 review.QuestionReviewFailed(draft.body, (), (review.RuleFailure(**failed),)))
-        self.assertEqual(len(runner.prompts), 5)
+        runner = ConsoleEditingReviewer((verdict(first), verdict(second, "rewrite", failed_rules=[failed]),
+                                         verdict(third, "rewrite", failed_rules=[passed, failed])))
+        key = review.QuestionKey("demo", "panel", console_filing=True)
+        self.assertEqual(review.review_question(key, first.body, runner=runner, console_kind="reply"),
+                         review.QuestionAccepted(first.body))
+        for draft in (second, third):
+            self.assertEqual(review.review_question(key, draft.body, runner=runner, console_kind="reply"),
+                             review.QuestionReviewFailed(draft.body, (), (review.RuleFailure(**failed),)))
+        self.assertEqual(len(runner.prompts), 3)
 
     def test_console_rule_five_rewrite_keeps_the_name_and_passes_on_resend(self) -> None:
         from scripts.console_text import check as console_text
@@ -1296,162 +1289,6 @@ class LocalReviewTests(unittest.TestCase):
             self.assertTrue(review.accept_approved_console_rewrite(context, draft))
             moment += timedelta(minutes=1)
             self.assertFalse(review.accept_approved_console_rewrite(context, draft))
-
-    def test_console_require_suggests_rewrites_for_the_logged_list_825_drafts(self) -> None:
-        from scripts.console_text import check as console_text
-
-        drafts = (
-            (
-                'This item is your own question of Nov 30 on a picture of the organon unit. It waits for one word from you about the output jack of the Material panel. The linked change is a wrong link.\n'
-                + '\n'
-                + '1. You made this item: on Nov 30 at 08:50 EST you asked this question on the picture, and the List made an item with your question as its title. It is under Questions because it has the type Question since Dec 1 and waits for your word.\n'
-                + '2. The linked change is the rebuild notice change of sdlc of Nov 24 (List item 319, closed). An automatic backfill linked it here on Dec 3 at 01:21 EST. No person assigned it, and I reported the wrong link to morty.\n'
-                + '3. The picture showed the Material panel with its output jack on the title line, beside the word Material. Nobody asked for that: organon moved the jack so that the words of the panel are 9.1 px tall, not 8.9 px, because a text rule of the hana showrunner asks for 9 px. hana approved the move on Nov 29.\n'
-                + '4. Where it stands: organon asked you "keep" or "remove", no answer came, and nothing changed since Nov 30. I did not check if the move is on main. The title of the item now says what it is about.',
-                (
-                    ('console-standard-4', 'organon asked you "keep" or "remove", no answer came'),
-                    ('console-standard-3', 'It waits for one word from you about the output jack of the Material panel.'),
-                    ('console-standard-2', '2. The linked change is the rebuild notice change of sdlc of Nov 24 (List item 319, closed). An automatic backfill linked it here on Dec 3 at 01:21 EST. No person assigned it, and I reported the wrong link to morty.'),
-                    ('console-standard-5', 'because a text rule of the hana showrunner asks for 9 px. hana approved the move on Nov 29.'),
-                    ('console-standard-8', 'An automatic backfill linked it here'),
-                ),
-                (
-                    'Which answer do you recommend, keep or remove? Give the reason as what Nate will see on the Material panel.',
-                    'Is the moved jack in the app Nate runs now, or only in the picture? Check this before you send. It decides whether "remove" changes what he sees.',
-                    'If Nate says remove, where does the jack go, and does the panel text go back to 8.9 px?',
-                ),
-                'List item 825 records your Nov 30 question about the Material panel. The output jack moved onto the title line beside Material. The move raised the text from 8.9 px to 9.1 px for a 9 px rule.\n'
-                + '\n'
-                + 'You asked about the picture on Nov 30 at 08:50 EST. The List used your question as its title. It has been a Question since Dec 1. The title now names the panel.\n'
-                + '\n'
-                + 'The hana showrunner approved the organon move on Nov 29. Nobody requested the move. Organon asked you to keep or remove it on Nov 30. I have no answer from you. Nothing changed since Nov 30. I did not check if the move is in the app.\n'
-                + '\n'
-                + 'A tool added the wrong link on Dec 3 at 01:21 EST. It points to the closed sdlc rebuild notice from Nov 24, List item 319. No person assigned it. I reported the link to morty.',
-            ),
-            (
-                'This item is your own question of Nov 30 on a picture of the organon unit. It is about the output jack of the Material panel, which organon moved onto the title line. One fact is open: I do not know yet if that move is in the app that you run.\n'
-                + '\n'
-                + '1. You made this item: on Nov 30 at 08:50 EST you asked this question on the picture, and the List made an item with your question as its title. It is under Questions because it has the type Question since Dec 1.\n'
-                + '2. The linked change is wrong. It is the rebuild notice change of sdlc of Nov 24 (List item 319, closed), and an automatic backfill linked it here on Dec 3 at 01:21 EST. No person assigned it.\n'
-                + '3. Nobody asked for the move. organon moved the jack so that the words of the panel are 9.1 px tall, not 8.9 px, because a text rule of the hana showrunner asks for 9 px. hana approved the move on Nov 29.\n'
-                + '4. organon wrote on Nov 30 what a removal does: the output jack returns to its own row, and the words stay at 8.9 px. You see no difference in the size of the words.\n'
-                + '5. I searched the code on main and did not find the move, so I asked hana for the commit and the branch. I give no recommendation before that fact is here. I write it into this item when it comes.',
-                (
-                    ('console-standard-5', 'It is the rebuild notice change of sdlc of Nov 24 (List item 319, closed), and an automatic backfill linked it here'),
-                    ('console-standard-5', 'I searched the code on main and did not find the move, so I asked hana for the commit and the branch.'),
-                    ('console-standard-8', 'This item is your own question of Nov 30 on a picture of the organon unit.'),
-                    ('console-standard-8', 'because a text rule of the hana showrunner asks for 9 px. hana approved the move on Nov 29.'),
-                ),
-                (
-
-                ),
-                'Your Nov 30 question asks about the output jack on the Material panel. I could not find the move in the app code. I asked hana which code contains it.\n'
-                + '\n'
-                + 'You asked about the organon picture on Nov 30 at 08:50 EST. The List used your question as its title. It moved to Questions on Dec 1. A tool linked the wrong item on Dec 3 at 01:21 EST. The link points to the closed sdlc rebuild notice from Nov 24, List item 319. No person assigned it.\n'
-                + '\n'
-                + 'The organon team moved the jack to the title line without a request. The move raised the text from 8.9 px to 9.1 px for a 9 px rule. Hana approved the move on Nov 29. On Nov 30, organon said removal returns the jack to its row and keeps the text at 8.9 px. You see no change in text size. I will add the missing fact to the List item before I recommend a choice.',
-            ),
-            (
-                'This item is a question that you asked on Nov 30, and it waits for your choice about the output jack of the Material panel. You do nothing now. I first get one missing fact, and then I put the choice into this item on the List page.\n'
-                + '\n'
-                + '1. What happened: on Nov 30 at 08:50 EST you asked this question on a picture of the organon unit on the Mockups page. The List page made an item from it, with your question as the title.\n'
-                + '2. The picture showed the output jack of the Material panel on the title line, beside the word Material. Nobody asked for that move. organon made it so that the words of the panel are 9.1 px tall, not 8.9 px.\n'
-                + '3. Why it matters to you: the item waits for your word, and it gives you no clear choice. I do not know yet if the move is in the app that you run on the Mac. I asked the hana showrunner for that fact in a message from the dwight tab.\n'
-                + '4. The linked change about rebuilds is a wrong link. An automatic tool linked it on Dec 3 at 01:21 EST, and no person assigned it. I report the fault to morty from the dwight tab, and you do nothing for it.\n'
-                + '5. What you do: nothing now. When the fact is here, I write into this item on the List page what "keep" and "remove" change on the Material panel, with my recommendation.',
-                (
-                    ('console-standard-5', 'on a picture of the organon unit on the Mockups page'),
-                    ('console-standard-8', 'I asked the hana showrunner for that fact in a message from the dwight tab.'),
-                    ('console-standard-5', 'I report the fault to morty from the dwight tab, and you do nothing for it.'),
-                    ('console-standard-2', '5. What you do: nothing now.'),
-                    ('console-standard-2', '3. Why it matters to you: the item waits for your word, and it gives you no clear choice.'),
-                ),
-                (
-
-                ),
-                'Your Nov 30 question asks where the Material panel puts its output jack. Wait while I confirm what the Mac app shows. Then I will explain the choices in the List item and recommend one.\n'
-                + '\n'
-                + 'You asked about the organon picture on the Mockups page on Nov 30 at 08:50 EST. The List used your question as the title. Nobody asked organon to move the jack beside Material. The move raised the text from 8.9 px to 9.1 px.\n'
-                + '\n'
-                + 'I asked the hana showrunner from dwight what the app shows. I will use that fact to explain what keep and remove change. A tool added the wrong rebuild link on Dec 3 at 01:21 EST. No person assigned it. I will report it to morty from dwight. You have no step for the link.',
-            ),
-            (
-                'The organon unit moved the output jack of the Material panel onto the title line, and nobody asked for that. One choice is open for you. Say "remove" or "keep" in the dwight tab on natedev.\n'
-                + '\n'
-                + '1. Before Nov 29, the output jack of the Material panel was in its own row. After the move, it is on the title line, beside the word Material.\n'
-                + '2. organon made the move so that the words of the panel are 9.1 px tall and not 8.9 px. A text rule of the hana showrunner asks for 9 px, and you cannot see this difference.\n'
-                + '3. Remove (recommended): the output jack returns to its own row, and the words are 8.9 px tall again. I recommend it because you did not ask for the move and you cannot see its gain.\n'
-                + '4. Keep: the output jack stays on the title line, and the words stay 9.1 px tall.',
-                (
-                    ('console-standard-5', 'The organon unit moved the output jack of the Material panel onto the title line'),
-                    ('console-standard-8', 'A text rule of the hana showrunner asks for 9 px'),
-                ),
-                (
-
-                ),
-                'Choose where the Material panel shows its output jack. The organon team moved it onto the title line without a request. Say remove or keep in dwight on natedev.\n'
-                + '\n'
-                + 'Before Nov 29, the jack had its own row. The move put it beside Material and raised the text from 8.9 px to 9.1 px for a 9 px rule. You cannot see the difference.\n'
-                + '\n'
-                + 'Remove (recommended) returns the jack to its row and the text to 8.9 px. You did not request the move and cannot see its gain. Keep leaves the jack on the title line and the text at 9.1 px.',
-            ),
-            (
-                'Nobody asked for this move. The team put the output jack of the Material panel on its title line so that the words are 9.1 px tall, not 8.9 px. The jack stays there, and you have no step on this item.',
-                (
-                    ('console-standard-1', 'Nobody asked for this move.'),
-                    ('console-standard-9', 'The jack stays there, and you have no step on this item.'),
-                    ('console-standard-10', 'Nobody asked for this move. The team put the output jack of the Material panel on its title line'),
-                ),
-                (
-
-                ),
-                'The Material panel shows its output jack on the title line. The team added this change without a request. It increased the text size from 8.9 px to 9.1 px.\n'
-                + '\n'
-                + 'The jack stays on the title line. You have no step on this item.',
-            ),
-        )
-        real_review = review.review_question
-        prior_findings: set[tuple[str, str]] = set()
-        retries: list[tuple[str, ConsoleEditingReviewer]] = []
-        identity = "list/825/Q1"
-
-        def run(key: review.QuestionKey, text: str, *, console_kind: str) -> review.QuestionOutcome:
-            return real_review(key, text, runner=runner, console_kind=console_kind)
-
-        for number, (text, quotes, questions, rewritten) in enumerate(drafts, 1):
-            with self.subTest(draft=number):
-                draft = review.Draft("demo", "0", "", NoActionRequired(), text, False)
-                failures = [review.RuleFailureRecord(rule=rule, quote=quote) for rule, quote in quotes]
-                asked = [ConsoleQuestionJSON(text=question, quote=quotes[0][1]) for question in questions]
-                reader = verdict(draft, "ask" if asked else "rewrite", failed_rules=failures, questions=asked)
-                runner = ConsoleEditingReviewer((reader, {"title": "", "text": rewritten},
-                                                 verdict(replace(draft, body=rewritten))
-                                                 | {"preserves_original": True}))
-
-                with (mock.patch.object(review, "review_question", new=run),
-                      mock.patch.object(review, "run_process", new=runner)):
-                    with self.assertRaises(ValueError) as held:
-                        console_text.require(text, "reply", identity=identity)
-                    reason = str(held.exception)
-                    self.assertIn(rewritten, reason)
-                    for rule, quote in quotes:
-                        self.assertIn(f"{rule}: {quote}", reason)
-                    request = cast(dict[str, object], json.loads(runner.prompts[1].split("\n", 1)[1]))
-                    reported = cast(list[review.RuleFailureRecord], request["failed_rules"])
-                    prior_findings.update(quotes)
-                    for rule, quote in prior_findings:
-                        if quote in text:
-                            self.assertIn(f"{rule}: {quote}", reason)
-                            self.assertIn(review.RuleFailureRecord(rule=rule, quote=quote), reported)
-                    for question in questions:
-                        self.assertIn(question, reason)
-                    retries.append((rewritten, runner))
-        for rewritten, runner in retries:
-            with (self.subTest(retry=rewritten),
-                  mock.patch.object(review, "review_question", new=run),
-                  mock.patch.object(review, "run_process", new=runner)):
-                console_text.require(rewritten, "reply", identity=identity)
-                self.assertEqual(len(runner.prompts), 3)
 
     def test_console_require_rewrites_code_rule_failures(self) -> None:
         from scripts.console_text import check as console_text
@@ -1510,6 +1347,7 @@ class LocalReviewTests(unittest.TestCase):
             self.assertEqual(outcome, review.QuestionReviewFailed(text, (), (review.RuleFailure(**failure),)))
             self.assertIn(text, runner.prompts[2])
             self.assertIn(revised, runner.prompts[2])
+            console_text.clear_refusal(key)
             self.assertEqual(console_text.check(revised, "reply", key=key),
                              review.QuestionReviewUnavailable(revised, "timeout"))
             self.assertEqual(len(runner.prompts), 4)
@@ -1725,6 +1563,7 @@ class LocalReviewTests(unittest.TestCase):
               mock.patch.object(review, "zone_line", return_value="Date and zone 2026-12-04 UTC") as zone):
             self.assertEqual(console_text.check(utc.body, "reply", key=key),
                              review.QuestionReviewFailed(utc.body, (), (review.RuleFailure(**failure),)))
+            console_text.clear_refusal(key)
             zone.return_value = "Date and zone 2026-12-04 EST"
             self.assertEqual(console_text.check(est.body, "reply", key=key), review.QuestionAccepted(est.body))
             self.assertEqual(console_text.check(revised.body, "reply", key=key), review.QuestionAccepted(revised.body))
@@ -2101,9 +1940,10 @@ class LocalReviewTests(unittest.TestCase):
         since = datetime.fromisoformat("2026-10-12T00:00:00+00:00")
         expected = review.transcript_replies(path, since)
 
-        def codec(command: list[str], *, stdout: BinaryIO, stderr: int, check: bool) -> subprocess.CompletedProcess[bytes]:
+        def codec(command: list[str], *, stdout: BinaryIO, stderr: int, check: bool,
+                  stdin: BinaryIO | None = None, timeout: float | None = None) -> subprocess.CompletedProcess[bytes]:
             self.assertEqual(command[0], "zstd")
-            return run_fixture_zstd(command, stdout=stdout, stderr=stderr, check=check)
+            return run_fixture_zstd(command, stdin=stdin, stdout=stdout, stderr=stderr, check=check, timeout=timeout)
 
         with mock.patch.object(subprocess, "run", side_effect=codec):
             self.assertEqual(review.transcript_replies(compressed_copy(path), since), expected)
@@ -2118,6 +1958,24 @@ class LocalReviewTests(unittest.TestCase):
             self.assertEqual(review.sample([path], since=since, runner=runner), 0)
         self.assertIn("\n" + body + "\n", output.getvalue())
         self.assertEqual(self.entries()[0]["draft"], review.message_record(draft))
+
+    def test_sample_skips_bare_hyphens_before_applying_the_limit(self) -> None:
+        previous = "The first build passed."
+        body = "- The second build passed."
+        path = self.transcript("session.jsonl", [
+            ("2026-10-13T10:00:00Z", previous, "end_turn"),
+            ("2026-10-13T11:00:00Z", "-", "end_turn"),
+            ("2026-10-13T12:00:00Z", body, "end_turn"),
+            ("2026-10-13T13:00:00Z", " \n-\t ", "end_turn")])
+        draft = review.Draft("review.sample", "0", "", NoActionRequired(), body, False)
+        runner = FakeReviewer(verdict(draft))
+        since = datetime.fromisoformat("2026-10-12T00:00:00+00:00")
+        with redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(review.sample([path], 1, since=since, runner=runner), 0)
+        self.assertIn("sample: 1 replies; passed: 1; failed: 0; unreviewed: 0", output.getvalue())
+        entry, = self.entries()
+        self.assertEqual(entry["draft"], review.message_record(draft))
+        self.assertEqual(entry["previous_reply"], previous)
 
     def test_sample_limit_selects_recent_non_question_replies_across_transcripts(self) -> None:
         paths = [self.transcript("one.jsonl", [
