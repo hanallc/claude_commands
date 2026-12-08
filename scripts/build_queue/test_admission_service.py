@@ -863,39 +863,22 @@ class PlacementStatusTests(unittest.TestCase):
             self.assertIn("The guest block file is unreadable.", candidate.eligibility.reason)
             self.assertIn(str(block), candidate.eligibility.reason)
 
-    def test_a_guest_reading_wait_leaves_natedev_room_for_the_next_request(self) -> None:
+    def test_a_run_with_no_guest_answer_starts_on_natedev_at_once(self) -> None:
+        """nate, 2026-12-08 (List 563): no answer is no room, and the queue gives natedev to the first run in line."""
         from scripts.build_queue.placement_test_support import (
-            PlacementFixture, aws_gate_request, local_candidate, mac_linux_candidate, mac_linux_fixture,
-            placement_request, read_aws_gate_evidence,
+            PlacementFixture, local_candidate, mac_linux_candidate, mac_linux_fixture, placement_request,
         )
 
         with PlacementFixture() as fixture:
-            request = aws_gate_request(fixture)
-            registry = fixture.root / "build_targets.conf"
-            scaler_settings = registry.read_text(encoding="utf-8").split("\n", 1)[1]
             _ = mac_linux_fixture(fixture)
-            settings = registry.read_text(encoding="utf-8").replace(
-                "targets=mac-linux,natedev\n", "targets=mac-linux,natedev,claude-aws\n", 1)
-            _ = registry.write_text(settings + scaler_settings, encoding="utf-8")
-            _ = read_aws_gate_evidence(fixture, request)
             fixture.free(12 * GIB)
             guest = mac_linux_candidate()
             local = local_candidate(fixture)
             older = placement_request(fixture, since=fixture.clock.now() - 1)
             older = replace(older, constraints=replace(older.constraints, candidates=(guest, local)))
-            initial, = fixture.connect(older).replies()
-            assert isinstance(initial, wire.PlacementWait), initial
-            self.assertEqual(initial.eligibility[0], placement.CandidateEligibility(
-                guest.destination, placement.EvidenceNeeded("not read")))
-
-            request = replace(request, route=older.route, constraints=replace(request.constraints,
-                candidates=(local, *request.constraints.candidates)))
-            with mock.patch.object(fixture.server, "_aws_gate_spending", return_value=placement.AllowedHost()) as spending:
-                granted, = fixture.connect(request).replies()
+            granted, = fixture.connect(older).replies()
             assert isinstance(granted, wire.LocalPlacementGranted), granted
             self.assertEqual(granted.assignment.destination, local.destination)
-            self.assertNotIn(older.episode, fixture.server.reservations)
-            spending.assert_not_called()
 
     def test_waiting_for_the_guest_preserves_an_earlier_mac_hold(self) -> None:
         from scripts.build_queue.placement_test_support import (
