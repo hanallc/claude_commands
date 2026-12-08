@@ -1390,25 +1390,6 @@ class ReviewSaveAttempts:
                 record, _ = self._record(attempt)
                 self._remember(record, receipt)
 
-    def studio_answer_delivered(self, attempt: str, status: change_page.DeliveryStatus) -> bool:
-        """Check if the sender confirmed a saved Studio answer."""
-        with self._lock:
-            _, receipt = self._record(attempt)
-        if not isinstance(receipt, SavedReviewAttempt) or not receipt.words_saved:
-            return False
-        target, delivery_id = receipt.response_delivery, receipt.delivery_id
-        if (not isinstance(target, SavedReviewDelivery) or not isinstance(delivery_id, str)
-                or not target.row.endswith(f'/Studio/{delivery_id}')):
-            return False
-        page = change_page.ReviewPage(target.source, target.source.parent, (target.row,), '')
-        with status.locked():
-            try:
-                _ = status.path(page, target.row).stat()
-            except FileNotFoundError:
-                # Studio removes this delivery row after the sender confirms delivery.
-                return True
-        return False
-
     @contextmanager
     def retrying(self, attempt: str) -> Generator[ReviewSaveOutcome]:
         with self._lock:
@@ -1883,7 +1864,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 return None
             try:
                 with server.staff_read_scope():
-                    content = for_you_page.render(clear_token=server.new_item_token)
+                    content = for_you_page.render(clear_token=server.new_item_token, delivery_status=server.delivery_status)
             except (OSError, ValueError) as error:
                 print(f"review-links For you: {error}", file=sys.stderr)
                 self.html_response(503, for_you_page.unavailable())
@@ -1960,9 +1941,6 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         if route.path == review_page.PAGE_PATH:
             try:
                 fields = parse_qs(route.query)
-                if 'studio-answer' in fields:
-                    self.studio_answer_status(fields['studio-answer'])
-                    return None
                 delivery = server.item_delivery_pending(fields.get('delivery', [''])[0])
                 snapshot = server.review_cache.get()
                 if 'body' in fields and fields.get('view') == [review_page.ReviewBodyView.STUDIO_INLINE.value]:
@@ -3796,17 +3774,6 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         attempt = self.headers.get(review_page.SAVE_ATTEMPT_HEADER, '')
         return attempt if re.fullmatch(r'[0-9a-f]{32}', attempt) else ''
 
-    def studio_answer_status(self, values: list[str]) -> None:
-        if self.tailscale_refusal() or not self.same_origin():
-            self.json_response(403, {"reason": "Read the delivery from the console page."})
-            return
-        if len(values) != 1 or not re.fullmatch(r'[0-9a-f]{32}', values[0]):
-            self.json_response(400, {"reason": "The answer receipt is invalid."})
-            return
-        server = cast(ReviewLinksServer, self.server)
-        delivered = server.review_attempts.studio_answer_delivered(values[0], server.delivery_status)
-        self.json_response(200, {"delivered": delivered})
-
     def review_attempt_reply(self, outcome: ReviewSaveOutcome, *, hold_admission: bool = False) -> None:
         if isinstance(outcome, SavedReviewAttempt):
             self.json_response(200, {"outcome": "saved", **outcome.reply_fields()})
@@ -3937,22 +3904,22 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                                  and result_header == review_page.STUDIO_ANSWER_RECEIPT)
         receipt = SavedReviewAttempt(saved.words_saved, hold_id)
         failure_attempt = attempt or secrets.token_hex(16)
-        if isinstance(delivery := saved.delivery, change_page.MessageDelivery):
+        if studio_answer_receipt or not isinstance(delivery := saved.delivery, change_page.MessageDelivery):
+            server.review_attempts.finish(attempt, receipt)
+        else:
             receipt = replace(receipt, delivery_id=delivery.attempt)
             if (saved.submitted_type is review_items.ReviewType.RESPONSE
                     and isinstance(delivery.page, change_page.UserQuestionPage)
                     and delivery.page.saved.get('kind') == 'feedback'):
                 receipt = replace(receipt, response_delivery=ResponseFeedbackDeliveryTarget(
                     key, delivery.page.review_list, fields['feedback'][0]))
-            elif studio_answer_receipt or not studio_delivery:
+            elif not studio_delivery:
                 receipt = replace(receipt, response_delivery=SavedReviewDelivery(delivery.page.review_list, delivery.row))
             try:
                 server.review_attempts.prepare_delivery(attempt, replace(
                     receipt, delivery_outcome=ReviewDeliveryInProgress(failure_attempt)))
             except OSError as error:
                 print(f"review-links Review delivery preparation: {error}", file=sys.stderr)
-        else:
-            server.review_attempts.finish(attempt, receipt)
         result: dict[str, object] = {'answer':saved.answer, 'version':saved.version, 'delivery_pending':pending}
         if isinstance(saved.detail, review_page.ConfirmedReviewDetail):
             result.update(detail_html=saved.detail.body, detail_revision=saved.detail.revision)
@@ -3972,7 +3939,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             delivery = change_page.finish_verdict_cleanup(action_delivery, server.delivery_status)
             return self.deliver_review(server, delivery, report_outcome=report_outcome)
 
-        report_delivery = (studio_answer_receipt or not studio_delivery and (replay or response_send or action_feedback)
+        report_delivery = (not studio_delivery and (replay or response_send or action_feedback)
                            or not replay and result_header == '1')
         if report_delivery:
             outcome = deliver_saved(report_outcome=True) if pending else change_page.DeliveryConfirmed()
@@ -3980,13 +3947,6 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 receipt = self.record_review_delivery(server, attempt, receipt, outcome, failure_attempt)
             if action_feedback:
                 result.update(words_delivery_result(outcome), action_feedback=True)
-            elif studio_answer_receipt:
-                result.update(words_delivery_result(outcome))
-                if not isinstance(outcome, change_page.DeliveryConfirmed):
-                    result['studio_answer_attempt'] = failure_attempt
-                    _ = self.record_review_delivery(server, failure_attempt, receipt, outcome, failure_attempt)
-                elif attempt:
-                    _ = self.record_review_delivery(server, attempt, receipt, outcome, failure_attempt)
             elif not studio_delivery and not attempt:
                 result.update(held_delivery_result(outcome, not pending))
             result['delivery_pending'] = False
@@ -4005,6 +3965,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                     self.file_review_failure(failure.message, fields, failure.failure_attempt)
             return
         result.update(receipt.reply_fields())
+        if studio_answer_receipt:
+            result.update(words_receipt=True, words_delivery='pending')
         with server.item_delivery(pending) as check:
             if check:
                 result['delivery'] = check

@@ -412,12 +412,9 @@ class RegistrationTests(RegistrationFixture):
 
 @final
 class RefusalQuestionTitleTests(unittest.TestCase):
-    def test_refusal_title_contains_one_question_sentence(self) -> None:
-        for title in ("The unit is blocked. Close Q828?", "Stop now! Close Q828?", 'The unit said "Stop." Close Q828?'):
-            with self.subTest(title=title), self.assertRaisesRegex(ValueError, "Give --question as one question"):
-                _ = registration.check_refusal_question(title)
-        self.assertEqual(registration.check_refusal_question("Can the unit use version 1.2?"),
-                         "Can the unit use version 1.2?")
+    def test_refusal_title_allows_periods_before_the_question_mark(self) -> None:
+        title = "Can the U.S. build run?"
+        self.assertEqual(registration.check_refusal_question(title), title)
 
 
 class QuestionIdentityTests(RegistrationFixture):

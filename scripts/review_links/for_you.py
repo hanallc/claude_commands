@@ -24,7 +24,8 @@ from scripts.for_you.action import (
 )
 from scripts.direct import recorder_state
 from scripts.lib import atomic_file, conf, file_lock, tailscale
-from scripts.production import list_exchange, record_store, staff, update_registration
+from scripts.production import change_routing, delivery_state, list_exchange, record_store, staff, update_registration
+from scripts.production.issues import source_paths as issue_source_paths
 from scripts.rebuild import need
 from scripts.review_links import page_frame
 from scripts.statusline import rebuild_row
@@ -32,6 +33,7 @@ from scripts.whoami import github_unlock
 
 if TYPE_CHECKING:
     from scripts.production.producer_map import ProducerMapSnapshot
+    from scripts.review_links.change_page import DeliveryStatus
 
 
 @dataclass(frozen=True)
@@ -80,6 +82,13 @@ class ActionRequesterName:
 
 
 @dataclass(frozen=True)
+class RefusalAnswerDelivery:
+    """A saved answer with an active Studio delivery."""
+
+    error: str | None = None
+
+
+@dataclass(frozen=True)
 class ForYouRow:
     """One action card or one machine card with its open rebuild requests."""
 
@@ -109,6 +118,7 @@ class ForYouRow:
     question_href: str = ""
     studio_filing_error: update_registration.StudioFilingReason | None = None
     refusal: update_registration.RefusalCard | None = None
+    refusal_delivery: RefusalAnswerDelivery | None = None
 
     @property
     def is_question_card(self) -> bool:
@@ -453,11 +463,53 @@ def _refusal_question_paths(sources: list[Path], unavailable: list[UnavailableSo
     return paths
 
 
+def _refusal_answer_deliveries(questions: Mapping[Path, update_registration.QuestionRecord],
+                               sources: list[Path], unavailable: list[UnavailableSource],
+                               status: DeliveryStatus | None) -> dict[Path, RefusalAnswerDelivery]:
+    """Read the active attempts and failure records that Studio uses for retries."""
+    from scripts.review_links import change_page
+
+    try:
+        if status is None:
+            status = change_page.DeliveryStatus(change_routing.review_root(sources=sources))
+        paths = issue_source_paths(status.root, change_page.DELIVERY_PREFIX + "*", sources=sources)
+    except (OSError, ValueError) as error:
+        unavailable.append(UnavailableSource("refusal answer delivery", str(error), partial=True))
+        return {}
+    deliveries: dict[Path, RefusalAnswerDelivery] = {}
+    for path in paths:
+        try:
+            fields = delivery_state.read_fields(path)
+            match fields.get("user_answer"):
+                case {"kind": "answer", "source": str(source), "studio_delivery_row": str(row)}:
+                    question_path = Path(source)
+                case _:
+                    continue
+            question_path = question_path.resolve()
+            if question_path not in questions:
+                continue
+            intent = delivery_state.decode_slot(fields.get("verdict"), "verdict")
+            if not isinstance(intent, delivery_state.DeliveryIntent):
+                continue
+            page = change_page.ReviewPage(question_path, question_path.parent, (row,), "")
+            sources.append(status.closeout_path(page, row))
+            failure = status.failed_delivery(page, row)
+            detail = failure.last_error if isinstance(failure, change_page.FailedDelivery) and failure.attempt == intent.attempt else None
+            if detail is not None or question_path not in deliveries:
+                deliveries[question_path] = RefusalAnswerDelivery(detail)
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            unavailable.append(UnavailableSource("refusal answer delivery", str(error), partial=True))
+    return deliveries
+
+
 def _refusal_question_rows(names: Mapping[str, str], sources: list[Path],
-                           unavailable: list[UnavailableSource]) -> list[ForYouRow]:
+                           unavailable: list[UnavailableSource], status: DeliveryStatus | None) -> list[ForYouRow]:
     from scripts.production import the_list
 
     rows: list[ForYouRow] = []
+    closed: dict[Path, update_registration.QuestionRecord] = {}
     now = the_list.now()
     for path in _refusal_question_paths(sources, unavailable):
         try:
@@ -465,7 +517,13 @@ def _refusal_question_rows(names: Mapping[str, str], sources: list[Path],
         except (OSError, ValueError, update_registration.RegistrationFailure) as error:
             unavailable.append(UnavailableSource(f"refusal question {path.name}", str(error), partial=True))
             continue
-        if question.status != "open" or "permission_refusals" not in question.item:
+        if "permission_refusals" not in question.item:
+            continue
+        if question.status == "closed":
+            if question.item.get("closed_by") == "nate":
+                closed[question.path.resolve()] = question
+            continue
+        if question.status != "open":
             continue
         key = update_registration.staff_question_source_key(question)
         href = ""
@@ -496,6 +554,13 @@ def _refusal_question_rows(names: Mapping[str, str], sources: list[Path],
                               "", question.item["since"], "open", "automatic", "",
                               requester_reference=question.asker, question_href=href, studio_filing_error=reason,
                               refusal=update_registration.refusal_card(question.item)))
+    if closed:
+        for path, delivery in _refusal_answer_deliveries(closed, sources, unavailable, status).items():
+            question = closed[path]
+            rows.append(ForYouRow(update_registration.staff_question_source_key(question), "action", question.item["text"],
+                                  "", "", "", names.get(question.asker, question.asker), question.item.get("question", ""),
+                                  "", question.item["since"], "open", "automatic", "", requester_reference=question.asker,
+                                  refusal=update_registration.refusal_card(question.item), refusal_delivery=delivery))
     return rows
 
 
@@ -692,7 +757,8 @@ def read(config: Path | None = None, *,
          rebuild: rebuild_row.RebuildAnswer | None = None, members: staff.StaffSnapshot | None = None,
          include_running_revision: bool = True, include_status_reasons: bool = False,
          watch: need.SourceWatch | None = None,
-         skipped_action: Callable[[Path, Exception], None] | None = None, check_github: bool = False
+         skipped_action: Callable[[Path, Exception], None] | None = None, check_github: bool = False,
+         delivery_status: DeliveryStatus | None = None,
          ) -> ForYouSnapshot:
     """Read both stores and the comparison cache."""
     config = conf.path(rebuild_row.DEFAULT_CONFIG) if config is None else config
@@ -738,7 +804,7 @@ def read(config: Path | None = None, *,
     rows = [action_row(record, names.get(record.requested_by, record.requested_by)) for record in records]
     sources: list[Path] = []
     refusal_failures: list[UnavailableSource] = []
-    refusal_rows = _refusal_question_rows(names, sources, refusal_failures)
+    refusal_rows = _refusal_question_rows(names, sources, refusal_failures, delivery_status)
     unavailable.extend(refusal_failures)
     if watch is not None:
         for path in sources:
@@ -845,10 +911,11 @@ def read(config: Path | None = None, *,
                           uses_retained_store_count=uses_retained_store_count)
 
 
-def read_for_console(*, include_running_revision: bool = False) -> ForYouSnapshot:
+def read_for_console(*, include_running_revision: bool = False,
+                     delivery_status: DeliveryStatus | None = None) -> ForYouSnapshot:
     """Read the cards and count for the console. Skip unreadable action records."""
     return read(include_running_revision=include_running_revision, skipped_action=lambda _path, _error: None,
-                check_github=True)
+                check_github=True, delivery_status=delivery_status)
 
 
 def read_for_status_line(config: Path | None = None, *,

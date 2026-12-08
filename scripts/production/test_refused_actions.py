@@ -597,7 +597,10 @@ class RefusedActionTests(RefusedActionFixture):
         words[-3] = "Keep it: The runtime can keep the file."
         message = "Put the exact command in backticks in an answer that asks Nate to run it."
         for effect in ("Nate can RUN mv old new.", "Nate runs mv old new.", "Rerun mv old new.",
-                       "Nate can run it with ` `.", "Run the check from the `build` folder.", "Run from ` build `."):
+                       "Nate can run it with ` `.", "Run the check from the `build` folder.", "Run from ` build `.",
+                       "Can you please run make check.", "Would you kindly rerun make check.",
+                       "Can you safely run make check.",
+                       "Run make check in `build folder`.", "Run make check from `./build`."):
             with self.subTest(effect=effect), redirect_stderr(io.StringIO()) as errors:
                 words[-1] = f"Move it: {effect}"
                 self.assertEqual(refused_actions.main(words), 1)

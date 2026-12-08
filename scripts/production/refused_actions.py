@@ -33,8 +33,9 @@ _CLOSED_REPAIRS_PER_SCAN = 4
 _CLOSED_REPAIR_SECONDS = 1.0
 _LABEL_FIELDS = ("command", "code", "file_path", "notebook_path", "url", "pattern", "query", "prompt")
 _RUN_FOR_NATE = re.compile(
-    r"(?:^|[.!?;]\s+)(?:(?:yes|no|nate),\s+)?(?:(?:please|then)\s+)*(?:run|rerun)\b"
-    + r"|\b(?:nate|you)\s+(?:(?:can|could|may|must|should|will|to|needs? to|has to|have to)\s+)?(?:runs?|reruns?)\b",
+    r"(?:^|[.!?;]\s+)(?:(?:yes|no|nate),\s+)?(?:(?:please|then|kindly|go ahead and)\s+)*(?:run|rerun)\b"
+    + r"|\b(?:nate|you)\s+(?:(?:can|could|may|might|must|should|will|would|to|needs? to|has to|have to"
+    + r"|is to|please|then|now|just|first|\w+ly)\s+)*(?:runs?|reruns?)\b",
     re.IGNORECASE,
 )
 _ANSWER_CODE = re.compile(r"(?<![\\`])(?P<fence>`+)(?!`)(?P<code>.+?)(?<!`)(?P=fence)(?!`)")
@@ -629,10 +630,13 @@ def _file_answers(options: RefusalArguments) -> tuple[update_registration.Refusa
         if separator < 0 or not answer or not effect or record_store.has_line_break(value):
             raise ValueError('Use --answer "<answer>: <what it does>" on one line.')
         for words in (answer, effect):
-            if _RUN_FOR_NATE.search(_ANSWER_CODE.sub(" ", words)) and not any(
-                    " " in code or "/" in code for code in
-                    (match["code"].strip() for match in _ANSWER_CODE.finditer(words))):
-                raise ValueError(_RUN_ANSWER_HELP)
+            prose = _ANSWER_CODE.sub(lambda match: " " * len(match[0]), words)
+            for request in _RUN_FOR_NATE.finditer(prose):
+                # Use the span after the verb so a later folder reference cannot count.
+                span = _ANSWER_CODE.match(words[request.end():].lstrip())
+                command = span["code"].strip() if span else ""
+                if " " not in command and "/" not in command:
+                    raise ValueError(_RUN_ANSWER_HELP)
         answers.append(update_registration.RefusalAnswer(answer, effect))
     return tuple(answers)
 

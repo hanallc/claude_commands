@@ -11516,26 +11516,36 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertIn(words, cast(str, retry.args[2]))
         self.assertEqual(case.status.slots(delivery.page, delivery.row).intents(), ())
 
-    def test_held_studio_answer_returns_its_delivery_receipt(self) -> None:
+    def test_held_studio_answer_returns_its_save_receipt_before_delivery(self) -> None:
         case, key, row = self.filed_studio_team_question()
         data = self.server.review_cache.get().body(key, view=review_page.ReviewBodyView.STUDIO_INLINE, studio_item=row.key)
         shown = re.search(rb'name="revision" value="([^"]+)"', data)
         assert shown is not None
         body = case.body(key, "answer", "Use the wide layout.") + "&" + urlencode({"revision": shown[1].decode()})
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=10\n")
-        with patch.object(change_page, "send_to_staff", return_value="sent") as send:
+        sending, release = threading.Event(), threading.Event()
+
+        def send_answer(*_args: object, **_kwargs: object) -> str:
+            sending.set()
+            return "sent" if release.wait(5) else "pending"
+
+        with patch.object(change_page, "send_to_staff", side_effect=send_answer) as send:
             status, marker, held = self.held_http("POST", review_page.PAGE_PATH, body.encode(), headers={
                 "Content-Type": "application/x-www-form-urlencoded", send_hold.HOLD_HEADER: "1",
                 review_page.DELIVERY_RESULT_HEADER: "studio-answer"})
             self.assertEqual((status, marker), (202, "held"), held)
             send.assert_not_called()
             endpoint = f"{send_hold.HOLD_PATH}/{held['hold']}"
-            self.assertEqual(self.held_http("POST", endpoint + "/send")[0], 200)
-            status, _, reply = self.held_http("GET", endpoint)
-            self.assertEqual(status, 200, reply)
-            self.assertIs(reply.get("words_saved"), True)
-            self.assertEqual(reply.get("words_delivery"), "delivered")
-            self.assertEqual(self.held_http("GET", endpoint)[2], reply)
+            try:
+                self.assertEqual(self.held_http("POST", endpoint + "/send")[0], 200)
+                status, _, reply = self.held_http("GET", endpoint)
+                self.assertEqual(status, 200, reply)
+                self.assertIs(reply.get("words_saved"), True)
+                self.assertEqual(reply.get("words_delivery"), "pending")
+                self.assertTrue(sending.wait(2))
+                self.assertEqual(self.held_http("GET", endpoint)[2], reply)
+            finally:
+                release.set()
         send.assert_called_once()
 
     def test_studio_answer_retries_when_the_team_record_write_fails(self) -> None:

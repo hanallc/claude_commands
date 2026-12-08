@@ -133,18 +133,25 @@ def card(row: for_you.ForYouRow, *,
          targets: Mapping[int, item_links.ItemLinkTarget] = item_links.NO_ITEM_TARGETS,
          producers: producer_map.ProducerMapSnapshot | None = None) -> str:
     """Show the action details and the command in two columns."""
+    delivery_attr = ''
+    delivery_status = ''
+    if row.refusal_delivery is not None:
+        delivery_attr = ' data-refusal-delivery'
+        error = row.refusal_delivery.error
+        message = 'Sending answer.' if error is None else 'Answer saved. Delivery failed: ' + error
+        delivery_status = f'<p data-refusal-status role="status">{html.escape(message)}</p>'
     if row.refusal is not None:
         if row.question_href:
             tools = ('<div class="refusal-tools">' + question_link(row, label='Ask question', control='ask')
                      + question_link(row, label='Later', control='later') + '</div>')
             status = '<p data-refusal-status role="status" hidden></p>'
         else:
-            tools, status = '', question_link(row)
+            tools, status = '', delivery_status or question_link(row)
         body = refusal_content(row.title, row.refusal, tools=tools, answerable=bool(row.question_href), targets=targets) + status
         revision = hashlib.sha256((row.clear_id + "\0" + body).encode()).hexdigest()
         key = html.escape(row.key, quote=True)
         return (f'<article class="for-you-refusal" data-action="{key}" data-list-item-focus="{key}"'
-                f' tabindex="-1" data-card-revision="{revision}">{body}</article>')
+                f' tabindex="-1" data-card-revision="{revision}"{delivery_attr}>{body}</article>')
     if (decision := row.decision) is not None:
         sentences = (("You approve:", decision.approves), ("After you say go:", decision.after_go),
                      ("If you do nothing:", decision.if_nothing))
@@ -175,7 +182,7 @@ def card(row: for_you.ForYouRow, *,
     focus_attr = (f' data-list-item-focus="{html.escape(row.key, quote=True)}" tabindex="-1"'
                   if row.is_question_card or isinstance(row.item, ActionListItem) else "")
     if row.is_question_card:
-        body += f'</div><div>{question_link(row)}{metadata}</div>'
+        body += f'</div><div>{delivery_status or question_link(row)}{metadata}</div>'
     else:
         where = (f"Type this in the {row.tab} tab." if row.tab else row.card_kind.direction
                  or ("Run " + for_you.machine_location(row.machine) + (f" in {row.cwd}." if row.cwd else ".")))
@@ -187,14 +194,14 @@ def card(row: for_you.ForYouRow, *,
         clear_attr = f' data-clear-id="{html.escape(row.clear_id, quote=True)}"'
     revision = hashlib.sha256((row.clear_id + "\0" + body).encode()).hexdigest()
     return (f'<article class="for-you-card" data-action="{html.escape(row.key, quote=True)}"'
-            + clear_attr + focus_attr
+            + clear_attr + focus_attr + delivery_attr
             + f' data-card-revision="{revision}">{body}</article>')
 
 
-def render(*, clear_token: str = "") -> bytes:
+def render(*, clear_token: str = "", delivery_status: change_page.DeliveryStatus | None = None) -> bytes:
     """Render the open cards with the shared page heading and live status."""
     started, read_at = time.perf_counter(), time.time()
-    snapshot = for_you.read_for_console(include_running_revision=True)
+    snapshot = for_you.read_for_console(include_running_revision=True, delivery_status=delivery_status)
     settings = conf.read("review_links")
     heading = page_frame.title("For you", "review", SCRIPT_VERSION)
     return _render(snapshot, started, read_at, heading, settings.number("page_refresh_seconds"),
@@ -226,6 +233,9 @@ def _render(snapshot: for_you.ForYouSnapshot | None, started: float, read_at: fl
             show_partial = open_count.affected_parts != (for_you.ForYouCountPart.REBUILD_COMPARISON,)
             if show_partial:
                 count_attr += ' data-count-stale'
+        if (not isinstance(open_count, for_you.PartialOpenCount)
+                or for_you.ForYouCountPart.REFUSAL_QUESTIONS not in open_count.affected_parts):
+            count_attr += ' data-refusal-read-complete'
         rows = snapshot.open_rows
         try:
             names = staff_names.StaffNames(snapshot.members)
@@ -249,6 +259,7 @@ def _render(snapshot: for_you.ForYouSnapshot | None, started: float, read_at: fl
     unavailable_hidden = " hidden" if count_attr and not (source_notice or show_partial) else ""
     body = (STYLE + heading
             + '<p class="for-you-notice" data-for-you-notice role="alert" hidden></p>'
+            + '<p data-for-you-answer-sent role="status" hidden>Answer sent.</p>'
             + f'<div data-for-you-cards data-refresh-seconds="{refresh_seconds}" '
             + f'data-clear-token="{html.escape(clear_token, quote=True)}" '
             + f'data-review-path="{REVIEW_PATH}" '
@@ -343,6 +354,7 @@ SCRIPT = r'''(() => {
  const readError=unavailable.querySelector('[data-for-you-read-error]');
  const sources=unavailable.querySelector('[data-for-you-sources]');
  const notice=document.querySelector('[data-for-you-notice]');
+ const sent=document.querySelector('[data-for-you-answer-sent]');
  const pending=new Set(),cleared=new Set();
  function drawCards(){
   let hidden=0;
@@ -358,8 +370,8 @@ SCRIPT = r'''(() => {
   frame?.dispatchEvent(new Event('for-you-snapshot',{bubbles:true}));
  }
  function apply(fresh){
-  const keepRefusal=card=>card.matches('.for-you-refusal') &&
-   (pending.has(card.dataset.action) || card.hasAttribute('data-refusal-unsent'));
+  const keepRefusal=card=>pending.has(card.dataset.action) ||
+   (!fresh && card.hasAttribute('data-refusal-delivery'));
   const button=document.activeElement;
   const focused=button?.matches('[data-copy-code]') && button.closest('[data-action]')?.dataset.action;
   const old=new Map([...cards.querySelectorAll('[data-action]')].map(node=>[node.dataset.action,node]));
@@ -372,7 +384,10 @@ SCRIPT = r'''(() => {
   });
   for(const node of old.values()){
    if(keepRefusal(node)) next.push(node);
-   else node.remove();
+   else{
+    if(fresh?.hasAttribute('data-refusal-read-complete') && node.hasAttribute('data-refusal-delivery')) sent.hidden=false;
+    node.remove();
+   }
   }
   let previous=unavailable;
   for(const node of next){
@@ -434,6 +449,7 @@ SCRIPT = r'''(() => {
   const path=cards.dataset.reviewPath;
   const query=new URLSearchParams({body:key,view:'studio-inline',item});
   pending.add(key);
+  sent.hidden=true;
   buttons.forEach(choice=>choice.disabled=true);
   status.textContent='Sending answer.';status.hidden=false;
   drawCards();
@@ -456,11 +472,7 @@ SCRIPT = r'''(() => {
    if(!answer.ok) throw new Error(result?.reason || 'The answer failed.');
    if(!result?.words_saved) throw new Error('Could not confirm that the answer saved.');
    saved=true;
-   if(result.words_delivery==='delivered') status.textContent='Answer sent.';
-   else{
-    card.dataset.refusalUnsent=result.studio_answer_attempt ?? '';
-    status.textContent='Answer saved. '+(result.send_failure || 'The sender has not confirmed delivery.');
-   }
+   card.setAttribute('data-refusal-delivery','');
   }catch(error){
    status.textContent=error.message || 'The answer failed.';
   }finally{
@@ -498,20 +510,6 @@ SCRIPT = r'''(() => {
    if(!current()) return;
    const fresh=page.querySelector('[data-for-you-cards]');
    if(!fresh) throw new Error('The page has no action list.');
-   const unsent=[...cards.querySelectorAll('[data-refusal-unsent]')];
-   const delivered=await Promise.all(unsent.map(async card=>{
-    const attempt=card.dataset.refusalUnsent;
-    if(!attempt) return false;
-    const query=new URLSearchParams({'studio-answer':attempt});
-    try{
-     const receipt=await fetch(cards.dataset.reviewPath+'?'+query,{cache:'no-store',signal:pageRequestSignal()});
-     return receipt.ok && (await receipt.json()).delivered===true;
-    }catch{return false;}
-   }));
-   if(!current()) return;
-   delivered.forEach((confirmed,index)=>{
-    if(confirmed) unsent[index].remove();
-   });
    const facts=pageRefreshFacts(page);
    live.setStatusLimits(page.querySelector('[data-page-status]')?.dataset.statusOptions);
    apply(fresh);

@@ -491,8 +491,14 @@ class ReviewPageTests(unittest.TestCase):
 
                 if action == 'Answer':
                     snapshot = review_page.build_snapshot(self.root)
-                    _ = review_page.submit(self.root, self.refusal_answer(snapshot, key, 'Keep the draft.'),
-                                           self.status, snapshot=snapshot)
+                    receipt = review_page.submit(self.root, self.refusal_answer(snapshot, key, 'Keep the draft.'),
+                                                 self.status, snapshot=snapshot)
+                    pending, = (row for row in for_you.read().open_rows if row.key == key)
+                    self.assertEqual(pending.refusal_delivery, for_you.RefusalAnswerDelivery())
+                    assert isinstance(receipt.delivery, change_page.MessageDelivery)
+                    with patch.object(change_page, 'send_to_staff', return_value='sent'):
+                        self.assertIsInstance(change_page.deliver_with_outcome(receipt.delivery, self.status),
+                                              change_page.DeliveryConfirmed)
                 elif action == 'Close':
                     notice = the_list.PageItemNotice('close-refusal', 'Studio: nate closed the item.', 'remove', '')
                     _ = the_list.close(keeper, identity, 'Closed in Studio.', source=source, notice=notice)
