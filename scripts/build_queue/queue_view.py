@@ -18,7 +18,7 @@ from typing import cast
 
 from scripts.build_queue.scope_activity import ScopeProcesses, LiveBuildRun, NotServiceSlice
 from scripts.build_queue import admission_protocol as wire, cloud_progress, progress_profile, rustc_cpu
-from scripts.build_queue.admission_wire import ReservedCloudSlot
+from scripts.build_queue.admission_wire import ReservedCloudSlot, WaitingForCloudSlot, cloud_queue_time
 from scripts.build_queue.admission_records import (reason_phrase as reason_phrase, behind_place as behind_place,
     eligible_head_position as eligible_head_position)
 from scripts.build_queue.queue_evidence import step_labels as step_labels
@@ -962,18 +962,18 @@ class WaitingBuild:
 def waiting_builds(model: QueueModel) -> list[WaitingBuild | wire.CloudRow]:
     """Show waits in service order. A reserved cloud slot is already past admission."""
     local = [WaitingBuild(index, step) for index, step in enumerate(model.reading.view.waiting, 1)]
+    cloud_waits = [row for row in cloud_rows(model) if isinstance(row.wait, wire.CloudSlotWait)]
     cloud: dict[tuple[wire.Owner, float], wire.CloudRow] = {}
     rows: list[WaitingBuild | wire.CloudRow] = []
-    for row in cloud_rows(model):
-        if isinstance(row.wait, wire.CloudSlotWait):
-            if isinstance(row.wait.state, ReservedCloudSlot):
-                rows.append(row)
-            else:
-                cloud[row.owner, row.since] = row
+    for row in cloud_waits:
+        assert isinstance(row.wait, wire.CloudSlotWait)
+        if isinstance(row.wait.state, ReservedCloudSlot):
+            rows.append(row)
+        else:
+            cloud[row.owner, row.since] = row
     ordered = model.reading.explanation.ordered
     if not cloud or not any((wire.Owner(row["pid"], row["start_time"]), row["since"]) in cloud for row in ordered):
-        # Older readings publish the local and cloud orders separately.
-        return [*rows, *local, *cloud.values()]
+        return _legacy_wait_order(local, cloud_waits)
     local_by_step = {(row.step.pid, row.step.since): row for row in local}
     for row in ordered:
         key = row["pid"], row["since"]
@@ -984,6 +984,29 @@ def waiting_builds(model: QueueModel) -> list[WaitingBuild | wire.CloudRow]:
             rows.append(local_by_step.pop(key))
     rows.extend(local_by_step.values())
     rows.extend(cloud.values())
+    return rows
+
+
+def _legacy_wait_order(local: list[WaitingBuild], cloud: list[wire.CloudRow]) -> list[WaitingBuild | wire.CloudRow]:
+    """Interleave rows when the service supplies separate orders."""
+    rows: list[WaitingBuild | wire.CloudRow] = list(local)
+
+    def time_key(row: wire.CloudRow) -> tuple[float, int, str]:
+        return cloud_queue_time(row.place, row.since)
+
+    for wait in sorted(cloud, key=time_key):
+        order_time = time_key(wait)[0]
+        position = next((index for index, row in enumerate(rows)
+                         if (row.step.since if isinstance(row, WaitingBuild) else time_key(row)[0]) > order_time),
+                        len(rows))
+        rows.insert(position, wait)
+
+    cloud_order = (row for row in cloud if isinstance(row.wait, wire.CloudSlotWait)
+                   and isinstance(row.wait.state, WaitingForCloudSlot))
+    for index, row in enumerate(rows):
+        if (isinstance(row, wire.CloudRow) and isinstance(row.wait, wire.CloudSlotWait)
+                and isinstance(row.wait.state, WaitingForCloudSlot)):
+            rows[index] = next(cloud_order)
     return rows
 
 

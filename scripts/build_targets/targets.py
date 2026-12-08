@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from scripts.build_targets import target_config
+from scripts.build_targets.local_eligibility import local_command_eligibility as local_command_eligibility
 from scripts.build_targets.target_config import (
     AnyEligibleTarget as AnyEligibleTarget,
     LocalRequired as LocalRequired,
@@ -170,20 +171,6 @@ class TargetSnapshot:
     states: tuple[TargetState, ...]
     claims: tuple[mac_test.HeldClaim, ...]
     backoff: eligibility.BackoffState
-
-
-def local_command_eligibility(target: LocalTarget, repo_root: Path) -> EligibleTarget | ExcludedTarget:
-    """Read local eligibility without loading target status."""
-    from scripts.mac_test import eligibility
-
-    registry = target_config.read_registry()
-    if not target_config.target_enabled(registry, target.name):
-        return ExcludedTarget(target, "off")
-    repository = eligibility.repository_identity(repo_root)
-    if isinstance(repository, eligibility.KnownRepository) and isinstance(target_config.lane_limit(
-            registry, target.name, repository.policy_name), target_config.ClosedLane):
-        return ExcludedTarget(target, "repo")
-    return EligibleTarget(target)
 
 
 def target_eligibility(

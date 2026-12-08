@@ -35,6 +35,7 @@ from scripts.build_hold.owning_session import NoOwningSession, OwningSession
 from scripts.build_hold import override_guard
 from scripts.mac_test import claim_state
 from scripts.build_targets.execution_transport import HanaGpuNextestTransport, SshCommandTransport
+from scripts.build_targets.local_eligibility import local_command_eligibility as local_command_eligibility
 from scripts.lib import cancellation, conf, process_lineage
 from scripts.lib.display_text import display_field
 from scripts.lib.process_lineage import (
@@ -1124,12 +1125,6 @@ def ssh_target_config(target: SshTarget) -> eligibility.OffloadConfig | Excluded
         return ExcludedTarget(target, 'Hana requires an exact queue assignment')
 
     return eligibility.read_config(target.settings, target=target.name)
-
-
-def local_command_eligibility(target: LocalTarget, repo_root: Path) -> EligibleTarget | ExcludedTarget:
-    from scripts.build_targets.targets import local_command_eligibility as read_local_eligibility
-
-    return read_local_eligibility(target, repo_root)
 
 
 def command_pinned_eligible(args: CliArguments, routing: Routing) -> int:

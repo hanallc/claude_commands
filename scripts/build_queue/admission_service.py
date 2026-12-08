@@ -5345,8 +5345,10 @@ class AdmissionServer:
                 _ = self._end_if_finished(episode, record)
         evidence_keys: PlacementEvidenceKeys = {}
         self._settle_attempt_reports(evidence_keys)
+        # Count after releases. The placement walk adds each new cloud grant.
+        slots_used = self._cloud_slots_used()
         remote_start_hold_seconds = self.configuration.remote_start_hold_seconds
-        self._prepare_placements(evidence_keys, remote_start_hold_seconds)
+        self._prepare_placements(evidence_keys, remote_start_hold_seconds, slots_used)
         self._refresh_direct_landing_tests()
         self._mark_gpu_claims()
         self.local_holds = self._local_hold_reasons()
@@ -5360,12 +5362,12 @@ class AdmissionServer:
         verify_slots = self._verify_slot_requests(inputs, policy.repository_runs)
         inputs = replace(inputs, verify_slot_requests={owner: slot.run_key for owner, slot in verify_slots.items()})
         cloud_waiters, cloud_grants = self._cloud_grant_candidates(captured.full_order, self.configuration.cloud_gate_lane)
-        inputs, deferred = self._placement_pass(inputs, captured.full_order, self.configuration,
-                                                evidence_keys, cloud_grants)
+        inputs, deferred, slots_used = self._placement_pass(inputs, captured.full_order, self.configuration,
+                                                            evidence_keys, cloud_grants, slots_used)
         cloud_started = any(waiting.request.episode in self.reservations for waiting in cloud_waiters)
         self.last_cloud_waiters = tuple(waiting for waiting in cloud_waiters
                                         if self.waiters.get(waiting.request.episode) is waiting)
-        self._publish_cloud_waits(inputs.now, self.configuration, self.last_cloud_waiters)
+        self._publish_cloud_waits(inputs.now, self.configuration, self.last_cloud_waiters, slots_used)
         # The placement pass rebuilds the local order from the queue order. Remove held waiters again.
         inputs, returned = with_guest_claim_returns(without_owners(inputs, held_owners),
                                                     captured.queue_order, deferred, policy)
@@ -5379,7 +5381,6 @@ class AdmissionServer:
         self.last_inputs, self.last_result, self.last_policy = inputs, result, policy
         by_owner = {records.waiter_owner(waiting.row): episode for episode, waiting in self.waiters.items()}
         starts = [row for row in result.rows if isinstance(row.admission, gate.ProposedAdmission)]
-        slots_used = self._cloud_slots_used() if starts else 0
         # Each decision records room before its start. The loan comes from runs active before the pass.
         loan = None
         if self.host == "natedev" and starts and isinstance(room := result.policy.room, records.MemoryRoom):
@@ -5414,7 +5415,7 @@ class AdmissionServer:
         self._retry_guest_cleanup_actions()
         full_order = self._full_queue_order(captured.ranked_waiters)
         visible_order = self._visible_queue_order(full_order)
-        published = self._project_replies(full_order)
+        published = self._project_replies(full_order, slots_used=slots_used)
         assert isinstance(published, PublishedReplies)
         self._send_local_waits(published, inputs, self.last_result, config)
         self._publish_replies(published, placement_keys=evidence_keys)
@@ -5587,9 +5588,12 @@ class AdmissionServer:
         placed = sum(_holds_scaler_slot(saved) for saved in self.assignments.values())
         return legacy + placed
 
-    def _cloud_slots_full(self) -> bool:
-        return (not isinstance(self.configuration, gate.UsableAdmissionConfiguration)
-                or isinstance(self._cloud_gate_limit_refusal(self._cloud_slots_used()), records.AwsGateLimitReached))
+    def _cloud_slots_full(self, slots_used: int | None) -> bool:
+        configuration = self.configuration
+        if not isinstance(configuration, gate.UsableAdmissionConfiguration):
+            return True
+        used = self._cloud_slots_used() if slots_used is None else slots_used
+        return used >= configuration.cloud_gate_lane_count
 
     def _cloud_gate_limit_refusal(self, slots_used: int
                                  ) -> records.AwsGateLimitReached | records.NoAwsGateRefusal:
@@ -5648,9 +5652,9 @@ class AdmissionServer:
         return waits, grants
 
     def _publish_cloud_waits(self, now: float, configuration: gate.UsableAdmissionConfiguration,
-                             waiting_cloud: Iterable[WaitingAdmission]) -> None:
+                             waiting_cloud: Iterable[WaitingAdmission], slots_used: int) -> None:
         config = configuration.config
-        reason = wire.CloudSlotWait(self._cloud_slots_used(), configuration.cloud_gate_lane_count)
+        reason = wire.CloudSlotWait(slots_used, configuration.cloud_gate_lane_count)
         for position, waiting in enumerate(waiting_cloud, 1):
             snapshot = AdmissionWaitSnapshot(records.AdmissionDecision("hold", 0, 0, 0, 0),
                 replace(waiting.request.profile.peak, bytes=0), (), 0,
@@ -6035,13 +6039,15 @@ class AdmissionServer:
             reservations.append(row)
         return records.LocalAdmissionOccupancy(tuple(reservations), self._verify_run_owners())
 
-    def _project_replies(self, full_order: list[tuple[Path, records.RankedWaiter]]) -> PublishedReplies | NoPass:
+    def _project_replies(self, full_order: list[tuple[Path, records.RankedWaiter]], *,
+                         slots_used: int | None = None) -> PublishedReplies | NoPass:
         if (not isinstance(self.configuration, gate.UsableAdmissionConfiguration)
                 or not isinstance(self.last_inputs, records.QueueInputs)
                 or not isinstance(self.last_policy, records.AdmissionPolicy)
                 or not isinstance(self.last_result, gate.PassResult)):
             return NoPass()
-        slots_used = self._cloud_slots_used()
+        if slots_used is None:
+            slots_used = self._cloud_slots_used()
         providers = _provider_configuration()
         hidden = self._hidden_speculative_waits()
         ordered = self._published_queue_order(self._visible_queue_order(full_order), hidden)
@@ -7849,7 +7855,7 @@ done
         return placement.EvidenceNeeded(reason)
 
     def _candidate_eligibility(self, request: wire.PlacementRequest, keys: PlacementEvidenceKeys,
-                               mac_busy_refusals: Mapping[str, float]
+                               mac_busy_refusals: Mapping[str, float], *, slots_used: int | None = None
                                ) -> tuple[tuple[placement.CandidateEligibility, ...], placement.ResourceHolder,
                                           dict[placement.PlacementDestination, placement.ResourceHolder]]:
         result: list[placement.CandidateEligibility] = []
@@ -7896,7 +7902,7 @@ done
                         and retry.reason == MAC_LINUX_NO_ANSWER and isinstance(permitted, placement.EvidenceNeeded)):
                     permitted = placement.TemporaryExclusion(MAC_LINUX_NO_ANSWER)
                 if (destination.provider == "scaler" and isinstance(permitted, placement.AllowedHost)
-                        and self._cloud_slots_full()):
+                        and self._cloud_slots_full(slots_used)):
                     permitted = CLOUD_SLOTS_FULL
                 if isinstance(evidence, placement.FreshHostEvidence) and isinstance(permitted, placement.AllowedHost):
                     permitted = self.retained_claim_eligibility(request.episode, destination, evidence, permitted)
@@ -8111,7 +8117,7 @@ done
             if key not in needed or not isinstance(self.host_observations.get(key), placement.FreshHostEvidence):
                 _ = self.host_requests.pop(key, None)
 
-    def _prepare_placements(self, keys: PlacementEvidenceKeys, remote_start_hold_seconds: int) -> None:
+    def _prepare_placements(self, keys: PlacementEvidenceKeys, remote_start_hold_seconds: int, slots_used: int) -> None:
         """Refresh provider evidence and prepare waiting placement rows on the loop thread."""
         self._refresh_host_observations()
         # Keep the current holder label without retaining local process evidence.
@@ -8150,7 +8156,8 @@ done
                 request, key, saved, remote_start_hold_seconds)
             if not pending_remote and not self._placement_waiting(request):
                 continue
-            candidates, local_holder, provider_holders = self._candidate_eligibility(request, keys, mac_busy_refusals)
+            candidates, local_holder, provider_holders = self._candidate_eligibility(
+                request, keys, mac_busy_refusals, slots_used=slots_used)
             self.placement_eligibility[request.episode] = candidates
             self.local_hold_holders[request.episode] = local_holder
             self.provider_hold_holders[request.episode] = provider_holders
@@ -8582,25 +8589,27 @@ done
                 free[destination] = max(free.get(destination, evidence.observed_at), evidence.observed_at)
         return shared
 
-    def _placement_choices(self, request: wire.PlacementRequest) -> tuple[placement.CandidateEligibility, ...]:
+    def _placement_choices(self, request: wire.PlacementRequest, slots_used: int
+                           ) -> tuple[placement.CandidateEligibility, ...]:
         """Stop the list of choices at a guest that needs a reading, or at AWS while its answer is due."""
         candidates = self.placement_eligibility.get(request.episode, ())
         for index, candidate in enumerate(candidates):
             if is_mac_linux_guest(candidate.destination) and isinstance(candidate.eligibility, placement.EvidenceNeeded):
                 return candidates[:index + 1]
             if (candidate.destination.provider == "scaler" and index + 1 < len(candidates)
-                    and self._aws_answer_due(request, candidate)):
+                    and self._aws_answer_due(request, candidate, slots_used)):
                 return candidates[:index + 1]
         return candidates
 
-    def _aws_answer_due(self, request: wire.PlacementRequest, candidate: placement.CandidateEligibility) -> bool:
+    def _aws_answer_due(self, request: wire.PlacementRequest, candidate: placement.CandidateEligibility,
+                        slots_used: int) -> bool:
         """Report whether a later target waits for the AWS reading or spending answer.
 
         The registry order puts AWS first, so a later target waits for the answer up to the AWS call limit.
         """
         pair = (request.episode, candidate.destination)
         eligibility = candidate.eligibility
-        due = (not self._cloud_slots_full() and (isinstance(eligibility, placement.EvidenceNeeded)
+        due = (not self._cloud_slots_full(slots_used) and (isinstance(eligibility, placement.EvidenceNeeded)
                or isinstance(eligibility, placement.AllowedHost)
                and self._aws_gate_spending(command_daily_limit(request.constraints.command)) is None))
         if not due:
@@ -8632,8 +8641,8 @@ done
 
     def _placement_pass(self, inputs: records.QueueInputs, full_order: list[tuple[Path, records.RankedWaiter]],
                         configuration: gate.UsableAdmissionConfiguration, keys: PlacementEvidenceKeys,
-                        cloud_grants: Mapping[str, list[WaitingAdmission]]
-                        ) -> tuple[records.QueueInputs, set[str]]:
+                        cloud_grants: Mapping[str, list[WaitingAdmission]], slots_used: int
+                        ) -> tuple[records.QueueInputs, set[str], int]:
         """Settle remote grants before the final local plan. Keep pending remote starts until their holds end."""
         policy = configuration.config.policy
         ordered = self._visible_queue_order(full_order)
@@ -8643,7 +8652,7 @@ done
         if not owners and not cloud_grants:
             self.placement_holds = {}
             self.placement_hold_answers = {}
-            return inputs, set()
+            return inputs, set(), slots_used
         queued = [request for _, row in ordered if (request := owners.get(records.waiter_owner(row))) is not None]
         shared_free_at = self._newer_remote_free_readings(queued)
         local_occupied = inputs.occupied_cargo_folders
@@ -8662,7 +8671,7 @@ done
             return LocalPlacementPreview(inputs=preview_inputs, deferred_owners=deferred, starting_owners=starts)
 
         choices: dict[str, tuple[placement.CandidateEligibility, ...]] = {
-            owner: self._placement_choices(request) for owner, request in owners.items()}
+            owner: self._placement_choices(request, slots_used) for owner, request in owners.items()}
         preview = preview_local(inputs, choices)
         copies = tuple(request for request in owners.values() if isinstance(request.purpose, placement.SpeculativeCopy))
         held_copies = [saved.assignment
@@ -8701,7 +8710,7 @@ done
             nonlocal inputs, choices, preview, preview_stale
             inputs = replace(inputs, pending_remote_starts=frozenset(pending_remote_starts),
                              cargo_folders=cargo_folders, slots=tuple(self.slots.values()))
-            choices = {owner: self._placement_choices(request) for owner, request in owners.items()
+            choices = {owner: self._placement_choices(request, slots_used) for owner, request in owners.items()
                        if owner not in removed}
             preview = preview_local(without_owners(inputs, removed), choices)
             preview_stale = False
@@ -8712,12 +8721,13 @@ done
             if row_id.startswith((CLOUD_REQUEST_ROW, CLOUD_GROUP_ROW)):
                 members = cloud_grants.get(row_id)
                 if members is not None and not direct_blocked:
-                    if self._cloud_slots_used() + len(members) > configuration.cloud_gate_lane_count:
+                    if slots_used + len(members) > configuration.cloud_gate_lane_count:
                         direct_blocked = True
                     else:
                         self._admit(members, configuration.config, configuration.peak_history_share_percent,
                                     cargo_folder=placement.NoCargoFolder(), verify_slots={},
-                                    slots_used=self._cloud_slots_used())
+                                    slots_used=slots_used)
+                        slots_used += len(members)
                         preview_stale = True
                 continue
             if row_id not in visible_ids:
@@ -8783,7 +8793,7 @@ done
                         break
                     continue
                 if destination.provider == "scaler":
-                    spending = (CLOUD_SLOTS_FULL if self._cloud_slots_full()
+                    spending = (CLOUD_SLOTS_FULL if self._cloud_slots_full(slots_used)
                                 else self._aws_gate_spending(command_daily_limit(request.constraints.command)))
                     if spending is None:
                         # The check for the current AWS grants runs; its answer wakes the loop.
@@ -8880,6 +8890,7 @@ done
                         self._release_unclaimed_remote_slots(request)
                     removed.add(owner)
                 if destination.provider == "scaler":
+                    slots_used += 1
                     preview_stale = True
                 break
             else:
@@ -8902,7 +8913,7 @@ done
                  if self._placement_waiting(request) and (candidates := self._placement_candidate_reading(request))}
         return replace(inputs, ordered=[(path, row) for path, row in ordered
             if records.waiter_owner(row) in local_order], slots=tuple(self.slots.values()), cargo_folders=cargo_folders,
-            pending_remote_starts=frozenset(pending_remote_starts), placement_candidates=named), preview.deferred_owners
+            pending_remote_starts=frozenset(pending_remote_starts), placement_candidates=named), preview.deferred_owners, slots_used
 
     def _mac_assignment_wait_reason(self, saved: records.SavedPlacementAssignment) -> str:
         """Name the run whose Mac assignment holds the candidate."""
