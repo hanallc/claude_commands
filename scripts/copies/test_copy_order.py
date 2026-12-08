@@ -518,7 +518,7 @@ class CopyOrderTests(unittest.TestCase):
         environment = self.verify_run_environment(tools)
         _ = (Path(environment["CONF_DIR"]) / "build_targets.conf").write_text(
             "targets=natedev\nkind.natedev=local\nplatform.natedev=linux\nenabled.natedev=on\n"
-            + f"lanes.natedev.{tools.root.name.lower()}=unlimited\n"
+            + f"lanes.natedev.{tools.root.name.lower()}=99\n"
             + "# whole: 1..2147483647\nstall_timeout_seconds=120\n")
         tip = copies.commit_at(self.source, "HEAD")
         manifest = self.source / "Cargo.toml"

@@ -7303,7 +7303,7 @@ const refresh = createPageRefresh(tick);
         settings = conf.path("build_targets")
         original = settings.read_bytes() if settings.exists() else None
         _ = settings.write_text("lanes.natedev.cargo-liner=0\nlanes.natedev.claude_commands=1\n"
-            + "lanes.natedev.hana=1\nlanes.natedev.bevy_brp=unlimited\n"
+            + "lanes.natedev.hana=1\nlanes.natedev.bevy_brp=99\n"
             + f"lanes.natedev.hana.gpu_tests={gpu_slots}\nlanes.claude-aws.claude_commands=8\n"
             + "lanes.hana-gpu.hana.gpu_tests=4\nlanes.natedev.nateroids.mac=5\n")
         try:
@@ -7373,6 +7373,7 @@ const refresh = createPageRefresh(tick);
                           for machine, rows in limits.lane_settings.items()}, {
             "natedev": {"claude_commands": ("lanes.natedev.claude_commands", "1", "0", None),
                         "cargo-liner": ("lanes.natedev.cargo-liner", "0", "0", None),
+                        "bevy_brp": ("lanes.natedev.bevy_brp", "99", "0", None),
                         "hana": ("lanes.natedev.hana", "1", "0", None),
                         "hana GPU tests": ("lanes.natedev.hana.gpu_tests", "3", "0", None)},
             "aws": {"claude_commands": ("lanes.claude-aws.claude_commands", "8", "0", None),

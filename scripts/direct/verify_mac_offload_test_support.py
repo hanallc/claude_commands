@@ -1315,7 +1315,7 @@ class VerifyMacOffloadFixture(unittest.TestCase):
         config = self.root / "build_targets.conf"
         _ = write_config_fixture(config, "targets=mac,natedev\nkind.mac=ssh\nplatform.mac=macos\n"
             + f"settings.mac={settings.name}\nkind.natedev=local\nplatform.natedev=linux\n"
-            + f"lanes.mac.{self.root.name.lower()}=1\nlanes.natedev.{self.root.name.lower()}=unlimited\n"
+            + f"lanes.mac.{self.root.name.lower()}=1\nlanes.natedev.{self.root.name.lower()}=99\n"
             + UNREACHABLE_WAIT_FIXTURE)
         metadata: CargoMetadata = {
             "workspace_root": str(self.root),

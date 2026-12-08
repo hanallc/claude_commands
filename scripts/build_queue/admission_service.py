@@ -2363,7 +2363,7 @@ def hana_cpu_request(request: wire.PlacementRequest) -> bool:
     return isinstance(cargo, GpuCargoCommand) and cargo.standard_spot
 
 
-def hana_gpu_capacity(region: PinValue, grants: Mapping[str, PinValue], slots: int | None,
+def hana_gpu_capacity(region: PinValue, grants: Mapping[str, PinValue], slots: int,
                       evidence: placement.HostEvidence | placement.EvidenceNeeded, *,
                       earlier_grant_ids: Iterable[str] = (), test_slots: int | None = None,
                       cpu_grants: Collection[str] = ()) -> placement.HostEligibility:
@@ -2382,7 +2382,7 @@ def hana_gpu_capacity(region: PinValue, grants: Mapping[str, PinValue], slots: i
     jobs = dict(evidence.claim_jobs) if isinstance(evidence, HanaGpuLaneEvidence) else {}
     for claim_id in jobs:
         _ = claims.setdefault(claim_id, UNPINNED)
-    if slots is not None and len(claims) >= slots:
+    if len(claims) >= slots:
         return placement.TemporaryExclusion(placement.HANA_GPU_RUN_LIMIT_WAIT)
     if test_slots is not None:
         test_claims = count_hana_gpu_test_claims(jobs.values())
@@ -5492,7 +5492,7 @@ class AdmissionServer:
         configuration = self.configuration
         if isinstance(configuration, gate.UsableAdmissionConfiguration):
             limit = configuration.cloud_gate_lane_count
-            if limit is not None and slots_used >= limit:
+            if slots_used >= limit:
                 return records.AwsGateLimitReached(slots_used, limit)
         return records.NoAwsGateRefusal()
 
@@ -5539,7 +5539,7 @@ class AdmissionServer:
             size = group.size if isinstance(group, status_wire.CloudGroup) else 1
             if not blocked:
                 if ((disconnected is None or order < disconnected) and len(members) == size
-                        and (slots is None or used + size <= slots)):
+                        and used + size <= slots):
                     self._admit(members, config, configuration.peak_history_share_percent,
                                 cargo_folder=placement.NoCargoFolder(), verify_slots={}, slots_used=used)
                     used += size
