@@ -8585,21 +8585,11 @@ done
                 continue
             candidate_waits: dict[placement.PlacementDestination, PlacementCandidateWait] = {}
             considered = choices[owner]
-            prerequisite = self.prerequisites.get(request.episode)
-            initial_readiness_unchecked = (isinstance(prerequisite, placement.TokenRequired)
-                and isinstance(prerequisite.readiness, placement.TokenReadinessUnchecked))
-            for index, candidate in enumerate(considered):
+            for candidate in considered:
                 destination = candidate.destination
                 if destination.provider == "local" and (
                         owner in self.placement_run_limited or request.constraints.cargo_folder in local_occupied):
                     continue
-                if (initial_readiness_unchecked and destination.provider == "local"
-                        and isinstance(inputs.build_space, records.NoBuildSpaceHold)
-                        and isinstance(candidate.eligibility, placement.EvidenceNeeded)):
-                    for later in considered[index + 1:]:
-                        if later.destination.provider != "local" and isinstance(later.eligibility, placement.AllowedHost):
-                            candidate_waits[later.destination] = PlacementPassWait("waiting for the natedev reading")
-                    break
                 shared_at = shared_free_at.get((request.episode, destination))
                 if shared_at is None and not isinstance(candidate.eligibility, placement.AllowedHost):
                     # A machine with no room in this pass is skipped; the next choice can take the step (List 563).
