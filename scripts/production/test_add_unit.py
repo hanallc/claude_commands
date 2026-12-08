@@ -23,6 +23,7 @@ import subprocess
 import time
 import unittest
 from contextlib import nullcontext, redirect_stderr, redirect_stdout
+from dataclasses import replace
 from datetime import datetime, timedelta, tzinfo
 from pathlib import Path
 from typing import Callable, cast, final, override
@@ -31,7 +32,7 @@ from unittest.mock import call, patch
 from zoneinfo import ZoneInfo
 
 from scripts.accounts import accounts
-from scripts.agents import code_mode, member_launch, remote, restart
+from scripts.agents import code_mode, member_launch, pane_record, remote, restart
 from scripts.agents.test_support import registry_confirmation
 from scripts.production import add_unit
 from scripts.production.cli_fixture import invoke_cli
@@ -94,6 +95,42 @@ class NativeClaudeUnitTests(StaffTestCase):
         write_text_atomic(pending, json.dumps({"session_id": native, "prompt": text,
             "config_dir": str(self.root), "launched_at": LAUNCHED_AT.isoformat()}))
         return request, marked, pending, native, text
+
+    def test_resume_uses_the_saved_launch_mode_before_the_role_setting(self) -> None:
+        request, _, _, source, prompt = self.pending_opening_fixture()
+        _ = fixture_member("unit", name="alpha", parent=request.production.owner.id, runtime_id=source,
+                           worktree=staff.PresentWorktree(remote.local_machine(), self.root))
+        request = replace(request, session=add_unit.ResumedSession(source, self.root))
+        home = self.root / "unit-account"
+        transcript = home / "projects" / "fixture" / f"{source}.jsonl"
+        transcript.parent.mkdir(parents=True)
+        write_text_atomic(transcript, "{\n")
+        write_text_atomic(home / ".claude.json", "{}\n")
+        for saved, setting in ((True, ""), (True, "false"), (False, "true")):
+            with self.subTest(saved=saved, setting=setting):
+                _ = write_registry(Path(os.environ["CONF_DIR"]) / "models.conf",
+                                   {"roles": {"unit.demo/alpha.code_mode": setting}} if setting else {})
+                environment = {"CLAUDE_CONFIG_DIR": str(home)}
+                if saved:
+                    environment[code_mode.CODE_MODE_ENV] = "1"
+                entry = pane_record.launch("w1:p1", source, str(self.root), environment, ["claude", "--resume", source])
+                with (patch.object(pane_record, "RECORD_DIR", self.root / "panes"),
+                      patch.dict(os.environ, {"SHUTDOWN_STATE_DIR": str(self.root / "shutdown")}),
+                      patch.object(code_mode, "transcript_mode", side_effect=AssertionError("parsed a saved launch")),
+                      patch.object(herdr, "start_server"),
+                      patch.object(herdr, "launch_agent", return_value=herdr.AgentLaunched(
+                          "w1:p1", herdr.PromptSubmitted(LAUNCHED_AT))) as launch):
+                    pane_record.write("agents", entry)
+                    outcome = add_unit.launch_session(request, add_unit.director_agent(request), prompt,
+                                                      accounts.NamedAccount("claude2", home))
+                self.assertIsInstance(outcome, herdr.PromptSubmitted)
+                arguments = cast(list[str], launch.call_args.kwargs["agent_arguments"])
+                environment = cast(dict[str, str], launch.call_args.args[4])
+                unset = cast(frozenset[str], launch.call_args.kwargs.get("unset_environment", frozenset()))
+                self.assertEqual(arguments[arguments.index("--resume") + 1], source)
+                self.assertEqual(environment.get(code_mode.CODE_MODE_ENV), "1" if saved else None)
+                self.assertEqual("--remote-control" in arguments, not saved)
+                self.assertEqual(code_mode.CODE_MODE_ENV in unset, not saved)
 
     def test_resume_starts_a_code_mode_takeover_on_the_same_unit_row(self) -> None:
         request, _, pending, source, prompt = self.pending_opening_fixture()

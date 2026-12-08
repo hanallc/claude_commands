@@ -406,20 +406,20 @@ def _launch(verb: str, arguments: list[str]) -> int:
             raise herdr_types.HerdrFailure(prepared.reason)
         member = owner if "--autocompact" not in values else None
         is_director = owner is not None and owner.kind in ("unit", "showrunner")
-        mode: staff.CodeMode | staff.NoCodeMode = staff.NoCodeMode()
+        mode_setting: staff.CodeMode | staff.NoCodeMode | None = None
         configuration = None
         if is_director or member is not None or values.keys() & pane_launch.MODEL_FLAGS:
             configuration = models_registry.optional_launch_snapshot(prepared.env)
             prepared = replace(prepared, model_configuration=configuration)
             if owner is not None and is_director:
-                mode = code_mode.member_mode(owner, record, configuration)
+                mode_setting = code_mode.member_mode_setting(owner, record, configuration)
         with ExitStack() as locks:
             switch: code_mode.CodeModeSwitch | code_mode.ResumeConversation = code_mode.ResumeConversation.CURRENT
             if owner is not None and is_director:
                 from scripts.agents import stop_resume
 
                 pending = stop_resume.pending_director_opening(owner)
-                if isinstance(mode, staff.CodeMode) or isinstance(pending, code_mode.PendingDirectorOpening):
+                if isinstance(mode_setting, staff.CodeMode) or isinstance(pending, code_mode.PendingDirectorOpening):
                     _ = locks.enter_context(herdr.reboot_lock())
                     _ = locks.enter_context(staff.row_operation(owner.id))
                     if staff.by_id(owner.id) != owner:
@@ -447,11 +447,12 @@ def _launch(verb: str, arguments: list[str]) -> int:
                 home = owner.home if isinstance(owner.home, staff.SessionHome) else staff.SessionHome(config_dir)
                 publication = pane_record.publication_for_session(owner.current_session, record=record)
                 saved = publication.entry["environment"] if publication is not None else None
-                if isinstance(mode, staff.CodeMode):
-                    reading = code_mode.switch_for(owner, home, mode, saved)
+                if isinstance(mode_setting, staff.CodeMode):
+                    reading = code_mode.switch_for(owner, home, mode_setting, saved)
                     if isinstance(reading, code_mode.TranscriptUnavailable):
                         raise OSError(" ".join(reading.reason.splitlines()))
                     switch = reading
+                    mode = mode_setting
                 else:
                     mode = code_mode.resume_mode(owner, owner.current_session, saved, home.path)
                 if isinstance(mode, staff.CodeMode):
@@ -460,6 +461,9 @@ def _launch(verb: str, arguments: list[str]) -> int:
                     code_mode.ensure_launch(environment)
                     claude_arguments = code_mode.fresh_arguments(claude_arguments)
                     name = owner.name
+                elif isinstance(mode_setting, staff.NoCodeMode):
+                    prepared = replace(prepared, env=code_mode.launch_environment(mode, prepared.env),
+                                       unset_environment=prepared.unset_environment | {code_mode.CODE_MODE_ENV})
             if owner is not None and isinstance(switch, code_mode.CodeModeSwitch):
                 extra_prompt = opening.text if isinstance(opening, herdr.OpeningPrompt) else ""
                 started = _start_takeover(owner, record, prepared, claude_arguments, config_dir, switch, shared,

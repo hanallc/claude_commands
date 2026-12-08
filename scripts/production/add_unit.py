@@ -18,6 +18,7 @@ import sys
 import time
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
+from functools import partial
 from hashlib import sha256
 from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple, TypedDict, cast, override
@@ -1345,11 +1346,20 @@ def submit_codex_director(pane: VerifiedDirectorPane, text: str, at: datetime, t
     return herdr.Herdr(pane.place.session).submit_opening_prompt(pane.place.pane, opening, at, timeout_ms)
 
 
-def unit_launch_mode(request: UnitLaunch, record: staff.StaffSnapshot, configuration: models_registry.LaunchModelConfiguration
-                     ) -> staff.CodeMode | staff.NoCodeMode:
-    if isinstance(request.session, ResumedSession) and isinstance(request.session.handoff, AttachRunningSession):
-        return staff.NoCodeMode()
-    return code_mode.unit_mode(request.unit_id, request.production.owner, record, configuration)
+def unit_launch_mode(request: UnitLaunch, record: staff.StaffSnapshot, configuration: models_registry.LaunchModelConfiguration,
+                     home: Path) -> staff.CodeMode | staff.NoCodeMode:
+    session = request.session
+    if isinstance(session, ResumedSession):
+        if isinstance(session.handoff, AttachRunningSession):
+            return staff.NoCodeMode()
+        publication = pane_record.publication_for_session(session.session_id, record=record)
+        saved = code_mode.saved_mode(publication.entry["environment"] if publication is not None else None)
+        if saved is not None:
+            return saved
+    mode = code_mode.unit_mode(request.unit_id, request.production.owner, record, configuration)
+    if isinstance(session, ResumedSession) and isinstance(mode, staff.NoCodeMode):
+        return code_mode.resume_mode(record.by_current_session(session.session_id), session.session_id, None, home)
+    return mode
 
 
 def require_claude_director(request: UnitLaunch, transcript: herdr.SessionTranscript,
@@ -1542,7 +1552,7 @@ def launch_session(
         "unit", configuration=configuration, unit_window=autocompact_window))
     saved_name = request.identity.session
     session_name = LaunchNames.read().name(session_id, saved_name)
-    mode = unit_launch_mode(request, record, configuration)
+    mode = unit_launch_mode(request, record, configuration, selected.dir)
     if isinstance(mode, staff.CodeMode):
         environment = code_mode.launch_environment(mode, environment)
         configured = replace(configured, enable_code_mode=True)
@@ -1592,7 +1602,10 @@ def launch_session(
     host = herdr.shared_session()
     _ = herdr.start_server(host, timeout_ms)
     production = request.production
-    launched = herdr.launch_agent(host, production.name,
+    launch_agent = (partial(herdr.launch_agent, unset_environment=frozenset({code_mode.CODE_MODE_ENV}))
+                    if isinstance(request.session, ResumedSession) and isinstance(mode, staff.NoCodeMode)
+                    else herdr.launch_agent)
+    launched = launch_agent(host, production.name,
         session_name, str(request.session_cwd), environment, kind="claude", agent=host_session_name(request),
         agent_arguments=arguments, opening=opening,
         timeout_ms=timeout_ms, configured=configured)
@@ -2522,7 +2535,7 @@ def _main(argv: list[str]) -> int:
                 if isinstance(admitted, staff_sources.MemberFound):
                     session_id = admitted.row.current_session
                 else:
-                    if isinstance(unit_launch_mode(request, identity_record, configuration), staff.CodeMode):
+                    if isinstance(unit_launch_mode(request, identity_record, configuration, unit_account.dir), staff.CodeMode):
                         raise Refusal(f"ATTACH UNPROVEN for {handoff.session_id}: no unit owner was published")
                     session_id = handoff.session_id
                 pid = finish_attach(handoff, session_id, outcome, request.timeout)
@@ -2533,7 +2546,7 @@ def _main(argv: list[str]) -> int:
                 return 0
             if (isinstance(intent, member_launch.NoUnitLaunchIntent)
                     and not recovered_in_code_mode
-                    and isinstance(unit_launch_mode(request, identity_record, configuration), staff.NoCodeMode)):
+                    and isinstance(unit_launch_mode(request, identity_record, configuration, unit_account.dir), staff.NoCodeMode)):
                 _ = wait_for_remote_control(request)
             record(request)
             if isinstance(intent, member_launch.UnitLaunchIntent):
