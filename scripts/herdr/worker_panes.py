@@ -40,6 +40,7 @@ from scripts.lib.python_startup.sitecustomize import startup_pythonpath
 from scripts.lib.transcripts import uncompressed_path
 from scripts.whoami import note_file, quota_state
 from scripts.production import development_roles, hold_registry, session_staff, staff, worker_admission
+from scripts.production.development_roles import is_test_role
 from scripts.production.production_doc import EnrolledPaths, ProductionPathsError, resolve_production_paths
 from scripts.production.staff import serving_merge_unit
 from scripts.agents import detached_run_process, member_launch, pane_record, shutdown_record, worker_lifecycle
@@ -2231,7 +2232,13 @@ def _destination(parent: staff.StaffRow, name: str, evidence: PaneEvidence,
     return herdr.SplitPane(ordered[-1], "down", ratio, label)
 
 
-def _worker_phase(state: dict[str, object], owner: staff.StaffRow, row: staff.StaffRow | None,
+def _worker_berth_key(owner: staff.StaffRow, name: str, run: Path, phase: str) -> str:
+    if is_test_role(name):
+        return phase_reservation.phase_session_for_owner(owner, run, phase)
+    return phase_reservation.phase_session_id(owner.current_session, phase)
+
+
+def _worker_phase(state: dict[str, object], owner: staff.StaffRow, row: staff.StaffRow | None, run: Path,
                   record: staff.StaffSnapshot) -> str:
     """Read the worker's phase from the pass, the only open phase, or the saved launch."""
     phases = recorder_state.open_phase_ids(state)
@@ -2247,8 +2254,25 @@ def _worker_phase(state: dict[str, object], owner: staff.StaffRow, row: staff.St
         if launch is not None:
             saved = launch.entry["environment"].get(phase_reservation.SESSION_ENVIRONMENT)
             return next((phase for phase in phases
-                         if phase_reservation.phase_session_id(owner.current_session, phase) == saved), "")
+                         if _worker_berth_key(owner, row.name, run, phase) == saved), "")
     return ""
+
+
+def profile_worker_berth_environment(row: staff.StaffRow, record: staff.StaffSnapshot, run: Path) -> dict[str, str]:
+    """Keep the assigned phase's Berth key when a test worker changes family."""
+    if not is_test_role(row.name):
+        return {}
+    owner = record.parent_of(row)
+    if owner is None or not is_test_role(owner.name):
+        return {}
+    phase = _worker_phase(unit_runs.read_run_fields(run), owner, row, run, record)
+    if not phase or phase in ("ad hoc", "adhoc", pass_recorder.AS_BUILT_PHASE):
+        return {}
+    environment = {"UNIT_RUN_DIR": str(run),
+                   phase_reservation.SESSION_ENVIRONMENT: phase_reservation.phase_session_for_owner(owner, run, phase)}
+    if phase_reservation.retained_phase_environment(owner).get("UNIT_RUN_DIR") == str(run):
+        environment[phase_reservation.BOUND_PHASE_ENVIRONMENT] = "1"
+    return environment
 
 
 @herdr.pane_evidence_run()
@@ -2353,8 +2377,8 @@ def start_or_resume(parent: StaffId, name: WorkerName, role: WorkerRole | Worker
                     if isinstance(locked_fields, AdmissionRefused):
                         return locked_fields
                     fields = locked_fields
-                phase = _worker_phase(fields, owner, existing, record) if phase is None else phase
-                berth_session = (phase_reservation.phase_session_id(owner.current_session, phase)
+                phase = _worker_phase(fields, owner, existing, run, record) if phase is None else phase
+                berth_session = (_worker_berth_key(owner, name.value, run, phase)
                                  if phase and phase not in ("ad hoc", "adhoc", pass_recorder.AS_BUILT_PHASE) else "")
                 result = _start_locked(owner, name, role, policy, account, allowed, held, codex, paths,
                                        keep_model=keep_model, selection=target, dispatch_run=dispatch_run,
@@ -2663,6 +2687,9 @@ def _start_locked(owner: staff.StaffRow, name: WorkerName, role: WorkerRole, pol
     environment.update(role_environment)
     if berth_session:
         environment[phase_reservation.SESSION_ENVIRONMENT] = berth_session
+        if (is_test_role(name.value)
+                and phase_reservation.retained_phase_environment(owner).get("UNIT_RUN_DIR") == str(allowed.run)):
+            environment[phase_reservation.BOUND_PHASE_ENVIRONMENT] = "1"
     else:
         unset_environment |= {phase_reservation.SESSION_ENVIRONMENT}
     if explicit or owner.kind == "unit" or isinstance(paths, EnrolledPaths):

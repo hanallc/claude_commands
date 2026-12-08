@@ -616,9 +616,9 @@ class WorkerPaneTests(StaffTestCase):
         registry = self.root / "conf/models.conf"
         for approved in (False, True):
             with self.subTest(approved=approved):
-                source = ('[roles]\nworker.implement=codex:gpt-fixture:high\nworker.test=codex:gpt-fixture:high\n'
-                          + 'worker.review=claude:opus:high\nworker.fix=codex:gpt-fixture:\n'
-                          + '[role_service_tiers]\nworker=flex\nworker.implement=fast\n'
+                source = ('[roles]\nworker.implement.model=codex:gpt-fixture:high\nworker.test.model=codex:gpt-fixture:high\n'
+                          + 'worker.review.model=claude:opus:high\nworker.fix.model=codex:gpt-fixture:\n'
+                          + 'worker.service_tier=flex\nworker.implement.service_tier=fast\n'
                           if approved else '[assignments]\ndirect=codex\ndirect.review=claude\n'
                           + '[direct.codex]\nimpl=gpt-fixture:high\ntest=gpt-fixture:high\nfix=gpt-fixture:high\n'
                           + '[direct.claude]\nreview=opus:high\n'
@@ -631,7 +631,7 @@ class WorkerPaneTests(StaffTestCase):
                     self.assertIn(f'service_tier="{tier}"', launch(worker_panes.launch_policy(role), "", self.root))
                 claude = launch(worker_panes.launch_policy("review"), "", self.root)
                 self.assertTrue(all("service_tier" not in argument for argument in claude))
-                fallback = "worker=flex\n" if approved else "codex_service_tier=flex\n"
+                fallback = "worker.service_tier=flex\n" if approved else "codex_service_tier=flex\n"
                 _ = registry.write_text(source.replace(fallback, "") + catalog)
                 native = launch(worker_panes.launch_policy("fix"), "", self.root)
                 self.assertTrue(all("service_tier" not in argument for argument in native))
@@ -642,9 +642,9 @@ class WorkerPaneTests(StaffTestCase):
         row = self.worker("i1716-00e4a339-6-receipt", family="codex")
         row = staff.set_worker_role(row.id, staff.KnownWorkerRole("impl"))
         registry = self.root / "conf/models.conf"
-        _ = write_registry(registry, {"roles": {"worker.implement": "codex:unavailable-default:high",
-                                                f"worker.{row.id}": "codex:gpt-test:high"},
-                                      "role_service_tiers": {f"worker.{row.id}": "flex"}}, update=True)
+        _ = write_registry(registry, {"roles": {"worker.implement.model": "codex:unavailable-default:high",
+                                                f"worker.{row.id}.model": "codex:gpt-test:high",
+                                                f"worker.{row.id}.service_tier": "flex"}}, update=True)
         name = staff.WorkerName.parse(row.name)
         binding = worker_panes.bind_worker_launch(staff.snapshot(), self.parent, name, "impl")
         self.assertIsInstance(binding, worker_panes.WorkerLaunchBinding)
@@ -1889,7 +1889,7 @@ class WorkerPaneTests(StaffTestCase):
         for family in ("codex", "claude"):
             with self.subTest(family=family):
                 _ = write_registry(self.root / "conf/models.conf", {
-                    "assignments": {"direct": family}, "compact_windows": {"worker": "200k"}})
+                    "assignments": {"direct": family}, "roles": {"worker.compact_window": "200k"}})
                 first = self.start("folder-" + family)
                 self.assertIsInstance(first, worker_panes.OpenWorker)
                 assert isinstance(first, worker_panes.OpenWorker)
@@ -1918,7 +1918,7 @@ class WorkerPaneTests(StaffTestCase):
                         self.assertEqual(launch[launch.index("--autocompact") + 1], "200k")
 
     def test_parked_launch_keeps_saved_settings_and_uses_the_worker_compact_window(self) -> None:
-        _ = write_registry(self.root / "conf/models.conf", {"compact_windows": {"worker": "200k"}})
+        _ = write_registry(self.root / "conf/models.conf", {"roles": {"worker.compact_window": "200k"}})
         for family in ("claude", "codex"):
             with self.subTest(family=family):
                 row = self.worker(f"parked-{family}", family=family)
@@ -3995,7 +3995,7 @@ class WorkerPaneTests(StaffTestCase):
                 _ = write_registry(self.root / "conf/models.conf", {"assignments": {"direct": other}})
                 if approved:
                     _ = write_registry(self.root / "conf/models.conf",
-                                       {"roles": {"worker.implement": "codex:gpt-test:high"}}, update=True)
+                                       {"roles": {"worker.implement.model": "codex:gpt-test:high"}}, update=True)
                 target = self.root / (family + "2")
                 common = moves.MoveCommon(at="2026-11-13T21:21:24+00:00", tool=family, subject=row.id, move_id=row.name)
                 if family == "codex":
@@ -4021,6 +4021,7 @@ class WorkerPaneTests(StaffTestCase):
 
     def test_group_account_move_keeps_saved_document_job_settings(self) -> None:
         from scripts.accounts.test_accounts import PaneWorkerMoveTests
+        from scripts.accounts import pane_moves
 
         for role in ("designer", "reviewer"):
             with self.subTest(role=role), ExitStack() as scope:
@@ -4033,12 +4034,14 @@ class WorkerPaneTests(StaffTestCase):
                 dispatch_role = "astra-designer" if role == "designer" else "astra-reviewer"
                 fixture.dispatch(row, role=dispatch_role)
                 _ = write_registry(fixture.root / "conf/models.conf", {
-                    "roles": {"worker.implement": "codex:gpt-test:high", role: "codex:gpt-test:high"},
+                    "roles": {"worker.implement.model": "codex:gpt-test:high", f"{role}.model": "codex:gpt-test:high"},
                     "design_roles.claude": {role: "opus:high"},
                 }, update=True)
                 source = {"CLAUDE_CONFIG_DIR": str(fixture.root / ".claude1")}
                 saved = ["--model", "sonnet", "--effort", "medium"]
-                with patch.object(restart, "session_launch", return_value=("claude", source, saved)):
+                # The i1716- name takes the test-role continuation check; this test covers launch settings only.
+                with (patch.object(restart, "session_launch", return_value=("claude", source, saved)),
+                      patch.object(pane_moves, "_continue_pass", return_value=True)):
                     result = fixture.move("claude2")
                 self.assertEqual(result.returncode, 0, result.stderr)
                 (family, arguments, environment), = fixture.world.requests

@@ -7,10 +7,11 @@ import os
 import re
 import shlex
 import socket
+import subprocess
 import sys
 import time
 from collections.abc import Collection, Generator, Sequence
-from contextlib import contextmanager, suppress
+from contextlib import ExitStack, contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from hashlib import sha256
@@ -227,7 +228,7 @@ def pin_member(staff_id: staff.StaffId, group: role_map.Role, target: str, *, te
             if clear:
                 _ = family_pins.pop(family, None)
             else:
-                family_pins[family] = pin
+                family_pins[family] = {**pin, "written_at_ns": time.time_ns()}
             if family_pins:
                 test_pins[staff_id] = family_pins
             else:
@@ -264,18 +265,30 @@ def group_has_member_pins(group: role_map.ClaudeGroup) -> bool:
     return False
 
 
-def expire_test_group_pins(group: role_map.ClaudeGroup, selection_id: str, members: Collection[staff.StaffId]) -> None:
+class TestPinExpiryMode(Enum):
+    CURRENT = "current"
+    STALE = "stale"
+
+
+def expire_test_group_pins(group: role_map.ClaudeGroup, selection_id: str, members: Collection[staff.StaffId], *,
+                           mode: TestPinExpiryMode = TestPinExpiryMode.CURRENT, before: int = 0) -> None:
     """Remove test pins that point away from the selected group account."""
     if not members:
         return
     if not role_map.is_role_map_host():
         try:
-            _ = role_map.ssh_role_map(("member-pin-write", "test-role", group, "expire", selection_id, *members))
+            verb = "expire-stale" if mode is TestPinExpiryMode.STALE else "expire"
+            cutoff = ("--before", str(before)) if before else ()
+            _ = role_map.ssh_role_map(("member-pin-write", "test-role", group, verb, selection_id, *cutoff, *members))
         except role_map.RemoteCommandRefused as error:
-            if not development_pin_command_unsupported(error):
+            if mode is TestPinExpiryMode.STALE or not development_pin_command_unsupported(error):
                 raise
         return
-    with _member_selection_lock() as path:
+    path = role_map.groups_file()
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with file_lock.exclusive(path.with_suffix(".lock"), wait=False) as locked:
+        if locked is file_lock.LockResult.BUSY:
+            raise ValueError("test pin cleanup pending: the account selection is busy")
         group_map = _member_pin_document(path)
         selection = _pin_selection(path, group_map, group)
         revision = selection.revision
@@ -290,7 +303,11 @@ def expire_test_group_pins(group: role_map.ClaudeGroup, selection_id: str, membe
                 continue
             fields = cast(dict[str, object], pin)
             label = fields.get("label")
-            if (fields.get("group") != selection.role or fields.get("selection") != selection.revision
+            current = fields.get("selection") == selection.revision
+            written = fields.get("written_at_ns", 0)
+            earlier = before > 0 and type(written) is int and written < before
+            expired = current if mode is TestPinExpiryMode.CURRENT else not current or earlier
+            if (fields.get("group") != selection.role or not expired
                     or not isinstance(label, str) or label == selection.label):
                 continue
             del family_pins["claude"]
@@ -335,25 +352,41 @@ class PaneWorkerMove(Enum):
     PANE = "pane"
 
 
+class ProfileFamilyMove(Enum):
+    SWITCH = "profile switch"
+
+
 @dataclass(frozen=True)
 class MemberMoveRequest:
     operation: str
     revision: str
     account: str
-    driver: NativeGroupMove | PaneWorkerMove = PaneWorkerMove.PANE
+    driver: NativeGroupMove | PaneWorkerMove | ProfileFamilyMove = PaneWorkerMove.PANE
 
 
 class NoPendingMemberMove(Enum):
     NONE = "none"
 
 
+class ContinuationDelivery(Enum):
+    PREPARED = "prepared"
+    SUBMITTED = "submitted without proof"
+    CONFIRMED = "receipt confirmed"
+
+
 @dataclass(frozen=True)
 class WorkerContinuationIntent:
     prompt: str
+    delivery: ContinuationDelivery = ContinuationDelivery.PREPARED
 
 
 class NoWorkerContinuationIntent(Enum):
     NONE = "none"
+
+
+class NativeMoveStart(Enum):
+    NOT_REQUESTED = "not requested"
+    RESERVED = "reserved"
 
 
 @dataclass(frozen=True)
@@ -361,8 +394,9 @@ class MemberMoveClaim:
     request: MemberMoveRequest
     generation: int
     source_account: str = ""
-    continued: bool = False
     continuation: WorkerContinuationIntent | NoWorkerContinuationIntent = NoWorkerContinuationIntent.NONE
+    authority_generation: int = 0
+    native_start: NativeMoveStart = NativeMoveStart.NOT_REQUESTED
 
 
 class NoAdmittedMemberMove(Enum):
@@ -374,6 +408,7 @@ class MemberMoveClaims:
     generation: int = 0
     pending: MemberMoveRequest | NoPendingMemberMove = NoPendingMemberMove.NONE
     admitted: MemberMoveClaim | NoAdmittedMemberMove = NoAdmittedMemberMove.NONE
+    retained_identity: str = ""
 
 
 def member_move_claim_folder() -> Path:
@@ -387,7 +422,8 @@ def has_pending_member_move(operation: str) -> bool:
             request = _read_member_move_claims(path).pending
         except (OSError, ValueError):
             continue
-        if isinstance(request, MemberMoveRequest) and (not operation or request.operation == operation):
+        if (isinstance(request, MemberMoveRequest) and request.driver is not ProfileFamilyMove.SWITCH
+                and (not operation or request.operation == operation)):
             return True
     return False
 
@@ -402,7 +438,8 @@ def _decode_member_move_request(value: object) -> MemberMoveRequest:
     if not isinstance(operation, str) or not isinstance(revision, str) or not isinstance(account, str):
         raise ValueError("invalid member move request")
     if "group_member" not in fields:
-        return MemberMoveRequest(operation, revision, account)
+        driver = ProfileFamilyMove.SWITCH if fields.get("profile_switch") is True else PaneWorkerMove.PANE
+        return MemberMoveRequest(operation, revision, account, driver)
     group = _json_object(fields["group_member"])
     reference, identity = group.get("reference"), group.get("identity")
     if not isinstance(reference, str) or not isinstance(identity, str):
@@ -424,16 +461,21 @@ def _read_member_move_claims(path: Path) -> MemberMoveClaims:
         return MemberMoveClaims()
     generation = fields.get("generation")
     source = fields.get("source_account", "")
+    authority = fields.get("authority_generation", 0)
+    retained = fields.get("retained_identity", "")
     continued = fields.get("continued", False)
     prompt = fields.get("continuation_prompt", "")
-    if (type(generation) is not int or generation < 0 or not isinstance(source, str)
-            or not isinstance(continued, bool) or not isinstance(prompt, str)):
+    if (type(generation) is not int or generation < 0 or type(authority) is not int or authority < 0 or not isinstance(source, str)
+            or not isinstance(continued, bool) or not isinstance(prompt, str) or not isinstance(retained, str)):
         raise ValueError("invalid member move generation")
     pending = _decode_member_move_request(fields["pending"]) if "pending" in fields else NoPendingMemberMove.NONE
-    continuation = WorkerContinuationIntent(prompt) if prompt else NoWorkerContinuationIntent.NONE
-    admitted = (MemberMoveClaim(_decode_member_move_request(fields["admitted"]), generation, source, continued, continuation)
+    delivery = fields.get("continuation_delivery", ContinuationDelivery.CONFIRMED.value if continued
+                          else ContinuationDelivery.PREPARED.value)
+    continuation = WorkerContinuationIntent(prompt, ContinuationDelivery(delivery)) if prompt else NoWorkerContinuationIntent.NONE
+    native_start = NativeMoveStart(fields.get("native_start", NativeMoveStart.NOT_REQUESTED.value))
+    admitted = (MemberMoveClaim(_decode_member_move_request(fields["admitted"]), generation, source, continuation, authority, native_start)
                 if "admitted" in fields else NoAdmittedMemberMove.NONE)
-    return MemberMoveClaims(generation, pending, admitted)
+    return MemberMoveClaims(generation, pending, admitted, retained)
 
 
 class StoredMemberMoveRequest(TypedDict):
@@ -441,12 +483,15 @@ class StoredMemberMoveRequest(TypedDict):
     revision: str
     account: str
     group_member: NotRequired[dict[str, str]]
+    profile_switch: NotRequired[bool]
 
 
 def _encode_member_move_request(request: MemberMoveRequest) -> StoredMemberMoveRequest:
     fields = StoredMemberMoveRequest(operation=request.operation, revision=request.revision, account=request.account)
     if isinstance(request.driver, NativeGroupMove):
         fields["group_member"] = {"reference": request.driver.reference, "identity": request.driver.identity}
+    elif request.driver is ProfileFamilyMove.SWITCH:
+        fields["profile_switch"] = True
     return fields
 
 
@@ -456,12 +501,18 @@ def _write_member_move_claims(member: staff.StaffId, claims: MemberMoveClaims) -
     fields: dict[str, object] = {"generation": claims.generation}
     if isinstance(claims.pending, MemberMoveRequest):
         fields["pending"] = _encode_member_move_request(claims.pending)
+        if claims.retained_identity:
+            fields["retained_identity"] = claims.retained_identity
     if isinstance(claims.admitted, MemberMoveClaim):
         fields["admitted"] = _encode_member_move_request(claims.admitted.request)
         fields["source_account"] = claims.admitted.source_account
-        fields["continued"] = claims.admitted.continued
+        if claims.admitted.authority_generation:
+            fields["authority_generation"] = claims.admitted.authority_generation
+        if claims.admitted.native_start is NativeMoveStart.RESERVED:
+            fields["native_start"] = claims.admitted.native_start.value
         if isinstance(claims.admitted.continuation, WorkerContinuationIntent):
             fields["continuation_prompt"] = claims.admitted.continuation.prompt
+            fields["continuation_delivery"] = claims.admitted.continuation.delivery.value
     write_text_atomic(path, json.dumps(fields), new_file_mode=0o600)
 
 
@@ -472,20 +523,123 @@ def queue_member_move(member: staff.StaffId, request: MemberMoveRequest) -> Memb
         if (claims.pending == request or isinstance(claims.admitted, MemberMoveClaim)
                 and claims.admitted.request.operation == request.operation):
             return claims
-        claims = replace(claims, pending=request)
+        claims = replace(claims, pending=request, retained_identity="")
         _write_member_move_claims(member, claims)
         return claims
 
 
+class CheckedMoveAdmission(Enum):
+    CHECKED = "admit the checked request"
+
+
+@dataclass(frozen=True)
+class AccountSelectionAdmission:
+    group: role_map.Role
+
+
+def admit_authority_member_move(member: staff.StaffId, admission: AccountSelectionAdmission,
+                                request: MemberMoveRequest, source: str) -> int:
+    """Compare the account selection and admit one operation on the authority."""
+    if not role_map.is_role_map_host():
+        identity = request.driver.identity if isinstance(request.driver, NativeGroupMove) else ""
+        result = role_map.ssh_role_map(("member-pin-write", member, admission.group, request.account, "test-role", "admit",
+                                       request.operation, request.revision, source, identity)).strip()
+        return int(result)
+    with _member_selection_lock() as path, claim_lock():
+        claims = read_member_move_claims(member)
+        prior = claims.admitted
+        if isinstance(prior, MemberMoveClaim) and prior.request.operation == request.operation:
+            if (prior.request.account, prior.request.driver) != (request.account, request.driver):
+                return 0
+            return prior.generation
+        if isinstance(prior, MemberMoveClaim) and prior.request.driver is ProfileFamilyMove.SWITCH:
+            return 0
+        selection = _pin_selection(path, _member_pin_document(path), admission.group)
+        selected = selection.revision
+        revision = _pin_revision(selection)
+        selection_id = cast(dict[str, object], selected).get("move_id") if isinstance(selected, dict) else ""
+        if (not request.revision or request.revision not in (revision, selection_id)
+                or (admission.group == "workers" and request.account != selection.label)):
+            return 0
+        claim = _admit_member_move(member, replace(claims, pending=request, admitted=NoAdmittedMemberMove.NONE),
+                                   request, request.revision, source)
+        return claim.generation if isinstance(claim, MemberMoveClaim) else 0
+
+
+def bind_authority_member_move(member: staff.StaffId, claim: MemberMoveClaim, generation: int) -> MemberMoveClaim:
+    """Save the peer generation with the local claim before the stop."""
+    with claim_lock():
+        claims = read_member_move_claims(member)
+        if claims.admitted != claim:
+            raise ValueError("the member move changed before authority admission")
+        updated = replace(claim, authority_generation=generation)
+        _write_member_move_claims(member, replace(claims, admitted=updated))
+        return updated
+
+
+def finish_authority_member_move(member: staff.StaffId, operation: str, generation: int) -> bool:
+    """Finish a proved operation and accept a replay after the claim was cleared."""
+    if not role_map.is_role_map_host():
+        result = role_map.ssh_role_map(("member-move-claim", "finish", member, operation, str(generation))).strip()
+        return result == "finished"
+    with claim_lock():
+        receipt = _read_stop_document(_authority_member_receipt(member, operation))
+        claims = read_member_move_claims(member)
+        claim = claims.admitted
+        matches = isinstance(claim, MemberMoveClaim) and (claim.request.operation, claim.generation) == (operation, generation)
+        if not matches:
+            return receipt.get("generation") == generation
+        path = _authority_member_receipt(member, operation)
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        write_text_atomic(path, json.dumps({"generation": generation}), new_file_mode=0o600)
+        _write_member_move_claims(member, replace(claims, admitted=NoAdmittedMemberMove.NONE))
+        return True
+
+
+def _authority_member_receipt(member: staff.StaffId, operation: str) -> Path:
+    return member_move_claim_folder() / "finished" / native_row_key(member) / native_row_key(operation)
+
+
+@dataclass(frozen=True)
+class AuthorityGroupClaim:
+    admission: GroupMemberAdmission
+    generation: int
+    revision: str
+
+
+def read_authority_group_claim(member: staff.StaffId, operation: str) -> AuthorityGroupClaim | None:
+    """Read a peer claim by its fixed member and operation ID."""
+    if role_map.is_role_map_host():
+        claim = read_member_move_claims(member).admitted
+        if (isinstance(claim, MemberMoveClaim) and claim.request.operation == operation
+                and isinstance(claim.request.driver, NativeGroupMove) and claim.request.driver.reference == member):
+            return AuthorityGroupClaim(GroupMemberAdmission(member, claim.request.driver.identity, claim.request.account),
+                                       claim.generation, claim.request.revision)
+        return None
+    value = role_map.ssh_role_map(("member-move-claim", "read", member, operation)).strip()
+    if not value:
+        return None
+    fields = _json_object(cast(object, json.loads(value)))
+    generation = fields.get("generation")
+    revision = fields.get("revision")
+    if type(generation) is not int or generation < 1 or not isinstance(revision, str):
+        raise ValueError("invalid authority move generation")
+    admission = _decode_group_member_admission(fields)
+    if admission.reference != member:
+        raise ValueError("the authority move refers to another member")
+    return AuthorityGroupClaim(admission, generation, revision)
+
+
 def admit_member_move(member: staff.StaffId, request: MemberMoveRequest, checked_revision: str, *,
                       previous: MemberMoveClaim | NoAdmittedMemberMove = NoAdmittedMemberMove.NONE,
-                      source_account: str = "", selection_group: role_map.Role | None = None,
+                      source_account: str = "",
+                      admission: CheckedMoveAdmission | AccountSelectionAdmission = CheckedMoveAdmission.CHECKED,
                       ) -> MemberMoveClaim | NoAdmittedMemberMove:
     """Admit a checked request or renew a recovered claim."""
-    if (selection_group is not None and role_map.is_role_map_host()
+    if (isinstance(admission, AccountSelectionAdmission) and role_map.is_role_map_host()
             and (not isinstance(previous, MemberMoveClaim) or previous.request != request)):
         with _member_selection_lock() as path, claim_lock():
-            current = _pin_selection(path, _member_pin_document(path), selection_group)
+            current = _pin_selection(path, _member_pin_document(path), admission.group)
             claims = read_member_move_claims(member)
             if claims.admitted != previous or _pin_revision(current) != checked_revision:
                 return NoAdmittedMemberMove.NONE
@@ -509,7 +663,8 @@ def _admit_member_move(member: staff.StaffId, claims: MemberMoveClaims, request:
             return NoAdmittedMemberMove.NONE
         pending = NoPendingMemberMove.NONE
         claim = MemberMoveClaim(request, generation, source_account)
-    _write_member_move_claims(member, MemberMoveClaims(claim.generation, pending, claim))
+    retained = claims.retained_identity if pending == claims.pending else ""
+    _write_member_move_claims(member, MemberMoveClaims(claim.generation, pending, claim, retained))
     return claim
 
 
@@ -517,20 +672,33 @@ def record_member_move_continuation(member: staff.StaffId, claim: MemberMoveClai
     """Save the exact prompt that recovery must check before sending."""
     with claim_lock():
         claims = read_member_move_claims(member)
-        if claims.admitted != claim or claim.continued or isinstance(claim.continuation, WorkerContinuationIntent):
+        if claims.admitted != claim or isinstance(claim.continuation, WorkerContinuationIntent):
             raise ValueError("The worker move changed before continuation.")
         intent = replace(claim, continuation=WorkerContinuationIntent(prompt))
         _write_member_move_claims(member, replace(claims, admitted=intent))
         return intent
 
 
-def mark_member_move_continued(member: staff.StaffId, claim: MemberMoveClaim) -> None:
-    """Record delivery of the saved continuation."""
+def record_member_move_submission(member: staff.StaffId, claim: MemberMoveClaim) -> MemberMoveClaim:
+    """Record the send attempt before the transport can accept it."""
+    return _record_continuation_delivery(member, claim, ContinuationDelivery.SUBMITTED)
+
+
+def mark_member_move_continued(member: staff.StaffId, claim: MemberMoveClaim) -> MemberMoveClaim:
+    """Record the receipt for the saved continuation."""
+    return _record_continuation_delivery(member, claim, ContinuationDelivery.CONFIRMED)
+
+
+def _record_continuation_delivery(member: staff.StaffId, claim: MemberMoveClaim,
+                                  delivery: ContinuationDelivery) -> MemberMoveClaim:
     with claim_lock():
         claims = read_member_move_claims(member)
-        if claims.admitted != claim or not isinstance(claim.continuation, WorkerContinuationIntent):
+        if (claims.admitted != claim or not isinstance(claim.continuation, WorkerContinuationIntent)
+                or claim.continuation.delivery is ContinuationDelivery.CONFIRMED):
             raise ValueError("The worker move changed during continuation.")
-        _write_member_move_claims(member, replace(claims, admitted=replace(claim, continued=True)))
+        updated = replace(claim, continuation=replace(claim.continuation, delivery=delivery))
+        _write_member_move_claims(member, replace(claims, admitted=updated))
+        return updated
 
 
 def finish_member_move(member: staff.StaffId, claim: MemberMoveClaim) -> bool:
@@ -539,7 +707,8 @@ def finish_member_move(member: staff.StaffId, claim: MemberMoveClaim) -> bool:
         claims = read_member_move_claims(member)
         current = claims.admitted
         if (not isinstance(current, MemberMoveClaim) or (current.request, current.generation) != (claim.request, claim.generation)
-                or (isinstance(current.continuation, WorkerContinuationIntent) and not current.continued)):
+                or (isinstance(current.continuation, WorkerContinuationIntent)
+                    and current.continuation.delivery is not ContinuationDelivery.CONFIRMED)):
             return False
         _write_member_move_claims(member, replace(claims, admitted=NoAdmittedMemberMove.NONE))
         return True
@@ -550,7 +719,185 @@ def discard_pending_member_move(member: staff.StaffId, operation: str) -> None:
     with claim_lock():
         claims = read_member_move_claims(member)
         if isinstance(claims.pending, MemberMoveRequest) and claims.pending.operation == operation:
-            _write_member_move_claims(member, replace(claims, pending=NoPendingMemberMove.NONE))
+            _write_member_move_claims(member, replace(claims, pending=NoPendingMemberMove.NONE, retained_identity=""))
+
+
+@dataclass(frozen=True)
+class ProfileMoveScope:
+    role: str
+    member: str = ""
+
+
+@dataclass(frozen=True)
+class ProfileMoveTarget:
+    model: str = ""
+    effort: str = ""
+    account: str = ""
+    remove_override: bool = False
+
+
+class PreviewProfile(TypedDict):
+    family: str
+    model: str
+    effort: str
+
+
+class ProfileMemberResult(TypedDict):
+    member: str
+    owner: str
+    account: str
+    actual_profile: PreviewProfile
+    profile: PreviewProfile
+    observed_profile: NotRequired[PreviewProfile]
+    actual_account: NotRequired[str]
+    observed_account: NotRequired[str]
+    native_session: NotRequired[str]
+    owner_generation: NotRequired[int]
+    eligible: bool
+    reason: str
+    revision: str
+    operation_id: str
+    status: str
+
+
+class ModelPreview(TypedDict):
+    role: str
+    key: str
+    source: str
+    account: str
+    requested_account: str
+    account_verified: bool
+    eligible: bool
+    reason: str
+    actual_profile: PreviewProfile
+    profile: PreviewProfile
+    revision: str
+    request_id: str
+    preview_id: str
+    member: NotRequired[str]
+    owner: NotRequired[str]
+    remove_override: NotRequired[bool]
+    operation_id: NotRequired[str]
+    observed_profile: NotRequired[PreviewProfile]
+    actual_account: NotRequired[str]
+    observed_account: NotRequired[str]
+    status: NotRequired[str]
+    members: NotRequired[list[ProfileMemberResult]]
+    exit_code: NotRequired[int]
+
+
+@dataclass(frozen=True)
+class ProfileMoveResult:
+    report: ModelPreview
+    exit_code: int
+
+
+@dataclass(frozen=True)
+class ProfileSubmission:
+    request_id: str
+    inputs: str
+    preview_id: str
+    operation_id: str
+    preview: str
+    result: str = ""
+    owner: ClaimOwner | None = None
+    progress: str = ""
+
+
+def _profile_submission_path(request_id: str) -> Path:
+    key = sha256(request_id.encode()).hexdigest()
+    return store_file().parent / "profile-move-requests" / f"{key}.json"
+
+
+def read_profile_submission(request_id: str, inputs: str, preview_id: str) -> ProfileSubmission | None:
+    """Find a saved submission and check that its request binds the same inputs."""
+    fields = _read_stop_document(_profile_submission_path(request_id))
+    if not fields:
+        return None
+    saved_id, saved_inputs, saved_preview_id = fields.get("request_id"), fields.get("inputs"), fields.get("preview_id")
+    if (saved_id, saved_inputs, saved_preview_id) != (request_id, inputs, preview_id):
+        raise ValueError("the request ID already belongs to a different submission or preview")
+    operation, preview, result = fields.get("operation_id"), fields.get("preview"), fields.get("result", "")
+    progress = fields.get("progress", "")
+    pid, start = fields.get("pid"), fields.get("start")
+    if (not isinstance(operation, str) or not re.fullmatch(r"[a-f0-9]{32}", operation)
+            or not isinstance(preview, str) or not isinstance(result, str) or not isinstance(progress, str)):
+        raise ValueError("invalid profile move submission")
+    if type(pid) is int and isinstance(start, str):
+        owner = ClaimOwner(pid, start)
+    elif pid is None and start is None:
+        owner = None
+    else:
+        raise ValueError("invalid profile move owner")
+    return ProfileSubmission(request_id, inputs, preview_id, operation, preview, result, owner, progress)
+
+
+def find_open_profile_submission(operation: str, inputs: str) -> ProfileSubmission | None:
+    """Find the submitted command for an admitted profile switch."""
+    for path in _profile_submission_path("").parent.glob("*.json"):
+        fields = _read_stop_document(path)
+        if fields.get("operation_id") != operation or fields.get("inputs") != inputs or fields.get("result"):
+            continue
+        request_id, preview_id = fields.get("request_id"), fields.get("preview_id")
+        if isinstance(request_id, str) and isinstance(preview_id, str) and path == _profile_submission_path(request_id):
+            return read_profile_submission(request_id, inputs, preview_id)
+    return None
+
+
+def _write_profile_submission(saved: ProfileSubmission) -> None:
+    fields: dict[str, str | int] = {
+        "request_id": saved.request_id, "inputs": saved.inputs, "preview_id": saved.preview_id,
+        "operation_id": saved.operation_id, "preview": saved.preview, "result": saved.result}
+    if saved.owner is not None:
+        fields.update(pid=saved.owner.pid, start=saved.owner.start)
+    if saved.progress:
+        fields["progress"] = saved.progress
+    write_text_atomic(_profile_submission_path(saved.request_id), json.dumps(fields), new_file_mode=0o600)
+
+
+@contextmanager
+def claim_profile_submission(request_id: str, inputs: str, preview_id: str, preview: str
+                             ) -> Generator[ProfileSubmission]:
+    """Claim one submission and release the filesystem lock before executing it."""
+    path = _profile_submission_path(request_id)
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with claim_lock():
+        saved = read_profile_submission(request_id, inputs, preview_id)
+        if saved is None:
+            saved = ProfileSubmission(request_id, inputs, preview_id, uuid4().hex, preview)
+        if not saved.result:
+            if saved.owner is not None and _claim_owner_is_live(saved.owner):
+                raise ValueError("the profile move request is in progress")
+            saved = replace(saved, owner=own_claim_owner())
+            _write_profile_submission(saved)
+    try:
+        yield saved
+    finally:
+        if saved.owner is not None:
+            with claim_lock():
+                current = read_profile_submission(request_id, inputs, preview_id)
+                if current is not None and current.owner == saved.owner:
+                    _write_profile_submission(replace(current, owner=None))
+
+
+def finish_profile_submission(submission: ProfileSubmission, result: str) -> None:
+    """Save the terminal result before returning the reply."""
+    with claim_lock():
+        current = read_profile_submission(submission.request_id, submission.inputs, submission.preview_id)
+        if current != submission or submission.owner is None:
+            raise ValueError("the profile move no longer owns this request")
+        _write_profile_submission(replace(submission, result=result, owner=None))
+
+
+def record_profile_submission_progress(submission: ProfileSubmission, progress: str) -> ProfileSubmission:
+    """Save completed members while the submission still owns the request."""
+    with claim_lock():
+        current = read_profile_submission(submission.request_id, submission.inputs, submission.preview_id)
+        if current != submission or submission.owner is None:
+            raise ValueError("the profile move no longer owns this request")
+        updated = replace(submission, progress=progress)
+        _write_profile_submission(updated)
+        return updated
 
 
 if TYPE_CHECKING:
@@ -1369,6 +1716,7 @@ class GroupAdmissionFence:
     generation: str
     revision: str
     claim_generation: int
+    authority_generation: int = 0
 
 
 def save_group_member_admission(batch_id: str, reference: str, identity: str, target: str) -> bool:
@@ -1393,6 +1741,8 @@ def _save_group_member_admission(batch_id: str, admission: GroupMemberAdmission)
 
 def admit_group_member(fence: GroupAdmissionFence, target: str, *, workers_pool: bool = False
                        ) -> MemberMoveClaim | NoAdmittedMemberMove:
+    if fence.authority_generation:
+        return _admit_group_member(fence, target)
     if workers_pool and not fence.revision:
         return _admit_group_member(fence, target, recovering_only=True)
     if workers_pool and role_map.is_role_map_host():
@@ -1421,6 +1771,8 @@ def _admit_group_member(fence: GroupAdmissionFence, target: str, *, recovering_o
             return NoAdmittedMemberMove.NONE
         request = MemberMoveRequest(fence.operation, fence.revision, target, NativeGroupMove(fence.reference, fence.identity))
         previous = claims.admitted
+        if isinstance(previous, MemberMoveClaim) and previous.request.driver is ProfileFamilyMove.SWITCH:
+            return NoAdmittedMemberMove.NONE
         if isinstance(previous, MemberMoveClaim) and previous.request.operation == fence.operation:
             if previous.request.driver != request.driver or previous.request.account != target:
                 return NoAdmittedMemberMove.NONE
@@ -1430,6 +1782,10 @@ def _admit_group_member(fence: GroupAdmissionFence, target: str, *, recovering_o
         else:
             claims = replace(claims, pending=request, admitted=NoAdmittedMemberMove.NONE)
         claim = _admit_member_move(member, claims, request, request.revision, saved.source_account)
+        if isinstance(claim, MemberMoveClaim) and fence.authority_generation:
+            claim = replace(claim, authority_generation=fence.authority_generation)
+            admitted = read_member_move_claims(member)
+            _write_member_move_claims(member, replace(admitted, admitted=claim))
         if isinstance(claim, MemberMoveClaim) and existing is None:
             _ = _save_group_member_admission(fence.operation, receipt)
         return claim
@@ -1442,7 +1798,18 @@ def native_group_claim(development_member: staff.StaffId, identity: str) -> Memb
     return NoAdmittedMemberMove.NONE
 
 
-def supersede_group_member_move(member: staff.StaffId, identity: str) -> None:
+def reserve_group_resume(member: staff.StaffId, claim: MemberMoveClaim) -> MemberMoveClaim:
+    """Fence the start against a hand move that took the group claim."""
+    with claim_lock():
+        claims = read_member_move_claims(member)
+        if claims.admitted != claim:
+            raise GroupAdmissionClosed("The group move no longer owns this request.")
+        updated = replace(claim, native_start=NativeMoveStart.RESERVED)
+        _write_member_move_claims(member, replace(claims, admitted=updated))
+        return updated
+
+
+def supersede_group_member_move(member: staff.StaffId, identity: str) -> MemberMoveRequest | NoPendingMemberMove:
     """Keep the group request for Retry and release its admitted claim."""
     with claim_lock():
         try:
@@ -1453,15 +1820,23 @@ def supersede_group_member_move(member: staff.StaffId, identity: str) -> None:
                 receipt = GroupMemberAdmission(member, identity, request.account)
                 with suppress(OSError, ValueError, RecursionError):
                     _ = _save_group_member_admission(request.operation, receipt)
-                _write_member_move_claims(member, MemberMoveClaims(claims.generation, request))
+                pending = claims.pending
+                retained = claims.retained_identity
+                delivered = (isinstance(claim.continuation, WorkerContinuationIntent)
+                             and claim.continuation.delivery is ContinuationDelivery.CONFIRMED)
+                if isinstance(pending, NoPendingMemberMove) and not delivered:
+                    pending, retained = request, identity
+                _write_member_move_claims(member, MemberMoveClaims(claims.generation, pending, retained_identity=retained))
             else:
                 request = claims.pending
-                if not isinstance(request, MemberMoveRequest) or not _retained_move_matches(request, member, identity):
-                    return
+                if (not isinstance(request, MemberMoveRequest)
+                        or (claims.retained_identity != identity and not _retained_move_matches(request, member, identity))):
+                    return NoPendingMemberMove.NONE
             _end_hand_move(identity, request.operation)
             _remove_latest_request(identity, request.operation)
+            return request
         except (OSError, ValueError, RecursionError):
-            return
+            return NoPendingMemberMove.NONE
 
 
 def _move_claim_matches_member(request: MemberMoveRequest, member: staff.StaffId, identity: str) -> bool:
@@ -1471,6 +1846,8 @@ def _move_claim_matches_member(request: MemberMoveRequest, member: staff.StaffId
 def _retained_move_matches(request: MemberMoveRequest, member: staff.StaffId, identity: str) -> bool:
     if isinstance(request.driver, NativeGroupMove):
         return request.driver == NativeGroupMove(member, identity)
+    if request.driver is ProfileFamilyMove.SWITCH:
+        return False
     path = _group_admissions(request.operation) / native_row_key(member)
     return _read_group_admission(path) == GroupMemberAdmission(member, identity, request.account)
 
@@ -1522,9 +1899,9 @@ def _add_claim_admissions(batch_id: str, development_members: Collection[staff.S
                 admissions[member] = GroupMemberAdmission(member, driver.identity, claim.request.account)
 
 
-def remove_group_batch_requests(batch_id: str) -> None:
+def remove_group_batch_requests(batch_id: str, *, retained: Collection[str] = ()) -> None:
     for item in pending_move_requests():
-        if item.request.request_id == batch_id:
+        if item.request.request_id == batch_id and item.member.reference not in retained:
             remove_latest_request(item.member.reference, batch_id)
 
 
@@ -1825,8 +2202,8 @@ def stopped_group_batch_result(record: TrackedMove, stop: GroupStopRequest) -> T
             elif isinstance(progress.target, str):
                 _add_legacy_recovery(row, progress.target, recovery)
         members.append(row)
-    _preserve_group_recovery(progress.batch_id, recovery)
-    remove_group_batch_requests(progress.batch_id)
+    retained = _preserve_group_recovery(progress.batch_id, recovery, preserve_operation=progress.group == "producers")
+    remove_group_batch_requests(progress.batch_id, retained=retained)
     previous = progress.previous_selection
     stopped = StoppedGroupMove(stop.source or (previous.source if previous is not None else ""), ended, bool(stop.revision),
                                stop.restored_account)
@@ -1843,18 +2220,23 @@ def _add_legacy_recovery(row: MoveMemberProgress, target: str, recovery: dict[st
             recovery[staff_row.current_session] = target
 
 
-def _preserve_group_recovery(batch_id: str, recovery: dict[str, str]) -> None:
+def _preserve_group_recovery(batch_id: str, recovery: dict[str, str], *, preserve_operation: bool) -> set[str]:
+    retained: set[str] = set()
     if not recovery:
-        return
+        return retained
     with claim_lock():
         for identity, target in recovery.items():
             saved = _read_move_request(latest_request_path(identity))
             if isinstance(saved, PendingMoveRequest) and saved.request.request_id == batch_id:
                 account = saved.request.target if saved.request.explicit_group_scope else target
-                request = replace(saved.request, request_id=uuid4().hex, target=account,
-                                  explicit_group_scope=True, owner=None)
                 test_role = bool(saved.request.generation) and is_development_move_name(saved.member.name)
+                keep_id = preserve_operation and test_role
+                request = replace(saved.request, request_id=batch_id if keep_id else uuid4().hex, target=account,
+                                  explicit_group_scope=True, owner=None)
                 write_latest_request(identity, request, name=saved.member.name, test_role=test_role)
+                if keep_id:
+                    retained.add(identity)
+    return retained
 
 
 class ActiveMoveNotCleared(ValueError):
@@ -1868,7 +2250,8 @@ def clear_moves(batch_id: str | None) -> int:
     if not directory.is_dir():
         return 0
     removed = 0
-    with file_lock.exclusive(directory / ".lock"):
+    with ExitStack() as lock:
+        _ = lock.enter_context(file_lock.exclusive(directory / ".lock"))
         for path in paths:
             try:
                 record = read_tracked_move(path.stem)
@@ -1885,11 +2268,34 @@ def clear_moves(batch_id: str | None) -> int:
                 if batch_id is not None:
                     raise ActiveMoveNotCleared("A running move cannot be cleared.")
                 continue
+            development = development_group_members(progress)
+            peer_admissions: dict[str, GroupMemberAdmission] = {}
+            if development and not role_map.is_role_map_host():
+                lock.close()
+                for member in development:
+                    try:
+                        claim = read_authority_group_claim(member, path.stem)
+                    except (OSError, subprocess.SubprocessError):
+                        continue
+                    if claim is not None:
+                        peer_admissions[member] = claim.admission
+                _ = lock.enter_context(file_lock.exclusive(directory / ".lock"))
+                try:
+                    current = read_tracked_move(path.stem)
+                except FileNotFoundError:
+                    continue
+                if current != record:
+                    if batch_id is not None:
+                        raise ValueError("the move changed before Clear")
+                    continue
             retain_selection_history(progress)
             admissions = _saved_group_admissions(path.stem)
             has_receipts = bool(admissions)
-            _add_claim_admissions(path.stem, development_group_members(progress), admissions)
-            _preserve_group_recovery(path.stem, {admission.identity: admission.target for admission in admissions.values()})
+            _add_claim_admissions(path.stem, development, admissions)
+            for member, admission in peer_admissions.items():
+                _ = admissions.setdefault(member, admission)
+            _ = _preserve_group_recovery(path.stem, {admission.identity: admission.target for admission in admissions.values()},
+                                         preserve_operation=progress.group == "producers")
             if has_receipts:
                 admission_directory = _group_admissions(path.stem)
                 for receipt in admission_directory.glob("native-*"):
@@ -2682,8 +3088,10 @@ def retained_group_retry(row: staff.StaffRow) -> PendingMoveRequest | NoLatestMo
     if not development_roles.is_test_role(row.name):
         return NoLatestMoveRequest()
     try:
-        request = read_member_move_claims(row.id).pending
-        if isinstance(request, MemberMoveRequest) and _retained_move_matches(request, row.id, row.current_session):
+        claims = read_member_move_claims(row.id)
+        request = claims.pending
+        if (isinstance(request, MemberMoveRequest)
+                and (claims.retained_identity == row.current_session or _retained_move_matches(request, row.id, row.current_session))):
             return PendingMoveRequest(MoveMember(row.current_session, row.name),
                                       LatestMoveRequest(request.operation, request.account, explicit_group_scope=True))
     except (OSError, ValueError, RecursionError):
@@ -2701,6 +3109,22 @@ def read_latest_request(native_session: str) -> LatestMoveRequest | NoLatestMove
     return saved if isinstance(saved, NoLatestMoveRequest) else saved.request
 
 
+def transfer_profile_move_request(source: str, destination: str) -> None:
+    """Move the pending request to the proved native owner without replacing a newer request."""
+    if source == destination:
+        return
+    with claim_lock():
+        path = latest_request_path(source)
+        fields = _read_stop_document(path)
+        if not fields:
+            return
+        new_path = latest_request_path(destination)
+        current = _read_stop_document(new_path)
+        if not current:
+            write_text_atomic(new_path, json.dumps({**fields, "native_session": destination}), new_file_mode=0o600)
+        path.unlink(missing_ok=True)
+
+
 def read_group_admission_fence(batch_id: str, reference: str, identity: str, revision: str) -> GroupAdmissionFence:
     """Read the request that can use the result of a group admission check."""
     saved = read_latest_request(identity)
@@ -2712,7 +3136,7 @@ def read_group_admission_fence(batch_id: str, reference: str, identity: str, rev
 
 def check_group_admission_fence(fence: GroupAdmissionFence) -> None:
     current = read_group_admission_fence(fence.operation, fence.reference, fence.identity, fence.revision)
-    if current != fence:
+    if current != replace(fence, authority_generation=0):
         raise GroupAdmissionClosed("The group move no longer owns this request.")
 
 

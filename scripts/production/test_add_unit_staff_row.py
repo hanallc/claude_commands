@@ -83,15 +83,16 @@ class AddUnitStaffRowTests(AddUnitTestCase):
         relative_doc = self.doc.relative_to(self.checkout)
         _ = self.staff.record_production(parent, first_checkout / relative_doc,
                                          log=self.log.relative_to(self.checkout))
-        qualified = f"unit.{parent}/{name}"
-        key = qualified if already_qualified else f"unit.{name}"
-        registry = write_registry(self.agent_config, {"roles": {"unit": "claude:opus:high", key: "claude:sonnet:high"}})
+        qualified = f"unit.{parent}/{name}.model"
+        bare = f"unit.{name}.model"
+        key = qualified if already_qualified else bare
+        registry = write_registry(self.agent_config, {"roles": {"unit.model": "claude:opus:high", key: "claude:sonnet:high"}})
         apply = models_registry.apply_unit_rekey
         def change_registry(edit: models_registry.ConditionalUnitRekey,
                             current: Callable[[], models_registry.ProspectiveUnitOwner],
                             ) -> models_registry.SavedRegistry:
-            _ = registry.write_text(registry.read_text().replace(f"unit.{name}=claude:sonnet:high",
-                                                                f"unit.{name}=claude:sonnet:medium"))
+            _ = registry.write_text(registry.read_text().replace(f"{bare}=claude:sonnet:high",
+                                                                f"{bare}=claude:sonnet:medium"))
             return apply(edit, current)
 
         native_process = herdr.native_process
@@ -136,7 +137,7 @@ class AddUnitStaffRowTests(AddUnitTestCase):
                 self.assertIn("changed", result.stderr)
                 self.assertEqual(self.staff.staff_file.read_bytes(), before)
                 self.assertEqual(self.herdr_calls(), calls)
-                self.assertIn(f"unit.{name}=claude:sonnet:medium", registry.read_text())
+                self.assertIn(f"{bare}=claude:sonnet:medium", registry.read_text())
                 self.assertEqual([row for row in staff.snapshot().find(kind="unit") if row.name == name], [original])
                 pending = list(parent_dir.glob(f"*/{name}.json"))
                 self.assertEqual([path.name for path in pending], [name + ".json"])
@@ -184,11 +185,11 @@ class AddUnitStaffRowTests(AddUnitTestCase):
             _ = models_registry.resolve_profile_owner("unit", name, snapshot)
         rows = models_registry.parse_registry(registry.read_text())["roles"]
         self.assertEqual(rows[qualified], "claude:sonnet:high" if already_qualified else "claude:sonnet:medium")
-        self.assertNotIn(f"unit.{name}", rows)
-        self.assertNotIn(f"unit.{self.production_name}/{name}", rows)
+        self.assertNotIn(bare, rows)
+        self.assertNotIn(f"unit.{self.production_name}/{name}.model", rows)
         with patch.dict(os.environ, self.env):
             configuration = models_registry.preview_snapshot()
-        for production, source in ((parent, qualified), (self.production_name, "unit")):
+        for production, source in ((parent, qualified), (self.production_name, "unit.model")):
             owner = models_registry.resolve_profile_owner("unit", f"{production}/{name}", snapshot)
             self.assertEqual(models_registry.resolve_owned_profile(owner, configuration).key, source)
         self.assertEqual(list(parent_dir.glob(f"*/{name}.json")), [])
