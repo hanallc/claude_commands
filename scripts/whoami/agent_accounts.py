@@ -1022,24 +1022,40 @@ def claude_credit_usage(usage: Mapping[str, object]) -> ClaudeCreditUsage:
                              credits_can_pay=ClaudeCreditsCanPay.decode(extra.get("credits_can_pay")))
 
 
-def _claude_reset_counts(usage: Mapping[str, object]) -> tuple[int | None, int | None]:
+class ClaudeResetCountUnavailable(Enum):
+    UNAVAILABLE = "unavailable"
+
+
+ClaudeResetCount = int | ClaudeResetCountUnavailable
+
+
+@dataclass(frozen=True, kw_only=True)
+class ClaudeResetCounts:
+    weekly: ClaudeResetCount
+    fable: ClaudeResetCount
+
+
+def decode_claude_reset_count(value: object) -> ClaudeResetCount:
+    return value if type(value) is int and value >= 0 else ClaudeResetCountUnavailable.UNAVAILABLE
+
+
+def claude_reset_counts(usage: Mapping[str, object]) -> ClaudeResetCounts:
     """Read the normal and Fable reset counts from the grant types."""
     program = _claude_fields(usage.get("cedar_ember"))
     grants = program.get("grants")
+    unavailable = ClaudeResetCountUnavailable.UNAVAILABLE
     if not isinstance(grants, list):
-        return None, None
-    weekly = fable = 0
+        return ClaudeResetCounts(weekly=unavailable, fable=unavailable)
+    counts: dict[str, ClaudeResetCount] = {"weekly": 0, "full": 0}
     for grant in cast(list[object], grants):
         fields = _claude_fields(grant)
-        count = fields.get("resets_left")
-        if type(count) is not int or count < 0:
-            continue
         kind = fields.get("type")
-        if kind == "weekly":
-            weekly += count
-        elif kind == "full" and fields.get("gives_back_weekly") is True:
-            fable += count
-    return weekly, fable
+        if not isinstance(kind, str) or kind not in counts:
+            continue
+        total = counts[kind]
+        count = decode_claude_reset_count(fields.get("resets_left"))
+        counts[kind] = total + count if isinstance(total, int) and isinstance(count, int) else unavailable
+    return ClaudeResetCounts(weekly=counts["weekly"], fable=counts["full"])
 
 
 def _checked_claude_usage_reset(value: object) -> datetime | None:
@@ -1203,7 +1219,9 @@ def claude_live(config_dir: Path | NumberedAccount | None = None, *, use_disk_id
         report.five_hour = five_hour
         report.weekly_fable = weekly_fable
         report.claude_credits = claude_credit_usage(usage)
-        report.limit_reset_count, report.fable_reset_count = _claude_reset_counts(usage)
+        counts = claude_reset_counts(usage)
+        report.limit_reset_count = counts.weekly if isinstance(counts.weekly, int) else None
+        report.fable_reset_count = counts.fable if isinstance(counts.fable, int) else None
         if any(quota.label == "Weekly" and quota.remaining_percent is not None for quota in report.quotas):
             report.usage_read_outcome = UsageReadOutcome.OK
         if not any(quota.label == "Weekly" for quota in report.quotas):

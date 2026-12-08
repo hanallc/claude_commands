@@ -878,7 +878,8 @@ Both columns align the counts to the right and sort them as numbers.
 A dash indicates an unavailable count. A zero indicates a known count of zero.
 The Claude usage request includes `cedar_ember=1`.
 The reader sums `resets_left` for grants of type `weekly` to get the normal count.
-It sums `resets_left` for grants of type `full` with `gives_back_weekly` set to `true` to get the Fable count.
+It sums `resets_left` for grants of type `full` to get the Fable count.
+An invalid grant or stored count makes only the count for that type unavailable.
 The reader saves both counts with the usage reading.
 Older readings contain only the Fable count.
 The Enabled column has a switch for each numbered Claude or Codex account.

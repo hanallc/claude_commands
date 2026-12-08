@@ -2026,6 +2026,24 @@ fetch('/results',{method:'POST',body:JSON.stringify(failures)});
         self.assertEqual(orders["Fable resets"], [2, 1, 0, 3, 4, 5])
         self.assertEqual(orders["Fable resets-reverse"], [0, 1, 2, 3, 4, 5])
 
+    def test_invalid_stored_reset_counts_show_a_dash_only_in_their_column(self) -> None:
+        make_row = cast(Callable[..., accounts.StatusRow], getattr(accounts, "_status_row"))
+        folder = self.review_root.parent
+        claude = accounts.AccountStatus("~/.claude1", folder / ".claude1", True, True, True,
+                                        "claude1", "claude1@example.invalid", "", (), (), accounts.McpServerDifferences())
+        file = usage_store.store_file()
+        file.parent.mkdir(parents=True, exist_ok=True)
+        for weekly, fable, expected in ((-1, 3, [accounts_page.DASH, "3"]), (2, -1, ["2", accounts_page.DASH])):
+            with self.subTest(weekly=weekly, fable=fable):
+                _ = file.write_text(json.dumps({
+                    claude.login: {"weekly_reset_count": weekly, "fable_reset_count": fable},
+                }), encoding="utf-8")
+                row = make_row(claude, usage_store.load()[claude.login], AT, ())
+                markup = accounts_page.board(accounts.StatusReading((row,), (), (), timezone.utc, AT))
+                line = markup.split('data-account-row="claude1"', 1)[1].split("</tr>", 1)[0]
+                cells = cast(list[str], re.findall(r'<td[^>]*>(.*?)</td>', line, re.S))
+                self.assertEqual(cells[11:13], expected)
+
     def test_weekly_reset_orange_weight(self) -> None:
         for position, expected in ((0, 0), (0.125, 0.25), (0.25, 0.5), (0.5, 2 / 3), (1, 1)):
             with self.subTest(position=position):

@@ -107,6 +107,27 @@ class UsageStoreTests(unittest.TestCase):
         self.assertEqual(usage_store.stored_claude_credit_usage(stored["claude_credits"]),
                          agent_accounts.ClaudeCreditUsage(agent_accounts.ClaudeProviderCreditUse.ENABLED, spent_usd=3.25))
 
+    def test_legacy_negative_reset_count_preserves_the_other_count(self) -> None:
+        login = "fixture@example.invalid"
+        file = usage_store.store_file()
+        file.parent.mkdir(parents=True, exist_ok=True)
+        for weekly, fable in ((-1, 3), (0, -1)):
+            with self.subTest(weekly=weekly, fable=fable):
+                usage = {"weekly_reset_count": weekly, "fable_reset_count": fable}
+                _ = file.write_text(json.dumps({login: usage}), encoding="utf-8")
+                _ = usage_store.timer_file().write_text(json.dumps({
+                    "signature": "selection", "at": READ.isoformat(), "reports": [
+                        {"tool": "Claude", "login": login, "directory": "", "problem": "", "quota_problem": "",
+                         "usage": usage},
+                    ],
+                }), encoding="utf-8")
+                recent = usage_store.recent_timer_usage("selection", READ + timedelta(minutes=1))
+                assert isinstance(recent, usage_store.RecentTimerUsage)
+                expected = (weekly if weekly >= 0 else None, fable if fable >= 0 else None)
+                stored = usage_store.load()[login]
+                self.assertEqual((stored.get("weekly_reset_count"), stored.get("fable_reset_count")), expected)
+                self.assertEqual((recent.reports[0].limit_reset_count, recent.reports[0].fable_reset_count), expected)
+
     def test_login_end_round_trips_through_the_store_and_timer_and_clears_when_unknown(self) -> None:
         end = agent_accounts.LoginEndKnown(RESETS.astimezone(timezone(timedelta(hours=2))))
         for tool in ("Claude", "Codex"):
