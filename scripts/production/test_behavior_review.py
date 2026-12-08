@@ -26,6 +26,7 @@ from scripts.lib.transcript_test_support import compressed_copy
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.notify import review
 from scripts.production import (
+    document_job,
     behavior_check, behavior_request, behavior_review, nate_turns, record_store, session_staff, staff, the_list,
     update_registration, worker,
 )
@@ -780,7 +781,7 @@ class BehaviorReviewTests(ScriptRepositoryTestCase):
         args, key = self.changed_range()
         transcript = self.transcript(self.typed_turn("Move at once."))
         _ = self.write(self.home / ".claude/docs/decision_criteria.md", "Retain the saved decisions.\n")
-        caller = replace(self.producer, name=f"i1716-{uuid4().hex[:8]}-5a-producer")
+        caller = replace(self.producer, name=f"i1716-{uuid4().hex[:8]}-producer")
         membership = staff.StaffSnapshot((caller, self.keeper))
         profile = astra_work.JobProfile("codex", "gpt-6-astra", "xhigh", "", "codex1")
         starts: list[Path] = []
@@ -802,10 +803,10 @@ class BehaviorReviewTests(ScriptRepositoryTestCase):
               mock.patch.object(staff, "runtime_id", return_value=caller.current_session),
               mock.patch.object(staff, "snapshot", return_value=membership),
               mock.patch.object(staff, "authority_snapshot", return_value=membership),
-              mock.patch.object(worker, "document_job_profile", return_value=profile) as selected,
-              mock.patch.object(worker, "explicit_astra_review_settings",
+              mock.patch.object(document_job, "document_job_profile", return_value=profile) as selected,
+              mock.patch.object(document_job, "explicit_astra_review_settings",
                                 return_value=(profile.family, profile.model, profile.effort, profile.service_tier)),
-              mock.patch.object(worker, "start_document_job", side_effect=start)):
+              mock.patch.object(document_job, "start_document_job", side_effect=start)):
             code, output = self.cli("run", *args)
             self.assertEqual(code, 1, output)
             self.assertIn("waits for the independent review", output)

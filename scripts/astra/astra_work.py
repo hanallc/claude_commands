@@ -20,13 +20,12 @@ from typing import TYPE_CHECKING, Literal, cast
 from scripts.direct import recorder_state
 from scripts.lib import file_lock
 from scripts.lib.atomic_file import create_text_atomic, write_text_atomic
-from scripts.production.development_roles import is_test_role
 
 
 if TYPE_CHECKING:
     from scripts.production.staff import DocumentJobRole, NativeFamily
 
-JOB_ENV = "PUGSLEY_DOCUMENT_JOB"
+JOB_ENV = "DOCUMENT_JOB"
 JOB_FILE = "document-job.json"
 
 
@@ -55,6 +54,7 @@ class DocumentJobClient(JobLaunchLocation):
     terminal: str
     session_store: str
     pid: int
+    process_started: str = ""
 
 
 @dataclass(frozen=True)
@@ -132,13 +132,13 @@ class DocumentJob:
 
     @property
     def name(self) -> str:
-        return f"i1716-{self.id[:12]}-5a-{self.brief.role}"
+        return f"i1716-{self.id[:12]}-{self.brief.role}"
 
 
 def document_jobs_root() -> Path:
     from scripts.production import staff
 
-    return (staff.record_path().absolute().parent / "pugsley-document-jobs").resolve()
+    return (staff.record_path().absolute().parent / "document-jobs").resolve()
 
 
 def document_job_id(caller: str, request_id: str) -> str:
@@ -216,7 +216,8 @@ def read_document_job(folder: Path) -> DocumentJob:
             else:
                 client_state = JobBriefSubmitting if state == "submitting" else JobLaunchProved
                 launch = client_state(*base, _text(launch_fields, "native_id"), _text(launch_fields, "pane"),
-                    _text(launch_fields, "terminal"), cast(str, launch_fields["session_store"]), cast(int, launch_fields["pid"]))
+                    _text(launch_fields, "terminal"), cast(str, launch_fields["session_store"]), cast(int, launch_fields["pid"]),
+                    cast(str, launch_fields.get("process_started", "")))
         case _:
             raise ValueError("invalid document job launch")
     outcome_fields = _object(fields["outcome"])
@@ -253,24 +254,6 @@ def job_from_environment(environment: Mapping[str, str] = os.environ) -> Path | 
         if folder.is_absolute() and folder.resolve() == folder:
             return folder
         raise ValueError("invalid document job folder")
-    return None
-
-
-def claude_job_registry(environment: Mapping[str, str]) -> Path | None:
-    """Read the private registry path for a recorded Claude job."""
-    try:
-        folder = job_from_environment(environment)
-        if folder is None or environment.get("CLAUDE_CONFIG_DIR") != str(folder / "native"):
-            return None
-        job = read_document_job(folder)
-        pending = document_jobs_root() / "pending" / job.id
-        if (job.profile.family == "claude" and is_test_role(job.name)
-                and pending.read_text(encoding="utf-8").strip() == str(folder)
-                and isinstance(job.launch, JobLaunchLocation)
-                and job.launch.account_home == str(folder / "native")):
-            return folder / "native/sessions"
-    except (OSError, ValueError, KeyError):
-        pass
     return None
 
 

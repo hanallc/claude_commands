@@ -59,6 +59,7 @@ Live rows use the legacy route.
 | `scripts/production/staff.py` | `_with_owner_receipt`, `record_start` | Save dated start evidence for test producers. |
 | `scripts/production/staff.py` | `reserve_delivery` | Reserve a delivery only for a test role at the staff authority. |
 | `scripts/production/staff.py` | `publish_document_job`, `bind_document_job`, `resolve_document_job`, `retire_document_job` | Bind a fresh test job to a proved native worker generation. Resolve and retire that binding by its job and owner. |
+| `scripts/production/staff.py` | `reserve_document_job_host`, `publish_document_job_reply` | Reserve a designer's plan paths across hosts. Allow a new job on those paths after the authority saves the reply. |
 | `scripts/production/staff.py` | `rename` | Clear recorded ownership and delivery state when a test role gets a live name. |
 | `scripts/agents/stop_resume.py` | `code_mode_opening`, `confirm_director_opening` | Save and check the observed owner for a test director. |
 | `scripts/message/roster.py` | `_current_owner_entries` | Use resolved proof for recorded addresses, host checks, and parent links. |
@@ -374,6 +375,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/production/completion_receipt.py` | read | native_id |
 | `scripts/production/delivery_state.py` | read | staff.json path |
 | `scripts/production/demote_showrunner.py` | write | by_id, change_director, cli_result, move, operation, snapshot |
+| `scripts/production/document_job.py` | read and write | snapshot, resolve_owner, resolve_document_job, publish_document_job, publish_document_job_reply, retire_document_job, delivery_recorded |
 | `scripts/production/fake_showrunner.py` | write | native_id, update_current_session |
 | `scripts/production/fake_ssh.py` | read | staff.py command path; the fake ssh checks that a remote call runs the staff script |
 | `scripts/production/fake_unit_host.py` | read | by_path |
@@ -446,7 +448,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/production/update_registration_test_support.py` | write | by_id, initial_snapshot, set_doc |
 | `scripts/production/waiting.py` | read | snapshot |
 | `scripts/production/waits_on.py` | read | active, StaffRow, OpenRun |
-| `scripts/production/worker.py` | write | backend, snapshot, runtime_id, row_operation, retire, publish_document_job, retire_document_job and delivery_recorded |
+| `scripts/production/worker.py` | write | backend, snapshot, runtime_id, row_operation, retire, delivery_recorded |
 | `scripts/production/worker_admission.py` | write | by_current_session, ensure_worker with the design claim, native_id, runtime_id, resolve_native_owner, snapshot, update_current_session |
 | `scripts/production/worker_capacity.py` | read | snapshot, local_snapshot, WorkerName.parse, CodexBackend; staff writes go through restart.stop_row and worker_panes.close |
 | `scripts/review_links/accounts_page.py` | read | local_snapshot, by_id, native_id and row_activity show the retry button only for a free failed move member |

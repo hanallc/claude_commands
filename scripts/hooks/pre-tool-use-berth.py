@@ -81,13 +81,13 @@ def decide(raw: str) -> int:
     except ValueError:
         return 0
     fields = cast(dict[str, object], payload) if isinstance(payload, dict) else {}
-    if os.environ.get("PUGSLEY_DOCUMENT_JOB"):
+    if os.environ.get("DOCUMENT_JOB"):
         from scripts.astra import astra_work
 
         try:
             folder = astra_work.job_from_environment()
             if folder is not None:
-                family = "codex" if fields.get("tool_name") == "apply_patch" else "claude"
+                family = astra_work.read_document_job(folder).profile.family
                 reason = astra_work.document_job_tool_denial(folder, fields, family)
                 return _refuse(reason) if reason else 0
         except Exception as error:

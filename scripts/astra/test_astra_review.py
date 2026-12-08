@@ -9,7 +9,6 @@ import os
 import subprocess
 import unittest
 from datetime import datetime, timedelta
-from dataclasses import replace
 from pathlib import Path
 from typing import cast, override
 from unittest.mock import patch
@@ -17,7 +16,6 @@ from unittest.mock import patch
 from scripts.lib.fixture_test_support import set_up_fixture
 from scripts.agents import codex_test_support as codex_fixture
 from scripts.agents import detached_runs, remote
-from scripts.accounts import accounts
 from scripts.astra import astra_review  # noqa: E402
 from scripts.astra import astra_roles, astra_work, design_roles  # noqa: E402
 from scripts.production.staff_test_support import StaffTestCase, fixture_member, fixture_runtime_id, fixture_worker, transcript_fixture, unit_membership
@@ -28,13 +26,11 @@ from scripts.production import test_worker as worker_tests
 from scripts.production.cli_fixture import invoke_cli
 from scripts.herdr.test_worker_panes import PaneWorld
 from scripts.herdr import herdr, pass_notices, side_pane, turn_end, worker_panes
-from scripts.hooks import codex_hooks
 from scripts.direct import assign, pass_record, progress_history, remove_run_scratch, workers
 from scripts.message import send
 from scripts.lib.signal_test_support import install_signal_pid_guard  # noqa: E402
 from scripts.lib import unit_runs
 from scripts.lib.test_models_registry import write_registry
-from scripts.lint.memory_test_support import write_config_fixture
 
 STUB = """#!/usr/bin/env python3
 import os, sys
@@ -201,96 +197,16 @@ class AstraReviewTests(StaffTestCase):
         stamp = datetime.fromisoformat(cast(str, saved["assigned_at_utc"]).replace("Z", "+00:00"))
         self.assertEqual(stamp.utcoffset(), timedelta(0))
 
-    def test_unregistered_consultation_retries_its_original_folder_after_lost_launch_acknowledgment(self) -> None:
-        _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "machines.conf")
+    def test_unregistered_caller_waits_for_the_legacy_review_and_prints_it(self) -> None:
         identity = fixture_runtime_id("unregistered-review-caller")
         self.environment["CODEX_THREAD_ID"] = identity
         self.world.activate(identity, "w1:p0", "codex")
-        self.fixture.agent.without_done = False
-        before = staff.snapshot().rows
-        first_launch_lost = False
-
-        def start(session: str, destination: herdr.SplitPane, prepared: herdr.PreparedAgentEnvironment,
-                  family: str, arguments: list[str], opening: herdr.NoOpeningPrompt, timeout_ms: int, *,
-                  agent: str) -> herdr.AgentLaunched:
-            nonlocal first_launch_lost
-            native = self.world.launch(session, destination, prepared, family, arguments, opening, timeout_ms, agent=agent)
-            pid = self.world.foreground[native.pane][0]
-            process = self.world.processes[pid]
-            self.world.locations[native.pane]["agent_session"] = {"value": process.identity.id}
-            self.world.processes[pid] = replace(process, identity=herdr.PaneSessionReport(process.identity.id))
-            if not first_launch_lost:
-                first_launch_lost = True
-                raise OSError("The fixture lost the launch acknowledgment.")
-            return native
-
-        def observe(pane: str, kind: str) -> herdr.ForegroundLaunch:
-            self.assertEqual(kind, "codex")
-            pid, _, arguments = self.world.foreground[pane]
-            return herdr.ForegroundLaunch(self.world.processes[pid], pid, str(self.root), arguments)
-
-        def prepare(cwd: str, environment: dict[str, str]) -> herdr.PreparedAgentEnvironment:
-            return herdr.PreparedAgentEnvironment(Path(cwd), environment)
-
-        def finish(folder: Path, job: astra_work.DocumentJob) -> str:
-            launch = job.launch
-            assert isinstance(launch, astra_work.JobLaunchProved)
-            self.assertEqual(Path(launch.session_store), folder / "native/sessions")
-            source = Path(launch.session_store) / f"{launch.native_id}.jsonl"
-            self.assertTrue(source.is_file())
-            reply = self.fixture.agent.replies[-1]
-            event = turn_end.WorkerEvent(launch.native_id, reply=reply)
-            self.world.remove_pane(launch.pane)
-            state = self.root / "usage"
-            with (patch.dict(os.environ, {astra_work.JOB_ENV: str(folder), "USAGE_STATE_DIR": str(state)}),
-                  patch.object(os, "kill", side_effect=ProcessLookupError)):
-                self.assertEqual(turn_end.handle(event), turn_end.TurnOutcome.DONE)
-                self.assertEqual(turn_end.handle(event), turn_end.TurnOutcome.DONE)
-            self.assertFalse(source.exists())
-            return reply
-
-        selected = accounts.CodexWorkersAccount("codex1", self.root / "account")
-        with (patch.object(accounts, "configured_launch_account", return_value=selected),
-              patch.object(codex_hooks, "document_job_hooks", return_value=self.root / "hooks.json"),
-              patch.object(herdr, "prepare_agent_environment", side_effect=prepare),
-              patch.object(herdr, "launch_prepared_agent", side_effect=start),
-              patch.object(self.world, "foreground_launch", side_effect=observe)):
+        self.assertIsNone(staff.snapshot().by_current_session(identity))
+        with patch.object(astra_review, "fresh_review", side_effect=AssertionError("started a document job")):
             result = self.run_script(str(self.document))
-            self.assertEqual(result.returncode, 1, result.stderr)
-            self.assertIn("lost the launch acknowledgment", result.stderr)
-            location, = result.stdout.splitlines()
-            folder = Path(location.removeprefix("Review run "))
-            self.assertEqual(folder.parent, self.root / "runs")
-            self.assertIsInstance(astra_work.read_document_job(folder).launch, astra_work.JobLaunchUnproved)
-            self.assertEqual(len(self.world.requests), 1)
-            self.assertEqual(self.fixture.agent.submitted, [])
-            retry = self.run_script("--retry", str(folder))
-            self.assertEqual(retry.returncode, 0, retry.stderr)
-            job = astra_work.read_document_job(folder)
-            self.assertEqual((job.profile.family, job.profile.model, job.profile.effort), ("codex", "gpt-6-astra", "xhigh"))
-            self.assertEqual((len(self.world.requests), len(self.fixture.agent.submitted)), (1, 1))
-            family, args, environment = self.world.requests[0]
-            self.assertEqual(family, "codex")
-            self.assertEqual(args[args.index("--sandbox") + 1], "read-only")
-            self.assertEqual(args[args.index("--ask-for-approval") + 1], "never")
-            self.assertEqual(environment["CODEX_HOME"], str(folder / "native"))
-            reply = finish(folder, job)
-            read = self.run_script("--read", str(folder / "review.md"), "--run-directory", str(folder))
-            self.assertEqual((read.returncode, read.stdout.strip()), (0, reply))
-            final = self.run_script("--retry", str(folder))
-            self.assertEqual((final.returncode, final.stdout.strip()), (0, reply))
-            self.assertEqual((len(self.world.requests), len(self.fixture.agent.submitted)), (1, 1))
-            escaped = self.run_script("--retry", str(self.root))
-            self.assertEqual(escaped.returncode, 1)
-            self.assertIn("outside the consultation root", escaped.stderr)
-            separate = self.run_script(str(self.document))
-            self.assertEqual(separate.returncode, 0, separate.stderr)
-            other_folder = Path(separate.stdout.strip().removeprefix("Review run "))
-            other = astra_work.read_document_job(other_folder)
-            self.assertNotEqual(other.id, job.id)
-            self.assertEqual((len(self.world.requests), len(self.fixture.agent.submitted)), (2, 2))
-            _ = finish(other_folder, other)
-        self.assertEqual(staff.snapshot().rows, before)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(self.fixture.agent.final, result.stdout)
+        self.assertIn(("agent", "wait"), [entry[:2] for entry in self.world.commands])
 
     def test_phase_prompt_copies_the_selected_open_phase_and_history_identity(self) -> None:
         unit = self.root / "unit-run"

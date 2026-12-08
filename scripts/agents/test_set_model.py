@@ -578,7 +578,7 @@ class SetModelTests(unittest.TestCase):
         self.assertIn("role default: local save failed: fixture save failure", err)
 
     def test_active_document_job_keeps_its_profile(self) -> None:
-        name = f"i1716-{uuid4().hex[:8]}-5a-designer"
+        name = f"i1716-{uuid4().hex[:8]}-designer"
         parent = staff.StaffId(fixture_runtime_id("profile-parent"))
         native = staff.StaffId(fixture_runtime_id(name))
         row = staff.StaffRow(native, "worker", name, staff.ReportsTo(parent), current_session=native,

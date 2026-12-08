@@ -1487,7 +1487,7 @@ def execute_document_job(args: Arguments, role: staff.DocumentJobRole) -> int:
     from scripts.agents import remote
     from scripts.astra import astra_work
     from scripts.herdr import herdr_types
-    from scripts.production import staff, worker, worker_admission
+    from scripts.production import document_job, staff, worker_admission
 
     try:
         record = staff.snapshot()
@@ -1497,7 +1497,21 @@ def execute_document_job(args: Arguments, role: staff.DocumentJobRole) -> int:
         checkout = Path(args.cwd).expanduser().resolve()
         prompt_path = Path(args.prompt).expanduser().resolve()
         paths_file = os.path.abspath(Path(args.paths).expanduser()) if args.paths else ""
-        request = (role, args.profile_name, str(checkout), str(prompt_path), args.document, paths_file,
+        if not checkout.is_dir():
+            raise ValueError("--cwd must be a directory")
+        prompt_bytes = prompt_path.read_bytes()
+        paths_bytes = Path(paths_file).read_bytes() if paths_file else b""
+        prompt = prompt_bytes.decode("utf-8")
+        plans = tuple(path.strip() for path in paths_bytes.decode("utf-8").splitlines() if path.strip())
+        allowed = tuple(dict.fromkeys(astra_work.job_revision(checkout, path).path for path in plans))
+        if role == "reviewer" and allowed or role == "designer" and not allowed:
+            raise ValueError("A designer requires named plan paths. A reviewer has read-only access.")
+        revisions = (astra_work.job_revision(checkout, path) for path in (*args.document, *allowed))
+        documents = tuple(dict.fromkeys(revisions))
+        request = (role, args.profile_name, str(checkout),
+                   (str(prompt_path), hashlib.sha256(prompt_bytes).hexdigest()),
+                   (paths_file, hashlib.sha256(paths_bytes).hexdigest()),
+                   [(item.path, item.digest) for item in documents],
                    args.prior_finding, args.ruling, args.nate_decision)
         request_digest = hashlib.sha256(json.dumps(request).encode()).hexdigest()
         try:
@@ -1508,36 +1522,27 @@ def execute_document_job(args: Arguments, role: staff.DocumentJobRole) -> int:
                 saved = staff.document_job_reply(parent.id, identity)
                 if isinstance(saved, staff.DocumentJobReply):
                     print(saved.text.rstrip())
-                    return 0
+                    return document_job.outcome_exit_code(saved.status)
                 if not staff.same_worktree_host(saved_host.host, remote.local_machine()):
                     print(f"Document job {identity} is recorded on {saved_host.host} at {folder}.")
                     return 0
-            if not checkout.is_dir():
-                raise ValueError("--cwd must be a directory")
-            prompt = prompt_path.read_text(encoding="utf-8")
-            paths = Path(paths_file).read_text(encoding="utf-8").splitlines() if paths_file else []
-            plans = tuple(path.strip() for path in paths if path.strip())
-            allowed = tuple(astra_work.job_revision(checkout, path).path for path in plans)
-            if role == "reviewer" and allowed or role == "designer" and not allowed:
-                raise ValueError("A designer requires named plan paths. A reviewer has read-only access.")
-            documents = tuple(astra_work.job_revision(checkout, path) for path in dict.fromkeys([*args.document, *allowed]))
             brief = astra_work.DocumentBrief(parent.id, args.request_id, role, args.profile_name, str(checkout), prompt,
                 documents, allowed, tuple(args.prior_finding), tuple(args.ruling), tuple(args.nate_decision), request_digest)
             host = staff.reserve_document_job_host(parent, identity, brief.digest, remote.local_machine(),
-                                                   request_digest=request_digest)
+                                                   request_digest=request_digest, plan_paths=allowed)
             if not staff.same_worktree_host(host, remote.local_machine()):
                 print(f"Document job {identity} is recorded on {host} at {folder}.")
                 return 0
-            job = worker.open_document_job(folder, brief, parent)
+            job = document_job.open_document_job(folder, brief, parent)
         else:
             if local.brief.request_digest != request_digest:
                 raise ValueError("The saved document job has different inputs.")
-            job = (worker.start_document_job(folder, parent) if (folder / "brief.md").is_file()
-                   else worker.open_document_job(folder, local.brief, parent))
+            job = (document_job.start_document_job(folder, parent) if (folder / "brief.md").is_file()
+                   else document_job.open_document_job(folder, local.brief, parent))
         if isinstance(job.outcome, astra_work.DocumentJobOutcome):
             print(job.outcome.reply.rstrip())
-        else:
-            print(f"Document job {job.id} is pending. Receipt at {folder}.")
+            return document_job.outcome_exit_code(job.outcome.status)
+        print(f"Document job {job.id} is pending. Receipt at {folder}.")
         return 0
     except (OSError, ValueError, staff.StaffRefused, worker_admission.AdmissionRefused, herdr_types.HerdrFailure) as error:
         refuse(str(error))

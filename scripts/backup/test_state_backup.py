@@ -1860,20 +1860,23 @@ with patch('scripts.agents.stop_resume.resume', side_effect=AssertionError('watc
     def test_same_host_restore_refuses_a_bad_checksum_or_predecessor(self) -> None:
         producer, showrunner, _, reviewer = self.staff_for_recovery("claude", phase="3g")
         first = replace(producer, ownership=reviewer.ownership)
-        second = replace(showrunner, ownership=reviewer.ownership)
+        second = replace(showrunner, ownership=reviewer.ownership,
+                         doc=staff.LiveDoc("NateDev.fixture", self.root / "showrunner.md"))
         _ = self.save_recovery_staff((first, second))
         operation, destination = str(uuid4()), staff.StaffId(str(uuid4()))
-        proof = staff.NativeOwnerStart("codex", "natedev", datetime.now(UTC))
+        proof = staff.NativeOwnerStart("codex", "NateDev.fixture", datetime.now(UTC))
         home = self.root / ".codex1"
         alternative = self.root / "alternative-queue"
         alternative.mkdir()
 
         with (patch.dict(os.environ, {**self.env, "FIXTURE_PEER_DISCONNECTED": "1"}, clear=True),
               patch("socket.gethostname", return_value="natedev"),
+              patch.object(staff, "worktree_host", side_effect=AssertionError("Read aliases for matching host names.")),
               patch.object(state_backup_peer, "_foreground_account", side_effect=AssertionError("published an owner"))):
             previous = str(uuid4())
             self.stop_switch_fixture(previous, proof.started_at, (first,))
             state_backup_peer.export_for_switch(operation=previous, members=(first.id,))
+            state_backup_peer.preflight_for_switch(members=(second.id,))
             self.stop_switch_fixture(operation, proof.started_at, (second,))
             state_backup_peer.export_for_switch(operation=operation, members=(second.id,))
             _ = self.prove_switch_fixture(second.id, operation, proof.started_at, destination)

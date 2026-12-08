@@ -161,14 +161,6 @@ def caller_identity() -> str:
     return os.environ.get("CODEX_THREAD_ID") or os.environ.get("CLAUDE_CODE_SESSION_ID", "")
 
 
-def _document_job_claude_registry(environment: Mapping[str, str]) -> Path | None:
-    if not environment.get("PUGSLEY_DOCUMENT_JOB") or not environment.get("CLAUDE_CONFIG_DIR"):
-        return None
-    registry = cast(Callable[[Mapping[str, str]], Path | None],
-                    import_module("scripts.astra.astra_work").claude_job_registry)
-    return registry(environment)
-
-
 def runtime_id(pid: int | None = None) -> str:
     """Read the exact Claude registry pid, or the caller's Codex runtime identity."""
     import subprocess
@@ -181,22 +173,12 @@ def runtime_id(pid: int | None = None) -> str:
         except StaffRefused:
             return ""
     current = os.getpid() if pid is None else pid
-    registry = _document_job_claude_registry(os.environ) if pid is None else None
     for depth in range(32):
         del depth
         started = sessions.process_start(current)
         if not started:
             return ""
-        path = (registry or sessions.sessions_dir()) / f"{current}.json"
-        if pid is not None and not path.exists():
-            read_environment = cast(Callable[[int], dict[str, str]],
-                                    import_module("scripts.herdr.herdr").process_environment)
-            try:
-                registry = _document_job_claude_registry(read_environment(current))
-            except (OSError, ValueError, subprocess.SubprocessError):
-                registry = None
-            if registry is not None:
-                path = registry / path.name
+        path = sessions.sessions_dir() / f"{current}.json"
         if path.exists():
             record = sessions.read_session(path)
             if (not isinstance(record, sessions.UnreadableSessionRecord)
@@ -3894,14 +3876,39 @@ def document_job_host(caller: StaffId, job_id: str, request_digest: str) -> Docu
     raise StaffRefused("The saved document job has different inputs.")
 
 
-def reserve_document_job_host(caller: StaffRow, job_id: str, digest: str, host: str, *, request_digest: str = "") -> str:
+def _document_job_plan_paths(value: object) -> tuple[str, ...]:
+    if isinstance(value, (list, tuple)):
+        paths = cast(Sequence[object], value)
+        if all(isinstance(path, str) and Path(path).is_absolute() and os.path.normpath(path) == path for path in paths):
+            return tuple(cast(Sequence[str], paths))
+    raise StaffRefused("invalid document job plan paths")
+
+
+def _require_unclaimed_document_paths(request: Path, plan_paths: tuple[str, ...]) -> None:
+    for path in request.parent.parent.glob("*/*.json"):
+        if not re.fullmatch(r"[0-9a-f]{64}", path.stem) or path == request:
+            continue
+        if path.with_suffix(".reply.json").is_file():
+            continue
+        value = _decode(path.read_text(encoding="utf-8"))
+        if not isinstance(value, dict):
+            raise StaffUnreadable("invalid document job request")
+        saved = cast(dict[str, object], value)
+        if conflicts := sorted(set(plan_paths).intersection(_document_job_plan_paths(saved.get("plan_paths", ())))):
+            raise StaffRefused(f"An open designer job already owns {conflicts[0]}.")
+
+
+def reserve_document_job_host(caller: StaffRow, job_id: str, digest: str, host: str, *, request_digest: str = "",
+                              plan_paths: tuple[str, ...] = ()) -> str:
     """Bind this staff request to a single launch host."""
     if not is_owner():
         saved = _remote_owner_write("reserve-job", caller, {
-            "job_id": job_id, "digest": digest, "host": host, "request_digest": request_digest})
+            "job_id": job_id, "digest": digest, "host": host, "request_digest": request_digest,
+            "plan_paths": list(plan_paths)})
         if isinstance(saved, str) and saved:
             return saved
         raise StaffUnreadable("invalid document job host receipt")
+    from scripts.lib import file_lock
     from scripts.lib.atomic_file import create_text_atomic
 
     if (not re.fullmatch(r"[0-9a-f]{64}", digest) or not host
@@ -3914,13 +3921,20 @@ def reserve_document_job_host(caller: StaffRow, job_id: str, digest: str, host: 
     _check_owner_version(current, caller)
     path = _document_job_request_path(caller.id, job_id)
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    _ = create_text_atomic(path, json.dumps({"digest": digest, "host": host, "request_digest": request_digest}) + "\n")
-    saved = _decode(path.read_text(encoding="utf-8"))
-    if isinstance(saved, dict):
-        fields = cast(dict[str, object], saved)
-        if (fields.get("digest") == digest and fields.get("request_digest", "") == request_digest
-                and isinstance(saved_host := fields.get("host"), str)):
-            return saved_host
+    plan_paths = _document_job_plan_paths(plan_paths)
+    with file_lock.exclusive(path.parent.parent / "reserve.lock"):
+        if not path.exists():
+            if plan_paths:
+                _require_unclaimed_document_paths(path, plan_paths)
+            fields = {"digest": digest, "host": host, "request_digest": request_digest, "plan_paths": list(plan_paths)}
+            _ = create_text_atomic(path, json.dumps(fields) + "\n")
+        saved = _decode(path.read_text(encoding="utf-8"))
+        if isinstance(saved, dict):
+            fields = cast(dict[str, object], saved)
+            if (fields.get("digest") == digest and fields.get("request_digest", "") == request_digest
+                    and _document_job_plan_paths(fields.get("plan_paths", ())) == plan_paths
+                    and isinstance(saved_host := fields.get("host"), str)):
+                return saved_host
     raise StaffRefused("The saved document job has different inputs.")
 
 
@@ -5442,13 +5456,7 @@ def _profile_edit(identity: StaffId, destination: ProfileDestination,
             return after
         registry = _profile_registry()
         path = registry.registry_path().expanduser().resolve()
-        try:
-            text = registry.registry_text(path)
-        except FileNotFoundError:
-            if not isinstance(destination, ProfileRename):
-                raise
-            rows[:] = proposed
-            return after
+        text = registry.registry_text(path)
         profiles = _registry_profile_changes(text, members, original, desired)
         if all(row.before == row.after for row in profiles):
             rows[:] = proposed
@@ -7560,7 +7568,8 @@ def _owner_write(action: str, value: object) -> StaffRow | bool | str | dict[str
     if action == "reserve-job":
         return reserve_document_job_host(StaffRow.from_json(fields.get("expected")), cast(str, fields.get("job_id")),
                                          cast(str, fields.get("digest")), cast(str, fields.get("host")),
-                                         request_digest=cast(str, fields.get("request_digest", "")))
+                                         request_digest=cast(str, fields.get("request_digest", "")),
+                                         plan_paths=_document_job_plan_paths(fields.get("plan_paths", ())))
     if action == "read-job-host":
         saved = document_job_host(native_id(cast(str, fields.get("caller"))), cast(str, fields.get("job_id")),
                                   cast(str, fields.get("request_digest")))

@@ -19,12 +19,13 @@ The test designer and reviewer jobs save a numeric receipt under the job ID.
 `scripts/usage/collect.py` writes the receipt through `write_job_usage`.
 The receipt identifies the host, role, family, native session, and job outcome.
 It records measured turns and distinguishes complete capture from an unmeasured interval.
-The collector imports measurements from the receipt after the job removes its native data.
+The collector imports measurements from the receipt.
 
-1. Stop the writer of the job's native session data.
-2. Flush the final numeric usage receipt.
-3. Remove the session data from the store recorded at launch.
-4. Verify the store and usage receipt before publishing cleanup completion.
+1. Save a copy of the job transcript in the receipt folder.
+2. Close the job pane.
+3. Check the native process ID and start time.
+4. Save the final numeric usage receipt.
+5. Publish cleanup completion.
 
 Recovery uses the same job ID and preserves the usage totals.
 

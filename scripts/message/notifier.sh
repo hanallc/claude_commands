@@ -635,7 +635,7 @@ cmd_tick() {
     launch_job "unit-run-end-recovery" "$PY" "${SCRIPT:h:h}/direct/progress_history.py" recover-run-ends
   fi
   local job_staff_file=${STAFF_FILE:-$HOME/.local/state/staff/staff.json}
-  local -a document_jobs=("${job_staff_file:h}/pugsley-document-jobs/pending"/*(N))
+  local -a document_jobs=("${job_staff_file:h}/document-jobs/pending"/*(N))
   if (( ${#document_jobs} )); then
     local -a job_env=()
     if [[ -n ${STAFF_FILE:-} ]]; then

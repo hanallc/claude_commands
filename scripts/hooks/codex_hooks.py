@@ -1449,11 +1449,27 @@ def _run(action: str, private_home: Path | None = None, *, check_workspace: bool
         return result
 
 
-def document_job_hooks(home: Path, checkout: Path, family: Literal["claude", "codex"]) -> Path:
-    """Install the job hooks in the private home and check native trust."""
+def document_job_hooks(folder: Path, account: Path, checkout: Path, family: Literal["claude", "codex"]) -> Path:
+    """Prepare Claude settings or check the selected Codex account's shared hooks."""
     from scripts.agents import member_launch
-    from scripts.herdr import herdr, herdr_types
     from scripts.lib.atomic_file import write_text_atomic
+
+    if family == "codex":
+        selected = tuple(hook for hook in HOOKS if hook.name in ("berth", "turn-end"))
+        binary = _command_binary(prepared_path=True)
+        command = member_launch.codex_command(program=binary, trust_folder=checkout)
+        with _hook_server(binary, str(account), arguments=command.arguments) as server:
+            result = server.call("hooks/list", {"cwds": [str(checkout)]})
+        workspaces = result.get("data")
+        if isinstance(workspaces, list) and len(cast(list[object], workspaces)) == 1:
+            workspace = _object(cast(list[object], workspaces)[0], "document job hook workspace")
+            hooks = workspace.get("hooks")
+            if not workspace.get("errors") and isinstance(hooks, list):
+                listed = [_object(entry, "document job hook") for entry in cast(list[object], hooks)]
+                registered = _select_hooks(listed, selected)
+                if all(_active_hook(entry) for entry in registered.values()):
+                    return account / "hooks.json"
+        raise HookError("The Codex account does not prove the document job hooks.")
 
     scripts = Path(__file__).resolve().parents[1]
     launcher = str(scripts / "lib/py")
@@ -1462,58 +1478,20 @@ def document_job_hooks(home: Path, checkout: Path, family: Literal["claude", "co
         "PreToolUse", matcher="*")
     stop = CodexHook("document-job-stop", shlex.join([launcher, str(scripts / "herdr/turn_end.py")]),
         "Stop", matcher="*")
-    if family == "claude":
-        path = home / "job-settings.json"
-        managed = (Path("/Library/Application Support/ClaudeCode") if sys.platform == "darwin"
-                   else Path("/etc/claude-code")) / "managed-settings.json"
-        try:
-            config = _object(cast(object, json.loads(managed.read_text(encoding="utf-8"))), str(managed))
-        except FileNotFoundError:
-            pass
-        else:
-            if config.get("disableAllHooks") or config.get("allowManagedHooksOnly") or config.get("env"):
-                raise HookError("Managed settings can change the document job's native policy.")
-        groups = {guard.event: [{"matcher": "*", "hooks": [guard.handler()]}],
-                  stop.event: [{"matcher": "", "hooks": [{**stop.handler(), "async": True}]}]}
-        write_text_atomic(path, json.dumps({"hooks": groups}), new_file_mode=0o600)
-        return path
-    path = home / "hooks.json"
+    path = folder / "job-settings.json"
+    managed = (Path("/Library/Application Support/ClaudeCode") if sys.platform == "darwin"
+               else Path("/etc/claude-code")) / "managed-settings.json"
     try:
-        installed = herdr.run_program([herdr.herdr_binary(), "integration", "install", "codex"],
-                                      timeout=15, environment={**os.environ, "CODEX_HOME": str(home)})
-        herdr.require_success(installed, "Install the private Codex session report")
-    except (OSError, subprocess.SubprocessError, herdr_types.HerdrFailure) as error:
-        raise HookError("Cannot install the Herdr session report in the private Codex home.") from error
-    report = home / "herdr-agent-state.sh"
-    if not report.is_file() or report.is_symlink():
-        raise HookError("The private Codex home has no Herdr session report.")
-    session_report = CodexHook("herdr-session-report", shlex.join(["bash", str(report), "session"]),
-                              "SessionStart", matcher="*")
-    context = CodexHook("document-job-context", shlex.join([launcher, str(Path(__file__).resolve()), "job-context"]),
-                        "UserPromptSubmit", matcher="*")
-    selected = (guard, stop, session_report, context)
-    groups = {hook.event: [{"matcher": hook.matcher, "hooks": [hook.handler()]}] for hook in selected}
+        config = _object(cast(object, json.loads(managed.read_text(encoding="utf-8"))), str(managed))
+    except FileNotFoundError:
+        pass
+    else:
+        if config.get("disableAllHooks") or config.get("allowManagedHooksOnly") or config.get("env"):
+            raise HookError("Managed settings can change the document job's native policy.")
+    groups = {guard.event: [{"matcher": "*", "hooks": [guard.handler()]}],
+              stop.event: [{"matcher": "", "hooks": [{**stop.handler(), "async": True}]}]}
     write_text_atomic(path, json.dumps({"hooks": groups}), new_file_mode=0o600)
-    binary = _command_binary(prepared_path=True)
-    command = member_launch.codex_command(program=binary, trust_folder=checkout)
-    with _hook_server(binary, str(home), arguments=command.arguments) as server:
-        listed = _listed_hook_entries(server, str(path))
-        entries = _select_hooks(listed, selected)
-        changes = {entry.key: {"trusted_hash": entry.current_hash} for entry in entries.values()
-                   if isinstance(entry, LocatedHook) and entry.trust_status in ("untrusted", "modified")}
-        if changes:
-            _trust_handlers(server, changes)
-        result = server.call("hooks/list", {"cwds": [str(checkout)]})
-    workspaces = result.get("data")
-    if isinstance(workspaces, list) and len(cast(list[object], workspaces)) == 1:
-        workspace = _object(cast(list[object], workspaces)[0], "document job hook workspace")
-        hooks = workspace.get("hooks")
-        if not workspace.get("errors") and isinstance(hooks, list) and len(cast(list[object], hooks)) == len(selected):
-            listed = [_object(entry, "document job hook") for entry in cast(list[object], hooks)]
-            registered = _select_hooks([entry for entry in listed if entry.get("sourcePath") == str(path)], selected)
-            if all(_active_hook(entry) for entry in registered.values()):
-                return path
-    raise HookError("The workspace does not prove the document job hooks.")
+    return path
 
 
 def document_job_tool(family: Literal["claude", "codex"]) -> int:
@@ -1533,34 +1511,7 @@ def document_job_tool(family: Literal["claude", "codex"]) -> int:
     return 0
 
 
-def document_job_context() -> int:
-    """Supply the saved inputs when Codex receives its job brief."""
-    from scripts.astra import astra_work
-    from scripts.lib.script_envelope import script_prompt
-
-    folder = astra_work.job_from_environment()
-    if folder is None or os.environ.get("CODEX_HOME") != str(folder / "native"):
-        return 0
-    fields = _object(cast(object, json.load(sys.stdin)), "document job prompt")
-    prompt = fields.get("prompt")
-    brief = (folder / "brief.md").read_text(encoding="utf-8")
-    if not isinstance(prompt, str) or prompt.strip() not in (brief.strip(), script_prompt(brief).strip()):
-        return 0
-    context: list[str] = []
-    for name in ("full-brief.md", "documents.md"):
-        try:
-            context.append((folder / name).read_text(encoding="utf-8"))
-        except FileNotFoundError:
-            pass
-    if context:
-        print(json.dumps({"hookSpecificOutput": {"hookEventName": "UserPromptSubmit",
-                                                "additionalContext": "\n\n".join(context)}}))
-    return 0
-
-
 def main() -> int:
-    if sys.argv[1:] == ["job-context"]:
-        return document_job_context()
     if len(sys.argv) == 3 and sys.argv[1] == "job-tool" and sys.argv[2] in ("claude", "codex"):
         return document_job_tool(sys.argv[2])
     if len(sys.argv) == 3 and sys.argv[1] == "role-tool":

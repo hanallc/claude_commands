@@ -326,24 +326,27 @@ env -u STAFF_FILE "$@" > {shlex.quote(str(result))} 2>&1
         self.assertFalse(launched.exists())
 
         staff_file = Path(os.environ["STAFF_FILE"])
-        pending = staff_file.parent / "pugsley-document-jobs/pending"
+        pending = staff_file.parent / "document-jobs/pending"
         pending.mkdir(parents=True)
-        job = pending.parent / f"i1716-{uuid4().hex[:8]}-5a-job"
+        job = pending.parent / f"i1716-{uuid4().hex[:8]}-job"
         job.mkdir()
-        _ = (pending / "saved-job").write_text(str(job) + "\n")
+        pointer = pending / "saved-job"
+        _ = pointer.write_text(str(job) + "\n")
         _ = self.successful("tick", now=MINUTE + 240)
         arguments = launched.read_text().splitlines()
         self.assertEqual(arguments.count("--no-block"), 1)
         self.assertIn(f"STAFF_FILE={staff_file}", arguments)
         self.assertEqual(arguments[-1], "retry-document-notices")
         self.assertTrue(arguments[-2].endswith("/herdr/turn_end.py"))
-        self.assertIn("document job saved-job", result.read_text())
+        self.assertFalse(pointer.exists())
+        self.assertEqual(result.read_text(), "")
 
         _ = launched.unlink()
         home = self.root / "default-home"
-        default_pending = home / ".local/state/staff/pugsley-document-jobs/pending"
+        default_pending = home / ".local/state/staff/document-jobs/pending"
         default_pending.mkdir(parents=True)
-        _ = (default_pending / "saved-job").write_text(str(job) + "\n")
+        default_pointer = default_pending / "saved-job"
+        _ = default_pointer.write_text(str(job) + "\n")
         with mock.patch.dict(os.environ, {"HOME": str(home)}):
             _ = os.environ.pop("STAFF_FILE")
             _ = self.successful("tick", now=MINUTE + 360)
@@ -352,7 +355,8 @@ env -u STAFF_FILE "$@" > {shlex.quote(str(result))} 2>&1
         self.assertEqual(len(command), 3)
         self.assertTrue(command[0].endswith("/lib/py"))
         self.assertEqual(command[-1], "retry-document-notices")
-        self.assertIn("document job saved-job", result.read_text())
+        self.assertFalse(default_pointer.exists())
+        self.assertEqual(result.read_text(), "")
 
     def record(self, session_id: str, path: Path | None = None, updated: int = 1) -> None:
         record = {

@@ -93,6 +93,7 @@ from scripts.lib.process_supervisor import launch as launch_process
 from scripts.feature_log import feature_log
 from scripts.lib.fsync_test_support import fsync_skipped
 from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
+from scripts.lib.test_models_registry import write_registry
 from scripts.maintenance.schedule import IntervalHistory, locked_history
 from scripts.statusline import assignment, rebuild_row
 from scripts.whoami import agent_accounts, github_unlock, usage_store
@@ -11091,6 +11092,7 @@ addEventListener('DOMContentLoaded', async () => {
     def test_reopened_review_card_uses_the_current_test_owner(self) -> None:
         _, case, cache = self.review_save_bug_fixture()
         _ = write_config_fixture(conf.path("machines"))
+        _ = write_registry(conf.path("models"))
         prefix = f"i1716-{uuid4().hex[:8]}-4"
         member = fixture_member("producer", name=f"{prefix}-before")
         member = staff.publish_owner(member, member.current_session, "claude", "natedev", started_at=datetime.now(timezone.utc))

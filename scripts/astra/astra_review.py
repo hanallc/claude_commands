@@ -33,7 +33,7 @@ from scripts.astra import astra_work, design_roles  # noqa: E402
 from scripts.herdr import herdr, herdr_types, pane_launch
 from scripts.lib import file_lock, unit_runs
 from scripts.agents import remote
-from scripts.production import staff, worker, worker_admission
+from scripts.production import document_job, staff, worker, worker_admission
 from scripts.production.development_roles import is_test_role
 from scripts.direct import progress_history, recorder_state
 from scripts.lib.atomic_file import write_text_atomic
@@ -143,41 +143,23 @@ def _managed_review(review: Path, log: Path, target: str, cwd: Path,
     return result.returncode
 
 
-@dataclass(frozen=True)
-class FreshConsultation:
-    """An explicit Astra review with no staff caller."""
-
-
-@dataclass(frozen=True)
-class LegacyReview:
-    """Use the installed review route."""
-
-
-def fresh_review_route(caller: staff.StaffRow | None) -> staff.StaffRow | FreshConsultation | LegacyReview:
+def fresh_review_route(caller: staff.StaffRow | None) -> staff.StaffRow | None:
     if caller is not None and is_test_role(caller.name) and caller.kind in ("producer", "unit", "showrunner"):
         return caller
-    if caller is None and staff.runtime_id() and os.environ.get("HERDR_PANE_ID"):
-        try:
-            _ = staff.native_id(staff.runtime_id())
-        except staff.StaffRefused:
-            return LegacyReview()
-        return FreshConsultation()
-    return LegacyReview()
+    return None
 
 
-def fresh_review(folder: Path, prompt: str, cwd: Path, route: staff.StaffRow | FreshConsultation,
+def fresh_review(folder: Path, prompt: str, cwd: Path, caller: staff.StaffRow,
                  *, documents: tuple[Path, ...] = ()) -> int:
     """Start the explicit read-only Astra profile and report its receipt folder."""
-    caller = route if isinstance(route, staff.StaffRow) else None
-    host = remote.local_machine()
-    reference = caller.id if caller is not None else f"consultation:{host}"
     revisions = tuple(astra_work.job_input_revision(cwd, folder, str(document)) for document in documents)
-    brief = astra_work.DocumentBrief(reference, str(folder), "reviewer", "", str(cwd), prompt, revisions, ())
-    if caller is not None:
-        identity = astra_work.document_job_id(reference, str(folder))
-        _ = staff.reserve_document_job_host(caller, identity, brief.digest, host)
+    brief = astra_work.DocumentBrief(caller.id, str(folder), "reviewer", "", str(cwd), prompt, revisions, ())
+    identity = astra_work.document_job_id(caller.id, str(folder))
+    _ = staff.reserve_document_job_host(caller, identity, brief.digest, remote.local_machine())
     print(f"Review run {folder}", flush=True)
-    _ = worker.open_document_job(folder, brief, caller, explicit_astra=True)
+    job = document_job.open_document_job(folder, brief, caller, explicit_astra=True)
+    if isinstance(job.outcome, astra_work.DocumentJobOutcome):
+        return document_job.outcome_exit_code(job.outcome.status)
     return worker.DispatchSubmission.SUBMITTED
 
 
@@ -186,7 +168,7 @@ def retry_review(run: Path) -> int:
     if run.parent != root:
         raise ValueError("The retry folder is outside the consultation root.")
     job = astra_work.read_document_job(run)
-    settings = worker.explicit_astra_review_settings()
+    settings = document_job.explicit_astra_review_settings()
     if ((job.profile.family, job.profile.model, job.profile.effort, job.profile.service_tier) != settings
             or job.brief.role != "reviewer" or job.brief.request_id != str(run)):
         raise ValueError("This folder does not hold an explicit Astra review.")
@@ -198,15 +180,15 @@ def retry_review(run: Path) -> int:
     elif job.brief.caller != f"consultation:{remote.local_machine()}":
         raise ValueError("This consultation belongs to a different host.")
     if isinstance(job.outcome, astra_work.JobStillRunning) and not isinstance(job.launch, astra_work.JobLaunchProved):
-        job = worker.start_document_job(run, caller)
+        job = document_job.start_document_job(run, caller)
     if isinstance(job.outcome, astra_work.DocumentJobOutcome):
         if not job.outcome.cleaned or not job.outcome.accepted:
             try:
-                _ = worker.recover_document_job(run)
+                _ = document_job.recover_document_job(run)
             except (OSError, ValueError, staff.StaffRefused, herdr_types.HerdrFailure):
                 pass
         print(job.outcome.reply.rstrip())
-        return 0 if job.outcome.status == "completed" else 1
+        return document_job.outcome_exit_code(job.outcome.status)
     print(f"Review pending in {run}.")
     return 0
 
@@ -225,11 +207,11 @@ def run_review(review: Path, prompt: str, log: Path, *, cwd: Path | None = None,
     manager = staff.runtime_id()
     caller = staff.snapshot().by_current_session(manager) if manager else None
     route = fresh_review_route(caller)
-    if not isinstance(route, LegacyReview):
+    if route is not None:
         folder = log.parent.resolve()
         inputs = (folder / "tests.json", folder / "code.diff", *sorted((folder / "diffs").glob("*")))
         documents = tuple(path for path in inputs if path.is_file()) if dispatch_lock is not None else ()
-        if isinstance(route, staff.StaffRow) and prepare_evidence is not None:
+        if prepare_evidence is not None:
             evidence = prepare_evidence()
             prompt = evidence.prompt
             documents += evidence.documents
@@ -254,7 +236,7 @@ def read_review(reply: Path, run: Path) -> int:
             print("astra_review: the review pass is not completed", file=sys.stderr)
             return 1
         print(job.outcome.reply.strip())
-        return 0 if job.outcome.status == "completed" else 1
+        return document_job.outcome_exit_code(job.outcome.status)
     result = progress_history.read_completed_reply(run, reply)
     if isinstance(result, progress_history.NoValidatedDispatchReply):
         print("astra_review: the review pass is not completed", file=sys.stderr)
@@ -347,13 +329,13 @@ def main(arguments: list[str]) -> int:
             manager = staff.runtime_id()
             caller = staff.snapshot().by_current_session(manager) if manager else None
             route = fresh_review_route(caller)
-            if not isinstance(route, LegacyReview):
+            if route is not None:
                 root = unit_runs.ASTRA_RUN_ROOT.resolve()
                 root.mkdir(mode=0o700, parents=True, exist_ok=True)
                 folder = Path(mkdtemp(prefix="consultation-", dir=root))
                 checkout = Path.cwd().resolve() if document.is_relative_to(Path.cwd().resolve()) else document.parent
-                _ = fresh_review(folder, review_prompt(document, focus), checkout, route, documents=(document,))
-                return 0
+                result = fresh_review(folder, review_prompt(document, focus), checkout, route, documents=(document,))
+                return 0 if result is worker.DispatchSubmission.SUBMITTED else result
         except (OSError, ValueError, staff.StaffRefused, herdr_types.HerdrFailure) as error:
             print(f"astra_review: {error}", file=sys.stderr)
             return 1

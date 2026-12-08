@@ -33,7 +33,7 @@ from scripts.lib import atomic_file, conf, scratch, unit_runs
 from scripts.herdr import herdr, pass_notices, worker_panes
 from scripts.herdr.worker_panes import StoppedDiagnosticRecovery
 from scripts.message import send
-from scripts.production import staff, worker, worker_admission
+from scripts.production import document_job, staff, worker, worker_admission
 
 
 class EventKind(StrEnum):
@@ -882,7 +882,7 @@ def _wait_for_result_input(target: ResultInputWait) -> bool:
 
 def handle(event: WorkerEvent, *, owner: staff.StaffId | WorkerByThread = WorkerByThread.LOOKUP) -> TurnOutcome:
     """Send the decided notice after releasing the worker lock."""
-    if event.kind is EventKind.TURN_END and os.environ.get("PUGSLEY_DOCUMENT_JOB"):
+    if event.kind is EventKind.TURN_END and os.environ.get("DOCUMENT_JOB"):
         from scripts.astra import astra_work
 
         folder = astra_work.job_from_environment()
@@ -894,7 +894,7 @@ def handle(event: WorkerEvent, *, owner: staff.StaffId | WorkerByThread = Worker
 def _document_job_turn(event: WorkerEvent, folder: Path) -> TurnOutcome:
     from scripts.astra import astra_work
 
-    job = worker.document_job_at_stop(folder)
+    job = document_job.document_job_at_stop(folder)
     if not isinstance(job.launch, astra_work.JobLaunchProved) or job.launch.native_id != event.thread_id:
         return TurnOutcome.IGNORED
     if isinstance(job.outcome, astra_work.JobStillRunning):
@@ -904,10 +904,10 @@ def _document_job_turn(event: WorkerEvent, folder: Path) -> TurnOutcome:
                 return TurnOutcome.IGNORED
         reply = event.reply
         if not reply and isinstance(event.native_stop, dict) and isinstance(path := event.native_stop.get("transcript_path"), str):
-            reply = worker.document_job_reply(folder, job, event.thread_id, path)
-        if not worker.save_document_job_outcome(folder, event.thread_id, reply):
+            reply = document_job.document_job_reply(folder, job, event.thread_id, path)
+        if not document_job.save_document_job_outcome(folder, event.thread_id, reply):
             return TurnOutcome.NO_DONE
-    _ = worker.recover_document_job(folder)
+    _ = document_job.recover_document_job(folder)
     return TurnOutcome.DONE
 
 
@@ -2033,7 +2033,7 @@ def main(arguments: list[str] | None = None) -> int:
     args = sys.argv[1:] if arguments is None else arguments
     try:
         if args == ["retry-document-notices"]:
-            worker.retry_document_jobs()
+            document_job.retry_document_jobs()
             return 0
         if len(args) == 2 and args[0] == "stage-ready":
             record = staff.snapshot()

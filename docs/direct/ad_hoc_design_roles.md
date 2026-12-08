@@ -24,6 +24,7 @@ Use `--document` for each input document whose revision the job must save.
 Use `--prior-finding`, `--ruling`, and `--nate-decision` for each saved entry.
 For `layout #1`, lookup checks `designer.layout%20%231.model` or `reviewer.layout%20%231.model` before the role default.
 The job uses the family, model, and effort of the selected profile.
+The native client uses the selected account home.
 Explicit `/astra_review` uses Codex `gpt-6-astra` at `xhigh`.
 
 A designer can edit only the canonical plan paths in the saved job.
@@ -37,9 +38,14 @@ The launcher checks the native permissions before it delivers the brief.
 3. Read the saved reply or interruption outcome when the job finishes.
 
 The same request ID identifies one job for that caller.
-When launch evidence is uncertain, the job stays pending.
-The job keeps its outcome and the numeric usage receipt after it removes the private session store.
+The job stays pending while launch evidence is uncertain.
+The job checks the content of each input on retry.
+One open designer job can hold each canonical plan path.
+When a turn ends without the completion marker, the job sends one reminder.
+After 30 minutes, the job records an interruption if it has no final reply.
+The receipt folder keeps the outcome, transcript, and numeric usage receipt.
 Use a new request ID to authorize another job from the saved documents.
 
 An unregistered caller can use `/astra_review <document path>` for a standalone consultation.
-Use `/astra_review --retry <run folder>` to reconcile that consultation's receipt.
+A standalone consultation waits for the review and prints it.
+Use `/astra_review --retry <run folder>` to recover a test role review.

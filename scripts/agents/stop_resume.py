@@ -1982,7 +1982,7 @@ def request_document_job_stop(active: staff.ActiveDocumentJob) -> None:
 def stop_document_job(record: StaffSnapshot, row: StaffRow) -> StopResult:
     """Finish a fresh job without saving a worker resume."""
     from scripts.astra import astra_work
-    from scripts.production import worker
+    from scripts.production import document_job
 
     active = staff.resolve_document_job(record, row.current_session)
     if not isinstance(active, staff.ActiveDocumentJob):
@@ -1994,7 +1994,7 @@ def stop_document_job(record: StaffSnapshot, row: StaffRow) -> StopResult:
             folder = Path(pointer.read_text(encoding="utf-8").strip())
             if not folder.is_absolute() or folder.resolve() != folder:
                 raise ValueError("The saved document job folder is not canonical.")
-        saved = worker.recover_document_job(folder, stopping=active)
+        saved = document_job.recover_document_job(folder, stopping=active)
     except (OSError, ValueError, staff.StaffRefused, herdr_types.HerdrFailure) as error:
         return StopFailed(row.current_session, str(error))
     if (isinstance(saved.outcome, astra_work.DocumentJobOutcome) and saved.outcome.cleaned

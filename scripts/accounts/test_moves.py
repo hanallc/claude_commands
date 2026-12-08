@@ -1697,9 +1697,10 @@ class MoveJournalTests(unittest.TestCase):
 class DocumentJobMoveTests(StaffTestCase):
     def test_account_move_requests_a_stop_without_waiting_for_the_test_job(self) -> None:
         from scripts.astra import astra_work
-        from scripts.production import worker
+        from scripts.lib import process_start
+        from scripts.production import document_job
 
-        parent = fixture_member("showrunner", name=f"i1716-{uuid4().hex[:8]}-5a-parent")
+        parent = fixture_member("showrunner", name=f"i1716-{uuid4().hex[:8]}-parent")
         brief = astra_work.DocumentBrief(parent.id, "account-move", "designer", "", str(self.root.resolve()), "Design.", (), ())
         folder = astra_work.job_folder(astra_work.document_job_id(parent.id, brief.request_id))
         profile = astra_work.JobProfile("claude", "opus", "high", "", "claude1")
@@ -1720,7 +1721,7 @@ class DocumentJobMoveTests(StaffTestCase):
         live = replace(row, name="live-move-worker")
         ordinary = accounts.SessionMoveRefused(live.id, "fixture ordinary move", 0)
         with (file_lock.exclusive(folder / "document-job.lock"),
-              patch.object(worker, "recover_document_job", side_effect=AssertionError("the move waited for cleanup")),
+              patch.object(document_job, "recover_document_job", side_effect=AssertionError("the move waited for cleanup")),
               patch.object(pane_moves, "_worker_move", return_value=ordinary) as move):
             result = pane_moves.move_worker(row, record, "claude2", "account change", self.root)
             self.assertEqual(result, accounts.SessionMoveRefused(row.id, "the document job stop is scheduled", 0))
@@ -1736,9 +1737,9 @@ class DocumentJobMoveTests(StaffTestCase):
               patch.object(herdr.Herdr, "pane_activity", return_value=herdr.PaneRunning(("fixture",))),
               patch.object(herdr.Herdr, "quit_agent") as quit_agent,
               patch.object(herdr.Herdr, "close_terminal_pane", return_value=True),
-              patch.object(os, "kill", side_effect=ProcessLookupError),
-              patch.object(worker, "_deliver_document_job_notice", return_value=True)):
-            worker.retry_document_jobs()
+              patch.object(process_start, "process_start", return_value=process_start.Gone()),
+              patch.object(document_job, "_deliver_document_job_notice", return_value=True)):
+            document_job.retry_document_jobs()
         quit_agent.assert_not_called()
         saved = astra_work.read_document_job(folder).outcome
         assert isinstance(saved, astra_work.DocumentJobOutcome)

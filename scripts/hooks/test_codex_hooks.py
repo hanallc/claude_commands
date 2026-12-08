@@ -665,50 +665,23 @@ raise SystemExit(codex_hooks.main())
         _ = outside.write_text("Private marker.\n")
         linked = checkout / "linked.md"
         linked.symlink_to(outside)
-        caller = f"i1716-{uuid4().hex[:8]}-5a-caller"
-        installer = self.root / "bin/herdr"
-        _ = installer.write_text(
-            f"#!{sys.executable}\n"
-            + """import os, sys
-from pathlib import Path
-assert sys.argv[1:] == ['integration', 'install', 'codex']
-home = Path(os.environ['CODEX_HOME'])
-assert home.name == 'job-codex'
-(home / 'herdr-agent-state.sh').touch()
-"""
-        )
-        installer.chmod(0o700)
+        caller = f"i1716-{uuid4().hex[:8]}-caller"
+        shared = self.home / ".claude"
+        shared.mkdir()
+        (shared / "scripts").symlink_to(INSTALLER.parents[1], target_is_directory=True)
         families: tuple[staff.NativeFamily, ...] = ("claude", "codex")
         for family in families:
-            home = self.root / f"job-{family}"
-            home.mkdir()
-            with mock.patch.dict(os.environ, {**self.environment, "HERDR_BIN": str(installer)}, clear=True):
-                settings = codex_hooks.document_job_hooks(home, checkout, family)
-            config = cast(dict[str, dict[str, list[dict[str, object]]]], json.loads(settings.read_text()))
-            handlers = cast(list[dict[str, str]], config["hooks"]["PreToolUse"][0]["hooks"])
-            command = handlers[0]["command"]
-            self.assertTrue(command.endswith(f"job-tool {family}"))
-            if family == "codex":
-                start = cast(list[dict[str, str]], config["hooks"]["SessionStart"][0]["hooks"])
-                self.assertIn(str(home / "herdr-agent-state.sh"), start[0]["command"])
-                self.assertTrue(start[0]["command"].endswith(" session"))
-                handlers = cast(list[dict[str, str]], config["hooks"]["UserPromptSubmit"][0]["hooks"])
-                folder = self.root / "codex-context"
-                folder.mkdir()
-                _ = (folder / "brief.md").write_text("Read the saved context.\n")
-                _ = (folder / "full-brief.md").write_text("Full job brief.")
-                _ = (folder / "documents.md").write_text("Named document. " + "x" * 140_000)
-                _ = (folder / "outside.md").write_text("Private marker.")
-                context_env = {astra_work.JOB_ENV: str(folder), "CODEX_HOME": str(folder / "native")}
-                payload = {"hook_event_name": "UserPromptSubmit", "prompt": "Read the saved context."}
-                result = self.replay_hook(handlers[0]["command"], payload, environment=context_env)
-                output = cast(dict[str, dict[str, str]], json.loads(result.stdout))
-                self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(output["hookSpecificOutput"]["additionalContext"],
-                                 "Full job brief.\n\nNamed document. " + "x" * 140_000)
-                unrelated = self.replay_hook(handlers[0]["command"], {**payload, "prompt": "Other work."},
-                                             environment=context_env)
-                self.assertEqual((unrelated.returncode, unrelated.stdout), (0, ""), unrelated.stderr)
+            folder = self.root / f"settings-{family}"
+            folder.mkdir()
+            if family == "claude":
+                settings = codex_hooks.document_job_hooks(folder, self.codex_home, checkout, family)
+                config = cast(dict[str, dict[str, list[dict[str, object]]]], json.loads(settings.read_text()))
+                handlers = cast(list[dict[str, str]], config["hooks"]["PreToolUse"][0]["hooks"])
+                command = handlers[0]["command"]
+                self.assertTrue(command.endswith("job-tool claude"))
+                self.assertEqual(settings.parent, folder)
+            else:
+                command = BERTH_COMMAND
             for role in ("designer", "reviewer"):
                 folder = self.root / f"{family}-{role}-job"
                 brief = astra_work.DocumentBrief(caller, f"{family}-{role}", role, "", str(checkout),

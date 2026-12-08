@@ -1253,7 +1253,7 @@ def _switch_crosses_hosts(record: staff.StaffSnapshot, members: tuple[staff.Staf
         if not launch_host and row.kind == "worker" and (parent := record.parent_of(row)) is not None:
             launch_host = staff.worktree_machine(parent)
         if launch_host and isinstance(row.ownership, staff.RecordedOwnership):
-            if staff.worktree_host(launch_host) != staff.worktree_host(row.ownership.host):
+            if not staff.same_worktree_host(launch_host, row.ownership.host):
                 return True
     return False
 
@@ -1409,7 +1409,7 @@ def restore_for_switch(*, member: staff.StaffId, destination: staff.StaffId, nat
         operation = claim.request.operation
         source_owner = _switch_journal(current, operation).source.ownership
         same_host = (isinstance(source_owner, staff.RecordedOwnership)
-                     and staff.worktree_host(proof.host) == staff.worktree_host(source_owner.host))
+                     and staff.same_worktree_host(proof.host, source_owner.host))
         recovery = _switch_recovery_revision(operation, same_host=same_host)
         with _verified_recovery_operation(recovery) as fence:
             if fence.claims.get(member) != claim.generation:

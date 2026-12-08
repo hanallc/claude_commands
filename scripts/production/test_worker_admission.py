@@ -162,6 +162,11 @@ class WorkerAdmissionTests(StaffTestCase):
         for role in roles:
             job = fixture_worker(f"i1716-gomez-2-{role}", parent.id)
             cases.append((staff.set_worker_role(job.id, staff.KnownWorkerRole(role)), "document jobs keep their family"))
+        name = f"i1716-{uuid4().hex[:8]}-bound-job"
+        native = staff.native_id(fixture_runtime_id(name))
+        bound = staff.publish_document_job(parent, native, name, staff.SessionHome(self.root),
+            staff.NativeOwnerStart("codex", "natedev", datetime.now(timezone.utc)), "a" * 64, "reviewer")
+        cases.append((staff.set_worker_role(bound.id, staff.KnownWorkerRole("test")), "document jobs keep their family"))
         before = self.staff_state()
         for row, reason in cases:
             with self.subTest(name=row.name), self.assertRaisesRegex(worker_admission.AdmissionRefused, reason):

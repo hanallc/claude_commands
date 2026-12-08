@@ -114,6 +114,16 @@ def concurrent_ensure(
 
 
 class NativeRuntimeIdentityTests(StaffCommandTestCase):
+    def test_live_pid_without_registry_does_not_read_process_environment(self) -> None:
+        pid = os.getpid()
+        registry = session_records.sessions_dir() / f"{pid}.json"
+        with (mock.patch.object(session_records, "process_start", return_value="fixture-start"),
+              mock.patch.object(Path, "exists", autospec=True, return_value=False) as exists,
+              mock.patch("scripts.herdr.herdr.process_environment") as process_environment):
+            self.assertEqual(staff.runtime_id(pid), "")
+        exists.assert_called_once_with(registry)
+        process_environment.assert_not_called()
+
     def test_older_writer_unit_type_on_other_kinds_is_removed(self) -> None:
         runner, _, worker = self.tree()
         producer = fixture_member("producer", name="producer")
@@ -2821,8 +2831,28 @@ class StaffTests(StaffCommandTestCase):
                         self.assertEqual(staff.transfer_producer(producer.id, native, home, folder,
                                                                 producer_start=later_proof), moved)
 
+    def test_document_job_plan_claim_spans_hosts_until_reply(self) -> None:
+        prefix = f"i1716-{uuid4().hex[:8]}"
+        source = fixture_member("producer", name=f"{prefix}-first")
+        peer = fixture_member("producer", name=f"{prefix}-second")
+        source_job, peer_job, reviewer_job, other_job = (uuid4().hex * 2 for _ in range(4))
+        digest = "a" * 64
+        plan = str(self.root / "plan.md")
+        other = str(self.root / "other.md")
+        self.assertEqual(staff.reserve_document_job_host(source, source_job, digest, "natedev", plan_paths=(plan,)), "natedev")
+        with self.machine("mac"):
+            self.assertEqual(staff.reserve_document_job_host(source, source_job, digest, "mac", plan_paths=(plan,)), "natedev")
+            with self.assertRaisesRegex(staff.StaffRefused, "An open designer job already owns"):
+                _ = staff.reserve_document_job_host(peer, peer_job, digest, "mac", plan_paths=(plan,))
+            self.assertEqual(staff.reserve_document_job_host(peer, reviewer_job, digest, "mac"), "mac")
+            self.assertEqual(staff.reserve_document_job_host(peer, other_job, digest, "mac", plan_paths=(other,)), "mac")
+        self.assertTrue(staff.publish_document_job_reply(source.id, staff.DocumentJobStartupExit("natedev", digest),
+            source_job, staff.DocumentJobReply("interrupted", "The private pane closed.")))
+        with self.machine("mac"):
+            self.assertEqual(staff.reserve_document_job_host(peer, peer_job, digest, "mac", plan_paths=(plan,)), "mac")
+
     def test_document_job_binding_requires_the_current_test_worker(self) -> None:
-        prefix = f"i1716-{uuid4().hex[:8]}-5a"
+        prefix = f"i1716-{uuid4().hex[:8]}"
         started = datetime.now(timezone.utc)
         producer = fixture_member("producer", name=f"{prefix}-producer")
         showrunner = fixture_member("showrunner", name=f"{prefix}-showrunner")
@@ -2922,7 +2952,7 @@ class StaffTests(StaffCommandTestCase):
             self.assertEqual(saved.delivery_settlements[expired_delayed], now)
             self.assertFalse(staff.delivery_recorded(producer.id, expired))
             self.assertTrue(staff.delivery_recorded(producer.id, recent))
-            peer = fixture_member("showrunner", name=f"i1716-{uuid4().hex[:8]}-5a-peer")
+            peer = fixture_member("showrunner", name=f"i1716-{uuid4().hex[:8]}-peer")
             _ = staff.publish_owner(peer, peer.current_session, "codex", "mac", started_at=recent_at)
             peer_owner = staff.resolve_owner(staff.snapshot(), peer.id)
             assert isinstance(peer_owner, staff.StaffOwner)
@@ -3317,6 +3347,20 @@ class StaffTests(StaffCommandTestCase):
                 self.assertEqual(action(), unit)
             self.assertIn("unchanged", errors.getvalue())
             self.assertEqual(self.staff_file.read_bytes(), before)
+
+    def test_profile_rename_requires_the_registry_before_changing_staff(self) -> None:
+        prefix = f"i1716-{uuid4().hex[:8]}"
+        owner = fixture_member("showrunner", name=f"{prefix}-original")
+        destination = f"{prefix}-renamed"
+        registry = self.root / "rename" / "models.conf"
+        before = self.staff_state()
+        with mock.patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry)}):
+            with self.assertRaises(staff.StaffUnreadable) as error:
+                _ = staff.rename(owner.id, destination)
+            self.assertIsInstance(error.exception.__cause__, FileNotFoundError)
+            self.assertEqual(self.staff_state(), before)
+            _ = write_config_fixture(registry)
+            self.assertEqual(staff.rename(owner.id, destination).name, destination)
 
     def test_unit_rename_records_former_names_in_order(self) -> None:
         _, unit, _ = self.tree()

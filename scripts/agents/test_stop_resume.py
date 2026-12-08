@@ -9868,10 +9868,11 @@ HOLDER_END_WAIT_SECONDS = 120
 class FreshJobStopTests(StaffTestCase):
     def test_stop_interrupts_and_cleans_a_test_job_without_a_restart(self) -> None:
         from scripts.astra import astra_work
-        from scripts.production import worker
+        from scripts.lib import process_start
+        from scripts.production import document_job
         from scripts.usage import collect
 
-        parent = fixture_member("showrunner", name=f"i1716-{uuid4().hex[:8]}-5a-parent")
+        parent = fixture_member("showrunner", name=f"i1716-{uuid4().hex[:8]}-parent")
         brief = astra_work.DocumentBrief(parent.id, "fixture-stop-job", "designer", "", str(self.root), "Work.", (), ())
         folder = astra_work.job_folder(astra_work.document_job_id(parent.id, brief.request_id))
         profile = astra_work.JobProfile("claude", "opus", "high", "", "claude1")
@@ -9885,6 +9886,14 @@ class FreshJobStopTests(StaffTestCase):
         astra_work.write_document_job(folder, replace(job, launch=launch))
         row = staff.publish_document_job(parent, native, job.name, staff.SessionHome(home),
             staff.NativeOwnerStart("claude", "natedev", started), job.id, brief.role)
+        from scripts.agents.launch_names import LaunchNames
+
+        names = LaunchNames(staff.snapshot())
+        with patch.object(herdr, "launch_prepared_agent", side_effect=AssertionError("ordinary client started")):
+            resume_from_names = stop_resume._resume_from_names  # pyright: ignore[reportPrivateUsage]
+            resumed = resume_from_names(row.id, names, why="fixture", to=None, requester="",
+                                       keep_workers=False, client=herdr.LaunchClientSource.NEW)
+        self.assertEqual(resumed, stop_resume.ResumeFailed(row.id, "a fresh document job cannot resume as a continuing worker"))
         pane: herdr.PaneIdentity = {"pane_id": launch.pane, "terminal_id": launch.terminal, "workspace_id": "w1",
                                    "session_id": native}
         with (patch.dict(os.environ, {"USAGE_STATE_DIR": str(self.root / "usage")}),
@@ -9893,15 +9902,15 @@ class FreshJobStopTests(StaffTestCase):
               patch.object(herdr.Herdr, "pane_activity", return_value=herdr.PaneRunning(("fixture",))),
               patch.object(herdr.Herdr, "quit_agent") as quit_agent,
               patch.object(herdr.Herdr, "close_terminal_pane", return_value=True) as close_pane,
-              patch.object(os, "kill", side_effect=ProcessLookupError),
-              patch.object(worker, "_deliver_document_job_notice", return_value=True),
+              patch.object(process_start, "process_start", return_value=process_start.Gone()),
+              patch.object(document_job, "_deliver_document_job_notice", return_value=True),
               patch.object(worker_panes, "start_or_resume", side_effect=AssertionError("the job restarted"))):
             result = stop_resume.stop(row.id)
             usage = collect.read_job_usage(job.id)
         self.assertEqual(result, stop_results.Stopped(native, launch.pid))
         quit_agent.assert_not_called()
         close_pane.assert_called_once_with(launch.pane, launch.terminal)
-        self.assertFalse(home.exists())
+        self.assertTrue(home.exists())
         self.assertIsNone(staff.snapshot().by_id(row.id))
         self.assertEqual(usage.outcome, collect.JobUsageOutcome.INTERRUPTED)
 
