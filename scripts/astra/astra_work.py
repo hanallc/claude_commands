@@ -156,12 +156,17 @@ def document_job_stop_path(job_id: str) -> Path:
     return folder.parent / "stop-requests" / folder.name
 
 
-def job_revision(checkout: Path, value: str) -> DocumentRevision:
+def job_path(checkout: Path, value: str) -> Path:
     source = Path(value)
     absolute = (checkout / source).absolute()
     path = absolute.resolve()
     if path != absolute or not path.is_relative_to(checkout):
         raise ValueError(f"{value}: use a canonical path inside the job checkout")
+    return path
+
+
+def job_revision(checkout: Path, value: str) -> DocumentRevision:
+    path = job_path(checkout, value)
     try:
         digest = hashlib.sha256(path.read_bytes()).hexdigest()
     except FileNotFoundError:

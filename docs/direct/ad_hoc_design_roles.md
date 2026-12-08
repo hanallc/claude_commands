@@ -42,7 +42,8 @@ The job stays pending while launch evidence is uncertain.
 The job checks the content of each input on retry.
 One open designer job can hold each canonical plan path.
 When a turn ends without the completion marker, the job sends one reminder.
-After 30 minutes, the job records an interruption if it has no final reply.
+The job records an interruption if the transcript stays idle and the job has no final reply.
+Set `document_job_idle_limit_minutes` in `config/design_roles.conf` to change the idle limit.
 The receipt folder keeps the outcome, transcript, and numeric usage receipt.
 Use a new request ID to authorize another job from the saved documents.
 

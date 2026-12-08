@@ -1503,15 +1503,15 @@ def execute_document_job(args: Arguments, role: staff.DocumentJobRole) -> int:
         paths_bytes = Path(paths_file).read_bytes() if paths_file else b""
         prompt = prompt_bytes.decode("utf-8")
         plans = tuple(path.strip() for path in paths_bytes.decode("utf-8").splitlines() if path.strip())
-        allowed = tuple(dict.fromkeys(astra_work.job_revision(checkout, path).path for path in plans))
+        allowed = tuple(dict.fromkeys(str(astra_work.job_path(checkout, path)) for path in plans))
         if role == "reviewer" and allowed or role == "designer" and not allowed:
             raise ValueError("A designer requires named plan paths. A reviewer has read-only access.")
-        revisions = (astra_work.job_revision(checkout, path) for path in (*args.document, *allowed))
-        documents = tuple(dict.fromkeys(revisions))
+        named = tuple(dict.fromkeys(str(astra_work.job_path(checkout, path)) for path in args.document))
+        inputs = {path: astra_work.job_revision(checkout, path) for path in named if path not in allowed}
         request = (role, args.profile_name, str(checkout),
                    (str(prompt_path), hashlib.sha256(prompt_bytes).hexdigest()),
                    (paths_file, hashlib.sha256(paths_bytes).hexdigest()),
-                   [(item.path, item.digest) for item in documents],
+                   [(path, inputs[path].digest if path in inputs else "output") for path in named],
                    args.prior_finding, args.ruling, args.nate_decision)
         request_digest = hashlib.sha256(json.dumps(request).encode()).hexdigest()
         try:
@@ -1526,6 +1526,10 @@ def execute_document_job(args: Arguments, role: staff.DocumentJobRole) -> int:
                 if not staff.same_worktree_host(saved_host.host, remote.local_machine()):
                     print(f"Document job {identity} is recorded on {saved_host.host} at {folder}.")
                     return 0
+            revisions = dict(inputs)
+            for path in allowed:
+                revisions[path] = astra_work.job_revision(checkout, path)
+            documents = tuple(revisions[path] for path in dict.fromkeys((*named, *allowed)))
             brief = astra_work.DocumentBrief(parent.id, args.request_id, role, args.profile_name, str(checkout), prompt,
                 documents, allowed, tuple(args.prior_finding), tuple(args.ruling), tuple(args.nate_decision), request_digest)
             host = staff.reserve_document_job_host(parent, identity, brief.digest, remote.local_machine(),

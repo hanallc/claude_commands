@@ -78,7 +78,6 @@ class AstraReviewTests(StaffTestCase):
         stub.chmod(0o755)
         self.document = self.root / "proposal.md"
         _ = self.document.write_text("# Proposal\n", encoding="utf-8")
-        caller = fixture_member("producer", name="live-review-caller")
         self.environment = {**os.environ,
                             "DESIGN_ROLES_STATE": str(self.root / "design-roles"),
                             "DESIGN_OWNERSHIP_STATE": str(self.root / "design-ownership"),
@@ -86,7 +85,7 @@ class AstraReviewTests(StaffTestCase):
                             "ASTRA_ROLES_STATE": str(self.root / "roles"),
                             "HERDR_PANE_ID": "w1:p0",
                             "CLAUDE_CODE_SESSION_ID": "",
-                            "CODEX_THREAD_ID": caller.current_session}
+                            "CODEX_THREAD_ID": fixture_runtime_id("unregistered-review-caller")}
         _ = self.enterContext(patch.object(astra_review, "ACCOUNTS_COMMAND", str(stub)))
         _ = self.enterContext(patch.object(unit_runs, "ASTRA_RUN_ROOT", self.root / "runs"))
         self.world.activate(self.environment["CODEX_THREAD_ID"], "w1:p0", "codex")
@@ -198,15 +197,22 @@ class AstraReviewTests(StaffTestCase):
         self.assertEqual(stamp.utcoffset(), timedelta(0))
 
     def test_unregistered_caller_waits_for_the_legacy_review_and_prints_it(self) -> None:
-        identity = fixture_runtime_id("unregistered-review-caller")
-        self.environment["CODEX_THREAD_ID"] = identity
-        self.world.activate(identity, "w1:p0", "codex")
-        self.assertIsNone(staff.snapshot().by_current_session(identity))
-        with patch.object(astra_review, "fresh_review", side_effect=AssertionError("started a document job")):
+        self.assertIsNone(staff.snapshot().by_current_session(self.environment["CODEX_THREAD_ID"]))
+        with (patch.object(astra_review, "fresh_review", side_effect=AssertionError("started a document job")),
+              patch.object(astra_review, "read_review_caller", wraps=astra_review.read_review_caller) as read):
             result = self.run_script(str(self.document))
+        read.assert_called_once_with()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn(self.fixture.agent.final, result.stdout)
         self.assertIn(("agent", "wait"), [entry[:2] for entry in self.world.commands])
+
+    def test_staff_read_failure_keeps_the_original_error(self) -> None:
+        failure = staff.StaffUnreadable("fixture staff read failed")
+        with (patch.object(staff, "snapshot", side_effect=failure) as snapshot,
+              self.assertRaises(staff.StaffUnreadable) as caught):
+            _ = self.run_script(str(self.document))
+        self.assertIs(caught.exception, failure)
+        snapshot.assert_called_once_with()
 
     def test_phase_prompt_copies_the_selected_open_phase_and_history_identity(self) -> None:
         unit = self.root / "unit-run"

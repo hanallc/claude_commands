@@ -586,7 +586,8 @@ class SetModelTests(unittest.TestCase):
             job_binding=staff.DocumentJobBinding("fixture-job", "designer", 1))
         before = self.registry.read_bytes()
         with patch.object(staff, "initial_snapshot", return_value=staff.StaffSnapshot((row,))):
-            with self.assertRaisesRegex(ValueError, "active document job keeps its saved profile"):
+            with self.assertRaisesRegex(ValueError, "active document job keeps its saved profile\n" +
+                "The job receipt records the model, effort, and account for this launch"):
                 _ = set_model.preview_move(set_model.ProfileMoveScope("workers", row.name),
                                            set_model.ProfileMoveTarget("opus", "high", "", False), "job-model-change")
         self.assertEqual(self.registry.read_bytes(), before)

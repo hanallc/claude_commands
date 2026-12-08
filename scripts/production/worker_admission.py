@@ -241,7 +241,8 @@ def admit_switch_worker(expected: staff.StaffRow, run: Path) -> WorkerStartAllow
             raise AdmissionRefused(f"{expected.id}: worker owner changed")
         if (isinstance(row.job_binding, staff.DocumentJobBinding) or isinstance(row.design_claim, staff.DesignWorkerClaim)
                 or isinstance(row.role, staff.KnownWorkerRole) and row.role.value in ("astra-designer", "astra-reviewer")):
-            raise AdmissionRefused(f"{row.name}: document jobs keep their family")
+            raise AdmissionRefused(f"{row.name}: document jobs keep their family\n" +
+                                   "The saved launch and document access rules use that family.")
         if not isinstance(row.role, staff.KnownWorkerRole):
             raise AdmissionRefused(f"{row.name}: dispatch role is unavailable")
         if not isinstance(row.parent, staff.ReportsTo) or record.by_id(row.parent.id) is None:

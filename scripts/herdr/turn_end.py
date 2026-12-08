@@ -33,7 +33,7 @@ from scripts.lib import atomic_file, conf, scratch, unit_runs
 from scripts.herdr import herdr, pass_notices, worker_panes
 from scripts.herdr.worker_panes import StoppedDiagnosticRecovery
 from scripts.message import send
-from scripts.production import document_job, staff, worker, worker_admission
+from scripts.production import staff, worker, worker_admission
 
 
 class EventKind(StrEnum):
@@ -893,15 +893,15 @@ def handle(event: WorkerEvent, *, owner: staff.StaffId | WorkerByThread = Worker
 
 def _document_job_turn(event: WorkerEvent, folder: Path) -> TurnOutcome:
     from scripts.astra import astra_work
+    from scripts.production import document_job
 
     job = document_job.document_job_at_stop(folder)
     if not isinstance(job.launch, astra_work.JobLaunchProved) or job.launch.native_id != event.thread_id:
         return TurnOutcome.IGNORED
     if isinstance(job.outcome, astra_work.JobStillRunning):
-        if not job.brief.caller.startswith("consultation:"):
-            active = staff.resolve_document_job(staff.snapshot(), event.thread_id)
-            if not isinstance(active, staff.ActiveDocumentJob) or active.binding.job_id != job.id:
-                return TurnOutcome.IGNORED
+        active = staff.resolve_document_job(staff.snapshot(), event.thread_id)
+        if not isinstance(active, staff.ActiveDocumentJob) or active.binding.job_id != job.id:
+            return TurnOutcome.IGNORED
         reply = event.reply
         if not reply and isinstance(event.native_stop, dict) and isinstance(path := event.native_stop.get("transcript_path"), str):
             reply = document_job.document_job_reply(folder, job, event.thread_id, path)
@@ -2033,6 +2033,8 @@ def main(arguments: list[str] | None = None) -> int:
     args = sys.argv[1:] if arguments is None else arguments
     try:
         if args == ["retry-document-notices"]:
+            from scripts.production import document_job
+
             document_job.retry_document_jobs()
             return 0
         if len(args) == 2 and args[0] == "stage-ready":

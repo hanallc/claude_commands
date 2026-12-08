@@ -2351,7 +2351,8 @@ def start_or_resume(parent: StaffId, name: WorkerName, role: WorkerRole | Worker
             existing = worker_admission.find_worker(record, parent, name.value)
             if (existing is not None and is_test_role(existing.name)
                     and isinstance(existing.job_binding, staff.DocumentJobBinding)):
-                return AdmissionRefused("A document job cannot resume as an ordinary worker.")
+                return AdmissionRefused("A document job cannot resume as an ordinary worker.\n" +
+                                        "An ordinary launch does not apply the saved document access rules.")
             if (isinstance(design_claim, staff.DesignWorkerClaim) and existing is not None
                     and existing.design_claim != design_claim):
                 return AdmissionRefused("the worker belongs to another role")

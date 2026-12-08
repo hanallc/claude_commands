@@ -2855,7 +2855,8 @@ def _resume_from_names(session: str, names: LaunchNames, *, why: str, to: str | 
     if matches:
         member = matches[0]
         if development_roles.is_test_role(member.name) and isinstance(member.job_binding, staff.DocumentJobBinding):
-            return ResumeFailed(session, "a fresh document job cannot resume as a continuing worker")
+            return ResumeFailed(session, "a fresh document job cannot resume as a continuing worker\n" +
+                                "A continuing worker does not use the saved job brief and access rules.")
         if isinstance(member.worktree, staff.RemovedWorktree):
             return ResumeFailed(session, f"{member.name} is retired. Use agents retire {member.id} to remove the record.")
         machine = member_machine(member)

@@ -23,9 +23,6 @@ from scripts.whoami import quota_state
 if TYPE_CHECKING:
     from scripts.production import worker
 
-JOB_TIME_LIMIT = timedelta(minutes=30)
-
-
 def outcome_exit_code(status: Literal["completed", "interrupted"]) -> int:
     return 0 if status == "completed" else 1
 
@@ -137,7 +134,7 @@ def _job_pending_path(job_id: str) -> Path:
     return astra_work.document_jobs_root() / "pending" / job_id
 
 
-def open_document_job(folder: Path, brief: astra_work.DocumentBrief, caller: staff.StaffRow | None, *,
+def open_document_job(folder: Path, brief: astra_work.DocumentBrief, caller: staff.StaffRow, *,
                       explicit_astra: bool = False) -> astra_work.DocumentJob:
     """Save the request and brief before the native launcher can start."""
     try:
@@ -188,7 +185,7 @@ def open_document_job(folder: Path, brief: astra_work.DocumentBrief, caller: sta
     return start_document_job(folder, caller)
 
 
-def start_document_job(folder: Path, caller: staff.StaffRow | None) -> astra_work.DocumentJob:
+def start_document_job(folder: Path, caller: staff.StaffRow) -> astra_work.DocumentJob:
     """Start the native job once and publish its owner before sending the brief."""
     from scripts.lib import nix_env
 
@@ -267,10 +264,9 @@ def start_document_job(folder: Path, caller: staff.StaffRow | None) -> astra_wor
         verify_document_job_policy(job, folder, attempt.account_home, observed.process.environment, observed.arguments)
         submitting = astra_work.JobBriefSubmitting(attempt.host, attempt.started_at, attempt.herdr_session,
             attempt.account_home, native, pane, terminal, "", observed.pid, observed.process.started)
-        if caller is not None:
-            proof = staff.NativeOwnerStart(job.profile.family, attempt.host, datetime.fromisoformat(attempt.started_at))
-            _ = staff.publish_document_job(caller, native, job.name, staff.SessionHome(Path(attempt.account_home)), proof, job.id,
-                                           job.brief.role)
+        proof = staff.NativeOwnerStart(job.profile.family, attempt.host, datetime.fromisoformat(attempt.started_at))
+        _ = staff.publish_document_job(caller, native, job.name, staff.SessionHome(Path(attempt.account_home)), proof, job.id,
+                                       job.brief.role)
         prompt = (folder / "brief.md").read_text(encoding="utf-8")
         def save_submission() -> None:
             current = client.pane_row(pane)
@@ -331,8 +327,15 @@ def _client_still_running(launch: astra_work.DocumentJobClient) -> bool:
     )
 
 
-def _time_limit_reached(launch: astra_work.JobLaunchLocation) -> bool:
-    return datetime.now(timezone.utc) >= datetime.fromisoformat(launch.started_at) + JOB_TIME_LIMIT
+def _idle_limit_reached(launch: astra_work.JobLaunchLocation, transcript: Path | None = None) -> bool:
+    last_activity = datetime.fromisoformat(launch.started_at)
+    if transcript is not None:
+        try:
+            last_activity = max(last_activity, datetime.fromtimestamp(transcript.stat().st_mtime, timezone.utc))
+        except FileNotFoundError:
+            pass
+    minutes = conf.read("design_roles").value("document_job_idle_limit_minutes", conf.positive_whole)
+    return datetime.now(timezone.utc) >= last_activity + timedelta(minutes=minutes)
 
 
 def _try_nudge(folder: Path, job: astra_work.DocumentJob, launch: astra_work.DocumentJobClient,
@@ -487,27 +490,25 @@ def recover_document_job(folder: Path, *,
                 client = herdr.Herdr(launch.herdr_session)
                 panes = [row for row in client.panes() if row.get("label") == job.name]
                 if panes:
-                    if not _time_limit_reached(launch) or len(panes) != 1:
+                    if len(panes) != 1 or not _idle_limit_reached(launch):
                         return job
                     pane = panes[0]
                     if not (terminal := pane.get("terminal_id")) or not client.close_terminal_pane(pane["pane_id"], terminal):
                         return job
                 if isinstance(interruption, astra_work.JobStillRunning):
                     interruption = astra_work.DocumentJobOutcome(
-                        "interrupted", ("The document job reached its time limit." if panes else
+                        "interrupted", ("The document job reached its idle limit." if panes else
                                         "The document job pane closed during startup."), f"document-job:{job.id}")
                     job = replace(job, outcome=interruption)
                     astra_work.write_document_job(folder, job)
-                bound = None
-                if not job.brief.caller.startswith("consultation:"):
-                    caller = staff.StaffId(job.brief.caller)
-                    bound = next((row for row in staff.snapshot().rows if row.name == job.name
-                                  and isinstance(row.job_binding, staff.DocumentJobBinding)
-                                  and row.job_binding.job_id == job.id and row.reports_to(caller)), None)
-                    source = bound.current_session if bound is not None else staff.DocumentJobStartupExit(launch.host, job.brief.digest)
-                    if not staff.publish_document_job_reply(caller, source, job.id,
-                                                           staff.DocumentJobReply(interruption.status, interruption.reply)):
-                        return job
+                caller = staff.StaffId(job.brief.caller)
+                bound = next((row for row in staff.snapshot().rows if row.name == job.name
+                              and isinstance(row.job_binding, staff.DocumentJobBinding)
+                              and row.job_binding.job_id == job.id and row.reports_to(caller)), None)
+                source = bound.current_session if bound is not None else staff.DocumentJobStartupExit(launch.host, job.brief.digest)
+                if not staff.publish_document_job_reply(caller, source, job.id,
+                                                       staff.DocumentJobReply(interruption.status, interruption.reply)):
+                    return job
                 _capture_document_job_usage(folder, job, launch, interruption)
                 if bound is not None and not staff.retire_document_job(bound.current_session, job.id):
                     return job
@@ -527,7 +528,8 @@ def recover_document_job(folder: Path, *,
             row = client.pane_row(launch.pane)
             source = _document_transcript(job, launch)
             receipt = _document_reply_receipt(folder, job, source) if source is not None else worker.DispatchNotSubmitted()
-            expired = _time_limit_reached(launch)
+            expired = (isinstance(stopping, staff.NoDocumentJob) and not isinstance(receipt, worker.DispatchComplete)
+                       and _idle_limit_reached(launch, source))
             same_terminal = not isinstance(row, herdr.NoPane) and row.get("terminal_id") == launch.terminal
             if (not isinstance(receipt, worker.DispatchComplete) and same_terminal and not expired
                     and isinstance(stopping, staff.NoDocumentJob)
@@ -543,7 +545,7 @@ def recover_document_job(folder: Path, *,
                 fallback = folder / "partial-reply.md"
                 if not partial and fallback.is_file():
                     partial = fallback.read_text(encoding="utf-8")
-                reason = ("The document job reached its time limit." if expired else
+                reason = ("The document job reached its idle limit." if expired else
                           "The document job stopped before it returned a reply.")
                 reply = f"{reason}\n\n{partial}" if partial else reason
                 outcome = astra_work.DocumentJobOutcome("interrupted", reply, f"document-job:{job.id}")
@@ -559,8 +561,7 @@ def recover_document_job(folder: Path, *,
             if _client_still_running(launch):
                 return job
             _ = _saved_transcript(folder, job, launch, preserve=True)
-            managed = not job.brief.caller.startswith("consultation:")
-            if managed and not staff.publish_document_job_reply(staff.StaffId(job.brief.caller),
+            if not staff.publish_document_job_reply(staff.StaffId(job.brief.caller),
                     staff.native_id(launch.native_id), job.id, staff.DocumentJobReply(outcome.status, outcome.reply)):
                 return job
             _capture_document_job_usage(folder, job, launch, outcome)
@@ -570,7 +571,7 @@ def recover_document_job(folder: Path, *,
                 if entry.get("session_id") != launch.native_id or entry.get("config_dir") != launch.account_home:
                     return job
                 pane_launch.retire_launch(records, launch.pane, entry)
-            if managed and not staff.retire_document_job(staff.native_id(launch.native_id), job.id):
+            if not staff.retire_document_job(staff.native_id(launch.native_id), job.id):
                 return job
             outcome = replace(outcome, cleaned=True)
             job = replace(job, outcome=outcome)
@@ -592,8 +593,6 @@ def _finish_document_job_notice(folder: Path, job: astra_work.DocumentJob,
 
 def _deliver_document_job_notice(folder: Path, job: astra_work.DocumentJob,
                                  outcome: astra_work.DocumentJobOutcome) -> bool:
-    if job.brief.caller.startswith("consultation:"):
-        return True
     caller = staff.StaffId(job.brief.caller)
     if staff.delivery_recorded(caller, outcome.notice_id):
         return True

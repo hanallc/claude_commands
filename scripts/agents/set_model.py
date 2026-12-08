@@ -839,7 +839,8 @@ def _require_continuing_profile_member(record: staff.StaffSnapshot, member: str,
     if member and role.kind == "worker":
         selected = record.resolve_member_reference(member)
         if isinstance(selected, staff.StaffRow) and _active_document_job(selected):
-            raise ValueError(f"{selected.name}: the active document job keeps its saved profile")
+            raise ValueError(f"{selected.name}: the active document job keeps its saved profile\n" +
+                             "The job receipt records the model, effort, and account for this launch.")
 
 
 def _prepare_profile_move(selection: ProfileMoveScope, desired: ProfileMoveTarget, request_id: str,
