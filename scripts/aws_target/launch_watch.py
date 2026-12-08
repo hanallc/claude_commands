@@ -5,7 +5,6 @@ import fcntl
 import hashlib
 import json
 import math
-import mmap
 import os
 import re
 import subprocess
@@ -38,19 +37,18 @@ JOURNAL = "cloud-gate-launches.jsonl"
 PROBLEMS = "aws-launch-problems.json"
 PROBLEMS_LOCK = "aws-launch-problems.lock"
 SEND_LOCK = "aws-launch-notices.lock"
-EMPTY_DIGEST = hashlib.sha256().hexdigest()
+ANCHOR_BYTES = 4096
+EMPTY_ANCHOR = hashlib.sha256().hexdigest()
 QUOTED_VALUE = re.compile(r"""(?<!\w)'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*" """, re.VERBOSE)
 INTERRUPTIONS = re.compile(r"^Spot interruption on \d+ attempts;\s*")
-CAPACITY_FALLBACK = re.compile(
-    r"No gate variant has a live Spot offer .*available capacity|Spot capacity is unavailable in .*|No cloud capacity choice remains"
-)
 
 
 class JournalPosition(TypedDict):
     device: int
     inode: int
     offset: int
-    digest: NotRequired[str]
+    size: NotRequired[int]
+    anchor: NotRequired[str]
 
 
 class Mark(TypedDict):
@@ -88,7 +86,7 @@ def read_state(directory: Path) -> WatchState:
     try:
         encoded = (directory / PROBLEMS).read_bytes()
     except FileNotFoundError:
-        return {"journal": {"device": 0, "inode": 0, "offset": 0, "digest": EMPTY_DIGEST}, "causes": {}}
+        return {"journal": {"device": 0, "inode": 0, "offset": 0, "size": 0, "anchor": EMPTY_ANCHOR}, "causes": {}}
     return cast(WatchState, snapshot_codec.parse_snapshot_value(cast(object, json.loads(encoded)), WatchState))
 
 
@@ -112,31 +110,33 @@ def _redact(value: object) -> object:
     return value
 
 
+def _anchor(descriptor: int, end: int) -> str:
+    size = min(ANCHOR_BYTES, end)
+    return hashlib.sha256(os.pread(descriptor, size, end - size)).hexdigest()
+
+
 @contextmanager
 def _read_launches(path: Path, saved: JournalPosition) -> Generator[tuple[JournalPosition, Iterator[dict[str, object]], bool]]:
     try:
         journal = path.open("rb")
     except FileNotFoundError:
-        yield {**saved, "digest": saved.get("digest", EMPTY_DIGEST)}, iter(()), False
+        yield {**saved, "anchor": saved.get("anchor", EMPTY_ANCHOR)}, iter(()), False
         return
     with journal:
         descriptor = journal.fileno()
         fcntl.flock(descriptor, fcntl.LOCK_SH)
         opened = os.fstat(descriptor)
         end = store.last_whole_row_end(journal)
+        anchor = _anchor(descriptor, end)
+        offset = saved["offset"]
+        same_file = (saved["device"], saved["inode"]) == (opened.st_dev, opened.st_ino)
         start = 0
-        digest = hashlib.sha256()
-        if end:
-            same_file = (saved["device"], saved["inode"]) == (opened.st_dev, opened.st_ino)
-            offset = saved["offset"] if same_file and saved["offset"] <= end and "digest" in saved else 0
-            with mmap.mmap(descriptor, end, access=mmap.ACCESS_READ) as contents, memoryview(contents) as view:
-                with view[:offset] as prefix:
-                    digest.update(prefix)
-                if digest.hexdigest() == saved.get("digest"):
-                    start = offset
-                with view[offset:] as tail:
-                    digest.update(tail)
-        current = JournalPosition(device=opened.st_dev, inode=opened.st_ino, offset=end, digest=digest.hexdigest())
+        if same_file and 0 < offset <= end and opened.st_size >= saved.get("size", offset):
+            previous = anchor if offset == end else _anchor(descriptor, offset)
+            if previous == saved.get("anchor"):
+                start = offset
+        current = JournalPosition(device=opened.st_dev, inode=opened.st_ino, offset=end,
+                                  size=opened.st_size, anchor=anchor)
         yield current, store.whole_rows(journal, start), start == 0
 
 
@@ -147,7 +147,7 @@ def _text(fields: dict[str, object], key: str) -> str:
 
 def _record_cause(state: WatchState, row: dict[str, object], capacity_codes: frozenset[str],
                   notify: bool, replay: Counter[str] | None) -> None:
-    from scripts.aws_target.cloud_gate import capacity_error
+    from scripts.aws_target.cloud_gate import capacity_error, capacity_fallback
 
     result = _text(row, "result")
     if not result or result in ("launched", "finished", run_cost.EXPIRED_RESULT):
@@ -157,7 +157,7 @@ def _record_cause(state: WatchState, row: dict[str, object], capacity_codes: fro
         return
     error_code, reason = _text(row, "error_code"), _text(row, "reason")
     detail = INTERRUPTIONS.sub("", reason)
-    if (error_code in capacity_codes or detail in capacity_codes or CAPACITY_FALLBACK.fullmatch(detail)
+    if (error_code in capacity_codes or detail in capacity_codes or capacity_fallback(detail)
             or capacity_error(f"({error_code})") or capacity_error(reason)):
         return
     reason = QUOTED_VALUE.sub("<word>", reason)
@@ -269,7 +269,7 @@ def _send_pending(directory: Path, settings: conf.ConfigRead, send: Callable[[st
         if lock is LockResult.BUSY:
             return
         with exclusive(directory / PROBLEMS_LOCK):
-            pending = [(key, _notice(key, cause), token) for key, cause in read_state(directory)["causes"].items()
+            pending = [(key, token) for key, cause in read_state(directory)["causes"].items()
                        if (token := cause.get("pending_notice"))]
         if not pending:
             return
@@ -279,10 +279,20 @@ def _send_pending(directory: Path, settings: conf.ConfigRead, send: Callable[[st
             delivery = settings.value("delivery_timeout_seconds", conf.positive_whole_seconds)
             send = partial(send_notice, timeout=send_budget.seconds(delivery))
         with ThreadPoolExecutor(max_workers=workers) as pool:
-            attempts = {pool.submit(send, receiver, text, token): (key, token) for key, text, token in pending}
+            attempts = {pool.submit(_send_if_pending, directory, send, receiver, key, token): (key, token)
+                        for key, token in pending}
             for attempt in as_completed(attempts):
                 if attempt.result():
                     _confirm_notice(directory, *attempts[attempt])
+
+
+def _send_if_pending(directory: Path, send: Callable[[str, str, str], bool], receiver: str, key: str, token: str) -> bool:
+    with exclusive(directory / PROBLEMS_LOCK):
+        cause = read_state(directory)["causes"].get(key)
+        if cause is None or cause.get("pending_notice") != token:
+            return False
+        text = _notice(key, cause)
+    return send(receiver, text, token)
 
 
 def _confirm_notice(directory: Path, key: str, token: str) -> None:

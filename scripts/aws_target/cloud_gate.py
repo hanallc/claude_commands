@@ -170,6 +170,9 @@ NO_GATE_RUN_TIME_VARIANT = 'Every gate variant has a recent expiry or a median b
 # The downloaded box result; outcome.json names this file and holds no second copy.
 RESULT_FILE = 'remote-result.json'
 GATE_REQUEST_EXPIRED_BEFORE_LAUNCH = 'The gate request expired before launch'
+NO_LIVE_SPOT_OFFER = 'No gate variant has a live Spot offer within the cap and available capacity'
+NO_REGIONAL_SPOT_CAPACITY = 'Spot capacity is unavailable in every configured region'
+NO_CLOUD_CAPACITY_CHOICE = 'No cloud capacity choice remains'
 
 
 class LogUploadFailed(ValueError):
@@ -571,6 +574,10 @@ def capacity_error(reason: str) -> bool:
     return any(code in reason for code in ('InsufficientInstanceCapacity', 'InsufficientSpotCapacity',
                                            'MaxSpotInstanceCountExceeded', 'VcpuLimitExceeded', 'SpotMaxPriceTooLow',
                                            '(Unsupported)', '(InvalidInstanceType)', '(InvalidInstanceType.NotFound)'))
+
+
+def capacity_fallback(reason: str) -> bool:
+    return reason in (NO_LIVE_SPOT_OFFER, NO_REGIONAL_SPOT_CAPACITY, NO_CLOUD_CAPACITY_CHOICE)
 
 
 def aws_down(reason: str) -> bool:
@@ -1579,7 +1586,7 @@ class GateWorker:
             self.book.resolve_gate(attempt, ledger.GateAbsent(int(self.clock())))
             if self.clock() >= expires:
                 return CloudDeclined(GATE_REQUEST_EXPIRED_BEFORE_LAUNCH)
-            return CloudDeclined('No gate variant has a live Spot offer within the cap and available capacity')
+            return CloudDeclined(NO_LIVE_SPOT_OFFER)
         # Preserve sent request indices. Rank the unsent variants with the new live prices.
         variants = (*variants[:next_variant], *eligible)
         launch.update(variant=next_variant, variants=[asdict(row) for row in variants],
@@ -1827,7 +1834,7 @@ class GateWorker:
         if skipped_for_time:
             record_lifetime_stop(request, 'launch refused')
             return CloudDeclined(GATE_REQUEST_EXPIRED_BEFORE_LAUNCH)
-        return CloudDeclined('Spot capacity is unavailable in every configured region')
+        return CloudDeclined(NO_REGIONAL_SPOT_CAPACITY)
 
     def artifact_etags(self, bucket: str, prefix: str) -> dict[str, str]:
         listing = self.api.call('list-objects-v2', '--bucket', bucket, '--prefix', prefix,
@@ -3163,8 +3170,8 @@ def run_cloud(repo: Path, *, mode: gate.SuiteMode, full: bool, module_time_limit
                     return CloudMachineFailure(f'The box failure retry limit is reached: {last_box_failure}', 'aws_closed')
                 if next_variant >= len(ledger.rows(launch, 'variants')):
                     if failure is RetryableCloudFailure.BOX:
-                        return CloudMachineFailure(f'Box failure: {last_box_failure}. No cloud capacity choice remains')
-                    return CloudMachineFailure('No cloud capacity choice remains')
+                        return CloudMachineFailure(f'Box failure: {last_box_failure}. {NO_CLOUD_CAPACITY_CHOICE}')
+                    return CloudMachineFailure(NO_CLOUD_CAPACITY_CHOICE)
                 folder = root / uuid4().hex
                 saved_request = {}
                 attempt.identifier = folder.name

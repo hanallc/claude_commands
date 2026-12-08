@@ -10,9 +10,30 @@ from unittest.mock import patch
 
 from scripts.aws_target import launch_problems, launch_watch
 from scripts.aws_target.test_launch_watch import LaunchJournal, suite_refusal
+from scripts.lint.memory_test_support import write_config_fixture
 
 
 class LaunchProblemsTests(unittest.TestCase):
+    def test_clear_drops_a_queued_notice_before_send(self) -> None:
+        journal = LaunchJournal(Path(self.enterContext(tempfile.TemporaryDirectory())))
+        _ = cast(object, self.enterContext(patch.dict(os.environ, journal.environment)))
+        _ = write_config_fixture(journal.config / "launch_watch.conf", "notice_workers=1\n")
+        journal.append(suite_refusal("merge-gate", 100),
+                       {"time": 101, "result": "refused", "error_code": "AuthFailure"})
+
+        def send(receiver: str, text: str, token: str) -> bool:
+            self.assertIn("SuiteMode", text)
+            key, = (key for key, cause in journal.causes().items() if cause["error_code"] == "AuthFailure"
+                    and "pending_notice" in cause)
+            self.assertEqual(launch_problems.main(["clear", key]), 0)
+            return journal.send(receiver, text, token)
+
+        launch_watch.watch_once(journal.directory, send=send)
+        journal.watch()
+        self.assertEqual(len(journal.notices), 1)
+        cause, = journal.causes().values()
+        self.assertNotIn("pending_notice", cause)
+
     def test_clear_allows_a_new_notice_for_the_same_cause(self) -> None:
         journal = LaunchJournal(Path(self.enterContext(tempfile.TemporaryDirectory())))
         _ = cast(object, self.enterContext(patch.dict(os.environ, journal.environment)))

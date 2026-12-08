@@ -13,7 +13,7 @@ from threading import Barrier
 from typing import cast, final
 from unittest.mock import patch
 
-from scripts.aws_target import launch_watch
+from scripts.aws_target import cloud_gate, launch_watch
 from scripts.buildlog import store
 from scripts.lib.file_lock import LockResult, exclusive
 from scripts.lint.memory_test_support import write_config_fixture
@@ -86,10 +86,10 @@ class LaunchWatchTests(unittest.TestCase):
             {"time": 126, "result": "launched"}, {"time": 127, "result": "finished"},
             {"time": 128, "result": "expired", "reason": "The run expired"},
             {"time": 129, "result": "refused", "error_code": "InsufficientSpotCapacity"},
-            {"time": 130, "result": "fallback", "reason": "Spot capacity is unavailable in every configured region"},
-            {"time": 131, "result": "fallback", "reason": "Spot interruption on 1 attempts; No cloud capacity choice remains"},
-            {"time": 132, "result": "fallback",
-             "reason": "No gate variant has a live Spot offer within the cap and available capacity"},
+            {"time": 130, "result": "fallback", "reason": cloud_gate.NO_REGIONAL_SPOT_CAPACITY},
+            {"time": 131, "result": "fallback",
+             "reason": f"Spot interruption on 1 attempts; {cloud_gate.NO_CLOUD_CAPACITY_CHOICE}"},
+            {"time": 132, "result": "fallback", "reason": cloud_gate.NO_LIVE_SPOT_OFFER},
         )
         self.journal.watch()
         (key, cause), = self.journal.causes().items()
@@ -143,7 +143,7 @@ class LaunchWatchTests(unittest.TestCase):
         self.journal.watch()
         state = launch_watch.read_state(self.journal.directory)
         cause, = state["causes"].values()
-        del state["journal"]["digest"]
+        del state["journal"]["anchor"]
         del cause["rows"]
         launch_watch.save_state(self.journal.directory, state)
 
@@ -157,16 +157,16 @@ class LaunchWatchTests(unittest.TestCase):
         self.assertEqual((updated["count"], updated["last_at"]), (2, 110))
         self.assertEqual(len(self.journal.notices), 1)
 
-    def test_refill_changes_an_early_row_and_keeps_the_same_tail(self) -> None:
+    def test_refill_changes_the_window_at_the_same_offset(self) -> None:
         journal = self.journal.directory / launch_watch.JOURNAL
-        prefix = json.dumps({"time": 100, "result": "launched"}).encode().ljust(500, b" ") + b"\n"
-        tail = json.dumps({"time": 110, "result": "launched", "evidence": "x" * 5000}).encode() + b"\n"
+        prefix = json.dumps({"time": 100, "result": "launched", "evidence": "x" * 5000}).encode() + b"\n"
+        tail = json.dumps({"time": 110, "result": "launched"}).encode().ljust(500, b" ") + b"\n"
         _ = journal.write_bytes(prefix + tail)
         self.journal.watch()
         self.assertEqual(self.journal.notices, [])
 
-        refusal = json.dumps(suite_refusal("merge-gate", 100)).encode().ljust(500, b" ") + b"\n"
-        _ = journal.write_bytes(refusal + tail)
+        refusal = json.dumps(suite_refusal("merge-gate", 110)).encode().ljust(500, b" ") + b"\n"
+        _ = journal.write_bytes(prefix + refusal)
         self.journal.watch()
         self.journal.watch()
         cause, = self.journal.causes().values()
@@ -212,6 +212,7 @@ class LaunchWatchTests(unittest.TestCase):
                     self.assertIs(lock, LockResult.ACQUIRED)
                     self.assertTrue(all("pending_notice" in cause for cause in self.journal.causes().values()))
                 self.journal.watch()
+            _ = both_sending.wait()
             return self.journal.send(receiver, text, key)
 
         launch_watch.watch_once(self.journal.directory, send=send)
