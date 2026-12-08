@@ -7104,7 +7104,10 @@ def release_producer_batch(key: review_hold.BatchRecipientKey, *,
         if (row is None or isinstance(review_hold.batch_wait(row.kind), review_hold.NoBatchWait)
                 or isinstance(row.exited, staff.Exited) or isinstance(row.retirement, staff.RetiredProducer)):
             return Result("failed", f"staff ID {key.value} has no current producer or showrunner")
-        return release_review_files(review_hold.review_file_keys(identity), FixedStaffLookup(identity, row.kind),
+        keys: tuple[review_hold.BatchRecipientKey, ...] = review_hold.review_file_keys(identity)
+        if row.current_session != identity:
+            keys = (*keys, review_hold.LegacyReviewHoldKey(row.current_session))
+        return release_review_files(keys, FixedStaffLookup(identity, row.kind),
                                     review_hold.director_pause(row, directory=STATE),
                                     grouped=True, urgent_id=urgent_id, timer_unit=timer_unit)
 

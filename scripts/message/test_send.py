@@ -2838,7 +2838,10 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
 
     def test_migration_leaves_both_files_for_the_staff_batch_release(self) -> None:
         at = self.producer_batch().timestamp()
-        batch, hold = review_hold.review_file_keys(self.staff_rows["recipient"].id)
+        member = replace(self.staff_rows.pop("recipient"), id=staff.StaffId("fixed-recipient"))
+        self.staff_rows[member.id] = member
+        batch = review_hold.BatchRecipientKey(member.id)
+        hold = review_hold.LegacyReviewHoldKey(member.current_session)
         saved = write_legacy_hold(batch.state_path, at, report_for="staff batch")
         held = write_legacy_hold(hold.state_path, at, report_for="legacy hold")
         contents = batch.state_path.read_bytes(), hold.state_path.read_bytes()
