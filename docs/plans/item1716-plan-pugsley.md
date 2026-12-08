@@ -138,6 +138,16 @@ On December 4, 33 account moves succeeded, with a 31.9-second median and a 116.1
 
 **Open note (spec 15, brain 2026-12-07 17:54):** the workers-stay notice never names a destination. A staff delivery receipt records the delivery ID and `accepted_at` but not the native account, so a receipt is no proof of acceptance on an account (a unit moved from codex2 to codex3 keeps its old receipt). brain kept "no destination without proof" and added no runtime record. A test covers the codex2 to codex3 case. To name a destination later, the receipt must record the Codex account.
 
+### Phase 6c — Config key for the Codex workers move, off path  · status: todo
+
+nate's order (List 2399, brain's tab 07:31 PST Dec 8): a visible switch on the Accounts page for whether Codex workers move to Claude automatically, off to start. This phase adds the key and the off path. The on path is its own later phase; the page waits for nate's mockup answer.
+
+1. Add `codex_workers.move_to_claude` to `config/accounts.conf` (`# one of: on, off`), value `off`.
+2. Off: an empty Codex pool switches no family. The units enter no-worker mode, and nate gets the push. This is the Phase 6b manual policy, opened for live roles by the key.
+3. On: main's current path, unchanged in this phase.
+4. One reader of the key in `scripts/whoami/quota_alert.py` gives the policy. `quota_test_role()` keeps only test isolation (private `HOME` and state, unit names, child environment, test recipients). No second gate.
+5. No Accounts page code.
+
 ### Phase 6a — `/default_models` writes for the role tables  · status: done
 
 **As built:** Phase 6 specs 16 and 17, on branch `pugsley-w6a` (`1c278dfdb9`, brain text fix `547c93b16f`) from join `52d8c5eb2e`. Role-table writes apply only to tasks the role tables resolve; installed-format output matches main byte for byte. `commands/default_models.md` keeps main's text and adds only the after-migration lines; the full new text goes in with the 6b publication. The drain of stale operator editors (spec 16) is a publication step.
