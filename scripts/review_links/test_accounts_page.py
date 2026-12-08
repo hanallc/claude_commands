@@ -64,6 +64,12 @@ LOGIN_CARD_SETTINGS = (
 )
 
 
+DOCUMENT_JOB_PROFILES = (
+    "[assignments]\ndesign_roles=codex\n"
+    "[design_roles.codex]\ndesigner=astra:xhigh\nreviewer=astra:xhigh\n"
+)
+
+
 def status_row(label: str) -> accounts.StatusRow:
     return accounts.StatusRow(
         label=label, tool="claude", folder=f"~/.{label}", login="fixture@example.invalid",
@@ -5081,12 +5087,12 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
             next_moves.ClaudeGroupMove(f"{prefix}-saved-move", "units", 4.5, 0, "claude2", AT)))
         with (patch.dict(os.environ, {"STAFF_FILE": str(registry)}),
               patch.object(accounts, "read_status", return_value=reading)):
-            rendered = accounts_page.page(profile_revision=1)
             models = Path(os.environ["MODELS_CONFIG_FILE"])
-            defaults = models.read_text(encoding="utf-8")
-            _ = models.write_text(defaults + "\n[roles]\ndesigner.model=codex:astra:medium\n", encoding="utf-8")
+            _ = models.write_text(DOCUMENT_JOB_PROFILES, encoding="utf-8")
+            rendered = accounts_page.page(profile_revision=1)
+            _ = models.write_text(DOCUMENT_JOB_PROFILES + "\n[roles]\ndesigner.model=codex:astra:medium\n", encoding="utf-8")
             saved_settings = accounts_page.page(profile_revision=2).decode()
-            _ = models.write_text(defaults, encoding="utf-8")
+            _ = models.write_text(DOCUMENT_JOB_PROFILES, encoding="utf-8")
             later_settings = accounts_page.page(profile_revision=3).decode()
         initial = accounts_page.AccountsRender(rendered, 0.5, 200).with_recent_times((0.5,)).decode()
         setup = MENU_SETUP.replace("FRESH_PAGE", json.dumps(initial).replace("</", "<\\/"))
@@ -5523,6 +5529,8 @@ window.accountsMoveAdapter={
         self.assertEqual(results, [[]], str(results))
 
     def test_document_jobs_show_local_counts_and_names_independently_of_the_peer(self) -> None:
+        models = Path(os.environ["MODELS_CONFIG_FILE"])
+        _ = models.write_text(DOCUMENT_JOB_PROFILES, encoding="utf-8")
         prefix = f"i1716-{uuid4().hex}-4"
         showrunner = staff.StaffRow(staff.StaffId(str(uuid4())), "showrunner", f"{prefix}-showrunner", staff.StaffRoot(),
                                     current_session=staff.StaffId(str(uuid4())))

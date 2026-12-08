@@ -728,7 +728,7 @@ def _removal_target(request: ModelRequest, owner: models_registry.ProfileOwner,
     binding = _removal_binding(request, owner, configuration, key)
     if not preview_id.startswith(binding) or not re.fullmatch("[a-f0-9]{64}", preview_id.removeprefix(binding)):
         raise ValueError("the preview is stale or belongs to a different request")
-    if not models_registry.roles_configured(configuration):
+    if not models_registry.roles_configured(configuration) and not key.endswith(".model"):
         key += ".model"
     return models_registry.RemoveProfileOverride(key)
 
@@ -859,10 +859,10 @@ def _prepare_profile_move(selection: ProfileMoveScope, desired: ProfileMoveTarge
             edit = models_registry.prepare_profile_edit(profile_role, owner, "", configuration,
                 models_registry.role_profile(target.kind, model, effort))
             target = edit.result.settings
-    key = edit.key if edit is not None else owner.key
-    source = edit.result.key if edit is not None else actual.key if ad_hoc_role and not role_first else key
-    key = _preview_key(key, role_first)
-    source = _preview_key(source, role_first)
+    profile_key = edit.key if edit is not None else owner.key
+    source_key = edit.result.key if edit is not None else actual.key if ad_hoc_role and not role_first else profile_key
+    key = edit.rows.changes[-1].key if edit is not None else _preview_key(profile_key, role_first)
+    source = key if source_key == profile_key else _preview_key(source_key, role_first)
     enrolled = record.by_id(staff.StaffId(owner.staff_id)) if isinstance(owner, models_registry.EnrolledProfileOwner) else None
     pin = _profile_removal_pin(enrolled, target.kind) if remove_override and enrolled is not None else ""
     preview = _profile_preview(request, role, owner, actual, target, key, source, configuration, preserved_account=pin)
