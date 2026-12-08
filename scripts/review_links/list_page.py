@@ -1371,7 +1371,8 @@ def feedback_form(entry: ListRecord, secret: str, *, members: staff.StaffSnapsho
             + f'<div class="list-parking-actions"><p data-parked-detail{parked}>{note}</p>{start_now}'
             + f'<button name="action" value="unpark" id="unpark-{key}"{parked}>Unpark</button>'
             + f'<div class="list-park"{" data-park-only" if question else ""}>' + record_table.park_control(
-                picker_label, field="until", action="action", value="park", identity="park-" + key, allow_delivery=True)
+                picker_label, field="until", action="action", value="park", identity="park-" + key,
+                allow_delivery=not the_list.is_refusal_question(entry.item))
             + '</div></div></div>'
             + '<div class="list-tell"><span role="status" data-send-status hidden></span>'
             + ask + tell + '</div></div></div>' + repair + schedule_editor + '</form>')
