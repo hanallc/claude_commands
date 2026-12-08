@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from scripts.lib.py_floor_test_support import interpreter_cache_environment
 from scripts.lib import atomic_file, names
+from scripts.lib.socket_test_support import short_socket_directory
 from scripts.lib.test_names import fixture_names
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
@@ -10,6 +11,7 @@ import io
 import json
 import os
 import shlex
+import socket
 import subprocess
 import tempfile
 import time
@@ -26,13 +28,14 @@ from uuid import uuid4
 
 from scripts.production import broadcast
 from scripts.agents import remote
+from scripts.herdr import herdr
 from scripts.herdr.place import HerdrPlace
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.message import codex_daemon, send, test_roster
 from scripts.message import process_table
 from scripts.message import roster
 from scripts.message import session_send, sessions
-from scripts.production import staff
+from scripts.production import session_staff, staff
 from scripts.production.staff_test_support import fixture_member, fixture_worker, isolated_staff_file, recorded_showrunner
 
 NO_SHOWRUNNER = roster.NoShowrunner()
@@ -153,13 +156,15 @@ class BroadcastTests(unittest.TestCase):
             + "names.load_names = lambda: fixture_names()\n"
             + "broadcast.SEND = Path(os.environ.get('BROADCAST_SEND') or os.environ['SAFE_PEER_SEND'])\n"
             + "roster.machine_name = lambda: 'mac'\n"
+            + "roster.remote.other_machine = lambda: 'fixture'\n"
+            + "if 'STAFF_FILE' not in os.environ: broadcast.staff.initial_snapshot = lambda: broadcast.staff.StaffSnapshot(())\n"
             + "reads = 0\n"
             + "def read_roster(environment, scope, **kwargs):\n"
             + "    global reads\n"
             + "    reads += 1\n"
             + "    snapshot = os.environ.get('SSH_REFRESH_SNAPSHOT') if reads > 1 else None\n"
             + "    if snapshot: assert reads == 2 and list(Path(os.environ['LOG']).glob('send-*.json'))\n"
-            + "    return roster.RosterSnapshot.decode(snapshot or os.environ['SSH_SNAPSHOT']).result\n"
+            + "    return roster.RosterSnapshot.decode(snapshot or os.environ.get('SSH_DELIVERY_SNAPSHOT', os.environ['SSH_SNAPSHOT'])).result\n"
             + "roster.roster = read_roster\n"
             + "raise SystemExit(broadcast.main(arguments[index + 1:]))\n",
             encoding="utf-8",
@@ -471,7 +476,7 @@ class BroadcastTests(unittest.TestCase):
                 )
                 self.assertEqual((result, errors), (expected_exit, ""), output)
                 if not flags:
-                    self.assertRegex(output.splitlines()[-2], rf"^{sent_count} sent in \d+ s$")
+                    self.assertRegex(output.splitlines()[-2], rf"^{sent_count} sent, 2 kept for later delivery in \d+ s$")
                     self.assertRegex(output, r"\[session:id-hana\] - kept: in a review")
                     self.assertIn("mac: session:mac-claude - kept: in a review", output)
                     continue
@@ -1481,6 +1486,124 @@ class BroadcastTests(unittest.TestCase):
         self.assertEqual([command[1] for command in self.peer_sends()], ["session:peer-fps"])
         self.assertEqual(sum("roster.py" in call[-1] for call in self.ssh_calls()), 2)
 
+    def test_production_keeps_local_delivery_when_only_the_peer_cannot_read_staff(self) -> None:
+        self.peer_rows = [replace(self.rows[2], machine="mac", name="fps", director=roster.DirectsUnit("fps"),
+                                  session=roster.ClaudeSession("peer-fps"),
+                                  reach=roster.Messageable("session:peer-fps"))]
+        unreadable = roster.RosterSnapshot(roster.Roster([], ["staff membership: natedev not reached"])).encode()
+
+        result, output, errors = self.run_main(
+            "--production", "hana", "--units", "rule", here=False, SSH_DELIVERY_SNAPSHOT=unreadable,
+            KEPT_FOR="session:id-trunk")
+
+        self.assertEqual(result, 1, output + errors)
+        self.assertEqual([command[1] for command in self.sends()], ["session:id-trunk"])
+        self.assertEqual(self.peer_sends(), [])
+        self.assertIn("mac: show · fps · unit director [session:peer-fps] - NOT sent: staff membership", output)
+        self.assertIn("0 sent, 1 kept for later delivery", output)
+
+        result, output, errors = self.run_main(
+            "--announcement", "--production", "hana", "--units", "rule", here=False,
+            SSH_DELIVERY_SNAPSHOT=unreadable,
+        )
+
+        self.assertEqual(result, 1, output + errors)
+        self.assertEqual([command[1] for command in self.sends()], ["session:id-trunk"] * 2)
+        self.assertEqual(self.peer_sends(), [])
+        label = "mac: show · fps · unit director [session:peer-fps]"
+        reason = "staff membership: natedev not reached"
+        self.assertIn(f"  {label} - not reached: {reason}", output.splitlines())
+        self.assertIn(f"{broadcast.NOT_REACHED_SUMMARY}{label} ({reason})", output.splitlines())
+        self.assertTrue(output.endswith("Sent to 1 sessions.\n"), output)
+
+    def test_production_uses_staff_to_name_units_missing_from_the_peer_roster(self) -> None:
+        owner = staff.StaffRow(staff.StaffId("runner"), "showrunner", "hana", staff.StaffRoot(),
+                               current_session=staff.StaffId("id-hana"))
+        unit = staff.StaffRow(staff.StaffId("unit"), "unit", "fps", staff.ReportsTo(owner.id),
+                              current_session=staff.StaffId("peer-fps"),
+                              ownership=staff.RecordedOwnership(1, "claude", "mac"))
+        local_unit = staff.StaffRow(staff.StaffId("local-unit"), "unit", "trunk", staff.ReportsTo(owner.id),
+                                    current_session=staff.StaffId("id-trunk"))
+        self.peer_problems = ["staff membership: natedev not reached"]
+        with patch.object(staff, "initial_snapshot", return_value=staff.StaffSnapshot((owner, unit, local_unit))):
+            result, output, errors = self.run_main("--production", "hana", "--units", "rule", here=False)
+        self.assertEqual(result, 1, output + errors)
+        self.assertEqual([command[1] for command in self.sends()], ["session:id-trunk"])
+        self.assertEqual(self.peer_sends(), [])
+        self.assertIn("mac: fps [session:", output)
+        self.assertIn(" - NOT sent: staff membership: natedev not reached", output)
+
+    def test_production_peer_resolves_name_when_initiator_cannot_read_staff(self) -> None:
+        document = self.root / "hana.md"
+        _ = document.write_text("- **Merge branch:** main\n", encoding="utf-8")
+        owner = staff.StaffRow(staff.native_id(str(uuid4())), "showrunner", "hana", staff.StaffRoot(),
+                               current_session=staff.native_id(str(uuid4())),
+                               doc=staff.LiveDoc("fixture", document))
+        unit = staff.StaffRow(staff.native_id(str(uuid4())), "unit", "trunk", staff.ReportsTo(owner.id),
+                              current_session=staff.native_id(str(uuid4())), unit_type=staff.UnitDetails("direct"),
+                              worktree=staff.PresentWorktree("fixture", self.root / "trunk"))
+        peer_unit = replace(unit, id=staff.native_id(str(uuid4())), name="fps",
+                            current_session=staff.native_id(str(uuid4())),
+                            worktree=staff.PresentWorktree("mac", self.root / "fps"))
+        other_doc = self.root / "other.md"
+        _ = other_doc.write_text("- **Merge branch:** main\n", encoding="utf-8")
+        other_owner = replace(owner, id=staff.native_id(str(uuid4())), name="other",
+                              current_session=staff.native_id(str(uuid4())), doc=staff.LiveDoc("fixture", other_doc))
+        other_unit = replace(peer_unit, id=staff.native_id(str(uuid4())), name="other-unit",
+                             current_session=staff.native_id(str(uuid4())), parent=staff.ReportsTo(other_owner.id),
+                             worktree=staff.PresentWorktree("mac", self.root / "other-unit"))
+        peer_staff = self.root / "peer-staff.json"
+        membership = staff.StaffSnapshot((owner, unit, peer_unit, other_owner, other_unit))
+        _ = peer_staff.write_text(membership.encode(), encoding="utf-8")
+        peer_address = f"session:{peer_unit.current_session}"
+        registry = Path(os.environ["NOTIFIER_SESSIONS_DIR"])
+        registry.mkdir()
+        sockets = Path(self.enterContext(short_socket_directory()))
+        for member in (peer_unit, other_unit):
+            listener = self.enterContext(socket.socket(socket.AF_UNIX))
+            address = str(sockets / member.name)
+            listener.bind(address)
+            _ = (registry / f"{member.name}.json").write_text(json.dumps({
+                "sessionId": member.current_session, "name": member.name, "pid": os.getpid(),
+                "messagingSocketPath": address, "updatedAt": 1, "cwd": str(self.root), "entrypoint": "cli",
+            }), encoding="utf-8")
+        with (patch.object(roster, "machine_name", return_value="mac"),
+              patch.object(remote, "local_machine", return_value="mac"),
+              patch.object(process_table, "snapshot", return_value={}),
+              patch.object(herdr, "live_sessions", return_value=[]),
+              patch.object(codex_daemon, "read_daemons", return_value=[]),
+              session_staff.supplied_production_facts(session_staff.ProductionDocumentFacts("fixture", {
+                  f"file:{path}": ("value", path.read_text(encoding="utf-8")) for path in (document, other_doc)
+              }))):
+            observed = roster.roster(os.environ, roster.ThisMachine(),
+                                     membership=staff.StaffSnapshot.decode(peer_staff.read_text(encoding="utf-8")))
+        self.assertEqual(observed.diagnostics, [])
+        self.assertEqual({row.name: row.showrunner for row in observed.entries}, {
+            "fps": roster.ProductionWithoutRunningShowrunner("hana"),
+            "other-unit": roster.ProductionWithoutRunningShowrunner("other"),
+        })
+        self.peer_rows = observed.entries
+
+        cases: tuple[tuple[tuple[str, ...], str], ...] = (((), "NOT sent"), (("--announcement",), "not reached"))
+        for count, (flags, outcome) in enumerate(cases, start=1):
+            with self.subTest(outcome=outcome), patch.object(
+                    staff, "initial_snapshot", side_effect=staff.StaffUnreadable("fixture read failed")):
+                result, output, errors = self.run_main(*flags, "--production", "hana", "--units", "rule", here=False,
+                                                       roster_reads=0, STAFF_FILE=str(peer_staff))
+                self.assertEqual(result, 1, output + errors)
+                self.assertEqual([command[1] for command in self.peer_sends()], [peer_address] * count, output + errors)
+                self.assertEqual(self.sends(), [])
+                label = f"trunk [session:{unit.current_session}]"
+                reason = "staff membership: fixture read failed"
+                if flags:
+                    self.assertIn(f"  fixture: {label} - {outcome}: {reason}", output.splitlines())
+                    self.assertIn(f"{broadcast.NOT_REACHED_SUMMARY}fixture: {label} ({reason})", output.splitlines())
+                    self.assertTrue(output.endswith("Sent to 1 sessions.\n"), output)
+                else:
+                    self.assertIn(f"fixture: {label} - {outcome}: {reason}", output.splitlines())
+                self.assertEqual(sum("fixture read failed" in line for line in output.splitlines()
+                                     if not line.startswith(broadcast.NOT_REACHED_SUMMARY)), 1)
+
     def test_production_sends_nothing_when_a_record_stays_unreadable(self) -> None:
         problem = roster.UnreadableSessionRecordProblem("Claude session records: cannot read /peer/2.json")
         self.peer_problems = [problem]
@@ -1591,7 +1714,7 @@ class BroadcastTests(unittest.TestCase):
             for here, sent, extra in ((True, 0, ()), (False, 2, ("--producers", "Producer update"))):
                 with self.subTest(here=here):
                     code, output, errors = self.run_main("--announcement", "--all", "Update", *extra,
-                                                         here=here, roster_reads=1)
+                                                         here=here, roster_reads=0)
                     self.assertEqual(code, 1, output + errors)
                     self.assertEqual([line for line in output.splitlines() if line.startswith(broadcast.NOT_REACHED_SUMMARY)],
                                      ["Sessions not reached - fixture (staff membership: unreadable staff)"])

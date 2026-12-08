@@ -615,19 +615,22 @@ The roster keeps these rows for direct sends and other readers.
   A message that `send.py` forwards to a worker's director counts as delivered.
   A Mac worker can miss the announcement if it starts after the Mac refresh while the first local pass is still sending.
   Recorded test recipients keep their staff identity for delivery and retry.
-- Broadcast reports the `KEPT` reason when the sender saves a message for a producer batch or a pause continuation.
-  A kept message leaves the sent count and exit status unchanged.
+- An ordinary broadcast counts kept messages separately and reports why each message was kept.
+  A kept message leaves the ordinary broadcast exit status unchanged.
+  An announcement lists a kept message under sessions not reached.
 - Without `--here`, `ssh <other machine> env -u CODEX_THREAD_ID -u CLAUDE_CODE_SESSION_ID [BROADCAST_SEND=...] BROADCAST_CLOSING_MACHINES=... broadcast.py --here --from <sender> <same groups>` runs in parallel (120 s timeout); its lines print under `<host>: `. The replay spells an all-workers group `--all-workers` (accepted by `main`, absent from `USAGE`) so it does not inherit an earlier `--of`. ssh exit 255, a timeout, or a nonzero exit with no `NOT sent` line yields `<host>: NOT sent: <why>`.
 - `--of` is resolved once across both machines before any delivery: one director gives its machine and address; several give exit 2 with `<target> matches more than one unit director:` and their addresses; none gives `unknown unit <target>; known units:`. If the other machine is not reached, `--of` sends nothing: one `NOT sent` line, exit 1. `--of` without a following `--workers` is a usage error.
 - `--production` resolves a showrunner's staff name or session address across both machines before delivery.
   An unknown or ambiguous target exits 2 and lists the known or matching showrunners.
-  Any roster problem on either machine stops the whole command before delivery.
-  The command prints one `NOT sent: <first problem>` line and exits 1.
+  A staff read failure stops delivery on the affected machine.
+  The report names each missed unit that the roster or staff record identifies.
+  The other machine delivers when it can identify the production and match unit directors to their staff parent.
+  Other roster problems stop the command before delivery. The command reports the first problem and exits 1.
   Roster warnings permit delivery.
   A scope without a later `--units` exits 2 with the usage line.
   The closing line names `unit directors of <production>`.
 - Remote replay carries the resolved address and production through the internal `--resolved-production` spelling.
-  The replay also requires a roster without problems before delivery.
+  If the first machine cannot read staff, the other machine resolves the production before delivery.
   The internal `--all-units` spelling keeps an unscoped group independent of an earlier production scope.
 - An ordinary broadcast uses `<shown name> [<address>] - <outcome>[: <detail>]`.
   The outcomes are `sent`, `sent (started during the send)`, `kept`, `held`, `skipped`, `no live session`, `NOT sent` and `not reached`.
