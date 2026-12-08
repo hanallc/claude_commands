@@ -727,6 +727,7 @@ def measure_trial(view: SelectionView, private: Path, trial_scope: TrialScope,
         runner = ("from scripts.style.selection_compare import run_python_measurement\n"
                   + "raise SystemExit(run_python_measurement(sys.argv[1:]))")
         entrypoint = python_runner(runner, *entrypoint[2:])
+    load_average_1m = os.getloadavg()[0]
     result = trial_scope([*view.mounts, *entrypoint], view.environment, metrics)
     if not metrics.is_file():
         raise ValueError(f"trial scope: {failure_detail(result)}")
@@ -738,25 +739,20 @@ def measure_trial(view: SelectionView, private: Path, trial_scope: TrialScope,
                 if stage["name"] == "cargo_style":
                     stage["name"] = "selection"
     rust = style_stage_times.read_reports(sorted(timing.glob("cargo-style-*.json")), style_stage_times.RUST_STAGES)
-    return {**measured, "exit_code": result.returncode, "reply_kind": reply_kind(result.stdout, result.returncode),
+    return {**measured, "load_average_1m": load_average_1m,
+            "exit_code": result.returncode, "reply_kind": reply_kind(result.stdout, result.returncode),
             "adapter_stages": adapter or "not measured", "rust_stages": rust or "not measured",
             "diagnostic": failure_detail(result) if result.returncode not in SELECTION_EXIT_CODES else ""}
 
 
-def measure_scenario(saved: SelectionSnapshot, folder: Path, bwrap: str, scenario: Scenario, count: int,
-                     target: float, trial_scope: TrialScope, *,
-                     source: style_config.ReaderSource = style_config.ReaderSource.RUST) -> ScenarioReport:
+def measure_scenario_trial(saved: SelectionSnapshot, folder: Path, bwrap: str, scenario: Scenario, index: int,
+                           trial_scope: TrialScope, source: style_config.ReaderSource,
+                           cache: Path, report: ScenarioReport) -> None:
     private = folder / "trial"
-    cache = folder / "warm-store"
-    cache.mkdir()
     memo = cache / "python.sqlite"
     python = source is style_config.ReaderSource.PYTHON
-    trials: list[Trial] = []
-    report: ScenarioReport = {"summary": {"trials": 0, "target_seconds": target, "status": "not reached"},
-                              "trials": trials, "blocked": {}}
-    warm = scenario != "cold"
-    for index in range(0 if warm else 1, count + 1):
-        prepare_copy(saved, folder, private)
+    prepare_copy(saved, folder, private)
+    try:
         view = selection_view(saved, folder, private, source, bwrap)
         ledger = private / saved.ledger_relative
         if python:
@@ -779,26 +775,48 @@ def measure_scenario(saved: SelectionSnapshot, folder: Path, bwrap: str, scenari
             status = warmup_status(trial, ledger if python else ledger.with_name(FACT_DATABASE), source)
             report["warmup"] = {"status": status, "trial": trial}
             if status != "ready":
-                shutil.rmtree(private)
-                break
+                return
         else:
-            trials.append(trial)
-        if index == 0 or (warm and scenario != "one_commit"):
+            report["trials"].append(trial)
+        if index == 0 or scenario in ("no_change", "assign"):
             if python:
                 save_python_memo(ledger, memo)
             else:
                 transfer_fact_store(ledger.parent, cache)
+    finally:
         shutil.rmtree(private)
-    shutil.rmtree(cache)
-    if "warmup" not in report or report["warmup"]["status"] == "ready":
-        report["summary"] = summarize_trials(trials, target, scenario, count)
-    return report
+
+
+def measure_scenario(saved: SelectionSnapshot, folder: Path, bwrap: str, scenario: Scenario, count: int,
+                     target: float, trial_scope: TrialScope,
+                     sources: tuple[style_config.ReaderSource, ...]) -> dict[style_config.ReaderSource, ScenarioReport]:
+    reports: dict[style_config.ReaderSource, ScenarioReport] = {
+        source: {"summary": {"trials": 0, "target_seconds": target, "status": "not reached"},
+                 "trials": [], "blocked": {}}
+        for source in sources
+    }
+    cache_root = folder / "warm-store"
+    for source in sources:
+        (cache_root / source.value).mkdir(parents=True)
+    try:
+        for index in range(1 if scenario == "cold" else 0, count + 1):
+            for source, report in reports.items():
+                if "warmup" in report and report["warmup"]["status"] != "ready":
+                    continue
+                measure_scenario_trial(saved, folder, bwrap, scenario, index, trial_scope, source,
+                                       cache_root / source.value, report)
+    finally:
+        shutil.rmtree(cache_root)
+    for report in reports.values():
+        if "warmup" not in report or report["warmup"]["status"] == "ready":
+            report["summary"] = summarize_trials(report["trials"], target, scenario, count)
+    return reports
 
 
 def measure(repo: Path, unit: str, count: int | None, report: Path, trial_scope: TrialScope = run_trial_scope, *,
             start: CaptureStart = CaptureStart.CURRENT,
             source: style_config.ReaderSource = style_config.ReaderSource.RUST,
-            python_report: Path | None = None) -> int:
+            python_report: Path | None = None, warm_count: int | None = None) -> int:
     bwrap = shutil.which("bwrap")
     if bwrap is None:
         raise ValueError("selection measurement requires bubblewrap (bwrap) to protect live files")
@@ -813,31 +831,33 @@ def measure(repo: Path, unit: str, count: int | None, report: Path, trial_scope:
     for _, path in outputs:
         if path.exists():
             raise FileExistsError(f"measurement report already exists: {path}")
-    failed = False
     with private_snapshot(repo, unit) as (_, saved, _record):
         folder = saved.capture.root
         if start is CaptureStart.NEW_WORK:
             prepare_new_work(saved, folder)
-        for reader, path in outputs:
-            if python_report is not None:
-                print(reader.value, flush=True)
-            failed |= measure_capture(saved, folder, bwrap, count, path, trial_scope, reader)
+        failed = measure_capture(saved, folder, bwrap, count, warm_count, outputs, trial_scope)
     return 2 if failed else 0
 
 
-def measure_capture(saved: SelectionSnapshot, folder: Path, bwrap: str, count: int | None, report: Path,
-                    trial_scope: TrialScope, source: style_config.ReaderSource) -> bool:
+def measure_capture(saved: SelectionSnapshot, folder: Path, bwrap: str, count: int | None, warm_count: int | None,
+                    outputs: list[tuple[style_config.ReaderSource, Path]], trial_scope: TrialScope) -> bool:
     failed = False
-    measurement: MeasurementReport = {"schema": 1, "tip": saved.tip, "unit": saved.unit, "source": source,
-                                      "scenarios": {}}
-    with report.open("x", encoding="utf-8") as output:
-        for name, default_count, target in SCENARIOS:
-            group = measure_scenario(saved, folder, bwrap, name, count if count is not None else default_count,
-                                     target, trial_scope, source=source)
-            measurement["scenarios"][name] = group
+    sources = tuple(source for source, _ in outputs)
+    measurements: dict[style_config.ReaderSource, MeasurementReport] = {
+        source: {"schema": 1, "tip": saved.tip, "unit": saved.unit, "source": source, "scenarios": {}}
+        for source in sources
+    }
+    for name, default_count, target in SCENARIOS:
+        trials = count if count is not None else default_count
+        if name != "cold" and warm_count is not None:
+            trials = warm_count
+        groups = measure_scenario(saved, folder, bwrap, name, trials, target, trial_scope, sources)
+        for source, group in groups.items():
+            measurements[source]["scenarios"][name] = group
             summary = group["summary"]
             failed |= any(trial["exit_code"] not in SELECTION_EXIT_CODES for trial in group["trials"])
-            line = f"{name} {summary['trials']} trials"
+            prefix = f"{source.value} " if len(sources) > 1 else ""
+            line = f"{prefix}{name} {summary['trials']} trials"
             if summary["status"] == "met" or summary["status"] == "missed":
                 line += (f" median {summary['median_seconds']:.3f} s p95 {summary['p95_seconds']:.3f} s"
                          + f" max {summary['max_seconds']:.3f} s")
@@ -853,8 +873,10 @@ def measure_capture(saved: SelectionSnapshot, folder: Path, bwrap: str, count: i
             for kind, blocked in group["blocked"].items():
                 line += f", {kind} {blocked}"
             print(line, flush=True)
-        json.dump(measurement, output, indent=2)
-        _ = output.write("\n")
+    for source, path in outputs:
+        with path.open("x", encoding="utf-8") as output:
+            json.dump(measurements[source], output, indent=2)
+            _ = output.write("\n")
     return failed
 
 
@@ -877,6 +899,7 @@ class Arguments(argparse.Namespace):
     repo: Path = Path()
     unit: str = ""
     trials: int | None = None
+    warm_trials: int | None = None
     report: Path = Path()
     source: style_config.ReaderSource = style_config.ReaderSource.RUST
     python_report: Path | None = None
@@ -886,7 +909,7 @@ class Arguments(argparse.Namespace):
     memory_gib: int = 4
 
 
-def main(argv: list[str], *, trial_scope: TrialScope = run_trial_scope,
+def main(argv: list[str], *, trial_scope: TrialScope | None = None,
          comparison_scope: TrialScope | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -900,9 +923,12 @@ def main(argv: list[str], *, trial_scope: TrialScope = run_trial_scope,
         _ = command.add_argument("--new-work", dest="start", action="store_const", const=CaptureStart.NEW_WORK,
                                  default=CaptureStart.CURRENT, help="drop open tickets in the private capture")
     _ = benchmark.add_argument("--trials", type=positive_integer)
+    _ = benchmark.add_argument("--warm-trials", type=positive_integer, help="override the trial count for warm cases")
+    _ = benchmark.add_argument("--memory-gib", type=positive_integer, default=2,
+                               help="memory limit in GiB for each trial (default: %(default)s)")
     _ = benchmark.add_argument("--source", type=style_config.ReaderSource, choices=list(style_config.ReaderSource),
                                default=Arguments.source, help="ticket selector (default: %(default)s)")
-    _ = benchmark.add_argument("--python-report", type=Path, help="also measure Python on the same private capture")
+    _ = benchmark.add_argument("--python-report", type=Path, help="alternate Python and Rust on the same private capture")
     for command in (benchmark, batch):
         _ = command.add_argument("--report", type=Path, required=True)
     _ = batch.add_argument("--trials", dest="count", type=positive_integer, default=Arguments.count,
@@ -918,8 +944,9 @@ def main(argv: list[str], *, trial_scope: TrialScope = run_trial_scope,
                 scope = comparison_scope or partial(run_trial_scope, memory_limit=args.memory_gib * 2**30)
                 return compare_batch(args.repo, args.unit, args.count, args.staff_retries, args.report, scope)
             if args.command == "measure":
-                return measure(args.repo, args.unit, args.trials, args.report, trial_scope, start=args.start,
-                               source=args.source, python_report=args.python_report)
+                scope = trial_scope or partial(run_trial_scope, memory_limit=args.memory_gib * 2**30)
+                return measure(args.repo, args.unit, args.trials, args.report, scope, start=args.start,
+                               source=args.source, python_report=args.python_report, warm_count=args.warm_trials)
             print(compare(args.repo, args.unit, args.start))
     except SelectionInterrupted as stop:
         return 128 + stop.signum

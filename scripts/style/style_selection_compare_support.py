@@ -200,6 +200,7 @@ class ComparisonReport(TypedDict):
 
 
 class Trial(SelectionMeasurement):
+    load_average_1m: float
     exit_code: int
     reply_kind: TrialReply
     adapter_stages: list[StageReport] | Literal["not measured"]
