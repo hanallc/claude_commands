@@ -485,6 +485,13 @@ The controller reads the instance ID from `deployment.json`.
 `credentials_profile=build-scaler` names the user's AWS CLI profile. This file contains no credential.
 An empty `ci_repo` disables GitHub calls.
 
+`account_stack_lock_timeout_s` limits the exclusive lock wait to 120 seconds by default.
+It accepts 1 to 600 seconds.
+`account_stack_lock_retry_s` sets the retry interval to 0.25 seconds by default.
+It accepts 0.01 to 5 seconds.
+Older settings files use the repository defaults for missing lock keys.
+Gate launches try the shared lock once.
+
 `monthly_limit_usd` and `daily_limit_usd` are the user's spending limits. `aws_target.conf` holds each value on one line.
 The AWS Budget must read `monthly_limit_usd`. Code must never raise either limit.
 The maximum drain time comes from `drain_max_minutes`. No reserve sits below a limit: work runs until the count reaches the limit.

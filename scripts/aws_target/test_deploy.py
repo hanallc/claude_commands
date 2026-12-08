@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Generator, Mapping, Sequence
-from contextlib import contextmanager, redirect_stderr, redirect_stdout
+from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout
 from dataclasses import replace
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -1106,9 +1106,6 @@ sys.exit(7)
             self.assertEqual(tuple(arguments[:4]), ('aws', '--region', 'us-east-2', 'ec2'))
             environment = cast(dict[str, str], options['env'])
             self.assertEqual(environment['AWS_ACCESS_KEY_ID'], 'fixture-admin-id')
-            if approve:
-                with account_stack_lock(self.state) as access:
-                    self.assertIs(access, file_lock.LockResult.BUSY)
             self.assertEqual(tuple(arguments[-4:]), ('--output', 'json', '--cli-error-format', 'legacy'))
             operation = tuple(arguments[4:-4])
             calls.append(operation)
@@ -1152,6 +1149,92 @@ sys.exit(7)
         self.assertEqual(calls[2:], [('delete-snapshot', '--snapshot-id', snapshot)
                                      for snapshot in teardown.OLD_HANA_SNAPSHOTS])
         self.assertEqual(output.count('deletion complete'), 2)
+
+    def test_remove_hana_snapshots_deletes_while_a_gate_holds_the_lock(self) -> None:
+        with (account_stack_lock(self.state, shared=True) as access,
+              mock.patch('scripts.aws_target.deploy.account_stack_lock') as stack_lock):
+            self.assertIs(access, file_lock.LockResult.ACQUIRED)
+            status, output, errors, calls = self.run_hana_snapshot_removal(approve=True)
+        self.assertEqual(status, 0, errors)
+        self.assertEqual(output.count('deletion complete'), 2)
+        self.assertEqual([call[0] for call in calls],
+                         ['describe-snapshots', 'describe-images', 'delete-snapshot', 'delete-snapshot'])
+        stack_lock.assert_not_called()
+
+    def test_approved_retirement_retries_after_a_gate_releases_the_lock(self) -> None:
+        self.configure('# whole: 1..600\naccount_stack_lock_timeout_s=2\n'
+                       + '# range: 0.01..5\naccount_stack_lock_retry_s=0.25')
+        subject = self.deployment()
+        now = 0.0
+        pauses: list[float] = []
+        with ExitStack() as gate:
+            access = gate.enter_context(account_stack_lock(self.state, shared=True))
+            self.assertIs(access, file_lock.LockResult.ACQUIRED)
+
+            def clock() -> float:
+                return now
+
+            def pause(seconds: float) -> None:
+                nonlocal now
+                pauses.append(seconds)
+                now += seconds
+                if len(pauses) == 2:
+                    gate.close()
+
+            with (mock.patch('scripts.aws_target.controller_lock.monotonic', side_effect=clock),
+                  mock.patch('scripts.aws_target.controller_lock.sleep', side_effect=pause),
+                  redirect_stderr(StringIO()) as errors, redirect_stdout(StringIO()) as output):
+                subject.retire_gate_regions(approve_destroy=True)
+        self.assertEqual(pauses, [0.25, 0.25])
+        self.assertEqual(errors.getvalue(), 'Waiting for AWS gate launches to end (up to 2 s)\n')
+        self.assertEqual(output.getvalue(), 'Retire gate regions: none\n')
+
+    def test_stack_lock_timeout_refuses_approved_commands_before_credentials(self) -> None:
+        self.configure('# whole: 1..600\naccount_stack_lock_timeout_s=1\n'
+                       + '# range: 0.01..5\naccount_stack_lock_retry_s=0.375')
+        self.replace('region', 'us-east-2')
+        self.replace('availability_zone', 'us-east-2a')
+        subject = self.deployment()
+        operations: tuple[tuple[str, Callable[[], object]], ...] = (
+            ('remove-images', lambda: subject.remove_images(approve_destroy=True)),
+            ('retire-gate-regions', lambda: subject.retire_gate_regions(approve_destroy=True)),
+            ('down', lambda: subject.down(approve_destroy=True)),
+            ('gate-image', lambda: subject.cpu_gate_image(self.bundle, approve_resources=True)),
+            ('apply', lambda: subject.apply(approve_resources=True)),
+            ('up --workload gates', lambda: subject.gate_up(approve_resources=True)),
+            ('up --trial-instance-types-only', lambda: subject.gate_trial_types((), approve_resources=True)),
+        )
+        now = 0.0
+        pauses: list[float] = []
+
+        def clock() -> float:
+            return now
+
+        def pause(seconds: float) -> None:
+            nonlocal now
+            pauses.append(seconds)
+            now += seconds
+
+        with (account_stack_lock(self.state, shared=True) as access,
+              mock.patch('scripts.aws_target.controller_lock.monotonic', side_effect=clock),
+              mock.patch('scripts.aws_target.controller_lock.sleep', side_effect=pause),
+              mock.patch.object(aws_trial, 'host_nixpkgs_revision', return_value='fixture'),
+              mock.patch.object(subject, '_check_credentials') as credentials,
+              mock.patch.object(subject, '_api') as api,
+              mock.patch.object(admin_secrets, 'read_hidden') as prompt):
+            self.assertIs(access, file_lock.LockResult.ACQUIRED)
+            for command, run in operations:
+                with self.subTest(command=command), redirect_stderr(StringIO()) as errors:
+                    pauses.clear()
+                    with self.assertRaises(deploy.DeploymentRefused) as refused:
+                        _ = run()
+                    self.assertEqual(pauses, [0.375, 0.375, 0.25])
+                    self.assertEqual(errors.getvalue(), 'Waiting for AWS gate launches to end (up to 1 s)\n')
+                    self.assertEqual(str(refused.exception), f'{command}: Another command is using the AWS account stack. '
+                                     + 'Waited 1 s. Run the same command again when that command ends.')
+        credentials.assert_not_called()
+        api.assert_not_called()
+        prompt.assert_not_called()
 
     def test_remove_hana_snapshots_refuses_both_if_an_image_uses_one(self) -> None:
         status, output, errors, calls = self.run_hana_snapshot_removal(approve=True, used=True)
