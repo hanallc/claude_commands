@@ -265,6 +265,13 @@ class AppliedInCode:
 
 
 @dataclass(frozen=True)
+class AppliedInlineModuleRename(AppliedInCode):
+    """The recorded inline module and its references in the file have the new name."""
+
+    pair: ApprovedRename
+
+
+@dataclass(frozen=True)
 class RenameNotApplied:
     """No identifier of the file is the new name, and the file still declares the old name under its parent.
 
@@ -1470,6 +1477,43 @@ def _binding_alignment(before: _BindingScan, after: _BindingScan,
     return a == len(old) and b == len(new), tuple(edits), aligned
 
 
+def _inline_module_declaration(scan: _BindingScan, rename: BindingRename) -> int | None:
+    for index in scan.name_indexes.get(rename.old, ()):
+        if (scan.tokenized.lines[index] == rename.line
+                and scan.words[index - 1:index + 2] == ("mod", rename.old, "{")):
+            declaration = scan.declaration_on_line(rename, rename.line)
+            if (isinstance(declaration, RenameDeclaration) and declaration.scope.kind == "item"
+                    and declaration.scope.declaration == index):
+                return index
+    return None
+
+
+def _inline_module_check(path: str, before: _BindingScan, after: _BindingScan, rename: BindingRename,
+                         declaration: int, edits: tuple[_BindingEdit, ...], aligned: Mapping[int, int]) -> AppliedCheck:
+    current = aligned[declaration]
+    if after.words[current] == rename.old:
+        return RenameNotApplied(path)
+    mentions = {edit.before for edit in edits
+                if (edit.old, edit.new, edit.form) == (rename.old, rename.new, "name")}
+    if (after.words[current - 1:current + 2] != ("mod", rename.new, "{")
+            or "r#" + rename.old in before.name_indexes or rename.old in after.plain_word_set
+            or before.plain_word_set & NAME_MACROS or after.plain_word_set & NAME_MACROS
+            or set(before.name_indexes[rename.old]) != mentions):
+        return NoAppliedCheck("rename")
+    starts = style_footprint.code_item_starts(before.words)
+    imports = style_footprint.use_trees(before.words, starts).prefixes
+    for index in mentions - {declaration}:
+        if (index not in imports and before.words[index - 1:index] != ("::",)
+                and before.words[index + 1:index + 2] != ("::",)):
+            return NoAppliedCheck("rename")
+        if any(start < index < end for start, end in before.macros):
+            return NoAppliedCheck("rename")
+    modules = inline_modules(before.words, starts)
+    parents = tuple(module.name for module in enclosing(modules, declaration))
+    qualifier, parent = (parents[:-1], parents[-1]) if parents else ((), file_module(path))
+    return AppliedInlineModuleRename(ApprovedRename(qualifier, parent, rename.old, rename.new))
+
+
 def binding_rename_check(path: str, before: str, after: str, renames: tuple[BindingRename, ...]) -> BindingProof:
     """Prove each scoped rename and whether those proven renames explain every token edit in the file."""
     try:
@@ -1483,6 +1527,11 @@ def binding_rename_check(path: str, before: str, after: str, renames: tuple[Bind
     explained: set[_BindingEdit] = set()
     comment_plans: dict[BindingRename, BindingComments] = {}
     for rename in renames:
+        declaration = _inline_module_declaration(original, rename)
+        if declaration is not None:
+            checks[rename] = (_inline_module_check(path, original, edited, rename, declaration, edits, aligned)
+                              if alignment else NoAppliedCheck("rename"))
+            continue
         scope = original.locate(rename)
         reason = original.file_refusal(rename)
         if reason:
