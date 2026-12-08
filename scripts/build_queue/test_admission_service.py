@@ -7764,6 +7764,38 @@ class ReadingAlertTests(unittest.TestCase):
                     _ = fixture.server.alerts.submit(lambda: None).result(timeout=3)
                     self.finish_delivery(fixture)
 
+    def test_the_reading_alert_goes_to_the_configured_recipient(self) -> None:
+        # List 303: build_admission.conf names the recipient of the reading alert.
+        with AdmissionFixture() as fixture:
+            write_memory_config(fixture.root / "build_admission.conf", reading_alert_seconds="1", reading_alert_to="queue")
+            (fixture.root / "pressure").unlink()
+            recipients: list[str] = []
+
+            def send(recipient: str, _: str) -> bool:
+                recipients.append(recipient)
+                return True
+
+            with mock.patch.object(service, "send_admission_alert", side_effect=send):
+                self.assertIsInstance(fixture.server.handle_request(fixture.request())[0], wire.Wait)
+                fixture.clock.advance(1)
+                _ = fixture.run_pass()
+                self.finish_delivery(fixture)
+            self.assertEqual(recipients, ["queue"])
+
+    def test_memory_readings_use_the_configured_paths(self) -> None:
+        # List 420: build_admission.conf names the memory files; a test fixture still names its own file.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            write_memory_config(root / "build_admission.conf", meminfo_path=str(root / "meminfo"),
+                                memory_pressure_path=str(root / "pressure"))
+            with mock.patch.dict(os.environ, {"CONF_DIR": directory}):
+                for name in ("BUILDLOG_MEMINFO", "BUILDLOG_MEMORY_PRESSURE"):
+                    _ = os.environ.pop(name, None)
+                self.assertEqual(service.reading_path("meminfo_path", "BUILDLOG_MEMINFO"), root / "meminfo")
+                self.assertEqual(service.reading_path("memory_pressure_path", "BUILDLOG_MEMORY_PRESSURE"), root / "pressure")
+                os.environ["BUILDLOG_MEMINFO"] = str(root / "fixture")
+                self.assertEqual(service.reading_path("meminfo_path", "BUILDLOG_MEMINFO"), root / "fixture")
+
     def test_one_message_per_unreadable_stretch_and_another_after_recovery(self) -> None:
         with AdmissionFixture() as fixture:
             fixture.clock.epoch = time.time()

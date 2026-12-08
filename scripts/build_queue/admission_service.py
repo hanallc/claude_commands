@@ -551,6 +551,11 @@ def send_admission_alert(recipient: str, message: str, *, once_key: str = "") ->
     return False
 
 
+def reading_path(key: str, fixture_variable: str) -> Path:
+    """Read the path of a memory reading in build_admission.conf. A test fixture names its own file in the environment."""
+    return Path(os.environ.get(fixture_variable) or conf.read("build_admission").text(key))
+
+
 def deliver_reading_alert(sender: AdmissionAlertSend, claimed: outage_alerts.AlertClaim,
                           hold: UnreadableReadingHold, elapsed: float) -> None:
     """Send the claimed alert outside the admission pass. A switched-off alert counts as delivered."""
@@ -562,10 +567,10 @@ def deliver_reading_alert(sender: AdmissionAlertSend, claimed: outage_alerts.Ale
                "Restore the reading on natedev. Admission holds starts until the reading works.")
     delivered = False
     try:
-        if sender.send("natedev", message):
+        if sender.send(conf.read("build_admission").text("reading_alert_to"), message):
             outage_alerts.delivered(claimed)
             delivered = True
-    except (OSError, ValueError, subprocess.TimeoutExpired) as error:
+    except (OSError, ValueError, subprocess.TimeoutExpired, conf.Unusable) as error:
         print(f"memory admission: reading alert failed: {error}", file=sys.stderr)
     finally:
         if not delivered:
@@ -789,7 +794,7 @@ class SystemReadings:
 
     def host(self) -> records.HostMemory | records.ReadingUnavailable:
         try:
-            host = gate.read_meminfo(Path(os.environ.get("BUILDLOG_MEMINFO", "/proc/meminfo")))
+            host = gate.read_meminfo(reading_path("meminfo_path", "BUILDLOG_MEMINFO"))
             window = conf.read("build_admission").whole("agent_swap_window_seconds")
             returning = self.swap_in.read(Path(os.environ.get("BUILDLOG_VMSTAT", "/proc/vmstat")), time.monotonic(), window)
             return (replace(host, swap_in_window_bytes=returning, swap_in_window_seconds=window)
@@ -798,7 +803,11 @@ class SystemReadings:
             return records.ReadingUnavailable(str(error) or "memory reading unavailable")
 
     def pressure(self, host: records.HostMemory, policy: records.AdmissionPolicy) -> records.Pressure:
-        return gate.read_pressure(host, policy=policy)
+        try:
+            path = reading_path("memory_pressure_path", "BUILDLOG_MEMORY_PRESSURE")
+        except conf.Unusable as error:
+            return records.PressureUnavailable(str(error))
+        return gate.read_pressure(host, policy=policy, pressure_path=path)
 
     def build_space(self, floor: int) -> records.BuildSpaceHold | records.NoBuildSpaceHold:
         from scripts.lib.build_folders import build_root
@@ -5035,13 +5044,21 @@ class AdmissionServer:
         return self._read_configuration() if self._configuration_changed() or isinstance(configuration, NoPass) else configuration
 
 
+    @staticmethod
+    def _reading_alert_path(key: str, fixture_variable: str) -> Path:
+        """Name the unreadable reading. An unusable path key names the settings file."""
+        try:
+            return reading_path(key, fixture_variable)
+        except conf.Unusable:
+            return conf.path("build_admission")
+
     def _check_reading_alert(self, inputs: records.QueueInputs, result: gate.PassResult, config: records.MemoryConfig) -> None:
         """Measure unreadable holds with the service clock and start at most one sender."""
         if isinstance(inputs.host, records.ReadingUnavailable):
-            path = Path(os.environ.get("BUILDLOG_MEMINFO", "/proc/meminfo"))
+            path = self._reading_alert_path("meminfo_path", "BUILDLOG_MEMINFO")
             reason = inputs.host.reason
         elif isinstance(inputs.pressure, records.PressureUnavailable):
-            path = Path(os.environ.get("BUILDLOG_MEMORY_PRESSURE", "/proc/pressure/memory"))
+            path = self._reading_alert_path("memory_pressure_path", "BUILDLOG_MEMORY_PRESSURE")
             reason = inputs.pressure.reason
         else:
             self.reading_hold = NoReadingHold()
