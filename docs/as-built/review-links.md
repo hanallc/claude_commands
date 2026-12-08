@@ -3861,6 +3861,15 @@ The page also shows Retry if the picture folder remains after its record is remo
 The retry card leaves the page when delivery is confirmed.
 The browser keeps editable drafts separate from saved answer attempts.
 Each edit saves the draft in the tab.
+The Feedback field uses the shared paste script in `pasted_image.py`.
+Each successful upload adds an `Image: <path>` line and a preview.
+The send includes that line with the feedback or question.
+An editable draft keeps its previews, pending uploads, and upload errors when Mockups refreshes.
+An upload error stays until the user deletes the failed attachment or a retry succeeds.
+Approved, Send Feedback, and Ask question stop while an attachment is pending or failed.
+When a draft becomes read-only, it keeps the words and the previews of uploaded images.
+The page discards failed attachments and cancels pending uploads for that draft.
+The discarded attachments release their hold on automatic script updates.
 Before each submit, the browser saves the draft and the action and round for an unchanged answer.
 The Mockups snapshot omits pictures with active sends and pictures with a saved verdict.
 The snapshot confirms matching drafts from saved deliveries, even after the hold result expires.

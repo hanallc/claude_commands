@@ -1175,7 +1175,7 @@ font:600 13px/20px system-ui,sans-serif;white-space:nowrap;overflow:hidden;text-
 width:28px;height:28px;margin:0;padding:0;border:0;border-radius:6px;background:none;color:inherit;cursor:pointer}
 :is([data-image-zoom-tool],[data-image-zoom-step]):not([disabled]):is(:hover,:focus-visible){background:var(--hover,#242422)}
 :is([data-image-zoom-tool],[data-image-zoom-step])[disabled]{opacity:.3;cursor:default}
-[data-image-zoom-step][hidden]{display:none}
+:is([data-image-zoom-step],[data-image-zoom-tool])[hidden]{display:none}
 :is([data-image-zoom-tool],[data-image-zoom-step]) svg{width:18px;height:18px}
 [data-image-zoom-level]{min-width:40px;text-align:center;font:600 13px/20px system-ui,sans-serif;
 font-variant-numeric:tabular-nums}
@@ -1192,6 +1192,51 @@ border:0;border-radius:0;cursor:zoom-in;user-select:none}
 [data-image-zoom-dialog][data-image-zoom-most] img{cursor:zoom-out}
 [data-image-zoom-dialog][data-image-zoom-moves] img{cursor:grab}
 [data-image-zoom-dialog][data-image-zoom-moving] img{cursor:grabbing}
+[data-image-zoom-tool=crop][aria-pressed=true]{color:#398de6}
+[data-image-zoom-tool=crop] [data-image-zoom-tip]{left:50%;transform:translateX(-50%);z-index:2}
+[data-image-zoom-tool=crop]:focus-visible [data-image-zoom-tip]{visibility:visible}
+@media (hover:hover){[data-image-zoom-tool=crop]:hover [data-image-zoom-tip]{visibility:visible}}
+[data-image-zoom-crop-layer]{position:absolute;overflow:hidden;pointer-events:none}
+[data-image-zoom-crop-box]{position:absolute;box-sizing:border-box;border:1px solid #fff;
+box-shadow:0 0 0 200vmax #0009;cursor:move;pointer-events:auto;touch-action:none;user-select:none}
+[data-image-zoom-crop-box]:focus-visible{outline:2px solid #398de6;outline-offset:-3px}
+[data-crop-edge]{position:absolute;display:grid;place-items:center}
+[data-crop-edge]::before{content:'';box-sizing:border-box;background:#fff;border:1px solid #202020;border-radius:1px}
+[data-crop-edge=n],[data-crop-edge=s]{height:16px;left:0;right:0;cursor:ns-resize}
+[data-crop-edge=n]{top:-7px}
+[data-crop-edge=s]{bottom:-7px}
+[data-crop-edge=e],[data-crop-edge=w]{width:16px;top:0;bottom:0;cursor:ew-resize}
+[data-crop-edge=e]{right:-7px}
+[data-crop-edge=w]{left:-7px}
+:is([data-crop-edge=n],[data-crop-edge=s])::before{width:28px;max-width:75%;height:8px}
+:is([data-crop-edge=e],[data-crop-edge=w])::before{width:8px;height:28px;max-height:75%}
+:is([data-crop-edge=nw],[data-crop-edge=ne],[data-crop-edge=sw],[data-crop-edge=se]){width:20px;height:20px}
+:is([data-crop-edge=nw],[data-crop-edge=ne],[data-crop-edge=sw],[data-crop-edge=se])::before{width:11px;height:11px}
+[data-crop-edge=nw]{top:-9px;left:-9px;cursor:nwse-resize}
+[data-crop-edge=ne]{top:-9px;right:-9px;cursor:nesw-resize}
+[data-crop-edge=sw]{bottom:-9px;left:-9px;cursor:nesw-resize}
+[data-crop-edge=se]{bottom:-9px;right:-9px;cursor:nwse-resize}
+[data-image-zoom-crop-actions]{position:absolute;display:flex;gap:4px;padding:4px;pointer-events:auto;
+background:var(--card,#1a1a19);border:1px solid var(--line,#34332f);border-radius:8px;box-shadow:0 3px 12px #0006}
+[data-image-zoom-crop-actions] [data-image-zoom-tool]{min-height:28px}
+[data-image-zoom-tools] [data-image-zoom-crop-actions]{position:static;padding:0;border:0;box-shadow:none}
+[data-image-zoom-crop-actions][hidden]{display:none}
+[data-image-zoom-tool=use-crop]:not([disabled]){background:#398de6;color:#0c1a2b}
+[data-image-zoom-tool=use-crop]:not([disabled]):is(:hover,:focus-visible){background:#6baaf0}
+[data-image-zoom-crop-status]{position:absolute;bottom:8px;left:8px;max-width:calc(100% - 16px);
+box-sizing:border-box;padding:6px 12px;margin:0;border-radius:6px;background:var(--card,#1a1a19);
+font:13px/20px system-ui,sans-serif;pointer-events:none}
+[data-image-zoom-crop-status]:empty{display:none}
+[data-image-zoom-feedback-pane]{position:absolute;box-sizing:border-box;width:350px;overflow:auto;padding:16px;
+background:var(--card,#1a1a19);color:var(--ink,#f0efec);border:1px solid var(--line,#34332f);
+border-radius:8px;box-shadow:0 8px 32px #0008}
+[data-image-zoom-feedback-pane] label{display:block;margin:2px 0 16px}
+[data-image-zoom-feedback-pane] textarea{box-sizing:border-box;width:100%;height:114px;font:inherit;padding:4px;
+color:CanvasText;background:Canvas;resize:vertical}
+[data-image-zoom-feedback-pane] [data-paste-image-previews]{margin:20px 0 12px}
+[data-image-zoom-feedback-pane] [data-paste-image-previews] img{border:1px solid var(--line,#34332f);
+border-radius:6px;cursor:zoom-in}
+[data-image-zoom-dialog]:has([data-image-zoom-feedback-pane]:not([hidden])){background:#0009}
 '''
 
 ZOOM_SCRIPT = DIALOG_ROOT_SCRIPT + r'''(() => {
@@ -1222,16 +1267,78 @@ const tool=(name,text,paths,tag='button')=>{
  return control;
 };
 const smaller=tool('smaller','Make smaller',['M5 12h14']), larger=tool('larger','Magnify',['M5 12h14','M12 5v14']);
+const cropper=tool('crop','Crop',['M6 2v14a2 2 0 0 0 2 2h14','M18 22V8a2 2 0 0 0-2-2H2']);
 const newTab=tool('open','Open in a new tab',['M14 4h6v6','M20 4l-9 9','M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5'],'a');
 const closer=tool('close','Close',['M6 6l12 12','M18 6 6 18']);
+const cropLayer=make('div','data-image-zoom-crop-layer'), cropBox=make('div','data-image-zoom-crop-box');
+const cropActions=make('div','data-image-zoom-crop-actions'), cropStatus=make('p','data-image-zoom-crop-status');
+const cancelCrop=tool('cancel-crop','Cancel crop',['M18 6 6 18','m6 6 12 12']);
+const useCrop=tool('use-crop','Use crop',['M20 6 9 17l-5-5']);
+const feedbackPane=make('div','data-image-zoom-feedback-pane');
+const cropTip=make('span','data-image-zoom-tip');
+cropTip.textContent='Crop';cropTip.setAttribute('aria-hidden','true');cropper.append(cropTip);
+cropper.hidden=cropLayer.hidden=cropActions.hidden=feedbackPane.hidden=true;
+cropper.setAttribute('aria-pressed','false');
+cropBox.tabIndex=0;cropBox.setAttribute('role','group');cropBox.setAttribute('aria-label','Crop selection');
+cropBox.setAttribute('aria-keyshortcuts','ArrowLeft ArrowRight ArrowUp ArrowDown Escape');
+cropStatus.setAttribute('role','status');
+for(const edge of ['n','e','s','w','nw','ne','sw','se']){
+ const handle=make('span');handle.dataset.cropEdge=edge;handle.setAttribute('aria-hidden','true');cropBox.append(handle);
+}
+cropActions.append(cancelCrop,useCrop);cropLayer.append(cropBox,cropActions);
 newTab.target='_blank';newTab.rel='noopener';
-tools.append(steps[0].button,badge,steps[1].button,gap,smaller,level,larger,newTab,closer);
-frame.append(image);panel.append(tools,frame);dialog.append(panel);document.body.append(dialog);
+tools.append(steps[0].button,badge,steps[1].button,gap,smaller,level,larger,cropper,newTab,closer);
+frame.append(image);panel.append(tools,frame,cropLayer,cropStatus);dialog.append(panel,feedbackPane);document.body.append(dialog);
 const syncZoomOpen=trackDialogRoot(dialog,'data-image-zoom-open');
 // Fit, then each magnify step as a multiple of Fit.
 const LEVELS=[1,1.5,2,3,4];
-let opener='', shown='', position=[0,0], bounds={left:16,width:480,top:16}, at=0;
-const live=href=>[...document.querySelectorAll('a[data-image-zoom]')].find(link=>link.getAttribute('href')===href);
+let opener='', shown='', shownLink=null, position=[0,0], bounds={left:16,width:480,top:16}, at=0;
+let feedback=null, mirror=null, selection=null, drag=null, saving=false;
+const live=href=>[...document.querySelectorAll('a[data-image-zoom]')]
+ .find(link=>!dialog.contains(link) && link.getAttribute('href')===href);
+const clamp=(value,low,high)=>Math.min(high,Math.max(low,value));
+const currentLink=()=>shownLink?.isConnected ? shownLink : live(shown);
+function feedbackFor(link){
+ const preview=link?.closest('[data-paste-image-previews]');
+ const area=link?.closest('form,.list-panel,.studio-change-card,[data-review-card],article');
+ const boxes=preview ? [preview.previousElementSibling] : [...(area?.querySelectorAll('textarea[data-paste-image]') || [])];
+ const eligible=boxes.filter(box=>document.pastedImageAttachments?.accepts(box));
+ return eligible.length===1 ? eligible[0] : null;
+}
+function currentFeedback(){
+ const box=feedback?.isConnected ? feedback : feedback?.id ? document.getElementById(feedback.id) : null;
+ return document.pastedImageAttachments?.accepts(box) ? box : null;
+}
+function closeFeedback(){
+ mirror=null;feedbackPane.hidden=true;feedbackPane.replaceChildren();
+}
+function showFeedback(box){
+ if(mirror) return;
+ const label=make('label'), field=box.cloneNode(false);
+ field.id='image-zoom-feedback';field.removeAttribute('name');field.removeAttribute('form');
+ field.value=box.value;field.defaultValue=box.value;
+ label.htmlFor=field.id;label.textContent=box.labels[0]?.textContent || 'Feedback';
+ feedbackPane.append(label,field);mirror=field;
+ field.addEventListener('input',()=>{
+  const target=currentFeedback();
+  if(!target) return;
+  target.value=field.value;target.dispatchEvent(new Event('input',{bubbles:true}));
+ });
+ const actions=box.form?.querySelector('.review-actions');
+ if(actions && !actions.querySelector('select,input,textarea,a,button:not([type=submit])')){
+  const copy=actions.cloneNode(true);
+  [...copy.querySelectorAll('button')].forEach((button,index)=>{
+   button.removeAttribute('id');
+   button.addEventListener('click',()=>{
+    const form=currentFeedback()?.form, submitter=form?.querySelectorAll('.review-actions button')[index];
+    if(!submitter || submitter.disabled) return;
+    close();form.requestSubmit(submitter);
+   });
+  });
+  feedbackPane.append(copy);
+ }
+ document.pastedImageAttachments.preview(field);
+}
 // The panel spans the area of the image: the item with its log, a dialog, or the page column.
 function measure(link){
  const own=link.getBoundingClientRect(), area=link.closest('[data-image-zoom-area], .list-panel, dialog, main') || document.body;
@@ -1243,18 +1350,29 @@ function measure(link){
 function layout(){
  const top=Math.max(16,parseFloat(getComputedStyle(dialog).getPropertyValue('--page-window-top')) || 0);
  const most=innerHeight-top-16;
- panel.style.left=bounds.left+'px';panel.style.width=bounds.width+'px';panel.style.maxHeight=most+'px';
+ const side=mirror && dialog.clientWidth>=882;
+ feedbackPane.hidden=!side;
+ const width=side ? Math.min(bounds.width,790,dialog.clientWidth-402) : bounds.width;
+ const left=side ? (dialog.clientWidth-width-370)/2 : bounds.left;
+ panel.style.left=left+'px';panel.style.width=width+'px';panel.style.maxHeight=most+'px';
  const [wide,high]=[image.naturalWidth,image.naturalHeight];
  if(wide && high){
   // Fit shows the whole image in the panel and never makes it larger than its own size.
-  const fit=Math.min(wide,bounds.width-2,wide*(most-tools.offsetHeight-2)/high);
+  const fit=Math.min(wide,width-2,wide*(most-tools.offsetHeight-2)/high);
   image.style.width=fit*LEVELS[at]+'px';image.style.maxWidth='none';
  }
- panel.style.top=Math.max(top,Math.min(bounds.top,innerHeight-16-panel.offsetHeight))+'px';
+ const start=side ? bounds.top-tools.offsetHeight : bounds.top;
+ panel.style.top=Math.max(top,Math.min(start,innerHeight-16-panel.offsetHeight))+'px';
+ if(side){
+  feedbackPane.style.left=left+width+20+'px';feedbackPane.style.top=panel.style.top;
+  feedbackPane.style.maxHeight=innerHeight-16-panel.offsetTop+'px';
+ }
  level.textContent=at ? LEVELS[at]+'×' : 'Fit';
  smaller.disabled=at===0;larger.disabled=at===LEVELS.length-1;
  dialog.toggleAttribute('data-image-zoom-most',at===LEVELS.length-1);
  dialog.toggleAttribute('data-image-zoom-moves',frame.scrollWidth>frame.clientWidth || frame.scrollHeight>frame.clientHeight);
+ cropper.disabled=!wide || !high;
+ paintCrop();
 }
 // The point under the pointer, or the middle of the panel, stays in place as the image grows or shrinks.
 function zoomTo(next,x,y){
@@ -1268,9 +1386,118 @@ function zoomTo(next,x,y){
  const moved=frame.getBoundingClientRect(), grown=image.getBoundingClientRect();
  frame.scrollLeft+=grown.left+across*grown.width-(moved.left+inside);
  frame.scrollTop+=grown.top+down*grown.height-(moved.top+below);
+ paintCrop();
+}
+function imageGeometry(){
+ const box=image.getBoundingClientRect(), view=frame.getBoundingClientRect();
+ return {box,view,scaleX:box.width/image.naturalWidth,scaleY:box.height/image.naturalHeight};
+}
+function paintCrop(){
+ if(!selection) return;
+ const {box,view,scaleX,scaleY}=imageGeometry(), {left,top,right,bottom}=selection;
+ const x=box.left-view.left+left*scaleX, y=box.top-view.top+top*scaleY;
+ const w=(right-left)*scaleX, h=(bottom-top)*scaleY;
+ Object.assign(cropLayer.style,{left:frame.offsetLeft+'px',top:frame.offsetTop+'px',
+  width:frame.clientWidth+'px',height:frame.clientHeight+'px'});
+ Object.assign(cropBox.style,{left:x+'px',top:y+'px',width:w+'px',height:h+'px'});
+ if(frame.clientHeight<52){
+  if(cropActions.parentElement!==tools) cropper.after(cropActions);
+  return;
+ }
+ if(cropActions.parentElement!==cropLayer) cropLayer.append(cropActions);
+ const actionsX=clamp(x+w-cropActions.offsetWidth,4,frame.clientWidth-cropActions.offsetWidth-4);
+ const actionsY=clamp(y+h+10,4,frame.clientHeight-cropActions.offsetHeight-4);
+ cropActions.style.left=actionsX+'px';cropActions.style.top=actionsY+'px';
+}
+function enterCrop(){
+ const target=feedbackFor(currentLink());
+ if(!target || cropper.disabled || saving) return;
+ feedback=target;
+ showFeedback(target);layout();
+ const {box,view,scaleX,scaleY}=imageGeometry();
+ selection={
+  left:clamp((view.left-box.left)/scaleX,0,image.naturalWidth),
+  top:clamp((view.top-box.top)/scaleY,0,image.naturalHeight),
+  right:clamp((view.left+frame.clientWidth-box.left)/scaleX,0,image.naturalWidth),
+  bottom:clamp((view.top+frame.clientHeight-box.top)/scaleY,0,image.naturalHeight),
+ };
+ cropLayer.hidden=cropActions.hidden=false;cropper.setAttribute('aria-pressed','true');
+ paintCrop();cropBox.focus({preventScroll:true});
+}
+function leaveCrop(){
+ if(drag && cropBox.hasPointerCapture(drag.id)) cropBox.releasePointerCapture(drag.id);
+ selection=drag=null;cropLayer.hidden=cropActions.hidden=true;cropper.setAttribute('aria-pressed','false');
+ cropStatus.textContent='';
+}
+function discardCrop(){
+ leaveCrop();closeFeedback();feedback=null;
+ layout();cropper.focus({preventScroll:true});
+}
+function adjustCrop(start,edge,dx,dy){
+ const {naturalWidth:width,naturalHeight:height}=image;
+ const wide=start.right-start.left, high=start.bottom-start.top;
+ if(!edge){
+  const left=clamp(start.left+dx,0,width-wide), top=clamp(start.top+dy,0,height-high);
+  selection={left,top,right:left+wide,bottom:top+high};
+ }else{
+  const {scaleX,scaleY}=imageGeometry();
+  const minWidth=Math.min(24/scaleX,wide), minHeight=Math.min(24/scaleY,high);
+  selection={
+   left:edge.includes('w') ? clamp(start.left+dx,0,start.right-minWidth) : start.left,
+   top:edge.includes('n') ? clamp(start.top+dy,0,start.bottom-minHeight) : start.top,
+   right:edge.includes('e') ? clamp(start.right+dx,start.left+minWidth,width) : start.right,
+   bottom:edge.includes('s') ? clamp(start.bottom+dy,start.top+minHeight,height) : start.bottom,
+  };
+ }
+ paintCrop();
+}
+cropBox.addEventListener('pointerdown',event=>{
+ if(!event.isPrimary || event.button!==0 || drag || saving) return;
+ event.preventDefault();cropBox.focus({preventScroll:true});
+ cropBox.setPointerCapture(event.pointerId);
+ drag={id:event.pointerId,edge:event.target.dataset.cropEdge,x:event.clientX,y:event.clientY,start:selection};
+});
+cropBox.addEventListener('pointermove',event=>{
+ if(drag?.id!==event.pointerId) return;
+ const {scaleX,scaleY}=imageGeometry();
+ adjustCrop(drag.start,drag.edge,(event.clientX-drag.x)/scaleX,(event.clientY-drag.y)/scaleY);
+});
+cropBox.addEventListener('lostpointercapture',()=>{drag=null;});
+frame.addEventListener('scroll',paintCrop);
+async function attachCrop(){
+ if(!selection || saving) return;
+ const crop=selection, field=mirror, canvas=make('canvas');
+ const stillOpen=()=>dialog.open && mirror===field && selection;
+ const left=Math.round(crop.left), top=Math.round(crop.top);
+ canvas.width=Math.max(1,Math.round(crop.right)-left);
+ canvas.height=Math.max(1,Math.round(crop.bottom)-top);
+ saving=useCrop.disabled=true;cropStatus.textContent='Saving the image…';
+ try{
+  canvas.getContext('2d').drawImage(image,left,top,canvas.width,canvas.height,0,0,canvas.width,canvas.height);
+  const png=await new Promise(resolve=>canvas.toBlob(resolve,'image/png'));
+  if(!stillOpen()) return;
+  if(!png) throw new Error('Could not make the crop.');
+  const box=currentFeedback();
+  if(!box) throw new Error('The feedback box is unavailable.');
+  const file=new File([png],'Crop.png',{type:png.type});
+  const attached=await document.pastedImageAttachments.attach(box,[file],{
+   append:true, failureText:()=> 'The crop did not upload.', discardLabel:'Discard crop'
+  });
+  if(!stillOpen()) return;
+  const target=currentFeedback();
+  if(!target) throw new Error('The feedback box is unavailable.');
+  if(!attached){close();return;}
+  field.value=target.value;document.pastedImageAttachments.preview(field);
+  leaveCrop();layout();cropper.focus({preventScroll:true});
+  if(feedbackPane.hidden) cropStatus.textContent='Crop attached.';
+ }catch(error){
+  if(stillOpen()) cropStatus.textContent=error.message;
+ }finally{
+  saving=useCrop.disabled=false;
+ }
 }
 function neighbor(step){
- const current=live(shown), group=current?.closest('[data-image-zoom-group]');
+ const current=currentLink(), group=current?.closest('[data-image-zoom-group]');
  const links=group ? [...group.querySelectorAll('a[data-image-zoom]')].filter(item=>item.querySelector('img')) : [];
  return {grouped:links.length>1, next:links[links.indexOf(current)+step]};
 }
@@ -1283,8 +1510,10 @@ function syncSteps(){
 }
 function show(link){
  const thumbnail=link.querySelector('img');
+ leaveCrop();closeFeedback();feedback=null;shownLink=link;
  shown=link.getAttribute('href');at=0;image.style.width=image.style.maxWidth='';
  image.alt=thumbnail.alt;image.src=link.href;newTab.href=link.href;
+ cropper.hidden=!feedbackFor(link);
  badge.textContent=link.dataset.imageZoomLabel || '';badge.hidden=!badge.textContent;
  dialog.setAttribute('aria-label',thumbnail.alt || 'Image');
  syncSteps();layout();frame.scrollTo(0,0);
@@ -1296,6 +1525,7 @@ function move(step){
 }
 function close(){
  if(!dialog.open) return;
+ leaveCrop();closeFeedback();feedback=shownLink=null;
  dialog.close();image.removeAttribute('src');
  syncZoomOpen();
  live(opener)?.focus({preventScroll:true});
@@ -1307,12 +1537,21 @@ addEventListener('resize',()=>{
  if(!dialog.open || !link) return;
  measure(link);layout();
 });
-dialog.addEventListener('cancel',event=>{event.preventDefault();close();});
+dialog.addEventListener('cancel',event=>{event.preventDefault();if(selection) discardCrop();else close();});
 dialog.addEventListener('keydown',event=>{
- if(event.key==='Escape'){event.preventDefault();close();return;}
+ if(event.key==='Escape'){event.preventDefault();if(selection) discardCrop();else close();return;}
+ if(event.target===mirror) return;
  if(event.altKey || event.ctrlKey || event.metaKey) return;
  const change={'+':1,'=':1,'-':-1,'_':-1}[event.key];
  if(change){event.preventDefault();zoomTo(at+change);return;}
+ if(selection){
+  const offset={ArrowLeft:[-1,0],ArrowRight:[1,0],ArrowUp:[0,-1],ArrowDown:[0,1]}[event.key];
+  if(event.target===cropBox && offset && !saving){
+   const step=event.shiftKey ? 10 : 1;
+   event.preventDefault();adjustCrop(selection,'',offset[0]*step,offset[1]*step);
+  }
+  return;
+ }
  const step={ArrowLeft:-1,ArrowRight:1}[event.key];
  if(!step || event.shiftKey) return;
  if(move(step)) event.preventDefault();
@@ -1322,33 +1561,36 @@ const keepKeys=control=>{if(control.disabled) dialog.focus({preventScroll:true})
 for(const {step,button} of steps) button.addEventListener('click',()=>{move(step);keepKeys(button);});
 smaller.addEventListener('click',()=>{zoomTo(at-1);keepKeys(smaller);});
 larger.addEventListener('click',()=>{zoomTo(at+1);keepKeys(larger);});
+cropper.addEventListener('click',()=>{if(selection) discardCrop();else enterCrop();});
+cancelCrop.addEventListener('click',discardCrop);
+useCrop.addEventListener('click',attachCrop);
 closer.addEventListener('click',close);
 // A mouse press that moves 4px or more is a drag, never a click. It moves an image larger than the panel.
-let drag=null, dragged=false;
+let panDrag=null, dragged=false;
 image.addEventListener('pointerdown',event=>{
- if(drag) return;
+ if(panDrag || selection) return;
  dragged=false;
  if(event.pointerType!=='mouse' || event.button!==0) return;
- drag={id:event.pointerId,x:event.clientX,y:event.clientY,left:frame.scrollLeft,top:frame.scrollTop};
+ panDrag={id:event.pointerId,x:event.clientX,y:event.clientY,left:frame.scrollLeft,top:frame.scrollTop};
  image.setPointerCapture(event.pointerId);
 });
 image.addEventListener('pointermove',event=>{
- if(drag?.id!==event.pointerId) return;
- const across=event.clientX-drag.x, down=event.clientY-drag.y;
+ if(panDrag?.id!==event.pointerId || selection) return;
+ const across=event.clientX-panDrag.x, down=event.clientY-panDrag.y;
  if(!dragged && Math.hypot(across,down)<4) return;
  dragged=true;
  if(!dialog.hasAttribute('data-image-zoom-moves')) return;
  dialog.toggleAttribute('data-image-zoom-moving',true);
- frame.scrollLeft=drag.left-across;frame.scrollTop=drag.top-down;
+ frame.scrollLeft=panDrag.left-across;frame.scrollTop=panDrag.top-down;
 });
-const stopDrag=event=>{
- if(drag?.id!==event.pointerId) return;
- drag=null;dialog.removeAttribute('data-image-zoom-moving');
+const stopPanDrag=event=>{
+ if(panDrag?.id!==event.pointerId) return;
+ panDrag=null;dialog.removeAttribute('data-image-zoom-moving');
 };
-for(const name of ['pointerup','pointercancel','lostpointercapture']) image.addEventListener(name,stopDrag);
+for(const name of ['pointerup','pointercancel','lostpointercapture']) image.addEventListener(name,stopPanDrag);
 image.addEventListener('click',event=>{
  if(dragged){dragged=false;return;}
- zoomTo(at===LEVELS.length-1 ? 0 : at+1,event.clientX,event.clientY);
+ if(!selection) zoomTo(at===LEVELS.length-1 ? 0 : at+1,event.clientX,event.clientY);
 });
 document.addEventListener('click',event=>{
  if(dialog.open && event.target===dialog){close();return;}
@@ -1356,6 +1598,12 @@ document.addEventListener('click',event=>{
  const link=event.target instanceof Element ? event.target.closest('a[data-image-zoom]') : null;
  const thumbnail=link?.querySelector('img');
  if(!thumbnail) return;
+ if(feedbackPane.contains(link)){
+  event.preventDefault();
+  const original=[...(currentFeedback()?.nextElementSibling?.querySelectorAll('a[data-image-zoom]') || [])]
+   .find(item=>item.href===link.href);
+  close();original?.click();return;
+ }
  event.preventDefault();position=[window.scrollX,window.scrollY];
  opener=link.getAttribute('href');measure(link);
  dialog.showModal();syncZoomOpen();show(link);

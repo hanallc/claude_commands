@@ -1,6 +1,7 @@
 """Test image registration, the Mockups page, deletes and feedback in private folders."""
 from __future__ import annotations
 
+import base64
 import html
 import json
 import os
@@ -26,7 +27,10 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 
 from scripts.console_text import check as console_text
 from scripts.console_text.test_support import accepting_console_text
-from scripts.review_links.browser_test_support import Chrome, assert_status_states, firefox_probe_results, firefox_until_complete, newer_script_reload_results
+from scripts.review_links.browser_test_support import (
+    Chrome, MarionetteFirefox, assert_status_states, firefox_probe_results, firefox_until_complete,
+    newer_script_reload_results, shared_firefox,
+)
 from scripts.review_links.test_staff_names import without_role_colors
 from scripts.lib import atomic_file, conf, file_lock, process_start
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -37,7 +41,7 @@ from scripts.production import delivery_state, goal, staff, the_list, unrouted_a
 from scripts.review_links.test_page_question import FakeQuestionTransport, question_outcome
 from scripts.production.staff_test_support import fixture_member
 from scripts.review_links import change_page, console, image_store, images, list_page, page_frame, serve
-from scripts.review_links import question_record, review_items, send_hold
+from scripts.review_links import question_record, review_items, review_submissions, send_hold
 from scripts.review_links.server_test_support import started_review_server
 
 SEND_MESSAGE = change_page.send_message
@@ -3507,6 +3511,194 @@ class ImagesServerTests(ImagesFixture):
         self.addCleanup(thread.join, TEST_HANG_GUARD_SECS)
         self.addCleanup(server.shutdown)
 
+    def crop_fixture(self) -> str:
+        _ = subprocess.run(
+            ["magick", "-size", "1000x600", "gradient:#bed7f2-#315c32", str(self.shot)],
+            check=True, timeout=5)
+        _ = self.register("Crop this image")
+        return f"http://127.0.0.1:{self.port}{images.PAGE_PATH}"
+
+    def open_crop(self, browser: MarionetteFirefox) -> None:
+        result = browser.command("WebDriver:ExecuteAsyncScript", {"args": [], "script": """
+const done=arguments[0], link=document.querySelector('[data-images] a[data-image-zoom]');
+const dialog=document.querySelector('[data-image-zoom-dialog]'), photo=dialog.querySelector('img');
+const tool=name=>dialog.querySelector('[data-image-zoom-tool='+name+']');
+link.click();
+photo.decode().then(()=>{
+ tool('crop').click();
+ const box=dialog.querySelector('[data-image-zoom-crop-box]');
+ done([dialog.open,tool('crop').getAttribute('aria-label'),tool('crop').title,
+       box.querySelectorAll('[data-crop-edge]').length,document.activeElement===box]);
+},error=>done(String(error)));
+"""})
+        self.assertEqual(result, {"value": [True, "Crop", "Crop", 8, True]})
+
+    def crop_rect(self, browser: MarionetteFirefox, selector: str = "[data-image-zoom-crop-box]"
+                  ) -> tuple[float, float, float, float]:
+        values = cast(list[float], browser.script("""
+const {left,top,right,bottom}=document.querySelector(arguments[0]).getBoundingClientRect();
+return [left,top,right,bottom];
+""", [selector]))
+        left, top, right, bottom = values
+        return left, top, right, bottom
+
+    def drag_crop(self, browser: MarionetteFirefox, x: float, y: float, dx: int, dy: int) -> None:
+        _ = browser.command("WebDriver:PerformActions", {"actions": [{
+            "type": "pointer", "id": "crop-pointer", "parameters": {"pointerType": "mouse"},
+            "actions": [
+                {"type": "pointerMove", "origin": "viewport", "x": round(x), "y": round(y), "duration": 0},
+                {"type": "pointerDown", "button": 0},
+                {"type": "pointerMove", "origin": "viewport", "x": round(x) + dx, "y": round(y) + dy, "duration": 90},
+                {"type": "pointerUp", "button": 0},
+            ],
+        }]})
+
+    def use_crop(self, browser: MarionetteFirefox) -> object:
+        return browser.command("WebDriver:ExecuteAsyncScript", {"args": [], "script": r"""
+const done=arguments[0], field=document.querySelector('[data-images] textarea[name=feedback]');
+const dialog=document.querySelector('[data-image-zoom-dialog]');
+const use=dialog.querySelector('[data-image-zoom-tool=use-crop]');
+const observer=new MutationObserver(()=>{
+ if(!use.disabled && use.closest('[data-image-zoom-crop-actions]').hidden) {
+  observer.disconnect();
+  const previews=field.nextElementSibling.querySelectorAll('.paste-image-preview');
+  const preview=previews[0], photo=new Image();
+  photo.src=preview.querySelector('img').src;
+  photo.decode().then(()=>done([previews.length,photo.naturalWidth,photo.naturalHeight,
+   field.value.split('\n').filter(line=>line.startsWith('Image: ')).length,
+   preview.querySelector('button').getAttribute('aria-label'),dialog.open]),error=>done(String(error)));
+ } else if(!use.disabled) {
+  observer.disconnect();done(dialog.querySelector('[data-image-zoom-crop-status]').textContent);
+ }
+});
+observer.observe(use,{attributes:true,attributeFilter:['disabled']});
+use.click();
+"""})
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for image cropping")
+    def test_magnifier_crops_with_a_side_corner_and_move_then_attaches_one_png(self) -> None:
+        url = self.crop_fixture()
+        browser = shared_firefox()
+        with browser.single_origin_page(url, 1440, 1000):
+            browser.wait_for_load(url)
+            self.open_crop(browser)
+            photo = "[data-image-zoom-frame] img"
+            self.assertEqual(browser.script("""
+document.querySelector(arguments[0]).click();
+return document.querySelector('[data-image-zoom-level]').textContent;
+""", [photo]), "Fit")
+            left, top, right, bottom = self.crop_rect(browser)
+            self.assertEqual((left, top, right, bottom), self.crop_rect(browser, photo))
+            scale_x, scale_y = (right - left) / 1000, (bottom - top) / 600
+
+            self.drag_crop(browser, right - 3, top + 100, -150, 24)
+            self.assertEqual(self.crop_rect(browser), (left, top, right - 150, bottom))
+
+            self.drag_crop(browser, left + 3, top + 3, 120, 96)
+            self.assertEqual(self.crop_rect(browser), (left + 120, top + 96, right - 150, bottom))
+
+            self.drag_crop(browser, left + 250, top + 200, 50, -28)
+            moved = (left + 170, top + 68, right - 100, bottom - 28)
+            self.assertEqual(self.crop_rect(browser), moved)
+            _ = browser.command("WebDriver:PerformActions", {"actions": [{
+                "type": "key", "id": "crop-keys",
+                "actions": [{"type": "keyDown", "value": "\ue013"}, {"type": "keyUp", "value": "\ue013"}],
+            }]})
+            key_box = self.crop_rect(browser)
+            self.assertAlmostEqual(key_box[1], moved[1] - scale_y, delta=0.05)
+            self.assertAlmostEqual(key_box[3], moved[3] - scale_y, delta=0.05)
+
+            _ = browser.script("document.querySelector('[data-image-zoom-tool=larger]').click();", [])
+            zoomed = self.crop_rect(browser)
+            self.assertAlmostEqual(zoomed[2] - zoomed[0], (moved[2] - moved[0]) * 1.5, delta=0.05)
+            width = round((moved[2] - left) / scale_x) - round((moved[0] - left) / scale_x)
+            height = round((moved[3] - top) / scale_y - 1) - round((moved[1] - top) / scale_y - 1)
+            self.assertEqual(self.use_crop(browser), {"value": [1, width, height, 1, "Delete image", True]})
+            self.assertEqual(len(list((self.temporary / "review-attachments" / "pasted").glob("*.png"))), 1)
+            self.assertEqual(browser.script("""
+document.querySelector('[data-image-zoom-feedback-pane] .paste-image-remove').click();
+return [document.querySelector('[data-images] textarea').value.trim(),
+        document.querySelectorAll('[data-paste-image-name]').length];
+""", []), ["", 0])
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for image cropping")
+    def test_magnifier_crop_uses_the_feedback_retry_and_appends_after_the_words(self) -> None:
+        url = self.crop_fixture()
+        browser = shared_firefox()
+        with browser.single_origin_page(url, 1440, 1000):
+            browser.wait_for_load(url)
+            _ = browser.script("""
+const field=document.querySelector('[data-images] textarea[name=feedback]');
+field.value='Keep this feedback.';
+field.setSelectionRange(0,field.value.length);
+field.dispatchEvent(new Event('input',{bubbles:true}));
+""", [])
+            self.open_crop(browser)
+            with patch.object(review_submissions, "save_pasted_image", side_effect=OSError("Fixture write failed.")):
+                self.assertEqual(browser.command("WebDriver:ExecuteAsyncScript", {"args": [], "script": """
+const done=arguments[0], field=document.querySelector('[data-images] textarea[name=feedback]');
+const use=document.querySelector('[data-image-zoom-tool=use-crop]');
+const observer=new MutationObserver(()=>{
+ if(use.disabled) return;
+ observer.disconnect();
+ const failure=field.parentElement.querySelector('.paste-image-error');
+ done([document.querySelector('[data-image-zoom-dialog]').open,field.value,
+       failure?.querySelector('span').textContent,
+       [...(failure?.querySelectorAll('button') || [])].map(button=>button.textContent),
+       document.hasUnresolvedImagePaste(field)]);
+});
+observer.observe(use,{attributes:true,attributeFilter:['disabled']});
+use.click();
+"""}), {"value": [False, "Keep this feedback.", "The crop did not upload.", ["Retry", "Discard crop"], True]})
+                self.assertEqual(browser.command("WebDriver:ExecuteAsyncScript", {"args": [], "script": """
+const done=arguments[0];
+document.addEventListener('paste-image-idle',()=>{
+ const failure=document.querySelector('[data-images] .paste-image-error');
+ done([failure.querySelector('span').textContent,
+       [...failure.querySelectorAll('button')].map(button=>button.textContent)]);
+},{once:true});
+document.querySelector('[data-images] .paste-image-error button').click();
+"""}), {"value": ["The crop did not upload.", ["Retry", "Discard crop"]]})
+            self.assertEqual(browser.command("WebDriver:ExecuteAsyncScript", {"args": [], "script": r"""
+const done=arguments[0], field=document.querySelector('[data-images] textarea[name=feedback]');
+field.setSelectionRange(0,field.value.length);
+document.addEventListener('paste-image-idle',()=>{
+ const lines=field.value.trimEnd().split('\n');
+ done([lines[0],lines[1]?.startsWith('Image: '),lines.length,
+       field.nextElementSibling.querySelectorAll('.paste-image-preview').length,
+       document.hasUnresolvedImagePaste(field)]);
+},{once:true});
+field.parentElement.querySelector('.paste-image-error button').click();
+"""}), {"value": ["Keep this feedback.", True, 2, 1, False]})
+            self.assertEqual(len(list((self.temporary / "review-attachments" / "pasted").glob("*.png"))), 1)
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for image cropping")
+    def test_magnifier_cancel_crop_leaves_feedback_unchanged(self) -> None:
+        url = self.crop_fixture()
+        browser = shared_firefox()
+        with browser.single_origin_page(url, 1440, 1000):
+            browser.wait_for_load(url)
+            _ = browser.script("document.querySelector('[data-images] textarea').value='Keep this feedback.';", [])
+            self.open_crop(browser)
+            self.assertEqual(browser.script("""
+const dialog=document.querySelector('[data-image-zoom-dialog]');
+const tool=name=>dialog.querySelector('[data-image-zoom-tool='+name+']');
+const cancel=tool('cancel-crop');
+cancel.click();
+const field=document.querySelector('[data-images] textarea');
+const afterCancel=[dialog.open,cancel.title,tool('crop').getAttribute('aria-pressed'),field.value,
+ document.querySelectorAll('[data-paste-image-name]').length];
+tool('crop').click();
+document.activeElement.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));
+const afterEscape=[dialog.open,tool('crop').getAttribute('aria-pressed'),field.value];
+tool('close').click();
+field.removeAttribute('data-paste-image');
+document.querySelector('[data-images] a[data-image-zoom]').click();
+return [...afterCancel,...afterEscape,dialog.open,tool('crop').hidden];
+""", []), [True, "Cancel crop", "false", "Keep this feedback.", 0,
+           True, "false", "Keep this feedback.", True, True])
+            self.assertFalse((self.temporary / "review-attachments" / "pasted").exists())
+
     def http(self, method: str, path: str, body: str = "", *,
              held: bool = False, request_id: str = '') -> tuple[int, str, bytes]:
         connection = HTTPConnection("127.0.0.1", self.port, timeout=TEST_HANG_GUARD_SECS)
@@ -3757,6 +3949,93 @@ class ImagesServerTests(ImagesFixture):
                 check_delete(target)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_approval_in_another_tab_cancels_uploads_and_preserves_saved_feedback(self) -> None:
+        identity = self.register()["id"]
+        url = f"http://127.0.0.1:{self.port}{images.PAGE_PATH}"
+        browser = Chrome(self.temporary)
+        self.addCleanup(browser.close)
+        browser.navigate(url)
+        token = images.request_token(images.console_token(self.root), identity)
+
+        def evaluate(expression: str) -> object:
+            result = browser.command("Runtime.evaluate", {"expression": expression, "awaitPromise": True,
+                                     "returnByValue": True}, browser.session)
+            self.assertNotIn("exceptionDetails", result, result)
+            return cast(dict[str, object], result["result"]).get("value")
+
+        edit = r"""(async()=>{
+ const png=PNG;
+ const response=await fetch('/console/pasted-image',{
+  method:'POST',headers:{'Content-Type':'application/json'},
+  body:JSON.stringify({media_type:'image/png',base64_data:png})
+ });
+ const {path}=await response.json();
+ if(!response.ok) throw new Error('The fixture image did not save.');
+ const field=document.querySelector('[data-image-form] textarea');
+ field.value='Keep these unsent words.\nImage: '+path;
+ field.dispatchEvent(new Event('input',{bubbles:true}));
+ const request=window.fetch, pending=Promise.withResolvers(), release=Promise.withResolvers();
+ let fail=true;
+ window.fetch=async (url,options)=>{
+  if(url!=='/console/pasted-image' || options?.method!=='POST') return request(url,options);
+  if(fail){
+   fail=false;
+   return new Response(JSON.stringify({error:'The fixture upload failed.'}),{status:503});
+  }
+  const saved=await request(url,options), reply=await saved.json();
+  pending.resolve(options.signal);
+  await release.promise;
+  return {ok:saved.ok,json:async()=>reply};
+ };
+ const bytes=Uint8Array.from(atob(png),character=>character.charCodeAt(0));
+ const paste=name=>{
+  const clipboardData=new DataTransfer();
+  clipboardData.items.add(new File([bytes],name,{type:'image/png'}));
+  field.dispatchEvent(new ClipboardEvent('paste',{clipboardData,bubbles:true,cancelable:true}));
+ };
+ const idle=new Promise(resolve=>document.addEventListener('paste-image-idle',resolve,{once:true}));
+ paste('failed.png');
+ await idle;
+ if(!document.querySelector('.paste-image-error')) throw new Error('The fixture needs a failed upload.');
+ paste('pending.png');
+ const signal=await pending.promise;
+ window.finishFixtureUpload=async ()=>{
+  release.resolve();
+  await new Promise(requestAnimationFrame);
+  window.fetch=request;
+  return signal.aborted;
+ };
+ return field.value;
+})()""".replace("PNG", json.dumps(base64.b64encode(PNG).decode()))
+        draft = evaluate(edit)
+        body = urlencode({"image": identity, "token": token, "action": "approved", "feedback": "Looks good."})
+        self.assertEqual(self.http("POST", images.PAGE_PATH, body)[0], 200)
+        refresh = r"""new Promise(resolve=>{
+ const list=document.querySelector('[data-images]');
+ const observer=new MutationObserver(()=>{
+  if(!list.isConnected){observer.disconnect();resolve();}
+ });
+ observer.observe(list.parentNode,{childList:true});
+ document.dispatchEvent(new Event('visibilitychange'));
+})"""
+        _ = evaluate(refresh)
+        inspect = r"""(async()=>{
+ const root=document.querySelector('[data-images]'),field=root.querySelector('textarea');
+ await root.querySelector('.paste-image-preview img').decode();
+ return {words:field.value,readonly:field.readOnly,pictures:root.querySelectorAll('[data-image],form').length,
+         uploadErrors:root.querySelectorAll('.paste-image-error').length,
+         buttons:[...root.querySelectorAll('button')].map(button=>button.textContent),
+         holdsReload:document.hasUnresolvedImagePaste() || pageHoldsInput()};
+})()"""
+        expected = {"words": draft, "readonly": True, "pictures": 0, "uploadErrors": 0, "buttons": ["Delete"],
+                    "holdsReload": False}
+        self.assertEqual(evaluate(inspect), expected)
+        self.assertIs(evaluate("window.finishFixtureUpload()"), True)
+        self.assertEqual(evaluate(inspect), expected)
+        browser.navigate(url)
+        self.assertEqual(evaluate(inspect), expected)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_approved_images_stay_hidden_through_stale_refreshes_and_reload(self) -> None:
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=60\n")
         first, second = (self.register(title)["id"] for title in ("First picture", "Second picture"))
@@ -3783,7 +4062,7 @@ function whenImage(test) {
   check();
  });
 }
-async function approveImage(id) {
+async function submitImage(id, action) {
  const card = imageCard(id);
  const originalFetch = window.fetch;
  const held = Promise.withResolvers();
@@ -3792,7 +4071,7 @@ async function approveImage(id) {
   if (response.headers.get('X-Send-Hold') === 'held') held.resolve(await response.clone().json());
   return response;
  };
- card.querySelector('[value=approved]').click();
+ card.querySelector(`button[value="${action}"]`).click();
  const {hold} = await held.promise;
  window.fetch = originalFetch;
  await whenImage(() => !card.getClientRects().length);
@@ -3812,16 +4091,91 @@ function refreshImages() {
   document.dispatchEvent(new Event('visibilitychange'));
  });
 }
+async function pasteImage(id, png, scenario) {
+ const refresh = scenario === 'refresh', fail = scenario === 'upload failure';
+ const originalFetch = window.fetch;
+ const started = Promise.withResolvers(), release = Promise.withResolvers();
+ const earlyPosts = [];
+ let failedPosts = fail ? 2 : 0;
+ window.fetch = async (path, options) => {
+  if (path === location.pathname && options?.method === 'POST') {
+   earlyPosts.push(new URLSearchParams(options.body).get('action'));
+   return new Response('{}', {status:400});
+  }
+  if (path !== '/console/pasted-image' || options?.method !== 'POST') return originalFetch(path, options);
+  if (failedPosts > 0) {
+   failedPosts--;
+   return new Response(JSON.stringify({error:'The fixture upload failed.'}), {status:503});
+  }
+  const response = await originalFetch(path, options);
+  started.resolve();
+  await release.promise;
+  return response;
+ };
+ const pasteIdle = () => new Promise(resolve => document.addEventListener('paste-image-idle', resolve, {once:true}));
+ const trySends = () => {
+  const current = imageCard(id);
+  current.querySelector('button[value="feedback"]').click();
+  current.querySelector('button[value="question"]').click();
+ };
+ const card = imageCard(id), field = card.querySelector('textarea');
+ const clipboardData = new DataTransfer();
+ const bytes = Uint8Array.from(atob(png), character => character.charCodeAt(0));
+ clipboardData.items.add(new File([bytes], 'feedback.png', {type:'image/png'}));
+ if (fail) clipboardData.items.add(new File([bytes], 'second.png', {type:'image/png'}));
+ let uploaded = pasteIdle();
+ if (!refresh) field.value = 'Check the picture.';
+ field.dispatchEvent(new ClipboardEvent('paste', {clipboardData, bubbles:true, cancelable:true}));
+ try {
+  if (fail) {
+   await uploaded;
+   await refreshImages();
+   const errors = imageCard(id).querySelectorAll('.paste-image-error');
+   const buttons = row => [...row.querySelectorAll('button')];
+   if (field.isConnected || errors.length !== 2 ||
+       [...errors].some(row => !row.textContent.includes('The fixture upload failed.'))) {
+    throw new Error('The replacement card lost a failed image.');
+   }
+   trySends();
+   buttons(errors[0]).find(button => button.textContent === 'Delete image').click();
+   const remaining = imageCard(id).querySelectorAll('.paste-image-error');
+   if (remaining.length !== 1 || !remaining[0].textContent.includes('second.png')) {
+    throw new Error('Delete image did not remove just the selected image.');
+   }
+   trySends();
+   uploaded = pasteIdle();
+   buttons(remaining[0]).find(button => button.textContent === 'Retry').click();
+  }
+  await started.promise;
+  if (refresh) {
+   await refreshImages();
+   if (field.isConnected || !imageCard(id).querySelector('.paste-image-status')?.textContent) {
+    throw new Error('The replacement card did not show the active upload.');
+   }
+  } else {
+   trySends();
+  }
+ } finally {
+  release.resolve();
+  await uploaded;
+  window.fetch = originalFetch;
+ }
+ if (refresh) await refreshImages();
+ const current = imageCard(id);
+ if (current.querySelector('.paste-image-error')) throw new Error('The successful retry left an upload error.');
+ await current.querySelector('.paste-image-preview img').decode();
+ return {words:current.querySelector('textarea').value.trim(), earlyPosts};
+}
 """}, browser.session)
         browser.navigate(url)
-        first_hold = run(f"approveImage({json.dumps(first)})")
+        first_hold = run(f"submitImage({json.dumps(first)}, 'approved')")
         self.assertIsInstance(first_hold, str)
         self.assertEqual(run("refreshImages()"), [second])
         snapshot = self.http("GET", images.PAGE_PATH)[2]
         self.assertNotIn(f'data-image="{first}"'.encode(), snapshot)
         self.assertIn(f'data-image="{second}"'.encode(), snapshot)
 
-        second_hold = run(f"approveImage({json.dumps(second)})")
+        second_hold = run(f"submitImage({json.dumps(second)}, 'approved')")
         self.assertIsInstance(second_hold, str)
         self.assertEqual(run("refreshImages()"), [])
         sending, finish = threading.Event(), threading.Event()
@@ -3855,6 +4209,28 @@ function refreshImages() {
         with patch.object(images, "render", return_value=stale):
             self.assertEqual(run("refreshImages()"), [])
         self.assertEqual(len(self.sent), 2)
+
+        png = json.dumps(base64.b64encode(PNG).decode())
+        for scenario in ("refresh", "feedback and question", "upload failure"):
+            with self.subTest(image_paste=scenario):
+                identity = json.dumps(self.register("Picture for feedback")["id"])
+                browser.navigate(url)
+                result = cast(dict[str, object], run(f"pasteImage({identity}, {png}, {json.dumps(scenario)})"))
+                self.assertEqual(result["earlyPosts"], [])
+                words = cast(str, result["words"])
+                line = words.splitlines()[-1]
+                self.assertTrue(line.startswith("Image: "))
+                self.assertEqual(Path(line.removeprefix("Image: ")).read_bytes(), PNG)
+                self.assertEqual(words, line if scenario == "refresh" else "Check the picture.\n" + line)
+                hold = run(f"submitImage({identity}, 'feedback')")
+                self.assertIsInstance(hold, str)
+                self.assertEqual(self.http("POST", f"{send_hold.HOLD_PATH}/{hold}/send")[0], 200)
+                self.assertEqual(self.http("GET", f"{send_hold.HOLD_PATH}/{hold}")[0], 200)
+                recipient, sender, message = self.sent[-1]
+                self.assertEqual((recipient, sender), self.sent[0][:2])
+                prefix = "Feedback:" if scenario == "refresh" else "Feedback: Check the picture."
+                self.assertEqual(message.splitlines()[1:3], [prefix, line])
+        self.assertEqual(len(self.sent), 5)
 
     def check_image_hold_reload(self, *, retry: bool, expire: bool = False, removed: bool = False) -> None:
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=60\n")
