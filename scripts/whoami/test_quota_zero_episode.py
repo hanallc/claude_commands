@@ -315,11 +315,8 @@ class CodexZeroEpisodeTests(support.CodexZeroEpisodeFixture):
     now: datetime
 
     def test_queued_claude_account_routes_workers_and_overrides_only_worker_launches(self) -> None:
-        _ = (self.root / ".claude.json").write_text("{}")
-        _ = (self.root / "claude4.md").write_text("---\nlogin: workers@example.invalid\n---\n")
-        self.assertEqual(accounts.setup("claude4"), [])
+        support.save_claude_move_target("claude4", 80, self.now)
         directory = accounts.account_dir("claude4")
-        _ = (directory / ".claude.json").write_text(json.dumps({"oauthAccount": {"emailAddress": "workers@example.invalid"}}))
         _ = next_moves.add_next_move("workers", 1, "claude4")
         _ = self.alert(left=1)
         self.swap.assert_not_called()
@@ -350,14 +347,11 @@ class CodexZeroEpisodeTests(support.CodexZeroEpisodeFixture):
         self.assertIsInstance(role_map.read_role_map().workers_claude, role_map.DefaultWorkersClaudeAccount)
 
     def test_failed_named_claude_switch_keeps_the_previous_workers_route(self) -> None:
-        _ = (self.root / ".claude.json").write_text("{}")
-        _ = (self.root / "claude4.md").write_text("---\nlogin: workers@example.invalid\n---\n")
-        self.assertEqual(accounts.setup("claude4"), [])
-        _ = (accounts.account_dir("claude4") / ".claude.json").write_text(json.dumps({
-            "oauthAccount": {"emailAddress": "workers@example.invalid"}}))
+        support.save_claude_move_target("claude4", 80, self.now)
         _ = next_moves.add_next_move("workers", 1, "claude4")
-        with mock.patch.object(quota_alert, "edit_registry", return_value="fixture switch failed"):
+        with mock.patch.object(quota_alert, "edit_registry", return_value="fixture switch failed") as edit:
             _ = self.alert(left=1)
+        edit.assert_called_once_with("agents_set_all_assignments", "claude")
         self.assertEqual(quota_alert.registry_assignments()["direct"], "codex")
         self.assertIsInstance(role_map.read_role_map().workers_claude, role_map.DefaultWorkersClaudeAccount)
         self.assertEqual(len(next_moves.read_next_moves()), 1)
@@ -436,12 +430,8 @@ class CodexZeroEpisodeTests(support.CodexZeroEpisodeFixture):
                                  role_map.NamedWorkersClaudeAccount("claude4", until))
 
     def test_lost_quota_state_does_not_keep_the_named_workers_account_past_its_reset(self) -> None:
-        _ = (self.root / ".claude.json").write_text("{}")
         for label in ("claude2", "claude4"):
-            _ = (self.root / f"{label}.md").write_text(f"---\nlogin: {label}@example.invalid\n---\n")
-            self.assertEqual(accounts.setup(label), [])
-            _ = (accounts.account_dir(label) / ".claude.json").write_text(json.dumps({
-                "oauthAccount": {"emailAddress": f"{label}@example.invalid"}}))
+            support.save_claude_move_target(label, 80, self.now)
         _ = next_moves.add_next_move("workers", 1, "claude4")
         _ = self.alert(left=1)
         caller = {"CLAUDE_CONFIG_DIR": str(accounts.account_dir("claude2"))}

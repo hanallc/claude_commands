@@ -1219,9 +1219,9 @@ def local_time(stamp: str) -> str:
     return datetime.fromisoformat(stamp).astimezone(user_zone()).strftime("%Y-%m-%d %H:%M")
 
 
-def registry_assignments() -> dict[str, str]:
+def registry_assignments(*, text: str | None = None) -> dict[str, str]:
     """Read the family for each assignment and canonical role profile."""
-    rows = registry_rows.configuration_rows(models_registry.registry_text())
+    rows = registry_rows.configuration_rows(models_registry.registry_text() if text is None else text)
     assignments = {row.key: row.value for row in rows if row.section == "assignments" and row.key}
     for row in rows:
         if row.section == "roles" and row.key.endswith(".model"):
@@ -1229,9 +1229,10 @@ def registry_assignments() -> dict[str, str]:
     return assignments
 
 
-def codex_work(assignments: dict[str, str], *, switchable_only: bool = False) -> list[str]:
+def codex_work(assignments: dict[str, str], *, switchable_only: bool = False, text: str | None = None) -> list[str]:
     """Find Codex work that can use Claude."""
-    text = models_registry.registry_text()
+    if text is None:
+        text = models_registry.registry_text()
     sections = models_registry.parse_registry(text)
     profiles = {row.key.removesuffix(".model") for row in registry_rows.configuration_rows(text)
                 if row.section == "roles" and row.key.endswith(".model")}
@@ -1622,6 +1623,26 @@ class ClaudeMoveCoverage:
         return ", ".join(descriptions.get(role, role) for role in push_roles(self.uncovered).split(", "))
 
 
+def claude_move_model_families(group: accounts.ClaudeGroup) -> frozenset[refusals.ModelFamily | refusals.UnknownFamily]:
+    """Use the restart model for each producer in the move."""
+    from scripts.accounts import accounts
+
+    if group != "producers":
+        return accounts.group_model_families(group)
+    try:
+        members = accounts.live_group_members()[group]
+        if not members:
+            return frozenset()
+        configuration = models_registry.launch_snapshot()
+        known = refusals.registry_families(models_registry.parse_registry(configuration.text))
+        settings = (models_registry.producer_launch_settings(name=name, configuration=configuration)
+                    for name in dict.fromkeys(member.name for member in members))
+        return frozenset(refusals.model_family(profile.model, known) for profile in settings if profile.kind == "claude")
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        print(f"quota-alert: cannot resolve producer move models: {error}", file=sys.stderr)
+        return frozenset({refusals.UNKNOWN_FAMILY})
+
+
 def _claude_move_coverage(account: str, roles: tuple[str, ...], now: datetime) -> ClaudeMoveCoverage:
     from scripts.accounts import accounts
 
@@ -1645,7 +1666,7 @@ def _claude_move_coverage(account: str, roles: tuple[str, ...], now: datetime) -
             continue
         head = heads.get(group)
         if head is not None and head.to != account:
-            families = accounts.group_model_families(group)
+            families = claude_move_model_families(group)
             if families and refusals.UNKNOWN_FAMILY not in families:
                 chosen = check_claude_move_targets(head.to, head.fallback_targets, account,
                     head.at_percent, head.measure, families, now, stale_after)
@@ -1874,7 +1895,11 @@ def check_claude_move_targets(label: str, fallbacks: tuple[str, ...], current: s
     """Check targets in queue order. Only the runner supplies a refresh after a reset."""
     from scripts.accounts import accounts
 
-    held_refusals = refusals.load()
+    try:
+        held_refusals = refusals.load()
+    except refusals.RefusalsError as error:
+        print(f"quota-alert: cannot read target refusals: {error}", file=sys.stderr)
+        return tuple((candidate, TargetPreparationRefused(str(error))) for candidate in (label, *fallbacks))
     blocked: list[tuple[str, BlockedHeadReason]] = []
     for candidate in (label, *fallbacks):
         if candidate == current:
@@ -1911,9 +1936,11 @@ def _check_claude_move_target(label: str, minimum: float, measure: next_moves.Qu
     target = refusals.usage_reading_with_age("claude", target_usage, checked_at, stale_after)
     weekly = target.weekly if not isinstance(target, refusals.NoReading) else refusals.NoWindow()
     last_read = weekly.at if isinstance(weekly, refusals.ReadingWindow) else NoTargetReading()
+    five_hour = target.five_hour if not isinstance(target, refusals.NoReading) else refusals.NoWindow()
+    five_hour_reset = five_hour.reset if isinstance(five_hour, refusals.ReadingWindow) else refusals.NoResetKnown()
     fable = (target.weekly_fable if (needs_fable or measures_fable) and not isinstance(target, refusals.NoReading)
              else refusals.NoWindow())
-    passed_resets = [window.reset.at for window in (weekly, fable)
+    passed_resets = [window.reset.at for window in (weekly, five_hour, fable)
                      if isinstance(window, refusals.ReadingWindow)
                      and isinstance(window.reset, refusals.KnownReset) and window.reset.at <= checked_at]
     if passed_resets:
@@ -1923,6 +1950,13 @@ def _check_claude_move_target(label: str, minimum: float, measure: next_moves.Qu
         if isinstance(refreshed, refusals.NoReading):
             return TargetReadingUnavailable(last_read)
         target, checked_at = refreshed.reading, refreshed.checked_at
+        updated = target.five_hour
+        if (isinstance(five_hour_reset, refusals.KnownReset) and five_hour_reset.at <= checked_at
+                and (not isinstance(updated, refusals.ReadingWindow) or updated.at < five_hour_reset.at)):
+            return TargetReadingUnavailable(last_read)
+        if (isinstance(updated, refusals.ReadingWindow) and isinstance(updated.reset, refusals.KnownReset)
+                and updated.reset.at <= checked_at):
+            return TargetReadingUnavailable(last_read)
     elif usage_store.latest_read_outcome(target_usage) in (agent_accounts.UsageReadOutcome.STALE_TOKEN,
                                                           agent_accounts.UsageReadOutcome.NO_LOGIN_TOKEN):
         attempt = accounts.login_renewal_attempts().get(label)
@@ -1982,43 +2016,61 @@ def _check_codex_move_target(label: str, threshold: float, readings: CodexAlertP
         return TargetReadingUnavailable(last_read)
     if isinstance(capacity, agent_accounts.CodexWorkExhausted):
         return TargetPreparationRefused("no 5-hour quota or paid credits")
-    refusal = refusals.load().get(refusals.key("codex", target.login))
+    try:
+        refusal = refusals.load().get(refusals.key("codex", target.login))
+    except refusals.RefusalsError as error:
+        print(f"quota-alert: cannot read target refusals: {error}", file=sys.stderr)
+        return TargetPreparationRefused(str(error))
     if refusal is not None and not refusals.resolved(refusal, stored, now):
         return TargetUnresolvedRefusal()
     return target_readings
 
 
-def _claude_workers_reminder_problem(target: next_moves.ClaudeWorkersTarget | next_moves.DefaultClaudeAccount,
-                                     now: datetime) -> str | None:
+def _check_claude_workers_target(label: str, now: datetime) -> accounts.TargetCanWork | BlockedHeadReason:
     from scripts.accounts import accounts
 
-    if isinstance(target, next_moves.DefaultClaudeAccount):
-        return "the Claude target account depends on the caller"
     try:
-        sections = models_registry.parse_registry(models_registry.registry_text())
-        assignments = codex_work(registry_assignments(), switchable_only=True)
-    except (OSError, ValueError):
-        return f"{target.label}: the workers model is unknown"
-    known = refusals.registry_families(sections)
-    families = frozenset(refusals.model_family(model.partition(":")[0], known)
-                         for assignment in assignments
-                         for model in sections.get(f"{assignment}.claude", {}).values())
-    if (not assignments or any(not sections.get(f"{assignment}.claude") for assignment in assignments)
-            or not families or refusals.UNKNOWN_FAMILY in families):
-        return f"{target.label}: the workers model is unknown"
+        configuration = models_registry.launch_snapshot()
+        sections = models_registry.parse_registry(configuration.text)
+        assignments = registry_assignments(text=configuration.text)
+        switched = codex_work(assignments, switchable_only=True, text=configuration.text)
+        tasks: set[tuple[str, str]] = set()
+        for assignment in switched:
+            section, _, task = assignment.partition(".")
+            if task:
+                tasks.add((section, task))
+            else:
+                tasks.update((section, name) for name in sections.get(f"{section}.codex", {})
+                             if f"{section}.{name}" not in assignments)
+        known = refusals.registry_families(sections)
+        families = frozenset(refusals.model_family(
+            models_registry.launch_settings(section, task, "claude", configuration=configuration).model, known)
+            for section, task in sorted(tasks))
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        print(f"quota-alert: cannot resolve workers move models: {error}", file=sys.stderr)
+        return TargetAccountUnavailable("the workers model is unknown")
+    if not families or refusals.UNKNOWN_FAMILY in families:
+        return TargetAccountUnavailable("the workers model is unknown")
     stale_after = timedelta(minutes=accounts.read_account_settings().whole("usage_stale_minutes"))
-    result = _check_claude_move_target(target.label, 0, next_moves.QuotaMeasure.ALL_MODELS,
-        families, refusals.load(), now, stale_after)
-    return None if isinstance(result, accounts.TargetCanWork) else _reminder_target_problem(target.label, result)
+    checked = check_claude_move_targets(label, (), "", 0, next_moves.QuotaMeasure.ALL_MODELS,
+                                       families, now, stale_after)
+    return accounts.TargetCanWork() if isinstance(checked, str) else checked[0][1]
 
 
 def _workers_reminder_problem(head: next_moves.WorkersMove, current: str,
                               readings: CodexAlertPassReadings | None, now: datetime) -> str | None:
+    from scripts.accounts import accounts
+
     target = next_moves.target_label(head)
     if target == current:
         return _reminder_target_problem(target, TargetIsCurrentAccount())
     if isinstance(head.to, next_moves.WorkersToClaude):
-        return _claude_workers_reminder_problem(head.to.account, now)
+        if isinstance(head.to.account, next_moves.DefaultClaudeAccount):
+            return "the Claude target account depends on the caller"
+        capacity = _check_claude_workers_target(target, now)
+        if isinstance(capacity, TargetAccountUnavailable) and capacity.reason == "the workers model is unknown":
+            return f"{target}: {capacity.reason}"
+        return None if isinstance(capacity, accounts.TargetCanWork) else _reminder_target_problem(target, capacity)
     if readings is None:
         return _reminder_target_problem(target, TargetReadingUnavailable(NoTargetReading()))
     checked = _check_codex_move_target(target, head.at_percent, readings, now)
@@ -2268,10 +2320,9 @@ def _workers_next_move_pass(readings: CodexAlertPassReadings, now: datetime) -> 
                 why = f"auto: {entry.id}"
                 if isinstance(entry.to, next_moves.WorkersToClaude):
                     if isinstance(entry.to.account, next_moves.ClaudeWorkersTarget):
-                        try:
-                            _ = accounts.claude_workers_account(entry.to.account.label)
-                        except (accounts.AccountsError, OSError) as error:
-                            _workers_head_blocked(entry, TargetAccountUnavailable(str(error)), now)
+                        capacity = _check_claude_workers_target(entry.to.account.label, now)
+                        if not isinstance(capacity, accounts.TargetCanWork):
+                            _workers_head_blocked(entry, capacity, now)
                             continue
                     reset = report.weekly_reset
                     if reset is None or reset.tzinfo is None or reset <= now:

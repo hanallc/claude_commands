@@ -84,6 +84,9 @@ An in-use Claude account qualifies when its remaining weekly quota is at or belo
 The quota check sends at most one expiry push per account per weekly period.
 Both pushes use the queue runner's target check.
 Coverage requires a current reading that proves the role's model can use the target.
+When a five-hour reset passes, the check requires a new reading from that window.
+The check reports an unreadable refusal store and leaves the role uncovered.
+For producers, the check uses the restart model of each producer in the move.
 The check reads the first unconsumed entry for each role.
 It checks that entry's fallback targets in order.
 A self-target, an unavailable reading, or insufficient quota leaves the role uncovered.
@@ -114,6 +117,8 @@ The expiry template needs a current approval and uses the approved text without 
 
 A low quota or queued zero reminder stays silent when the first unconsumed workers entry has a usable target.
 If the target lacks capacity, the reminder names the target and the reason.
+The queue checks a named Claude account before it routes due workers work there.
+The check uses the Claude launch model of each task that changes family.
 A suppressed reminder stays due while the quota episode is open.
 The queue still controls move timing and sends its due-move notices.
 Paid credit, actual refusal, failed move, and restart failure pushes keep their existing rules.

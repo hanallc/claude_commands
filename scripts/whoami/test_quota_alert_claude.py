@@ -648,6 +648,41 @@ class QuotaAlertTests(support.SeededQuotaReminderFixture):
         self.assertIn("claude3 has 0% left", self.noted[0].title)
         self.assertEqual(next_moves.read_next_moves(), (head,))
 
+    def test_claude_reminder_requires_a_reading_after_the_five_hour_reset(self) -> None:
+        self.configure_move_models()
+        _ = next_moves.add_next_move("units", 1, "claude3")
+        note = self.note("claude2.md", "active", "1")
+        selection = accounts.claude_account_selection(usage_only=True)
+        reset = self.now - timedelta(seconds=1)
+        five = usage_store.StoredWindow(left=0, at=(reset - timedelta(minutes=1)).isoformat(),
+                                      resets=reset.isoformat())
+        self.save_move_target("claude3", 80, self.now, five_hour=five)
+        self.assertIsInstance(quota_alert.claude_next_move_push(note, selection, self.now), quota_alert.UserPush)
+
+        fresh = usage_store.StoredWindow(left=100, at=self.now.isoformat(),
+                                        resets=(reset + timedelta(hours=5)).isoformat())
+        self.save_move_target("claude3", 80, self.now, five_hour=fresh)
+        self.assertEqual(quota_alert.claude_next_move_push(note, selection, self.now),
+                         quota_alert.QuotaStatusNote("claude2", "what happens next is set up"))
+
+    def test_unreadable_target_refusals_leave_the_role_uncovered_and_the_pass_continues(self) -> None:
+        self.configure_move_models()
+        self.save_move_target("claude3", 80, self.now)
+        head = next_moves.add_next_move("units", 1, "claude3")
+        path = refusals.store_file()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        _ = path.write_text("[]")
+        errors = StringIO()
+        with (redirect_stderr(errors),
+              mock.patch.object(quota_alert, "token_alerts", return_value=["later timer work"]) as tokens):
+            log = self.alert([self.note("claude2.md", "active", "1")], self.now)
+
+        self.assertIn("refusal store must be an object", errors.getvalue())
+        self.assertEqual([push.id for push in self.noted], ["quota.claude_next_move"])
+        self.assertIn("later timer work", log)
+        tokens.assert_called_once_with(self.now)
+        self.assertEqual(next_moves.read_next_moves(), (head,))
+
     def test_claude_reminder_is_suppressed_only_when_every_group_on_the_account_has_an_entry(self) -> None:
         self.configure_move_models()
         self.save_move_target("claude3", 80, self.now)

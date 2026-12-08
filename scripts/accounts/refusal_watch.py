@@ -46,7 +46,7 @@ from scripts.whoami.quota_alert import (RefusedAt, _refusal_window, blocked_next
                          TargetLoginRenewalFailed as TargetLoginRenewalFailed,
                          TargetAtOrBelowThreshold as TargetAtOrBelowThreshold,
                          TargetUnresolvedRefusal as TargetUnresolvedRefusal,
-                         TargetPreparationRefused, RefreshedTargetReading, check_claude_move_targets,
+                         TargetPreparationRefused, RefreshedTargetReading, check_claude_move_targets, claude_move_model_families,
                          TargetAccountUnavailable as TargetAccountUnavailable)
 
 if TYPE_CHECKING:
@@ -1742,7 +1742,7 @@ def _choose_auto_move_target(rule: AutoMoveRule, current_account: str, now: date
 
     stale_after = timedelta(minutes=account_config.whole("usage_stale_minutes"))
     chosen = check_claude_move_targets(rule.to, rule.fallback_targets, current_account, rule.when.percent,
-                                       rule.when.measure, accounts.group_model_families(rule.group),
+                                       rule.when.measure, claude_move_model_families(rule.group),
                                        now, stale_after, clock=lambda: datetime.now(timezone.utc),
                                        refresh=None if dry_run else refresh)
     if isinstance(chosen, str):

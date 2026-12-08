@@ -63,7 +63,28 @@ REGISTRY = registry_text({
     'design_roles.claude': ExactRows({'reviewer': 'opus:max'}),
     'codex.agents': ExactRows({'gpt-6-sol': 'low,medium,high,xhigh,max'}),
     'claude.agents': ExactRows({'opus': 'low,medium,high,xhigh,max', 'sonnet': 'low,medium,high'}),
+    'claude.families': ExactRows({'opus': 'opus', 'sonnet': 'sonnet'}),
 })
+
+
+def save_claude_move_target(label: str, left: float | None, at: datetime, *, fable: float = 80,
+                            reset: datetime | None = None, five_hour: usage_store.StoredWindow | None = None) -> None:
+    login = f"{label}@example.invalid"
+    if not accounts.account_dir(label).is_dir():
+        create_claude_account(label, login)
+    credentials = accounts.account_dir(label) / ".credentials.json"
+    _ = credentials.write_text(json.dumps({"claudeAiOauth": {
+        "accessToken": "fixture", "expiresAt": int((at + timedelta(days=2)).timestamp() * 1000),
+    }}))
+    window_reset = (reset or at + timedelta(days=1)).isoformat()
+    quota = usage_store.StoredUsage()
+    if left is not None:
+        quota["weekly"] = usage_store.StoredWindow(left=left, at=at.isoformat(), resets=window_reset)
+        quota["weekly_fable"] = usage_store.StoredWindow(left=fable, at=at.isoformat(), resets=window_reset)
+    if five_hour is not None:
+        quota["five_hour"] = five_hour
+    store_usage("Claude", login, quota)
+
 
 REAL_RECIPIENTS = quota_alert.recipients
 REAL_TELL_USER = quota_alert.tell_user
@@ -539,20 +560,8 @@ always=natedev
         }, update=True)
 
     def save_move_target(self, label: str, left: float | None, at: datetime, *, fable: float = 80,
-                         reset: datetime | None = None) -> None:
-        login = f"{label}@example.invalid"
-        if not accounts.account_dir(label).is_dir():
-            create_claude_account(label, login)
-        credentials = accounts.account_dir(label) / ".credentials.json"
-        _ = credentials.write_text(json.dumps({"claudeAiOauth": {
-            "accessToken": "fixture", "expiresAt": int((at + timedelta(days=2)).timestamp() * 1000),
-        }}))
-        window_reset = (reset or at + timedelta(days=1)).isoformat()
-        quota = usage_store.StoredUsage()
-        if left is not None:
-            quota["weekly"] = usage_store.StoredWindow(left=left, at=at.isoformat(), resets=window_reset)
-            quota["weekly_fable"] = usage_store.StoredWindow(left=fable, at=at.isoformat(), resets=window_reset)
-        store_usage("Claude", login, quota)
+                         reset: datetime | None = None, five_hour: usage_store.StoredWindow | None = None) -> None:
+        save_claude_move_target(label, left, at, fable=fable, reset=reset, five_hour=five_hour)
 
     def configure_claude_roles(self) -> None:
         _ = (self.root / ".claude").mkdir(exist_ok=True)

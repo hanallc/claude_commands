@@ -38,7 +38,9 @@ from scripts.whoami import usage_store
 from scripts.notify.push_texts import RenderedPush, catalog, render_entry
 from scripts.notify.user_action import ActionRequired, NoActionRequired
 from scripts.whoami.credit_accounts_test_support import hold_credit_accounts, set_credits
-from scripts.whoami.quota_alert_test_support import REGISTRY, complete_worker_moves, worker_mode_broadcasts, write_quota_cli_fixture
+from scripts.whoami.quota_alert_test_support import (
+    REGISTRY, complete_worker_moves, save_claude_move_target, worker_mode_broadcasts, write_quota_cli_fixture,
+)
 
 CURRENT_READING_AGE = timedelta()
 
@@ -544,6 +546,45 @@ always=director
             (quota_alert.CodexHomeReading(source.home, refilled, reset),))
         _ = quota_alert.alert([self.note(1, "active", 80)], reset, codex_readings=fresh)
         self.assertIn("direct=codex", registry_view())
+
+    def test_due_named_claude_move_keeps_the_reminder_due_if_the_target_is_empty(self) -> None:
+        source = self.account(1)
+        readings = self.readings(source, self.report(source))
+        head = next_moves.add_next_move("workers", 1, "claude4")
+        save_claude_move_target("claude4", 0, self.now)
+        with patch.object(quota_alert, "tell_user", return_value=quota_alert.PushFailed("phone offline")) as phone:
+            _ = quota_alert.alert([self.note(1, "active", 1)], self.now, codex_readings=readings)
+        phone.assert_called_once()
+        push, = cast(tuple[RenderedPush], phone.call_args.args)
+        self.assertEqual(push.id, "quota.codex_next_move")
+        self.assertIn("claude4 has 0% left", push.title)
+        self.assertEqual(next_moves.read_next_moves(), (head,))
+        self.assertIn("direct=codex", registry_view())
+        with quota_alert.state_file() as state:
+            self.assertIsInstance(state["fallback"], quota_alert.NoCodexQuotaFallback)
+            self.assertEqual(state["episodes"]["codex1"].get("push"), "due")
+        self.assertIsInstance(role_map.read_role_map().workers_claude, role_map.DefaultWorkersClaudeAccount)
+
+    def test_task_specific_workers_move_uses_the_claude_launch_resolver(self) -> None:
+        _ = write_registry(conf.path("models"), {
+            "assignments": {"direct.review": "codex"},
+            "direct.codex": {"review": "gpt-6-sol:high"},
+            "direct.claude": {"review": "opus:high", "unused": "fable:high"},
+            "claude.agents": {"fable": "high"},
+            "claude.families": {"fable": "fable"},
+        }, update=True)
+        source = self.account(1)
+        readings = self.readings(source, self.report(source, 1))
+        head = next_moves.add_next_move("workers", 0, "claude4")
+        save_claude_move_target("claude4", 80, self.now, fable=0)
+        note = self.note(1, "active", 1)
+        self.assertEqual(quota_alert.codex_next_move_push(note, now=self.now, readings=readings),
+                         quota_alert.QuotaStatusNote("codex1", "what happens next is set up"))
+
+        _ = write_registry(conf.path("models"), {"direct.claude": {"review": "fable:high"}}, update=True)
+        reminder = quota_alert.codex_next_move_push(note, now=self.now, readings=readings)
+        self.assertIsInstance(reminder, quota_alert.UserPush)
+        self.assertEqual(next_moves.read_next_moves(), (head,))
 
     def test_scheduled_hold_suppresses_low_phone_push_and_survives_state_reload(self) -> None:
         source = self.account(1)

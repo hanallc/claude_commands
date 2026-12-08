@@ -18,6 +18,7 @@ from unittest import mock
 from scripts.accounts import accounts, next_moves, role_map
 from scripts.lib import conf
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.lib.test_models_registry import write_registry
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.notify import push_texts, pushover, review, silence
 from scripts.notify.user_action import ActionRequired
@@ -286,6 +287,8 @@ class ClaudeExpiryTests(support.SeededQuotaReminderFixture):
 
     def test_producer_expiry_sends_when_the_same_head_loses_capacity(self) -> None:
         self.configure_move_models()
+        member = accounts.LiveGroupMember("producer-session", "producer", "producers", self.root / ".claude2")
+        _ = self.enterContext(mock.patch.object(accounts, "live_group_members", return_value={"producers": [member]}))
         head = next_moves.add_next_move("producers", 1, "claude3")
         self.save_move_target("claude3", 80, self.now)
         self.save_rates(self.now, {"claude2": 2})
@@ -302,6 +305,30 @@ class ClaudeExpiryTests(support.SeededQuotaReminderFixture):
         self.assertEqual(self.expiry_accounts(), ["claude2"])
         self.assertIn("claude3 has 0% left", self.noted[0].title)
         self.assertEqual(next_moves.read_next_moves(), (head,))
+
+    def test_producer_expiry_uses_the_restart_model_only_for_producers_in_the_move(self) -> None:
+        self.configure_move_models()
+        name = support.manual_role_name("producer")
+        unused = support.manual_role_name("producer")
+        member = accounts.LiveGroupMember("producer-session", name, "producers", self.root / ".claude2")
+        _ = self.enterContext(mock.patch.object(accounts, "live_group_members", return_value={"producers": [member]}))
+        registry = conf.path("models")
+        _ = write_registry(registry, {"roles": {f"producer.{unused}.model": "claude:fable:high"}}, update=True)
+        _ = next_moves.add_next_move("producers", 1, "claude3")
+        self.save_move_target("claude3", 80, self.now, fable=0)
+        self.save_rates(self.now, {"claude2": 2})
+        path = self.note("claude2.md", "active", "10").path
+        _ = path.write_text(path.read_text().replace("role: unit", "role: producer"))
+        note = note_file.read_note(path)
+        assert isinstance(note, note_file.Note)
+
+        _ = self.alert([note])
+        self.assertEqual(self.expiry_accounts(), [])
+
+        _ = write_registry(registry, {"roles": {f"producer.{name}.model": "claude:fable:high"}}, update=True)
+        _ = self.alert([note])
+        self.assertEqual(self.expiry_accounts(), ["claude2"])
+        self.assertIn("claude3 has 0% left", self.noted[0].title)
 
     def test_codex_never_sends_an_expiry_push(self) -> None:
         self.save_rates(self.now, {"claude2": 2, "codex1": 2})
