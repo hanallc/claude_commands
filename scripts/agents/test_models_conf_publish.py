@@ -337,7 +337,7 @@ class RoleMigrationPublicationTests(NixFixture):
         claude = self.home / ".claude1"
         claude.mkdir()
         _ = (claude / ".claude.json").write_text(json.dumps({"oauthAccount": {"emailAddress": claude_login}}))
-        _ = (self.home / ".claude.json").write_text(json.dumps({"oauthAccount": {"emailAddress": login}}))
+        _ = (self.home / ".claude.json").write_text(json.dumps({"oauthAccount": {"emailAddress": claude_login}}))
         for family in ("claude", "codex"):
             self.script(self.bin / family, f"import json, sys\nprint(json.dumps([{family!r}, *sys.argv[1:]]))\n")
         start = '''
@@ -369,8 +369,13 @@ def write(path, text, **options):
     if stage == 'between-files' and path in (repo / models_registry.REGISTRY_PATH, repo / models_registry.CLI_PATH):
         stop()
 
+def local_staff():
+    if stage == 'refuse-preview':
+        raise ValueError('fixture cannot verify the current staff')
+    return staff.StaffSnapshot(())
+
 with (patch.object(land_main, 'push_to_origin', push), patch.object(waiting_rows, 'write_text_atomic', write),
-      patch.object(staff, 'local_snapshot', return_value=staff.StaffSnapshot(()))):
+      patch.object(staff, 'local_snapshot', local_staff)):
     sys.argv[1:] = ['migration-publish', '--migration-id', 'fixture-migration', '--migration-proof', proof_file]
     raise SystemExit(models_registry.main())
 '''
@@ -389,10 +394,14 @@ print(json.dumps(models_registry.ConfigurationPair(config.text, config.cli.text)
                 registry = config / "models.conf"
                 _ = write_registry(registry, {"assignments": {"cli": "codex", "cli.interactive": "claude",
                     "direct.review": "claude"},
-                    "direct.claude": {"review": "opus:high"},
+                    "direct.claude": {"impl": "opus:high", "test": "opus:high", "fix": "opus:high", "review": "opus:high"},
                     "cli.options": {"codex_service_tier.merge_branch": "fast"},
                     "direct.options": {"codex_service_tier": "flex", "codex_service_tier.impl": "fast"},
                     "codex.agents": {"gpt-fixture": "high"}}, update=True)
+                catalog = models_registry.parse_registry(registry.read_text())
+                cache = checkout / "models_cache.json"
+                _ = cache.write_text(json.dumps({"models": [
+                    {"slug": slug, "visibility": "list"} for slug in catalog["codex.families"].values()]}))
                 _ = write_config_fixture(config / "cli.conf", """\
 interactive.claude.model=opus:high
 merge_branch.codex.model=gpt-fixture:high
@@ -400,6 +409,7 @@ merge_branch.codex.model=gpt-fixture:high
 merge_branch.codex.service_tier=fast
 """)
                 environment = {**self.env, "CONF_DIR": str(config), "MODELS_CONFIG_FILE": str(registry),
+                    "CODEX_MODELS_CACHE_FILE": str(cache),
                     "AGENT_NOTES_DIR": str(notes), "MODELS_CONFIG_TIER_ONLY": "1", "MODELS_CONFIG_PUBLISH": "0",
                     "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
                     "GIT_AUTHOR_NAME": "Fixture", "GIT_AUTHOR_EMAIL": login,
@@ -439,6 +449,12 @@ merge_branch.codex.service_tier=fast
                 self.assertIn('model_reasoning_effort="high"', baseline[1])
                 self.assertIn('service_tier="fast"', baseline[1])
                 _ = self.run_fixture(checkout, environment, *invoke, stage, exit_code=-signal.SIGKILL)
+                if stage == "after-push":
+                    # A journal with a published commit must still run the preview.
+                    result = subprocess.run((*invoke, "refuse-preview"), cwd=checkout, env=environment,
+                                            capture_output=True, text=True, check=False, timeout=TEST_HANG_GUARD_SECS)
+                    self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                    self.assertIn("fixture cannot verify the current staff", result.stderr)
                 hashes = cast(list[str], json.loads(self.run_fixture(
                     checkout, environment, sys.executable, "-c", read_pair, str(REPO))))
                 self.assertIn(hashes, [list(preview.before.hashes), list(preview.after.hashes)])
