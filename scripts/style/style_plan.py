@@ -3509,7 +3509,7 @@ def _select_observed_phase(
         refused_tickets.add(ticket_id)
 
     def assign_for_refill(ticket_id: str) -> bool:
-        if ledger.assign_refill_ticket(ticket_id, branch):
+        if ledger.assign_refill_ticket(ticket_id, branch) is None:
             return True
         refused_tickets.add(ticket_id)
         return False
@@ -4035,19 +4035,7 @@ def _discard_finished_phases(ledger: style_ledger.Ledger, plan: Path, original: 
     return text
 
 
-class _DecisionReadsDiffer(Exception):
-    """The refill needs a new selection from the Python writer."""
-
-
 def _next_phase(unit: str, plan: Path, repo: Path, run: Path | NoWorkerDispatch) -> NextPhase:
-    try:
-        return _next_phase_attempt(unit, plan, repo, run)
-    except _DecisionReadsDiffer:
-        return _next_phase_attempt(unit, plan, repo, run, python_only=True)
-
-
-def _next_phase_attempt(unit: str, plan: Path, repo: Path, run: Path | NoWorkerDispatch, *,
-                        python_only: bool = False) -> NextPhase:
     plan, repo = plan.expanduser().resolve(), repo.expanduser().resolve()
     resolver = session_staff.RowResolver(staff.snapshot())
     config = style_config.config_for_unit(unit, resolver.record)
@@ -4101,7 +4089,7 @@ def _next_phase_attempt(unit: str, plan: Path, repo: Path, run: Path | NoWorkerD
                     restore_ticket_worker(run, row.worktree, plan, ticket["id"], paths)
                 else:
                     times.call("publication", restore_ticket_worker, run, row.worktree, plan, ticket["id"], paths)
-        if not python_only and style_config.refill_selection() == style_config.ReaderSource.RUST:
+        if style_config.refill_selection() == style_config.ReaderSource.RUST:
             return _rust_next_phase(RustRefill(ledger, row, config, doc, plan, repo, text, settings.first_files, limit),
                                     resolver.record, at_capacity=len(assigned) >= limit)
         waiting = tuple(ticket for ticket in opened if ticket["state"] == "checkpointed")
@@ -4294,8 +4282,7 @@ def _rust_next_phase(refill: RustRefill, record: staff.StaffSnapshot, *, at_capa
                                      refill.limit, style_next_adapter.BoardNotRead(), record)
         else:
             state = state_with_board()
-        refused_tickets: set[str] = set()
-        refused_new_work: set[str] = set()
+        refused_new_work: dict[str, str] = {}
         while True:
             reply = style_next_adapter.run_cargo_style("next", refill.repo, ledger.database, unit, state)
             # A ticket can leave assignment before Rust reads it. Read the board if selection needs it.
@@ -4308,24 +4295,19 @@ def _rust_next_phase(refill: RustRefill, record: staff.StaffSnapshot, *, at_capa
                      for effect in style_next_adapter.reply_list(reply, "effects") if effect["kind"] == "ticket_add"
                      for ticket in (style_reader.json_object(effect["row"]),)}
             # A new ticket can request the same work under a different ID after a drop.
-            if refused_new_work.intersection(added.values()):
-                return WaitingForSync(0, "cargo style selected the same refused work again")
+            repeated_refusal = next((refused_new_work[work] for work in added.values() if work in refused_new_work), None)
             try:
                 if times is None:
-                    return _publish_rust_reply(refill, reply, observed)
-                return times.call("publication", _publish_rust_reply, refill, reply, observed)
+                    return _publish_rust_reply(refill, reply, observed, repeated_refusal=repeated_refusal)
+                return times.call("publication", _publish_rust_reply, refill, reply, observed, repeated_refusal=repeated_refusal)
             except style_next_adapter.RefillNeedsReselection as refusal:
-                refused_tickets.add(refusal.ticket)
                 if refusal.ticket in added:
-                    refused_new_work.add(added[refusal.ticket])
+                    refused_new_work[added[refusal.ticket]] = str(refusal)
                 state = state_with_board()
-            except _DecisionReadsDiffer as error:
-                if not refused_tickets:
-                    raise
-                raise style_next_adapter.StaleSelection("stale selection: decision reads differ after a ticket skip") from error
 
 
-def _publish_rust_reply(refill: RustRefill, reply: dict[str, object], observed: style_next_adapter.Observation) -> NextPhase:
+def _publish_rust_reply(refill: RustRefill, reply: dict[str, object], observed: style_next_adapter.Observation, *,
+                        repeated_refusal: str | None = None) -> NextPhase:
     ledger, row = refill.ledger, refill.row
     context = style_next_adapter.EffectContext(ledger, row.worktree)
     branch_point = refill.config.route.branch_point
@@ -4336,7 +4318,7 @@ def _publish_rust_reply(refill: RustRefill, reply: dict[str, object], observed: 
         live = style_next_adapter.live_observation(refill.repo, ledger, branch_point, row.branch)
         reported = reply.get("decisions_read")
         if reported is None:
-            raise _DecisionReadsDiffer
+            raise style_next_adapter.StaleSelection("stale selection: cargo style next omitted its decision reads")
         reads: list[style_next_adapter.DecisionInput] = []
         unit = str(row.staff_id)
         families = refill.config.assignment(row.unit).families
@@ -4346,10 +4328,12 @@ def _publish_rust_reply(refill: RustRefill, reply: dict[str, object], observed: 
         try:
             _ = _refill_decisions(style_config.proposals_folder(refill.doc), ledger.unit_name(unit), reads=reads, direct=direct)
         except (OSError, Refusal, UnicodeError) as error:
-            raise _DecisionReadsDiffer from error
+            raise style_next_adapter.StaleSelection(f"stale selection: cannot verify cargo style decision reads: {error}") from error
         if not style_next_adapter.decisions_match(reported, reads, digests=digests):
-            raise _DecisionReadsDiffer
+            raise style_next_adapter.StaleSelection("stale selection: cargo style decision reads differ from the current inputs")
         style_next_adapter.check_current(observed, live)
+        if repeated_refusal is not None:
+            return WaitingForSync(0, f"cargo style selected the same refused work again ({repeated_refusal})")
         style_next_adapter.apply_effects(context, style_next_adapter.reply_list(reply, "effects"))
         for note in style_next_adapter.reply_list(reply, "notes"):
             print(_note_line(note))

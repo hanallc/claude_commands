@@ -5663,14 +5663,15 @@ class Ledger:
         branch = "refs/heads/" + branch.removeprefix("refs/heads/")
         _ = self._ticket_transition(id, "assigned", branch=branch)
 
-    def assign_refill_ticket(self, id: str, branch: str) -> bool:
-        """Assign the ticket or report a refused reservation."""
+    def assign_refill_ticket(self, id: str, branch: str) -> RefusedReservation | None:
+        """Assign the ticket or skip it and return the reservation refusal."""
         try:
             self.ticket_assign(id, branch)
         except TicketReservationRefused as error:
-            self.skip_refused_ticket(id, str(error))
-            return False
-        return True
+            refusal = RefusedReservation(str(error))
+            self.skip_refused_ticket(id, refusal.reason)
+            return refusal
+        return None
 
     def skip_refused_ticket(self, id: str, reason: str) -> None:
         """Release a refused queued ticket and report its reason."""

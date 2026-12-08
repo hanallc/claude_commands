@@ -62,8 +62,8 @@ class StaleSelection(style_ledger.LedgerError):
 class RefillNeedsReselection(Exception):
     """The ledger skipped the selected ticket, so refill needs a new selection."""
 
-    def __init__(self, ticket: str) -> None:
-        super().__init__(ticket)
+    def __init__(self, ticket: str, refusal: style_ledger.RefusedReservation) -> None:
+        super().__init__(f"skipped {ticket}: {refusal.reason}")
         self.ticket: str = ticket
 
 
@@ -562,8 +562,9 @@ def apply_effect(context: EffectContext, effect: Mapping[str, object]) -> None:
             print(f"dropped {ticket}: {json_text(effect['reason'])}")
         case "ticket_assign":
             ticket = json_text(effect["ticket"])
-            if not ledger.assign_refill_ticket(ticket, json_text(effect["branch"])):
-                raise RefillNeedsReselection(ticket)
+            refusal = ledger.assign_refill_ticket(ticket, json_text(effect["branch"]))
+            if refusal is not None:
+                raise RefillNeedsReselection(ticket, refusal)
         case "ticket_add":
             add_ticket(ledger, json_object(effect["row"]))
         case "wait_for_sync":
