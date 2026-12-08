@@ -1317,6 +1317,44 @@ with patch('scripts.agents.stop_resume.resume', side_effect=AssertionError('watc
             self.assertEqual((owner.native_session, owner.generation), (destination, 2))
         self.assertFalse(self.send_log.exists())
 
+    def test_switch_export_and_restore_select_the_same_host_route(self) -> None:
+        self.use_private_recovery_config()
+        producer, showrunner, unit, reviewer = self.staff_for_recovery("claude", phase="3g")
+        local = replace(unit, ownership=reviewer.ownership, worktree=staff.PresentWorktree("NateDev.fixture", self.root))
+        remote = replace(producer, ownership=reviewer.ownership, worktree=staff.PresentWorktree("mac", self.root))
+        _ = self.save_recovery_staff((showrunner, local, remote))
+        home = self.root / ".codex1"
+        peer_processes = self.root / "switch-route-processes.json"
+        self.env["FIXTURE_PEER_PROCESSES"] = str(peer_processes)
+
+        with (patch.dict(os.environ, self.env, clear=True), patch("socket.gethostname", return_value="natedev"),
+              patch.object(state_backup_peer, "_foreground_account", return_value=str(home)) as foreground):
+            cases = ((local, "NateDev.fixture", False), (remote, "mac", True))
+            for number, (row, host, crosses_hosts) in enumerate(cases, 1):
+                with self.subTest(host=host):
+                    operation, destination = str(uuid4()), staff.StaffId(str(uuid4()))
+                    proof = staff.NativeOwnerStart("codex", host, datetime.now(UTC))
+                    self.stop_switch_fixture(operation, proof.started_at, (row,))
+                    state_backup_peer.export_for_switch(operation=operation, members=(row.id,))
+                    archive = self.staged_peer_archive(number)
+                    self.assertTrue(archive.is_file())
+                    self.assertEqual(self.peer_archive(number).exists(), crosses_hosts)
+                    _ = self.prove_switch_fixture(row.id, operation, proof.started_at, destination)
+                    if crosses_hosts:
+                        shutil.rmtree(archive.parent)
+                        _ = peer_processes.write_text(json.dumps({row.id: [destination, proof.family, str(home)]}))
+                    state_backup_peer.restore_for_switch(member=row.id, destination=destination,
+                                                         native_start=proof.encode(), account_home=home)
+                    owner = staff.resolve_owner(staff.authority_snapshot(), row.id)
+                    assert isinstance(owner, staff.StaffOwner), owner
+                    self.assertEqual((owner.native_session, owner.generation), (destination, 2))
+                    if not crosses_hosts:
+                        self.assertFalse(self.ssh_log.exists())
+                        foreground.assert_called_once_with(row.id, destination, proof.family)
+                    else:
+                        self.assertTrue(self.ssh_log.is_file())
+                        self.assertEqual(foreground.call_count, 1)
+
     def test_switch_export_keeps_its_fence_when_staging_fails(self) -> None:
         self.use_private_recovery_config()
         producer, _, _, reviewer = self.staff_for_recovery("claude", phase="3f")
