@@ -30,7 +30,10 @@ from uuid import UUID
 from unittest.mock import call, patch
 from zoneinfo import ZoneInfo
 
+from scripts.agents import member_launch
 from scripts.production import add_unit
+from scripts.production.cli_fixture import invoke_cli
+from scripts.production.test_add_unit_accounts import PILOT_PROFILE, pilot_cli, prepare_pilot_launch
 from scripts.production import unit_lookup
 from scripts.direct import phase_reservation, recorder_state
 from scripts.message import sessions
@@ -288,6 +291,44 @@ class NativeClaudeUnitTests(StaffTestCase):
 
 @final
 class AddUnitLaunchTests(AddUnitTestCase):
+    def test_pilot_profile_refuses_conflicts_and_leaves_ordinary_launch_available(self) -> None:
+        pilot = prepare_pilot_launch(self)
+        occupied = pilot.name + "-occupied"
+        member = fixture_member("unit", name=occupied, parent=pilot.parent.id)
+        override = pilot.name + "-override"
+        _ = write_registry(pilot.registry, {"roles": {f"unit.{override}": "claude:opus:high"}}, update=True)
+        _ = self.git("commit", "-qam", "Set a private unit override", cwd=pilot.registry.parent.parent)
+        _ = self.git("push", "origin", "main", cwd=pilot.registry.parent.parent)
+        before = self.repository_state(), self.staff.staff_file.read_bytes(), pilot.registry.read_bytes()
+        with patch.dict(os.environ, self.env):
+            production = read_production(pilot.parent.name)
+        for name, profile, flags, problem in (
+            ("fixture-control", PILOT_PROFILE, (), "requires a test unit"),
+            (pilot.name, "codex:astra", (), "<family>:<model>:<effort>"),
+            (pilot.name, PILOT_PROFILE, ("--model", "opus"), "--model requires --resume"),
+            (occupied, PILOT_PROFILE, (), "requires a new unit"),
+            (override, PILOT_PROFILE, (), "override"),
+        ):
+            with self.subTest(name=name, profile=profile, flags=flags):
+                refused = pilot_cli(self, name, "--standby", *flags, profile=profile)
+                self.assertNotEqual(refused.returncode, 0, refused.stdout)
+                self.assertIn(problem.casefold(), refused.stderr.casefold())
+                self.assertEqual((self.repository_state(), self.staff.staff_file.read_bytes(), pilot.registry.read_bytes()), before)
+                self.assertFalse(add_unit.unit_intent_path(production, name).exists())
+                self.assertFalse(self.unit_tree(name).exists())
+        self.assertEqual(staff.by_id(member.id), member)
+        self.assertEqual(self.herdr_calls(), [])
+        for name in ("fixture-control", "pilot-assignment"):
+            with self.subTest(name=name):
+                self.prepare_herdr_launch(name, "--standby")
+                arguments = [name, "--production", self.production_name, "--standby"]
+                launched = invoke_cli(add_unit, lambda: add_unit.main(arguments), arguments, self.env, self.checkout,
+                                      production_state=True)
+                self.assertEqual(launched.returncode, 0, (launched.stdout, launched.stderr))
+                self.assert_staff_folder(name, self.unit_tree(name))
+                self.assertFalse(add_unit.unit_intent_path(production, name).exists())
+                self.assertEqual(pilot.registry.read_bytes(), before[2])
+
     @override
     def setUp(self) -> None:
         super().setUp()
@@ -1127,12 +1168,22 @@ class AddUnitLaunchTests(AddUnitTestCase):
         self.assertEqual(row.code_mode, staff.CodeMode())
 
     def test_a_default_launch_keeps_remote_control_and_no_code_mode(self) -> None:
-        _ = self.successful("alpha", "--plan", "docs/plans/given.md")
-        self.assertIn("--remote-control", self.agent_arguments())
-        self.assertNotIn("CLAUDE_CODE_EXPERIMENTAL_CODE_MODE", self.pane_environment())
-        with patch.dict(os.environ, self.env):
-            row = next(row for row in staff.find(kind="unit") if row.name == "alpha")
-        self.assertEqual(row.code_mode, staff.NoCodeMode())
+        for name, named in (("alpha", False), ("i1716-00e4a339-5-ordinary", True)):
+            with self.subTest(named_sibling=named):
+                if named:
+                    _ = write_registry(self.agent_config, {
+                        "production.claude": {"director": "opus:xhigh"},
+                        "roles": {"unit.i1716-00e4a339-5-sibling": "codex:gpt-test:high"},
+                    })
+                    (self.state / "claude-arguments.jsonl").unlink()
+                _ = self.successful(name, "--plan", "docs/plans/given.md")
+                self.assertIn("--remote-control", self.agent_arguments())
+                self.assertNotIn("CLAUDE_CODE_EXPERIMENTAL_CODE_MODE", self.pane_environment())
+                self.assertNotIn(member_launch.UNIT_LAUNCH_INTENT_ENV, self.pane_environment())
+                with patch.dict(os.environ, self.env):
+                    row = next(row for row in staff.find(kind="unit") if row.name == name)
+                self.assertEqual(row.code_mode, staff.NoCodeMode())
+                self.assertIsInstance(row.ownership, staff.LegacyOwnership)
 
     def test_a_review_named_unit_opens_unit_direct(self) -> None:
         _ = self.successful("review", "--plan", "docs/plans/given.md")
@@ -1264,6 +1315,19 @@ class AddUnitLaunchTests(AddUnitTestCase):
         # Adding a unit registers nothing: the showrunner's update timer already names the doc.
         self.assertFalse(self.config.exists())
         self.assertEqual(len(self.log.read_text().splitlines()), 1)
+
+    def test_a_bound_claude_unit_requires_the_bridge_before_staff_admission(self) -> None:
+        name = "i1716-00e4a339-5-bridge"
+        _ = write_registry(self.agent_config, {"roles": {f"unit.{name}": "claude:opus:high"}})
+        (self.state / "ready").unlink()
+        before = self.staff.staff_file.read_bytes()
+        with patch.object(add_unit, "time", RemoteControlDeadlineClock()):
+            result = self.cli(name, "--standby", "--timeout", "10")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("/remote-control did not become active", result.stderr)
+        self.assertEqual(self.staff.staff_file.read_bytes(), before)
+        self.assertEqual([entry for entry in self.herdr_calls()
+                          if entry[2:4] in (["pane", "send-text"], ["agent", "prompt"])], [])
 
     def test_refusals_change_no_repository_or_registry_state(self) -> None:
         cases: tuple[tuple[str, tuple[str, ...]], ...] = (

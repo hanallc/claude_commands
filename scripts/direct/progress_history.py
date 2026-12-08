@@ -3183,9 +3183,10 @@ class StaleAssignmentStatus:
 
 
 def running_ended_assignment_statuses(
-    state: dict[str, object], worker_id: staff.StaffId,
+    state: dict[str, object], worker_id: staff.StaffId, *, interrupted_only: bool = False,
 ) -> Generator[StaleAssignmentStatus]:
     """Find running status files whose latest local pass ended for this worker."""
+    ended = ("interrupted",) if interrupted_only else ("completed", "error", "interrupted")
     latest: dict[Path, tuple[float, dict[str, object]]] = {}
     open_statuses: set[Path] = set()
     for passed in _recorded_passes(state):
@@ -3198,8 +3199,7 @@ def running_ended_assignment_statuses(
         if path not in latest or started >= latest[path][0]:
             latest[path] = (started, passed)
     for path, (_, passed) in latest.items():
-        if (path in open_statuses or passed.get("worker_id") != worker_id
-                or passed.get("status") not in ("completed", "error", "interrupted")):
+        if path in open_statuses or passed.get("worker_id") != worker_id or passed.get("status") not in ended:
             continue
         try:
             if _read_run_artifact(path).strip() == "running":
@@ -3209,7 +3209,8 @@ def running_ended_assignment_statuses(
 
 
 def release_ended_assignment_statuses(run: Path, worker_id: staff.StaffId,
-                                      ownership: VerifyAssignmentStatusOwnership) -> int:
+                                      ownership: VerifyAssignmentStatusOwnership, *,
+                                      interrupted_only: bool = False) -> int:
     """Release stale status files for a stopped worker. The caller holds the worker lock."""
     if not pass_recorder.state_path(run).is_file():
         return 0
@@ -3224,7 +3225,7 @@ def release_ended_assignment_statuses(run: Path, worker_id: staff.StaffId,
         if any(passed.get("worker_id") == worker_id for passed in pass_recorder.open_passes(state).values()):
             return 0
         return sum(_end_assignment_status(run, state, status.passed, status.path, ownership)
-                   for status in running_ended_assignment_statuses(state, worker_id))
+                   for status in running_ended_assignment_statuses(state, worker_id, interrupted_only=interrupted_only))
 
 
 def _resolve_worker_agent(task: str) -> pass_recorder.AgentIdentity:

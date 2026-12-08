@@ -30,12 +30,12 @@ from scripts.direct.findings_test_support import invoke_findings
 from scripts.direct.test_phase_reservation import make_fixture_worktree
 from scripts.herdr import herdr, turn_end, worker_panes
 from scripts.herdr.test_worker_panes import idle_transcript, live_detached_run
-from scripts.lib import conf, unit_runs
+from scripts.lib import conf, models_registry, unit_runs
 from scripts.lint import style_review
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.script_envelope import SCRIPT_ENVELOPE_START
 from scripts.lib.test_models_registry import write_registry
-from scripts.production import hold_registry, staff, test_worker as worker_fixture, worker, worker_admission
+from scripts.production import hold_registry, staff, test_holds, test_worker as worker_fixture, worker, worker_admission
 from scripts.production.cli_fixture import invoke_cli
 from scripts.production.staff_test_support import fixture_session, fixture_runtime_id, fixture_unit_saved_name, fixture_worker, transcript_fixture
 from scripts.message import send, sessions
@@ -1316,6 +1316,45 @@ class HerdrClaimFixture(AssignClaudeLauncherFixture):
 @final
 class AssignLauncherTests(HookAssignmentFixture):
 
+    def test_selected_worker_family_controls_the_launcher_hold(self) -> None:
+        self.commit_project()
+        self.write_phase_prompt("7", "Assignment core", "Check the private worker hold.")
+        parent = self.native.fixture.parent
+        target = self.native.fixture.worker("worker-launch-fixture")
+        _ = staff.set_worker_role(target.id, staff.KnownWorkerRole("impl"))
+        directory = self.native.fixture.root / "conf"
+        registry = directory / "models.conf"
+        _ = write_registry(registry, {"roles": {"worker.implement": "claude:opus:high",
+                            f"worker.{target.id}": "codex:gpt-fixture:high"},
+                            "codex.agents": {"gpt-fixture": "high"}}, update=True)
+        added = test_holds.add_fixture_hold("codex", self.prompt, datetime.now(timezone.utc) + timedelta(hours=1))
+        self.assertEqual(added.returncode, 0, added.stdout + added.stderr)
+        arguments = ["--role", "implement", "--cwd", str(self.project), "--phase", "7", "--prompt", str(self.prompt),
+                     "--paths", str(self.paths), "--session-dir", str(self.session_dir)]
+        before = len(self.native.fixture.world.launches)
+        state = self.session_dir / "progress_history_state.json"
+        initial = state.read_bytes()
+        for selection in ([], ["--to", target.name]):
+            with self.subTest(selection=selection):
+                result = invoke_assignment(arguments + selection, os.environ.copy())
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertIn(test_holds.WORKER_HOLD_QUOTE, result.stderr)
+                self.assertEqual(state.read_bytes(), initial)
+                self.assertEqual(len(self.native.fixture.world.launches), before)
+        _ = write_registry(registry, {"roles": {"worker.implement": "codex:gpt-fixture:high",
+                            f"worker.{target.id}": "claude:opus:high"},
+                            "claude.agents": {"opus": "medium,high"}}, update=True)
+        result = invoke_assignment(arguments + ["--to", target.name, "--effort", "medium"], os.environ.copy())
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        family, native, _ = self.native.fixture.world.requests[-1]
+        self.assertEqual(family, "claude")
+        self.assertEqual(native[native.index("--model") + 1], "opus")
+        self.assertEqual(native[native.index("--effort") + 1], "medium")
+        active = staff.snapshot().by_id(target.id)
+        self.assertIsNotNone(active)
+        assert active is not None
+        self.assertEqual(active.parent, staff.ReportsTo(parent.id))
+
     def test_claude_worker_returns_through_start_and_then_follows_its_codex_thread(self) -> None:
         self.commit_project()
         cases = ((False, True), (True, True), (True, False))
@@ -1460,6 +1499,44 @@ class AssignLauncherTests(HookAssignmentFixture):
         self.assertEqual(second[second.index("--model") + 1], "gpt-other-sol")
         self.assertIn('model_reasoning_effort="max"', second)
         self.assertEqual(self.turn_starts, 2)
+
+    def test_legacy_worker_start_reads_the_registry_as_on_main(self) -> None:
+        with patch.object(models_registry, "registry_text", wraps=models_registry.registry_text) as read:
+            _ = self.successful("implement", "--new-worker", "i1716-00e4a339-6-read-count")
+        # The base reads the launch policy, the member account settings, and the pass digest.
+        self.assertEqual([call.args for call in read.call_args_list], [(self.registry,), (self.registry,), ()])
+
+    def test_legacy_codex_hold_refuses_explicit_effort_before_catalog_refresh(self) -> None:
+        added = test_holds.add_fixture_hold("codex", self.prompt, datetime.now(timezone.utc) + timedelta(hours=1))
+        self.assertEqual(added.returncode, 0, added.stdout + added.stderr)
+        with (patch.object(models_registry, "_sync_catalog") as sync,
+              patch.object(models_registry, "registry_text", wraps=models_registry.registry_text) as read):
+            result = self.launch("implement", "--effort", "medium")
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn(test_holds.WORKER_HOLD_QUOTE, result.stderr)
+        sync.assert_not_called()
+        read.assert_called_once_with(self.registry)
+
+    def test_legacy_assignment_refreshes_the_catalog_once_for_explicit_options(self) -> None:
+        def refresh(path: Path, _environment: dict[str, str]) -> None:
+            self.assertEqual(path, self.registry)
+            _ = write_registry(path, {"codex.agents": {"gpt-refreshed-sol": "high"}}, update=True)
+
+        with (patch.object(models_registry, "_sync_catalog", side_effect=refresh) as sync,
+              patch.object(worker, "assign", wraps=worker.assign) as dispatch):
+            _ = self.successful("implement", "--new-worker", "i1716-00e4a339-6-refresh-model",
+                                "--model", "gpt-refreshed-sol")
+            sync.assert_called_once()
+            sync.reset_mock()
+            _ = self.successful("implement", "--new-worker", "i1716-00e4a339-6-refresh-effort", "--effort", "medium")
+            sync.assert_called_once()
+        model_call, effort_call = dispatch.call_args_list
+        model_policy = cast(object, model_call.kwargs["policy"])
+        effort_policy = cast(object, effort_call.kwargs["policy"])
+        assert isinstance(model_policy, worker_panes.LaunchPolicy)
+        assert isinstance(effort_policy, worker_panes.LaunchPolicy)
+        self.assertEqual(model_policy.settings.model, "gpt-refreshed-sol")
+        self.assertEqual(effort_policy.settings.effort, "medium")
 
     def test_native_assignment_retains_unknown_workers(self) -> None:
         self.commit_project()

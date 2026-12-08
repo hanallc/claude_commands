@@ -21,6 +21,7 @@ from scripts.herdr import pane_launch
 from scripts.lib import unit_runs
 from scripts.lib.transcripts import open_transcript, transcript_paths, uncompressed_path
 from scripts.production import staff, session_staff
+from scripts.production.development_roles import is_test_role
 from scripts.agents.stop_results import ReleaseSource, SourceReleased
 
 
@@ -205,6 +206,47 @@ def admit(name: str, run: Path, *, reference: str = "") -> WorkerStartAllowed:
         raise
     except (staff.StaffRefused, staff.StaffUnreadable, staff.StaffNotFound, OSError, ValueError) as error:
         raise AdmissionRefused(f"staff: {name}: not opened: {error}".replace("\n", " ")) from error
+
+
+def admit_switch_worker(expected: staff.StaffRow, run: Path) -> WorkerStartAllowed:
+    """Check the continuing worker and its run before stopping its source."""
+    if expected.kind != "worker" or not is_test_role(expected.name):
+        raise AdmissionRefused(f"{expected.id}: the member is outside the test worker switch")
+    try:
+        record = staff.authority_snapshot()
+        row = record.by_id(expected.id)
+        if (row is None or row.kind != "worker"
+                or (row.name, row.current_session, row.ownership, row.role, row.parent, row.design_claim, row.paused, row.exited)
+                != (expected.name, expected.current_session, expected.ownership, expected.role, expected.parent,
+                    expected.design_claim, expected.paused, expected.exited)):
+            raise AdmissionRefused(f"{expected.id}: worker owner changed")
+        if (isinstance(row.design_claim, staff.DesignWorkerClaim)
+                or isinstance(row.role, staff.KnownWorkerRole) and row.role.value in ("astra-designer", "astra-reviewer")):
+            raise AdmissionRefused(f"{row.name}: document jobs keep their family")
+        if not isinstance(row.role, staff.KnownWorkerRole):
+            raise AdmissionRefused(f"{row.name}: dispatch role is unavailable")
+        if not isinstance(row.parent, staff.ReportsTo) or record.by_id(row.parent.id) is None:
+            raise AdmissionRefused(f"{row.name}: worker parent is unavailable")
+        run_owner = unit_runs.run_owner(unit_runs.read_run_fields(run, strict=True), record)
+        if isinstance(run_owner, staff.StaffRow) and run_owner.id != row.parent.id:
+            raise AdmissionRefused(f"{row.name}: the worker run belongs to another member")
+        return WorkerStartAllowed(row.name, row.parent.id, run, ExistingWorkerSlot(row))
+    except AdmissionRefused:
+        raise
+    except (OSError, ValueError) as error:
+        raise AdmissionRefused(f"{expected.name}: cannot check worker admission: {error}") from error
+
+
+def publish_switch_worker(allowed: WorkerStartAllowed, fenced: staff.StaffRow, destination: str,
+                          proof: staff.NativeOwnerStart, *, launch_home: staff.SessionHome) -> PublishedWorker:
+    """Publish the verified worker before its controller releases work."""
+    if (not isinstance(allowed.slot, ExistingWorkerSlot)
+            or (fenced.id, fenced.kind, fenced.name, fenced.parent, fenced.role, fenced.current_session)
+            != (allowed.slot.row.id, "worker", allowed.name, staff.ReportsTo(allowed.parent),
+                allowed.slot.row.role, allowed.slot.row.current_session)):
+        raise AdmissionRefused(f"{allowed.name}: the fenced worker does not match admission")
+    row = staff.publish_switch_owner(fenced, staff.native_id(destination), proof, home=launch_home)
+    return PublishedWorker(row)
 
 
 def member(run: Path, name: str, record: staff.StaffSnapshot | None = None) -> staff.StaffRow | None:

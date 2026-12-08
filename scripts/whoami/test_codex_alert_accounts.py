@@ -662,7 +662,7 @@ always=director
               patch.object(accounts, "pick", side_effect=AssertionError("brief wait picked fallback"))):
             for _attempt in range(2):
                 _ = quota_alert.blocked([self.note(1, "active", 80)], source, self.now,
-                    codex_readings=readings, window=refusals.KnownWindow("five_hour"))
+                    selection=readings, window=refusals.KnownWindow("five_hour"))
         swap.assert_not_called()
         waits = moves.read_moves()
         self.assertEqual([row["kind"] for row in waits], ["waited"])
@@ -697,9 +697,9 @@ always=director
         with (patch.object(accounts, "pick", side_effect=AssertionError("queued reset wait picked an account")),
               patch.object(accounts, "swap", side_effect=AssertionError("queued reset wait moved workers"))):
             lines = quota_alert.blocked([self.note(1, "active", 80)], source, self.now,
-                codex_readings=readings, window=refusals.KnownWindow(window))
+                selection=readings, window=refusals.KnownWindow(window)).lines
             _ = quota_alert.blocked([self.note(1, "active", 80)], source, self.now + timedelta(minutes=2),
-                codex_readings=readings, window=refusals.KnownWindow(window))
+                selection=readings, window=refusals.KnownWindow(window))
             waits = moves.read_moves()
             self.assertEqual([row["kind"] for row in waits], ["waited"])
             waited = waits[0]
@@ -738,7 +738,7 @@ always=director
                 readings = self.readings(source, report, self.report(target, 80))
                 with patch.object(accounts, "swap", wraps=accounts.swap) as swap:
                     _ = quota_alert.blocked([self.note(1, "active", 80)], source, self.now,
-                        codex_readings=readings, window=refusals.KnownWindow(window))
+                        selection=readings, window=refusals.KnownWindow(window))
                 swap.assert_called_once()
                 self.assertEqual(agent_accounts.workers_home(), target.home)
         self.assertFalse(any(row["kind"] == "waited" for row in moves.read_moves()))
@@ -752,7 +752,7 @@ always=director
         self.save_room(ample, 90, reset=self.now + timedelta(days=2))
         readings = self.readings(source, self.report(source, 0), early, late)
         _ = quota_alert.blocked([self.note(1, "active", 0)], source, self.now,
-            codex_readings=readings, window=refusals.KnownWindow("weekly"))
+            selection=readings, window=refusals.KnownWindow("weekly"))
         self.assertEqual(agent_accounts.workers_home(), soon.home)
         self.assertIn("direct=codex", registry_view())
 
@@ -764,8 +764,8 @@ always=director
         with (patch.object(quota_alert, "relay", return_value=None) as relay,
               patch("socket.gethostname", return_value=role_map.ROLE_MAP_HOST)):
             for director, worker in workers:
-                log = quota_alert.blocked([note], source, self.now, codex_readings=readings,
-                    stopped=quota_alert.StoppedWorker(director, worker))
+                log = quota_alert.blocked([note], source, self.now, selection=readings,
+                    stopped=quota_alert.StoppedWorker(director, worker)).lines
                 self.assertIn(f"quota relay {worker} -> {director}: sent", log)
                 with quota_alert.state_file() as state:
                     self.assertIsInstance(state["fallback"], quota_alert.AccountCodexQuotaFallback)
@@ -775,7 +775,7 @@ always=director
                 self.assertEqual(recipient, f"session:{director}")
                 self.assertEqual(text, quota_alert.stopped_worker_relay(worker, quota_alert.NO_WORKER_MODE_STARTED))
                 self.assertIsNone(key)
-            _ = quota_alert.blocked([note], source, self.now, codex_readings=readings,
+            _ = quota_alert.blocked([note], source, self.now, selection=readings,
                                     stopped=quota_alert.StoppedWorkerUnknown())
             self.assertEqual(relay.call_count, 2)
 
@@ -871,7 +871,7 @@ always=director
                       patch.object(accounts, "swap", wraps=accounts.swap) as swap,
                       patch.object(quota_alert, "switch_to_claude") as fallback):
                     _ = quota_alert.blocked([self.note(1, "active", 0)], old, self.now,
-                        codex_readings=readings, window=window)
+                        selection=readings, window=window)
                 swap.assert_not_called()
                 fallback.assert_not_called()
                 self.assertEqual(agent_accounts.workers_home(), current.home)
@@ -907,7 +907,7 @@ always=director
             _ = quota_alert.refresh(notes, None, self.now, codex_readings=readings)
             self.assertEqual(write.call_count, 1)
         with patch.object(usage_store, "write", wraps=usage_store.write) as write:
-            _ = quota_alert.blocked(notes, old, self.now, codex_readings=readings)
+            _ = quota_alert.blocked(notes, old, self.now, selection=readings)
             self.assertEqual(write.call_count, 1)
 
     def test_unknown_refusal_ignores_environment_window_and_time(self) -> None:
@@ -918,7 +918,7 @@ always=director
         with patch.dict(os.environ, {"ACCOUNT_REFUSAL_WINDOW": "five_hour",
                 "ACCOUNT_REFUSAL_AT": (self.now - timedelta(seconds=1)).isoformat()}):
             _ = quota_alert.blocked([self.note(1, "active", 80)], old, self.now,
-                codex_readings=readings, window=refusals.UnknownWindow())
+                selection=readings, window=refusals.UnknownWindow())
         refusal = refusals.load()[refusals.key("codex", old.login)]
         self.assertEqual(refusal.window, refusals.UnknownWindow())
         self.assertEqual(refusal.at, self.now)
@@ -936,7 +936,7 @@ always=director
         readings = quota_alert.CodexAlertPassReadings(initial.workers, old, tuple(
             quota_alert.CodexHomeReading(item.home, item.report, observed_at) for item in initial.checked_homes))
         _ = quota_alert.blocked([self.note(1, "active", 80)], old, observed_at,
-            codex_readings=readings, refused_at=quota_alert.RefusedAt(self.now + timedelta(microseconds=1)))
+            selection=readings, refused_at=quota_alert.RefusedAt(self.now + timedelta(microseconds=1)))
         self.assertEqual(refusals.load()[refusals.key("codex", old.login)].window, refusals.KnownWindow("five_hour"))
         self.assertEqual([entry["kind"] for entry in moves.read_moves()], ["waited"])
 
@@ -946,7 +946,7 @@ always=director
         self.save_room(target, 1)
         readings = self.readings(old, self.report(old, 0), self.report(target))
         with patch.object(accounts, "swap", side_effect=accounts.AccountsError("destination unavailable")):
-            log = quota_alert.blocked([self.note(1, "active", 0)], old, self.now, codex_readings=readings)
+            log = quota_alert.blocked([self.note(1, "active", 0)], old, self.now, selection=readings).lines
         self.assertEqual(agent_accounts.workers_home(), old.home)
         self.assertIn("direct=claude", registry_view())
         self.assertTrue(any("workers could not move" in text and "destination unavailable" in text for text in log))
@@ -959,7 +959,7 @@ always=director
         readings = self.readings(old, self.report(old, 0), self.report(target, 50))
         with (patch.object(accounts, "swap", side_effect=accounts.AccountsError("fixture move failed")) as swap,
               patch.object(quota_alert, "edit_registry", return_value="fixture switch failed")):
-            log = quota_alert.blocked([self.note(1, "active", 0)], old, self.now, codex_readings=readings)
+            log = quota_alert.blocked([self.note(1, "active", 0)], old, self.now, selection=readings).lines
         self.assertEqual(swap.call_args.args[:2], ("workers", "codex2"))
         self.assertTrue(any("fixture switch failed" in line for line in log), log)
         self.assertEqual(self.pushes, [])
@@ -972,8 +972,8 @@ always=director
         with (patch.object(quota_alert, "switch_to_claude") as fallback,
               patch.object(accounts, "swap", wraps=accounts.swap) as swap):
             log = quota_alert.blocked([self.note(1, "active", 0)], old, self.now,
-                codex_readings=readings, window=refusals.KnownWindow("weekly"),
-                stopped=quota_alert.StoppedWorker("director-a", "impl"))
+                selection=readings, window=refusals.KnownWindow("weekly"),
+                stopped=quota_alert.StoppedWorker("director-a", "impl")).lines
         fallback.assert_not_called()
         self.assertEqual(self.pushes, [])
         self.assertEqual(self.relayed, [quota_alert.stopped_worker_relay("impl", quota_alert.WorkersMoved("codex2"))])
@@ -1006,7 +1006,7 @@ always=director
                 self.now - timedelta(minutes=11) if item.home == old.home else self.now)
             for item in readings.checked_homes))
         _ = quota_alert.blocked([self.note(1, "active", 1)], old, self.now,
-            codex_readings=readings, window=refusals.UnknownWindow())
+            selection=readings, window=refusals.UnknownWindow())
         self.assertEqual(agent_accounts.workers_home(), target.home)
         self.assertEqual(refusals.load()[refusals.key("codex", old.login)].window,
                          refusals.UnknownWindow())
@@ -1023,8 +1023,8 @@ always=director
         log: list[str] = []
         for _attempt in range(2):
             log += quota_alert.blocked([self.note(1, "active", 80)], old, self.now,
-                codex_readings=readings, window=refusals.KnownWindow("five_hour"),
-                stopped=quota_alert.StoppedWorker("director-a", "impl"))
+                selection=readings, window=refusals.KnownWindow("five_hour"),
+                stopped=quota_alert.StoppedWorker("director-a", "impl")).lines
         waits = quota_alert.stopped_worker_relay("impl", quota_alert.WorkersWaitForReset(quota_alert.reset_display(refusals.KnownReset(reset))))
         self.assertEqual(self.relayed, [waits, waits])
         self.assertEqual(agent_accounts.workers_home(), old.home)
@@ -1052,7 +1052,7 @@ always=director
                 report.five_hour = Quota("5-hour", 100, self.now + offset)
                 readings = self.readings(old, report, self.report(target, 1))
                 _ = quota_alert.blocked([self.note(1, "active", 80)], old, self.now,
-                    codex_readings=readings, window=refusals.KnownWindow("five_hour"))
+                    selection=readings, window=refusals.KnownWindow("five_hour"))
                 self.assertEqual(agent_accounts.workers_home(), target.home)
                 self.assertFalse(any(text.startswith("workers wait") for text in self.sent))
 
@@ -1064,7 +1064,7 @@ always=director
         report.five_hour = Quota("5-hour", 100, None)
         readings = self.readings(old, report, self.report(target, 1))
         _ = quota_alert.blocked([self.note(1, "active", 80)], old, self.now,
-            codex_readings=readings, window=refusals.KnownWindow("five_hour"))
+            selection=readings, window=refusals.KnownWindow("five_hour"))
         self.assertEqual(agent_accounts.workers_home(), target.home)
         self.assertIsInstance(refusals.load()[refusals.key("codex", old.login)].reset, refusals.NoResetKnown)
 
@@ -1076,7 +1076,7 @@ always=director
         report.five_hour = Quota("5-hour", 100, reset)
         readings = self.readings(old, report, self.report(target, 1))
         _ = quota_alert.blocked([self.note(1, "active", 80)], old, self.now,
-            codex_readings=readings, window=refusals.UnknownWindow(), refused_at=quota_alert.RefusedAt(self.now - timedelta(seconds=1)))
+            selection=readings, window=refusals.UnknownWindow(), refused_at=quota_alert.RefusedAt(self.now - timedelta(seconds=1)))
         held = refusals.load()[refusals.key("codex", old.login)]
         self.assertEqual(held.window, refusals.KnownWindow("five_hour"))
         self.assertEqual(held.reset, refusals.KnownReset(reset))
@@ -1096,7 +1096,7 @@ always=director
                     for item in reports.checked_homes))
                 now = max(self.now, observed_at)
                 _ = quota_alert.blocked([self.note(1, "active", weekly)], old, now,
-                    codex_readings=readings, window=refusals.UnknownWindow(), refused_at=quota_alert.RefusedAt(self.now))
+                    selection=readings, window=refusals.UnknownWindow(), refused_at=quota_alert.RefusedAt(self.now))
                 self.assertEqual(refusals.load()[refusals.key("codex", old.login)].window,
                                  refusals.UnknownWindow())
                 self.assertEqual(agent_accounts.workers_home(), target.home)
@@ -1107,7 +1107,7 @@ always=director
         self.save_room(target, 0)
         readings = self.readings(old, self.report(old, 0), self.report(target, 0))
         _ = quota_alert.blocked([self.note(1, "active", 0)], old, self.now,
-            codex_readings=readings, window=refusals.KnownWindow("weekly"))
+            selection=readings, window=refusals.KnownWindow("weekly"))
         self.assertIn("direct=claude", registry_view())
         self.assertEqual(self.relayed, [])
         self.assertTrue(any(row["kind"] == "routed to claude" for row in moves.read_journal()))
@@ -1173,7 +1173,7 @@ always=director
         readings = self.readings(old, self.report(old, 0), self.report(target, 1))
         with patch.object(accounts, "write_role_map", side_effect=OSError("fixture workers role write failed")) as write:
             _ = quota_alert.blocked([self.note(1, "active", 0)], old, self.now,
-                codex_readings=readings, window=refusals.KnownWindow("weekly"))
+                selection=readings, window=refusals.KnownWindow("weekly"))
         write.assert_called_once()
         self.assertEqual(agent_accounts.workers_home(), old.home)
         entries = moves.read_moves()
@@ -1190,7 +1190,7 @@ always=director
         self.save_room(target, 0)
         readings = self.readings(old, self.report(old, 0), self.report(target, 0))
         _ = quota_alert.blocked([self.note(1, "active", 0)], old, self.now,
-            codex_readings=readings, window=refusals.KnownWindow("weekly"))
+            selection=readings, window=refusals.KnownWindow("weekly"))
         self.assertIn("direct=claude", registry_view())
         later = self.now + timedelta(minutes=1)
         recovered = quota_alert.CodexAlertPassReadings(readings.workers, old,
@@ -1284,7 +1284,7 @@ always=director
         readings = self.readings(a, self.report(a, 0), self.report(b, 90))
         advice = quota_alert.codex_swap_line(readings, self.now)
         _ = quota_alert.blocked([self.note(1, "active", 0)], a, self.now,
-            codex_readings=readings, window=refusals.KnownWindow("weekly"))
+            selection=readings, window=refusals.KnownWindow("weekly"))
         text = advice + "\n" + "\n".join(self.sent)
         self.assertNotIn("default", text.lower())
         self.assertIn("workers", text)
@@ -1341,7 +1341,7 @@ always=director
             with self.subTest(refusing=refusing):
                 self.sent.clear()
                 lines = quota_alert.blocked([self.note(1, "inactive", 0), self.note(2, "active", 90)],
-                    refusing, self.now, codex_readings=readings)
+                    refusing, self.now, selection=readings).lines
                 self.assertIn("codex", " ".join(lines).lower())
                 with quota_alert.state_file() as state:
                     self.assertIsInstance(state["fallback"], quota_alert.NoCodexQuotaFallback)
@@ -1350,7 +1350,7 @@ always=director
     def test_selected_refusal_owns_fallback_and_credits_restore_only_after_refusal_reset(self) -> None:
         a = self.account(1)
         readings = self.readings(a, self.report(a, 0))
-        _ = quota_alert.blocked([self.note(1, "active", 0)], a, self.now, codex_readings=readings, window=refusals.KnownWindow("weekly"))
+        _ = quota_alert.blocked([self.note(1, "active", 0)], a, self.now, selection=readings, window=refusals.KnownWindow("weekly"))
         with quota_alert.state_file() as state:
             fallback = state["fallback"]
             self.assertIsInstance(fallback, quota_alert.AccountCodexQuotaFallback)
@@ -1408,7 +1408,7 @@ always=director
         async def live(home: Path) -> Report:
             return self.report(a if home == a.home else b, 0 if home == a.home else 80)
         with patch.object(quota_alert, "codex_live", side_effect=live), patch.object(quota_alert, "tell_user", wraps=self.push) as push:
-            log = quota_alert.blocked([self.note(1, "active", 0)], a)
+            log = quota_alert.blocked([self.note(1, "active", 0)], a).lines
         self.assertIn("workers moved from codex1 to codex2", "\n".join(log))
         self.assertEqual(agent_accounts.workers_home(), b.home)
         push.assert_not_called()
@@ -1437,7 +1437,7 @@ always=director
                 reset_registry(REGISTRY)
                 readings = self.readings(selected, self.report(a, left), self.report(b, 90))
                 _ = quota_alert.blocked([self.note(1, "inactive", left), self.note(2, "active", 90)],
-                    a, self.now, codex_readings=readings)
+                    a, self.now, selection=readings)
                 with quota_alert.state_file() as state:
                     self.assertEqual(state["episodes"], {})
                 self.sent.clear()
@@ -1465,7 +1465,7 @@ always=director
         a, b, c = self.account(1), self.account(2), self.account(3)
         readings = self.readings(b, self.report(a, 0), self.report(b, 0), self.report(c, 80))
         with patch.object(quota_alert, "tell_user", wraps=self.push) as push:
-            lines = quota_alert.blocked([self.note(1, "inactive", 0)], a, self.now, codex_readings=readings)
+            lines = quota_alert.blocked([self.note(1, "inactive", 0)], a, self.now, selection=readings).lines
         push.assert_not_called()
         self.assertEqual(self.sent, [])
         self.assertIn("quota status codex1: Codex refused work on codex1, the outgoing account. Nothing switched to Claude.", lines)
@@ -1473,7 +1473,7 @@ always=director
     def test_failed_restoration_is_attempted_and_reported_once(self) -> None:
         a = self.account(1)
         _ = quota_alert.blocked([self.note(1, "active", 0)], a, self.now,
-            codex_readings=self.readings(a, self.report(a, 0)))
+            selection=self.readings(a, self.report(a, 0)))
         self.now += timedelta(seconds=1)
         funded = self.readings(a, self.report(a, 90))
         self.sent.clear()
@@ -1498,9 +1498,9 @@ always=director
         a = self.account(1)
         readings = self.readings(a, self.report(a, 90))
         unknown = agent_accounts.UnknownCodexAccount(a.home, "sign-in unreadable")
-        log = quota_alert.blocked([], unknown, self.now, codex_readings=readings)
+        log = quota_alert.blocked([], unknown, self.now, selection=readings).lines
         self.assertTrue(any("refusing account unknown" in line for line in log), log)
-        _ = quota_alert.blocked([], unknown, self.now, codex_readings=readings)
+        _ = quota_alert.blocked([], unknown, self.now, selection=readings)
         self.assertEqual(self.relayed, [])
         with quota_alert.state_file() as state:
             self.assertEqual(state["episodes"], {})
@@ -1510,7 +1510,7 @@ always=director
         note = self.note(1, "active", 0)
         low = self.readings(a, self.report(a, 0))
         _ = quota_alert.alert([note], self.now, codex_readings=low)
-        _ = quota_alert.blocked([note], a, self.now, codex_readings=low, window=refusals.KnownWindow("weekly"))
+        _ = quota_alert.blocked([note], a, self.now, selection=low, window=refusals.KnownWindow("weekly"))
         self.now += timedelta(days=3)
         funded = self.readings(a, self.report(a, 0, "19", five_left=0))
         _ = quota_alert.alert([note], self.now, codex_readings=funded)
@@ -1521,10 +1521,10 @@ always=director
         low = self.readings(a, self.report(a, 0))
         with patch.object(quota_alert, "relay", wraps=self.relay) as relay, patch.object(
                 quota_alert, "tell_user", wraps=self.push) as push:
-            _ = quota_alert.blocked([note], a, self.now, codex_readings=low)
+            _ = quota_alert.blocked([note], a, self.now, selection=low)
             relay.assert_not_called()
             push.assert_not_called()
-            _ = quota_alert.blocked([note], a, self.now, codex_readings=low)
+            _ = quota_alert.blocked([note], a, self.now, selection=low)
             relay.assert_not_called()
             push.assert_not_called()
         self.assertIn("direct=claude", registry_view())
@@ -1532,7 +1532,7 @@ always=director
     def test_outgoing_refusal_does_not_silence_a_later_selected_move(self) -> None:
         a, b = self.account(1), self.account(2)
         _ = quota_alert.blocked([self.note(1, "inactive", 80)], a, self.now,
-            codex_readings=self.readings(b, self.report(a, 80), self.report(b, 80)))
+            selection=self.readings(b, self.report(a, 80), self.report(b, 80)))
         self.assertIn("direct=codex", registry_view())
         selected = self.readings(a, self.report(a, 0), self.report(b, 80))
         note = self.note(1, "active", 0)
@@ -1542,7 +1542,7 @@ always=director
         self.sent.clear()
         with patch.object(quota_alert, "relay", wraps=self.relay) as relay, patch.object(
                 quota_alert, "tell_user", wraps=self.push) as push:
-            _ = quota_alert.blocked([note], a, self.now, codex_readings=selected)
+            _ = quota_alert.blocked([note], a, self.now, selection=selected)
             relay.assert_not_called()
             push.assert_not_called()
         self.assertIn("direct=codex", registry_view())
@@ -1559,7 +1559,7 @@ always=director
             for count, attempted_failure in ((1, "editor unavailable"), (1, "editor unavailable"),
                                         (2, "registry is read only"), (2, "registry is read only"),
                                         (2, "editor unavailable")):
-                log = quota_alert.blocked([note], a, self.now, codex_readings=readings)
+                log = quota_alert.blocked([note], a, self.now, selection=readings).lines
                 relay.assert_not_called()
                 self.assertEqual(push.call_count, count)
                 self.assertEqual(cast(RenderedPush, push.call_args.args[0]).id, "quota.codex_refused")

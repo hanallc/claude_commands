@@ -15,14 +15,17 @@ import shlex
 import subprocess
 import sys
 from collections.abc import Callable, Generator, Mapping, Sequence
-from contextlib import ExitStack, contextmanager
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
-from dataclasses import replace
+from dataclasses import dataclass, replace
+from datetime import datetime, timezone
 from enum import StrEnum
+from importlib import import_module
 from pathlib import Path
-from typing import TYPE_CHECKING, ClassVar, Literal, NamedTuple, cast, final, get_args
+from typing import TYPE_CHECKING, ClassVar, Literal, NamedTuple, Protocol, TypedDict, cast, final, get_args
 
 from scripts.lib import conf, conf_reads, registry_rows
+from scripts.production.development_roles import is_test_role
 from scripts.lib.registry_rows import parse_registry as parse_registry
 from scripts.lib.registry_rows import registry_path as registry_path
 from scripts.lib.operation_environment import CliConfiguration as CliConfiguration
@@ -35,6 +38,7 @@ from scripts.lib.atomic_file import write_text_atomic
 if TYPE_CHECKING:
     from scripts.lib import waiting_rows
     from scripts.production import staff
+    from scripts.whoami import agent_accounts
 
 DEFAULT_PATH = Path("~/.claude/config/models.conf").expanduser()
 REGISTRY_PATH = "config/models.conf"
@@ -70,6 +74,12 @@ class LaunchModelConfiguration(ConfigurationSources):
 
     def environment(self, environment: Mapping[str, str]) -> dict[str, str]:
         return _environment(environment, OPERATION_ENVIRONMENT[0], self)
+
+
+def roles_configured(configuration: ConfigurationSources | str) -> bool:
+    """Check for the roles section, including an empty section."""
+    rows = registry_rows.records(configuration) if isinstance(configuration, str) else configuration.rows
+    return any(row.section == "roles" for row in rows)
 
 
 class UnreadableLaunchModelConfiguration(LaunchModelConfiguration):
@@ -158,6 +168,37 @@ def _configuration_move_marker(path: Path, cli_path: Path) -> Path | None:
     return git_directory / "waiting-rows.move" if git_directory.is_dir() else None
 
 
+class ConfigurationPair(NamedTuple):
+    models: str
+    cli: str
+    cli_exists: bool = True
+
+    @property
+    def hashes(self) -> tuple[str, str]:
+        return (hashlib.sha256(self.models.encode()).hexdigest(),
+                hashlib.sha256(self.cli.encode()).hexdigest() if self.cli_exists else "absent")
+
+
+class MigrationSelection(NamedTuple):
+    profile: RoleProfile
+    tier: str
+
+
+class RoleMigrationPreview(NamedTuple):
+    parent: str
+    before: ConfigurationPair
+    after: ConfigurationPair
+    diffs: dict[str, str]
+    selections: dict[str, MigrationSelection]
+
+
+def _configuration_at(checkout: Path, commit: str) -> ConfigurationPair:
+    models = _git(checkout, "show", f"{commit}:{REGISTRY_PATH}", strip_output=False)
+    cli_exists = bool(_git(checkout, "ls-tree", commit, "--", CLI_PATH))
+    cli = _git(checkout, "show", f"{commit}:{CLI_PATH}", strip_output=False) if cli_exists else ""
+    return ConfigurationPair(models, cli, cli_exists)
+
+
 def _read_configuration_pair(path: Path, cli_path: Path, marker: Path | None) -> tuple[str, CliConfiguration]:
     if marker is None:
         return registry_text(path), _read_cli(cli_path)
@@ -171,11 +212,8 @@ def _read_configuration_pair(path: Path, cli_path: Path, marker: Path | None) ->
 
 
 def _committed_pair(checkout: Path, cli_path: Path) -> tuple[str, CliConfiguration]:
-    commit = _git(checkout, "rev-parse", "HEAD")
-    text = _git(checkout, "show", f"{commit}:{REGISTRY_PATH}", strip_output=False)
-    cli = (_git(checkout, "show", f"{commit}:{CLI_PATH}", strip_output=False)
-           if _git(checkout, "ls-tree", commit, "--", CLI_PATH) else "")
-    return text, CliConfiguration(cli_path, cli)
+    pair = _configuration_at(checkout, _git(checkout, "rev-parse", "HEAD"))
+    return pair.models, CliConfiguration(cli_path, pair.cli)
 
 
 def launch_configuration(environment: Mapping[str, str], *, registry: Path | None = None) -> LaunchModelConfiguration:
@@ -283,36 +321,49 @@ _WORKER_TASKS = {
 }
 
 
-class ProducerProfile(NamedTuple):
+class NativeDefaultEffort(NamedTuple):
+    """Let the native client select its effort."""
+
+
+class ConfiguredEffort(NamedTuple):
+    name: str
+
+
+class RoleProfile(NamedTuple):
     family: Literal["claude", "codex"]
     model: str
-    effort: str
+    effort: NativeDefaultEffort | ConfiguredEffort
 
     def value(self) -> str:
-        return f"{self.family}:{self.model}:{self.effort}"
+        effort = self.effort.name if isinstance(self.effort, ConfiguredEffort) else ""
+        return f"{self.family}:{self.model}:{effort}"
 
     def model_pair(self) -> str:
-        return f"{self.model}:{self.effort}" if self.effort else self.model
+        return f"{self.model}:{self.effort.name}" if isinstance(self.effort, ConfiguredEffort) else self.model
 
 
-def parse_role_profile(value: str) -> ProducerProfile:
+def role_profile(family: Literal["claude", "codex"], model: str, effort: str) -> RoleProfile:
+    return RoleProfile(family, model, ConfiguredEffort(effort) if effort else NativeDefaultEffort())
+
+
+def parse_role_profile(value: str) -> RoleProfile:
     match value.split(":"):
         case ["claude" | "codex" as family, model, effort] if model:
-            return ProducerProfile(family, model, effort)
+            return role_profile(family, model, effort)
         case _:
             raise ValueError("expected <family>:<model>:<effort>")
 
 
-def parse_producer_profile(value: str) -> ProducerProfile:
+def parse_producer_profile(value: str) -> RoleProfile:
     match value.split(":"):
         case ["claude" | "codex" as family, model, effort] if model and effort:
-            return ProducerProfile(family, model, effort)
+            return RoleProfile(family, model, ConfiguredEffort(effort))
         case _:
             raise ValueError("expected <family>:<model>:<effort>")
 
 
 class ResolvedProfile(NamedTuple):
-    triple: ProducerProfile
+    triple: RoleProfile
     key: str
     expanded_model: str
     revision: str
@@ -388,11 +439,52 @@ def _profile_keys(role: str, name: str, parent: str, staff_id: str, task: str,
     return (qualified_key, bare_key, default_key) if unique_name else (qualified_key, default_key)
 
 
-def _unit_address(record: staff.StaffSnapshot, row: staff.StaffRow) -> str:
+def _unit_parent(record: staff.StaffSnapshot, row: staff.StaffRow) -> staff.StaffRow:
     parent = record.parent_of(row)
     if parent is None or parent.kind != "showrunner":
         raise ValueError(f"unit {row.name!r} ({row.id}) has no verified showrunner")
-    return f"{parent.name}/{row.name}"
+    return parent
+
+
+def _unit_address(record: staff.StaffSnapshot, row: staff.StaffRow) -> str:
+    return f"{_unit_parent(record, row).name}/{row.name}"
+
+
+def _unit_namesakes(record: staff.StaffSnapshot, row: staff.StaffRow,
+                    members: Sequence[staff.StaffRow]) -> tuple[staff.StaffRow, ...]:
+    namesakes = tuple(other for other in members if other.kind == "unit" and other.name == row.name)
+    if any(other.id != row.id and other.parent == row.parent for other in namesakes):
+        raise ValueError(f"unit address {_unit_address(record, row)!r} has multiple owners")
+    return namesakes
+
+
+def member_profile_keys(record: staff.StaffSnapshot, row: staff.StaffRow) -> tuple[str, ...]:
+    """Return the named keys a staff row can own in this snapshot."""
+    if row.kind == "unit":
+        parent = _unit_parent(record, row)
+        unique = len(_unit_namesakes(record, row, record.rows)) == 1
+        return _profile_keys("unit", row.name, parent.name, row.id, "", unique)[:-1]
+    return _profile_keys(row.kind, row.name, "", row.id, "", True)[:-1]
+
+
+class ProfileChangePending(ValueError):
+    """An owner operation still holds the profile."""
+
+
+def _test_profile_key(key: str) -> bool:
+    return all(is_test_role(part) for part in key.partition(".")[2].split("/"))
+
+
+def _require_available_profile(keys: Sequence[str], staff_id: str = "", *, test_member: bool = False,
+                               selector: str = "", operation: str = "") -> None:
+    test_keys = tuple(key for key in keys if _test_profile_key(key))
+    if not (test_keys or test_member):
+        return
+    from scripts.production import staff
+
+    pending = staff.pending_profile_owner(test_keys, staff.StaffId(staff_id), selector, operation=operation)
+    if pending:
+        raise ProfileChangePending(f"profile change pending for {', '.join(pending)}")
 
 
 def resolve_profile_owner(role: str, selector: str,
@@ -409,6 +501,13 @@ def resolve_profile_owner(role: str, selector: str,
     if kind not in ("producer", "showrunner", "unit", "worker"):
         raise ValueError(f"unknown profile role {role!r}")
     members = staff.active(record, kind)
+    selected = record.by_id(staff.StaffId(selector))
+    name = selector.rpartition("/")[2] if kind == "unit" else selector
+    test_member = is_test_role(selected.name if selected is not None else name)
+    if test_member:
+        _require_available_profile((), selected.id if selected is not None else "", test_member=True, selector=selector)
+        if selected is not None and selected.kind == kind and selected not in members:
+            members = (*members, selected)
     owner = next((row for row in members if row.id == selector), None)
     if owner is None:
         matches = [row for row in members if row.name == selector
@@ -422,20 +521,20 @@ def resolve_profile_owner(role: str, selector: str,
         owner = matches[0]
     parent = record.parent_of(owner)
     parent_name = parent.name if parent is not None else ""
-    namesakes = [row for row in members if row.name == owner.name]
-    unique_name = len(namesakes) == 1
     if kind == "unit":
-        _ = _unit_address(record, owner)
-        if not unique_name and any(row.id != owner.id and row.parent == owner.parent for row in namesakes):
-            raise ValueError(f"unit address {_unit_address(record, owner)!r} has multiple owners")
-    elif kind == "worker":
+        _ = _unit_parent(record, owner)
+        namesakes = _unit_namesakes(record, owner, record.rows if is_test_role(owner.name) else members)
+    else:
+        namesakes = tuple(row for row in members if row.kind == kind and row.name == owner.name)
+    unique_name = len(namesakes) == 1
+    if kind == "worker":
         if not isinstance(owner.role, staff.KnownWorkerRole):
             raise ValueError(f"worker {owner.id} has no known pass")
         actual_task = _WORKER_TASKS.get(owner.role.value, "")
         if not actual_task or (task and task != actual_task):
             raise ValueError(f"worker {owner.id} does not own pass {task or owner.role.value}")
         task = actual_task
-    elif not unique_name:
+    elif kind != "unit" and not unique_name:
         raise ValueError(f"{kind} name {owner.name!r} has multiple owners")
     keys = _profile_keys(kind, owner.name, parent_name, owner.id, task, unique_name)
     key = keys[-2] if kind == "unit" and unique_name else keys[0]
@@ -480,7 +579,9 @@ def _owner_profile_keys(role: str, task: str, owner: ProfileOwner) -> tuple[str,
 def resolve_owned_profile(owner: ProfileOwner, snapshot: LaunchModelConfiguration | RegistryEditBase) -> ResolvedProfile:
     """Resolve a profile with the owner's verified addresses and worker pass."""
     role = registry_rows.parse_role_key(owner.key).role
-    return _resolve_profile_keys(role, _owner_profile_keys(role, "", owner), snapshot)
+    keys = _owner_profile_keys(role, "", owner)
+    _require_available_profile(keys, owner.staff_id if isinstance(owner, EnrolledProfileOwner) else "")
+    return _resolve_profile_keys(role, keys, snapshot)
 
 
 def resolve_profile(role: str, name: str, parent: str, staff_id: str, task: str,
@@ -488,6 +589,7 @@ def resolve_profile(role: str, name: str, parent: str, staff_id: str, task: str,
     """Resolve the selected row, or its legacy equivalent, against one snapshot."""
     role, task = _role_task(role, task)
     keys = _profile_keys(role, name, parent, staff_id, task, False)
+    _require_available_profile(keys, staff_id, test_member=is_test_role(name))
     return _resolve_profile_keys(role, keys, snapshot)
 
 
@@ -510,7 +612,7 @@ def _resolve_profile_keys(role: str, keys: tuple[str, ...],
         model, separator, effort = rows.get((f"{section}.{family}", subtask), "").partition(":")
         if not model or (separator and not effort) or ":" in effort:
             raise ValueError(f"{key}: expected a model or model:effort")
-        profile = ProducerProfile(family, model, effort)
+        profile = role_profile(family, model, effort)
     settings = _resolve_settings(
         snapshot, '_agents_resolve_pair "$2" "$3" "$4" "$5"',
         [launch_task, profile.family, profile.model_pair(), key if key in keys else keys[-1]], key)
@@ -542,8 +644,59 @@ class ConditionalProfileEdit(NamedTuple):
     result: ResolvedProfile
 
 
+class SelectProfileOverride(NamedTuple):
+    """Select the current named override for removal."""
+
+
+REMOVE_PROFILE_OVERRIDE = SelectProfileOverride()
+
+
+class RemoveProfileOverride(NamedTuple):
+    """Remove the exact key from the prior preview."""
+
+    key: str
+
+
+class ConditionalUnitRekey(NamedTuple):
+    owner: ProspectiveUnitOwner
+    rows: ConditionalProfileRows
+    result: ResolvedProfile
+
+
 def is_named_profile_key(key: str, role: str) -> bool:
     return key.startswith(role + ".") and key not in ROLE_DEFAULT_KEYS
+
+
+def has_named_profile(owner: EnrolledProfileOwner, snapshot: LaunchModelConfiguration | RegistryEditBase) -> bool:
+    role = registry_rows.parse_role_key(owner.key).role
+    keys = _owner_profile_keys(role, owner.task, owner)[:-1]
+    return any(row.section == "roles" and row.key in keys for row in snapshot.rows)
+
+
+def _owner_for_role_key(key: registry_rows.RoleKey) -> ProfileOwner:
+    encoded = key.encoded()
+    if encoded in ROLE_DEFAULT_KEYS:
+        return RoleDefaultOwner(encoded, key.components[0] if key.role == "worker" else "")
+    from scripts.production import staff
+
+    if key.role in ("designer", "reviewer") and key.components:
+        return AdHocProfileOwner(encoded, key.components[0])
+    record = staff.initial_snapshot()
+    if key.role == "unit" and len(key.components) == 2:
+        parent, name = key.components
+        candidates = [row for row in staff.active(record, "unit") if row.name == name
+                      and (owner := record.parent_of(row)) is not None and owner.name == parent]
+        if len(candidates) != 1:
+            raise ValueError(f"{encoded}: expected one staff owner")
+        selector = candidates[0].id
+    elif key.components:
+        selector = key.components[0]
+    else:
+        raise ValueError(f"{encoded}: expected a default or named profile")
+    owner = resolve_profile_owner(key.role, selector, record)
+    if isinstance(owner, EnrolledProfileOwner) and not is_test_role(owner.name):
+        raise ValueError(f"{encoded}: named {key.role} profiles require a test role")
+    return owner
 
 
 def _profile_preconditions(text: str, scope: ProfileEditScope) -> dict[tuple[str, str], str]:
@@ -567,49 +720,195 @@ def _edit_profiles(text: str, changes: tuple[registry_rows.RowChange, ...]) -> s
     return registry_rows.replay(text, list(changes), False)
 
 
+def _unit_rekey_rows(owner: ProspectiveUnitOwner, snapshot: LaunchModelConfiguration | RegistryEditBase,
+                     keys: tuple[str, ...]) -> ConditionalProfileRows:
+    changes: tuple[registry_rows.RowChange, ...] = ()
+    if not owner.unique_name:
+        bare = f"unit.{registry_rows.encode_component(owner.name)}"
+        keys = (*keys, bare, *owner.existing_unit_keys)
+        if any(row.key == bare and row.section in ("roles", "role_service_tiers") for row in snapshot.rows):
+            if len(owner.existing_unit_keys) != 1:
+                raise ValueError(f"ambiguous role key {bare}: {', '.join(owner.competing_units)}")
+            changes = tuple(registry_rows.move_role_rows(snapshot.text, registry_rows.parse_role_key(bare),
+                registry_rows.parse_role_key(owner.existing_unit_keys[0])))
+    return ConditionalProfileRows(RegistryEditBase(*snapshot), ProfileEditScope(keys, (ROLE_LAUNCH_TASKS["unit"],), ()),
+                                  changes)
+
+
+def _profile_after_edit(edit: ConditionalProfileRows, role: str, keys: tuple[str, ...]) -> ResolvedProfile:
+    base = edit.snapshot
+    text = _edit_profiles(base.text, edit.changes)
+    snapshot = RegistryEditBase(base.path, text, registry_rows.configuration_rows(text), base.cli, base.frozen_catalog)
+    return _resolve_profile_keys(role, keys, snapshot)
+
+
+def prepare_unit_rekey(owner: ProspectiveUnitOwner,
+                       snapshot: LaunchModelConfiguration | RegistryEditBase) -> ConditionalUnitRekey:
+    """Preserve an existing unit's bare profile before a namesake enrolls."""
+    keys = _owner_profile_keys("unit", "", owner)
+    edit = _unit_rekey_rows(owner, snapshot, keys)
+    return ConditionalUnitRekey(owner, edit, _profile_after_edit(edit, "unit", keys))
+
+
+def apply_unit_rekey(edit: ConditionalUnitRekey,
+                     current_owner: ProspectiveUnitOwner | Callable[[], ProspectiveUnitOwner]) -> SavedRegistry:
+    """Check enrollment and registry preconditions before moving rows."""
+    return _apply_profile_rows(edit.rows, edit.owner.key, lambda: _require_profile_owner(edit.owner, current_owner))
+
+
+def matches_profile_ownership(path: Path, transitions: Sequence[staff.ProfileRowTransition], *, after: bool) -> bool:
+    from scripts.production import staff
+
+    values = registry_rows.values(conf_reads.read_text(path))
+    return all(staff.profile_row_presence(values.get((row.section, row.key))) == (row.after if after else row.before)
+               for row in transitions)
+
+
+def publish_profile_ownership(path: Path, transitions: tuple[staff.ProfileRowTransition, ...],
+                              operation: str, members: Sequence[str],
+                              already_published: Callable[[], bool]) -> str:
+    """Publish one conditional edit and return the revision of the saved registry."""
+    from scripts.production import staff
+
+    text = conf_reads.read_text(path)
+    changes = tuple(registry_rows.RowChange(row.section, row.key,
+                                          f"{row.key}={row.after.value}" if isinstance(row.after, staff.ProfileRowPresent) else "")
+                    for row in transitions if row.before != row.after)
+    if not changes:
+        if not matches_profile_ownership(path, transitions, after=False):
+            raise staff.ProfileRowsChanged("profile rows changed")
+        return _revision(text)
+    addresses = tuple((row.section, row.key) for row in transitions)
+    before = tuple(row.before for row in transitions)
+    after = tuple(row.after for row in transitions)
+
+    def edit_latest(latest: str) -> str:
+        if already_published():
+            return latest
+        values = registry_rows.values(latest)
+        found = tuple(staff.profile_row_presence(values.get(address)) for address in addresses)
+        if found == after:
+            return latest
+        if found != before:
+            raise staff.ProfileRowsChanged("profile rows changed")
+        return _edit_profiles(latest, changes)
+
+    confirmed_revision = ""
+
+    def confirm(revision: str) -> None:
+        nonlocal confirmed_revision
+        confirmed_revision = revision
+
+    saved = save_registry(path, text, _edit_profiles(text, changes), f"move role profiles {operation}",
+                          edit_latest=edit_latest, publish_conditionally=True, profile_operation=operation,
+                          confirm_revision=confirm)
+    if saved.publication in (RegistryPublication.DEFERRED, RegistryPublication.UNCONFIRMED):
+        raise OSError(f"profile publication pending for {', '.join(members)}: {saved.detail}")
+    return confirmed_revision if saved.publication == RegistryPublication.SHARED else _revision(saved.text)
+
+
 def prepare_profile_edit(role: str, owner: ProfileOwner, task: str,
                          snapshot: LaunchModelConfiguration | RegistryEditBase,
-                         replacement: ProducerProfile) -> ConditionalProfileEdit:
+                         replacement: RoleProfile | SelectProfileOverride | RemoveProfileOverride, *,
+                         write_key: str = "") -> ConditionalProfileEdit:
     """Prepare a row edit with its registry and ownership preconditions."""
     role, task = _role_task(role, task)
     keys = _owner_profile_keys(role, task, owner)
+    _require_available_profile(keys, owner.staff_id if isinstance(owner, EnrolledProfileOwner) else "")
     launch_task = ROLE_LAUNCH_TASKS[keys[-1]]
     rows = registry_rows.values(snapshot.text)
-    key = next((key for key in keys[:-1] if ("roles", key) in rows), owner.key)
+    key = (replacement.key if isinstance(replacement, RemoveProfileOverride) else
+           write_key or next((key for key in keys[:-1] if ("roles", key) in rows), owner.key))
     if key not in keys:
         raise ValueError(f"profile owner does not own {key!r}")
+    if not isinstance(replacement, RoleProfile) and key == keys[-1]:
+        raise ValueError("removing an override requires a named profile")
     checks = keys
-    changes: list[registry_rows.RowChange] = []
+    changes: tuple[registry_rows.RowChange, ...] = ()
     if role == "worker":
         checks = (*checks, "worker")
-    if isinstance(owner, ProspectiveUnitOwner) and not owner.unique_name:
-        bare = f"unit.{registry_rows.encode_component(owner.name)}"
-        checks = (*checks, bare)
-        if any((section, bare) in rows for section in ("roles", "role_service_tiers")):
-            if len(owner.existing_unit_keys) != 1:
-                raise ValueError(f"ambiguous role key {bare}: {', '.join(owner.competing_units)}")
-            existing = owner.existing_unit_keys[0]
-            checks = (*checks, existing)
-            changes.extend(registry_rows.move_role_rows(snapshot.text, registry_rows.parse_role_key(bare),
-                                                        registry_rows.parse_role_key(existing)))
-    changes.append(registry_rows.RowChange("roles", key, f"{key}={replacement.value()}"))
-    edits = tuple(changes)
-    text = _edit_profiles(snapshot.text, edits)
-    edited = RegistryEditBase(snapshot.path, text, registry_rows.configuration_rows(text), snapshot.cli,
-                              snapshot.frozen_catalog)
-    result = _resolve_profile_keys(role, keys, edited)
+    if isinstance(owner, ProspectiveUnitOwner):
+        rekey = _unit_rekey_rows(owner, snapshot, keys)
+        checks, changes = rekey.scope.keys, rekey.changes
+    line = f"{key}={replacement.value()}" if isinstance(replacement, RoleProfile) else ""
+    changes = (*changes, registry_rows.RowChange("roles", key, line))
     scope = ProfileEditScope(checks, (launch_task,), ())
-    return ConditionalProfileEdit(owner, key, ConditionalProfileRows(RegistryEditBase(*snapshot), scope, edits),
-                                  result)
+    edit = ConditionalProfileRows(RegistryEditBase(*snapshot), scope, changes)
+    return ConditionalProfileEdit(owner, key, edit, _profile_after_edit(edit, role, keys))
 
 
-def apply_profile_edit(edit: ConditionalProfileEdit, current_owner: ProfileOwner) -> SavedRegistry:
+def _require_profile_owner(expected: ProfileOwner, current: ProfileOwner | Callable[[], ProfileOwner]) -> None:
+    if expected != (current() if callable(current) else current):
+        raise ValueError(f"ownership of {expected.key} changed after preview")
+
+
+def apply_profile_edit(edit: ConditionalProfileEdit,
+                       current_owner: ProfileOwner | Callable[[], ProfileOwner]) -> SavedRegistry:
     """Check the frozen target under the registry lock before applying its edit."""
-    def verify_owner() -> None:
-        if edit.owner != current_owner:
-            raise ValueError(f"ownership of {edit.key} changed after preview")
+    return _apply_profile_rows(edit.rows, edit.key, lambda: _require_profile_owner(edit.owner, current_owner))
 
-    return _apply_profile_rows(edit.rows, edit.key, verify_owner)
+
+def apply_pilot_profile_edit(edit: ConditionalProfileEdit,
+                             current_owner: Callable[[], ProspectiveUnitOwner]) -> SavedRegistry:
+    """Publish only a new test unit profile on the shared branch."""
+    owner, pilot = _pilot_profile_edit(edit)
+    return publish_pilot_profile(edit.rows.snapshot.path, owner, pilot.triple,
+                                 freeze_pilot_preconditions(edit), current_owner)
+
+
+class PilotWritePreconditions(NamedTuple):
+    """The registry rows that must match the original pilot preview."""
+
+    rows: tuple[tuple[str, str, str], ...]
+
+
+def freeze_pilot_preconditions(edit: ConditionalProfileEdit) -> PilotWritePreconditions:
+    values = _profile_preconditions(edit.rows.snapshot.text, edit.rows.scope)
+    return PilotWritePreconditions(tuple((section, key, value) for (section, key), value in sorted(values.items())))
+
+
+def publish_pilot_profile(registry: Path, owner: ProspectiveUnitOwner, triple: RoleProfile,
+                          expected: PilotWritePreconditions,
+                          current_owner: Callable[[], ProspectiveUnitOwner]) -> SavedRegistry:
+    """Apply a pilot intent with the preconditions saved before its first write."""
+    if not (is_test_role(owner.name) and is_test_role(owner.parent)):
+        raise ValueError("pilot publication requires a prospective test unit and test parent")
+    pilot = PilotProfilePublication(owner.key, triple, owner.launch_intent)
+    path, target = _pilot_repository(registry)
+    keys = _owner_profile_keys("unit", "", owner)
+    if not owner.unique_name:
+        keys = (*keys, f"unit.{registry_rows.encode_component(owner.name)}", *owner.existing_unit_keys)
+    scope = ProfileEditScope(keys, (ROLE_LAUNCH_TASKS["unit"],), ())
+    values = {(section, key): value for section, key, value in expected.rows}
+
+    def revalidate(latest: str) -> str:
+        _require_profile_owner(owner, current_owner)
+        if _profile_preconditions(latest, scope) != values:
+            raise ValueError(f"configuration for {pilot.key} changed after preview")
+        return _edit_profiles(latest, (pilot.row,))
+
+    return _save_conditional_registry(target, path, pilot.description, revalidate, pilot=pilot)
+
+
+def prepare_pilot_profile_edit(owner: ProspectiveUnitOwner, snapshot: RegistryEditBase,
+                               replacement: RoleProfile) -> ConditionalProfileEdit:
+    """Resolve the candidate and check the target before saving an intent."""
+    edit = prepare_profile_edit("unit", owner, "", snapshot, replacement)
+    _ = _pilot_profile_edit(edit)
+    return edit
+
+
+def _pilot_profile_edit(edit: ConditionalProfileEdit) -> tuple[ProspectiveUnitOwner, PilotProfilePublication]:
+    owner = edit.owner
+    if (not isinstance(owner, ProspectiveUnitOwner)
+            or not (is_test_role(owner.name) and is_test_role(owner.parent))):
+        raise ValueError("pilot publication requires a prospective test unit and test parent")
+    pilot = PilotProfilePublication(owner.key, edit.result.triple, owner.launch_intent)
+    values = registry_rows.values(edit.rows.snapshot.text)
+    if (edit.key != owner.key or edit.rows.changes != (pilot.row,)
+            or any((section, edit.key) in values for section in ("roles", "role_service_tiers"))):
+        raise ValueError(f"{edit.key}: the pilot requires an absent override")
+    return owner, pilot
 
 
 def prepare_group_profile_edit(targets: tuple[RoleDefaultOwner, ...], snapshot: RegistryEditBase,
@@ -649,11 +948,14 @@ def _apply_profile_rows(edit: ConditionalProfileRows, label: str,
                          edit_latest=revalidate, publish_conditionally=True)
 
 
-def producer_launch_settings(*, configuration: LaunchModelConfiguration | FreshLaunchConfiguration =
+def producer_launch_settings(*, name: str = "", staff_id: str = "",
+                             configuration: LaunchModelConfiguration | FreshLaunchConfiguration =
                              FRESH_LAUNCH_CONFIGURATION) -> LaunchSettings:
-    """Read the launch settings of each producer from the one saved profile."""
+    """Read a named producer's profile or the producer default."""
     if isinstance(configuration, FreshLaunchConfiguration):
         configuration = launch_snapshot()
+    if producer_profile_is_bound(name, configuration):
+        return resolve_profile("producer", name, "", staff_id, "", configuration).settings
     if any(row.section == "roles" and row.key == "producer" for row in configuration.rows):
         return resolve_profile("producer", "", "", "", "", configuration).settings
     value = next((row.value for row in reversed(configuration.rows)
@@ -666,10 +968,18 @@ def producer_launch_settings(*, configuration: LaunchModelConfiguration | FreshL
     settings = _resolve_settings(
         configuration,
         'AGENT_FAMILY="$4"; _agents_validate_pair "$2.$3" "$4" "$5" && _agents_resolve_service_tier "$2.$3" "$4"',
-        [*PRODUCER_PROFILE_ROW, profile.family, f"{profile.model}:{profile.effort}"], context)
+        [*PRODUCER_PROFILE_ROW, profile.family, profile.model_pair()], context)
     if settings.effort == "unset":
         raise ValueError(f"{configuration.path}: {context}: missing effort")
     return settings
+
+
+def producer_profile_is_bound(name: str, configuration: LaunchModelConfiguration) -> bool:
+    """Check whether a test producer uses a canonical profile."""
+    if not is_test_role(name):
+        return False
+    keys = _profile_keys("producer", name, "", "", "", False)
+    return any(row.section == "roles" and row.key in keys for row in configuration.rows)
 
 
 def launch_snapshot(environment: Mapping[str, str] | None = None) -> LaunchModelConfiguration:
@@ -733,12 +1043,8 @@ def _cli_launch_settings(key: str, family: Literal["claude", "codex", "assigned"
                          configuration: LaunchModelConfiguration) -> LaunchSettings:
     selected = cli_family(key, configuration) if family == "assigned" else family
     setting = f"{key}.{selected}.model"
-    token = _cli_launch_catalog.set(configuration)
-    try:
-        pair = _cli_config(configuration).text(setting, recover_invalid=not configuration.frozen_catalog)
-        tier = _cli_tier(key, configuration) if selected == "codex" else ""
-    finally:
-        _cli_launch_catalog.reset(token)
+    pair = _cli_value(setting, configuration)
+    tier = _cli_tier(key, configuration) if selected == "codex" else ""
     return _resolve_settings(configuration,
                              'local_cli_service_tier="$5"; _agents_resolve_pair "$2" "$3" "$4"',
                              [f"cli.{key}", selected, pair, tier], f"cli.{setting}")
@@ -756,21 +1062,51 @@ def _cli_config(configuration: LaunchModelConfiguration | RegistryEditBase) -> c
     return replace(config, repository_allowed=False) if configuration.frozen_catalog else config
 
 
-def _cli_tier(key: str, configuration: LaunchModelConfiguration | RegistryEditBase) -> str:
+def _cli_setting_key(config: conf.ConfigRead, key: str, host_name: str | None) -> str:
+    if host_name is None:
+        return config.effective_key(key)
+    if isinstance(config.settings, dict):
+        return conf.effective_key(config.settings, key, host_name=host_name)
+    return key
+
+
+def _cli_setting_text(config: conf.ConfigRead, key: str, configuration: ConfigurationSources,
+                      host_name: str | None) -> str:
+    if host_name is None:
+        return config.text(key, recover_invalid=not configuration.frozen_catalog)
+    return config.value(_cli_setting_key(config, key, host_name), str, recover_invalid=False,
+                        host_override=conf.HostOverride.IGNORED)
+
+
+def _cli_tier(key: str, configuration: LaunchModelConfiguration | RegistryEditBase, *,
+              host_name: str | None = None) -> str:
     config = _cli_config(configuration)
     tier_key = f"{key}.codex.service_tier"
-    if config.effective_key(tier_key) in config.keys():
-        return config.text(tier_key, recover_invalid=not configuration.frozen_catalog)
+    if _cli_setting_key(config, tier_key, host_name) in config.keys():
+        return _cli_setting_text(config, tier_key, configuration, host_name)
     return ""
 
 
-def cli_family(key: str, configuration: LaunchModelConfiguration | RegistryEditBase) -> Literal["claude", "codex"]:
+def _cli_value(key: str, configuration: LaunchModelConfiguration, *, host_name: str | None = None,
+               require_saved_key: bool = False) -> str:
+    config = _cli_config(configuration)
+    if require_saved_key and configuration.frozen_catalog and _cli_setting_key(config, key, host_name) not in config.keys():
+        raise ValueError(f"{key}: missing from the saved CLI configuration")
+    token = _cli_launch_catalog.set(configuration)
+    try:
+        return _cli_setting_text(config, key, configuration, host_name)
+    finally:
+        _cli_launch_catalog.reset(token)
+
+
+def cli_family(key: str, configuration: LaunchModelConfiguration | RegistryEditBase, *,
+               host_name: str | None = None) -> Literal["claude", "codex"]:
     """Select the CLI family from the captured CLI choices or the legacy assignments."""
     config = _cli_config(configuration)
     candidates = (f"{key}.family", "family")
     for candidate in candidates:
-        if config.effective_key(candidate) in config.keys():
-            family = config.text(candidate, recover_invalid=not configuration.frozen_catalog)
+        if _cli_setting_key(config, candidate, host_name) in config.keys():
+            family = _cli_setting_text(config, candidate, configuration, host_name)
             break
     else:
         assignments = {row.key: row.value for row in configuration.rows if row.section == "assignments"}
@@ -778,6 +1114,63 @@ def cli_family(key: str, configuration: LaunchModelConfiguration | RegistryEditB
     if family not in ("claude", "codex"):
         raise ValueError(f"cli.{key}: no valid CLI family in {configuration.path}")
     return family
+
+
+def worker_registry_tier(text: str) -> str:
+    """Return the worker default without a pass override."""
+    rows = parse_registry(text)
+    if roles_configured(text) and (tier := rows.get("role_service_tiers", {}).get("worker")):
+        return tier
+    return rows.get("direct.options", {}).get("codex_service_tier", "")
+
+
+def codex_catalog_pins(configuration: LaunchModelConfiguration) -> Generator[tuple[str, str, str]]:
+    """List the Codex models selected by the captured role and CLI settings."""
+    rows = registry_rows.values(configuration.text)
+    canonical_tasks = {task for role, task in ROLE_LAUNCH_TASKS.items() if ("roles", role) in rows}
+    for (section, key), value in rows.items():
+        if section == "roles":
+            family, _, pair = value.partition(":")
+            if family == "codex" and pair:
+                try:
+                    role = registry_rows.parse_role_key(key)
+                except ValueError:
+                    continue
+                yield key, pair, _role_pin_correction(role)
+        elif section.endswith(".codex") and section != "cli.codex":
+            function = section.removesuffix(".codex")
+            task = f"{function}.{key}"
+            family = rows.get(("assignments", task)) or rows.get(("assignments", function))
+            if task not in canonical_tasks and family == "codex":
+                yield task, value, _legacy_pin_correction(task)
+        elif (section, key) == PRODUCER_PROFILE_ROW and "producer_defaults.model" not in canonical_tasks:
+            family, _, pair = value.partition(":")
+            if family == "codex" and pair:
+                yield "producer", pair, "agents set-model producer <agent> <effort>"
+    cli = configuration.cli.text if isinstance(configuration.cli, CliConfiguration) else ""
+    settings = conf.settings(cli)
+    config = _cli_config(configuration)
+    for key in _configuration_cli_tasks(settings):
+        try:
+            family = cli_family(key, configuration)
+        except ValueError:
+            continue
+        if family == "codex":
+            task = f"cli.{key}"
+            model = settings.get(config.effective_key(f"{key}.codex.model"))
+            if model and model.value:
+                yield task, model.value, _legacy_pin_correction(task)
+
+
+def _legacy_pin_correction(task: str) -> str:
+    return (f"/default_models {task} <agent>[:<effort>], or switch the family: "
+            f"/default_models {task.partition('.')[0]} <family>")
+
+
+def _role_pin_correction(key: registry_rows.RoleKey) -> str:
+    if key.encoded() in ROLE_LAUNCH_TASKS or not key.components:
+        return f"/default_models {ROLE_LAUNCH_TASKS.get(key.encoded(), key.role)} <agent>[:<effort>]"
+    return f"agents set-model {key.role} <agent> <effort> --member {shlex.quote('/'.join(key.components))}"
 
 
 COMPACT_WINDOWS = "compact_windows"
@@ -1042,9 +1435,10 @@ def _fast_forward(repo: Path, path: Path, target: str, *, registry_already_share
             raise OSError(f"registry fast-forward failed for {path}: {error}") from error
 
 
-def _reconcile_shared(repo: Path, path: Path, target: str, expected_head: str) -> bool:
+def _reconcile_shared(repo: Path, path: Path, target: str, expected_head: str, *,
+                      keep_local_rows: bool = False) -> bool:
     try:
-        _fast_forward(repo, path, target, registry_already_shared=True, expected_head=expected_head)
+        _fast_forward(repo, path, target, registry_already_shared=not keep_local_rows, expected_head=expected_head)
     except OSError as error:
         raise OSError(f"{path} is shared, but local reconciliation failed: {error}") from error
     return True
@@ -1052,15 +1446,507 @@ def _reconcile_shared(repo: Path, path: Path, target: str, expected_head: str) -
 
 def _registry_commit(repo: Path, parent: str, contents: str, description: str) -> str:
     """Commit just the registry through an isolated index; never touch the user's index."""
+    blob = _git(repo, "hash-object", "-w", "--stdin", input_text=contents)
+    return _configuration_commit(repo, parent, {REGISTRY_PATH: blob}, description)
+
+
+def _configuration_commit(repo: Path, parent: str, blobs: Mapping[str, str], description: str) -> str:
     from scripts.lib import build_folders, main_publish
     with build_folders.tool_folder("models-index") as directory:
         environment = {**os.environ, "GIT_INDEX_FILE": str(Path(directory) / "index")}
         _ = _git(repo, "read-tree", parent, environment=environment)
-        blob = _git(repo, "hash-object", "-w", "--stdin", input_text=contents)
-        _ = _git(repo, "update-index", "--add", "--cacheinfo", f"100644,{blob},{REGISTRY_PATH}",
-                 environment=environment)
+        for path, blob in blobs.items():
+            _ = _git(repo, "update-index", "--add", "--cacheinfo", f"100644,{blob},{path}",
+                     environment=environment)
         tree = _git(repo, "write-tree", environment=environment)
         return _git(repo, "commit-tree", tree, "-p", parent, "-m", main_publish.REGISTRY_SUBJECT + ' '.join(description.splitlines()))
+
+
+type ConfigurationRows = Mapping[tuple[str, str], str]
+
+
+def _legacy_role_profile(role: str, task: str, rows: ConfigurationRows,
+                         configuration: LaunchModelConfiguration) -> RoleProfile:
+    if role == "producer":
+        return parse_producer_profile(rows.get(PRODUCER_PROFILE_ROW, ""))
+    function, _, name = task.partition(".")
+    if function == "production":
+        # The installed director launcher requests the Claude family.
+        family = launch_settings(function, name, "claude", configuration=configuration).kind
+    else:
+        family = rows.get(("assignments", task)) or rows.get(("assignments", function), "")
+    if family not in ("claude", "codex"):
+        raise ValueError(f"{task}: no configured launch family")
+    value = rows.get((f"{function}.{family}", name), "")
+    model, _, effort = value.partition(":")
+    if not model:
+        raise ValueError(f"{task}: no configured {family} model")
+    return role_profile(family, model, effort)
+
+
+def _legacy_tier(rows: ConfigurationRows, task: str) -> str:
+    function, _, name = task.partition(".")
+    return (rows.get((f"{function}.options", f"codex_service_tier.{name}"))
+            or rows.get((f"{function}.options", "codex_service_tier"), ""))
+
+
+def _migration_role_tier(rows: ConfigurationRows, role: str, task: str) -> str:
+    tier = rows.get(("role_service_tiers", role), "")
+    if not tier and role.startswith("worker."):
+        tier = rows.get(("role_service_tiers", "worker"), "")
+    return tier or _legacy_tier(rows, task)
+
+
+def _migration_role_tiers(rows: ConfigurationRows) -> dict[tuple[str, str], str]:
+    mapping: dict[tuple[str, str], tuple[str, ...]] = {("direct.options", "codex_service_tier"): ("worker",)}
+    for function in ("production", "design_roles", "producer_defaults"):
+        mapping[f"{function}.options", "codex_service_tier"] = tuple(
+            role for role, task in ROLE_LAUNCH_TASKS.items() if task.startswith(f"{function}."))
+    mapping.update({(f"{function}.options", f"codex_service_tier.{name}"): (role,)
+                    for role, task in ROLE_LAUNCH_TASKS.items() for function, _, name in [task.partition(".")]})
+    canonical = {key: value for (section, key), value in rows.items() if section == "role_service_tiers"}
+    edits: dict[tuple[str, str], str] = {}
+    for address, keys in mapping.items():
+        if not (tier := rows.get(address)):
+            continue
+        edits[address] = ""
+        for key in keys:
+            if key in canonical or (key.startswith("worker.") and "worker" in canonical):
+                continue
+            edits["role_service_tiers", key] = tier
+    return edits
+
+
+def _configuration_cli_tasks(cli: Mapping[str, conf.Setting]) -> tuple[str, ...]:
+    tasks = {key.partition(".")[0] for key in cli
+             if re.fullmatch(r"[a-z][a-z0-9_]*\.(claude|codex)\.model(?:\.[a-z0-9_-]+)?", key)}
+    return tuple(sorted(tasks - {"hand_made"}))
+
+
+def _migrate_cli(rows: ConfigurationRows, source: str,
+                 edits: dict[tuple[str, str], str]) -> str:
+    from scripts.lib import waiting_rows
+
+    cli = conf.settings(source)
+    candidates: dict[str, tuple[str, str]] = {}
+    family_limit = "# one of: claude, codex"
+    default_family = rows.get(("assignments", "cli"), "")
+    for (section, key), value in rows.items():
+        if section == "assignments" and (key == "cli" or key.startswith("cli.")):
+            if key == "cli":
+                candidates["family"] = value, family_limit
+            elif "family" not in cli and value != default_family:
+                task_family = f"{key.removeprefix('cli.')}.family"
+                if task_family not in cli:
+                    candidates[task_family] = value, family_limit
+                    # A task key takes precedence over a host's CLI family.
+                    for setting, current in cli.items():
+                        if setting.startswith("family."):
+                            host = setting.removeprefix("family.")
+                            candidates[f"{task_family}.{host}"] = current.value, family_limit
+        else:
+            continue
+        edits[section, key] = ""
+    for key, (value, limit) in candidates.items():
+        if key not in cli:
+            source = waiting_rows.append_setting(source.rstrip() + f"\n\n{limit}\n", key, value)
+    return source
+
+
+def _migration_configuration(repo: Path, pair: ConfigurationPair) -> LaunchModelConfiguration:
+    return LaunchModelConfiguration(repo / REGISTRY_PATH, pair.models, registry_rows.configuration_rows(pair.models),
+                                    CliConfiguration(repo / CLI_PATH, pair.cli), True)
+
+
+def _migration_role_selections(configuration: LaunchModelConfiguration) -> dict[str, MigrationSelection]:
+    rows = registry_rows.values(configuration.text)
+    selections: dict[str, MigrationSelection] = {}
+    for role, task in ROLE_LAUNCH_TASKS.items():
+        profile = rows.get(("roles", role))
+        selections[role] = MigrationSelection(
+            parse_role_profile(profile) if profile is not None else _legacy_role_profile(role, task, rows, configuration),
+            _migration_role_tier(rows, role, task))
+    for (section, key), value in rows.items():
+        if section == "roles" and key not in selections:
+            selections[key] = MigrationSelection(parse_role_profile(value), rows.get(("role_service_tiers", key), ""))
+    return selections
+
+
+def _migration_cli_selections(configuration: LaunchModelConfiguration, cli: str, *,
+                              host_name: str | None = None) -> dict[str, MigrationSelection]:
+    selections: dict[str, MigrationSelection] = {}
+    for task in _configuration_cli_tasks(conf.settings(cli)):
+        family = cli_family(task, configuration, host_name=host_name)
+        model, _, effort = _cli_value(f"{task}.{family}.model", configuration, host_name=host_name).partition(":")
+        tier = _cli_tier(task, configuration, host_name=host_name)
+        selections[f"cli.{task}"] = MigrationSelection(role_profile(family, model, effort), tier)
+    return selections
+
+
+def _migration_cli_hosts(*sources: str) -> list[str]:
+    host_setting = re.compile(
+        r"(?:family|[a-z][a-z0-9_]*\.(?:family|(?:claude|codex)\.model|codex\.service_tier))\.([a-z0-9_-]+)")
+    return sorted({match[1] for source in sources for key in conf.settings(source) if (match := host_setting.fullmatch(key))})
+
+
+class MigrationWorkerHold(NamedTuple):
+    settings: LaunchSettings
+    account: str
+
+
+class MigrationAccountLabel(Protocol):
+    @property
+    def label(self) -> str: ...
+
+
+class MigrationWorkerProfile(Protocol):
+    @property
+    def account(self) -> MigrationAccountLabel: ...
+
+
+class MigrationClaudeAccountReader(Protocol):
+    def account_identity(self, config_dir: Path) -> agent_accounts.AccountIdentity: ...
+
+    def account_for_group_launch(self, role: Literal["showrunner"], *, resume: bool,
+                                 prepare: bool) -> MigrationAccountLabel: ...
+
+
+def _migration_worker_hold_account(settings: LaunchSettings, row: staff.StaffRow | None, *,
+                                   canonical: bool) -> str:
+    from scripts.accounts import role_map
+    from scripts.production import staff
+    from scripts.whoami import agent_accounts
+
+    # The worker launcher imports the registry. Load it only for a migration preview.
+    worker_panes = import_module("scripts.herdr.worker_panes")
+    read_routes = cast(Callable[[], role_map.RoleMap], vars(worker_panes)["_read_launch_role_map"])
+    if canonical:
+        read_profile = cast(Callable[[staff.StaffRow | None, LaunchSettings], MigrationWorkerProfile],
+                            vars(worker_panes)["_configured_worker_profile"])
+        with role_map.supplied_role_map(read_routes()):
+            launch = read_profile(row, settings)
+        return launch.account.label
+    try:
+        routes = read_routes()
+        if settings.kind == "codex":
+            if row is not None and row.kind == "worker" and isinstance(row.home, staff.SessionHome):
+                identity = agent_accounts.codex_account(row.home.path)
+                if isinstance(identity, agent_accounts.KnownCodexAccount):
+                    return identity.label
+            with role_map.supplied_role_map(routes):
+                return agent_accounts.codex_home_role_label(agent_accounts.workers_home())
+        target = routes.workers_claude
+        if isinstance(target, role_map.NamedWorkersClaudeAccount) and datetime.now(timezone.utc) < target.until:
+            return target.label
+        accounts = cast(MigrationClaudeAccountReader, cast(object, import_module("scripts.accounts.accounts")))
+        if row is not None and isinstance(row.home, staff.SessionHome):
+            identity = accounts.account_identity(row.home.path)
+            return identity.label if isinstance(identity, agent_accounts.NumberedAccount) else ""
+        with role_map.supplied_role_map(routes):
+            return accounts.account_for_group_launch("showrunner", resume=False, prepare=False).label
+    except (OSError, ValueError):
+        return ""
+
+
+def _migration_worker_hold_settings(configuration: LaunchModelConfiguration, record: staff.StaffSnapshot, *,
+                                    canonical: bool) -> dict[str, MigrationWorkerHold]:
+    from scripts.production import staff
+
+    rows = registry_rows.values(configuration.text)
+    pass_holds: dict[str, MigrationWorkerHold] = {}
+    accounts: dict[str, str] = {}
+    for role, task in ROLE_LAUNCH_TASKS.items():
+        if not role.startswith("worker."):
+            continue
+        launch = worker_launch_settings(task.partition(".")[2], configuration=configuration)
+        if launch.kind == "codex" and _migration_role_tier(rows, role, task) == "pace":
+            # The pacer's decision can change during the preview.
+            launch = launch._replace(service_tier="pace")
+        if launch.kind not in accounts:
+            accounts[launch.kind] = _migration_worker_hold_account(launch, None, canonical=canonical)
+        pass_holds[role] = MigrationWorkerHold(launch, accounts[launch.kind])
+    settings = dict(pass_holds)
+    for row in record.rows:
+        if row.kind in ("unit", "showrunner"):
+            for key, hold in pass_holds.items():
+                account = hold.account
+                if not canonical and hold.settings.kind == "claude":
+                    account = _migration_worker_hold_account(hold.settings, row, canonical=False)
+                settings[f"{row.kind}.{registry_rows.encode_component(row.id)}.{key}"] = MigrationWorkerHold(
+                    hold.settings, account)
+            continue
+        if row.kind != "worker" or not isinstance(row.role, staff.KnownWorkerRole) or row.role.value.startswith("astra-"):
+            continue
+        key = _role_default_key("worker", _role_task("worker", row.role.value)[1])
+        hold = pass_holds[key]
+        launch = hold.settings
+        if canonical:
+            owner = resolve_profile_owner("worker", row.id, record)
+            if isinstance(owner, EnrolledProfileOwner) and has_named_profile(owner, configuration):
+                launch = resolve_owned_profile(owner, configuration).settings
+        account_owner = row
+        if (not canonical and launch.kind == "claude" and not isinstance(row.home, staff.SessionHome)
+                and isinstance(row.parent, staff.ReportsTo)):
+            account_owner = record.by_id(row.parent.id) or row
+        settings[f"worker.{registry_rows.encode_component(row.id)}"] = MigrationWorkerHold(
+            launch, _migration_worker_hold_account(launch, account_owner, canonical=canonical))
+    return settings
+
+
+def preview_role_migration(repo: Path, base: str = "HEAD") -> RoleMigrationPreview:
+    """Build and compare the candidate files from one committed revision."""
+    from difflib import unified_diff
+    from scripts.production import staff
+
+    parent = _git(repo, "rev-parse", "--verify", f"{base}^{{commit}}")
+    before = _configuration_at(repo, parent)
+    current = _migration_configuration(repo, before)
+    selections = _migration_role_selections(current)
+    rows = registry_rows.values(before.models)
+    edits = _migration_role_tiers(rows)
+    for key in ROLE_LAUNCH_TASKS:
+        if ("roles", key) not in rows:
+            edits["roles", key] = selections[key].profile.value()
+    cli = _migrate_cli(rows, before.cli, edits)
+    comment = "# A call for a designer or a reviewer asks for a high end design or a high end review.\n"
+    replacements = [registry_rows.RowChange(section, key, (comment if (section, key) == ("roles", "designer") else "")
+                    + f"{key}={value}" if value else "") for (section, key), value in edits.items()]
+    after = ConfigurationPair(registry_rows.replay(before.models, replacements, False) if edits else before.models, cli)
+    proposed = _migration_configuration(repo, after)
+    candidate = _migration_role_selections(proposed)
+    # A host without an override uses the same settings as the unsuffixed keys.
+    for host in ("", *_migration_cli_hosts(before.cli, after.cli)):
+        suffix = f"@{host}" if host else ""
+        selections.update({key + suffix: value for key, value in
+                           _migration_cli_selections(current, before.cli, host_name=host).items()})
+        candidate.update({key + suffix: value for key, value in
+                          _migration_cli_selections(proposed, after.cli, host_name=host).items()})
+    if differences := sorted(key for key in selections.keys() | candidate.keys()
+                             if selections.get(key) != candidate.get(key)):
+        raise ValueError(f"effective migration settings changed: {', '.join(differences)}")
+    legacy = LaunchModelConfiguration(
+        current.path, current.text, tuple(row for row in current.rows if row.section != "roles"),
+        current.cli, current.frozen_catalog)
+    try:
+        record = staff.local_snapshot()
+    except staff.StaffAbsent:
+        record = staff.StaffSnapshot(())
+    legacy_holds = _migration_worker_hold_settings(legacy, record, canonical=False)
+    candidate_holds = _migration_worker_hold_settings(proposed, record, canonical=True)
+    if differences := [key for key, settings in legacy_holds.items() if settings != candidate_holds[key]]:
+        raise ValueError(f"effective migration worker hold settings changed: {', '.join(differences)}")
+    diffs = {path: "".join(unified_diff(old.splitlines(keepends=True), new.splitlines(keepends=True),
+                                      f"a/{path}", f"b/{path}"))
+             for path, old, new in ((REGISTRY_PATH, before.models, after.models), (CLI_PATH, before.cli, after.cli))}
+    return RoleMigrationPreview(parent, before, after, diffs, selections)
+
+
+MIGRATION_HOST_CHECKS = frozenset(("named_worker_holds", "quota", "rendered_notices", "launch_tier",
+                                  "pacer_history", "catalog_warnings", "native_director_counts"))
+
+
+class MigrationHostProof(NamedTuple):
+    host: str
+    reader_revision: str
+    models_hash: str
+    cli_hash: str
+    checks: frozenset[str]
+
+
+class MigrationProofRecord(TypedDict):
+    host: str
+    reader_revision: str
+    models_hash: str
+    cli_hash: str
+    checks: list[str]
+
+
+class MigrationJournalEntry(NamedTuple):
+    migration_id: str
+    branch: str
+    parent: str
+    before_hashes: tuple[str, str]
+    candidate_blobs: tuple[str, str]
+    target_commit: str
+    preview_parent: str
+
+    @classmethod
+    def read(cls, path: Path) -> MigrationJournalEntry | None:
+        try:
+            fields = cast(dict[str, object], json.loads(path.read_text(encoding="utf-8")))
+        except FileNotFoundError:
+            return None
+        before_models, before_cli = cast(list[str], fields["before_hashes"])
+        models_blob, cli_blob = cast(list[str], fields["candidate_blobs"])
+        parent = cast(str, fields["parent"])
+        return cls(cast(str, fields["migration_id"]), cast(str, fields["branch"]), parent,
+                   (before_models, before_cli), (models_blob, cli_blob), cast(str, fields["target_commit"]),
+                   cast(str, fields.get("preview_parent", parent)))
+
+
+class MigrationHostReceipt(NamedTuple):
+    host: str
+    reader_revision: str
+    configuration_revision: str
+    models_hash: str
+    cli_hash: str
+    cli_selections: dict[str, MigrationSelection]
+
+
+def deployed_reader_revision() -> str:
+    """Read the deployed configuration reader revision."""
+    return _git(Path(__file__).resolve().parents[2], "rev-parse", "HEAD")
+
+
+def _migration_path(repo: Path, key: str) -> Path:
+    name = hashlib.sha256(key.encode()).hexdigest()
+    directory = _git(repo, "rev-parse", "--path-format=absolute", "--git-dir")
+    return Path(directory) / f"role-migration-{name}.json"
+
+
+def _migration_blobs(repo: Path, commit: str) -> tuple[str, str]:
+    models, cli = (_git(repo, "ls-tree", "--format=%(objectname)", commit, "--", path)
+                   for path in (REGISTRY_PATH, CLI_PATH))
+    return models, cli
+
+
+def _verify_migration_commit(repo: Path, entry: MigrationJournalEntry) -> None:
+    saved = _migration_blobs(repo, entry.target_commit)
+    parent = _git(repo, "rev-parse", f"{entry.target_commit}^")
+    if saved != entry.candidate_blobs or parent != entry.parent:
+        raise ValueError("the migration commit differs from its journal")
+
+
+def _contains_commit(repo: Path, tip: str, commit: str) -> bool:
+    return _git(repo, "merge-base", tip, commit) == commit
+
+
+def _require_migration_proofs(candidate: ConfigurationPair, proofs: Sequence[MigrationHostProof]) -> None:
+    if (len({proof.host for proof in proofs if proof.host}) < 2
+            or any(not proof.reader_revision or (proof.models_hash, proof.cli_hash) != candidate.hashes
+                   or not MIGRATION_HOST_CHECKS <= proof.checks for proof in proofs)):
+        raise ValueError("the candidate pair needs complete proofs from both hosts")
+
+
+def _migration_move(repo: Path, target: str, pending: waiting_rows.LockedJournal) -> None:
+    from scripts.lib import waiting_rows
+
+    move = waiting_rows.move_target(repo, target, pending, fast_forward=True, allow_contained=True)
+    if move.head != move.tip:
+        rows = waiting_rows.check_move(repo, move, pending, configuration_pair=True)
+        waiting_rows.apply_move(repo, rows, pending)
+
+
+def _migration_base_matches(blobs: tuple[str, str], before_blobs: tuple[str, str],
+                            candidate_blobs: tuple[str, str]) -> bool:
+    return all(current in (before, after) for current, before, after in
+               zip(blobs, before_blobs, candidate_blobs, strict=True))
+
+
+class MigrationPublicationBase(NamedTuple):
+    """Use the journal or HEAD when the caller omits a base revision."""
+
+    revision: str
+
+
+def _migration_publication_pair(repo: Path, preview: RoleMigrationPreview | MigrationPublicationBase,
+                                entry: MigrationJournalEntry | None) -> tuple[str, ConfigurationPair, ConfigurationPair]:
+    if isinstance(preview, MigrationPublicationBase):
+        if not preview.revision and entry is not None:
+            _verify_migration_commit(repo, entry)
+            before = _configuration_at(repo, entry.preview_parent)
+            if before.hashes != entry.before_hashes:
+                raise ValueError("the migration base differs from its journal")
+            return entry.preview_parent, before, _configuration_at(repo, entry.target_commit)
+        preview = preview_role_migration(repo, preview.revision or "HEAD")
+    if _configuration_at(repo, preview.parent) != preview.before:
+        raise ValueError("the migration preview does not match its base")
+    return preview.parent, preview.before, preview.after
+
+
+def publish_role_migration(repo: Path, migration_id: str, preview: RoleMigrationPreview | MigrationPublicationBase,
+                           proofs: Sequence[MigrationHostProof]) -> str:
+    """Publish the verified pair with one conditional branch update."""
+    from scripts.lib import land_main, main_push_lock, waiting_rows
+
+    if not migration_id:
+        raise ValueError("a migration ID is required")
+    repo = repo.resolve()
+    journal_path = _migration_path(repo, migration_id)
+    with (main_push_lock.main_push_lock(repo),
+          _registry_publication_lock(journal_path.with_suffix(".lock")),
+          waiting_rows.locked_journal(waiting_rows.journal_path()) as pending):
+        branch = _git(repo, "symbolic-ref", "--short", "HEAD")
+        entry = MigrationJournalEntry.read(journal_path)
+        parent, before, after = _migration_publication_pair(repo, preview, entry)
+        _require_migration_proofs(after, proofs)
+        before_blobs = _migration_blobs(repo, parent)
+        blobs = (_git(repo, "hash-object", "-w", "--stdin", input_text=after.models),
+                 _git(repo, "hash-object", "-w", "--stdin", input_text=after.cli))
+        if entry is not None and (entry.migration_id, entry.branch, entry.before_hashes, entry.candidate_blobs) != (
+                migration_id, branch, before.hashes, blobs):
+            raise ValueError("the migration ID belongs to a different candidate")
+        failure = "remote branch changed during publication"
+        for attempts_left in range(3, -1, -1):
+            tip = _fetch(repo, branch)
+            if entry is not None and _contains_commit(repo, tip, entry.target_commit):
+                _verify_migration_commit(repo, entry)
+                _migration_move(repo, entry.target_commit, pending)
+                return entry.target_commit
+            remote_blobs = _migration_blobs(repo, tip)
+            if not _migration_base_matches(remote_blobs, before_blobs, blobs):
+                raise ValueError("a configuration file changed after the migration preview")
+            move = waiting_rows.move_target(repo, tip, pending, fast_forward=True)
+            if not _migration_base_matches(_migration_blobs(repo, move.head), before_blobs, blobs):
+                raise ValueError("the local configuration revision differs from the migration preview")
+            if remote_blobs == blobs:
+                _migration_move(repo, tip, pending)
+                return tip
+            if not attempts_left:
+                break
+            if entry is None or entry.parent != tip:
+                target = _configuration_commit(repo, tip, dict(zip((REGISTRY_PATH, CLI_PATH), blobs, strict=True)),
+                                               f"migrate role configuration {migration_id}")
+                entry = MigrationJournalEntry(migration_id, branch, tip, before.hashes, blobs, target, parent)
+                write_text_atomic(journal_path, json.dumps(entry._asdict()) + "\n", new_file_mode=0o600)
+            trial = waiting_rows.move_target(repo, entry.target_commit, pending, fast_forward=True)
+            _ = waiting_rows.check_move(repo, trial, pending, configuration_pair=True)
+            _verify_migration_commit(repo, entry)
+            try:
+                landed = land_main.land(repo, entry.target_commit, branch)
+            except (OSError, land_main.LandError) as error:
+                failure = str(error)
+                continue
+            if isinstance(landed.hook, land_main.HookFailed):
+                print(land_main.hook_report(landed.hook), file=sys.stderr)
+            _migration_move(repo, entry.target_commit, pending)
+            return entry.target_commit
+        raise OSError(f"migration publication unconfirmed: {failure}")
+
+
+def reconcile_role_migration(repo: Path, commit: str, host: str) -> MigrationHostReceipt:
+    """Verify and record one host's installed configuration pair."""
+    from scripts.lib import waiting_rows
+
+    repo = repo.resolve()
+    try:
+        revision = _git(repo, "rev-parse", "--verify", f"{commit}^{{commit}}")
+    except OSError:
+        _ = _fetch(repo, _git(repo, "symbolic-ref", "--short", "HEAD"))
+        revision = _git(repo, "rev-parse", "--verify", f"{commit}^{{commit}}")
+    expected = _configuration_at(repo, revision)
+    models_path, cli_path = repo / REGISTRY_PATH, repo / CLI_PATH
+    with waiting_rows.locked_journal(waiting_rows.journal_path()) as pending:
+        _migration_move(repo, revision, pending)
+        models, cli = _read_configuration_pair(models_path, cli_path, waiting_rows.move_marker(repo))
+        pair = ConfigurationPair(models, cli.text, cli_path.exists())
+        if pair != expected:
+            raise ValueError("the installed configuration pair differs from the migration commit")
+        selections = _migration_cli_selections(_migration_configuration(repo, pair), pair.cli)
+        receipt = MigrationHostReceipt(host, deployed_reader_revision(), revision, *pair.hashes, selections)
+        write_text_atomic(_migration_path(repo, f"host:{revision}:{host}"),
+                          json.dumps(receipt._asdict()) + "\n", new_file_mode=0o600)
+        return receipt
 
 
 def _catalog_replay(before: str, written: str, catalog: list[registry_rows.RowChange]) -> waiting_rows.RegistryReplay:
@@ -1080,10 +1966,107 @@ def _catalog_replay(before: str, written: str, catalog: list[registry_rows.RowCh
     return replay
 
 
+class PendingRegistryCommit(NamedTuple):
+    """A commit receipt is unavailable."""
+
+
+@dataclass(frozen=True)
+class ConfirmedRegistryCommit:
+    commit_id: str
+
+    def __post_init__(self) -> None:
+        if not re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", self.commit_id):
+            raise ValueError("invalid registry commit ID")
+
+
+class PublishedRegistry(NamedTuple):
+    changed: bool
+    revision: str
+    receipt: PendingRegistryCommit | ConfirmedRegistryCommit = PendingRegistryCommit()
+
+
+class PilotProfilePublication(NamedTuple):
+    key: str
+    triple: RoleProfile
+    intent_id: str
+
+    @property
+    def description(self) -> str:
+        return f"update role profile {self.key} for pilot intent {self.intent_id}"
+
+    @property
+    def row(self) -> registry_rows.RowChange:
+        return registry_rows.RowChange("roles", self.key, f"{self.key}={self.triple.value()}")
+
+
+def _pilot_repository(registry: Path) -> tuple[Path, SharedRegistry]:
+    path = registry.resolve()
+    target = _publish_repository(path)
+    if (not isinstance(target, SharedRegistry) or path != DEFAULT_PATH.resolve()
+            or os.environ.get("MODELS_CONFIG_PUBLISH") in ("0", "later")):
+        raise ValueError("pilot profile publication requires the shared registry")
+    return path, target
+
+
+def _pilot_commit(repo: Path, tip: str, pilot: PilotProfilePublication) -> PendingRegistryCommit | ConfirmedRegistryCommit:
+    from scripts.lib import main_publish
+
+    commit = _git(repo, "log", "-1", "--format=%H", "--fixed-strings",
+                  f"--grep={main_publish.REGISTRY_SUBJECT}{pilot.description}", tip, "--", REGISTRY_PATH)
+    if not commit:
+        return PendingRegistryCommit()
+    before = _git(repo, "show", f"{commit}^:{REGISTRY_PATH}", strip_output=False)
+    after = _git(repo, "show", f"{commit}:{REGISTRY_PATH}", strip_output=False)
+    if (_git(repo, "show", "-s", "--format=%s", commit) != main_publish.REGISTRY_SUBJECT + pilot.description
+            or _git(repo, "diff-tree", "--no-commit-id", "--name-only", "-r", commit) != REGISTRY_PATH
+            or ("roles", pilot.key) in registry_rows.values(before)
+            or registry_rows.changes(before, after) != [pilot.row]):
+        raise ValueError(f"{pilot.key}: the pilot publication receipt is invalid")
+    return ConfirmedRegistryCommit(commit)
+
+
+def pilot_profile_commit(registry: Path, pilot: PilotProfilePublication) -> PendingRegistryCommit | ConfirmedRegistryCommit:
+    """Verify the installed receipt and the row at the current shared revision."""
+    from scripts.lib import main_push_lock
+
+    _, target = _pilot_repository(registry)
+    if main_push_lock.merge_running(target.repository):
+        raise OSError("pilot profile publication is pending during the running merge")
+    repo = target.repository
+    head = _git(repo, "rev-parse", "HEAD")
+    commit = _pilot_commit(repo, head, pilot)
+    if isinstance(commit, ConfirmedRegistryCommit):
+        branch = _git(repo, "symbolic-ref", "HEAD")
+        shared = _git(repo, "ls-remote", "--exit-code", "origin", branch).partition("\t")[0]
+        if shared != head:
+            raise OSError("the host has not received the shared registry revision")
+        _require_shared_pilot_row(_git(repo, "show", f"{shared}:{REGISTRY_PATH}", strip_output=False), pilot)
+    return commit
+
+
+def _require_shared_pilot_row(text: str, pilot: PilotProfilePublication) -> None:
+    if registry_rows.values(text).get(("roles", pilot.key)) != pilot.triple.value():
+        raise ValueError(f"{pilot.key}: the published pilot row changed")
+
+
+@contextmanager
+def _registry_publication_lock(path: Path) -> Generator[None]:
+    with path.open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
 def _publish(repo: Path, path: Path, description: str, replay_registry: waiting_rows.RegistryReplay, *,
-             edit_after_fetch: Callable[[str], str] | None = None) -> bool:
+             edit_after_fetch: Callable[[str], str] | None = None,
+             local_lock: Path | None = None,
+             pilot: PilotProfilePublication | None = None) -> PublishedRegistry:
     from scripts.lib import land_main, waiting_rows
-    head_and_branch = _git(repo, "rev-parse", "HEAD", "--symbolic-full-name", "HEAD").splitlines()
+
+    def local_edit() -> AbstractContextManager[None]:
+        return _registry_publication_lock(local_lock) if local_lock is not None else nullcontext()
+
+    with local_edit():
+        head_and_branch = _git(repo, "rev-parse", "HEAD", "--symbolic-full-name", "HEAD").splitlines()
     if len(head_and_branch) != 2 or not head_and_branch[1].startswith("refs/heads/"):
         raise OSError("registry publication refused: HEAD is not on a branch")
     base, reference = head_and_branch
@@ -1093,30 +2076,58 @@ def _publish(repo: Path, path: Path, description: str, replay_registry: waiting_
     except OSError as error:
         raise OSError(f"registry publication refused: fetch failed: {error}") from error
     try:
-        _fast_forward(repo, path, remote, expected_head=base, replay_registry=replay_registry)
+        with local_edit():
+            _fast_forward(repo, path, remote, expected_head=base, replay_registry=replay_registry)
+            if foreign := _git(repo, "rev-list", "--abbrev-commit", f"{remote}..HEAD").split():
+                raise OSError(f"registry publication refused: HEAD has {len(foreign)} commits that are not on "
+                              + f"origin/{branch}: {' '.join(foreign[:5])}")
     except FastForwardCheckFailed as error:
         raise OSError(f"registry publication refused: fast-forward check failed: {error}") from error
-    if foreign := _git(repo, "rev-list", "--abbrev-commit", f"{remote}..HEAD").split():
-        raise OSError(f"registry publication refused: HEAD has {len(foreign)} commits that are not on "
-                      + f"origin/{branch}: {' '.join(foreign[:5])}")
+
+    def reconcile(confirmed: str, expected_head: str, receipt: ConfirmedRegistryCommit) -> PublishedRegistry:
+        with local_edit():
+            if pilot is None:
+                changed = _reconcile_shared(repo, path, confirmed, expected_head, keep_local_rows=local_lock is not None)
+            else:
+                _fast_forward(repo, path, confirmed, expected_head=expected_head, replay_registry=replay_registry)
+                changed = True
+        return PublishedRegistry(changed, confirmed, receipt)
+
     last_error = ""
     for attempt in range(3):
-        with waiting_rows.locked_journal(waiting_rows.journal_path()) as journal:
+        with local_edit(), ExitStack() as journal_lock:
+            journal = journal_lock.enter_context(waiting_rows.locked_journal(waiting_rows.journal_path()))
             journal.restore(repo, "HEAD")
             base = _git(repo, "rev-parse", "HEAD")
             previous = _git(repo, "show", f"{base}:{REGISTRY_PATH}", strip_output=False)
-            if edit_after_fetch is not None:
+            if pilot is not None:
+                assert edit_after_fetch is not None
+                latest = conf_reads.read_text(path)
+                installed = _pilot_commit(repo, base, pilot)
+                if isinstance(installed, ConfirmedRegistryCommit):
+                    _require_shared_pilot_row(previous, pilot)
+                    _require_shared_pilot_row(latest, pilot)
+                    return PublishedRegistry(False, base, installed)
+                if ("roles", pilot.key) in registry_rows.values(latest):
+                    raise ValueError(f"{pilot.key}: the pilot requires an absent override")
+                contents = edit_after_fetch(previous)
+                if registry_rows.changes(previous, contents) != [pilot.row]:
+                    raise ValueError(f"{pilot.key}: only the new pilot row can change")
+            elif edit_after_fetch is not None:
                 latest = conf_reads.read_text(path)
                 contents = edit_after_fetch(latest)
                 if edit_after_fetch(previous) == previous:
                     if contents != latest:
                         raise ValueError("the local configuration differs from the confirmed profile")
-                    return False
+                    return PublishedRegistry(False, base)
             else:
                 contents = registry_text(path)
-        if not registry_rows.changes(previous, contents):
-            return False
-        commit = _registry_commit(repo, base, registry_rows.space_groups(contents), description)
+            if local_lock is None:
+                journal_lock.close()
+            if not registry_rows.changes(previous, contents):
+                return PublishedRegistry(False, base)
+            commit = _registry_commit(repo, base, contents if pilot is not None else registry_rows.space_groups(contents),
+                                      description)
         try:
             landed = land_main.land(repo, commit, branch)
         except (OSError, land_main.LandError) as error:
@@ -1131,25 +2142,35 @@ def _publish(repo: Path, path: Path, description: str, replay_registry: waiting_
                 last_error = str(retry_error)
                 break
             if shared:
-                if edit_after_fetch is not None and edit_after_fetch(remote_text) != remote_text:
+                if pilot is not None:
+                    _require_shared_pilot_row(remote_text, pilot)
+                elif edit_after_fetch is not None and edit_after_fetch(remote_text) != remote_text:
                     raise ValueError("the shared configuration changed after publication")
-                return _reconcile_shared(repo, path, remote, base)
+                receipt = ConfirmedRegistryCommit(commit if ancestor == commit else remote)
+                return reconcile(remote, base, receipt)
             try:
                 if attempt < 2:
-                    _fast_forward(repo, path, remote, expected_head=base, replay_registry=replay_registry)
+                    with local_edit():
+                        _fast_forward(repo, path, remote, expected_head=base, replay_registry=replay_registry)
             except OSError as retry_error:
                 last_error = f"retry fast-forward check failed: {retry_error}"
                 break
             continue
         if isinstance(landed.hook, land_main.HookFailed):
             print(land_main.hook_report(landed.hook), file=sys.stderr)
+        confirmed = commit
         if edit_after_fetch is not None and isinstance(landed.push, land_main.AlreadyLanded):
-            remote = _fetch(repo, branch)
-            remote_text = _git(repo, "show", f"{remote}:{REGISTRY_PATH}", strip_output=False)
+            confirmed = _fetch(repo, branch)
+            remote_text = _git(repo, "show", f"{confirmed}:{REGISTRY_PATH}", strip_output=False)
+            if pilot is not None:
+                published = _pilot_commit(repo, confirmed, pilot)
+                if isinstance(published, PendingRegistryCommit):
+                    raise ValueError(f"{pilot.key}: no shared pilot publication receipt")
+                _require_shared_pilot_row(remote_text, pilot)
+                return reconcile(confirmed, base, published)
             if edit_after_fetch(remote_text) != remote_text:
                 raise ValueError("the shared configuration changed after publication")
-            return _reconcile_shared(repo, path, remote, base)
-        return _reconcile_shared(repo, path, commit, base)
+        return reconcile(confirmed, base, ConfirmedRegistryCommit(confirmed))
     state = "is edited but not shared; " if edit_after_fetch is None else ""
     raise OSError(f"{path}: {state}publish failed after at most 3 tries: {last_error}")
 
@@ -1188,7 +2209,7 @@ def publish_pending(registry: Path, *, leave_to_merge: bool = False) -> bool:
                 return False
         lock = locks.enter_context(_publish_lock_path(target, path).open("a"))
         fcntl.flock(lock, fcntl.LOCK_EX)
-        return _publish(target.repository, path, "rows written while main was busy", registry_rows.replay_pending)
+        return _publish(target.repository, path, "rows written while main was busy", registry_rows.replay_pending).changed
 
 
 class RegistryPublication(StrEnum):
@@ -1203,6 +2224,11 @@ class SavedRegistry(NamedTuple):
     changed: bool
     publication: RegistryPublication
     detail: str = ""
+    receipt: PendingRegistryCommit | ConfirmedRegistryCommit = PendingRegistryCommit()
+
+    @property
+    def commit_id(self) -> str | None:
+        return self.receipt.commit_id if isinstance(self.receipt, ConfirmedRegistryCommit) else None
 
 
 def store_registry(registry: Path, before: str, after: str, description: str, *,
@@ -1214,13 +2240,50 @@ def store_registry(registry: Path, before: str, after: str, description: str, *,
     return saved.text
 
 
+def _check_migration_editor(before: str, latest: str, changes: Sequence[registry_rows.RowChange]) -> None:
+    if not changes or not roles_configured(latest):
+        return
+    current = registry_rows.values(latest)
+    if not all(("roles", key) in current for key in ROLE_DEFAULT_KEYS):
+        return
+    previous = registry_rows.values(before)
+    if all(("roles", key) in previous for key in ROLE_DEFAULT_KEYS):
+        return
+    for change in changes:
+        section, key = change.section, change.key
+        function = section.partition(".")[0]
+        if ((section == "assignments" and key.partition(".")[0] in ("cli", "direct", "production", "design_roles"))
+                or (section, key) == PRODUCER_PROFILE_ROW or section in ("cli.claude", "cli.codex")
+                or any(f"{function}.{key}" == task and section in (f"{function}.claude", f"{function}.codex")
+                       for task in ROLE_LAUNCH_TASKS.values())
+                or (section == f"{function}.options" and key.partition(".")[0] == "codex_service_tier"
+                    and function in ("cli", "direct", "production", "design_roles", "producer_defaults"))):
+            raise ValueError("role configuration changed during this edit. Read the current settings and retry.")
+
+
 def save_registry(registry: Path, before: str, after: str, description: str, *,
                   additive_catalog: bool = False, edit_latest: Callable[[str], str] | None = None,
-                  read_after_failed_publish: bool = False, publish_conditionally: bool = False) -> SavedRegistry:
+                  read_after_failed_publish: bool = False, publish_conditionally: bool = False,
+                  profile_operation: str = "", confirm_revision: Callable[[str], None] | None = None) -> SavedRegistry:
     """Return the local save and the outcome of publication."""
     path = registry.resolve()
     changes = [row for row in registry_rows.changes(before, after)
                if not additive_catalog or row.section in ("codex.agents", "codex.families")]
+    profile_keys = tuple(row.key for row in changes if row.section in ("roles", "role_service_tiers")
+                         and _test_profile_key(row.key))
+    if profile_keys:
+        from scripts.production import staff
+
+        _require_available_profile(profile_keys, operation=profile_operation)
+        if staff.is_owner():
+            validate = edit_latest
+
+            def check_fence(latest: str) -> str:
+                _require_available_profile(profile_keys, operation=profile_operation)
+                return (validate(latest) if validate is not None else
+                        registry_rows.replay(latest, changes, additive_catalog))
+
+            edit_latest = check_fence
     replay = registry_rows.replay_pending
     target = _publish_repository(path)
     lock_path = _publish_lock_path(target, path)
@@ -1228,7 +2291,8 @@ def save_registry(registry: Path, before: str, after: str, description: str, *,
     shared = isinstance(target, SharedRegistry) and path == DEFAULT_PATH.resolve()
     if (publish_conditionally and edit_latest is not None and shared and isinstance(target, SharedRegistry)
             and publish not in ("0", "later")):
-        return _save_conditional_registry(target, path, description, edit_latest)
+        return _save_conditional_registry(target, path, description, edit_latest, profile_operation=profile_operation,
+                                          confirm_revision=confirm_revision)
     with ExitStack() as locks:
         lock = locks.enter_context(lock_path.open("a"))
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -1237,6 +2301,7 @@ def save_registry(registry: Path, before: str, after: str, description: str, *,
             journal = locks.enter_context(waiting_rows.locked_journal(waiting_rows.journal_path()))
             journal.restore(target.repository, "HEAD")
         latest = conf_reads.read_text(path) if edit_latest is not None else registry_text(path)
+        _check_migration_editor(before, latest, changes)
         if edit_latest is not None:
             before, after = latest, edit_latest(latest)
             changes = registry_rows.changes(before, after)
@@ -1265,7 +2330,7 @@ def save_registry(registry: Path, before: str, after: str, description: str, *,
             lock = locks.enter_context(lock_path.open("a"))
             fcntl.flock(lock, fcntl.LOCK_EX)
             try:
-                _ = _publish(target.repository, path, description, replay)
+                publication = _publish(target.repository, path, description, replay)
             except (OSError, subprocess.SubprocessError):
                 if read_after_failed_publish:
                     try:
@@ -1276,26 +2341,50 @@ def save_registry(registry: Path, before: str, after: str, description: str, *,
             result = registry_text(path)
     except (OSError, subprocess.SubprocessError) as error:
         return SavedRegistry(result, changed, RegistryPublication.UNCONFIRMED, " ".join(str(error).splitlines()))
-    return SavedRegistry(result, changed, RegistryPublication.SHARED)
+    return SavedRegistry(result, changed, RegistryPublication.SHARED, receipt=publication.receipt)
 
 
 def _save_conditional_registry(target: SharedRegistry, path: Path, description: str,
-                               edit_latest: Callable[[str], str]) -> SavedRegistry:
+                               edit_latest: Callable[[str], str], *,
+                               profile_operation: str = "", confirm_revision: Callable[[str], None] | None = None,
+                               pilot: PilotProfilePublication | None = None) -> SavedRegistry:
     """Validate against the shared tip before committing a conditional row edit."""
     from scripts.lib import main_push_lock
 
+    def merge_pending() -> SavedRegistry:
+        assert pilot is not None
+        commit = _pilot_commit(target.repository, "HEAD", pilot)
+        return SavedRegistry(conf_reads.read_text(path), False, RegistryPublication.DEFERRED,
+                             "retry after the running merge", receipt=commit)
+
     try:
+        if pilot is not None and main_push_lock.merge_running(target.repository):
+            return merge_pending()
         with ExitStack() as locks:
-            if _on_main(target):
-                locks.enter_context(main_push_lock.main_push_lock(target.repository))
-            lock = locks.enter_context(_publish_lock_path(target, path).open("a"))
-            fcntl.flock(lock, fcntl.LOCK_EX)
+            lock_path = _publish_lock_path(target, path)
+            if not profile_operation:
+                if _on_main(target):
+                    locks.enter_context(main_push_lock.main_push_lock(target.repository, wait=pilot is None))
+                locks.enter_context(_registry_publication_lock(lock_path))
             if main_push_lock.merge_running(target.repository):
+                if pilot is not None:
+                    return merge_pending()
                 return SavedRegistry(conf_reads.read_text(path), False, RegistryPublication.UNCONFIRMED,
                                      "retry the same edit after the running merge")
-            changed = _publish(target.repository, path, description, registry_rows.replay_pending,
-                               edit_after_fetch=edit_latest)
-            return SavedRegistry(conf_reads.read_text(path), changed, RegistryPublication.SHARED)
+            result = _publish(target.repository, path, description, registry_rows.replay_pending,
+                              edit_after_fetch=edit_latest, local_lock=lock_path if profile_operation else None,
+                              pilot=pilot)
+            if confirm_revision is not None:
+                confirm_revision(result.revision)
+            return SavedRegistry(conf_reads.read_text(path), result.changed, RegistryPublication.SHARED,
+                                 receipt=result.receipt)
+    except BlockingIOError as error:
+        if pilot is not None:
+            commit = _pilot_commit(target.repository, "HEAD", pilot)
+            return SavedRegistry(conf_reads.read_text(path), False, RegistryPublication.DEFERRED,
+                                 "the registry publication lock is busy", receipt=commit)
+        return SavedRegistry(conf_reads.read_text(path), False, RegistryPublication.UNCONFIRMED,
+                             " ".join(str(error).splitlines()))
     except (OSError, subprocess.SubprocessError) as error:
         return SavedRegistry(conf_reads.read_text(path), False, RegistryPublication.UNCONFIRMED,
                              " ".join(str(error).splitlines()))
@@ -1315,17 +2404,25 @@ class Arguments(argparse.Namespace):
     task: str = ""
     value: str = ""
     keys_only: bool = False
+    repo: Path
+    migration_base: str = ""
+    migration_id: str = ""
+    migration_proof: Path | None = None
+    migration_target: str = ""
+    host: str = ""
 
     def __init__(self) -> None:
         super().__init__()
         self.registry = registry_path()
+        self.repo = Path.cwd()
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     _ = parser.add_argument("command", choices=(
         "store", "catalog", "shell", "worker-window", "cli-rows", "cli-tier", "cli-value", "cli-family", "cli-refresh",
-        "role-store", "changed-rows"))
+        "role-store", "changed-rows", "codex-pins", "migration-preview", "migration-publish",
+        "migration-reconcile", "migration-reader-revision"))
     _ = parser.add_argument("--launch", action="store_true")
     _ = parser.add_argument("--edit", action="store_true")
     _ = parser.add_argument("--registry", type=Path)
@@ -1337,8 +2434,39 @@ def main() -> int:
     _ = parser.add_argument("--task", default="")
     _ = parser.add_argument("--value", default="")
     _ = parser.add_argument("--keys-only", action="store_true")
+    _ = parser.add_argument("--repo", type=Path, default=Path.cwd())
+    _ = parser.add_argument("--migration-base", default="")
+    _ = parser.add_argument("--migration-id", default="")
+    _ = parser.add_argument("--migration-proof", type=Path)
+    _ = parser.add_argument("--migration-target", default="")
+    _ = parser.add_argument("--host", default="")
     arguments = parser.parse_args(namespace=Arguments())
     try:
+        if arguments.command == "migration-reader-revision":
+            print(deployed_reader_revision())
+            return 0
+        if arguments.command == "migration-preview":
+            preview = preview_role_migration(arguments.repo, arguments.migration_base or "HEAD")
+            print(json.dumps({"parent": preview.parent, "before_hashes": preview.before.hashes,
+                              "candidate_hashes": preview.after.hashes, "diffs": preview.diffs,
+                              "selections": {key: {"profile": value.profile.value(), "tier": value.tier}
+                                             for key, value in preview.selections.items()}}, indent=2))
+            return 0
+        if arguments.command == "migration-publish":
+            if (proof_path := arguments.migration_proof) is None:
+                raise ValueError("migration publication needs a proof file")
+            records = cast(list[MigrationProofRecord], json.loads(proof_path.read_text(encoding="utf-8")))
+            proofs = tuple(MigrationHostProof(proof["host"], proof["reader_revision"], proof["models_hash"],
+                                             proof["cli_hash"], frozenset(proof["checks"])) for proof in records)
+            base = MigrationPublicationBase(arguments.migration_base)
+            print(publish_role_migration(arguments.repo, arguments.migration_id, base, proofs))
+            return 0
+        if arguments.command == "migration-reconcile":
+            if not arguments.migration_target or not arguments.host:
+                raise ValueError("migration reconciliation needs a target commit and host")
+            receipt = reconcile_role_migration(arguments.repo, arguments.migration_target, arguments.host)
+            print(json.dumps(receipt._asdict(), indent=2))
+            return 0
         if arguments.command == "cli-refresh":
             snapshot = decode_model_configuration(os.environ.get(OPERATION_ENVIRONMENT[0], ""))
             updated = RegistryEditBase(
@@ -1353,19 +2481,28 @@ def main() -> int:
             if arguments.command == "cli-family":
                 print(cli_family(arguments.task, configuration))
                 return 0
+            if arguments.command == "cli-value":
+                print(_cli_value(arguments.task, configuration, require_saved_key=True))
+                return 0
             catalog = _cli_launch_catalog.set(configuration)
             try:
-                return _print_cli_rows(arguments, _cli_config(configuration), configuration.frozen_catalog)
+                return _print_cli_rows(arguments, _cli_config(configuration))
             finally:
                 _cli_launch_catalog.reset(catalog)
+        if arguments.command == "codex-pins":
+            for pin in codex_catalog_pins(launch_snapshot()):
+                print(*pin, sep="\t")
+            return 0
         if arguments.command == "role-store":
             key = registry_rows.parse_role_key(arguments.task)
-            task = key.components[0] if key.role == "worker" and key.components else ""
-            owner = RoleDefaultOwner(key.encoded(), task)
+            if key.role == "unit" and key.components and not is_test_role(key.components[-1]):
+                raise ValueError(f"{key.encoded()}: named unit profiles require a test role")
+            owner = _owner_for_role_key(key)
             base = RegistryEditBase(*_snapshot(os.environ, OPERATION_ENVIRONMENT[0], arguments.registry,
                                                synchronize=True))
-            edit = prepare_profile_edit(key.role, owner, task, base, parse_role_profile(arguments.value))
-            receipt = apply_profile_edit(edit, owner)
+            edit = prepare_profile_edit(key.role, owner, "", base, parse_role_profile(arguments.value),
+                                        write_key=key.encoded())
+            receipt = apply_profile_edit(edit, lambda: _owner_for_role_key(key))
             if receipt.publication == RegistryPublication.UNCONFIRMED:
                 raise OSError(f"role profile publication unconfirmed: {receipt.detail}")
             updated = RegistryEditBase(base.path, receipt.text, registry_rows.configuration_rows(receipt.text), base.cli,
@@ -1385,7 +2522,7 @@ def main() -> int:
                 configuration = RegistryEditBase(*_snapshot(
                     os.environ, OPERATION_ENVIRONMENT[1], arguments.registry, synchronize=True))
             else:
-                configuration = RegistryEditBase(*_snapshot({}, "", arguments.registry))
+                configuration = RegistryEditBase(*_snapshot(os.environ, "", arguments.registry))
             print(configuration_shell(configuration), end="")
             return 0
         conf_reads.record("models")
@@ -1407,12 +2544,7 @@ def main() -> int:
     return 0
 
 
-def _print_cli_rows(arguments: Arguments, config: conf.ConfigRead, frozen_catalog: bool) -> int:
-    if arguments.command == "cli-value":
-        if frozen_catalog and config.effective_key(arguments.task) not in config.keys():
-            raise ValueError(f"{arguments.task}: missing from the saved CLI configuration")
-        print(config.text(arguments.task, recover_invalid=not frozen_catalog))
-        return 0
+def _print_cli_rows(arguments: Arguments, config: conf.ConfigRead) -> int:
     suffix = f".{arguments.family}.model"
     for key in config.keys():
         task = key.removesuffix(suffix)

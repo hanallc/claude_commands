@@ -1351,6 +1351,20 @@ class TheListTests(unittest.TestCase):
         self.assertIn("| # | Owner | Producer | Item | State | Next step | ETA | Update |", self.command("list")[1])
         self.assertRegex(self.command("list")[1], r'\| 106 \| show \| morty \| The page: "List" \| Working · Needs me;')
 
+    def test_page_read_logs_the_read_time_and_keeps_the_shown_reply_time(self) -> None:
+        item = self.add()
+        shown = the_list.PreparedReplyRead(START, True, False, lambda: None)
+        read_at = START + timedelta(minutes=10)
+        with patch.object(the_list, "now", return_value=read_at):
+            read = the_list.mark_read_edit(MORTY.id, item.id, source="nate", update=the_list.ReadCurrentUpdate.CURRENT,
+                                           page_request=the_list.NoPageRequest.ABSENT,
+                                           prepare_reply_read=lambda _item: shown).item
+        self.assertEqual(read.log[-1], the_list.ItemChange(read_at, the_list.MarkedRead(START), "nate"))
+        self.assertIs(read.unread_since, the_list.NoTimestamp.UNSET)
+        path = the_list.folder(MORTY.id) / f"{item.id}.md"
+        self.assertIn(f'"through": "{START.isoformat()}"', path.read_text())
+        self.assertEqual(the_list.load(MORTY.id, item.id), read)
+
     def test_add_and_update_check_visible_fields_before_writing(self) -> None:
         add = ("add", "--item-type", "Task", "--source", "morty", "--owner", RUNNER.id, "--title", "Keep the display usable")
         before = the_list.records(MORTY.id)
@@ -6844,8 +6858,11 @@ the_list.fire_scheduled(timedelta(minutes=2))
                                       OWNER.id if option == "--owner" else before.owner))
                     self.assertIs(the_list.unread_update(saved), the_list.NoUnreadUpdate.ABSENT)
 
+        # Start each legacy case from a Working record that nate has read. Mark read with words keeps it Working.
         _ = path.write_text(working.replace('state: "Working"\n', 'state: "Answered"\n', 1))
-        _ = the_list.mark_read(row.keeper, identity, source=the_list.PAGE_SOURCE)
+        read = the_list.mark_read(row.keeper, identity, source=the_list.PAGE_SOURCE,
+                                  page_request=the_list.PageRequest("read", "read", "Thanks."))
+        self.assertIs(read.state, the_list.ItemState.WORKING)
         status = "The gate passed."
         updated = the_list.update(row.keeper, identity, {"latest_status": status}, source="nate")
         before_update = path.read_text().rpartition("\n- ")[0]

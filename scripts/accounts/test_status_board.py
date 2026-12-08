@@ -18,11 +18,11 @@ from zoneinfo import ZoneInfo
 
 from scripts.accounts import accounts, next_moves, role_map, session_state
 from scripts.accounts.home_test_support import scratch_account_home
-from scripts.agents import remote
+from scripts.agents import pane_record, remote
 from scripts.herdr import herdr, herdr_types, pane_launch, worker_panes
-from scripts.lib import conf, models_registry
+from scripts.lib import conf, models_registry, process_start
 from scripts.lint.memory_test_support import write_config_fixture
-from scripts.message import sessions
+from scripts.message import process_table, sessions
 from scripts.production import session_staff, staff
 from scripts.whoami import account, agent_accounts
 
@@ -210,13 +210,14 @@ class StatusBoardTests(unittest.TestCase):
 
     def test_local_model_counts_use_the_live_footer_of_each_staff_kind(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        claude_home, codex_home = root / ".claude1", root / ".codex1"
+        claude_home, codex_home, second_codex_home = root / ".claude1", root / ".codex1", root / ".codex2"
         workspace = staff.PresentWorktree(remote.local_machine(), root / "worktree")
         def make_member(kind: staff.Kind, name: str, parent: staff.StaffRoot | staff.ReportsTo = staff.STAFF_ROOT) -> staff.StaffRow:
             identity = staff.StaffId(str(uuid4()))
             return staff.StaffRow(identity, kind, name, parent, current_session=identity)
 
-        unit = replace(make_member("unit", "fixture-unit"), worktree=workspace)
+        unit = replace(make_member("unit", "fixture-unit"), worktree=workspace,
+                       ownership=staff.RecordedOwnership(2, "claude", workspace.machine, fenced=True))
         parent = staff.ReportsTo(unit.id)
         claude_roles = (unit, make_member("showrunner", "fixture-showrunner"),
                         make_member("producer", "fixture-claude-producer"), make_member("worker", "fixture-claude-worker", parent))
@@ -227,37 +228,65 @@ class StatusBoardTests(unittest.TestCase):
                                 make_member("producer", "fixture-codex-producer"),
                                 make_member("worker", "fixture-codex-worker", parent),
                                 make_member("worker", "fixture-designer", parent),
-                                make_member("worker", "fixture-reviewer", parent))))
+                                make_member("worker", "fixture-reviewer", parent),
+                                make_member("unit", "i1716-00e4a339-5-unit"),
+                                make_member("showrunner", "i1716-00e4a339-5-showrunner"))))
         codex_roles = (codex_roles[0], codex_roles[1],
                        replace(codex_roles[2], role=staff.KnownWorkerRole("astra-designer")),
-                       replace(codex_roles[3], role=staff.KnownWorkerRole("astra-reviewer")))
+                       replace(codex_roles[3], role=staff.KnownWorkerRole("astra-reviewer")),
+                       *(replace(member, ownership=staff.RecordedOwnership(2, "codex", workspace.machine),
+                                 home=staff.SessionHome(home))
+                         for member, home in zip(codex_roles[4:], (codex_home, second_codex_home))))
         open_worker = replace(make_member("worker", "fixture-open-worker", parent),
                               current_session=staff.StaffId(str(UUID(int=thread_prefix + len(codex_roles)))))
         membership = staff.StaffSnapshot((*claude_roles, *codex_roles, open_worker))
         claude_models = ("claude-opus-5-5", "claude-opus-5-5", "claude-fable-5-1", "claude-opus-5-5")
         claude_labels = ("Opus 5.5", "Opus 5.5", "Fable 5.1", "Opus 5.5")
         efforts = ("xhigh", "max", "high", "medium")
-        codex_models = ("gpt-6.2-sol", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.2-astra")
-        codex_labels = ("GPT-6.2-Sol", "GPT-6.2-Sol", "GPT-6.2-Astra", "GPT-6.2-Astra")
+        codex_models = ("gpt-6.2-sol", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.2-astra")
+        codex_labels = ("GPT-6.2-Sol", "GPT-6.2-Sol", "GPT-6.2-Astra", "GPT-6.2-Astra", "GPT-6.2-Sol", "GPT-6.2-Astra")
         codex_home.mkdir()
         _ = (codex_home / "models_cache.json").write_text(json.dumps({"models": [
             {"slug": "gpt-6.2-sol", "display_name": "GPT-6.2-Sol"},
             {"slug": "gpt-6.2-astra", "display_name": "GPT-6.2-Astra"}]}))
+        second_codex_home.mkdir()
+        _ = (second_codex_home / "models_cache.json").write_bytes((codex_home / "models_cache.json").read_bytes())
+        codex_efforts = (*efforts, "low", "high")
         footers: dict[str, tuple[bool, tuple[str, ...]]] = {
             **{member.current_session: (False, (f"  fixture | {label} {effort} | 1,000 | weekly 80% left",))
                for member, label, effort in zip(claude_roles, claude_labels, efforts)},
             **{member.current_session: (True, (f"  {label} {effort} · fixture/worktree",))
-               for member, label, effort in zip(codex_roles, codex_labels, efforts)},
+               for member, label, effort in zip(codex_roles, codex_labels, codex_efforts)},
             open_worker.current_session: (True, ("  gpt-6.2-sol low fast · fixture/worktree",)),
         }
         live = [sessions.SessionRecord(pid=990001 + index, sessionId=member.current_session, name=member.name,
             messagingSocketPath="", updatedAt=1, tmux="", formerNames=[], cwd=str(workspace.path), status="busy")
             for index, member in enumerate(claude_roles)]
-        backends = {member.id: staff.CodexBackend(codex_home) for member in (*codex_roles[1:], open_worker)}
+        backends = {member.id: staff.CodexBackend(codex_home) for member in (*codex_roles[1:4], open_worker)}
         read = cast(Callable[..., accounts.LocalRoleSessions], getattr(accounts, "_read_local_role_sessions"))
-        # Each producer uses the one producer profile, so each run counts the producers of one family.
-        families: tuple[Literal["claude", "codex"], ...] = ("claude", "codex")
-        for family in families:
+        codex_threads = {990011 + index: member.current_session
+                         for index, member in enumerate((*codex_roles, open_worker))}
+        commands = {pid: process_table.Process(pid, 1, "codex", "/bin/codex --no-daemon")
+                    for pid in codex_threads}
+        unreadable_pid = 990015
+
+        def codex_account(pid: int) -> account.ProcessCodexHome:
+            return account.ProcessCodexHome(second_codex_home if pid == 990016 else codex_home)
+
+        # Keep the other directors and workers visible when one process is unreadable.
+        cases: tuple[tuple[Literal["claude", "codex"], str], ...] = (
+            ("claude", ""), ("codex", ""), ("codex", "arguments"), ("codex", "identity"))
+        for family, unreadable in cases:
+            def arguments(pid: int) -> list[str]:
+                if unreadable == "arguments" and pid == unreadable_pid:
+                    raise PermissionError("fixture process arguments denied")
+                return commands[pid].arguments.split()
+
+            def native(pid: int, _kind: str) -> herdr.NativeAgentProcess:
+                if unreadable == "identity" and pid == unreadable_pid:
+                    raise ValueError("fixture native identity is unavailable")
+                return herdr.NativeAgentProcess(herdr.EnvironmentThread(codex_threads[pid]), "fixture-start", {})
+
             with (scratch_account_home(root, {}, clear=True),
                   patch.object(staff, "local_snapshot", return_value=membership),
                   patch.object(staff.StaffSnapshot, "backends", new_callable=PropertyMock, return_value=backends),
@@ -272,24 +301,38 @@ class StatusBoardTests(unittest.TestCase):
                                return_value=models_registry.LaunchSettings(family, "different-launch-model", "low", "")),
                   patch.object(accounts, "_session_counts_machine", return_value=workspace.machine),
                   patch.object(accounts, "_session_config_dir", return_value=account.ConfiguredClaudeFolder(claude_home)),
-                  patch.object(accounts, "_local_codex_processes", return_value={
-                      **{member.current_session: accounts.CodexRoleProcess(990011 + index, "idle")
-                         for index, member in enumerate(codex_roles)},
-                      open_worker.current_session: accounts.CodexRoleProcess(990021, "idle")}),
-                  patch.object(account, "process_codex_home", return_value=account.ProcessCodexHome(codex_home)),
+                  patch.object(herdr.Herdr, "agents", return_value=[]),
+                  patch.object(process_table, "snapshot", return_value=commands),
+                  patch.object(pane_record, "process_arguments", side_effect=arguments),
+                  patch.object(process_start, "process_start", return_value=process_start.Started("fixture-start")),
+                  patch.object(herdr, "native_process", side_effect=native),
+                  patch.object(herdr, "codex_launch_identity",
+                               return_value=herdr.CodexLaunchIdentityUnknown("fixture native identity is unavailable")),
+                  patch.object(account, "process_codex_home", side_effect=codex_account),
                   shown_footers(footers)):
-                observed = read(accounts.GroupAccounts(), include_models=True)
+                observed = read(accounts.GroupAccounts(units="claude1", showrunners="claude1"), include_models=True)
             expected = {
                 (home, member.current_session): accounts.ObservedSessionModel(model, effort)
-                for home, members, models in ((claude_home, claude_roles, claude_models), (codex_home, codex_roles, codex_models))
-                for member, model, effort in zip(members, models, efforts)
+                for home, members, models, model_efforts in (
+                    (claude_home, claude_roles, claude_models, efforts),
+                    (codex_home, codex_roles[:-1], codex_models[:-1], codex_efforts[:-1]),
+                    (second_codex_home, codex_roles[-1:], codex_models[-1:], codex_efforts[-1:]),
+                )
+                for member, model, effort in zip(members, models, model_efforts)
             }
             expected[codex_home, open_worker.current_session] = accounts.ObservedSessionModel("gpt-6.2-sol", "low")
             other_producer = (codex_home, codex_roles[0]) if family == "claude" else (claude_home, claude_roles[2])
             del expected[other_producer[0], other_producer[1].current_session]
+            unit_identity = codex_roles[-2].current_session
+            if unreadable:
+                del expected[codex_home, unit_identity]
+                self.assertTrue(any(unit_identity in line and "unknown: Codex reach is unavailable" in line
+                                    for line in observed.session_lines))
             self.assertEqual(observed.models, expected)
             self.assertEqual({(address[0], identity) for address, members in observed.counts.items()
                               for identity in members}, set(expected))
+            self.assertEqual(observed.counts.get((codex_home, "units"), {}), {} if unreadable else {unit_identity: "idle"})
+            self.assertEqual(observed.counts[second_codex_home, "showrunners"], {codex_roles[-1].current_session: "idle"})
 
     def test_an_effort_change_with_no_new_turn_shows_the_new_effort(self) -> None:
         footers = {"fixture": (False, ("  fixture | Opus 5.5 high | 1,000 | weekly 80% left",))}
