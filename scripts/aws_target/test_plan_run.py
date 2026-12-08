@@ -399,7 +399,7 @@ artifact_days=7
 log_days=7
 # whole: 1..
 expiry_schedule_minutes=5
-# whole: 1..
+# whole: 15..60
 expiry_timeout_s=20
 # whole: 1..
 expiry_memory_mib=128

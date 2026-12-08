@@ -360,7 +360,7 @@ The gate bucket blocks public access, requires HTTPS, encrypts objects, and remo
 | `artifact_days` | `7` | Remove old S3 artifacts. |
 | `log_days` | `7` | Remove old Lambda logs. |
 | `expiry_schedule_minutes` | `1` | Check expired instances. |
-| `expiry_timeout_s` | `30` | Bound each expiry invocation. |
+| `expiry_timeout_s` | `30` | Set a timeout of 15 to 60 seconds for each expiry invocation. |
 | `expiry_memory_mib` | `128` | Size the expiry function. |
 | `shared_usd_per_month` | `1` | Price shared gate resources before creation. |
 | `credential_file` | `~/.config/aws-build/credentials` | Select the service's private scaler file. |
