@@ -5072,6 +5072,21 @@ fi
         self.assertTrue(copies.remote_record_path(other).is_file())
         peer.assert_not_called()
 
+    def test_local_retirement_removes_a_localhost_mirror_without_the_mac(self) -> None:
+        mirror = copies.RemoteMirror(str(self.unit_staff_id), copies.SelectedRepository("hana"), "localhost",
+                                     str(self.root / "mirrors/alpha"), "alpha-session")
+        with (local_mirror_removal_transport(self.root),
+              mock.patch.object(shutdown, "other_machine", return_value="mac"),
+              mock.patch.object(shutdown, "read_peer_retirement_mirrors", return_value=(255, "")) as peer):
+            _ = write_config_fixture(self.root / ".claude/config/mac_test.conf", "mirror_root=~/mirrors\n")
+            self.assertEqual(publish_mirror(mirror), 0)
+            code, _, diagnostic = self.retire_with_mirror_diagnostic()
+        self.assertEqual(code, 0, diagnostic)
+        self.assertIsNone(staff.by_id(self.unit_staff_id), diagnostic)
+        self.assertFalse(Path(mirror.path).exists(), diagnostic)
+        self.assertFalse(copies.remote_record_path(mirror).exists(), diagnostic)
+        peer.assert_not_called()
+
     def test_local_mac_retirement_refuses_a_busy_mirror_in_the_natedev_registry(self) -> None:
         row = staff.by_id(self.unit_staff_id)
         assert row is not None

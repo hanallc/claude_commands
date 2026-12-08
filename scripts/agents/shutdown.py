@@ -3157,7 +3157,9 @@ def check_retirement_registries(identity: staff.StaffId, registries: RetirementR
         checked = RetirementResult.COMPLETE
         try:
             mirrors = locks.enter_context(copies.hold_retirement_mirror_leases(str(identity)))
-            if registries is RetirementRegistries.BOTH and (mirrors or other_machine() != "mac"):
+            if registries is RetirementRegistries.BOTH and (
+                    other_machine() != "mac"
+                    or any(remote.machine_alias(mirror.host) == remote.MachineAlias("mac") for mirror in mirrors)):
                 status, output = read_peer_retirement_mirrors(identity)
                 if status in (MIRROR_CHECK_PENDING, 255):
                     raise copies.RemoteHostUnreachable("the peer mirror check is incomplete")
