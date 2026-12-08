@@ -1,7 +1,8 @@
 #!/usr/bin/env -S ${HOME}/.claude/scripts/lib/py
 """Merge, test, push, promote, and record one production checkpoint.
 
-A unit checkpoint commit without its Change-Review line is held before the merge. After the push,
+Before the merge, require a Change-Review line on each incoming non-merge commit.
+A commit that changes only Markdown or only tests can omit the line. After the push,
 each visible change becomes a row in the change-review list of the production's top-level showrunner
 (`change_review.py`), with the doc stamped into its frontmatter; the first row creates a missing list, and the list commits itself when it sits in a git
 work tree. A refused commit warns and never fails the merge. A recorded code checkpoint ends its
@@ -963,7 +964,8 @@ def change_review_commits(request: MergeRequest) -> list[change_review.Commit]:
     except change_review.ChangeReviewError as error:
         raise checkpoint_gate.Stop("change review", "failed", str(error), "the showrunner will inspect the failed command") from error
     if refused := change_review.missing(commits):
-        raise checkpoint_gate.Stop("change review", "held", "; ".join(refused), change_review.HELD_NEXT_STEP)
+        raise checkpoint_gate.Stop("change review", "held", change_review.refusal_summary(refused),
+                                   change_review.HELD_NEXT_STEP)
     selected = [commit for commit in change_review.review_commits(commits)
                 if (lines := change_review.entries(commit.message))
                 and not any(isinstance(line, change_review.Malformed) for line in lines)]

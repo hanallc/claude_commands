@@ -152,110 +152,68 @@ On December 4, 33 account moves succeeded, with a 31.9-second median and a 116.1
 - Live paths match main (brain repair): the live worker dispatch keeps main's staff exceptions and returns a confirmed submission before any recovery read; the recovery completion check runs only for a test role, so a live pass after a rename gets the base result; phase start resolves the run owner only for a test role; `--resume-pass` and `--dispatch-id` exist only for test directors, so a live director gets main's argparse error. The test resume path in `assign.py` returns before `no_worker_mode` and `start_hold`; `worker.py assign` applies both (`test_restored_review_assign_applies_no_worker_mode_and_start_hold`).
 - `scripts/backup/state_backup_peer.py` holds the peer commands, so `state_backup.py` keeps main's imports and the hourly AWS run loads no peer code. `peer-copy` refuses every target except the test-role peer folder, whose name reads the Linux workstation alias from `machines.conf`; with no Linux workstation it refuses with one line. There is no config key for the folder; Phase 3 changes no config file. `docs/as-built/state-backup.md` lists the peer commands.
 
-### Phase 3b — Fenced restore and catch-up context  · status: todo
+### Phase 3b — Fenced restore and catch-up context  · status: done
 
-**Depends on:** Phase 3
-**Waits for:** gomez phase 2 on `familyplan-worktree`.
+**As built:** on branch `pugsley-w3b` (`b9ba36045c`), with phase 3 order 18 merged in. All new paths are for test roles; live backup profiles and live restore behave as on main.
+- `scripts/backup/state_backup_peer.py`: managed export runs under the recovery operation's fence and reads native transcripts; unfenced export does not. `restore_peer` and `restore_for_switch(*, member, destination, native_start, account_home)` check the claim generation, the destination process on both hosts and peer verification, import the work order, phase mapping and inbox, then release the fence. A failed check raises `BackupRefused` and the fence stays. `restore_for_switch` returns at once unless `member` is a test role; no switch calls it yet. Recovery holds `moves.claim_lock` only to read and compare claims and briefly before each owner publication, so a live account move never waits. Lock order is test-member row locks, then `claim_lock`. No move path takes `claim_lock` and then a row lock: the `claim_lock` blocks in `moves.py`, `accounts.py:4750`, `stop_resume.py` (`_group_claim_lock` callers, `:2009`, `:4089`) and `state_backup_peer.py` only read or write claim files or send a signal, and `_claim_move_request` takes the claim lock with its row already locked. The source cannot be the destination. Unfenced restore needs no peer. A missing archive revision is fetched from the peer.
+- Replay of an accepted stage keeps the recorded stage-one digest after the pass advances, accepts a cleared claim with a `WORK_CONFIRMED` journal, and skips inbox import for published members.
+- `scripts/direct/progress_history.py`, `scripts/production/worker_admission.py`: a restored cross-family role gets only the catch-up context; restored stage-two prompts drop the full-transcript instruction, and catch-up replay keeps the stage-two prompt hash.
+- Open with wednesday: `worker_panes.py:2712` must pass `CatchUpHandoff.opening()` as the startup context.
 
-gomez phase 2 supplies the admitted operation, frozen profile and ownership fence. Build spec 1's export under the recovery operation's fence, spec 2 and spec 7 below, with the acceptance rows that need the fence, the watchdog entry points or the catch-up reader. Specs 3–6 and the rest of spec 1 are built (Phase 3); keep their behavior. Files: `scripts/production/worker_admission.py`, `scripts/backup/state_backup.py`, `scripts/backup/state_backup_peer.py`, `scripts/backup/test_state_backup.py` and the watchdog fixtures. Add the gomez Phase 10 entry `state_backup_peer.restore_for_switch(*, destination: StaffId, native_start: str, account_home: Path) -> None`: a live role returns at once; a test role checks the claim generation, imports verified evidence and releases the fence; a failed check raises `BackupRefused` and keeps the fence.
+### Phase 3c — Restore entry fixes for the switch  · status: done
 
-#### Work Order
+**As built:** on branch `pugsley-w3c` (`8f9b2de6aa`) from Phase 3b (`b9ba36045c`). Same-host in-place import uses an explicit opt-in in `progress_history.py`; every other caller keeps the overlap refusal.
 
-**Goal:** Resume an accepted or pending assignment from a verified peer backup.
+gomez's switch review found three blockers in `restore_for_switch`. Fix them in `scripts/backup/state_backup_peer.py`, its tests and `docs/as-built/state-backup.md`:
+1. A worker-only switch group exports and restores a real peer revision without a director claim.
+2. A local unit switch restores into its own open run; any other overlap still refuses.
+3. Restore holds no staff row lock during import, so an account move never waits.
 
-**Test roles.** Unit director, implementation worker and ordinary read-only `worker.review` pass on paired test hosts.
+### Phase 3d — Short export locks and inbox import  · status: done
 
-**Spec:**
+**As built:** on branch `pugsley-w3dx` (`1da85aa796`) from Phase 3c (`8f9b2de6aa`). Managed export holds member row locks only for the fence write. Inbox import holds the inbox file lock (`worker_lifecycle.py:250`) around each read-merge-write. Host compare uses `staff.worktree_host()`. `export_for_switch(*, operation, members)` derives the run and work orders, is idempotent per operation, and stages member-only revisions for roles with no open run; `restore_for_switch` then skips the run step. gomez owns the caller.
 
-1. Back up the four continuing roles beside the AWS selection. Exclude ad hoc native sessions and role state. Their input documents and replies stay with the caller. Export the claim, pending request, owners, frozen profiles, work order, recorder pass, stage, prompts, receipts, messages, bindings and phase mappings. Exclude account homes, credentials and private drafts. Copy revisions to the peer in order. Report verified recoverable revision and lag.
-2. Restore outside the source tree. Fence both hosts under the claim. Compare staged records with live processes, receipts and later revisions. Import without overwriting newer evidence. Missing proof keeps dispatch fenced.
-3. Key recovery by run, phase instance, staff ID, slot, pass instance_id and delivery.completion_id. Preserve original launcher arguments, delivery line, artifact paths, prompt digests and confirmed sends. Keep legacy launcher keys. Resolve retained passes under the recorder lock before starting a pane.
-4. Rebind prompt_file and its launcher arguments together. Map the stage-two prompt, reply, ready, status, completion action and final diff separately. Regenerate the pending delivery.line with the saved completion marker. Preserve original bytes and original delivery evidence. Pass the saved pass UUID through `assign.sh` (`scripts/direct/assign.sh:5`; `assign.py:828–830` allocates it) to `worker.py assign --new-pass-instance-id`. Pass the saved stage completion ID as `--dispatch-id` (`worker.py:1901–1922` checks it). Require MatchedDispatch or its stage-two form before native startup.
-5. When ready, archive the exact final diff with SHA-256, stage-one reply and ready state. Bind them to the pass and its <instance>-2 ID. Verify the relocated diff before publishing the relocated sentinel. A premature snapshot or damaged diff keeps stage two pending. An accepted stage sends zero times. A proven unsent stage sends once. Uncertain delivery stays fenced.
-6. Restore staff delivery evidence with the assignment. Use the saved delivery states at `scripts/production/staff.py:793–854` and the reservation, retention and settlement code at `staff.py:3937–4073`. Under the staff authority lock, import evidence only for a current test row. Preserve newer evidence for the same delivery and attempt. Use durable recorder proof to skip an accepted stage or fence an uncertain stage, including after staff receipt expiry (`_retain_deliveries` expires accepted receipts and old unproved starts). A prepared or rejected delivery can retry. A started delivery without proof stays pending and sends zero times. Use distinct states at the restore interface for a verified revision, no verified revision and an uncertain dispatch.
-7. Give a restored cross-family role only the catch-up context. `extract_transcript` at `scripts/production/worker_admission.py:340–360` reads the full transcript. A restored role must not get that extract.
+### Phase 3e — Inbox writer lock and switch export edges  · status: done
 
-**Files:**
+**As built:** on branch `pugsley-w3e` (`fdd9b5f2df`) from Phase 3d (`1da85aa796`). No production inbox writer exists since `ce529466f2`; the import keeps the inbox lock. `export_for_switch` returns at once for live rows and unknown IDs, refuses a test worker whose unit director is live, and accepts a rolled-back group member on retry. Export reads and stages on the member host; fence and owner writes go through the staff authority route, so the caller needs no host check. Each source host has its own test-role archive sequence.
 
-- `scripts/direct/assign.py` — impl owns resume the original recorder pass.
-- `scripts/direct/pass_record.py` — impl owns validate saved pass and stage identity.
-- `scripts/direct/progress_history.py` — impl owns transactional recorder path relocation.
-- `scripts/production/worker.py` — impl owns restore the saved dispatch ID.
-- `scripts/production/staff.py` — impl owns import of delivery evidence under the authority lock.
-- `scripts/production/worker_admission.py` — impl owns the catch-up context for a restored cross-family role.
-- `scripts/herdr/turn_end.py` — impl owns result and stage delivery evidence.
-- `scripts/herdr/test_turn_end.py` — impl owns regression coverage for turn end.
-- `scripts/direct/test_assign_launcher.py` — impl owns restored pass identity, stage-two relocation and recorder proof through the normal launcher.
-- `config/state_backup.conf` — test owns distinct peer backup profile.
-- `scripts/backup/state_backup.py` — test owns consistent export, restore and verification.
-- `scripts/backup/test_state_backup.py` — test owns regression coverage for state backup.
+### Phase 3f — Switch export cleanup  · status: done
 
-**Workers:** 2 writers
+**As built:** on branch `pugsley-w3f` (`c415cc214f`) from Phase 3e (`fdd9b5f2df`). The inbox export and import are removed. `export_for_switch` returns at once only when no member is a test role and refuses a group that mixes test members with live or unknown members. `export_for_switch` and `restore_for_switch` both run on the member host.
 
-- `impl` — hub: `scripts/direct/assign.py`. Own the files marked impl for recorder, staff import, hook and Herdr dispatch. Own the typed import under the recorder and staff locks.
-- `test` — opens as impl. Own the files marked test for backup export, restore and integration fixtures. Own the verified backup manifest and the restore entry.
+### Phase 3g — Same-host switch without the peer  · status: done
 
-**Constraints from prior phases:** gomez phase 2 fences watchers and supplies one operation and owner generation. A restored role reads only the summary and the turns since its last compaction, through the restart catch-up tool. This is on `familyplan-worktree` before this phase starts: gomez phase 2. Phase 1 shipped these staff APIs in `scripts/production/staff.py`: `resolve_owner`, `update_current_session(old, new, expected_owner=, owner_start=NativeOwnerStart(...))`, delivery reservations `Prepared` and `Started`, and proof `accepted`, `rejected` or `unproved`. `progress_history.py` and `worker_admission.py` are in the verify helper import chain. Keep each new import there inside the function that needs it. Phase 2 gates each new staff route with `is_test_role` (`scripts/production/development_roles.py`) on the current row. Preserve main’s route for live and legacy rows. A live row never holds a `pending_deliveries` entry. Use morticia phase 3’s catch-up reader through the gomez phase 2 recovery operation. Export one verified revision under that operation’s fence. Run managed recovery on the role-map host. Preserve the peer’s early return in `unit_watchdog.run`.
+**As built:** on branch `pugsley-w3g` (`d9d709ffe8`) from Phase 3f (`c415cc214f`). A switch on one host stages the revision and restores from the local staged revision, checked by its SHA-256 and predecessor link. The peer copy is a later backup and never fails the switch. A cross-host switch keeps the peer route. If the launch host is unknown at export, the export stages locally and restore uses the proved destination host. `preflight_for_switch(*, members)` checks the permanent export refusals before the first stop, takes no claim and writes nothing; only a cross-host switch checks the peer.
 
-**Acceptance gate:** Restore both native families through assign.sh after removing the original phase directory from the fixture. Use distinct partial and final diffs. Have the ordinary review worker read the delivered path. Verify the final bytes, digest and unique line. Repeat import with the watchdog active. Require original IDs, one pending send, zero accepted-stage sends and zero sends for missing or changed bytes. Restore one delivery in each state and import it again. Require that newer evidence survives, accepted skips, prepared and rejected retry, and started without proof stays pending with zero sends. Check that the restored context holds the summary, where one exists, and the later turns. Put an older fixture marker before the last compaction. Require that the marker is absent from the restored context and the backup payload. Replay after the receipt cutoff and after a test row becomes live. Require zero duplicate stage sends and zero evidence imported into the live row. Interrupt the export between recorder and staff writes. Retry restore with both watchdog entry points active. Require that only a complete revision releases the fence. `impl` tests restored pass identity, stage-two relocation and recorder proof through the normal launcher. Use a live-named fixture with retained Phase 1 fields and verify the same reach, result and side effects as main. Run `./scripts/lib/py -m unittest scripts.backup.test_state_backup scripts.herdr.test_turn_end scripts.direct.test_assign_launcher scripts.direct.test_verify_python_starts scripts.direct.test_verify_wait_holder` and the affected gate.
+### Phase 3h — In-place restore keeps the director's run files  · status: done
 
-### Phase 4 — Resolve console owners and attribute usage  · status: todo
+**As built:** on branch `pugsley-w3h` (`1e573b9ed2`), one commit on Phase 3g (`d9d709ffe8`). An in-place restore (same run, same host) skips the run artifact write and compare, so a Retry after a director write keeps the director's bytes. A relocated restore keeps the compare. Matching recorded host names skip the alias lookup.
 
-**Depends on:** Phase 1, Phase 2
+### Phase 4 — Resolve console owners and attribute usage  · status: done
 
-Phase 1 supplies current staff reach, delivery identity and owner generations.
+**As built:** on branch `pugsley-w4` (`b52d1ef39c`) from `32f2ce4370`. All new owner paths are for test roles; live console routes and the live usage report behave as on main.
+- `scripts/review_links/` (`change_page.py`, `new_item.py`, `list_page.py`, `review_submissions.py`, `serve.py`, `page_frame.py`, `studio_page.py`, `org_chart.py`, `review_page.py`, `branch_page.py`): owner and reach come from the staff resolver at action time for a test-role owner. One action keeps one saved delivery ID across retries; each explicit `resend-reply` takes a new one. A missing receipt is pending, never failed, and the redirected page shows pending, fenced, stopped and unproved results. A cached fence gives way to the active owner. A lost New item reply returns the first filing; the draft survives a 409. Mac forwarding keeps the Codex thread and generation; a named live caller does no staff read, and an unnamed live Codex caller does one silent local read, starts no new process, and keeps main's command, output and exit. A missing staff row and a failed staff read keep main's alert and notice paths.
+- `scripts/usage/collect.py`, `agents_log.py`, `usage_report.py`: a job-keyed receipt writer and local and Mac imports attribute each native turn to its role, family and job at event time. Turn keys stay stable across hard links, path replacement and inode reuse. Receipts supply token counts and transcripts supply model, effort and first-edit data, so both import orders agree. A saved unmeasured gap is never narrowed. Live transcripts keep main's path and cursor rules, and backfill keeps main's lens rule: on a copy of the live store and transcripts, all 13 usage reports from main and the tip are equal. The ledger adds `producer`, `designer`, `reviewer` and the `rerun` lens and keeps missing, `simplify` and named lenses distinct. The report adds the `family` and `job` dimensions and five raw token metrics.
 
-#### Work Order
+- Live differences from main, accepted by brain:
+  1. Four new tables, empty for live data.
+  2. One side row in `codex_turn_corrections` when a replaced file gives a turn with a different model.
+  3. One staff read in each collector pass, with one stderr line when the read fails.
+  4. The report lists show the `family` and `job` dimensions and five token metrics.
+  5. One silent local staff read for each unnamed Mac caller of `/new_item`.
+  6. One staff read for each scheduled notice.
 
-**Goal:** Display the correct member and deliver each console action to its current owner.
+### Phase 5a — Replace persistent design sessions with ad hoc jobs (specs 1–9)  · status: done
 
-**Test roles.** Use a producer, showrunner, unit, ordinary worker and Mac caller in a private console and List store. Use dated designer and reviewer receipts on both hosts.
+**As built:** on branch `pugsley-w5` (`9282a075e1`), with wednesday-p6b `086436677f` and `9a9cb6f9ec` merged. Every new route is for test roles; live roles keep main's routes.
+- `scripts/production/worker.py`, `worker_admission.py`, `scripts/direct/assign.py`: a document job (designer, reviewer, behavior review) starts a fresh native worker from a saved brief. The job keeps its own launcher and receipt. A transcript `DONE` proves completion after resume; a proved no-start permits a retry; a lost pane records an interruption and cleans up. Retry identity is the saved request fields. Large documents go in a private file. Codex shell tools are off for both job roles.
+- `scripts/message/send.py`, `scripts/production/broadcast.py`, `staff.py`: once-per-key receipts carry acceptance and settlement times through peer export and import. Broadcast replay uses the saved recipients.
+- `scripts/agents/stop_resume.py`, `set_model.py`, `scripts/herdr/pane_moves.py`: active jobs go through job cleanup and keep their saved profiles. A job move does not wait.
+- Native proof on private fixtures: resume, permitted edit and fixture cutover pass for Claude and Codex. The two-host cutover receipts, the owner's live guide receipt and the zero-caller check belong to Phase 5b.
 
-**Spec:**
+The Work Order below stays for Phase 5b (specs 10–15).
 
-1. Read owner and reach through the common staff resolver on every route in the inventory. Resolve native family and host at action time. Carry the action ID through retry. Preserve List redirects, question ownership and the deciding user. Use `resolve_owner` and `resolve_native_owner` at `scripts/production/staff.py:1129–1136`. A legacy row keeps its existing route. Include the saved retry and List delivery entry points in `scripts/review_links/serve.py` (`retry_review_delivery` at `serve.py:3699`, `deliver_list_notice` at `serve.py:5641`).
-2. Replace the Change page’s constructed Claude address. Preserve the Codex thread ID on a Mac New item submission. Forward the family-qualified caller and generation. Reject stale caller proof. Preserve author, assignee and return route. Resolve open cards again after transfer. Give each console action a staff delivery ID and pass it as the send delivery ID. `scripts/message/send.py:7675–7678` derives an ID only from some key types. Forward the caller from `scripts/review_links/new_item.py:925–950`. Reuse the saved action ID on retry, re-resolve the current test owner, and return the existing `DeliveryOutcome` variants. Keep the review key and the postmaster proof check at `scripts/review_links/change_page.py:2574–2604`. Return the existing `DeliveryOutcome` variants, not `Literal["skipped", "pending"] | None` (`change_page.py:2557`). Show the sender a delivery result for fenced, stopped and unproved owners. Keep raw generations and reservation tokens out of every display.
-3. Attribute historical usage to the role at event time. Deduplicate shared transcript files. Keep host totals and provider token categories separate. Enumerate configured and server-only routes, including pages with no role keywords.
-4. Add `producer`, `designer` and `reviewer` to the usage ledger’s role type and validator. See `scripts/usage/agents_log.py:25–27,60–63`. Import the producer’s dated native owner receipts from Phase 1. Record each document job’s role under its native ID and job ID. Use the original event time on delayed import. Keep historical role values readable. Keep ordinary `worker.review` distinct from high end review. The producer start receipts are the historical attribution input. `delivery_receipt_days` trims delivery evidence at `staff.py:4020–4034`, but not the start receipts that `_with_owner_receipt` records at `staff.py:4076–4084`. Share the collector’s three review-lens states (`KnownReviewLens`, `ReviewLensUnrecorded`, `LensNotApplicable` at `scripts/usage/collect.py:126–141`) with `agents_log`. Decode historical missing and `simplify` values at the ledger boundary.
-5. Provide a durable usage receipt writer keyed by job ID on the launch host. Store the host, role, family, native ID, outcome and dated usage per native turn. Keep turn timestamps, token categories and native turn keys. Save only numeric usage and identifying metadata. Keep the receipt outside the session store. Commit it atomically before cleanup. Repeated capture of a turn counts once. Preserve incomplete capture for retry and report any unmeasured interval. Distinguish complete usage capture from an unmeasured interval with distinct states. Keep that state through cleanup recovery.
-6. Import these receipts alongside ordinary transcripts in both local collection and Mac collection. The existing scans read native folders at `scripts/usage/collect.py:1104–1105,1211–1212`. Link the job ID to the same native turns when both sources cover them. Reuse the turn identity at `scripts/usage/collect.py:418–430`. Verify job identity and turn counts when importing each receipt. Expose totals by job, role, family and host after the native store disappears.
-
-**Files:**
-
-- `scripts/review_links/change_page.py` — impl owns deliver staff actions.
-- `scripts/review_links/new_item.py` — impl owns preserve caller identity on forwarding.
-- `scripts/review_links/list_page.py` — impl owns List owner actions.
-- `scripts/review_links/review_submissions.py` — impl owns deliver question and review actions.
-- `scripts/review_links/test_new_item.py` — impl owns regression coverage for new item.
-- `scripts/review_links/test_change_page.py` — impl owns regression coverage for change page.
-- `scripts/review_links/serve.py` — impl owns the saved retry and List delivery entry points.
-- `scripts/review_links/test_serve.py` — impl owns regression coverage for the server routes.
-- `scripts/review_links/page_frame.py` — impl owns the shared owner control (`page_frame.owner_control` at line 107) and checks its callers through `test_serve.py`.
-- `scripts/review_links/test_list_page_delivery.py` — impl owns regression coverage for List delivery.
-- `scripts/review_links/test_review_submissions.py` — impl owns regression coverage for question and review delivery.
-- `scripts/review_links/studio_page.py` — impl owns resolve studio owners.
-- `scripts/review_links/test_studio_page.py` — impl owns regression coverage for studio owners.
-- `scripts/review_links/org_chart.py` — impl owns resolve hierarchy and role labels.
-- `scripts/review_links/review_page.py` — impl owns resolve review owners.
-- `scripts/review_links/test_org_chart.py` — impl owns regression coverage for org chart.
-- `scripts/usage/agents_log.py` — test owns dated producer and document-job roles.
-- `scripts/usage/collect.py` — test owns the receipt writer, local and Mac imports, and turn deduplication.
-- `scripts/usage/test_agents_log.py` — test owns role validation and historical reads.
-- `scripts/usage/test_collect.py` — test owns local imports, retry and duplicate native turns.
-- `scripts/usage/test_collect_mac.py` — test owns delayed and repeated Mac imports.
-- `scripts/usage/usage_report.py` — test owns attribute usage at event time.
-- `scripts/usage/test_usage_report.py` — test owns regression coverage for usage report.
-
-**Workers:** 2 writers
-
-- `impl` — hub: `scripts/review_links/change_page.py`. Own the files marked impl for console routes, shared controls and their tests.
-- `test` — opens as impl. Own the files marked test for usage receipts, collection, reporting and their tests.
-
-**Constraints from prior phases:** Phase 1 resolves family, host, native reach and owner generation by staff ID. Keep native addresses scoped to their sessions. Use private numeric receipts to test the writer and both readers before Phase 5 integrates them. Phase 2 gates each new staff route with `is_test_role` (`scripts/production/development_roles.py`) on the current row. Preserve main’s route for live and legacy rows. A live row never holds a `pending_deliveries` entry. Import dated owner receipts for test producers only.
-
-**Acceptance gate:** Deliver and retry one staff action after a switch. File once from a Codex thread on the Mac. Verify one item, original author and current assignee. Check each inventory route, shared control and historical total on desktop and mobile. Verify the Change page reaches the current owner and reopened cards use the new assignee. Verify measured producer, designer and reviewer totals through the reporting command on both hosts. Seal fixture job usage, remove its native store, and collect again after restart. Compare every provider category by job and role with the original measurements. Include an overlapping native scan and peer replay. Require each turn once. Lose the reply of a console action after a switch. Require one delivery and an accurate pending or accepted result with no raw generation shown. Show the result for a fenced, stopped and unproved owner. Import a producer start receipt older than seven days late through both collectors. Require the original role, family and host totals in the reporting command. For each configured or server-only route, verify its owner action through the shared control, or record the code path that has no owner action. Lose the response and retry both saved Review and List actions. Require one delivery with the original author and deciding user. Use a live-named fixture with retained Phase 1 fields and verify the same reach, result and side effects as main. Run `./scripts/lib/py -m unittest scripts.review_links.test_change_page scripts.review_links.test_new_item scripts.review_links.test_org_chart scripts.review_links.test_serve scripts.review_links.test_list_page_delivery scripts.review_links.test_review_submissions scripts.review_links.test_studio_page scripts.usage.test_usage_report scripts.usage.test_agents_log scripts.usage.test_collect scripts.usage.test_collect_mac` and the affected gate.
-
-### Phase 5 — Replace persistent design sessions with ad hoc jobs  · status: todo
+**Split:** Phase 5a builds specs 1–9, the private test-role job path, on `pugsley-w5` (Phase 3b merged with Phase 4). Phase 5b builds specs 10–15. The Work Order below covers both. In Phase 5a, `scripts/lib/models_registry.py`, `scripts/herdr/worker_panes.py`, `scripts/agents/stop_resume.py` and `scripts/agents/set_model.py` stay with their owners.
 
 **Depends on:** Phase 3, Phase 4
 **Waits for:** wednesday phases 5 and 6 on `familyplan-worktree`.
@@ -419,8 +377,28 @@ Phase 3 finishes the shared dispatcher, worker, pass recorder and turn-end hook.
 
 **Acceptance gate:** Start each role from each parent on both families. Test the default, `'layout #1'`, and concurrent requests for that name. Verify a later job cannot read a private marker from the first. Retry the unregistered fixture at `scripts/astra/test_astra_review.py:88` from its original folder after a lost acknowledgment. Require one read-only native launch and one saved reply without a caller staff row. Verify a separate folder starts a separate job. Use a live-named fixture with retained Phase 1 fields and verify the same reach, result and side effects as main.
 
-On both families, test one completed job and one interrupted job. Inspect the actual store path in each launch receipt, including any private root. Verify the store contains no session file or index entry that can restore the native ID. Invoke native resume with that exact store selection, original account and checkout. Also probe the normal account store if it differs. Require an explicit missing-session result. Exclude permission, authentication and network errors as proof. Confirm an ordinary named worker resumes through the same client. Use `scripts/herdr/worker_panes.py:1597–1603`. Verify caller access to the brief, reply or interruption notice, and final usage receipt. Repeat the group move with active jobs from the new launcher.
+On both families, test one completed job and one interrupted job. Inspect the actual store path in each launch receipt, including any private root. The job runs in the selected account home, so its session stays in the account store. Verify that cleanup removes the job's own session files and that no job state names the native ID for a later resume. Confirm an ordinary named worker resumes through the same client. Use `scripts/herdr/worker_panes.py:1597–1603`. Verify caller access to the brief, reply or interruption notice, and final usage receipt. Repeat the group move with active jobs from the new launcher.
 
 Start jobs from producer, showrunner and unit callers on both families. Include a recorded caller that transfers and a legacy caller that keeps its existing route. Test a stale job binding. Fail settlement once, deliver a duplicate hook, and transfer the caller after the native store and temporary row are gone. Require the saved outcome and no second job or notice. Run the completion test of each delivery case in `docs/plans/item1716-plan-pugsley-next.md`.
 
 Run the four added suites for the direct command, showrunner guard, side pane and kill action. Run `scripts.direct.test_verify_python_starts` and `scripts.direct.test_verify_wait_holder`. Check both registered showrunner hooks and the native read-only launch arguments. Check the board guide’s `designer` and `verification` mappings. Run `scripts.agents.test_restart` with an ordinary `review` dispatch as the successful Codex control. Keep the separate invalid `impl` profile and its refusal. Check the accepted review worker restarts exactly once. Run the Astra work, Astra review, worker admission, Berth hook and behavior review suites. Run the affected gate. Require the owner’s live guide receipt, both host cutover receipts and zero active callers of retired entries across tracked files, installed skills and the package manifest.
+
+### Phase 5r — Document job repairs  · status: done
+
+**As built:** on `pugsley-w5` (`60f4c3a592`), with 3g and gomez phase 14 (`530ceb9c7e`) merged. A caller with no staff row keeps the legacy review route; `/astra_review` text is as on main; a job runs in the selected account home with no credential copy; `staff.runtime_id` and `_profile_edit` behave as on main. A job gets one reminder after a turn end without `DONE`, then a time limit that records an interruption and keeps the transcript. Retries refuse changed input content; one open designer job for each plan path. The job code is in `scripts/production/document_job.py`; names use `DOCUMENT_JOB` and `document-jobs`.
+
+### Phase 5s — Document job repairs, round 2  · status: done
+
+**As built:** on `pugsley-w5` (`a06725ff5a`), with Phase 3h merged. `/astra_review` reads the caller once. The retry digest keeps plan paths and excludes their content. `document_job` is imported only on job paths. `document_job_idle_limit_minutes` in `config/design_roles.conf` counts from the last transcript change. The lens rule and the `test_astra_review` setUp are as on main. Each document job refusal states its reason.
+
+### Phase 5b — Live cutover and removal of the old design roles (specs 10–15)  · status: todo
+
+**Depends on:** Phase 5a, and nate's authorized live cutover.
+
+Build specs 10–15 of the Phase 5a Work Order and the acceptance rows that need the live cutover: matching receipts from both hosts, the owner's live guide receipt, and zero active callers of retired entries.
+
+Also before the cutover (brain, 5a review):
+1. An account move moves at once and restarts the last work. `pane_moves.py` must restart an open document job on the new account, not end it.
+2. `behavior_review.prepare_review_evidence` reads all transcripts with no limit. Bound it.
+3. A pending pointer whose caller row is gone repeats recovery at each tick (`document_job.py:582-642`). Give it an end.
+
