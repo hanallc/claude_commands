@@ -38,7 +38,7 @@ from scripts.herdr import worker_panes
 from scripts.herdr.test_worker_panes import PaneWorld
 from scripts.usage import agents_log
 from scripts.production.staff_test_support import (
-    isolated_staff_file, production_membership, unit_membership, showrunner_relationship, showrunner_launch,
+    isolated_staff_file, private_publication_peer, production_membership, unit_membership, showrunner_relationship, showrunner_launch,
     fixture_worker, fixture_runtime_id, fixture_session, recorded_unit, fixture_member, recorded_showrunner,
 )
 from scripts.astra import design_roles
@@ -238,6 +238,7 @@ class RosterTests(unittest.TestCase):
         self.environment["HERDR_PROC"] = str(self.root / "herdr-proc")
         os.environ["HERDR_PROC"] = self.environment["HERDR_PROC"]
         _ = self.enterContext(isolated_staff_file(self.root / "staff.json", self.environment))
+        _ = self.enterContext(private_publication_peer(self.root))
         _ = unit_membership("alpha", "unit-one")
         self.pane_world.add(unit_membership("alpha", "unit-one"), "w1:p0")
         native_process = herdr.native_process
@@ -1997,7 +1998,7 @@ class RosterTests(unittest.TestCase):
                 self.assertEqual([entry.name for entry in reviewers],
                                  ["Staff reviewer", "Staff reviewer"] if owned else ["", ""])
 
-    def test_the_roster_recognizes_the_simplify_status_writer(self) -> None:
+    def test_the_roster_reads_an_atomically_written_review_status(self) -> None:
         from scripts.lib.atomic_file import write_text_atomic
 
         write_text_atomic(self.director_run / "review_status_adversary", "reviewing\n")

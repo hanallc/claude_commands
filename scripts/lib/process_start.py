@@ -7,7 +7,7 @@ import re
 import subprocess
 import sys
 import time
-from typing import TYPE_CHECKING, TypeVar
+from typing import TYPE_CHECKING, NamedTuple, TypeVar
 
 if TYPE_CHECKING:
     from typing import override
@@ -126,6 +126,15 @@ def ps_read_timeout(budget: ProcessReadBudget) -> float:
     return min(cap, budget.at - time.monotonic()) if isinstance(budget, ProcessReadDeadline) else cap
 
 
+def _darwin_start_and_state(text: str) -> Started | Zombie | Unreadable:
+    fields = text.strip().rsplit(None, 1)
+    if (len(fields) != 2 or not re.fullmatch(
+            r"[A-Z][a-z]{2} [A-Z][a-z]{2} +[0-9]{1,2} [0-9]{2}:[0-9]{2}:[0-9]{2} [0-9]{4}", fields[0])
+            or not re.fullmatch(r"[A-Za-z][A-Za-z0-9+<>-]*", fields[1])):
+        return Unreadable("invalid ps process identity")
+    return Zombie(fields[0]) if fields[1].startswith("Z") else Started(fields[0])
+
+
 def process_start(pid: int, *, budget: ProcessReadBudget = STANDARD_PROCESS_READ_BUDGET) -> ProcessStart:
     """Check the budget before reading the start and use it to limit the ps timeout."""
     timeout = ps_read_timeout(budget)
@@ -145,12 +154,7 @@ def process_start(pid: int, *, budget: ProcessReadBudget = STANDARD_PROCESS_READ
             return Gone()
         if result.returncode:
             return Unreadable(result.stderr.strip() or "ps failed")
-        fields = result.stdout.strip().rsplit(None, 1)
-        if (len(fields) != 2 or not re.fullmatch(
-                r"[A-Z][a-z]{2} [A-Z][a-z]{2} +[0-9]{1,2} [0-9]{2}:[0-9]{2}:[0-9]{2} [0-9]{4}", fields[0])
-                or not re.fullmatch(r"[A-Za-z][A-Za-z0-9+<>-]*", fields[1])):
-            return Unreadable("invalid ps process identity")
-        return Zombie(fields[0]) if fields[1].startswith("Z") else Started(fields[0])
+        return _darwin_start_and_state(result.stdout)
     return proc_table_start(pid, Path(os.environ.get("VERIFY_PROC_ROOT", "/proc")))
 
 
@@ -170,3 +174,73 @@ def proc_table_start(pid: int, proc_root: Path) -> ProcessStart:
         return Gone()
     except (OSError, UnicodeError) as error:
         return Unreadable(str(error))
+
+
+class ProcessParentLink(NamedTuple):
+    parent: int
+    start_ticks: int
+
+
+def read_process_parent(pid: int) -> ProcessParentLink:
+    """Read the parent and start ticks of a live process from the host's proc table."""
+    try:
+        raw = (Path("/proc") / str(pid) / "stat").read_bytes()
+    except FileNotFoundError as error:
+        raise ProcessLookupError(f"process {pid} exited") from error
+    _, close, tail = raw.rpartition(b")")
+    fields = tail.split()
+    if not close or len(fields) <= 19 or not fields[1].isdigit() or not fields[19].isdigit():
+        raise ProcessLookupError(f"cannot read the parent and start of process {pid}")
+    if fields[0] in {b"Z", b"X", b"x"}:
+        raise ProcessLookupError(f"process {pid} exited")
+    return ProcessParentLink(int(fields[1]), int(fields[19]))
+
+
+class _DarwinProcessRow(NamedTuple):
+    parent: int
+    start_and_state: str
+
+
+def _darwin_ancestor_starts(pid: int) -> dict[int, str]:
+    try:
+        rows = subprocess.check_output(
+            ["ps", "-axo", "pid=,ppid=,lstart=,stat="], text=True,
+            timeout=ps_read_timeout(STANDARD_PROCESS_READ_BUDGET),
+            env={**os.environ, "LC_ALL": "C", "TZ": "UTC"})
+    except (OSError, UnicodeError, subprocess.SubprocessError):
+        return {}
+    processes: dict[int, _DarwinProcessRow] = {}
+    for row in rows.splitlines():
+        fields = row.split(None, 2)
+        if len(fields) == 3 and fields[0].isascii() and fields[0].isdigit() and fields[1].isascii() and fields[1].isdigit():
+            processes[int(fields[0])] = _DarwinProcessRow(int(fields[1]), fields[2])
+    starts: dict[int, str] = {}
+    while pid > 0 and pid not in starts and pid in processes:
+        process = processes[pid]
+        identity = _darwin_start_and_state(process.start_and_state)
+        if not isinstance(identity, Started):
+            break
+        starts[pid] = identity.start
+        pid = process.parent
+    return starts
+
+
+def running_ancestor_starts() -> dict[int, str]:
+    """Return start identities for this process and its verified live ancestors."""
+    pid = os.getpid()
+    if os.uname().sysname == "Darwin":
+        return _darwin_ancestor_starts(pid)
+
+    starts: dict[int, str] = {}
+    child_ticks = 0
+    while pid > 0 and pid not in starts:
+        try:
+            process = read_process_parent(pid)
+        except (OSError, ValueError):
+            break
+        if starts and process.start_ticks > child_ticks:
+            break
+        child_ticks = process.start_ticks
+        starts[pid] = str(process.start_ticks)
+        pid = process.parent
+    return starts

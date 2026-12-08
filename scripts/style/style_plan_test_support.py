@@ -22,6 +22,7 @@ from unittest import mock
 from scripts.copies.copies_test_support import copies_environment
 from scripts.style.ledger_test_support import DEFAULT_STYLE_ASSIGNMENTS, ticket_owner_id, write_style_units
 from scripts.style.style_config import StyleUnitAssignment
+from scripts.style.style_selection_compare_support import normalize_reply
 
 from scripts.style import approved_renames
 from scripts.style import style_footprint
@@ -394,8 +395,7 @@ class StylePlanFixture(unittest.TestCase):
         output, errors = io.StringIO(), io.StringIO()
         with redirect_stdout(output), redirect_stderr(errors):
             code = style_plan.main(["next-phase", "--unit", "names", "--plan", str(self.plan), "--repo", str(self.repo)])
-        return code, "".join(line for line in output.getvalue().splitlines(keepends=True)
-                             if not line.startswith("no available work: ")), errors.getvalue()
+        return code, normalize_reply(output.getvalue()), errors.getvalue()
 
 
     def record(self, rule: str, path: str, commit: str, ticket: str = "outside") -> None:

@@ -64,7 +64,7 @@ SETTINGS_LOCAL_MARKETPLACES_JSON='["nate-local"]'
 SETTINGS_LOCAL_DEFS="def merged_key: . == \"hooks\" or . == \"enabledPlugins\";
 def listed_key: . as \$k | (${SETTINGS_LOCAL_KEYS_JSON} | index(\$k)) != null;
 def local_key: listed_key or ((merged_key | not) and (. as \$k | (\$baseline | index(\$k)) == null));
-def saved_entries: with_entries(select(.key | merged_key or local_key));
+def saved_entries: with_entries(select(.key | merged_key or listed_key));
 def local_hook: any(.hooks[]?; (.command // \"\") as \$c | ${SETTINGS_LOCAL_HOOK_PATTERNS_JSON} | any(. as \$p | \$c | contains(\$p)));
 def local_hooks: with_entries(.value |= map(select(local_hook))) | with_entries(select(.value | length > 0));
 def shared_hooks: with_entries(.value |= map(select(local_hook | not))) | with_entries(select(.value | length > 0));
@@ -106,9 +106,8 @@ SETTINGS_LOCAL_KEYS_PICK='($ARGS.named.baseline // keys) as $baseline | '"$SETTI
 + ($s.hooks // {} | local_hooks | if length == 0 then {} else {hooks: .} end)
 + ($s.enabledPlugins // {} | with_entries(select(local_plugin)) | if length == 0 then {} else {enabledPlugins: .} end)'
 
-# Smudge preserves saved local values and uses the incoming keys as its baseline.
-# Restore supplies the committed baseline and keeps existing values.
-SETTINGS_LOCAL_KEYS_MERGE='($ARGS.named.baseline // keys) as $baseline | '"$SETTINGS_LOCAL_DEFS"'. as $cur | ($local[0] // {} | saved_entries) as $l
+# Apply saved values for listed keys. Restore keeps values already in the file.
+SETTINGS_LOCAL_KEYS_MERGE="$SETTINGS_LOCAL_DEFS"'. as $cur | ($local[0] // {} | saved_entries) as $l
 | . + ($l | del(.hooks, .enabledPlugins) | with_entries(.key as $k | select(($ARGS.named.restore != true) or (($cur | has($k)) | not))))
 | reduce (($l.enabledPlugins // {}) | to_entries[]) as $p (.;
     if (.enabledPlugins // {} | has($p.key)) then . else .enabledPlugins[$p.key] = $p.value end)
@@ -118,7 +117,7 @@ SETTINGS_LOCAL_KEYS_MERGE='($ARGS.named.baseline // keys) as $baseline | '"$SETT
       else .hooks[$e.key] += [$g] end))'
 
 # jq: how many sidecar keys and hook groups the input lacks.
-SETTINGS_LOCAL_KEYS_MISSING='($ARGS.named.baseline // keys) as $baseline | '"$SETTINGS_LOCAL_DEFS"'. as $cur | ($local[0] // {} | saved_entries) as $l
+SETTINGS_LOCAL_KEYS_MISSING="$SETTINGS_LOCAL_DEFS"'. as $cur | ($local[0] // {} | saved_entries) as $l
 | ([$l | del(.hooks, .enabledPlugins) | keys[] | . as $k | select(($cur | has($k)) | not)] | length)
 + ([($l.enabledPlugins // {}) | keys[] as $k | select(($cur.enabledPlugins // {} | has($k)) | not)] | length)
 + ([($l.hooks // {}) | to_entries[] | .key as $k | .value[] | . as $g
@@ -181,15 +180,14 @@ settings_local_keys_snapshot() {
 
 # Restore missing values without replacing a recent user edit.
 settings_local_keys_restore() {
-    local settings sidecar missing merged baseline
+    local settings sidecar missing merged
     settings="$_SETTINGS_LOCAL_ROOT/settings.json"
     sidecar="$_SETTINGS_LOCAL_ROOT/$SETTINGS_LOCAL_KEYS_SIDECAR"
     [[ -f "$settings" && -s "$sidecar" ]] || return 0
-    baseline="$(settings_local_keys_baseline)" || return 1
-    missing="$(jq --argjson baseline "$baseline" --slurpfile local "$sidecar" \
+    missing="$(jq --slurpfile local "$sidecar" \
         "$SETTINGS_LOCAL_KEYS_MISSING" "$settings")" || return 1
     [[ "$missing" -gt 0 ]] || return 0
-    merged="$(jq --argjson baseline "$baseline" --argjson restore true --slurpfile local "$sidecar" \
+    merged="$(jq --argjson restore true --slurpfile local "$sidecar" \
         "$SETTINGS_LOCAL_KEYS_MERGE" "$settings")" || return 1
     _settings_local_write "$settings" "$merged" || return 1
     echo "ensure_git_filters: restored local-only keys into settings.json from $SETTINGS_LOCAL_KEYS_SIDECAR"

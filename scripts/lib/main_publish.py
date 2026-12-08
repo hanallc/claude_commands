@@ -8,16 +8,18 @@ from datetime import datetime, timezone
 import fcntl
 import json
 import os
+import platform
 from pathlib import Path, PurePosixPath
 import re
 import shlex
 import subprocess
 import sys
-from typing import cast
+from typing import NamedTuple, TypedDict, cast
 
 from scripts.lib import conf, land_main, main_push_lock, waiting_rows
 from scripts.lib.land_main import CommandTimeLimit as CommandTimeLimit, NoTimeLimit as NoTimeLimit, UNLIMITED_GIT
 from scripts.lib.atomic_file import prepared_replacement, sync_folder, write_text_atomic
+from scripts.lib.process_failure import failure_detail
 
 
 class Refusal(Exception):
@@ -133,6 +135,152 @@ def checkout_of(conf: Path) -> Path:
     return Path(found.stdout.strip())
 
 
+def readers_for(stems: set[str]) -> list[str]:
+    pairs = (pair.partition(":") for pair in conf.read_or_repository("live_settings").words("readers"))
+    return list(dict.fromkeys(reader for stem, separator, reader in pairs if stem in stems and separator and reader))
+
+
+def launch_reader(reader: str) -> None:
+    scripts = Path(__file__).resolve().parents[1]
+    if reader == "aws-page":
+        command = [str(scripts / "aws_target/aws_page.py"), "publish", "--quiet"]
+    elif reader == "builds-report":
+        command = [str(scripts / "build_queue/memory_feed.py"), "refresh-report"]
+    else:
+        command = [str(scripts / "maintenance/agent_notes_job.py"), "--now", reader]
+    argv = [str(scripts / "lib/py"), *command]
+    if platform.system() == "Darwin":
+        _ = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             start_new_session=True)
+        return
+    environment = [f"--setenv={key}={os.environ[key]}" for key in (
+        "CONF_DIR", "HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "BUILD_TARGETS_STATE_DIR", "ZONE_STATE",
+    ) if key in os.environ]
+    done = subprocess.run(["systemd-run", "--user", "--collect", "--quiet", "--service-type=exec",
+                           *environment, "--", *argv],
+                          stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False, timeout=15)
+    if done.returncode:
+        raise OSError(failure_detail(done, lines=1))
+
+
+class ReaderStart(NamedTuple):
+    started: bool
+    notice: str
+
+
+def reader_start_notice(reader: str) -> ReaderStart:
+    names = {"aws-page": "the AWS page", "builds-report": "the Builds report"}
+    name = names.get(reader, f"the {reader} pass")
+    try:
+        launch_reader(reader)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        return ReaderStart(False, f"could not start {name}: {error}")
+    return ReaderStart(True, f"started now: {name}")
+
+
+def start_readers(*stems: str) -> list[str]:
+    """Start each reader for the changed files outside the caller's service."""
+    return [reader_start_notice(reader).notice for reader in readers_for(set(stems))]
+
+
+class CommitReaderBatch(TypedDict):
+    stems: list[str]
+    started: list[str]
+
+
+type StartedReadersByStem = dict[str, list[str]]
+
+
+def reader_journal(checkout: Path) -> Path:
+    return Path(waiting_rows.git(checkout, "rev-parse", "--path-format=absolute", "--git-path",
+                                 "live-settings-readers.json").strip())
+
+
+def pending_readers(path: Path) -> StartedReadersByStem:
+    try:
+        contents = cast(object, json.loads(path.read_text(encoding="utf-8")))
+    except FileNotFoundError:
+        return {}
+    if not isinstance(contents, dict):
+        raise ValueError(f"{path} must contain the pending config readers")
+    pending: StartedReadersByStem = {}
+    for name, entry in cast(dict[str, list[str] | CommitReaderBatch], contents).items():
+        if isinstance(entry, dict):
+            stems, started = entry["stems"], entry["started"]
+        else:
+            stems, started = [name], entry
+        for stem in stems:
+            # Keep a reader pending if any older batch still needs it.
+            pending[stem] = [reader for reader in pending.get(stem, started) if reader in started]
+    return pending
+
+
+def changed_config_stems(checkout: Path, move: waiting_rows.CheckoutMove) -> list[str]:
+    command = ["git", "-C", str(checkout), "diff", "--name-only", "--no-renames", "-z",
+               move.head, move.tip, "--", ":(glob)config/*.conf"]
+    try:
+        done = subprocess.run(command, capture_output=True, text=True, errors="surrogateescape", check=False, timeout=30)
+    except subprocess.TimeoutExpired as error:
+        raise OSError("The config diff took more than 30 seconds") from error
+    if done.returncode:
+        raise OSError(f"Cannot list the changed config files: {failure_detail(done, lines=1)}")
+    return [Path(name).stem for name in done.stdout.split("\0") if name]
+
+
+def retry_live_readers(checkout: Path) -> None:
+    """Start pending readers for the live settings under the journal lock."""
+    if (checkout / "config").resolve() != conf.directory().resolve():
+        return
+    try:
+        path = reader_journal(checkout)
+        pending = pending_readers(path)
+        readers = {stem: readers_for({stem}) for stem in pending}
+        starts: dict[str, list[str]] = {}
+        for stem, started_readers in pending.items():
+            for reader in readers[stem]:
+                if reader not in started_readers:
+                    starts.setdefault(reader, []).append(stem)
+        for reader, stems in starts.items():
+            started, notice = reader_start_notice(reader)
+            print(notice)
+            if started:
+                for stem in stems:
+                    pending[stem].append(reader)
+                write_text_atomic(path, json.dumps(pending) + "\n", new_file_mode=0o600)
+        complete = [stem for stem, started in pending.items() if set(readers[stem]) <= set(started)]
+        if complete:
+            for stem in complete:
+                del pending[stem]
+            write_text_atomic(path, json.dumps(pending) + "\n", new_file_mode=0o600)
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        print(f"Could not finish the config reader journal: {error}", file=sys.stderr)
+
+
+def apply_live_move(checkout: Path, move: waiting_rows.CheckoutMove, pending: waiting_rows.LockedJournal) -> None:
+    """Record changed stems before moving HEAD under the settings journal lock."""
+    rows = waiting_rows.check_move(checkout, move, pending)
+    if (checkout / "config").resolve() == conf.directory().resolve():
+        stems = changed_config_stems(checkout, move)
+        if stems:
+            path = reader_journal(checkout)
+            readers = pending_readers(path)
+            for stem in stems:
+                readers[stem] = []
+            write_text_atomic(path, json.dumps(readers) + "\n", new_file_mode=0o600)
+    waiting_rows.apply_move(checkout, rows, pending)
+    retry_live_readers(checkout)
+
+
+def install_live_checkout(checkout: Path, target: str, *, fast_forward: bool, expected_head: str) -> None:
+    """Install the target commit and start its readers."""
+    with waiting_rows.locked_journal(waiting_rows.journal_path()) as pending:
+        move = waiting_rows.move_target(checkout, target, pending, fast_forward=fast_forward, expected_head=expected_head)
+        if move.head != move.tip:
+            apply_live_move(checkout, move, pending)
+        else:
+            retry_live_readers(checkout)
+
+
 def ready(checkout: Path, *, fetch_limit: CommandTimeLimit | NoTimeLimit = UNLIMITED_GIT) -> None:
     """Move main to origin/main with the publisher commits on top; keep every waiting row live."""
     branch = git(checkout, "branch", "--show-current").stdout.strip()
@@ -154,7 +302,7 @@ def ready(checkout: Path, *, fetch_limit: CommandTimeLimit | NoTimeLimit = UNLIM
             return
         target = _rebuilt(checkout, commits)
         try:
-            waiting_rows.move_to(checkout, target, fast_forward=not commits, expected_head=head)
+            install_live_checkout(checkout, target, fast_forward=not commits, expected_head=head)
         except (OSError, UnicodeError) as error:
             raise Refusal(f"main is unchanged: {' '.join(str(error).split())}") from error
 
@@ -234,7 +382,9 @@ def ssh(remote: str, *, ssh_program: str, host: str = "mac",
     """Run a remote command; a string describes why it could not run."""
     command = [ssh_program, "-o", "BatchMode=yes", host, remote]
     try:
-        return subprocess.run(command, capture_output=True, text=True, timeout=time_limit.seconds, check=False)
+        result = subprocess.run(command, capture_output=True, timeout=time_limit.seconds, check=False)
+        return subprocess.CompletedProcess(command, result.returncode, result.stdout.decode(errors="replace"),
+                                           result.stderr.decode(errors="replace"))
     except subprocess.TimeoutExpired as error:
         return _timeout_detail(error)
     except OSError as error:
@@ -296,11 +446,13 @@ def pull_mac(checkout: Path, *, ssh_program: str, mac: PurePosixPath = DEFAULT_M
 
 def run_mac_pull(command: str, *, ssh_program: str,
                  time_limit: CommandTimeLimit = ZONE_SSH_LIMIT) -> MacPulled | MacPullFailed:
+    from scripts.mac_test import mac_transport
+
     done = ssh(command, ssh_program=ssh_program, time_limit=time_limit)
     if isinstance(done, str):
         return MacPullFailed(done)
-    match = re.search(r"(?:^|\n)rc=(\d+)", done.stdout)
-    if done.returncode or match is None or int(match.group(1)):
+    status = mac_transport.read_mac_status(done.returncode, done.stdout, done.stderr, final_marker=True)
+    if not isinstance(status, mac_transport.MacCommandExited) or status.status != 0:
         return MacPullFailed(first_line(done))
     return MacPulled()
 
