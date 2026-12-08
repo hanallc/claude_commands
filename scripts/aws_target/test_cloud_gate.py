@@ -4615,6 +4615,26 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.assertEqual(cloud_gate.spot_notice_code('Spot notice: {"action": "stop"}\n'), 'Server.SpotInstanceShutdown')
         self.assertEqual(cloud_gate.spot_notice_code('Spot notice: not json\nfixture/test_a.py exit=0 seconds=1.00\n'), '')
 
+    def test_a_spot_warning_keeps_the_controller_termination_reason(self) -> None:
+        self.fake.has_result = False
+        self.fake.log += gate_box.SPOT_NOTICE_PREFIX + '{"action": "terminate"}\n'
+        code = 'Client.UserInitiatedShutdown'
+
+        def transport(arguments: Sequence[str], **options: object) -> subprocess.CompletedProcess[str]:
+            if 'terminate-instances' in arguments:
+                booking, = self.book.read_snapshot().gate_reservations
+                self.assertEqual(booking.termination_reason_code, '')
+                self.fake.state_reason = {'Code': code}
+            return self.fake(arguments, **options)
+
+        worker = cloud_gate.GateWorker(AwsCli('fixture', 'fixture-region', 1, execute=transport),
+            self.book, self.settings, self.folder / 'sidecar', clock=lambda: self.now, pause=self.advance)
+        outcome = worker.execute(self.folder, self.request, self.deployment)
+        self.assertEqual((outcome['status'], outcome['interruption_code']), ('interrupted', 'Server.SpotInstanceTermination'))
+        booking, = self.book.read_snapshot().gate_reservations
+        self.assertIsInstance(booking.state, ledger.GateTerminated)
+        self.assertEqual(booking.termination_reason_code, code)
+
     def test_spot_shutdown_uses_the_code_and_requires_confirmed_cleanup(self) -> None:
         self.fake.has_result = False
         self.fake.state = 'shutting-down'

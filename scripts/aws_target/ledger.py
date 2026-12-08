@@ -44,7 +44,6 @@ ChargeKind = Literal["instance", "fixed", "explorer", "reconciliation", "transfe
 
 LEDGER_VERSION = 2
 LAUNCH_JOURNAL_LOCK = "cloud-gate-launches.lock"
-SPOT_INTERRUPTION_CODES = frozenset(('Server.SpotInstanceTermination', 'Server.SpotInstanceShutdown'))
 
 
 @dataclass(frozen=True)
@@ -343,7 +342,8 @@ class GateReservation:
         if observation.state == 'terminated':
             end = at if end is None else min(end, at)
         reason = self.termination_reason_code
-        if observation.reason_code and (not reason or observation.reason_code in SPOT_INTERRUPTION_CODES):
+        if observation.reason_code and (observation.state == 'terminated'
+                or self.termination_observed_at is None and observation.state in ('stopping', 'stopped', 'shutting-down')):
             reason = observation.reason_code
         last_seen = self.instance_last_seen_at
         if observation.state != 'unknown':

@@ -165,7 +165,7 @@ class RegionalLiveSpotRead:
     prices: tuple[ledger.RegionalSpotPrice, ...] = ()
 
 
-SPOT_INTERRUPTION_CODES = ledger.SPOT_INTERRUPTION_CODES
+SPOT_INTERRUPTION_CODES = frozenset(('Server.SpotInstanceTermination', 'Server.SpotInstanceShutdown'))
 NO_GATE_RUN_TIME_VARIANT = 'Every gate variant has a recent expiry or a median box time above max_gate_minutes'
 # The downloaded box result; outcome.json names this file and holds no second copy.
 RESULT_FILE = 'remote-result.json'
@@ -1090,10 +1090,11 @@ class GateWorker:
                         observation = runtime_observation(observed, int(self.clock()))
                         assert observation is not None
                         if state == 'terminated':
-                            if termination is None or observation.reason_code:
-                                record_gate_runtime(self.book, attempt, instance, observation)
+                            if termination is not None:
+                                observation = replace(observation, at=min(termination.at, observation.at),
+                                                      reason_code=observation.reason_code or termination.reason_code)
+                            termination = observation
                             confirmed = True
-                            termination = termination or observation
                             break
                         record_gate_runtime(self.book, attempt, instance, observation)
                     except AwsUnavailable as error:
@@ -2079,8 +2080,6 @@ class GateWorker:
                             if request.get('task') != 'paired' and (notice_code := spot_notice_code((folder / 'gate.log').read_text())):
                                 # AWS ends the box in two minutes, so the next box starts now.
                                 stop_code = notice_code
-                                record_gate_runtime(self.book, attempt, instance,
-                                                    ledger.GateRuntimeObservation(int(self.clock()), 'unknown', notice_code))
                                 stop_reason = f'The box received the AWS Spot interruption notice ({notice_code})'
                             if limit and test_deadline == float('inf') and 'Runner: ' in (folder / 'gate.log').read_text():
                                 test_deadline = time.monotonic() + limit

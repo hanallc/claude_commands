@@ -2218,6 +2218,7 @@ class FakeGpuAws:
         self.launch_timeout = False
         self.launch_seconds = 60
         self.launch_time: str | None = None
+        self.launch_state: ledger.InstanceState | None = None
         self.described_launch_times: list[str | None] = []
         self.launch_error = ''
         self.launch_errors: dict[tuple[str, str] | tuple[str, str, str], str] = {}
@@ -2570,6 +2571,8 @@ class FakeGpuAws:
                                           'Placement': {'AvailabilityZone': zone}}
             if self.launch_time is not None:
                 launched['LaunchTime'] = self.launch_time
+            if self.launch_state is not None:
+                launched['State'] = {'Name': self.launch_state}
             reply = {'Instances': [launched]}
             self.now += self.launch_seconds
         elif operation == 'terminate-instances':
@@ -7434,13 +7437,45 @@ with CostLedger(Path(state)).gpu_input_uploads(region, key, trial=Path(folder).n
                 if expensive == self.fake.types:
                     self.assertEqual(self.fake.put_keys[upload_start:], [])
 
+    def test_comparison_records_running_after_a_pending_launch(self) -> None:
+        self.fake.launch_state = 'pending'
+        launch_at = int(self.fake.clock())
+        self.fake.launch_time = datetime.fromtimestamp(launch_at, UTC).isoformat()
+        running_at: dict[str, int] = {}
+        ended_at: dict[str, int] = {}
+
+        def read_state(_region: str, instance: str) -> None:
+            if self.fake.instances[instance] == 'running':
+                running_at[instance] = int(self.fake.clock())
+            else:
+                self.fake.pause(25)
+                ended_at[instance] = int(self.fake.clock())
+
+        self.fake.on_instance_read = read_state
+        self.execute()
+
+        rows = self.book.read_snapshot().gate_reservations
+        self.assertEqual(len(rows), len(self.fake.types))
+        for booking in rows:
+            self.assertIsInstance(booking.state, ledger.GateTerminated)
+            assert isinstance(booking.state, ledger.GateTerminated)
+            instance = booking.state.instance_id
+            box = self.folder / 'boxes' / booking.instance_type
+            self.assertEqual(trial.read_json(box / 'result.json')['status'], 'complete')
+            self.assertGreater(running_at[instance], launch_at)
+            self.assertEqual(booking.running_started_at, running_at[instance])
+            self.assertEqual(booking.termination_observed_at, ended_at[instance])
+            self.assertEqual(ended_at[instance] - running_at[instance], 25)
+
     def test_results_and_resolution_precede_next_launch(self) -> None:
         override_fixture_settings(conf.path('cloud_gate'), 'gpu_size_trial_gp3_usd_per_gib_month_by_region='
                                   + json.dumps({self.fake.region: 0.12}))
         spot_prices = dict(zip(self.fake.types, ('0.240000', '0.350000'), strict=True))
         self.fake.live_prices = {(self.fake.region, size): Decimal(price) for size, price in spot_prices.items()}
         launch_times = (self.fake.clock() + 2.5, self.fake.clock() + 62.5)
-        self.fake.described_launch_times = [datetime.fromtimestamp(at, UTC).isoformat() for at in launch_times]
+        self.fake.described_launch_times = [
+            reply for at in launch_times for reply in (datetime.fromtimestamp(at, UTC).isoformat(), None)
+        ]
         self.execute()
         self.assertEqual([row['InstanceType'] for row in self.fake.launches], list(self.fake.types))
         events = self.fake.events
@@ -7690,9 +7725,12 @@ with CostLedger(Path(state)).gpu_input_uploads(region, key, trial=Path(folder).n
             self.fake.results(attempt, size)
             self.fake.pause(seconds - 4)
 
+        self.fake.instances['i-fixture'] = 'running'
+        api = self.worker.gates.regional_api(self.fake.region)
         with mock.patch.object(self.worker.gates, 'pause', side_effect=publish) as pause:
             self.worker.collect(self.folder, box, request,
-                                {'bucket': 'fixture-bucket', 'bucket_region': self.fake.region}, 10)
+                                {'bucket': 'fixture-bucket', 'bucket_region': self.fake.region}, 10,
+                                api=api, instance='i-fixture')
 
         self.assertEqual(trial.read_json(box / 'result.json')['status'], 'complete')
         pause.assert_called_once_with(7)

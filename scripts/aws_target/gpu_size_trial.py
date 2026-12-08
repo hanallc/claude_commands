@@ -4820,12 +4820,17 @@ class GpuTrialWorker:
             temporary.unlink(missing_ok=True)
 
     def collect(self, folder: Path, box: Path, request: dict[str, object], online: dict[str, object],
-                poll_seconds: int) -> None:
+                poll_seconds: int, *, api: AwsCli, instance: str) -> None:
         prefix = GPU_TRIAL_ARTIFACT_PREFIX + ledger.text(request, 'attempt')
         bucket = gpu_result_bucket_name(online)
         stop_at = ledger.instant(request, 'stop_at')
         while True:
-            final_check = self.gates.clock() >= stop_at
+            remaining = stop_at - self.gates.clock()
+            final_check = remaining <= 0
+            if not final_check:
+                # The GPU AWS executor records the instance state from this reply.
+                with suppress(AwsUnavailable, ValueError):
+                    _ = api.call('describe-instances', '--instance-ids', instance, timeout_s=min(api.timeout_s, remaining))
             finished = self.download_result(bucket, prefix + '/finished.json', box / 'finished.json')
             if not finished:
                 progress = self.read_gpu_progress(bucket, prefix + '/progress.json', box / 'progress.json')
@@ -5657,7 +5662,7 @@ class GpuTrialWorker:
                         save_hana_capacity_round(folder, online, 'launched', self.gates.clock())
                         self.collect_nextest(box, request, online, poll_seconds, instance=instance)
                     else:
-                        self.collect(folder, box, request, online, poll_seconds)
+                        self.collect(folder, box, request, online, poll_seconds, api=api, instance=instance)
             except (HanaGpuOfferChanged, HanaOfferChanged, HanaSpotVcpuLookupFailure) as error:
                 first_error = error
                 if isinstance(error, HanaGpuOfferChanged):
