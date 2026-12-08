@@ -27,7 +27,7 @@ import os
 import subprocess
 import sys
 from time import monotonic
-from typing import cast, final
+from typing import TypedDict, cast, final
 from uuid import uuid4
 
 from scripts.alerts import active, switch
@@ -446,17 +446,44 @@ def cpu_gate_image_alert_text(failures: dict[str, str]) -> str:
                       f'Gate boxes download their tools at each start. {CPU_GATE_IMAGE_ACTION}'))
 
 
-def read_cpu_gate_image_alert_state(path: Path) -> dict[str, int]:
+class CpuGateImageAlertState(TypedDict, total=False):
+    last_check: int
+    last_send: int
+    fault_since: int
+    failures: dict[str, str]
+    recovery_pending: bool
+
+
+def read_cpu_gate_image_alert_state(path: Path) -> CpuGateImageAlertState:
     try:
         values = ledger.mapping(cast(object, json.loads(path.read_text())))
-        return {key: value for key, value in values.items() if type(value) is int}
     except (FileNotFoundError, ValueError):
         return {}
+    state: CpuGateImageAlertState = {}
+    for key in ('last_check', 'last_send', 'fault_since'):
+        value = values.get(key)
+        if type(value) is int:
+            state[key] = value
+    failures = values.get('failures')
+    if isinstance(failures, dict):
+        state['failures'] = {region: reason for region, reason in cast(dict[object, object], failures).items()
+                             if isinstance(region, str) and isinstance(reason, str)}
+    if values.get('recovery_pending') is True:
+        state['recovery_pending'] = True
+    return state
 
 
-def cpu_gate_image_check_due(configuration: conf.ConfigRead, state: dict[str, int], now: int) -> bool:
+def cpu_gate_image_check_due(configuration: conf.ConfigRead, state: CpuGateImageAlertState, now: int) -> bool:
     last_check = state.get('last_check')
-    return last_check is None or not 0 <= now - last_check < configuration.whole('cpu_gate_image_check_interval_s')
+    return (last_check is None or 'failures' not in state
+            or not 0 <= now - last_check < configuration.whole('cpu_gate_image_check_interval_s'))
+
+
+def cpu_gate_image_notice_due(configuration: conf.ConfigRead, state: CpuGateImageAlertState, now: int) -> bool:
+    if not state.get('failures'):
+        return False
+    last_send = state.get('last_send')
+    return last_send is None or not 0 <= now - last_send < configuration.whole('cpu_gate_image_alert_repeat_s')
 
 
 def cpu_gate_image_alert_tick(settings_path: Path, directory: Path, *, execute: AwsExecutor = execute_command,
@@ -470,32 +497,33 @@ def cpu_gate_image_alert_tick(settings_path: Path, directory: Path, *, execute: 
             return
         state = read_cpu_gate_image_alert_state(path)
         now = int(clock())
-        if not cpu_gate_image_check_due(configuration, state, now):
-            return
-        state['last_check'] = now
         saved_state = json.dumps(state) + '\n'
-        write_text_atomic(path, saved_state)
-        count, failures = cpu_gate_image_check(configuration, execute=execute)
-        last_send = state.get('last_send')
+        failures = state.get('failures', {})
+        count = 0
+        if cpu_gate_image_check_due(configuration, state, now):
+            state['last_check'] = now
+            saved_state = json.dumps(state) + '\n'
+            write_text_atomic(path, saved_state)
+            count, failures = cpu_gate_image_check(configuration, execute=execute)
+            state['failures'] = failures
+        elif not cpu_gate_image_notice_due(configuration, state, now):
+            return
         if failures:
             since = state.setdefault('fault_since', now)
-            repeat = configuration.whole('cpu_gate_image_alert_repeat_s')
-            send_due = last_send is None or not 0 <= now - last_send < repeat
+            _ = state.pop('recovery_pending', None)
             message = cpu_gate_image_alert_text(failures)
+            if (cpu_gate_image_notice_due(configuration, state, int(clock())) and switch.allowed(CPU_GATE_IMAGE_ALERT)
+                    and send_cpu_gate_image_notice(configuration, message, urgent=True)):
+                state['last_send'] = int(clock())
         else:
             since = None
             _ = state.pop('fault_since', None)
-            send_due = last_send is not None
+            if state.pop('last_send', None) is not None:
+                state['recovery_pending'] = True
             message = f'CPU gate images are in all {count} gate regions again.'
-        if send_due and switch.allowed(CPU_GATE_IMAGE_ALERT):
-            if send_bob('AWS CPU gate image check', message, configuration.number('snapshot_notification_timeout_s'),
-                        urgent=bool(failures)):
-                if failures:
-                    state['last_send'] = int(clock())
-                else:
-                    del state['last_send']
-            else:
-                print('aws_target: CPU gate image notice remains pending', file=sys.stderr)
+            if state.get('recovery_pending') and (not switch.allowed(CPU_GATE_IMAGE_ALERT)
+                    or send_cpu_gate_image_notice(configuration, message, urgent=False)):
+                del state['recovery_pending']
         updated_state = json.dumps(state) + '\n'
         if updated_state != saved_state:
             write_text_atomic(path, updated_state)
@@ -509,6 +537,14 @@ def cpu_gate_image_alert_tick(settings_path: Path, directory: Path, *, execute: 
                     sent_to='bob' if 'last_send' in state else '—', clears='All gate regions have current images.'))
         except OSError as error:
             print(f'aws_target: could not update the Alerts page state ({type(error).__name__})', file=sys.stderr)
+
+
+def send_cpu_gate_image_notice(configuration: conf.ConfigRead, message: str, *, urgent: bool) -> bool:
+    if send_bob('AWS CPU gate image check', message, configuration.number('snapshot_notification_timeout_s'),
+                urgent=urgent):
+        return True
+    print('aws_target: CPU gate image notice remains pending', file=sys.stderr)
+    return False
 
 
 def hours_gap_notices(settings_path: Path, directory: Path, *, clock: Callable[[], float] = time.time) -> int:
@@ -831,11 +867,13 @@ def start_price_read(settings_path: Path, directory: Path) -> None:
 
 
 def start_cpu_gate_image_check(settings_path: Path, directory: Path, now: int) -> None:
-    """Start the image check outside the account refresh time limit."""
+    """Start an image check or a due notice outside the account refresh time limit."""
     if not isinstance(aws_switch('claude-aws', 'hana-gpu'), AwsOn):
         return
     state = read_cpu_gate_image_alert_state(directory / CPU_GATE_IMAGE_ALERT_STATE)
-    if cpu_gate_image_check_due(conf.read(settings_path), state, now):
+    configuration = conf.read(settings_path)
+    if (cpu_gate_image_check_due(configuration, state, now)
+            or (cpu_gate_image_notice_due(configuration, state, now) and switch.allowed(CPU_GATE_IMAGE_ALERT))):
         _ = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), 'cpu-gate-image-check',
                               '--settings', str(settings_path), '--directory', str(directory)],
                              stdin=subprocess.DEVNULL, start_new_session=True)
@@ -902,6 +940,12 @@ def controller_tick(settings_path: Path, directory: Path, *, refresh: Callable[[
     if key_refusal_holds(directory):
         return 0
     status = 0
+    if refresh is None:
+        try:
+            start_cpu_gate_image_check(settings_path, directory, int(clock()))
+        except (OSError, ValueError) as error:
+            print(f'aws_target: could not start the CPU gate image check ({type(error).__name__})', file=sys.stderr)
+            status = 1
     try:
         _ = (AccountRefresh(settings_path, directory).tick if refresh is None else refresh)()
     except (OSError, ValueError, RuntimeError, ArithmeticError, subprocess.SubprocessError) as error:
@@ -912,12 +956,6 @@ def controller_tick(settings_path: Path, directory: Path, *, refresh: Callable[[
             print(f'aws_target: {key_refusal.REFUSED_REASON} ({code})', file=sys.stderr)
             return 1
         status = 1
-    if refresh is None:
-        try:
-            start_cpu_gate_image_check(settings_path, directory, int(clock()))
-        except (OSError, ValueError) as error:
-            print(f'aws_target: could not start the CPU gate image check ({type(error).__name__})', file=sys.stderr)
-            status = 1
     return status
 
 

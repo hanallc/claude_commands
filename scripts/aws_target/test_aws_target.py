@@ -381,6 +381,27 @@ class CpuGateImageAlertTests(AwsSettingsFixture):
         self.assertEqual(self.notices, [('AWS CPU gate image check',
             'CPU gate images are in all 2 gate regions again.', 120, False)])
 
+    def test_repeat_is_due_between_image_checks(self) -> None:
+        self.configure('cpu_gate_image_alert_repeat_s=13')
+        self.configure_targets('enabled.claude-aws=on')
+        self.tick()
+        self.tick(10)
+        self.tick(2)
+        self.assertEqual(len(self.reads), 4)
+        self.assertEqual(len(self.notices), 1)
+
+        with mock.patch.object(subprocess, 'Popen') as start:
+            aws_target.start_cpu_gate_image_check(self.settings, self.state, self.now)
+            start.assert_not_called()
+            aws_target.start_cpu_gate_image_check(self.settings, self.state, self.now + 2)
+            start.assert_called_once()
+        self.tick(2)
+
+        self.assertEqual(len(self.reads), 4)
+        self.assertEqual(self.notices, [self.notices[0]] * 2)
+        self.assertEqual(aws_target.read_cpu_gate_image_alert_state(
+            self.state / aws_target.CPU_GATE_IMAGE_ALERT_STATE).get('last_send'), self.now)
+
     def test_read_failure_alert_has_a_redacted_reason(self) -> None:
         self.images['eu-west-1'] = 'failed'
         self.tick()
@@ -403,6 +424,23 @@ class CpuGateImageAlertTests(AwsSettingsFixture):
         self.assertEqual(active.active(), {})
         self.assertEqual(self.notices, [])
 
+    def test_muted_recovery_resets_the_repeat_deadline(self) -> None:
+        self.tick()
+        alert_config = self.root / 'alerts.conf'
+        _ = alert_config.write_text(f'off={aws_target.CPU_GATE_IMAGE_ALERT}\n')
+        self.images['eu-west-1'] = 'available'
+        self.tick(10)
+        self.assertEqual(len(self.notices), 1)
+        self.assertEqual(active.active(), {})
+        self.assertNotIn('last_send', aws_target.read_cpu_gate_image_alert_state(
+            self.state / aws_target.CPU_GATE_IMAGE_ALERT_STATE))
+
+        _ = alert_config.write_text('off=none\n')
+        self.images['eu-west-1'] = 'pending'
+        self.tick(10)
+        self.assertEqual(self.notices, [self.notices[0]] * 2)
+        self.assertEqual(active.active()[aws_target.CPU_GATE_IMAGE_ALERT].since, self.now)
+
     def test_controller_tick_starts_the_check_when_due(self) -> None:
         self.configure_targets('enabled.claude-aws=on')
         with (mock.patch.object(aws_target.AccountRefresh, 'tick'),
@@ -413,6 +451,23 @@ class CpuGateImageAlertTests(AwsSettingsFixture):
         start.assert_called_once_with([sys.executable, str(Path(aws_target.__file__).resolve()), 'cpu-gate-image-check',
                                        '--settings', str(self.settings), '--directory', str(self.state)],
                                       stdin=subprocess.DEVNULL, start_new_session=True)
+
+    def test_controller_starts_image_check_before_account_refresh_times_out(self) -> None:
+        self.configure_targets('enabled.claude-aws=on')
+        calls: list[str] = []
+
+        def start(*_args: object, **_kwargs: object) -> None:
+            calls.append('start')
+
+        def timeout() -> None:
+            calls.append('refresh')
+            raise subprocess.TimeoutExpired('fixture refresh', 45)
+
+        with (mock.patch.object(subprocess, 'Popen', side_effect=start),
+              mock.patch.object(aws_target.AccountRefresh, 'tick', side_effect=timeout),
+              redirect_stderr(StringIO())):
+            self.assertEqual(aws_target.controller_tick(self.settings, self.state, clock=lambda: self.now), 1)
+        self.assertEqual(calls, ['start', 'refresh'])
 
 
 class SpotPlacementTests(CostFixture):
