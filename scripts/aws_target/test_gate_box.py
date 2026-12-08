@@ -49,6 +49,22 @@ def unpack_boot_script(script: str) -> tuple[str, str]:
 
 
 class GateBoxTests(unittest.TestCase):
+    def test_redaction_handles_large_records_and_matches_across_blocks(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        secrets = root / 'transfer-secrets'
+        log = root / 'gate.log'
+        queries = [f'X-Amz-Signature={index:064x}&fixture=[+.*]'.encode() for index in range(7)]
+        urls = [b'https://fixture.invalid/gate.log?' + query for query in queries]
+        _ = secrets.write_bytes(b'\n'.join(url + b'#tail' for url in urls) + b'\n' + urls[0] + b'\n')
+        row = b' '.join(url + b'#tail ' + query for url, query in zip(urls, queries, strict=True))
+        prefix = b'x' * 65535
+        _ = log.write_bytes(prefix + urls[0] + b'\n' + (row + b' ') * 6000 + b'\n' + queries[-1][:8])
+        expected = (prefix + b'[URL removed]\n' + (b'[URL removed] [URL removed] ' * len(urls)) * 6000
+                    + b'\n[URL removed]\n')
+        result = subprocess.run(['perl', '-e', gate_box.GATE_RECORD_FILTER, str(secrets), str(log), '-'],
+                                input=queries[-1][8:], stdout=subprocess.PIPE, check=True, timeout=3)
+        self.assertEqual(sha256(result.stdout).digest(), sha256(expected).digest())
+
     def test_boot_carries_the_controller_source_and_guest_payload_identity(self) -> None:
         links = {"step": "size", "production": "1", "expires": "2000000000"}
         source = Path(self.enterContext(tempfile.TemporaryDirectory())) / "gate_box.py"
@@ -311,8 +327,13 @@ subprocess.run = fail_log_put
                 _, parallel = unpack_boot_script(parallel)
                 self.assertIn('gate_profile() {', trial_tests.boot_session(parallel))
                 self.assertIn('sys.exit(boot_with_source(bootstrap, image_tools=False))', parallel)
+                serial = gate_box.user_data({**full, 'paired': 'true'}, 'f' * 40, 20, 5, 1800)
+                self.assertLessEqual(len(serial.encode()), 16384)
+                _, serial = unpack_boot_script(serial)
+                self.assertNotIn('gate_profile() {', trial_tests.boot_session(serial))
                 for url in signed.values():
                     self.assertIn(url, parallel)
+                    self.assertIn(url, serial)
         result = subprocess.run(['sh', '-n'], input=script, text=True, capture_output=True,
                                 timeout=TEST_HANG_GUARD_SECS, check=False)
         self.assertEqual(result.returncode, 0, result.stderr)
