@@ -3309,6 +3309,7 @@ def _prepare_result_delivery(record: RunRecord, result: CommandResult, *,
         return _save_delivery(path, _success_only_delivery(result))
     from scripts.herdr import worker_panes
     from scripts.message import send
+    from scripts.production.production_doc import EnrolledPaths, ProductionPathsError
 
     marker = f"Detached run: {record['run_id']}"
     sender_staff_id = staff.StaffId(record["staff_id"])
@@ -3445,8 +3446,6 @@ def _prepare_result_delivery(record: RunRecord, result: CommandResult, *,
                     and passed.get("status") == "interrupted"):
                 return WorkerResultTarget.DIRECTOR, SendResultAlone.SEND
             parked = progress_history.parked_worker_pass(passed)
-            if parked and isinstance(resume_parked, ParkedWorkerDelivery):
-                raise _WorkerPassDeliveryBlocked(PARKED_WORKER_RESULT)
             target = WorkerResultTarget.PARKED if parked else WorkerResultTarget.PANE
             if (coverage is ResultDoneCoverage.NEEDS_DELIVERY and isinstance(stage, ResultSubmissionPass)
                     and passed.get("status") in ("active", "refused")):
@@ -3482,7 +3481,7 @@ def _prepare_result_delivery(record: RunRecord, result: CommandResult, *,
             if current_stage != assignment:
                 raise _WorkerPassDeliveryBlocked(DEFERRED_WORKER_RESULT + "the worker stage changed")
             current_target, current_instruction = check_pass(current, current_ownership, current_pass, current_stage)
-            if (current_target is WorkerResultTarget.DIRECTOR) != (target is WorkerResultTarget.DIRECTOR):
+            if (current_target is WorkerResultTarget.DIRECTOR) != (pass_target is WorkerResultTarget.DIRECTOR):
                 raise _WorkerPassDeliveryBlocked(DEFERRED_WORKER_RESULT + "the result destination changed")
             if pane_input and current_instruction != reply_instruction:
                 raise _WorkerPassDeliveryBlocked(DEFERRED_WORKER_RESULT + "the worker DONE requirement changed")
@@ -3536,15 +3535,32 @@ def _prepare_result_delivery(record: RunRecord, result: CommandResult, *,
                 except (OSError, ValueError, subprocess.SubprocessError) as error:
                     if failed_pane_attempt:
                         return WORKER_READINESS_PENDING
-                    _ = check_pass(worker, ownership, passed, assignment)
+                    target, _ = check_pass(worker, ownership, passed, assignment)
+                    if target is WorkerResultTarget.PARKED and isinstance(resume_parked, ParkedWorkerDelivery):
+                        raise _WorkerPassDeliveryBlocked(PARKED_WORKER_RESULT) from error
                     if self_stop:
                         return save_outcome(DEFERRED_WORKER_RESULT + f"worker transcript is unavailable: {error}")
                     return save_outcome(WORKER_READINESS_PENDING)
-            target, reply_instruction = check_pass(worker, ownership, passed, assignment)
+            pass_target, reply_instruction = check_pass(worker, ownership, passed, assignment)
             if unconfirmed:
                 return saved
+            target = pass_target
             reason = target.value if target is WorkerResultTarget.DIRECTOR else ""
-            if target is WorkerResultTarget.PARKED and not isinstance(resume_parked, ParkedWorkerDelivery):
+            holder = membership.parent_of(worker)
+            if target is not WorkerResultTarget.DIRECTOR and holder is not None and holder.kind == "showrunner":
+                try:
+                    if isinstance(worker_panes.enrolled_worker_owner(holder), EnrolledPaths):
+                        require_review_delivery = cast(Callable[[staff.StaffRow, staff.StaffRow, Path,
+                            dict[str, object]], None], import_module("scripts.production.worker")._require_review_delivery)
+                        require_review_delivery(holder, worker, runs.parent, passed)
+                except (OSError, ValueError, ProductionPathsError) as error:
+                    target = WorkerResultTarget.DIRECTOR
+                    reply_instruction = SendResultAlone.SEND
+                    reason = str(error) or type(error).__name__
+                    request = replace(request, worker_only=False)
+            if target is WorkerResultTarget.PARKED:
+                if isinstance(resume_parked, ParkedWorkerDelivery):
+                    raise _WorkerPassDeliveryBlocked(PARKED_WORKER_RESULT)
                 restored = resume_parked()
                 latest = _read_record(path).get("delivery", "")
                 if latest != expected_delivery:
@@ -3587,7 +3603,7 @@ def _prepare_result_delivery(record: RunRecord, result: CommandResult, *,
                 return current
             with _keep_send_error(path), send.relay_from_staff(sender_staff_id):
                 delivery = relay.send_to_holder(relay.detail, text)
-            return save_push(delivery, expected=checkpoint, interrupted=target is WorkerResultTarget.DIRECTOR)
+            return save_push(delivery, expected=checkpoint, interrupted=pass_target is WorkerResultTarget.DIRECTOR)
 
         try:
             if failed_pane_attempt:
@@ -3643,7 +3659,7 @@ def _prepare_result_delivery(record: RunRecord, result: CommandResult, *,
             return save_outcome(UNCONFIRMED_WORKER_RESULT + delivery.detail)
         if delivery.outcome == "retry":
             return save_outcome(DEFERRED_WORKER_RESULT + delivery.detail)
-        return save_push(delivery, expected=expected_delivery, interrupted=target is WorkerResultTarget.DIRECTOR)
+        return save_push(delivery, expected=expected_delivery, interrupted=pass_target is WorkerResultTarget.DIRECTOR)
 
 
 def _send_blocked_worker_notice(path: Path, delivery: send.BlockedWorkerResult) -> None:
