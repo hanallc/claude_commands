@@ -4036,6 +4036,23 @@ window.fetch=()=>{reads++;return Promise.resolve({ok:true,text:async()=>FRESH_PA
         self.assertIn(f'id="model-count-{model}-high-designer" tabindex="0" aria-label="1: design-job"', model_row)
         self.assertIn(">total</span>", summary)
 
+    def test_models_table_total_tooltips_use_each_session_name_once(self) -> None:
+        model = accounts.ObservedSessionModel("gpt-6.2-sol", "high")
+        roles = ("workers", "designer", "reviewer")
+        row = replace(status_row("codex1"), tool="codex", roles=roles,
+                      role_counts=(accounts.RoleSessionCounts(1, 0, 0, 0),) * len(roles),
+                      models_by_role={role: Counter({model: 1}) for role in roles},
+                      model_names_by_role={
+                          role: {model: accounts.ModelSessionNames([name])}
+                          for role, name in zip(roles, ("worker", "design-job", "review-job"), strict=True)
+                      })
+        reading = accounts.StatusReading((row,), (), (), timezone.utc, AT)
+        markup = accounts_page.models_board(reading)
+        for cell_id in ("model-count-gpt-6.2-sol-high-total", "model-count-total--total"):
+            with self.subTest(cell_id=cell_id):
+                self.assertIn(f'id="{cell_id}" tabindex="0" aria-label="3: design-job, review-job, worker"'
+                              + ' data-model-sessions="design-job\nreview-job\nworker"', markup)
+
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
     def test_model_counts_show_session_names_on_hover_and_focus(self) -> None:
         model = accounts.ObservedSessionModel("claude-opus-5-5", "low")

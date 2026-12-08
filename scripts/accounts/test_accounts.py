@@ -2646,6 +2646,29 @@ class AccountsTests(unittest.TestCase):
                                                names=["footer-worker", "launch-worker"]),
         ])
 
+    def test_legacy_document_job_counts_validate_entries_before_merging(self) -> None:
+        model = "gpt-6.2-sol"
+        count = accounts.RoleSessionCountsDocument(busy=2, idle=0, paused=0, exited=0, total=2)
+        for role in accounts.DOCUMENT_ROLES:
+            with self.subTest(role=role):
+                entries: list[accounts.SessionModelCountDocument] = [
+                    accounts.SessionModelCountDocument(model=model, effort="high", count=1, names=["footer-job"]),
+                    OlderSessionModelCountDocument(model=model, effort="high", count=1, names=["launch-job"],
+                                                   launch_only=True),
+                ]
+                document = accounts.MachineSessionCounts(machine="mac", at=RoleWriteTime.now(timezone.utc).isoformat(),
+                    accounts={"codex1": {role: count}}, models={"codex1": {role: entries}})
+                checked = decode_session_counts(json.dumps(document), "mac")
+                self.assertEqual(checked.get("models"), {"codex1": {role: [
+                    accounts.SessionModelCountDocument(model=model, effort="high", count=2,
+                                                       names=["footer-job", "launch-job"]),
+                ]}})
+
+                entries[0]["names"] = ["footer-job", "extra-job"]
+                del entries[1]["names"]
+                with self.assertRaisesRegex(ValueError, "invalid document job model names"):
+                    _ = decode_session_counts(json.dumps(document), "mac")
+
     def test_unreadable_claude_counts_keep_valid_codex_counts(self) -> None:
         codex = {"workers": {"busy": 1, "idle": 0, "paused": 0, "exited": 0, "total": 1}}
         document = {"machine": "mac", "at": RoleWriteTime.now(timezone.utc).isoformat(),

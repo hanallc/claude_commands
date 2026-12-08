@@ -6958,7 +6958,7 @@ def models_board(reading: StatusReading, colors: dict[str, str]) -> ModelsBoard:
                 columns[role] = names[role].display_lines()
                 combined.extend(names[role])
         if not unreadable and (lines := combined.display_lines()):
-            columns["total"] = lines
+            columns["total"] = tuple(dict.fromkeys(lines))
         return columns
 
     models = sorted(grouped, key=lambda model: (model_name(model), effort_order(model)))
@@ -9158,10 +9158,10 @@ def _decode_model_names(value: object, count: int) -> list[str]:
 
 
 def _decode_model_count(value: object, total: int, prefix: str = "") -> list[SessionModelCountDocument]:
-    """Merge model and effort counts that fit the verified role total."""
+    """Read each stored entry and check its count against the verified role total."""
     if not isinstance(value, list):
         return []
-    models: dict[tuple[str, str], SessionModelCountDocument] = {}
+    entries: list[SessionModelCountDocument] = []
     for item in cast(list[object], value):
         fields = _model_fields(item)
         model, effort, count = fields.get("model"), fields.get("effort"), fields.get("count")
@@ -9169,11 +9169,22 @@ def _decode_model_count(value: object, total: int, prefix: str = "") -> list[Ses
                 or not isinstance(effort, str) or effort not in MODEL_EFFORTS
                 or not isinstance(count, int) or isinstance(count, bool) or not 0 < count <= total):
             return []
-        entry = models.setdefault((model, effort), SessionModelCountDocument(model=model, effort=effort, count=0))
-        entry["count"] += count
+        entry = SessionModelCountDocument(model=model, effort=effort, count=count)
         if names := _decode_model_names(fields.get("names"), count):
-            entry.setdefault("names", []).extend(names)
+            entry["names"] = names
+        entries.append(entry)
         total -= count
+    return entries
+
+
+def _merge_model_counts(entries: Sequence[SessionModelCountDocument]) -> list[SessionModelCountDocument]:
+    models: dict[tuple[str, str], SessionModelCountDocument] = {}
+    for entry in entries:
+        model, effort = entry["model"], entry["effort"]
+        merged = models.setdefault((model, effort), SessionModelCountDocument(model=model, effort=effort, count=0))
+        merged["count"] += entry["count"]
+        if names := entry.get("names"):
+            merged.setdefault("names", []).extend(names)
     return list(models.values())
 
 
@@ -9253,7 +9264,7 @@ def _decode_session_counts(text: str, machine: str) -> MachineSessionCounts:
         for role, count in roles.items():
             entries = _decode_model_count(model_roles.get(role), count["total"])
             if entries:
-                models.setdefault(label, {})[role] = entries
+                models.setdefault(label, {})[role] = _merge_model_counts(entries)
             remainder = count["total"] - sum(entry["count"] for entry in entries)
             if names := _decode_model_names(name_roles.get(role), remainder):
                 unknown_names.setdefault(label, {})[role] = names
