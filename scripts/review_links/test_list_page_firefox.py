@@ -3031,7 +3031,7 @@ const change=async path=>{
   check(!hasDot() && !recordDetails(row()).querySelector('[data-question="Q1"]'),
    'the read question leaves the panel');
   check(log.querySelector('[data-log-index="Q1-answered"]').textContent.includes('Answer from morty') &&
-   log.querySelector('[data-log-index="Q1-asked"]').textContent.includes('Question Q1 — nate'),
+   log.querySelector('[data-log-index="Q1-asked"]').textContent.includes('Question — nate'),
    'the log shows both parts of the read question with their authors');
   await change('/update');
   await open('working','','1');

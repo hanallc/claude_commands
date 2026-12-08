@@ -83,7 +83,7 @@ class BoundDirectorLifecycleTests(unittest.TestCase):
         other = fixture_member("showrunner", name=f"{prefix}-other")
         namesake = fixture_member("unit", name=name, parent=other.id)
         model_path = case.root / "models.conf"
-        text = (Path(__file__).resolve().parents[2] / "config/models.conf").read_text()
+        text = conf_fixture.TEST_CONFIG_DEFAULTS["models.conf"]
         write_text_atomic(model_path, text + conf_fixture.APPROVED_MODEL_PROFILES
                           + f"unit.{case.parent.name}/{name}.model={profile}\nunit.{other.name}/{name}.model={other_profile}\n")
         models_cache = case.root / "models_cache.json"

@@ -798,14 +798,19 @@ class StaffTransportAcceptance:
 
     def start(self) -> None:
         if not self.started:
-            if not staff.start_delivery(self.reservation):
+            if not staff.start_delivery(self.reservation, retention=staff.DeliveryStartRetention.KEEP_UNPROVED):
                 raise DeliveryReservationLost(f"delivery {self.reservation.delivery_id!r} lost its reservation")
             self.started = True
         self.previous.start()
 
     def save_proof(self, proof: staff.DeliveryProof) -> None:
-        if self.started and staff.mark_delivery_proof(self.reservation, proof):
-            self.proof = proof
+        if self.started:
+            try:
+                if staff.mark_delivery_proof(self.reservation, proof):
+                    self.proof = proof
+            except (OSError, staff.StaffRefused):
+                # The started reservation still prevents another transport attempt.
+                pass
 
 
 SendAcceptance = OrdinarySendAcceptance | MovePromptAcceptance | StaffTransportAcceptance
@@ -1351,6 +1356,7 @@ class Options(NamedTuple):
     review_ask: str = ""
     owner_generation: int = 0
     delivery_id: str = ""
+    broadcast_retry: bool = False
 
     @property
     def to(self) -> str:
@@ -2074,6 +2080,7 @@ def delivery_turn(message: Message, *, once: bool = False, codex_pane: bool = Fa
 
 
 ONCE_ACCEPTED = "the earlier copy has durable acceptance"
+BROADCAST_RECIPIENT_CHANGED = "the saved recipient is no longer a test role"
 DURABLE_ACCEPTANCE = "durable acceptance. "
 BEFORE_ACCEPTANCE = "delivery did not start. "
 ONCE_REMOTE_UNCONFIRMED = "the earlier remote delivery is unconfirmed"
@@ -6144,6 +6151,8 @@ def remote(message: Message, host: str, options: Options) -> Result:
         forwarded += ["--owner-generation", str(options.owner_generation)]
     if options.delivery_id:
         forwarded += ["--delivery-id", options.delivery_id]
+    if options.broadcast_retry:
+        forwarded += ["--broadcast-retry"]
     forwarded += ["--forwarded-sender-stamp", sender_native_id(message.stamp)]
     relay_staff = _relay_sender_staff.get()
     if not isinstance(relay_staff, NoStaffSender) and message.to != USER:
@@ -6229,6 +6238,8 @@ def remote(message: Message, host: str, options: Options) -> Result:
     if parsed.outcome == "absent" and not options.skip_closed:
         return Result("failed", f"ssh {host}: unexpected ABSENT result")
     detail = parsed.detail
+    if options.broadcast_retry and parsed.outcome == "skipped" and detail == BROADCAST_RECIPIENT_CHANGED:
+        return Result("skipped", detail, failure, receiver)
     if options.delivery_id:
         if parsed.outcome == "skipped" and is_once_accepted_skip(detail):
             return Result("skipped", ONCE_ACCEPTED, failure, receiver)
@@ -6463,6 +6474,7 @@ def parse(argv: list[str]) -> Options:
                             help="require a current staff row of this kind at the fixed staff ID in --to")
     _ = parser.add_argument("--owner-generation", type=int, default=0, help=argparse.SUPPRESS)
     _ = parser.add_argument("--delivery-id", default="", help=argparse.SUPPRESS)
+    _ = parser.add_argument("--broadcast-retry", action="store_true", help=argparse.SUPPRESS)
     _ = parser.add_argument("--urgent", action="store_true", help="send without the message group delay")
     _ = parser.add_argument("--announcement", dest="message_kind", action="store_const",
                             const=review_hold.SessionMessageKind.USER_ANNOUNCEMENT,
@@ -6663,7 +6675,7 @@ def parse(argv: list[str]) -> Options:
                       once_per_key=get["once_per_key"] is True, review_ask=optional_str(get["review_ask"]) or "",
                       message_kind=cast(review_hold.SessionMessageKind, get["message_kind"]),
                       owner_generation=cast(int, attr(args, "owner_generation")),
-                      delivery_id=as_str(attr(args, "delivery_id")))
+                      delivery_id=as_str(attr(args, "delivery_id")), broadcast_retry=get["broadcast_retry"] is True)
     if options.skip_closed and (not to.startswith("codex:") or not isinstance(selection, RosterLookup)):
         parser.error("--skip-closed needs a codex: thread address")
     if options.to == USER and options.summary is None:
@@ -7159,14 +7171,14 @@ def send_once(options: Options, key: str) -> Result:
     if (pane is not None and (batch is None or batch["stage"] == "submitting")
             and legacy_worker_prompt_received(key, pane)):
         record_once(key)
-        return Result("skipped", ONCE_ACCEPTED)
+        return _send_once_attempt(options, key) if _once_uses_staff_receipt(options) else Result("skipped", ONCE_ACCEPTED)
     destination = state.get("once_remote")
     if destination is not None and remote_once_receipt(destination, key):
         record_once(key)
-        return Result("skipped", ONCE_ACCEPTED)
+        return _send_once_attempt(options, key) if _once_uses_staff_receipt(options) else Result("skipped", ONCE_ACCEPTED)
     prior = once_relay_status(key)
     if isinstance(prior, RepeatAccepted):
-        return Result("skipped", ONCE_ACCEPTED)
+        return _send_once_attempt(options, key) if _once_uses_staff_receipt(options) else Result("skipped", ONCE_ACCEPTED)
     if isinstance(prior, BatchSubmissionUnconfirmed):
         return UncertainBatchDelivery("pending", prior.reason)
     if isinstance(prior, RepeatPending):
@@ -7177,9 +7189,15 @@ def send_once(options: Options, key: str) -> Result:
 def _once_uses_staff_receipt(options: Options) -> bool:
     if options.director_release or options.to == USER:
         return False
-    return (bool(options.owner_generation or options.delivery_id)
-            or (isinstance(options.selection, FixedStaffLookup)
-                and isinstance(options.selection.owner, staff.StaffOwner)))
+    if isinstance(options.selection, FixedStaffLookup) and isinstance(options.selection.owner, staff.StaffOwner):
+        return is_test_role(options.selection.owner.row.name)
+    if not (options.owner_generation or options.delivery_id):
+        return False
+    try:
+        ownership = _staff_delivery_owner(options, staff.snapshot())
+    except staff.StaffUnreadable:
+        return False
+    return isinstance(ownership, (staff.StaffOwner, staff.OwnerFenced, staff.OwnerStopped, staff.OwnerUnproved))
 
 
 def _send_once_attempt(options: Options, key: str) -> Result:
@@ -7676,7 +7694,11 @@ def _send(options: Options, *, membership: staff.StaffSnapshot) -> Result:
         origin = options.sender_origin
         if isinstance(origin, ForwardedSender) and not isinstance(origin.relay_staff, NoStaffSender):
             _ = delivery_access.enter_context(relay_from_staff(origin.relay_staff))
+        if options.broadcast_retry:
+            membership = staff.authority_snapshot()
         ownership = _staff_delivery_owner(options, membership)
+        if options.broadcast_retry and isinstance(ownership, NoStaffRecipient):
+            return Result("skipped", BROADCAST_RECIPIENT_CHANGED)
         delivery_id = options.delivery_id
         if not delivery_id and options.key and (options.once_per_key or options.key.startswith("worker-completion:")):
             delivery_id = options.key
@@ -7686,7 +7708,9 @@ def _send(options: Options, *, membership: staff.StaffSnapshot) -> Result:
         if isinstance(ownership, (staff.OwnerFenced, staff.OwnerUnproved, staff.OwnerStopped)):
             return RecipientNotReached("failed", ownership.reason)
         if not isinstance(ownership, staff.StaffOwner):
-            if options.owner_generation:
+            if options.owner_generation or (isinstance(ownership, staff.LegacyOwner)
+                    and is_test_role(ownership.row.name) and options.to.startswith(STAFF_PREFIX)
+                    and delivery_id.startswith("broadcast:")):
                 return RecipientNotReached("failed", "the recipient has no owner generation")
             return _send_with_review(options, membership, delivery_access, notices)
         if options.owner_generation and options.owner_generation != ownership.generation:
@@ -7727,7 +7751,7 @@ def _send_staff_owned(options: Options, ownership: staff.StaffOwner, delivery_id
         pending = reservation.reservation
         match pending.attempt.proof:
             case "accepted":
-                return (Result("skipped", ONCE_ACCEPTED) if staff.confirm_delivery(pending)
+                return (Result("skipped", ONCE_ACCEPTED) if _confirm_reserved_delivery(pending)
                         else Result("pending", f"delivery {delivery_id!r} has no saved acceptance"))
             case "rejected":
                 if not staff.release_delivery(pending):
@@ -7747,6 +7771,13 @@ def _staff_delivery_uncertainty(delivery_id: str) -> str:
     return f"delivery {delivery_id!r} is uncertain"
 
 
+def _confirm_reserved_delivery(reservation: staff.DeliveryReservation) -> bool:
+    try:
+        return staff.confirm_delivery(reservation)
+    except (OSError, staff.StaffRefused):
+        return False
+
+
 def _send_reserved(options: Options, ownership: staff.StaffOwner, membership: staff.StaffSnapshot,
                    delivery_access: ExitStack, notices: ExitStack, reservation: staff.DeliveryReservation) -> Result:
     transport = StaffTransportAcceptance(reservation, options.acceptance)
@@ -7760,7 +7791,7 @@ def _send_reserved(options: Options, ownership: staff.StaffOwner, membership: st
             return Result("skipped", ONCE_ACCEPTED)
         return Result("retry", str(error))
     if transport.proof == "accepted":
-        if staff.confirm_delivery(reservation):
+        if _confirm_reserved_delivery(reservation):
             if result.outcome in ("sent", "skipped", "queued", "kept"):
                 return result
             return Result("skipped", ONCE_ACCEPTED)

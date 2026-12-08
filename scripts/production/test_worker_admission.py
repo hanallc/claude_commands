@@ -42,6 +42,31 @@ def record_destination_stop(identities: list[str], identity: str) -> worker_admi
 
 
 class RecordedDirectorAdmissionTests(StaffTestCase):
+    def test_document_job_caller_admission_tracks_the_current_test_parent(self) -> None:
+        prefix = f"i1716-{uuid4().hex[:8]}-5a"
+        producer = fixture_member("producer", name=f"{prefix}-producer")
+        showrunner = fixture_member("showrunner", name=f"{prefix}-showrunner")
+        director = fixture_member("unit", name=f"{prefix}-unit", parent=showrunner.id)
+        worker = fixture_worker(f"{prefix}-worker", director.id)
+        live = fixture_member("showrunner", name="live-review-parent")
+        started = datetime.now(timezone.utc)
+        for caller in (producer, showrunner, director):
+            with self.subTest(kind=caller.kind):
+                self.assertIsInstance(caller.run, staff.NoRun)
+                self.assertEqual(worker_admission.document_job_caller(staff.snapshot(), caller.current_session), caller)
+                owned = staff.publish_owner(caller, caller.current_session, "claude", "natedev", started_at=started)
+                native = staff.native_id(fixture_runtime_id(f"{caller.name}-successor"))
+                moved = staff.publish_owner(owned, native, "codex", "natedev", started_at=started)
+                snapshot = staff.snapshot()
+                self.assertEqual(worker_admission.document_job_caller(snapshot, native), moved)
+                with self.assertRaises(worker_admission.AdmissionRefused):
+                    _ = worker_admission.document_job_caller(snapshot, caller.current_session)
+
+        for caller in (worker, live):
+            with self.subTest(rejected=caller.name), self.assertRaises(worker_admission.AdmissionRefused):
+                _ = worker_admission.document_job_caller(staff.snapshot(), caller.current_session)
+        self.assertEqual(worker_admission.parent(staff.snapshot(), staff_id=live.current_session), live)
+
     def test_missing_run_owner_and_caller_report_what_is_missing(self) -> None:
         _ = self.tree()
         run = self.root / "ownerless-run"
@@ -133,10 +158,16 @@ class WorkerAdmissionTests(StaffTestCase):
         _ = staff.update_current_session(worker.current_session, staff.native_id(
             fixture_runtime_id("i1716-gomez-2-worker-replacement")))
         roles: tuple[staff.WorkerRole, ...] = ("astra-designer", "astra-reviewer")
+        job_reason = "document jobs keep their family\nThe saved launch and document access rules use that family."
         cases = [(stale, "worker owner changed")]
         for role in roles:
             job = fixture_worker(f"i1716-gomez-2-{role}", parent.id)
-            cases.append((staff.set_worker_role(job.id, staff.KnownWorkerRole(role)), "document jobs keep their family"))
+            cases.append((staff.set_worker_role(job.id, staff.KnownWorkerRole(role)), job_reason))
+        name = f"i1716-{uuid4().hex[:8]}-bound-job"
+        native = staff.native_id(fixture_runtime_id(name))
+        bound = staff.publish_document_job(parent, native, name, staff.SessionHome(self.root),
+            staff.NativeOwnerStart("codex", "natedev", datetime.now(timezone.utc)), "a" * 64, "reviewer")
+        cases.append((staff.set_worker_role(bound.id, staff.KnownWorkerRole("test")), job_reason))
         before = self.staff_state()
         for row, reason in cases:
             with self.subTest(name=row.name), self.assertRaisesRegex(worker_admission.AdmissionRefused, reason):

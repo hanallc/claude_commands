@@ -19,6 +19,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import ClassVar, cast, override
 from unittest.mock import patch
+from uuid import uuid4
 
 from scripts.accounts import accounts, moves, role_map, unit_watchdog, worker_names
 from scripts.backup import state_backup, state_backup_peer
@@ -576,6 +577,22 @@ class SetModelTests(unittest.TestCase):
         self.assertEqual((code, out), (1, ""))
         self.assertIn("role default: local save failed: fixture save failure", err)
 
+    def test_active_document_job_keeps_its_profile(self) -> None:
+        name = f"i1716-{uuid4().hex[:8]}-designer"
+        parent = staff.StaffId(fixture_runtime_id("profile-parent"))
+        native = staff.StaffId(fixture_runtime_id(name))
+        row = staff.StaffRow(native, "worker", name, staff.ReportsTo(parent), current_session=native,
+            ownership=staff.RecordedOwnership(1, "codex", "natedev"),
+            job_binding=staff.DocumentJobBinding("fixture-job", "designer", 1))
+        before = self.registry.read_bytes()
+        with patch.object(staff, "initial_snapshot", return_value=staff.StaffSnapshot((row,))):
+            with self.assertRaisesRegex(ValueError, "active document job keeps its saved profile\n" +
+                "The job receipt records the model, effort, and account for this launch"):
+                _ = set_model.preview_move(set_model.ProfileMoveScope("workers", row.name),
+                                           set_model.ProfileMoveTarget("opus", "high", "", False), "job-model-change")
+        self.assertEqual(self.registry.read_bytes(), before)
+        self.assertEqual(FakeHerdr.calls, [])
+
     def test_role_defaults_reach_their_launch_readers(self) -> None:
         for role, model, section, key, kind, slug in (
             ("directors", "fable", "production", "director", "claude", "fable"),
@@ -614,7 +631,7 @@ class SetModelTests(unittest.TestCase):
                 _ = self.registry.write_text(migrated)
                 code, out, err = self.invoke(role, "sol", "high")
                 self.assertEqual((code, out), (2, ""))
-                self.assertIn("'production' runs only on claude", err)
+                self.assertIn("units and showrunners start only on Claude until the pilot ends", err)
                 self.assertEqual(self.registry.read_text(), migrated)
 
     def test_migrated_launch_ignores_old_codex_director_defaults(self) -> None:
@@ -623,7 +640,7 @@ class SetModelTests(unittest.TestCase):
         for role in ("director", "showrunner"):
             with self.subTest(role=role):
                 self.assertEqual(models_registry.launch_settings("production", role).kind, "claude")
-                with self.assertRaisesRegex(ValueError, "'production' runs only on claude"):
+                with self.assertRaisesRegex(ValueError, "units and showrunners start only on Claude until the pilot ends"):
                     _ = models_registry.launch_settings("production", role, "codex")
 
     def test_migrated_set_model_workers_updates_held_design_defaults(self) -> None:

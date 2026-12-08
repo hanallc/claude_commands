@@ -16,6 +16,7 @@ try:
 except FileNotFoundError:
     pass
 
+import hashlib
 import json
 import os
 import re
@@ -32,7 +33,7 @@ from uuid import uuid4
 
 MESSAGE = Path(__file__).resolve().parent.parent / "message"
 from scripts.message import roster  # noqa: E402
-from scripts.lib import names as display_names  # noqa: E402
+from scripts.lib import atomic_file, names as display_names  # noqa: E402
 from scripts.message import send_result, session_send, sessions
 from scripts.message.review_hold import SessionMessageKind
 from scripts.production import staff
@@ -120,6 +121,7 @@ class PeerOutput:
     host: str
     line: str
     delivery_id: str = ""
+    recovered_proof: bool = False
 
 
 @dataclass(frozen=True)
@@ -231,8 +233,8 @@ def _send_message(session: str, sender: str, text: str, *options: str) -> tuple[
         if outcome == "sent":
             return "sent", ""
         if qualified and outcome == "skipped":
-            from scripts.message.send import is_once_accepted_skip
-            if is_once_accepted_skip(detail):
+            from scripts.message.send import BROADCAST_RECIPIENT_CHANGED, is_once_accepted_skip
+            if is_once_accepted_skip(detail) or ("--broadcast-retry" in options and detail == BROADCAST_RECIPIENT_CHANGED):
                 return "skipped", detail
         if qualified and outcome == "queued" and not announcement:
             return "kept", detail
@@ -272,6 +274,86 @@ def _recorded_test_recipient(entry: roster.RosterEntry) -> bool:
     return bool(entry.staff_address) and is_test_role(entry.name)
 
 
+@dataclass(frozen=True)
+class PeerBroadcastProof:
+    recipients: dict[str, str]
+    legacy: tuple[str, ...]
+    request: str
+
+
+def _peer_proof_path(delivery_id: str, *, origin: bool = False) -> Path:
+    if not re.fullmatch(r"[0-9a-f]{32}", delivery_id):
+        raise ValueError("invalid broadcast delivery ID")
+    folder = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "broadcast-deliveries"
+    return folder / (f"{delivery_id}.origin.json" if origin else f"{delivery_id}.json")
+
+
+def _peer_request(sender: str, texts: Mapping[BroadcastGroup, str], kind: SessionMessageKind) -> str:
+    return hashlib.sha256(json.dumps(_remote_arguments(sender, texts, kind)).encode()).hexdigest()
+
+
+def _read_peer_proof(delivery_id: str, *, origin: bool = False) -> PeerBroadcastProof | None:
+    try:
+        fields = cast(dict[str, object], json.loads(_peer_proof_path(delivery_id, origin=origin).read_text(encoding="utf-8")))
+        recipients = cast(dict[str, str], fields["recipients"])
+        if recipients and all(address.startswith("staff:") for address in recipients):
+            return PeerBroadcastProof(recipients, tuple(cast(list[str], fields["legacy"])), cast(str, fields["request"]))
+    except (OSError, ValueError, KeyError):
+        return None
+    return None
+
+
+def _save_peer_proof(delivery_id: str, request: str, chosen: Sequence[tuple[roster.RosterEntry, str, bool, str]],
+                     closing: str, *, origin: bool = False) -> bool:
+    if not origin and any(is_test_role(entry.name) and not receipt for entry, _, _, receipt in chosen):
+        return False
+    recipients = {entry.staff_address: f"{text}\n\n{closing}" for entry, text, _, receipt in chosen if receipt}
+    if not recipients:
+        return False
+    legacy = [entry.name for entry, _, _, receipt in chosen if not receipt]
+    path = _peer_proof_path(delivery_id, origin=origin)
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if not atomic_file.create_text_atomic(path, json.dumps({"recipients": recipients, "legacy": legacy, "request": request})):
+        if _read_peer_proof(delivery_id, origin=origin) != PeerBroadcastProof(recipients, tuple(legacy), request):
+            raise ValueError("The saved broadcast recipient proof changed.")
+    return True
+
+
+def _retry_peer_proof(sender: str, kind: SessionMessageKind, delivery_id: str,
+                      proof: PeerBroadcastProof, scope: roster.RosterScope) -> list[Delivery]:
+    deliveries: list[Delivery] = []
+    for address, text in proof.recipients.items():
+        try:
+            options = ("--delivery-id", f"broadcast:{delivery_id}:{address}", "--broadcast-retry")
+            if isinstance(scope, roster.ThisMachine) and not os.environ.get("BROADCAST_CLOSING_MACHINES"):
+                options = (*options, "--here")
+            outcome, detail = _send(address, sender, text, kind, *options)
+        except OSError as error:
+            outcome, detail = "NOT sent", str(error)
+        deliveries.append(Delivery(Recipient(address, delivery_id=delivery_id), outcome, detail))
+    return deliveries
+
+
+def _save_peer_dispositions(delivery_id: str, chosen: Sequence[tuple[roster.RosterEntry, str, bool, str]],
+                            deliveries: Sequence[Delivery]) -> None:
+    try:
+        if _read_peer_proof(delivery_id) is not None:
+            lines = [f"{entry.name} - {delivery.outcome}" + (f": {delivery.detail}" if delivery.detail else "")
+                     for (entry, _, _, receipt), delivery in zip(chosen, deliveries, strict=True) if not receipt]
+            _ = atomic_file.create_text_atomic(_peer_proof_path(delivery_id).with_suffix(".results.json"), json.dumps(lines))
+    except (OSError, ValueError):
+        pass
+
+
+def _peer_has_recorded_tests(host: str, membership: staff.StaffSnapshot | staff.StaffUnreadable | None) -> bool:
+    try:
+        record = membership if isinstance(membership, staff.StaffSnapshot) else staff.local_snapshot()
+    except (OSError, ValueError, staff.StaffRefused):
+        return False
+    return any(is_test_role(row.name) and isinstance(row.ownership, staff.RecordedOwnership)
+               and staff.worktree_host(row.ownership.host) == staff.worktree_host(host) for row in record.rows)
+
+
 def _broadcast(
     sender: str, texts: Mapping[BroadcastGroup, str], entries: Sequence[roster.RosterEntry],
     scope: roster.RosterScope, producer_names: Mapping[str, str], message_kind: SessionMessageKind, delivery_id: str,
@@ -281,13 +363,21 @@ def _broadcast(
         return []
     last = ending(texts, scope)
     announcement = message_kind is SessionMessageKind.USER_ANNOUNCEMENT
+    peer = bool(os.environ.get("BROADCAST_CLOSING_MACHINES") and os.environ.get("BROADCAST_DELIVERY_ID"))
+    if retry_only:
+        proof = _read_peer_proof(delivery_id, origin=not peer)
+        if proof is not None:
+            if proof.request != _peer_request(sender, texts, message_kind):
+                return [Delivery(Recipient("saved broadcast"), "NOT sent", "The saved broadcast inputs changed.")]
+            return _retry_peer_proof(sender, message_kind, delivery_id, proof, scope)
+        if peer and os.environ.get("BROADCAST_REQUIRE_PROOF") == "1":
+            return [Delivery(Recipient("saved broadcast"), "NOT sent", "The peer has no saved recipient proof.")]
+        return []
     chosen: list[tuple[roster.RosterEntry, str, bool, str]] = []
     producer_addresses: set[str] = set()
     staff_recipients: set[str] = set()
     for entry in entries:
         recorded_test = _recorded_test_recipient(entry)
-        if retry_only and not recorded_test:
-            continue
         if entry.staff_address and not recorded_test:
             entry = replace(entry, staff_address="")
         groups = [group for group in texts if selects(group, entry, producer_names)]
@@ -305,10 +395,17 @@ def _broadcast(
         receipt = f"broadcast:{delivery_id}:{entry.staff_address}" if recorded_test else ""
         chosen.append((entry, texts[groups[-1]], is_producer, receipt))
 
+    proof_failure: list[Delivery] = []
+    try:
+        retryable = _save_peer_proof(delivery_id, _peer_request(sender, texts, message_kind), chosen, last, origin=not peer)
+    except (OSError, ValueError) as error:
+        retryable = False
+        proof_failure.append(Delivery(Recipient("broadcast recipient proof"), "NOT sent", str(error)))
+
     def deliver(chosen_entry: tuple[roster.RosterEntry, str, bool, str]) -> Delivery:
         entry, text, is_producer, receipt = chosen_entry
         shown = roster.shown_name(entry)
-        recipient = Recipient(shown.render(), shown.address, delivery_id if receipt else "")
+        recipient = Recipient(shown.render(), shown.address, delivery_id if receipt and retryable else "")
         match entry.reach:
             case roster.CannotReceiveMessages():
                 if announcement and (
@@ -337,7 +434,10 @@ def _broadcast(
                 return Delivery(recipient, outcome, detail)
 
     with ThreadPoolExecutor(max_workers=AT_ONCE) as pool:
-        return list(pool.map(deliver, chosen))
+        results = list(pool.map(deliver, chosen))
+    if peer and retryable:
+        _save_peer_dispositions(delivery_id, chosen, results)
+    return [*results, *proof_failure]
 
 
 def broadcast(
@@ -496,23 +596,46 @@ def _remote_broadcast(sender: str, texts: Mapping[BroadcastGroup, str], message_
         environment.append(f"BROADCAST_DELIVERY_ID={delivery_id}")
     if retry_only:
         environment.append("BROADCAST_RETRY_ONLY=1")
+        if os.environ.get("BROADCAST_REQUIRE_PROOF") == "1":
+            environment.append("BROADCAST_REQUIRE_PROOF=1")
     if "BROADCAST_SEND" in os.environ:
         environment.append(f"BROADCAST_SEND={os.environ['BROADCAST_SEND']}")
     environment.append(
         f"BROADCAST_CLOSING_MACHINES={os.environ.get('BROADCAST_CLOSING_MACHINES') or roster.machine_name() + ' and ' + host}"
     )
-    command = (shlex.join(environment)
-               + ' "$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/production/broadcast.py" '
-               + shlex.join(_remote_arguments(sender, texts, message_kind)))
+    script = ' "$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/production/broadcast.py" '
+    arguments = shlex.join(_remote_arguments(sender, texts, message_kind))
+    command = shlex.join(environment) + script + arguments
+
+    def lost_reply(why: str) -> list[Delivery]:
+        failed = _machine_not_sent(host, why, message_kind)
+        if not delivery_id:
+            return [failed]
+        probe = shlex.join([*environment, "BROADCAST_RECOVER_PROOF=1"]) + script + arguments
+        try:
+            answer = subprocess.run(["ssh", "-o", "BatchMode=yes", host, probe],
+                                    capture_output=True, text=True, timeout=120, check=False)
+            if answer.returncode or not answer.stdout:
+                return [failed]
+            fields = cast(dict[str, object], json.loads(answer.stdout))
+            if fields["id"] != delivery_id:
+                return [failed]
+            legacy = cast(list[str], fields["dispositions"])
+        except (OSError, subprocess.TimeoutExpired, KeyError, ValueError):
+            return [failed]
+        warnings = [Delivery(PeerOutput(host, line), _peer_outcome(line), "") for line in legacy]
+        assert isinstance(failed.recipient, PeerOutput)
+        return [failed._replace(recipient=replace(failed.recipient, delivery_id=delivery_id, recovered_proof=True)), *warnings]
+
     try:
         done = subprocess.run(["ssh", "-o", "BatchMode=yes", host, command],
                               capture_output=True, text=True, timeout=120, check=False)
     except (OSError, subprocess.TimeoutExpired) as error:
         why = "timed out" if isinstance(error, subprocess.TimeoutExpired) else str(error).splitlines()[0]
-        return [_machine_not_sent(host, why, message_kind)]
+        return lost_reply(why)
     if done.returncode == 255:
         why = (done.stderr or done.stdout or "not reached").strip().splitlines()[0]
-        return [_machine_not_sent(host, why, message_kind)]
+        return lost_reply(why)
     deliveries: list[Delivery] = []
     peer_ids = [
         line.removeprefix(PEER_RETRY_PROOF) for line in done.stderr.splitlines() if line.startswith(PEER_RETRY_PROOF)
@@ -573,7 +696,7 @@ def _orchestrate(
     with ThreadPoolExecutor(max_workers=2) as pool:
         peer = None
         if isinstance(scope, roster.AllMachines) and peer_texts:
-            share_id = retry_only or any(
+            share_id = retry_only or _peer_has_recorded_tests(roster.remote.other_machine(), membership) or any(
                 _recorded_test_recipient(entry) and any(selects(group, entry, producer_names) for group in here_texts)
                 for entry in candidates
             )
@@ -584,9 +707,10 @@ def _orchestrate(
             del here_texts[Producers()]
         deliveries.extend(_broadcast(sender, here_texts, candidates, scope, producer_names, message_kind, delivery_id,
                                      retry_only=retry_only))
-        for group in here_texts:
-            if not any(selects(group, entry, producer_names) for entry in candidates):
-                deliveries.append(Delivery(GroupWithoutMembers(group), "no live session", ""))
+        if not retry_only:
+            for group in here_texts:
+                if not any(selects(group, entry, producer_names) for entry in candidates):
+                    deliveries.append(Delivery(GroupWithoutMembers(group), "no live session", ""))
         if peer is not None:
             deliveries.extend(peer.result())
     return deliveries
@@ -627,6 +751,16 @@ def main(arguments: list[str]) -> int:
     if not sender or not any(flag in FLAGS for flag, _ in pairs) or production_pending:
         print(USAGE, file=sys.stderr)
         return 2
+    if os.environ.get("BROADCAST_RECOVER_PROOF") == "1" and (saved_id := os.environ.get("BROADCAST_DELIVERY_ID")):
+        proof = _read_peer_proof(saved_id)
+        if proof is None:
+            return 1
+        try:
+            dispositions = cast(list[str], json.loads(_peer_proof_path(saved_id).with_suffix(".results.json").read_text()))
+        except (OSError, ValueError):
+            dispositions = [f"{name} - legacy delivery outcome is unknown" for name in proof.legacy]
+        print(json.dumps({"id": saved_id, "dispositions": dispositions}))
+        return 0
     identity = roster.sender_identity(os.environ)
     membership = _producer_membership(any(flag == "--producers" for flag, _ in pairs))
     production_scope = any(flag in ("--production", "--resolved-production") for flag, _ in pairs)
@@ -695,7 +829,9 @@ def main(arguments: list[str]) -> int:
         if peer:
             print(PEER_RETRY_PROOF + retry_id, file=sys.stderr)
         else:
-            command = ["env", f"BROADCAST_DELIVERY_ID={retry_id}", str(session_send.PYTHON_LAUNCHER),
+            proof = ("BROADCAST_REQUIRE_PROOF=1",) if any(isinstance(delivery.recipient, PeerOutput)
+                                                         and delivery.recipient.recovered_proof for delivery in deliveries) else ()
+            command = ["env", f"BROADCAST_DELIVERY_ID={retry_id}", *proof, str(session_send.PYTHON_LAUNCHER),
                        str(Path(__file__).resolve()), *arguments]
             print(RETRY_LINE + shlex.join(command))
     print(f"{sum(delivery.outcome == 'sent' for delivery in deliveries)} sent in {time.monotonic() - started:.0f} s")

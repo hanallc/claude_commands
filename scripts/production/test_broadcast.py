@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from scripts.lib.py_floor_test_support import interpreter_cache_environment
-from scripts.lib import names
+from scripts.lib import atomic_file, names
 from scripts.lib.test_names import fixture_names
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
@@ -65,6 +65,15 @@ if to == os.environ.get("SKIPPED_FOR"):
 if to == os.environ.get("REPLACED_FOR"):
     print("REPLACED: a newer message took its place")
     raise SystemExit(0)
+if os.environ.get("TRACK_ACCEPTANCES"):
+    delivery_id = args[args.index("--delivery-id") + 1] if "--delivery-id" in args else uuid.uuid4().hex
+    receipt = root / ("accepted-" + hashlib.sha256(delivery_id.encode()).hexdigest())
+    try:
+        with receipt.open("x") as output:
+            output.write(to + "\\n")
+    except FileExistsError:
+        print("SKIPPED: the earlier copy has durable acceptance")
+        raise SystemExit(0)
 if to in os.environ.get("KEPT_FOR", "").split():
     print(f"KEPT: {to} is in a review; delivered at its end")
 else:
@@ -119,7 +128,7 @@ class BroadcastTests(unittest.TestCase):
             + "arguments = shlex.split(sys.argv[-1])\n"
             + "index = next(i for i, item in enumerate(arguments) if item.endswith('/broadcast.py'))\n"
             + "for item in arguments[:index]:\n"
-            + "    if item.startswith(('BROADCAST_SEND=', 'BROADCAST_CLOSING_MACHINES=', 'BROADCAST_DELIVERY_ID=')): key, value = item.split('=', 1); os.environ[key] = value\n"
+            + "    if item.startswith('BROADCAST_') and '=' in item: key, value = item.split('=', 1); os.environ[key] = value\n"
             + "os.environ.pop('CODEX_THREAD_ID', None); os.environ.pop('CLAUDE_CODE_SESSION_ID', None)\n"
             + "os.environ['LOG'] = os.environ['PEER_LOG']; os.environ['TOGETHER'] = '1'\n"
             + "from scripts.production import broadcast\nfrom scripts.message import roster\n"
@@ -785,7 +794,17 @@ class BroadcastTests(unittest.TestCase):
             retry_key, _, retry_id = command[1].partition("=")
             self.assertEqual((command[0], retry_key), ("env", "BROADCAST_DELIVERY_ID"))
             refuse = False
+            newcomer = fixture_member("showrunner", name=f"{prefix}-new")
+            newcomer = staff.publish_owner(newcomer, newcomer.current_session, "codex", "natedev",
+                                           started_at=datetime.now(timezone.utc))
+            newcomer_address = f"staff:{newcomer.id}"
+            attempts[newcomer_address] = []
+            self.rows.append(replace(entry(newcomer.name, f"codex:{newcomer.current_session}", role="showrunner",
+                kind="codex", thread=roster.CodexThread(newcomer.current_session)),
+                staff_address=newcomer_address, daemon=daemon))
             result, output, errors = self.run_main(*command[7:], BROADCAST_DELIVERY_ID=retry_id)
+            _ = self.rows.pop()
+            self.assertEqual(attempts[newcomer_address], [])
             self.assertEqual((result, errors), (0, ""), output)
             self.assertEqual(delivered, [ready.current_session, row.current_session])
             self.assertEqual(legacy_attempts, [""])
@@ -799,13 +818,38 @@ class BroadcastTests(unittest.TestCase):
             self.assertEqual((result, errors), (1, ""), output)
             self.assertIn("fixture unavailable", output)
             self.assertNotIn(broadcast.RETRY_LINE, output)
+            for owner in (row, ready):
+                first, retry, second, third, mixed = attempts[f"staff:{owner.id}"]
+                self.assertEqual(first, retry)
+                self.assertEqual(len({first, second, third, mixed}), 4)
+                for delivery_id in (first, second, third, mixed):
+                    self.assertTrue(staff.delivery_recorded(owner.id, delivery_id))
+            _ = staff.rename(row.id, "live-broadcast-recipient")
+            before = list(delivered)
+            result, output, errors = self.run_main(*args, BROADCAST_DELIVERY_ID=retry_id)
+            self.assertEqual((result, errors), (0, ""), output)
+            self.assertIn(f"{address} - skipped: {send.BROADCAST_RECIPIENT_CHANGED}", output)
+            self.assertEqual(delivered, before)
+            for saved_attempts in (attempts[address], attempts[ready_address]):
+                self.assertEqual(saved_attempts[-1], saved_attempts[0])
         self.assertEqual(legacy_attempts, ["", "", "", ""])
-        for owner in (row, ready):
-            first, retry, second, third, mixed = attempts[f"staff:{owner.id}"]
-            self.assertEqual(first, retry)
-            self.assertEqual(len({first, second, third, mixed}), 4)
-            for delivery_id in (first, second, third, mixed):
-                self.assertTrue(staff.delivery_recorded(owner.id, delivery_id))
+
+    def test_recipient_proof_write_failure_reports_failure_without_a_retry_id(self) -> None:
+        address = f"staff:{uuid4()}"
+        name = f"i1716-{uuid4().hex[:8]}-5a-showrunner"
+        self.rows = [replace(entry(name, f"session:{uuid4()}", role="showrunner"), staff_address=address)]
+        for peer in (False, True):
+            with self.subTest(peer=peer):
+                with patch.object(atomic_file, "create_text_atomic", side_effect=OSError("fixture proof write failed")):
+                    if peer:
+                        result, output, errors = self.run_main("--showrunners", "Finish this work", FAILED_FOR=address,
+                            BROADCAST_CLOSING_MACHINES="natedev and mac", BROADCAST_DELIVERY_ID=uuid4().hex)
+                    else:
+                        result, output, errors = self.run_main("--showrunners", "Finish this work", FAILED_FOR=address)
+                self.assertEqual((result, errors), (1, ""), output)
+                self.assertIn("broadcast recipient proof - NOT sent: fixture proof write failed", output)
+                self.assertNotIn(broadcast.RETRY_LINE, output)
+                self.assertNotIn(broadcast.PEER_RETRY_PROOF, errors)
 
     def test_peer_partial_broadcast_prints_the_retry_command(self) -> None:
         prefix = f"i1716-{uuid4().hex[:8]}-1"
@@ -829,6 +873,85 @@ class BroadcastTests(unittest.TestCase):
         self.assertCountEqual([args[1] for args in sends], [accepted, refused])
         for args in sends:
             self.assertEqual(args[args.index("--delivery-id") + 1], f"broadcast:{delivery_id}:{args[1]}")
+
+    def assert_peer_retry_after_lost_reply(self, *, include_legacy: bool, include_unproved: bool = False,
+                                          lose_dispositions: bool = False) -> None:
+        prefix = f"i1716-{uuid4().hex[:8]}-5a"
+        _ = self.enterContext(isolated_staff_file(self.root / "staff.json", {}))
+        started = datetime.now(timezone.utc)
+        ready = fixture_member("showrunner", name=f"{prefix}-ready")
+        waiting = fixture_member("showrunner", name=f"{prefix}-unreached")
+        ready = staff.publish_owner(ready, ready.current_session, "claude", "mac", started_at=started)
+        waiting = staff.publish_owner(waiting, waiting.current_session, "claude", "mac", started_at=started)
+        accepted, refused = f"staff:{ready.id}", f"staff:{waiting.id}"
+        legacy = f"session:{uuid4()}"
+        self.rows = []
+        self.peer_rows = [replace(entry(member.name, f"session:{member.current_session}", role="showrunner"),
+                                  machine="mac", staff_address=f"staff:{member.id}")
+                          for member in (ready, waiting)]
+        if include_legacy:
+            self.peer_rows.append(replace(entry("live-showrunner", legacy, role="showrunner"), machine="mac"))
+        if include_unproved:
+            self.peer_rows.append(replace(entry(f"{prefix}-unproved", f"session:{uuid4()}", role="showrunner"), machine="mac"))
+        run_process = cast(Callable[..., subprocess.CompletedProcess[str]], subprocess.run)
+        lost = False
+
+        def run(command: list[str], **options: object) -> subprocess.CompletedProcess[str]:
+            nonlocal lost
+            result = run_process(command, **options)
+            if command[0] == "ssh" and "/production/broadcast.py" in command[-1] and not lost:
+                lost = True
+                self.assertIn(" - sent", result.stdout)
+                if lose_dispositions:
+                    saved, = (self.root / ".local/state/broadcast-deliveries").glob("*.results.json")
+                    saved.unlink()
+                return subprocess.CompletedProcess(command, 255, "", "ssh: fixture lost the reply\n")
+            return result
+
+        with patch.object(subprocess, "run", side_effect=run):
+            result, output, errors = self.run_main("--showrunners", "Finish this work", here=False,
+                                                   FAILED_FOR=refused, TRACK_ACCEPTANCES="1")
+            self.assertEqual((result, errors), (1, ""), output)
+            self.assertTrue(lost)
+            self.assertIn("fixture lost the reply", output)
+            if include_unproved:
+                self.assertNotIn(broadcast.RETRY_LINE, output)
+                return
+            if include_legacy:
+                disposition = "legacy delivery outcome is unknown" if lose_dispositions else "sent"
+                self.assertIn(f"live-showrunner - {disposition}", output)
+            retry_line, = [line for line in output.splitlines() if line.startswith(broadcast.RETRY_LINE)]
+            command = shlex.split(retry_line.removeprefix(broadcast.RETRY_LINE))
+            start = command.index(str(Path(broadcast.__file__).resolve()))
+            variables = dict(word.split("=", 1) for word in command[1:start - 1])
+            delivery_id = variables["BROADCAST_DELIVERY_ID"]
+            first = self.peer_sends()
+            self.assertCountEqual([args[1] for args in first], [accepted, refused, *([legacy] if include_legacy else [])])
+            self.assertEqual(command[start + 1:start + 3], ["--from", "natedev"])
+            with patch.dict(os.environ, variables):
+                result, output, errors = self.run_main(*command[start + 3:], here=False, TRACK_ACCEPTANCES="1")
+            self.assertEqual((result, errors), (0, ""), output)
+
+        commands = self.peer_sends()
+        accepts = [path.read_text().strip() for path in (self.root / "peer-log").glob("accepted-*")]
+        self.assertCountEqual(accepts, [accepted, refused, *([legacy] if include_legacy else [])])
+        self.assertGreaterEqual(sum(args[1] == refused for args in commands), 2)
+        self.assertEqual(sum(args[1] == legacy for args in commands), int(include_legacy))
+        for args in commands:
+            if args[1] != legacy:
+                self.assertEqual(args[args.index("--delivery-id") + 1], f"broadcast:{delivery_id}:{args[1]}")
+
+    def test_lost_sole_peer_reply_keeps_the_recorded_retry_ids(self) -> None:
+        self.assert_peer_retry_after_lost_reply(include_legacy=False)
+
+    def test_lost_peer_reply_without_recipient_proof_keeps_the_base_output(self) -> None:
+        self.assert_peer_retry_after_lost_reply(include_legacy=False, include_unproved=True)
+
+    def test_lost_mixed_peer_reply_never_retries_the_legacy_send(self) -> None:
+        self.assert_peer_retry_after_lost_reply(include_legacy=True)
+
+    def test_lost_mixed_peer_reply_reports_an_unsaved_legacy_outcome(self) -> None:
+        self.assert_peer_retry_after_lost_reply(include_legacy=True, lose_dispositions=True)
 
     def test_socketless_directors_workers_are_selected_by_session_identity(self) -> None:
         self.rows = [replace(row, reach=roster.CannotReceiveMessages("no messaging socket"))
