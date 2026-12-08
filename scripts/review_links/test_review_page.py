@@ -3742,9 +3742,16 @@ function installCardTransport(view){
                     return self.get()
 
         keeper, identity, key, path = self.completed_list_investigation()
+        unrelated = self.legacy_investigation()
+        _ = investigation.mark_read(unrelated.owner, unrelated.id)
+        unrelated_path = investigation.review_record_path(unrelated.owner, unrelated.id)
         row = the_list.folder(keeper) / f'{identity}.md'
-        cache = FixtureCache(self.root, start_worker=False, interval=0.02)
+        with patch.object(investigation, 'read_review_record', wraps=investigation.read_review_record) as read_body:
+            cache = FixtureCache(self.root, start_worker=False, interval=0.02)
         self.addCleanup(cache.close)
+        body_paths = [cast(Path, call.args[0]) for call in read_body.call_args_list]
+        self.assertIn(path, body_paths, 'The build reads the linked Investigation body.')
+        self.assertNotIn(unrelated_path, body_paths, 'The build skips the unrelated completed Investigation body.')
         status = change_page.DeliveryStatus(self.root)
 
         def detail(snapshot: review_page.ReviewSnapshot) -> bytes:
@@ -8997,6 +9004,10 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
         self.assertTrue(any(entry["key"] == key for entry in review_page.build_snapshot(self.root).entries))
         save = investigation._save  # pyright: ignore[reportPrivateUsage]
 
+        def list_attachment(record: review_items.ReviewItem, image: new_item_dialog.ImageReference) -> str:
+            query = urlencode({"key": key, "id": image.id, "list-copy": review_page.list_review_copy(record)})
+            return html.escape("/console/review/attachment?" + query, quote=True)
+
         def fail_archive(store: investigation.Investigations, item: investigation.Investigation,
                          path: Path) -> investigation.Investigation:
             if isinstance(item.list_destination, investigation.ListDestination):
@@ -9018,7 +9029,7 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
         origin = review_items.submission_origin(during.records[key])
         assert isinstance(origin, new_item_dialog.ReviewSubmission)
         picture, = origin.images
-        self.assertIn(review_page.attachment_url(key, picture), self.studio_item_detail(keeper.id, partial))
+        self.assertIn(list_attachment(during.records[key], picture), self.studio_item_detail(keeper.id, partial))
         self.assertEqual((review_submissions.image_folder(origin) / picture.id / picture.file).read_bytes(),
                          base64.b64decode(PNG))
         with patch.object(staff, "caller_identity", return_value=keeper.current_session):
@@ -9042,7 +9053,7 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
             folder = review_submissions.image_folder(origin)
             self.assertEqual((folder / image.id / image.file).read_bytes(), base64.b64decode(PNG))
             page = self.studio_item_detail(keeper.id, moved)
-            self.assertIn(review_page.attachment_url(key, image), page)
+            self.assertIn(list_attachment(after.records[key], image), page)
             self.assertIn("The menu clips its final choice.", page)
             self.assertIn("Close it and open it again.", page)
             second = io.StringIO()

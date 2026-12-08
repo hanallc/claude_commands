@@ -5840,7 +5840,8 @@ addEventListener('DOMContentLoaded', async () => {
                 reopened_cache = review_page.ReviewSnapshotCache(cache.root, start_worker=False)
                 self.addCleanup(reopened_cache.close)
                 with patch.object(self.server, "review_cache", reopened_cache):
-                    saved = review_items.submission_origin(reopened_cache.get().records[key])
+                    record = reopened_cache.get().records[key]
+                    saved = review_items.submission_origin(record)
                     assert isinstance(saved, new_item_dialog.ReviewSubmission)
                     self.assertEqual(len(saved.images), 2)
                     detail = b""
@@ -5857,11 +5858,15 @@ addEventListener('DOMContentLoaded', async () => {
                         self.assertNotIn("list_url", receipt)
                         self.assertEqual(the_list.records(keeper.id), [])
                     for image in saved.images:
-                        query = "?" + urlencode({"key": key, "id": image.id})
-                        current = "/console/attachment" + query
+                        fields = {"key": key, "id": image.id}
+                        query = "?" + urlencode(fields)
+                        paths = (review_page.ATTACHMENT_PATH + query, "/console/attachment" + query)
                         if filed:
-                            self.assertIn(html.escape(current, quote=True).encode(), detail)
-                        for path in (review_page.ATTACHMENT_PATH + query, current):
+                            scoped = "/console/review/attachment?" + urlencode({
+                                **fields, "list-copy": review_page.list_review_copy(record)})
+                            self.assertIn(html.escape(scoped, quote=True).encode(), detail)
+                            paths += (scoped,)
+                        for path in paths:
                             with self.subTest(path=path):
                                 attachment = self.request(path)
                                 self.assertEqual(attachment, HttpReply(200, "image/png", base64.b64decode(PNG)))
@@ -16585,7 +16590,7 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         image = new_item_dialog.ImageReference('a123456789ab', 'image.png')
         screenshot = review_submissions.PAGE_SCREENSHOT
         origin = new_item_dialog.ReviewSubmission('archived-question', 'archived', new_item_dialog.NoEvidence(),
-            (image, screenshot), page='review',
+            (image, screenshot),
             page_state=new_item_dialog.BugPageState('/console/review.html', None, None, (), (), '', True, 'Review'))
         archived = update_registration.read_question_record(archive)
         update_registration.write_question_record(
@@ -16649,7 +16654,6 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         _, _, key, current, archive = case.linked_question_copies()
         archive.unlink()
         origin = new_item_dialog.ReviewSubmission('current-question', 'current', new_item_dialog.NoEvidence(), (),
-            page='review',
             page_state=new_item_dialog.BugPageState('/console/review.html', None, None, (), (), '', True, 'Review'))
         update_registration.write_question_record(
             replace(current, item={**current.item, 'review_submission': new_item_dialog.stored_submission(origin)}),
@@ -19928,11 +19932,13 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         from scripts.accounts.test_accounts import PaneWorkerMoveTests
         from scripts.accounts.test_moves import ProfileWorkerGroupTests, WorkerGroupAdmissionTests
         from scripts.agents import restart
+        from scripts.herdr.test_worker_panes import PaneWorld
         from scripts.lib.fixture_test_support import set_up_fixture
         from scripts.review_links.test_accounts_page import status_row
 
         fixture = set_up_fixture(self.addCleanup, PaneWorkerMoveTests())
-        _ = self.enterContext(fixture.world.process_starts())
+        assert isinstance(fixture.world, PaneWorld)
+        self.enterContext(fixture.world.process_starts())
         prefix = f"i1716-{uuid4().hex[:12]}-5"
         worker = fixture.worker(prefix + "-worker")
         fixture.dispatch(worker)
@@ -20026,13 +20032,15 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         from scripts.accounts.test_moves import ProfileWorkerGroupTests, WorkerGroupAdmissionTests
         from scripts.agents import restart, set_model
         from scripts.herdr import herdr
+        from scripts.herdr.test_worker_panes import PaneWorld
         from scripts.lib.fixture_test_support import set_up_fixture
         from scripts.message import codex_daemon
         from scripts.production import session_staff, unit_lookup
         from scripts.review_links.test_accounts_page import status_row
 
         fixture = set_up_fixture(self.addCleanup, PaneWorkerMoveTests())
-        _ = self.enterContext(fixture.world.process_starts())
+        assert isinstance(fixture.world, PaneWorld)
+        self.enterContext(fixture.world.process_starts())
         prefix = f"i1716-{uuid4().hex[:12]}-5"
         worker = fixture.worker(prefix + "-worker")
         fixture.dispatch(worker)

@@ -8345,7 +8345,8 @@ check(sortKey()==='paused' && pills()==='Paused' && order()==='2',
         by_key = {review.key: review for review in reviews}
 
         def card_url(key: str) -> str:
-            return list_page.review_card_url(by_key[key])
+            query = urlencode({"body": key, "list-copy": review_page.list_review_copy(by_key[key])})
+            return "/console/studio/card?" + query
 
         items: list[the_list.ListItem] = []
         for index, (identities, _) in enumerate(cases):
@@ -8463,7 +8464,8 @@ check(sortKey()==='paused' && pills()==='Paused' && order()==='2',
                 read.assert_called_once()
                 row = body.split(f'data-key="{MORTY.id}/{item.id}"', 1)[1].split('</tbody>', 1)[0]
                 self.assertIn(expected, row)
-                card = list_page.review_card_url(review)
+                query = urlencode({"body": review.key, "list-copy": review_page.list_review_copy(review)})
+                card = "/console/studio/card?" + query
                 if review.type in review_page.TYPES:
                     self.assertIn(f'<a href="{html.escape(card, quote=True)}" data-list-review-card="" '
                                   + f'aria-haspopup="dialog">{review.id}</a>', row)
