@@ -151,11 +151,6 @@ class CheckpointTestFolderTests(unittest.TestCase):
 @final
 class MergeCheckpointTests(MergeCheckpointFixture):
     @override
-    def checkpoint(self, relative: str = "src/alpha.txt", content: str = "alpha change\n",
-                   *, subject: str = "alpha work\n\nChange-Review: none — merge fixture", push: bool = True) -> str:
-        return super().checkpoint(relative, content, subject=subject, push=push)
-
-    @override
     def bind_fixture(self, root: Path) -> None:
         super().bind_fixture(root)
         for key in tuple(self.env):

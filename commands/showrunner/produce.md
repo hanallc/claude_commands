@@ -550,7 +550,7 @@ Unit directors' messages and user input start turns. Use the table to handle eac
 | the user asks which phase or task each unit is on | `/showrunner:units` |
 | the user asks which proposals are open | `/showrunner:proposals` |
 | the user asks for "change review" or the next change, proposal, efficiency proposal or question | `/next <thing>`: one item, then stop; a change's verdict through <CloseChangeReview/> |
-| a change for the user to check that no checkpoint `Change-Review:` line carries | `/change_review` add |
+| a change for the user to check that no `Change-Review:` line carries | `/change_review` add |
 | a unit's finished proposal, or the user approves, declines or re-rates one | `/showrunner:proposal` |
 | the user asks for the nightly improvement list | `/showrunner:nightly` |
 | the user asks to put a showrunner under another, or asks for the tree | `/showrunner:attach` |
@@ -672,7 +672,8 @@ For each distinct user-visible result:
 1. Check the project's live log for entries it replaces.
 2. Read every `change review: ok` line from `merge_checkpoint.py`.
    Identify each `C<n>` row by the list path on its report line.
-   The script holds a checkpoint if a commit lacks a `Change-Review:` line.
+   The script checks the `Change-Review:` line on each incoming non-merge commit.
+   A commit can omit the line if all its changed files are Markdown or all are tests.
    On a `change review: failed` line, add the missing rows to the named list.
    On a `change review: drift` line, add the missing rows for the named merge.
 3. Run `~/.claude/scripts/lib/py

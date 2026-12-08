@@ -49,7 +49,7 @@ from scripts.usage import agents_log
 from scripts.worktree import worktrees
 from scripts.production.staff_test_support import StaffTestCase, unit_membership
 from scripts.production.production_lifecycle_test_support import LifecycleFixture
-from scripts.production.merge_checkpoint_test_support import save_promotion_verdict
+from scripts.production.merge_checkpoint_test_support import fixture_review_message, save_promotion_verdict
 from scripts.production.cli_fixture import invoke_cli, production_paths
 from scripts.lib import build_folders, conf, finished_output, land_main, origin_deletion
 from scripts.lib.atomic_file import prepared_replacement
@@ -1802,7 +1802,7 @@ esac
                     else:
                         self.write(self.alpha / "alpha-1.txt", "alpha work\n")
                         _ = self.git("add", "alpha-1.txt", cwd=self.alpha)
-                        _ = self.git("commit", "-m", "alpha work", cwd=self.alpha)
+                        _ = self.git("commit", "-m", fixture_review_message("alpha work"), cwd=self.alpha)
                         alpha = self.git("rev-parse", "HEAD", cwd=self.alpha)
                         _ = self.git("push", "origin", "alpha-branch", cwd=self.alpha)
                         _ = self.git("cherry-pick", "--no-commit", alpha)
