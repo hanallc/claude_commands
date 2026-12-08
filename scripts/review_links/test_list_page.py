@@ -12503,9 +12503,24 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
 
         self.assertEqual(shown(""), {"all": "2", "new": "0", "working": "1", "needs-me": "0", "question": "1",
                                      "answered": "0", "blocked": "0", "paused": "0", "delivered": "0", "closed": "0",
-                                     "parked": "0"})
+                                     "parked": "0", "scheduled": "0"})
         self.assertEqual(shown("type=question"), {"all": "1", "question": "1", "answering": "0", "answered": "0",
                                                   "closed": "0", "parked": "0"})
+
+    def test_a_scheduled_item_shows_under_the_last_show_chip(self) -> None:
+        # nate, List 2519: Scheduled is rare, so its chip comes last, after Parked.
+        _ = self.add("Run the check")
+        run = the_list.ScheduledRun(NOW + timedelta(days=1), "Check the chart.")
+        scheduled = the_list.add(MORTY.id, "Check the chart", owner=OWNER.id, source="nate",
+                                 changes={"state": the_list.ItemState.SCHEDULED, "schedule": run})
+        page = without_scripts(self.render_card_fixture(self.root / "reviews", include_counts=False).decode())
+        controls = page.split(' data-filter-row="show">', 1)[1].split('</div>', 1)[0]
+        chips = [(match[2], match[3]) for match in re.finditer(
+            r'<button type="button"( hidden)? id="filter-show-[^"]+" data-filter-value="([^"]+)"'
+            + r' aria-pressed="[a-z]+" data-filter-count="(\d+)"', controls) if not match[1]]
+        self.assertEqual(chips[-2:], [("parked", "0"), ("scheduled", "1")])
+        self.assertIn(("new", "1"), chips)
+        self.assertIs(list_page.list_chip(scheduled.state, parked=False), list_page.ListChip.SCHEDULED)
 
     def test_an_open_question_to_nate_has_one_pill_in_each_open_state_and_mark(self) -> None:
         saved = self.studio_team_question()

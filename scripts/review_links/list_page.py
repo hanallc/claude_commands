@@ -170,8 +170,7 @@ CHIP_BY_STATE = {
     the_list.ItemState.QUEUED: ListChip.NEW,
     the_list.ItemState.WORKING: ListChip.WORKING,
     the_list.ItemState.ANSWERED: ListChip.DELIVERED,
-    # The scheduler sets Working at the start time; until then no one works on the item.
-    the_list.ItemState.SCHEDULED: ListChip.NEW,
+    the_list.ItemState.SCHEDULED: ListChip.SCHEDULED,
     the_list.ItemState.DELIVERED: ListChip.DELIVERED,
     the_list.ItemState.CLOSED: ListChip.CLOSED,
 }
@@ -194,8 +193,7 @@ QUESTION_PILLS = {ListChip.QUESTION: "state-needs-me", ListChip.ANSWERING: "stat
 # Old links can name a Show chip that the model removed.
 RETIRED_SHOWS = {"questions": ListChip.NEEDS_ME, "answers": ListChip.ANSWERED,
                  "producer-answering": ListChip.WORKING, "waiting-answer": ListChip.WORKING,
-                 "morty-answering": ListChip.WORKING, "scheduled": ListChip.NEW,
-                 "done": ListChip.CLOSED}
+                 "morty-answering": ListChip.WORKING, "done": ListChip.CLOSED}
 
 FILTER_FIELDS = {"type": "itemType", "show": "chip", "owner": "owner", "producer": "producer"}
 FILTER_FACETS = record_table.filter_facets(FILTER_FIELDS)

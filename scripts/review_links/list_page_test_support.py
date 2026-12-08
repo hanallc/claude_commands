@@ -55,7 +55,7 @@ STATE_CHIPS = {
     the_list.ItemState.NEW: list_page.ListChip.NEW,
     the_list.ItemState.WORKING: list_page.ListChip.WORKING,
     the_list.ItemState.ANSWERED: list_page.ListChip.DELIVERED,
-    the_list.ItemState.SCHEDULED: list_page.ListChip.NEW,
+    the_list.ItemState.SCHEDULED: list_page.ListChip.SCHEDULED,
     the_list.ItemState.DELIVERED: list_page.ListChip.DELIVERED,
     the_list.ItemState.QUEUED: list_page.ListChip.NEW,
 }
