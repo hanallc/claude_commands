@@ -5,7 +5,6 @@ from pathlib import Path
 MERGE_CHECKOUT_FIELD = "Merge checkout"
 LIVE_DOCUMENT_SUFFIX = "-live.md"
 NOTES_DIRECTORY = ".showrunner-notes"
-GUARD_READY_FILE = "guard-ready.json"
 MOVE_RECORD = Path("item154/move.json")
 MOVE_VERSION = 1
 BACKUP_ROOT = Path(".local/state/production-backups")

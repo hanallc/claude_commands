@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import fcntl
 import io
+import json
 import os
 import shutil
 import socket
@@ -17,7 +18,7 @@ from contextlib import contextmanager, redirect_stdout
 from pathlib import Path
 from typing import override
 
-from scripts.lib import live_settings, main_sync, waiting_rows
+from scripts.lib import land_main, live_settings, main_publish, main_sync, waiting_rows
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.message import session_send
@@ -49,7 +50,7 @@ class MainSyncTests(unittest.TestCase):
         self.enterContext(isolated_staff_file(self.root / "staff.json", {}))
         config = self.root / "config"
         config.mkdir()
-        _ = (config / "send.conf").write_text("# range: 0.001..\nmain_sync_repeat_minutes=17\n")
+        _ = (config / "send.conf").write_text("# range: 0.001..\nmain_sync_repeat_minutes=17\nsession_batch_minutes=15\ndirector_batch_bytes=32768\n")
         _ = write_config_fixture(config / "user_zone.conf")
         binaries = self.root / "bin"
         binaries.mkdir()
@@ -82,6 +83,53 @@ class MainSyncTests(unittest.TestCase):
         self.assertEqual(main_sync.sync(self.checkout).state, main_sync.ADVANCED)
         self.assertEqual(git(self.checkout, "rev-parse", "HEAD"), tip)
         self.assertTrue((self.checkout / "session-state.json").exists())
+
+        with unittest.mock.patch.dict(os.environ, {"CONF_DIR": str(self.checkout / "config")}):
+            (self.writer / "config").mkdir()
+            _ = (self.writer / "config/live_settings.conf").write_text("readers=cloud_gate:aws-page cloud_gate:quota\n")
+            _ = git(self.writer, "add", "config/live_settings.conf")
+            for name, readers, retry in (("config/cloud_gate.conf", ["aws-page", "quota"], True),
+                                         ("plain-file", [], False)):
+                launches: list[str] = []
+                fail_reader = retry
+                revisions: list[str] = []
+
+                def launch(reader: str) -> None:
+                    nonlocal fail_reader
+                    launches.append(reader)
+                    revisions.append(git(self.checkout, "rev-parse", "HEAD"))
+                    if fail_reader and reader == "quota":
+                        fail_reader = False
+                        raise OSError("fixture start failure")
+
+                with (self.subTest(name=name),
+                      unittest.mock.patch.object(main_publish, "launch_reader", side_effect=launch)):
+                    tip = self.commit(name)
+                    self.assertEqual(main_sync.sync(self.checkout).state, main_sync.ADVANCED)
+                    self.assertEqual(git(self.checkout, "rev-parse", "HEAD"), tip)
+                    self.assertEqual(launches, readers)
+                    self.assertEqual(main_sync.sync(self.checkout).state, main_sync.CURRENT)
+                    self.assertEqual(launches, [*readers, *readers[-1:]] if retry else readers)
+                    self.assertEqual(revisions, [tip] * len(launches))
+
+            with (self.subTest(case="config diff fails"),
+                  unittest.mock.patch.object(main_publish, "changed_config_stems",
+                                             side_effect=OSError("fixture diff timeout"))):
+                before = git(self.checkout, "rev-parse", "HEAD")
+                tip = self.commit("config/change.conf")
+                self.assertEqual(main_sync.sync(self.checkout).state, "ff-failed")
+                self.assertEqual(git(self.checkout, "rev-parse", "HEAD"), before)
+            self.assertEqual(main_sync.sync(self.checkout).state, main_sync.ADVANCED)
+            self.assertEqual(git(self.checkout, "rev-parse", "HEAD"), tip)
+
+            with self.subTest(case="a missing commit precedes pending readers for HEAD"):
+                journal = self.checkout / ".git/live-settings-readers.json"
+                batch = {"stems": ["cloud_gate"], "started": ["quota"]}
+                _ = journal.write_text(json.dumps({"f" * 40: batch, tip: batch}))
+                with unittest.mock.patch.object(main_publish, "launch_reader", create=True) as start:
+                    self.assertEqual(main_sync.sync(self.checkout).state, main_sync.CURRENT)
+                    start.assert_called_once_with("aws-page")
+                self.assertNotIn(tip, journal.read_text())
 
         _ = (self.writer / "a").write_text("updated a")
         _ = git(self.writer, "add", "a")
@@ -157,6 +205,32 @@ class MainSyncTests(unittest.TestCase):
             self.assertEqual(git(self.checkout, "rev-parse", "FETCH_HEAD"), topic)
             self.assertEqual(git(self.checkout, "rev-parse", "HEAD", "origin/main").splitlines(), [tip, tip])
             self.assertEqual(git(self.checkout, "for-each-ref", "refs/main-sync"), "")
+
+        with (self.subTest(case="publish setup rebases a commit with a pending reader"),
+              unittest.mock.patch.dict(os.environ, {"CONF_DIR": str(self.checkout / "config")})):
+            path = self.checkout / "config/cloud_gate.conf"
+            _ = path.write_text("updated settings\n")
+            _ = git(self.checkout, "commit", "-qam", "tune(cloud_gate): update the settings")
+            local_tip = git(self.checkout, "rev-parse", "HEAD")
+            _ = git(self.checkout, "reset", "--hard", tip)
+            with unittest.mock.patch.object(main_publish, "launch_reader",
+                                            side_effect=(OSError("fixture start failure"), None)) as start:
+                main_publish.install_live_checkout(self.checkout, local_tip, fast_forward=True, expected_head=tip)
+                self.assertEqual(start.call_args_list, [unittest.mock.call("aws-page"), unittest.mock.call("quota")])
+            with unittest.mock.patch.object(land_main, "land", side_effect=land_main.LandError("fixture push failure")):
+                self.assertEqual(main_publish.push(self.checkout), (False, "not pushed: fixture push failure"))
+            remote_tip = self.commit("further peer work")
+            with unittest.mock.patch.object(main_publish, "launch_reader",
+                                            side_effect=(OSError("fixture start failure"), None)) as retry:
+                main_publish.ready(self.checkout)
+                self.assertEqual(git(self.checkout, "rev-parse", "HEAD^"), remote_tip)
+                self.assertNotEqual(git(self.checkout, "rev-parse", "HEAD"), local_tip)
+                self.assertEqual(path.read_text(), "updated settings\n")
+                retry.assert_called_once_with("aws-page")
+                _ = git(self.checkout, "push", "-q", "origin", "main")
+                self.assertEqual(main_sync.sync(self.checkout).state, main_sync.CURRENT)
+                self.assertEqual(main_sync.sync(self.checkout).state, main_sync.CURRENT)
+                self.assertEqual(retry.call_args_list, [unittest.mock.call("aws-page")] * 2)
 
     def test_an_advanced_checkout_cannot_move_back_during_claude_sync(self) -> None:
         base = git(self.checkout, "rev-parse", "HEAD")
@@ -392,7 +466,7 @@ class MainSyncTests(unittest.TestCase):
               unittest.mock.patch.object(socket, "gethostname", return_value="fixture-host"),
               unittest.mock.patch.object(subprocess, "run") as send):
             for minutes in (17, 23):
-                _ = (self.root / "config/send.conf").write_text(f"# range: 0.001..\nmain_sync_repeat_minutes={minutes}\n")
+                _ = (self.root / "config/send.conf").write_text(f"# range: 0.001..\nmain_sync_repeat_minutes={minutes}\nsession_batch_minutes=15\ndirector_batch_bytes=32768\n")
                 self.assertEqual(main_sync.main(["--checkout", str(self.checkout), "--notify", "natedev"]), 1)
                 send.assert_called_with(
                     [sys.executable, str(session_send.SEND_SCRIPT), "--to", "natedev", "--from", "main-sync",

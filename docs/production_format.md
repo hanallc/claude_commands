@@ -249,6 +249,12 @@ Read that document at the start of the run and after every compaction.
 Your staff row gives your name and worktree. Git in that worktree gives the branch.
 The untracked `.unit.toml` in your worktree gives your plan, port and short duty names. Responsibilities do not limit changed paths.
 
+Set the latest status, next step and ETA of your unit's own List item with this command.
+`the_list.py update --id L<n> --latest-status "<status>" --next-step "<step>" --eta "<time>"`
+A Working item accepts a date, a date and time, or `No ETA yet` as its ETA.
+A Needs me, Blocked or Paused mark permits a missing owner.
+Send the producer no message for this update.
+
 A turn with nothing for the user replies with just "—": never "No update for
 you." or the like (user, 2026-10-14).
 
@@ -394,8 +400,7 @@ A run that stopped, failed, or waits on a decision has no finish in its record, 
    Give each independent phase its own berth reservation and checkpoint
    (`/showrunner:produce` → Rules, parallel by default).
    Use `worktrees.py make <repo word> <unit> p<phase id>` for a phase that runs beside the current phase.
-   Run `~/.claude/scripts/lib/py ~/.claude/scripts/worktree/worktrees.py remove <path>` after its checkpoint reaches origin.
-   Send the reported checkout and output paths to the showrunner as a removal list.
+   Run `~/.claude/scripts/lib/py ~/.claude/scripts/worktree/worktrees.py finish <path>` when the merge notice says the phase is on main.
    Use a distinct short name `p<phase id>` for each phase.
    A phase better run as its own unit goes to the showrunner as a proposed split
    (phases, files, shared files, merge order), never to the user.
@@ -537,10 +542,12 @@ A run that stopped, failed, or waits on a decision has no finish in its record, 
     phases that cite it and add it to the plan's `> **Issues:**` line; your
     run marks it active and its end-of-run as-built pass closes it
     (`/showrunner:proposal`).
-17. **Change review.** Every change the user can see or check carries a
-    `Change-Review:` line in its checkpoint (`/unit:checkpoint`). A change
-    outside a checkpoint goes on the list through `/change_review add`. Never
-    ask the user to check something directly.
+17. **Change review.** Each incoming non-merge commit needs a `Change-Review:` line.
+    A commit can omit the line if every changed file is Markdown or matches a test path.
+    Use `Change-Review: none — <reason>` for a commit with no visible result.
+    Every supplied line must follow the format in `commands/change_review.md`.
+    Use `/change_review add` for a ready change with no automatic row.
+    Never ask the user to check something directly.
     A row requires a change the user can check now, merged where they run it and live after rebuild, restart or deploy.
     Until then, add no row.
     Merge callers share `list_ready`, which fetches `origin main` before it adds missing rows.

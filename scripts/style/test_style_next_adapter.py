@@ -2,27 +2,38 @@
 
 from __future__ import annotations
 
+import hashlib
+import io
 import json
 import os
+import runpy
 import shutil
 import sqlite3
 import stat
 import subprocess
+import sys
 import tempfile
+import time
 import unittest
-from contextlib import closing
+from collections.abc import Callable, Iterable
+from contextlib import closing, redirect_stdout
+from dataclasses import replace
 from pathlib import Path
 from typing import cast
 from unittest import mock
 
 from scripts.lib import berth_board
-from scripts.style import style_config, style_ledger, style_next_adapter, style_plan, style_reader
-from scripts.style.ledger_test_support import LedgerTestCase, ticket_owner_id
+from scripts.production.issues import Issue
+from scripts.production import record_store, staff
+from scripts.style import rules, unit_files
+from scripts.style import style_config, style_ledger, style_next_adapter, style_plan, style_proposals, style_reader, style_stage_times
+from scripts.style.ledger_test_support import LedgerTestCase, PARENT_FILE, ticket_owner_id
 from scripts.style.style_plan_test_support import StylePlanFixture
-from scripts.style.style_next_adapter import Observation, StaleSelection
+from scripts.style.style_next_adapter import NoLedgerRevision, Observation, PresentLedgerRevision, StaleSelection
+from scripts.style.style_selection_compare_support import SelectionEffects, differences, effect_files, ledger_rows
 from scripts.style.unit_plans import AllCrates, PilotCrates
 
-OBSERVED = Observation("a" * 40, "b" * 40, "c" * 40, {"global:rust/rule.md": "d" * 40}, "absent")
+OBSERVED = Observation("a" * 40, "b" * 40, "c" * 40, {"global:rust/rule.md": "d" * 40}, NoLedgerRevision())
 
 
 def state(board: berth_board.Board | berth_board.BoardUnavailable) -> style_next_adapter.SelectionState:
@@ -37,26 +48,50 @@ def state(board: berth_board.Board | berth_board.BoardUnavailable) -> style_next
 
 class ObservationTests(unittest.TestCase):
     def test_an_equal_observation_passes(self) -> None:
-        style_next_adapter.check_current(OBSERVED, OBSERVED)
+        for revision in ("absent", 3, {"revision": 3}):
+            with self.subTest(revision=revision):
+                observed = style_next_adapter.observation({
+                    "main_tip": OBSERVED.main_tip, "synced_tip": OBSERVED.synced_tip,
+                    "unit_tip": OBSERVED.unit_tip, "rule_pins": dict(OBSERVED.rule_pins),
+                    "ledger_revision": revision,
+                })
+                expected = OBSERVED if revision == "absent" else replace(OBSERVED, ledger_revision=PresentLedgerRevision(3))
+                style_next_adapter.check_current(observed, expected)
+
+    def test_boolean_revisions_are_refused(self) -> None:
+        for revision in (True, {"revision": True}):
+            with self.subTest(revision=revision), self.assertRaisesRegex(
+                style_ledger.LedgerError, "expected an unsigned 64-bit integer"
+            ):
+                _ = style_next_adapter.observation({
+                    "main_tip": None, "synced_tip": None, "unit_tip": None, "rule_pins": {},
+                    "ledger_revision": revision,
+                })
 
     def test_each_moved_field_refuses_and_names_the_field(self) -> None:
-        moved = {
-            "main tip": Observation("e" * 40, OBSERVED.synced_tip, OBSERVED.unit_tip, OBSERVED.rule_pins, "absent"),
-            "synced tip": Observation(OBSERVED.main_tip, None, OBSERVED.unit_tip, OBSERVED.rule_pins, "absent"),
-            "unit tip": Observation(OBSERVED.main_tip, OBSERVED.synced_tip, "e" * 40, OBSERVED.rule_pins, "absent"),
-            "rule pins": Observation(OBSERVED.main_tip, OBSERVED.synced_tip, OBSERVED.unit_tip, {}, "absent"),
-            "ledger revision": Observation(OBSERVED.main_tip, OBSERVED.synced_tip, OBSERVED.unit_tip,
-                                           OBSERVED.rule_pins, 3),
-        }
-        for name, live in moved.items():
+        observed_revision = style_next_adapter.observation({
+            "main_tip": OBSERVED.main_tip, "synced_tip": OBSERVED.synced_tip,
+            "unit_tip": OBSERVED.unit_tip, "rule_pins": dict(OBSERVED.rule_pins), "ledger_revision": {"revision": 3},
+        })
+        moved = (
+            ("main tip", OBSERVED, replace(OBSERVED, main_tip="e" * 40)),
+            ("synced tip", OBSERVED, replace(OBSERVED, synced_tip=None)),
+            ("unit tip", OBSERVED, replace(OBSERVED, unit_tip="e" * 40)),
+            ("rule pins", OBSERVED, replace(OBSERVED, rule_pins={})),
+            ("ledger revision", OBSERVED, replace(OBSERVED, ledger_revision=PresentLedgerRevision(3))),
+            ("ledger revision", observed_revision, replace(OBSERVED, ledger_revision=PresentLedgerRevision(4))),
+        )
+        for name, observed, live in moved:
             with self.subTest(name), self.assertRaisesRegex(StaleSelection, f"the {name} changed"):
-                style_next_adapter.check_current(OBSERVED, live)
+                style_next_adapter.check_current(observed, live)
 
     def test_the_reply_observation_reads_unavailable_tips_as_none(self) -> None:
-        value = {"main_tip": "a" * 40, "synced_tip": None, "unit_tip": None, "rule_pins": {"r": "b"},
-                 "ledger_revision": "absent"}
-        self.assertEqual(style_next_adapter.observation(value),
-                         Observation("a" * 40, None, None, {"r": "b"}, "absent"))
+        for value, revision in (("absent", NoLedgerRevision()), ({"revision": 3}, PresentLedgerRevision(3))):
+            with self.subTest(revision=value):
+                reply = {"main_tip": "a" * 40, "synced_tip": None, "unit_tip": None, "rule_pins": {"r": "b"},
+                         "ledger_revision": value}
+                self.assertEqual(style_next_adapter.observation(reply),
+                                 Observation("a" * 40, None, None, {"r": "b"}, revision))
 
 
 class StateTests(unittest.TestCase):
@@ -86,8 +121,38 @@ class CargoStyleRunTests(unittest.TestCase):
                                                   state(berth_board.BoardUnavailable("down")), binary)
 
     def test_one_reply_line_is_the_reply(self) -> None:
-        reply = self.run_binary(self.binary(json.dumps({"schema": 1, "status": "resume", "ticket": "7"}) + "\n", 0))
-        self.assertEqual(reply["ticket"], "7")
+        binary = self.binary(json.dumps({"schema": 1, "status": "resume", "ticket": "7"}) + "\n", 0)
+        directory = binary.parent / "timings"
+        variable = style_stage_times.STAGE_DIRECTORY
+        for enabled in (False, True):
+            with self.subTest(enabled=enabled), mock.patch.dict(os.environ):
+                _ = os.environ.pop(variable, None)
+                if enabled:
+                    os.environ[variable] = str(directory)
+                    with style_next_adapter.record_next_phase(time.monotonic()):
+                        reply = self.run_binary(binary)
+                else:
+                    with mock.patch.object(style_stage_times.AdapterStageTimes, "call", side_effect=AssertionError()):
+                        reply = self.run_binary(binary)
+                self.assertEqual(reply["ticket"], "7")
+                paths = tuple(directory.glob("adapter-*.json"))
+                if not enabled:
+                    self.assertEqual(paths, ())
+                    continue
+                report, = style_stage_times.read_reports(paths, style_stage_times.ADAPTER_STAGES)
+                stages = {row["name"]: row["seconds"] for row in report["stages"]}
+                self.assertEqual(tuple(stages), ("start", "withdrawal", "proposals", "board", "dirty_paths",
+                                                "cargo_style", "publication", "other"))
+                self.assertGreater(stages["cargo_style"], 0.0)
+                self.assertAlmostEqual(sum(stages.values()), report["total_seconds"], places=8)
+        with self.subTest(route="CLI without timings"), mock.patch.dict(os.environ):
+            _ = os.environ.pop(variable, None)
+            with (mock.patch.object(sys, "argv", [style_plan.__file__, "next-phase", "--help"]),
+                  mock.patch.object(style_next_adapter, "record_next_phase",
+                                    side_effect=AssertionError("the untimed CLI entered the timing context")),
+                  redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as exit_status):
+                _ = cast(object, runpy.run_path(style_plan.__file__, run_name="__main__"))
+            self.assertEqual(exit_status.exception.code, 0)
 
     def test_the_unavailable_board_exit_still_reads_the_reply(self) -> None:
         reply = self.run_binary(self.binary(json.dumps({"schema": 1, "status": "unavailable"}) + "\n", 4))
@@ -159,6 +224,30 @@ class NoteTests(unittest.TestCase):
         self.assertEqual(note_line({"kind": "made_before_decisions", "ticket": "9"}),
                          "waiting " + style_plan.made_before_decisions("9"))
 
+    def test_outside_candidate_counts_render_the_same_bytes_as_the_items(self) -> None:
+        declaration = {"keyword": "struct", "name": "Peer", "owner": {"kind": "module_item"}}
+        note = {"kind": "follow", "finding_id": "a" * 16, "rule": "global:rust/sample.md",
+                "path": "src/lib.rs", "line": 6,
+                "outcome": {"declaration": {"status": "outside_rename_unresolved", "declaration": declaration}}}
+        proof = {"status": "not_proven", "reasons": ["mapped site not proved"],
+                 "mapped": {"kind": "mapped_no_declaration", "path": "src/lib.rs", "line": 12}}
+        items = [{"path": f"src/peer_{index}.rs", "declaration": declaration, "line": 1,
+                  "unchanged": 2, "old_nonblank_count": 2, "checks": checks}
+                 for index, checks in enumerate(([], ["owner differs", "body check failed", "body check failed"],
+                                                 ["body check failed"]))]
+        counts = {"total": 3, "passed": 1, "check_counts": {"owner differs": 1, "declaration not gained": 0,
+                                                           "body check failed": 2}, "no_checks": 1}
+        expected = (b"left aaaaaaaaaaaaaaaa global:rust/sample.md src/lib.rs:6: "
+                    b"outside rename not proved: mapped site not proved; "
+                    b"candidates: 3 (passed: 1, body check failed: 2, owner differs: 1); "
+                    b"mapped site src/lib.rs:12 declares no declaration")
+        note_line = style_plan._note_line  # pyright: ignore[reportPrivateUsage]
+        for fields in ({"items": items}, counts):
+            with self.subTest(fields=tuple(fields)):
+                evidence = {**proof, "candidates": {"kind": "examined_candidates", **fields}}
+                refusal = {"status": "refused", "proof": evidence, "summary": "unused summary"}
+                self.assertEqual(note_line({**note, "outside_refusal": refusal}).encode(), expected)
+
 
 class EffectTests(LedgerTestCase):
     def test_ticket_add_assign_and_sync_wait_use_the_python_writers(self) -> None:
@@ -190,6 +279,32 @@ class EffectTests(LedgerTestCase):
         self.assertNotIn(unit, {wait.unit for wait in ledger.sync_waits()})
         self.assertFalse(pending.exists())
 
+    def test_the_drop_effect_requires_a_queued_ticket(self) -> None:
+        rule = self.rule("adapter-drop")
+        ledger = self.ledger()
+        ledger.set_tip(self.initial_tip)
+        ticket = ledger.next_ticket_id()
+        ledger.ticket_add(ticket, ticket_owner_id("names"), "read", "names", "crates/alpha", [self.sources[0]], [rule])
+        context = style_next_adapter.EffectContext(ledger, self.repo)
+        effect = {"kind": "ticket_drop", "ticket": ticket, "reason": "files busy"}
+        ledger.ticket_assign(ticket, "main")
+        ledger.record(rule, self.sources[0], self.initial_tip, self.blob(rule), "clean", ticket=ticket, worker="test",
+                      input_scope=style_ledger.DeclaredInputScope.RULE)
+        with self.assertRaisesRegex(style_ledger.LedgerError, "expected a queued ticket, found assigned"):
+            style_next_adapter.apply_effects(context, [effect])
+        self.assertEqual(ledger.ticket_get(ticket)["state"], "assigned")
+        ledger.ticket_checkpoint(ticket, self.initial_tip)
+        with self.assertRaisesRegex(style_ledger.LedgerError, "expected a queued ticket, found checkpointed"):
+            style_next_adapter.apply_effects(context, [effect])
+        self.assertEqual(ledger.ticket_get(ticket)["state"], "checkpointed")
+        queued = ledger.next_ticket_id()
+        ledger.ticket_add(queued, ticket_owner_id("names"), "read", "names", "crates/alpha", [self.sources[1]], [rule])
+        effect["ticket"] = queued
+        style_next_adapter.apply_effects(context, [effect])
+        self.assertEqual(ledger.ticket_get(queued)["state"], "dropped")
+        with self.assertRaisesRegex(style_ledger.LedgerError, "expected a queued ticket, found dropped"):
+            style_next_adapter.apply_effects(context, [effect])
+
     def test_a_moved_ticket_counter_refuses(self) -> None:
         ledger = self.ledger()
         context = style_next_adapter.EffectContext(ledger, self.repo)
@@ -211,12 +326,159 @@ class EffectTests(LedgerTestCase):
         with self.assertRaisesRegex(style_ledger.LedgerError, "unknown effect 'later'"):
             style_next_adapter.apply_effect(context, {"kind": "later"})
 
+    def test_refreshes_share_writer_inputs_until_the_folder_or_effect_changes(self) -> None:
+        ledger = self.ledger()
+        context = style_next_adapter.EffectContext(ledger, self.repo)
+        first = self.root / "first"
+        second = self.root / "second"
+        first.mkdir()
+        second.mkdir()
+
+        def refresh(folder: Path, name: str) -> dict[str, object]:
+            issue = folder / (name + ".md")
+            _ = issue.write_text("---\nstatus: open\n---\n")
+            return {"kind": "refresh", "issue": str(issue), "parent": name}
+
+        effects = [refresh(first, "a"), refresh(first, "b"), refresh(second, "c"),
+                   {"kind": "wait_for_sync", "unit": ticket_owner_id("names")}, refresh(second, "d")]
+        with (mock.patch.object(style_proposals, "decision_writer", wraps=style_proposals.decision_writer) as writer,
+              mock.patch.object(style_proposals.DecisionWriter, "refresh", autospec=True) as write,
+              ledger.selection_write()):
+            style_next_adapter.apply_effects(context, effects)
+        self.assertEqual([cast(tuple[style_ledger.Ledger, Path, str], call.args)[1] for call in writer.call_args_list],
+                         [first, second, second])
+        calls = [cast(tuple[style_proposals.DecisionWriter, Issue], call.args) for call in write.call_args_list]
+        self.assertEqual([(item.parent, issue.path.stem) for item, issue in calls], [(name, name) for name in "abcd"])
+
+
+class FollowEffectTests(LedgerTestCase):
+    def mixed_follow(self) -> tuple[style_ledger.Ledger, dict[str, object], tuple[str, ...]]:
+        moved_from = "crates/alpha/src/b.rs"
+        moved_to = self.sources[1]
+        removed_from = "crates/alpha/src/c.rs"
+        renamed_at = "crates/alpha/src/rename.rs"
+        kept_at = self.sources[0]
+        moved = "pub struct Moving;\n"
+        removed = "pub enum Removed { One, Two }\n"
+        renamed = "pub fn old_name() {}\n"
+        self.write(moved_from, moved)
+        self.write(removed_from, removed)
+        self.write("crates/alpha/src/removal_twin.rs", removed)
+        self.write(renamed_at, renamed)
+        ledger, rule, site = self.site_fixture()
+        read = ledger.synced_commit()
+        blob = self.blob(rule)
+
+        def hold(path: str, source: str, kind: style_ledger.FindingKind, before: str, after: str) -> str:
+            ticket = ledger.next_ticket_id()
+            ledger.ticket_add(ticket, ticket_owner_id("judge"), "read", "names", "crates/alpha", [path], [rule])
+            ledger.ticket_assign(ticket, "main")
+            _ = ledger.ticket_base(ticket)
+            finding = ledger.hold(rule, path, 1, source.strip(), kind, before, after, blob, ticket)
+            ledger.ticket_drop(ticket)
+            return finding.finding_id
+
+        move_id = hold(moved_from, moved, "restructure", "move the declaration", "use another file")
+        remove_id = hold(removed_from, removed, "restructure", "change the cases", "use a type")
+        rename_id = hold(renamed_at, renamed, "rename", "old_name", "new_name")
+        keep_id = hold(kept_at, "pub fn value() -> u32 { 1 }", "rename", "value", "new_value")
+        issue = self.root / "decision.md"
+        ledger.file_held(rename_id, issue)
+        _ = issue.write_text("---\nstatus: open\ntags: [proposal, style]\nunit: names\n"
+                             + f"style_rule: {rule}\nstyle_crate: crates/alpha\nstyle_rule_blob: {self.blob(rule)}\n---\n"
+                             + "<!-- style-decision:start -->\nParent: style\n<!-- style-decision:end -->\n")
+        site_before = (self.repo / PARENT_FILE).read_text()
+        tip = self.commit_tip(ledger, {moved_from: None, moved_to: moved, removed_from: None,
+                                       renamed_at: renamed.replace("old_name", "new_name"),
+                                       PARENT_FILE: "// Lead comment.\n" + site_before})
+
+        def declaration(keyword: str, name: str) -> dict[str, object]:
+            return {"keyword": keyword, "name": name, "owner": {"kind": "module_item"}}
+
+        def anchor(path: str, line: int) -> dict[str, object]:
+            return {"commit": read, "path": path, "line": line}
+
+        claims: list[dict[str, object]] = [
+            {"finding_id": move_id, "anchor": {"status": "anchored", **anchor(moved_from, 1)},
+             "declaration": {"status": "declaration_moved", "declaration": declaration("struct", "Moving"),
+                             "path": moved_to, "line": 1}},
+            {"finding_id": keep_id, "declaration": {"status": "declaration_in_place"}},
+            {"finding_id": rename_id, "anchor": {"status": "anchored", **anchor(renamed_at, 1)},
+             "approvals": [{"path": str(issue), "answer": "approved"}],
+             "declaration": {"status": "declaration_renamed", "declaration": declaration("fn", "old_name"),
+                             "renamed": declaration("fn", "new_name"), "path": renamed_at, "line": 1}},
+            {"finding_id": remove_id, "anchor": {"status": "anchored", **anchor(removed_from, 1)},
+             "declaration": {"status": "declaration_removed", "declaration": declaration("enum", "Removed")}},
+            {"finding_id": site.finding_id, "anchor": {"status": "anchored", **anchor(PARENT_FILE, 2)},
+             "declaration": {"status": "finding_site"},
+             "site_evidence": {"status": "unchanged", "site": {"path": PARENT_FILE, "line": 3},
+                               "anchor": anchor(PARENT_FILE, 2)}},
+        ]
+        effect: dict[str, object] = {"kind": "follow_declarations", "tip": tip, "outcomes": claims,
+                                     "finding_ids": [row["finding_id"] for row in claims]}
+        return ledger, effect, (move_id, rename_id, remove_id, site.finding_id)
+
+    def test_a_mixed_reply_rechecks_only_mutations_and_matches_the_python_writer(self) -> None:
+        ledger, effect, mutations = self.mixed_follow()
+        baseline = self.root / "python.sqlite"
+        style_ledger.backup_ledger(ledger.database, baseline)
+        identities = tuple(map(style_reader.json_text, style_reader.json_list(effect["finding_ids"])))
+        tip = style_reader.json_text(effect["tip"])
+        with mock.patch.object(style_ledger, "_now", return_value="2026-12-05T15:00:00+00:00"):
+            with style_ledger.Ledger(self.repo, baseline) as python:
+                reading = python.follow_declarations(identities, tip, style_proposals.approved_decision)
+            self.assertEqual(tuple(type(item) for item in reading.outcomes),
+                             (style_ledger.DeclarationMoved, style_ledger.DeclarationInPlace, style_ledger.DeclarationRenamed,
+                              style_ledger.DeclarationRemoved, style_ledger.FindingSite))
+            context = style_next_adapter.EffectContext(ledger, self.repo)
+            follow = ledger.follow_declarations
+            with mock.patch.object(ledger, "follow_declarations", wraps=follow) as writer, ledger.selection_write():
+                style_next_adapter.apply_effects(context, [effect])
+            writer.assert_called_once()
+            args = cast(tuple[dict[str, object], str, object], writer.call_args.args)
+            self.assertEqual(tuple(args[0]), mutations)
+        self.assertEqual(self.held_rows(ledger.database), self.held_rows(baseline))
+
+    def test_follow_refuses_a_stale_finding_without_writing(self) -> None:
+        ledger, effect, (move_id, _, _, _) = self.mixed_follow()
+        context = style_next_adapter.EffectContext(ledger, self.repo)
+        with closing(sqlite3.connect(ledger.database)) as connection, connection:
+            _ = connection.execute("UPDATE held_findings SET anchor_commit=? WHERE finding_id=?",
+                                   (self.initial_tip, move_id))
+        before = self.held_rows(ledger.database)
+        with self.assertRaisesRegex(StaleSelection, f"follow proof for {move_id} changed"), ledger.selection_write():
+            style_next_adapter.apply_effects(context, [effect])
+        self.assertEqual(self.held_rows(ledger.database), before)
+
+    def test_follow_reads_only_the_requested_finding_facts_on_a_cold_ledger(self) -> None:
+        ledger, effect, (_, rename_id, _, _) = self.mixed_follow()
+        finding, = ledger.named_held((rename_id,))
+        anchor = ledger.finding_anchor(finding)
+        assert isinstance(anchor, style_ledger.FindingAnchor)
+        tip = style_reader.json_text(effect["tip"])
+        expected = {self.git("rev-parse", f"{commit}:{finding.path}") for commit in (anchor.commit, tip)}
+        with (mock.patch.object(style_config, "refill_reader", return_value=style_config.ReaderSource.RUST),
+              mock.patch.object(style_reader, "read_blob_facts", wraps=style_reader.read_blob_facts) as facts,
+              style_ledger.Ledger(self.repo, ledger.database) as cold):
+            reading = cold.follow_declarations((rename_id,), tip, style_proposals.approved_decision)
+        self.assertIsInstance(reading.outcomes[0], style_ledger.DeclarationRenamed)
+        requested = {blob for call in facts.call_args_list for blob in cast(tuple[Path, tuple[str, ...]], call.args)[1]}
+        self.assertEqual(requested, expected)
+
+    def test_follow_validates_candidate_ids_and_keeps_the_legacy_read(self) -> None:
+        ledger, effect, mutations = self.mixed_follow()
+        context = style_next_adapter.EffectContext(ledger, self.repo)
+        with self.assertRaisesRegex(StaleSelection, "candidate IDs"), ledger.selection_write():
+            style_next_adapter.apply_effects(context, [{**effect, "finding_ids": list(mutations)}])
+        legacy = {key: value for key, value in effect.items() if key != "outcomes"}
+        follow = ledger.follow_declarations
+        with mock.patch.object(ledger, "follow_declarations", wraps=follow) as writer, ledger.selection_write():
+            style_next_adapter.apply_effects(context, [legacy])
+        writer.assert_called_once_with(tuple(style_reader.json_list(effect["finding_ids"])), effect["tip"],
+                                       style_proposals.approved_decision)
+
 
 INSTALLED_CARGO_STYLE = shutil.which("cargo-style")
-LedgerRows = dict[str, list[tuple[object, ...]]]
-SelectionResult = tuple[str, str, LedgerRows]
-PYTHON_REFILL_MEMO = frozenset({"refill_cells", "refill_objects", "refill_results", "refill_tables"})
-"""The tables where the Python refill keeps its memo; the Rust reader keeps its own and writes none of them."""
 
 
 def _selects_next(binary: str) -> bool:
@@ -232,28 +494,584 @@ def _installed_protocol(binary: str) -> int:
     return int(line.split()[-1])
 
 
-def ledger_rows(database: Path) -> LedgerRows:
-    """Every ledger table, without the columns that hold the time of the write."""
-    with closing(sqlite3.connect(database)) as connection:
-        tables = cast(list[tuple[str]], connection.execute(
-            "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name").fetchall())
-        rows: LedgerRows = {}
-        for (table,) in tables:
-            columns = [name for _, name, *_ in cast(list[tuple[object, str]], connection.execute(
-                f"PRAGMA table_info(\"{table}\")").fetchall()) if not name.endswith("_at") and name != "since"]
-            rows[table] = sorted(cast(list[tuple[object, ...]], connection.execute(
-                f"SELECT {','.join(f'\"{name}\"' for name in columns)} FROM \"{table}\"").fetchall()), key=repr)
-    return rows
+def without_approval(source: str) -> str:
+    return "".join(line for line in source.splitlines(keepends=True) if not line.startswith("unit: "))
+
+
+def decision_reads(store: Path | None, production: Path | None, *paths: Path,
+                   source: style_next_adapter.DecisionSource = "scan") -> list[dict[str, str | None]]:
+    return [{"path": str(path), "store": None if store is None else str(store),
+             "production": None if production is None else str(production),
+             "source": source, "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+            for path in sorted(paths)]
+
+
+class DecisionReadTests(unittest.TestCase):
+    def test_paths_normalize_without_resolving_symlinks(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            target = root / "decision.md"
+            _ = target.write_bytes(b"---\r\nstatus: open\r\n---\r\n")
+            link = root / "link.md"
+            link.symlink_to(target)
+            subfolder = root / "subfolder"
+            subfolder.mkdir()
+            production = root / "production.md"
+            inputs = [style_next_adapter.DecisionInput(subfolder / ".." / link.name, root, production, "scan")]
+            self.assertTrue(style_next_adapter.decisions_match(decision_reads(root, production, link), inputs))
+            self.assertFalse(style_next_adapter.decisions_match(decision_reads(root, production, target), inputs))
+
+
+class RefusedAssignmentTests(StylePlanFixture):
+    def test_refused_rust_assignment_skips_the_ticket_and_selects_other_work(self) -> None:
+        rule = self.rule("read")
+        probe, gauge = "crates/alpha/src/probe.rs", "crates/alpha/src/gauge.rs"
+        issue = self.file_rename_decision(rule, ((probe, "Rename probe.rs to frame_log.rs and rename its tests too."),))
+        with self.ledger() as ledger:
+            unit = ticket_owner_id("names")
+            finding, = ledger.proposal_findings(issue)
+            ledger.ticket_add("1", unit, "proposal", "names", "crates/alpha", [probe], [rule],
+                              proposal=str(issue), finding_ids=(finding.finding_id,))
+            ledger.ticket_add("2", unit, "read", "names", "crates/alpha", [gauge], [rule])
+            reply: dict[str, object] = {
+                "observed": {"main_tip": OBSERVED.main_tip, "synced_tip": OBSERVED.synced_tip,
+                             "unit_tip": OBSERVED.unit_tip, "rule_pins": OBSERVED.rule_pins,
+                             "ledger_revision": "absent"},
+                "status": "selected", "ticket": {"id": "1"},
+                "effects": [{"kind": "ticket_assign", "ticket": "1", "branch": "demo-style-names"},
+                            {"kind": "start", "issue": str(issue)}],
+            }
+            with (mock.patch.object(style_config, "refill_selection", return_value=style_config.ReaderSource.RUST),
+                  mock.patch.object(style_next_adapter, "run_cargo_style", return_value=reply) as select,
+                  mock.patch.object(style_next_adapter, "live_observation", return_value=OBSERVED),
+                  mock.patch.object(style_proposals, "proposal_command") as proposal_command):
+                code, output, errors = self.run_next()
+            select.assert_called_once()
+            proposal_command.assert_not_called()
+            self.assertEqual(code, 0, errors)
+            self.assertIn(f"skipped 1: {finding.finding_id}: cannot parse all file renames in {probe}\n", output)
+            self.assertEqual(ledger.ticket_get("1")["state"], "dropped")
+            self.assertEqual(ledger.ticket_get("2")["state"], "assigned")
+            self.assertEqual([match.group("id") for match in style_plan.PHASE.finditer(self.plan.read_text())], ["2"])
 
 
 class InstalledBinaryTests(StylePlanFixture):
     """The Rust selection through the installed `cargo style next` writes what the Python selection writes."""
 
-    def selection(self, source: style_config.ReaderSource) -> SelectionResult:
+    def ledger_revision_row(self, database: Path) -> tuple[int, int]:
+        with closing(sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True)) as connection:
+            row, = cast(list[tuple[int, int]], connection.execute("SELECT id,revision FROM ledger_revision").fetchall())
+        return row
+
+    def selection(self, source: style_config.ReaderSource) -> SelectionEffects:
         with mock.patch.object(style_config, "refill_selection", return_value=source):
             code, output, errors = self.run_next()
         self.assertEqual(code, 0, errors)
-        return output, self.plan.read_text(), ledger_rows(style_ledger.ledger_location(self.repo).database)
+        paths = (style_ledger.publication_path(self.unit, "pending-sync"), self.root / "proposals", self.root / "issues",
+                 self.root / "archive", self.plan.parent.parent / "rules")
+        return SelectionEffects(code, output, self.plan.read_text(),
+                                ledger_rows(style_ledger.ledger_location(self.repo).database),
+                                effect_files((path, path) for path in paths))
+
+    def compare_changed_approvals(self, paths: tuple[Path, ...], change: Callable[[], None], effects: list[dict[str, object]],
+                                  notes: list[dict[str, object]], *, file_finding: Callable[[], None] = lambda: None
+                                  ) -> SelectionEffects:
+        saved = self.root.parent / "before-approval-change"
+        _ = shutil.copytree(self.root, saved, symlinks=True)
+        self.addCleanup(shutil.rmtree, saved)
+        with mock.patch.object(style_proposals, "proposal_command") as python_command:
+            file_finding()
+            change()
+            python = self.selection(style_config.ReaderSource.PYTHON)
+        shutil.rmtree(self.root)
+        _ = shutil.copytree(saved, self.root, symlinks=True)
+        style_reader.reset_reader_cache()
+        self.addCleanup(style_reader.reset_reader_cache)
+
+        def select(command: str, repo: Path, database: Path, unit: str,
+                   state: style_next_adapter.SelectionState) -> dict[str, object]:
+            self.assertEqual(command, "next")
+            file_finding()
+            with style_ledger.Ledger(repo, database) as ledger:
+                observed = style_next_adapter.live_observation(repo, ledger, state.branch_point, state.unit.branch)
+            reads = decision_reads(style_config.proposals_folder(self.doc), self.doc, *paths)
+            change()
+            self.assertEqual(unit, state.unit.staff_id)
+            revision = observed.ledger_revision
+            assert isinstance(revision, PresentLedgerRevision)
+            return {"status": "resume", "ticket": "1", "effects": effects, "notes": notes, "decisions_read": reads,
+                    "observed": {"main_tip": observed.main_tip, "synced_tip": observed.synced_tip,
+                                 "unit_tip": observed.unit_tip, "rule_pins": dict(observed.rule_pins),
+                                 "ledger_revision": {"revision": revision.value}}}
+
+        with (mock.patch.object(style_next_adapter, "run_cargo_style", side_effect=select) as selector,
+              mock.patch.object(style_next_adapter, "apply_effects", wraps=style_next_adapter.apply_effects) as publish,
+              mock.patch.object(style_proposals, "proposal_command") as rust_command):
+            rust = self.selection(style_config.ReaderSource.RUST)
+        selector.assert_called_once()
+        publish.assert_not_called()
+        self.assertEqual(python_command.call_args_list, rust_command.call_args_list)
+        changes = tuple(differences(python, rust))
+        self.assertFalse(changes, "".join(changes))
+        return rust
+
+    def tracked_finding(self, rule: str, path: str, kind: style_ledger.FindingKind, old: str, new: str) -> str:
+        with self.ledger() as ledger:
+            blob = next(item.blob for item in rules.load_rules(self.repo) if item.rule_id == rule)
+            text = (self.repo / path).read_text().splitlines()[0]
+            ticket = ledger.next_ticket_id()
+            ledger.ticket_add(ticket, ticket_owner_id("names"), "read", "names", "crates/alpha", [path], [rule])
+            ledger.ticket_assign(ticket, "demo-style-names")
+            _ = ledger.ticket_base(ticket)
+            finding = ledger.hold(rule, path, 1, text, kind, old, new, blob, ticket)
+            ledger.ticket_drop(ticket)
+            self.assertIsInstance(ledger.finding_anchor(finding), style_ledger.FindingAnchor)
+            return finding.finding_id
+
+    def test_a_finding_filed_during_selection_gains_approval(self) -> None:
+        rule = self.rule("read")
+        path = self.sources[0]
+        self.write(path, "pub fn old() {}\n")
+        self.commit_to_every_checkout()
+        issue = self.approved_decision(rule, (), "rename")
+        approved = issue.read_text()
+        _ = issue.write_text(without_approval(approved))
+        identity = self.tracked_finding(rule, path, "rename", "old", "fresh")
+        self.write(path, "pub fn fresh() {}\n")
+        self.commit_to_every_checkout()
+
+        def file_finding() -> None:
+            with self.ledger() as ledger:
+                ledger.file_held(identity, issue)
+                before = ledger.declaration_reading((identity,), style_proposals.approved_decision)
+                self.assertIsInstance(before.outcomes[0], style_ledger.RenameAwaitingApproval)
+
+        def change() -> None:
+            _ = issue.write_text(approved)
+
+        _ = self.compare_changed_approvals((issue,), change, [], [], file_finding=file_finding)
+        with self.ledger() as ledger:
+            renamed, = ledger.named_held((identity,))
+        self.assertIsInstance(renamed.state, style_ledger.Built)
+
+    def test_an_approval_change_discards_the_close_for_a_skipped_withdrawal(self) -> None:
+        rule = self.rule("read")
+        path = self.sources[0]
+        renamed_path = self.sources[1]
+        self.write(path, "pub enum Removed { One, Two }\n")
+        self.write("crates/alpha/src/removal_twin.rs", "pub enum Removed { One, Two }\n")
+        self.write(renamed_path, "pub fn old() {}\n")
+        self.commit_to_every_checkout()
+        issue = self.approved_decision(rule, (), "restructure")
+        source = issue.read_text()
+        body = "<!-- style-decision:start -->\nParent: style\n<!-- style-decision:end -->\n"
+        _ = issue.write_text(source + body)
+        another = self.approved_decision(rule, (), "rename", name="another-decision")
+        identity = self.tracked_finding(rule, path, "restructure", "change the cases", "use a type")
+        rename_id = self.tracked_finding(rule, renamed_path, "rename", "old", "fresh")
+        identities = (identity, rename_id)
+        with self.ledger() as ledger:
+            ledger.file_held(identity, issue)
+            ledger.file_held(rename_id, another)
+        (self.repo / path).unlink()
+        self.write(renamed_path, "pub fn fresh() {}\n")
+        self.commit_to_every_checkout()
+        with self.ledger() as ledger:
+            before = ledger.declaration_reading(identities, style_proposals.approved_decision)
+            removed, renamed = before.outcomes
+            self.assertIsInstance(removed, style_ledger.DeclarationRemoved)
+            self.assertIsInstance(renamed, style_ledger.DeclarationRenamed)
+            anchors = tuple(ledger.finding_anchor(outcome.finding) for outcome in before.outcomes)
+
+        def anchor_value(anchor: style_ledger.FindingAnchor | style_ledger.NeedsJudgment) -> dict[str, object]:
+            assert isinstance(anchor, style_ledger.FindingAnchor)
+            return {"status": "anchored", "commit": anchor.commit, "path": anchor.path, "line": anchor.line}
+
+        def change() -> None:
+            _ = another.write_text(without_approval(another.read_text()))
+            _ = issue.write_text(source)
+
+        owner = {"kind": "module_item"}
+        old = {"keyword": "fn", "name": "old", "owner": owner}
+        effects: list[dict[str, object]] = [
+            {"kind": "follow_declarations", "tip": self.tip, "finding_ids": list(identities), "outcomes": [
+                {"finding_id": identity, "anchor": anchor_value(anchors[0]), "declaration": {
+                    "status": "declaration_removed", "declaration": {"keyword": "enum", "name": "Removed", "owner": owner},
+                }},
+                {"finding_id": rename_id, "anchor": anchor_value(anchors[1]),
+                 "approvals": [{"path": str(another), "answer": "approved"}], "declaration": {
+                     "status": "declaration_renamed", "declaration": old, "renamed": {**old, "name": "fresh"},
+                     "path": renamed_path, "line": 1,
+                 }},
+            ]},
+            {"kind": "close", "issue": str(issue), "reason": "removed"},
+        ]
+        result = self.compare_changed_approvals((issue, another), change, effects,
+                                               [{"kind": "decision_close", "issue": str(issue), "reason": "removed"}])
+        self.assertIn(f"skipped {issue}: ", result.output)
+        self.assertEqual(issue.read_text(), source)
+        with self.ledger() as ledger:
+            kept = {finding.finding_id: finding for finding in ledger.named_held(identities)}
+        self.assertEqual(kept[identity].path, path)
+        self.assertIsInstance(kept[identity].state, style_ledger.Filed)
+        self.assertIsInstance(kept[rename_id].state, style_ledger.Filed)
+
+    def test_a_changed_close_reason_for_an_issue_with_only_withdrawn_findings_restarts_refill(self) -> None:
+        rule = self.rule("read")
+        removed_path, renamed_path = self.sources[:2]
+        self.write(removed_path, "pub enum Removed { One, Two }\n")
+        self.write("crates/alpha/src/removal_twin.rs", "pub enum Removed { One, Two }\n")
+        self.write(renamed_path, "pub fn old() {}\n")
+        self.commit_to_every_checkout()
+        source = self.approved_decision(rule, (), "restructure")
+        issue = self.root / "legacy-decisions" / source.name
+        issue.parent.mkdir()
+        _ = source.rename(issue)
+        approved = self.approved_decision(rule, (), "rename", name="rename-decision")
+        removed_id = self.tracked_finding(rule, removed_path, "restructure", "change the cases", "use a type")
+        rename_id = self.tracked_finding(rule, renamed_path, "rename", "old", "fresh")
+        with self.ledger() as ledger:
+            ledger.file_held(removed_id, issue)
+            ledger.file_held(rename_id, approved)
+        (self.repo / removed_path).unlink()
+        self.write(renamed_path, "pub fn fresh() {}\n")
+        self.commit_to_every_checkout()
+        with self.ledger() as ledger:
+            _ = ledger.follow_declarations((removed_id,), self.tip, style_proposals.approved_decision)
+            withdrawn, = ledger.proposal_findings(issue)
+            self.assertIsInstance(withdrawn.state, style_ledger.Withdrawn)
+            close, = style_proposals.plan_withdrawal(ledger, {}).closes
+            self.assertEqual(close.issue, issue)
+
+        old_text = issue.read_text().replace("status: open\n", "status: open\nreason: earlier reason\n", 1)
+        _ = issue.write_text(old_text)
+        changed_text = old_text.replace("reason: earlier reason\n", "reason: revised reason\n", 1)
+
+        def change() -> None:
+            _ = issue.write_text(changed_text)
+
+        effect: dict[str, object] = {"kind": "close", "issue": str(issue), "reason": close.reason}
+        note: dict[str, object] = {"kind": "decision_close", "issue": str(issue), "reason": close.reason}
+        _ = self.compare_changed_approvals((issue, approved), change, [effect], [note])
+        self.assertEqual(issue.read_text(), changed_text)
+        with self.ledger() as ledger:
+            renamed, = ledger.named_held((rename_id,))
+        self.assertIsInstance(renamed.state, style_ledger.Built)
+
+    def test_decision_paths_must_match_before_the_adapter_applies_effects(self) -> None:
+        rule = self.rule("read")
+        issue = self.approved_decision(rule, (), "rename")
+        extra = self.root / "extra.md"
+        _ = extra.write_bytes(issue.read_bytes())
+        self.sync()
+        self.finish_judging()
+        cases: tuple[tuple[str, dict[str, object], bool], ...] = (
+            ("missing path", {"decisions_read": []}, False),
+            ("extra path", {"decisions_read": decision_reads(issue.parent, self.doc, issue, extra)}, False),
+            ("absent field", {}, False),
+            ("matching paths", {"decisions_read": decision_reads(issue.parent, self.doc, issue)}, True),
+        )
+        for name, fields, matches in cases:
+            with self.subTest(name=name):
+                self.check_decision_reply(fields, matches=matches)
+
+    def check_decision_reply(self, fields: dict[str, object], *, matches: bool = False,
+                             change: Callable[[], None] = lambda: None) -> None:
+        pending = style_ledger.publication_path(self.unit, "pending-sync")
+        attempt = style_plan._next_phase_attempt  # pyright: ignore[reportPrivateUsage]
+        refill = style_plan._next_phase  # pyright: ignore[reportPrivateUsage]
+        board = berth_board.BoardUnavailable("test board unavailable")
+
+        def select(_command: str, repo: Path, database: Path, _unit: str,
+                   state: style_next_adapter.SelectionState) -> dict[str, object]:
+            with style_ledger.Ledger(repo, database) as ledger:
+                observed = style_next_adapter.live_observation(repo, ledger, state.branch_point, state.unit.branch)
+            revision = observed.ledger_revision
+            assert isinstance(revision, PresentLedgerRevision)
+            change()
+            return {"status": "resume", "ticket": "1", **fields,
+                    "effects": [{"kind": "write_pending_sync", "target": self.tip}],
+                    "observed": {"main_tip": observed.main_tip, "synced_tip": observed.synced_tip,
+                                 "unit_tip": observed.unit_tip, "rule_pins": dict(observed.rule_pins),
+                                 "ledger_revision": {"revision": revision.value}}}
+
+        with (mock.patch.object(style_next_adapter, "run_cargo_style", side_effect=select) as reader,
+              mock.patch.object(style_config, "refill_selection", return_value=style_config.ReaderSource.RUST),
+              mock.patch.object(berth_board, "read_board", return_value=board),
+              mock.patch.object(style_plan, attempt.__name__, wraps=attempt) as attempts):
+            result = refill("names", self.plan, self.repo, style_plan.NoWorkerDispatch())
+        reader.assert_called_once()
+        if matches:
+            attempts.assert_called_once()
+            self.assertEqual(result, style_plan.Resumed("1"))
+            self.assertEqual(pending.read_text(), self.tip + "\n")
+        else:
+            self.assertEqual(attempts.call_count, 2)
+            attempts.assert_called_with("names", self.plan, self.repo, mock.ANY, python_only=True)
+            self.assertEqual(result, board)
+            self.assertFalse(pending.exists())
+
+    def test_an_archive_directory_that_becomes_a_symlink_restarts_refill(self) -> None:
+        rule = self.rule("read")
+        issue = self.approved_decision(rule, (), "rename")
+        store = issue.parent
+        folder = store / "archive" / "older"
+        folder.mkdir(parents=True)
+        archived = issue.rename(folder / issue.name)
+        identity = self.tracked_finding(rule, self.sources[0], "rename", "value", "fresh")
+        with self.ledger() as ledger:
+            ledger.file_held(identity, archived)
+        self.sync()
+        self.assertEqual([decision.path for decision in style_proposals.approved_decisions(store, "names")], [archived])
+
+        def change() -> None:
+            target = folder.rename(self.root / "old-issues")
+            folder.symlink_to(target, target_is_directory=True)
+            self.assertEqual(style_proposals.approved_decisions(store, "names"), ())
+
+        self.check_decision_reply({"decisions_read": decision_reads(store, self.doc, archived)}, change=change)
+
+    def test_reassigned_stores_with_the_same_paths_and_bytes_restart_refill(self) -> None:
+        rule = self.rule("read")
+        issue = self.approved_decision(rule, (), "rename")
+        store = issue.parent
+        former = self.root / "former-issues"
+        former.mkdir()
+        other_issue = former / "other.md"
+        _ = other_issue.write_bytes(issue.read_bytes())
+        other_doc = self.repo / "docs/product-production.md"
+        other_text = other_doc.read_text()
+        _ = other_doc.write_text(other_text + f"- **Proposals:** {former}\n")
+        self.sync()
+        self.assertEqual([decision.path for decision in style_proposals.approved_decisions(store, "names")], [issue])
+
+        def change() -> None:
+            _ = self.doc.write_text(self.doc.read_text().replace(str(store), str(former)))
+            _ = other_doc.write_text(other_text + f"- **Proposals:** {store}\n")
+            self.assertEqual([decision.path for decision in style_proposals.approved_decisions(former, "names")], [other_issue])
+
+        reads = decision_reads(store, self.doc, issue) + decision_reads(former, other_doc, other_issue)
+        self.check_decision_reply({"decisions_read": reads}, change=change)
+
+    def test_a_dangling_markdown_symlink_restarts_refill(self) -> None:
+        rule = self.rule("read")
+        issue = self.approved_decision(rule, (), "rename")
+        link = issue.with_name("link.md")
+        link.symlink_to(issue)
+        self.sync()
+        reads = decision_reads(issue.parent, self.doc, issue, link)
+
+        def change() -> None:
+            link.unlink()
+            link.symlink_to("missing.md")
+
+        self.check_decision_reply({"decisions_read": reads}, change=change)
+
+    def test_a_file_named_dot_md_restarts_refill(self) -> None:
+        rule = self.rule("read")
+        issue = self.approved_decision(rule, (), "rename")
+        self.sync()
+
+        def change() -> None:
+            _ = issue.with_name(".md").write_bytes(issue.read_bytes())
+
+        self.check_decision_reply({"decisions_read": decision_reads(issue.parent, self.doc, issue)}, change=change)
+
+    def test_a_direct_read_cannot_replace_a_store_scan(self) -> None:
+        rule = self.rule("read")
+        proposal = self.approved_decision(rule, (), "rename")
+        issue = proposal.rename(proposal.with_name(".md"))
+        path = self.sources[0]
+        finding = self.tracked_finding(rule, path, "rename", "value", "fresh")
+        self.sync()
+        with self.ledger() as ledger:
+            ledger.file_held(finding, issue)
+            ticket = ledger.next_ticket_id()
+            ledger.ticket_add(ticket, ticket_owner_id("names"), "proposal", "names", "crates/alpha", [path], [rule],
+                              proposal=str(issue), finding_ids=(finding,))
+
+        direct = decision_reads(issue.parent, self.doc, issue, source="direct")
+        self.check_decision_reply({"decisions_read": direct})
+        scanned = decision_reads(issue.parent, self.doc, issue)
+        self.check_decision_reply({"decisions_read": scanned}, matches=True)
+
+    def test_a_store_without_a_production_document_accepts_null(self) -> None:
+        rule = self.rule("read")
+        local = self.approved_decision(rule, (), "rename")
+        former = self.root / "former-issues"
+        former.mkdir()
+        issue = former / "decision.md"
+        _ = issue.write_bytes(local.read_bytes())
+        registry = record_store.state_root() / "review-folders" / ".unowned" / "proposal.json"
+        registry.parent.mkdir(parents=True)
+        _ = registry.write_text(json.dumps([str(former)]))
+        self.sync()
+
+        reads = decision_reads(local.parent, self.doc, local)
+        self.check_decision_reply({"decisions_read": reads + decision_reads(former, self.doc, issue)})
+        self.check_decision_reply({"decisions_read": reads + decision_reads(former, None, issue)}, matches=True)
+
+    def test_queued_decision_outside_stores_compares_the_bytes(self) -> None:
+        rule = self.rule("read")
+        proposal = self.approved_decision(rule, (), "rename")
+        folder = self.root / "unregistered-decisions"
+        folder.mkdir()
+        issue = proposal.rename(folder / proposal.name)
+        path = self.sources[0]
+        finding = self.tracked_finding(rule, path, "rename", "value", "fresh")
+        self.sync()
+        with self.ledger() as ledger:
+            ledger.file_held(finding, issue)
+            ticket = ledger.next_ticket_id()
+            ledger.ticket_add(ticket, ticket_owner_id("names"), "proposal", "names", "crates/alpha", [path], [rule],
+                              proposal=str(issue), finding_ids=(finding,))
+
+        def change() -> None:
+            _ = issue.write_bytes(issue.read_bytes() + b"\n")
+
+        self.check_decision_reply({"decisions_read": []})
+        self.check_decision_reply({"decisions_read": decision_reads(None, None, issue, source="direct")}, change=change)
+        self.check_decision_reply({"decisions_read": decision_reads(None, None, issue, source="direct")}, matches=True)
+
+    def test_the_observation_and_effects_share_the_ledger_write_lock(self) -> None:
+        self.proposals_field(self.root / "proposals")
+        self.sync()
+        ledger = self.ledger()
+        record = staff.snapshot()
+        config = style_config.config_for_unit("names", record)
+        row = next(row for row in unit_files.unit_worktrees(self.doc) if row.unit == "names")
+        observed = style_next_adapter.live_observation(self.repo, ledger, config.route.branch_point, row.branch)
+        revision = observed.ledger_revision
+        self.assertIsInstance(revision, PresentLedgerRevision)
+        assert isinstance(revision, PresentLedgerRevision)
+        refill = style_plan.RustRefill(ledger, row, config, self.doc, self.plan, self.repo,
+                                     self.plan.read_text(), frozenset(), 1)
+        pending = style_ledger.publication_path(self.unit, "pending-sync")
+        check_current = style_next_adapter.check_current
+        decisions = style_plan._refill_decisions  # pyright: ignore[reportPrivateUsage]
+        checks: list[bool] = []
+
+        def read_paths(folder: Path, unit: str, *, reads: list[style_next_adapter.DecisionInput] | None = None,
+                       direct: Iterable[Path] = ()) -> tuple[Issue, ...]:
+            with self.assertRaises(sqlite3.OperationalError) as locked:
+                move_revision()
+            self.assertEqual(locked.exception.sqlite_errorcode, sqlite3.SQLITE_BUSY)
+            checks.append(True)
+            return decisions(folder, unit, reads=reads, direct=direct)
+
+        def check(expected: Observation, live: Observation) -> None:
+            check_current(expected, live)
+            with self.assertRaises(sqlite3.OperationalError) as locked:
+                move_revision()
+            self.assertEqual(locked.exception.sqlite_errorcode, sqlite3.SQLITE_BUSY)
+
+        def move_revision() -> None:
+            with closing(sqlite3.connect(ledger.database, timeout=0)) as writer, writer:
+                _ = writer.execute("UPDATE ledger_revision SET revision = ? WHERE id=1", (revision.value ^ 1,))
+
+        reply = {
+            "status": "resume", "ticket": "1",
+            "decisions_read": [],
+            "observed": {"main_tip": observed.main_tip, "synced_tip": observed.synced_tip,
+                         "unit_tip": observed.unit_tip, "rule_pins": dict(observed.rule_pins),
+                         "ledger_revision": {"revision": revision.value}},
+            "effects": [{"kind": "write_pending_sync", "target": self.tip}],
+        }
+        next_phase = style_plan._rust_next_phase  # pyright: ignore[reportPrivateUsage]
+        with (mock.patch.object(style_next_adapter, "run_cargo_style", return_value=reply),
+              mock.patch.object(berth_board, "read_board", side_effect=AssertionError("resume needs no board"))):
+            with (mock.patch.object(style_next_adapter, "check_current", side_effect=check),
+                  mock.patch.object(style_plan, decisions.__name__, side_effect=read_paths)):
+                self.assertEqual(next_phase(refill, record, at_capacity=True), style_plan.Resumed("1"))
+            self.assertEqual(len(checks), 1)
+            self.assertEqual(pending.read_text(), self.tip + "\n")
+            pending.unlink()
+            move_revision()
+            with self.assertRaisesRegex(StaleSelection, "the ledger revision changed"):
+                _ = next_phase(refill, record, at_capacity=True)
+            self.assertFalse(pending.exists())
+
+    def test_a_ticket_that_leaves_assignment_triggers_the_board_read(self) -> None:
+        self.proposals_field(self.root / "proposals")
+        self.sync()
+        ledger = self.ledger()
+        record = staff.snapshot()
+        config = style_config.config_for_unit("names", record)
+        row = next(row for row in unit_files.unit_worktrees(self.doc) if row.unit == "names")
+        refill = style_plan.RustRefill(ledger, row, config, self.doc, self.plan, self.repo,
+                                     self.plan.read_text(), frozenset(), 1)
+        reads: list[style_next_adapter.SelectionBoard] = []
+        result: dict[str, object] = {"status": "no_work", "observed": {
+            "main_tip": None, "synced_tip": None, "unit_tip": None, "rule_pins": {}, "ledger_revision": "absent",
+        }}
+        board = self.board()
+
+        def select(_command: str, _repo: Path, _database: Path, _unit: str,
+                   state: style_next_adapter.SelectionState) -> dict[str, object]:
+            reads.append(state.board)
+            if isinstance(state.board, style_next_adapter.BoardNotRead):
+                wire = style_reader.json_object(state.value()["board"])
+                return {"status": "unavailable", "prerequisite": {"kind": "board", "reason": wire["reason"]}}
+            return result
+
+        next_phase = style_plan._rust_next_phase  # pyright: ignore[reportPrivateUsage]
+        publish = style_plan._publish_rust_reply  # pyright: ignore[reportPrivateUsage]
+        outcome = style_plan.WaitingForSync(0)
+        with (mock.patch.object(style_next_adapter, "run_cargo_style", side_effect=select),
+              mock.patch.object(berth_board, "read_board", return_value=board) as read,
+              mock.patch.object(style_plan, publish.__name__, return_value=outcome) as written):
+            self.assertEqual(next_phase(refill, record, at_capacity=True), outcome)
+        self.assertEqual(reads, [style_next_adapter.BoardNotRead(), board])
+        read.assert_called_once_with(self.repo)
+        written.assert_called_once_with(refill, result, Observation(None, None, None, {}, NoLedgerRevision()))
+
+    def test_a_renumber_failure_keeps_the_proposal_and_ledger_in_agreement(self) -> None:
+        rule = self.rule("read")
+        self.proposals_field(self.root)
+        self.sync()
+        issue = self.held_proposal(rule, self.sources[0])
+        ledger = self.ledger()
+        finding, = ledger.held_findings(style_ledger.AllHeldFindings())
+        record = staff.snapshot()
+        config = style_config.config_for_unit("names", record)
+        row = next(row for row in unit_files.unit_worktrees(self.doc) if row.unit == "names")
+        observed = style_next_adapter.live_observation(self.repo, ledger, config.route.branch_point, row.branch)
+        revision = observed.ledger_revision
+        assert isinstance(revision, PresentLedgerRevision)
+        refill = style_plan.RustRefill(ledger, row, config, self.doc, self.plan, self.repo,
+                                     self.plan.read_text(), frozenset(), 1)
+        pending = style_ledger.publication_path(self.unit, "pending-sync")
+        reply = {
+            "status": "resume", "ticket": "1",
+            "decisions_read": decision_reads(self.root, self.doc, issue),
+            "observed": {"main_tip": observed.main_tip, "synced_tip": observed.synced_tip,
+                         "unit_tip": observed.unit_tip, "rule_pins": dict(observed.rule_pins),
+                         "ledger_revision": {"revision": revision.value}},
+            "effects": [
+                {"kind": "waive", "finding_ids": [finding.finding_id], "reason": "resolved"},
+                {"kind": "close", "issue": str(issue), "reason": "resolved"},
+                {"kind": "renumber"},
+                {"kind": "write_pending_sync", "target": self.tip},
+            ],
+        }
+
+        def fail_renumber() -> None:
+            self.assertIn(b"status: closed\n", issue.read_bytes())
+            changed, = ledger.held_findings(style_ledger.AllHeldFindings())
+            self.assertIsInstance(changed.state, style_ledger.Waived)
+            raise style_ledger.LedgerError("renumber failed")
+
+        next_phase = style_plan._rust_next_phase  # pyright: ignore[reportPrivateUsage]
+        with (mock.patch.object(style_next_adapter, "run_cargo_style", return_value=reply),
+              mock.patch.object(style_proposals, "renumber", side_effect=fail_renumber),
+              self.assertRaisesRegex(style_ledger.LedgerError, "renumber failed")):
+            _ = next_phase(refill, record, at_capacity=False)
+        self.assertIn(b"status: closed\n", issue.read_bytes())
+        committed = self.ledger()
+        changed, = committed.named_held([finding.finding_id])
+        self.assertIsInstance(changed.state, style_ledger.Waived)
+        self.assertNotEqual(committed.selection_revision(), revision.value)
+        self.assertFalse(pending.exists())
 
     def test_the_rust_selection_writes_the_python_ledger_rows_and_phase(self) -> None:
         if INSTALLED_CARGO_STYLE is None or not _selects_next(INSTALLED_CARGO_STYLE):
@@ -262,10 +1080,13 @@ class InstalledBinaryTests(StylePlanFixture):
         self.proposals_field(self.root / "proposals")
         self.sync()
         self.finish_judging()
+        database = style_ledger.ledger_location(self.repo).database
+        revision_id, initial_revision = self.ledger_revision_row(database)
         saved = self.root.parent / "before-selection"
         _ = shutil.copytree(self.root, saved, symlinks=True)
         self.addCleanup(shutil.rmtree, saved)
         python = self.selection(style_config.ReaderSource.PYTHON)
+        python_revision = self.ledger_revision_row(database)
         shutil.rmtree(self.root)
         _ = shutil.copytree(saved, self.root, symlinks=True)
         self.addCleanup(style_reader.reset_reader_cache)
@@ -273,12 +1094,13 @@ class InstalledBinaryTests(StylePlanFixture):
         with (mock.patch.dict(os.environ, {"STYLE_READER_BINARY": INSTALLED_CARGO_STYLE}),
               mock.patch.object(style_config, "reader_protocol", return_value=_installed_protocol(INSTALLED_CARGO_STYLE))):
             rust = self.selection(style_config.ReaderSource.RUST)
-        self.assertEqual(rust[0], python[0])
-        self.assertEqual(rust[1], python[1])
-        for table, rows in python[2].items():
-            if table not in PYTHON_REFILL_MEMO:
-                self.assertEqual(rust[2][table], rows, table)
-        self.assertTrue(python[2]["tickets"])
+        rust_revision = self.ledger_revision_row(database)
+        for row_id, revision in (python_revision, rust_revision):
+            self.assertEqual(row_id, revision_id)
+            self.assertNotEqual(revision, initial_revision)
+        changes = tuple(differences(python, rust))
+        self.assertFalse(changes, "".join(changes))
+        self.assertTrue(python.tables["tickets"])
 
 
 if __name__ == "__main__":

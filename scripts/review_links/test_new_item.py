@@ -18,24 +18,29 @@ from collections.abc import Mapping
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Literal, NoReturn, cast, override
 from unittest import mock
-from urllib.parse import quote
+from urllib.parse import parse_qs, quote, urlencode, urlsplit
 from zoneinfo import ZoneInfo
 from uuid import uuid4
 
 from scripts.agents.remote import local_machine
+from scripts.console_text.test_support import accepting_console_text, real_review_question
 from scripts.lib import conf, file_lock, main_publish, prompt_ledger
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
+from scripts.notify import review
+from scripts.notify.test_review import FakeReviewer, question_batch, question_request, verdict
+from scripts.notify.user_action import NoActionRequired
 from scripts.production import investigation, record_store, staff, the_list
 from scripts.production.staff_test_support import fixture_member
 from scripts.production.test_prompt_record import absorbed_row, queued_row, typed_row
 from scripts.review_links import (
     change_page, for_you, new_item, new_item_dialog, review_actions, review_items, review_page, review_submissions,
-    test_new_item_dialog, test_review_submissions, test_serve,
+    send_hold, test_new_item_dialog, test_review_submissions, test_serve,
 )
 
 from scripts.review_links.browser_test_support import firefox_probe_results
@@ -127,10 +132,13 @@ class ServerFixture(unittest.TestCase):
         _ = self.config.write_text("# The producer of a showrunner or of a unit.\n", encoding="utf-8")
         _ = write_config_fixture(self.folder / "review_links.conf")
         _ = write_config_fixture(self.folder / "user_zone.conf")
+        _ = write_config_fixture(self.folder / "the_list.conf", "max_chars.title=200\n")
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"CONF_DIR": str(self.folder),
+                                                                        "NOTIFY_STATE_DIR": str(self.folder / "notify"),
                                                                         "XDG_STATE_HOME": str(self.folder / "state"),
                                                                         "HOME": str(self.folder), "CLAUDE_CONFIG_DIR": "",
                                                                         "CODEX_THREAD_ID": "", "CLAUDE_CODE_SESSION_ID": "fixture-session"})))
+        self.enterContext(accepting_console_text())
         self.server = FakeServer()
         _ = self.enterContext(mock.patch.object(new_item, "exchange", side_effect=self.server.exchange))
         _ = self.enterContext(mock.patch.object(for_you, "console_address", return_value=ADDRESS))
@@ -198,6 +206,29 @@ class NewItemTests(ServerFixture):
         with self.assertRaises(SystemExit):
             _ = self.run_main("chore", "bob", "Check the chart.")
 
+    def test_new_item_command_checks_title_before_saving_a_draft(self) -> None:
+        title = "Show the next check ".ljust(200, "x")
+        code, output, error = self.run_main("task", "bob", title + "x")
+        self.assertEqual((code, output), (new_item.Outcome.FAILED, ""))
+        self.assertIn("201 characters. The limit is 200.", error)
+        self.assertIn("A title states the work to do.", error)
+        self.assertEqual(self.server.posts, [])
+        self.assertFalse((self.folder / "state").exists())
+        status = "Check " + "the display and " * 40 + "the settings."
+        code, _, error = self.run_main("task", "bob", title + "\n" + status)
+        self.assertEqual((code, error), (new_item.Outcome.FILED, ""))
+        self.assertEqual(len(self.server.posts), 1)
+
+    def test_new_item_command_sends_a_long_bug_or_enhancement_description(self) -> None:
+        # List 2493: nate's words for a Bug or an Enhancement are the description, not a title.
+        words = "Show the next check ".ljust(305, "x")
+        for count, kind in enumerate(("bug", "enhancement"), 1):
+            with self.subTest(kind=kind):
+                code, _, error = self.run_main(kind, "bob", words)
+                self.assertEqual((code, error), (new_item.Outcome.FILED, ""))
+                self.assertEqual(len(self.server.posts), count)
+                self.assertEqual(self.server.posts[-1]["words"], words)
+
     def test_scheduled_menu_and_custom_rules_save_the_named_owner_and_read_back(self) -> None:
         folder = self.config.parent
         staff_file = folder / "staff.json"
@@ -206,7 +237,7 @@ class NewItemTests(ServerFixture):
             row.to_json() for row in staff.active(members, "producer")
         ]}))
         _ = write_config_fixture(folder / "console.conf", f"page.list.owner={MORTY.id}\n")
-        _ = (folder / "the_list.conf").write_text("# whole: 1..\nseries_run_limit=730\n# whole: 1..\nmax_tags=3\n")
+        _ = write_config_fixture(folder / "the_list.conf", "series_run_limit=730\nmax_tags=3\n")
         _ = (folder / "review_links.conf").write_text(
             "review_attachments_root=review-attachments\npage_typing_quiet_seconds=2\n")
         self.map_row(NATEDEV, DWIGHT)
@@ -220,10 +251,13 @@ class NewItemTests(ServerFixture):
         now = datetime(2026, 11, 23, 18, tzinfo=UTC)
         first_words = "Set the time zone back to Eastern time."
         words = "Check the account predictions."
+        long_title = "Check the schedule ".ljust(199, "x") + "."
         monday = "Start Mon Nov 30 09:00."
         cases = (
             (NATEDEV, DWIGHT, first_words, "Start Fri Nov 27 13:00.", "",
              "2026-11-27T13:00:00-08:00", "", "Does not repeat"),
+            (NATEDEV, DWIGHT, long_title, monday, "",
+             "2026-11-30T09:00:00-08:00", "", "Does not repeat"),
             (NATEDEV, DWIGHT, "Check the queue?", monday, "",
              "2026-11-30T09:00:00-08:00", "", "Does not repeat"),
             (NATEDEV, DWIGHT, words, monday, "Does not repeat.",
@@ -268,6 +302,12 @@ class NewItemTests(ServerFixture):
               mock.patch.object(staff, "snapshot", return_value=members),
               mock.patch.object(the_list, "_send_assignment_notice", side_effect=send),
               mock.patch.object(the_list, "now", return_value=now)):
+            code, output, errors = self.run_main("scheduled", NATEDEV.name, f"{long_title[:-1]}x. {monday}")
+            self.assertEqual((code, output), (new_item.Outcome.REFUSED, ""))
+            self.assertIn("201 characters. The limit is 200.", errors)
+            self.assertIn("A title states the work to do.", errors)
+            self.assertEqual(the_list.records(MORTY.id), [])
+            self.assertEqual(notices, [])
             for number, (owner, producer, instruction, start_words, repeat, stamp, rule, readback) in enumerate(cases, 1):
                 with self.subTest(start=start_words, repeat=repeat):
                     notices.clear()
@@ -288,6 +328,7 @@ class NewItemTests(ServerFixture):
                         run, rrule = schedule, ""
                     self.assertEqual((item.owner, run.words, run.start.isoformat(), rrule),
                                      (owner.id, instruction, stamp, rule))
+                    self.assertEqual(item.title, instruction)
                     self.assertEqual(item.producer, producer.id)
                     self.assertEqual(item.unit, owner.name if owner.kind == "unit" else "")
                     self.assertEqual(item.log[0].source, "fixture-session (no staff row) via /new_item")
@@ -335,7 +376,7 @@ class NewItemTests(ServerFixture):
 
     def test_scheduled_refuses_past_times_and_repeats_outside_the_menu(self) -> None:
         self.map_row(NATEDEV, BOB)
-        _ = (self.config.parent / "the_list.conf").write_text("# whole: 1..\nseries_run_limit=730\n# whole: 1..\nmax_tags=3\n")
+        _ = write_config_fixture(self.config.parent / "the_list.conf", "series_run_limit=730\nmax_tags=3\n")
         now = datetime(2026, 11, 23, 18, tzinfo=UTC)
         cases = (
             ("Start Fri Nov 20 13:00.", "The start must be in the future."),
@@ -395,6 +436,65 @@ class NewItemTests(ServerFixture):
                         "kind": "bug", "from_command": True,
                         "filing": {"filer": {"session_id": "fixture-session"}, "words": author},
                     })
+
+    def test_new_item_presents_the_first_line_to_the_model_once(self) -> None:
+        title = "the new item tool must not refuse you"
+        facts = "1. The preview stays open.\n2. The List keeps your words."
+        words = f"{title}\n\n{facts}"
+        guide = FakeReviewer(verdict(review.Draft("example", "0", "", NoActionRequired(), words, False)))
+
+        def read(key: review.QuestionKey, draft: str, *, console_kind: str) -> review.QuestionOutcome:
+            return real_review_question(key, draft, runner=guide, console_kind=console_kind)
+
+        def judge(*_args: object, system_prompt: str, prompt: str, **_options: object) -> review.StructuredCall:
+            self.assertEqual(prompt.count(title), 1)
+            self.assertIn("use the first line of draft", system_prompt)
+            request = question_request(prompt)
+            self.assertEqual(request["draft"], f"## {title}\n\n{facts}")
+            self.assertEqual(request["parts"]["1"], {"role": "title", "text": ""})
+            return question_batch(request)
+
+        with (mock.patch.object(review, "review_question", side_effect=read),
+              mock.patch.object(review, "GUIDE", self.folder),
+              mock.patch.object(review, "review_timeout_seconds", return_value=10.0),
+              mock.patch.object(review, "reviewer_environment", return_value=({}, "fixture")),
+              mock.patch.object(review, "reviewer_binary", return_value=review.ResolvedReviewerBinary(self.folder / "claude")),
+              mock.patch.object(review, "structured_call", side_effect=judge) as reader):
+            outcome, _, errors = self.run_main("question", "bob", words)
+        self.assertEqual((outcome, errors), (0, ""))
+        reader.assert_called_once()
+        posted, = self.server.posts
+        self.assertEqual(posted["words"], words)
+
+    def test_new_item_reviews_a_command_title_before_adding_its_heading(self) -> None:
+        with mock.patch.object(review, "review_question") as reader:
+            for kind in ("proposal", "efficiency"):
+                with self.subTest(kind=kind):
+                    outcome, _, errors = self.run_main(kind, "bob", "`cargo check`", "The preview stays open.")
+                    self.assertEqual(outcome, new_item.Outcome.FAILED)
+                    self.assertIn("command-for-user-only: `cargo check`", errors)
+        reader.assert_not_called()
+        self.assertEqual(self.server.posts, [])
+
+    def test_new_item_accepts_a_repeat_after_model_feedback(self) -> None:
+        words = "Keep the preview open."
+        refused = review.QuestionReviewFailed("", ("Name the page.",))
+        with mock.patch.object(review, "review_question", return_value=refused) as reader:
+            for retry in (words, "Keep the image preview open."):
+                with self.subTest(retry=retry):
+                    before = len(self.server.posts)
+                    reader.reset_mock()
+                    outcome, _, errors = self.run_main("proposal", "bob", words)
+                    self.assertEqual(outcome, new_item.Outcome.FAILED)
+                    self.assertIn("Name the page.", errors)
+                    self.assertEqual(len(self.server.posts), before)
+                    outcome, _, errors = self.run_main("proposal", "bob", retry)
+                    self.assertEqual((outcome, errors), (0, ""))
+                    reader.assert_called_once()
+                    self.assertEqual(len(self.server.posts), before + 1)
+                    self.assertEqual(self.server.posts[-1]["words"], retry)
+        first, second = self.server.posts
+        self.assertNotEqual(first["request_id"], second["request_id"])
 
     def test_a_showrunner_with_a_row_files_nate_extra_words_as_written(self) -> None:
         self.map_row(SPACETIME, DWIGHT)
@@ -601,6 +701,130 @@ class NewItemTests(ServerFixture):
         self.assertEqual(len(self.server.posts), 1)
         self.assertEqual(self.server.posts[0]["notice"], {"kind": "bug", "from_command": True,
                          "filing": {"filer": {"staff_id": filer.id}, "words": "nate"}})
+
+    def test_the_mac_forwards_a_live_named_caller_without_reading_staff(self) -> None:
+        session = str(uuid4())
+        arguments = ["bug", "models", "Fix the chart."]
+        with (mock.patch("platform.system", return_value="Darwin"),
+              mock.patch.dict(os.environ, {"CODEX_THREAD_ID": session, "CLAUDE_CODE_SESSION_ID": "",
+                                           "CLAUDE_SESSION_NAME": "live-caller"}),
+              mock.patch.object(staff, "local_by_current_session", side_effect=staff.StaffUnreadable("Unavailable")) as local,
+              mock.patch.object(staff, "snapshot", side_effect=staff.StaffUnreadable("Unavailable")) as authority,
+              mock.patch.object(main_publish, "ssh", return_value=subprocess.CompletedProcess([], 0, "", "")) as ssh):
+            self.assertEqual(new_item.main(arguments), 0)
+        local.assert_not_called()
+        authority.assert_not_called()
+        self.assertEqual(shlex.split(cast(str, ssh.call_args.args[0])), [
+            "env", "CODEX_THREAD_ID=", f"CLAUDE_CODE_SESSION_ID={session}",
+            "$HOME/.claude/scripts/lib/py", "$HOME/.claude/scripts/review_links/new_item.py", *arguments])
+
+    def test_mac_forwards_an_unnamed_live_caller_without_an_extra_process(self) -> None:
+        session = staff.StaffId(str(uuid4()))
+        caller = replace(BOB, current_session=session, ownership=staff.RecordedOwnership(7, "codex", "mac"))
+        staff_file = self.folder / "staff.json"
+        fields = {**caller.to_json(), "home": "old-relative-home"}
+        _ = staff_file.write_text(json.dumps({"schema": 2, "rows": [fields]}), encoding="utf-8")
+        arguments = ["bug", "models", "Fix the chart."]
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with (mock.patch("platform.system", return_value="Darwin"),
+              mock.patch.dict(os.environ, {"CODEX_THREAD_ID": session, "CLAUDE_CODE_SESSION_ID": "",
+                                           "CLAUDE_SESSION_NAME": "", "HERDR_SESSION": "fixture",
+                                           "HERDR_PANE_ID": "p1", "STAFF_FILE": str(staff_file)}),
+              mock.patch.object(subprocess, "Popen", side_effect=AssertionError("Unexpected subprocess")) as process,
+              mock.patch.object(staff, "snapshot", side_effect=staff.StaffUnreadable("Unavailable")) as authority,
+              mock.patch.object(main_publish, "ssh", return_value=subprocess.CompletedProcess(
+                  [], 4, "Remote output.\n", "Remote diagnostic.\n")) as ssh,
+              redirect_stdout(stdout), redirect_stderr(stderr)):
+            self.assertEqual(new_item.main(arguments), 4)
+        process.assert_not_called()
+        authority.assert_not_called()
+        self.assertEqual((stdout.getvalue(), stderr.getvalue()), ("Remote output.\n", "Remote diagnostic.\n"))
+        self.assertEqual(shlex.split(cast(str, ssh.call_args.args[0])), [
+            "env", "CODEX_THREAD_ID=", f"CLAUDE_CODE_SESSION_ID={session}",
+            "$HOME/.claude/scripts/lib/py", "$HOME/.claude/scripts/review_links/new_item.py", *arguments])
+
+    def test_mac_codex_caller_without_pane_metadata_forwards_the_recorded_owner(self) -> None:
+        identity, thread = (staff.StaffId(str(uuid4())) for _ in range(2))
+        member = staff.StaffRow(identity, "producer", f"i1716-{uuid4().hex[:8]}-4-caller", staff.StaffRoot(),
+                                current_session=thread, ownership=staff.RecordedOwnership(7, "codex", "mac"))
+        staff_file = self.folder / "staff.json"
+        _ = staff_file.write_text(json.dumps({"schema": 2, "rows": [member.to_json()]}), encoding="utf-8")
+        arguments = ["bug", "models", "Fix the chart."]
+        with (mock.patch("platform.system", return_value="Darwin"),
+              mock.patch.dict(os.environ, {"CODEX_THREAD_ID": thread, "CLAUDE_CODE_SESSION_ID": "",
+                                           "CLAUDE_SESSION_NAME": "", "HERDR_SESSION": "",
+                                           "HERDR_PANE_ID": "", "STAFF_FILE": str(staff_file)}),
+              mock.patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((member,))),
+              mock.patch.object(main_publish, "ssh", return_value=subprocess.CompletedProcess([], 0, "", "")) as ssh):
+            self.assertEqual(new_item.main(arguments), 0)
+        command = shlex.split(cast(str, ssh.call_args.args[0]))
+        self.assertEqual(command[1:3], [f"CODEX_THREAD_ID={thread}", "CLAUDE_CODE_SESSION_ID="])
+        self.assertEqual(json.loads(command[3].removeprefix("NEW_ITEM_CALLER_PROOF=")),
+                         {"address": f"codex:{thread}", "host": "mac", "generation": 7})
+        self.assertEqual(command[6:], arguments)
+
+    def test_mac_codex_caller_keeps_the_thread_and_rejects_stale_proof(self) -> None:
+        caller_id, thread = (staff.StaffId(str(uuid4())) for _ in range(2))
+        caller = staff.StaffRow(caller_id, "producer", f"i1716-{uuid4().hex[:8]}-4-caller", staff.StaffRoot(),
+                                current_session=thread, ownership=staff.RecordedOwnership(7, "codex", "mac"))
+        record = staff.StaffSnapshot((*MEMBERS.rows, caller))
+        self.map_row(MODELS, BOB)
+        arguments = ["bug", "models", "The chart has a gap."]
+        with (mock.patch("platform.system", return_value="Darwin"),
+              mock.patch.object(staff, "snapshot", return_value=record),
+              mock.patch.dict(os.environ, {"CODEX_THREAD_ID": thread, "CLAUDE_CODE_SESSION_ID": "",
+                                           "CLAUDE_SESSION_NAME": caller.name}),
+              mock.patch.object(main_publish, "ssh", return_value=subprocess.CompletedProcess([], 0, "", "")) as ssh):
+            self.assertEqual(new_item.main(arguments), 0)
+        command = shlex.split(cast(str, ssh.call_args.args[0]))
+        self.assertEqual(command[1:3], [f"CODEX_THREAD_ID={thread}", "CLAUDE_CODE_SESSION_ID="])
+        variables = dict(variable.split("=", 1) for variable in command[1:4])
+        self.assertEqual(command[6:], arguments)
+        proof = {"address": f"codex:{thread}", "host": "mac", "generation": 7}
+        self.assertEqual(json.loads(variables["NEW_ITEM_CALLER_PROOF"]), proof)
+
+        with (mock.patch("platform.system", return_value="Linux"), mock.patch.dict(os.environ, variables),
+              mock.patch.object(staff, "snapshot", return_value=record)):
+            code, _, _ = self.run_main(*arguments)
+            self.assertEqual(code, new_item.Outcome.FILED)
+            self.assertEqual(self.server.posts[-1]["caller"], proof)
+            self.assertEqual(self.server.posts[-1]["assignee_id"], MODELS.id)
+            moved = replace(caller, current_session=staff.StaffId(str(uuid4())),
+                            ownership=staff.RecordedOwnership(8, "claude", "natedev"))
+            with mock.patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((*MEMBERS.rows, moved))):
+                code, _, error = self.run_main(*arguments)
+            self.assertEqual(code, new_item.Outcome.REFUSED)
+            self.assertIn("no longer the current owner", error)
+        self.assertEqual(len(self.server.posts), 1)
+
+    def test_a_conflict_keeps_the_test_caller_draft_for_a_new_owner(self) -> None:
+        thread = staff.StaffId(str(uuid4()))
+        caller = staff.StaffRow(staff.StaffId(str(uuid4())), "producer", f"i1716-{uuid4().hex[:8]}-4-caller",
+                                staff.StaffRoot(), current_session=thread,
+                                ownership=staff.RecordedOwnership(1, "codex", "mac"))
+        filer_id = caller.id
+        moved = replace(caller, current_session=staff.StaffId(str(uuid4())),
+                        ownership=staff.RecordedOwnership(2, "codex", "mac"))
+        self.map_row(MODELS, BOB)
+        arguments = ("bug", "models", "Keep the original draft.")
+        drafts: list[str] = []
+
+        def post(_address: for_you.ConsoleAddress, _options: new_item.Options, _kind: new_item.ItemType,
+                 draft: new_item.PendingListDraft, _words: str, *,
+                 filing: new_item_dialog.CommandFiling, caller: new_item.FilingCaller) -> new_item.ServerReply:
+            drafts.append(draft.request_id)
+            self.assertEqual(filing.filer, new_item_dialog.StaffFiler(filer_id))
+            self.assertEqual(caller.address, f"codex:{thread if len(drafts) == 1 else moved.current_session}")
+            return new_item.ServerReply(409, {"error": "The caller moved."}) if len(drafts) == 1 else new_item.ServerReply(
+                200, {"id": "I7", "list_number": 3, "version": "1"})
+
+        with mock.patch.object(new_item, "post_item", side_effect=post):
+            for member in (caller, moved):
+                with (mock.patch.dict(os.environ, {"CODEX_THREAD_ID": member.current_session, "NEW_ITEM_CALLER_PROOF": ""}),
+                      mock.patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((*MEMBERS.rows, member)))):
+                    _ = self.run_main(*arguments)
+        self.assertEqual(len(drafts), 2)
+        self.assertEqual(drafts[0], drafts[1])
 
     def test_post_body_has_the_window_fields(self) -> None:
         self.map_row(MODELS, BOB)
@@ -809,12 +1033,25 @@ class NewItemTests(ServerFixture):
 
 
 class ScheduledNoticeTests(unittest.TestCase):
+    def test_a_failed_staff_read_still_sends_the_live_scheduled_notice(self) -> None:
+        notice = review_submissions.ListAssignmentNotice(BOB.id, "producer", "Fix the page.")
+        result = subprocess.CompletedProcess([], 0, "SENT: fixture\n", "")
+        with (mock.patch.object(subprocess, "run", return_value=result) as run,
+              staff.supplied_snapshot(staff.StaffSnapshot((BOB,)))):
+            self.assertTrue(new_item._deliver_scheduled_notice(notice, "L7", "review:notice"))  # pyright: ignore[reportPrivateUsage]
+            live_call = run.call_args
+            run.reset_mock()
+            with mock.patch.object(staff, "snapshot", side_effect=staff.StaffUnreadable("Unavailable")):
+                self.assertTrue(new_item._deliver_scheduled_notice(notice, "L7", "review:notice"))  # pyright: ignore[reportPrivateUsage]
+        self.assertEqual(run.call_args_list, [live_call])
+
     def test_a_notice_uses_the_urgent_route_and_a_kept_notice_is_not_delivered(self) -> None:
-        notice = review_submissions.ListAssignmentNotice(staff.StaffId("staff-producer"), "producer", "Fix the page.")
+        notice = review_submissions.ListAssignmentNotice(BOB.id, "producer", "Fix the page.")
         for word, code, delivered in (("SENT", 0, True), ("KEPT", 0, False), ("QUEUED", 1, True)):
             with self.subTest(outcome=word):
                 result = subprocess.CompletedProcess([], code, f"{word}: fixture\n", "")
                 with (mock.patch.object(subprocess, "run", return_value=result) as run,
+                      staff.supplied_snapshot(staff.StaffSnapshot((BOB,))),
                       redirect_stderr(io.StringIO())):
                     self.assertEqual(new_item._deliver_scheduled_notice(notice, "L7", "review:notice"), delivered)  # pyright: ignore[reportPrivateUsage]
                 argv = cast(list[str], run.call_args.args[0])
@@ -823,6 +1060,206 @@ class ScheduledNoticeTests(unittest.TestCase):
 
 
 class NewItemServerTests(unittest.TestCase):
+    @override
+    def setUp(self) -> None:
+        folder = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(mock.patch.dict(os.environ, {"NOTIFY_STATE_DIR": folder}))
+        self.enterContext(accepting_console_text())
+
+    def test_each_type_accepts_an_edited_draft_after_one_model_refusal(self) -> None:
+        server = test_serve.ReviewLinksServerTests()
+        self.addCleanup(server.doCleanups)
+        server.setUp()
+        case = server.review_fixture()
+        document = server.root.parent / "bob"
+        document.mkdir()
+        bob = fixture_member("producer", name="bob", doc=staff.LiveDoc(local_machine(), document))
+        keeper = fixture_member("producer", name="morty")
+        _ = write_config_fixture(conf.path("console"), f"page.list.owner={keeper.id}\n")
+        cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
+        self.addCleanup(cache.close)
+        address = for_you.ConsoleAddress("127.0.0.1", server.port)
+        draft = "Check the layout.\n\nKeep the details as written."
+        words = draft + "\nUse the current screenshot."
+        with (mock.patch.object(server.server, "review_cache", cache),
+              mock.patch.object(server.server, "delivery_status", case.status),
+              mock.patch.object(for_you, "console_address", return_value=address),
+              mock.patch.object(change_page, "send_message"),
+              mock.patch.object(new_item, "_deliver_scheduled_notice", return_value=True),
+              mock.patch.object(review, "review_question",
+                                return_value=review.QuestionReviewFailed(draft, ("Name the screenshot.",))) as reader,
+              mock.patch("platform.system", return_value="Linux")):
+            for item_type in (*new_item.ItemType, new_item_dialog.SCHEDULED_KIND):
+                with self.subTest(item_type=item_type):
+                    description = words + " Start 2099-11-30T09:00Z." if item_type == "scheduled" else words
+                    before = {item.id for item in the_list.records(keeper.id)}
+                    output, errors = io.StringIO(), io.StringIO()
+                    start = " Start 2099-11-30T09:00Z." if item_type == "scheduled" else ""
+                    reader.reset_mock()
+                    # List 2493: no check refuses nate's words for a Bug or an Enhancement.
+                    described = item_type in new_item.DESCRIPTION_KINDS
+                    if not described:
+                        with redirect_stdout(output), redirect_stderr(errors):
+                            refused = new_item.main([item_type, bob.name, draft + start])
+                        self.assertEqual(refused, new_item.Outcome.FAILED)
+                        self.assertIn("Name the screenshot.", errors.getvalue())
+                        self.assertEqual({item.id for item in the_list.records(keeper.id)}, before)
+                    errors = io.StringIO()
+                    with redirect_stdout(output), redirect_stderr(errors):
+                        outcome = new_item.main([item_type, bob.name, description])
+                    server.finish_new_item_posts()
+                    self.assertEqual(outcome, new_item.Outcome.FILED, errors.getvalue())
+                    self.assertEqual(reader.call_count, 0 if described else 1)
+                    added, = (item for item in the_list.records(keeper.id) if item.id not in before)
+                    self.assertIn(f"List item {added.number}.", output.getvalue())
+                    if item_type == "scheduled":
+                        self.assertIsInstance(added.schedule, the_list.ScheduledRun)
+                        assert isinstance(added.schedule, the_list.ScheduledRun)
+                        self.assertEqual(added.schedule.words, words)
+                    else:
+                        expected = f"Efficiency: {words}" if item_type == new_item.ItemType.EFFICIENCY else words
+                        if item_type in (new_item.ItemType.BUG, new_item.ItemType.ENHANCEMENT):
+                            expected += "\n\n" + new_item_dialog.MOCKUP_FIRST
+                        self.assertEqual(the_list.item_description(added), expected)
+
+    def test_new_item_send_checks_the_title_before_filing(self) -> None:
+        server = test_serve.ReviewLinksServerTests()
+        self.addCleanup(server.doCleanups)
+        server.setUp()
+        case = server.review_fixture()
+        keeper = fixture_member("producer", name="morty")
+        _ = write_config_fixture(conf.path("console"), f"page.list.owner={keeper.id}\n")
+        _ = write_config_fixture(conf.path("the_list"), "max_chars.title=200\n")
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=60\n")
+        cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
+        self.addCleanup(cache.close)
+        cases: tuple[tuple[str, new_item_dialog.SubmissionKind | new_item_dialog.ListKind, str], ...] = (
+            ("list", "task", ""),
+        )
+        with (mock.patch.object(server.server, "review_cache", cache),
+              mock.patch.object(server.server, "delivery_status", case.status),
+              mock.patch.object(change_page, "send_to_staff") as send):
+            for page, kind, prefix in cases:
+                with self.subTest(page=page, kind=kind):
+                    title = "Show the next check ".ljust(200 - len(prefix), "x")
+                    request_id = "r6-" + uuid4().hex
+                    request = new_item_dialog.NewItemRequest(
+                        request_id, kind, keeper.id, title + "x\nStatus.",
+                        new_item_dialog.NoEvidence(), page=page, page_recipient=new_item_dialog.PageRecipient.PRODUCER)
+                    before = the_list.records(keeper.id)
+                    send.reset_mock()
+                    refused_body = server.new_item_body(request)
+                    response = server.new_item_http(refused_body, finished=True)
+                    self.assertEqual(response.status, 400, response.body)
+                    self.assertIn(b"201 characters. The limit is 200.", response.body)
+                    self.assertIn(b"A Bug title states the fix.", response.body)
+                    self.assertIn(b"Put results and details in the status.", response.body)
+                    hold_id = send_hold.new_hold_id()
+                    hold_headers = {send_hold.HOLD_HEADER: "1", send_hold.REQUEST_HEADER: hold_id}
+                    status, _, refused = server.held_http("POST", review_page.NEW_ITEM_PATH, refused_body, headers=hold_headers)
+                    self.assertEqual(status, 400, refused)
+                    self.assertEqual(refused["reason"], json.loads(response.body)["error"])
+                    self.assertFalse(server.server.send_holds.has_hold(hold_id))
+                    self.assertEqual(the_list.records(keeper.id), before)
+                    self.assertFalse(new_item.has_filing_record(request_id, receipt_only=False))
+                    send.assert_not_called()
+                    body = server.new_item_body(replace(request, words=title + "\n" + "Status. " * 40))
+                    if page == "list":
+                        status, _, held = server.held_http("POST", review_page.NEW_ITEM_PATH, body, headers=hold_headers)
+                        self.assertEqual(status, 202, held)
+                        hold_path = f"{send_hold.HOLD_PATH}/{held['hold']}"
+                        self.assertEqual(server.held_http("POST", hold_path + "/send")[0], 200)
+                        status, _, filed = server.held_http("GET", hold_path)
+                        self.assertEqual(status, 200, filed)
+                    else:
+                        response = server.new_item_http(body, finished=True)
+                        self.assertEqual(response.status, 200, response.body)
+                        filed = cast(dict[str, object], json.loads(response.body))
+                    number = filed["list_number"]
+                    item = the_list.load(keeper.id, f"L{number}")
+                    self.assertEqual(item.title, review_submissions.submission_title(prefix + title))
+                    _ = write_config_fixture(conf.path("the_list"), "max_chars.title=199\n")
+                    replay = server.new_item_http(body, finished=True)
+                    self.assertEqual(replay.status, 200, replay.body)
+                    self.assertEqual(json.loads(replay.body)["list_number"], number)
+                    _ = write_config_fixture(conf.path("the_list"), "max_chars.title=200\n")
+
+    def test_submission_title_cuts_a_long_line_at_its_last_full_word(self) -> None:
+        # morty, List 2495: a cut Bug or Enhancement title never ends in a part of a word.
+        title = partial(review_submissions.submission_title, word_cut=True)
+        self.assertEqual(title("Fix the page.\nMore."), "Fix the page.")
+        self.assertEqual(title("a" * 120), "a" * 120)
+        words = ("word " * 30).strip()
+        cut = title(words)
+        self.assertEqual(cut, ("word " * 24).strip() + "…")
+        self.assertLessEqual(len(cut), 120)
+        self.assertEqual(title("x" * 130), "x" * 119 + "…")
+        # A first part of only punctuation keeps its characters.
+        self.assertEqual(title("- " * 59 + "x" * 20), "- " * 59 + "x…")
+        # Other kinds keep the first 120 characters.
+        self.assertEqual(review_submissions.submission_title(words), words[:120].rstrip())
+
+    def test_new_item_send_files_a_long_bug_or_enhancement_description(self) -> None:
+        # List 2493: nate's words for a Bug or an Enhancement are the description, not a title.
+        server = test_serve.ReviewLinksServerTests()
+        self.addCleanup(server.doCleanups)
+        server.setUp()
+        case = server.review_fixture()
+        keeper = fixture_member("producer", name="morty")
+        _ = write_config_fixture(conf.path("console"), f"page.list.owner={keeper.id}\n")
+        _ = write_config_fixture(conf.path("the_list"), "max_chars.title=200\n")
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=60\n")
+        cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
+        self.addCleanup(cache.close)
+        first_line = "Show the next check ".ljust(305, "x")
+        cases: tuple[tuple[str, new_item_dialog.SubmissionKind | new_item_dialog.ListKind, str], ...] = (
+            ("list", new_item_dialog.SubmissionKind.BUG, ""),
+            ("review", "enhancement", "Enhancement: "),
+        )
+        with (mock.patch.object(server.server, "review_cache", cache),
+              mock.patch.object(server.server, "delivery_status", case.status),
+              mock.patch.object(change_page, "send_to_staff")):
+            for page, kind, prefix in cases:
+                with self.subTest(page=page, kind=kind):
+                    request = new_item_dialog.NewItemRequest(
+                        "r6-" + uuid4().hex, kind, keeper.id, first_line + "\nMore words.",
+                        new_item_dialog.NoEvidence(), page=page, page_recipient=new_item_dialog.PageRecipient.PRODUCER)
+                    response = server.new_item_http(server.new_item_body(request), finished=True)
+                    self.assertEqual(response.status, 200, response.body)
+                    number = cast(dict[str, object], json.loads(response.body))["list_number"]
+                    item = the_list.load(keeper.id, f"L{number}")
+                    # A long first line is cut at its last full word and ends with an ellipsis.
+                    self.assertEqual(item.title, prefix + "Show the next check…")
+                    self.assertIn(first_line, the_list.item_description(item))
+
+    def test_scheduled_send_checks_instruction_title_before_filing(self) -> None:
+        server = test_serve.ReviewLinksServerTests()
+        self.addCleanup(server.doCleanups)
+        server.setUp()
+        _ = server.review_fixture()
+        keeper = fixture_member("producer", name="morty")
+        _ = write_config_fixture(conf.path("console"), f"page.list.owner={keeper.id}\n")
+        _ = write_config_fixture(conf.path("the_list"), "max_chars.title=200\n")
+        title = "Check the schedule ".ljust(199, "x") + "."
+        request_id = "s1-" + uuid4().hex
+        request = {"token": server.server.new_item_token, "kind": new_item_dialog.SCHEDULED_KIND,
+                   "page": "list", "page_recipient": "producer", "recipient_id": keeper.id, "request_id": request_id}
+        refused_body = json.dumps({**request, "words": f"{title[:-1]}x. Start 2099-11-30T09:00Z."}).encode()
+        response = server.new_item_http(refused_body, finished=True)
+        self.assertEqual(response.status, 400, response.body)
+        self.assertIn(b"201 characters. The limit is 200.", response.body)
+        self.assertIn(b"A title states the work to do.", response.body)
+        self.assertEqual(the_list.records(keeper.id), [])
+        self.assertFalse(new_item.has_filing_record(request_id, receipt_only=False))
+        body = json.dumps({**request, "words": f"{title} Start 2099-11-30T09:00Z."}).encode()
+        response = server.new_item_http(body, finished=True)
+        self.assertEqual(response.status, 200, response.body)
+        identity = cast(dict[str, str], json.loads(response.body))["id"]
+        self.assertEqual(the_list.load(keeper.id, identity).title, title)
+        _ = write_config_fixture(conf.path("the_list"), "max_chars.title=199\n")
+        replay = server.new_item_http(body, finished=True)
+        self.assertEqual((replay.status, replay.body), (200, response.body))
+
     def test_scheduled_send_checks_the_live_words_limit_only_on_first_filing(self) -> None:
         server = test_serve.ReviewLinksServerTests()
         self.addCleanup(server.doCleanups)
@@ -1292,7 +1729,7 @@ function storedRecipient(id) {
                     self.assertEqual(output.getvalue(),
                                      f"Accepted the reply command for delivery to the owner of {saved.id}.\n")
                     send.assert_called_once_with(owner.id, change_page.SENDER,
-                                                 f"Reply command for {saved.id}.\n\n{expected}")
+                                                 f"Reply command for {saved.id}.\n\n{expected}", action_key=mock.ANY)
                     send.reset_mock()
                     if item_type == new_item.ItemType.QUESTION:
                         with (mock.patch.object(change_page, "send_to_staff", side_effect=RuntimeError(token)),
@@ -1397,6 +1834,30 @@ function storedRecipient(id) {
             self.assertNotIn(key, queued_keys)
             self.assertIn(b"Open List item", snapshot.body(key))
             self.assertEqual((snapshot.records[key].owner, snapshot.records[key].title), (bob.id, words))
+
+
+    def test_cli_save_bug_files_evidence_that_opens_the_studio_card(self) -> None:
+        server = test_serve.ReviewLinksServerTests()
+        self.addCleanup(server.doCleanups)
+        server.setUp()
+        _ = server.review_fixture()
+        keeper = server.configure_list_keeper()
+        failure = review_submissions.ReviewSaveFailure(
+            review_page.PAGE_PATH, "page-owner/C1", "The card changed.", "Keep this draft.", uuid4().hex)
+        number = new_item.file_review_save_bug(failure)
+        row = the_list.load(keeper.id, f"L{number}")
+        bug, = investigation.records(keeper.id)
+        key = review_items.investigation_record_key(bug)
+        self.assertEqual(row.reviews, (key,))
+        target = urlsplit(row.evidence)
+        self.assertEqual(target.path, "/console/")
+        query = parse_qs(target.query)
+        self.assertEqual(query, {
+            "page": ["studio"], "at.studio": ["/console/studio/card?" + urlencode({"body": key})],
+        })
+        card = server.request(query["at.studio"][0])
+        self.assertEqual(card.status, 200)
+        self.assertIn(b"Keep this draft.", card.body)
 
 
 class ListFilingRecoveryTests(unittest.TestCase):

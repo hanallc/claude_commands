@@ -1,5 +1,5 @@
 """Test the words that the behavior check reads from saved records."""
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 import json
 import os
 from pathlib import Path
@@ -49,6 +49,26 @@ class BehaviorRequestTests(TestCase):
                         prompt_ledger.append(path.stem, prompt, moment, folder=ledger)
                     self.assertEqual([(words.text, words.time) for words in behavior_request.transcript_words(path)],
                                      expected)
+
+    def test_verified_times_uses_the_latest_complete_quote_with_a_prompt_record(self) -> None:
+        moment = datetime(2026, 12, 7, 15, 30, tzinfo=UTC)
+        root = Path(self.enterContext(TemporaryDirectory()))
+        config = root / "config"
+        _ = write_config_fixture(config / "prompt_ledger.conf", f"directory={root / 'ledger'}\n")
+        source = root / ".claude" / "projects" / "fixture" / "session.jsonl"
+        source.parent.mkdir(parents=True)
+        quote = "Hold builds for the render."
+        earlier = moment - timedelta(hours=1)
+        unrecorded = moment + timedelta(hours=1)
+        _ = source.write_text("".join(json.dumps({
+            "type": "user", "origin": {"kind": "human"}, "turnOrigin": "human", "promptSource": "typed",
+            "timestamp": said_at.isoformat(), "message": {"role": "user", "content": quote},
+        }) + "\n" for said_at in (moment, earlier, unrecorded)))
+        with (patch.dict(os.environ, {"CONF_DIR": str(config)}),
+              patch.object(pwd, "getpwuid", return_value=SimpleNamespace(pw_dir=str(root)))):
+            for said_at in (earlier, moment):
+                prompt_ledger.append(source.stem, quote, said_at)
+            self.assertEqual(behavior_request.verified_times(source, {quote, "Hold builds"}), {quote: moment})
 
     def test_reads_saved_image_answer_words_and_time(self) -> None:
         keeper = staff.StaffRow(staff.StaffId("b4fa4921-ac38-4516-ac9d-c4a0478aca47"),

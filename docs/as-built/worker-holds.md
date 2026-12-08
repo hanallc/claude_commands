@@ -44,7 +44,8 @@ The first typed prompt of each UTC day starts `prompt_ledger.py daily` in its ow
 It checks the chain and that the last line of the last check is still in place.
 A break sends one message to `alert_to`. Run `./scripts/lib/py scripts/lib/prompt_ledger.py check` to read the chain.
 A script that writes the transcript and the record with a correct chain hash still gets past the check.
-The List 922 deny lines keep agent writes from the conversation files and the record folder.
+The settings have no deny rule for agent writes to the conversation files or the record folder.
+Nate decides each deny rule.
 
 Run these commands from the Claude scripts directory.
 
@@ -65,3 +66,9 @@ Use an ISO 8601 time with an offset, such as `2026-12-01T12:00:00-05:00`.
 The registry stores its entries in `$XDG_STATE_HOME/holds.json`.
 The default location is `~/.local/state/holds.json`.
 The start refusal shows Nate's words and the end time.
+
+## Build holds
+
+The natedev `clear` and `drain` commands and the Mac `block` command use the same prompt record proof.
+They accept only a session record from a natedev account.
+`quote_max_age_hours` in `config/holds.conf`: a hold of natedev or the Mac needs a typed request of nate. This is the most hours that the request can be old. An older request permits no hold.
