@@ -41,6 +41,8 @@ def setUpModule() -> None:
 
 
 class WorkerCapacityTests(StaffTestCase):
+    private_model_config: bool = True
+
     def __init__(self, methodName: str = "runTest") -> None:
         super().__init__(methodName)
         unset = staff.native_id(fixture_runtime_id("unset"))

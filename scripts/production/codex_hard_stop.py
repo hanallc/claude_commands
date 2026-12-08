@@ -608,9 +608,7 @@ def _owner_stop_signal(home: Path | ClaudeConfigHome, agent: AgentKind,
         try:
             with staff.slot_operation(owner.staff_id, owner.row.name), moves.claim_lock():
                 staff.require_current_owner(owner)
-                claim = moves.read_member_move_claims(owner.staff_id).admitted
-                if (isinstance(claim, moves.MemberMoveClaim) and (not isinstance(claim.request.driver, moves.NativeGroupMove)
-                        or claim.request.driver.identity == identity)):
+                if isinstance(moves.native_group_claim(owner.staff_id, identity), moves.MemberMoveClaim):
                     raise PermissionError("an account move owns the session")
                 if agent == "codex" and isinstance(home, Path):
                     label = agent_accounts.codex_home_role_label(home)

@@ -2184,7 +2184,7 @@ def try_quota_member_move(owner: staff.StaffOwner, record: staff.StaffSnapshot,
     row, family = owner.row, owner.family
     if row.kind == "worker" and family == "codex" and quota_state.no_worker_mode():
         return False
-    if isinstance(moves.read_member_move_claims(row.id).admitted, moves.MemberMoveClaim):
+    if isinstance(moves.native_group_claim(row.id, owner.native_session), moves.MemberMoveClaim):
         return True
     identity = (agent_accounts.codex_account(home) if family == "codex" and isinstance(home, Path)
                 else account_identity(home))

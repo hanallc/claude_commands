@@ -55,7 +55,9 @@ from scripts.lib.process_stop import ProcessLifetime
 from scripts.lib.test_models_registry import write_registry
 from scripts.lib import models_registry
 from scripts.production import codex_hard_stop, showrunners, staff
-from scripts.production.staff_test_support import StaffTestCase, fixture_member, fixture_worker, private_publication_peer
+from scripts.production.staff_test_support import (
+    StaffTestCase, fixture_member, fixture_runtime_id, fixture_worker, isolated_staff_file, private_publication_peer,
+)
 from scripts.agents import stop_resume
 from scripts.agents import remote, stop_results
 from scripts.agents.test_support import write_machine_config
@@ -11657,6 +11659,44 @@ class PickerTests(unittest.TestCase):
         self.reading("Codex", "workers@example.invalid", 0, 3)
         self.assertIsInstance(accounts.quota_recovery_target(worker, record, "codex", "codex1", self.now),
                               accounts.NoAccountWithRoom)
+
+    def test_quota_stop_checks_the_admitted_claim_for_the_current_session(self) -> None:
+        _ = self.enterContext(isolated_staff_file(self.home / "staff.jsonl", {}))
+        host = remote.local_machine()
+        director = fixture_member("showrunner", name="i1716-fixture-1-showrunner")
+        unit = fixture_member("unit", name="i1716-fixture-1-director", parent=director.id)
+        previous = unit.current_session
+        unit = staff.publish_owner(unit, previous, "claude", host, started_at=self.now)
+        current = staff.native_id(fixture_runtime_id("quota-stop-current"))
+        unit = staff.publish_owner(unit, current, "claude", host, started_at=self.now)
+
+        def admit(identity: staff.StaffId) -> moves.MemberMoveClaim:
+            request = moves.MemberMoveRequest(identity, "fixture", "claude3", moves.NativeGroupMove(unit.id, identity))
+            _ = moves.queue_member_move(unit.id, request)
+            claim = moves.admit_member_move(unit.id, request, request.revision)
+            assert isinstance(claim, moves.MemberMoveClaim)
+            return claim
+
+        stale = admit(previous)
+        home = agent_accounts.claude_home_for_directory(accounts.account_dir("claude1"))
+        lifetime = ProcessLifetime(41, "41")
+        process = codex_hard_stop.AccountStopProcess(
+            codex_hard_stop.AccountProcess(lifetime, "/opt/claude", ("claude",)), lifetime)
+        signals: list[codex_hard_stop.AccountStopProcess] = []
+        with (patch.object(staff, "runtime_id", return_value=current),
+              patch.object(agent_accounts, "claude_credits_setting", return_value=agent_accounts.CreditsOff()),
+              patch.object(accounts, "account_quota_available", return_value=False),
+              patch.object(accounts, "quota_recovery_target", return_value=accounts.NoAccountWithRoom(
+                  accounts.NoResetKnown(), ()))):
+            guarded = codex_hard_stop._owner_stop_signal(  # pyright: ignore[reportPrivateUsage]
+                home, "claude", (process,), signals.append, recover=True)
+            guarded(process)
+            self.assertEqual(signals, [process])
+            self.assertTrue(moves.finish_member_move(unit.id, stale))
+            _ = admit(current)
+            with self.assertRaisesRegex(PermissionError, "an account move owns the session"):
+                guarded(process)
+            self.assertEqual(signals, [process])
 
     def test_pinned_fable_recovery_requires_fable_capacity(self) -> None:
         _ = write_registry(conf.path("models"), {"production.claude": {"director": "fable:high"}})
