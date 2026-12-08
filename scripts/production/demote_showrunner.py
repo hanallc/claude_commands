@@ -197,18 +197,19 @@ def move_questions(request: Demotion) -> None:
 
 
 def launch(request: Demotion) -> int:
-    from scripts.production.development_roles import is_test_role
-
     record = staff.snapshot()
-    row = record.by_id(request.child.owner.id) if is_test_role(request.child.name) else None
-    session = row.current_session if row is not None else request.native.session_id
+    row = record.by_id(request.child.owner.id)
+    if (row is None or row.kind != "unit" or row.name != request.child.name
+            or row.parent != staff.ReportsTo(request.parent.owner.id)):
+        raise Refusal(f"{request.child.name}: the destination unit is unavailable")
+    session = row.current_session
     codex = isinstance(request.native, promote_showrunner.BoundCodexDirector)
     match live_session(session, record):
         case unit_lookup.ProvedAbsentUnit():
             flag = "--resume"
         case unit_lookup.ProvedLiveUnit(owner=unit_lookup.LabeledSession(claude=unit_lookup.LiveClaude())):
             flag = "--resume" if add_unit.pending_opening(request.parent, request.child.name, session) else "--attach"
-        case unit_lookup.ProvedLiveUnit(owner=unit_lookup.LabeledSession() as pane) if codex and row is not None:
+        case unit_lookup.ProvedLiveUnit(owner=unit_lookup.LabeledSession() as pane) if codex:
             native = promote_showrunner.proved_director(pane, row, request.parent.owner, request.child.name)
             if not isinstance(native, promote_showrunner.BoundCodexDirector):
                 raise Refusal(f"{request.child.name}: cannot prove the retained Codex pane")

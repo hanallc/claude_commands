@@ -808,6 +808,49 @@ class DemoteShowrunnerTests(StaffTestCase):
                 self.assertEqual(self.run_command()[0], 2)
                 self.assertEqual(self.events, ["detach", "timer", "stop", "start", "place"])
 
+    def test_demotion_uses_the_destination_unit_code_mode(self) -> None:
+        from scripts.agents import code_mode
+        from scripts.lib.test_models_registry import write_registry
+        from scripts.production.staff_test_support import ClaudeBackendFixture, fixture_runtime_id
+
+        account = accounts.NamedAccount("claude2", self.root / "units-account")
+        projects = account.dir / "projects" / "fixture"
+        projects.mkdir(parents=True)
+        write_text_atomic(projects / f"{self.child.current_session}.jsonl", '{"type":"repl-mode","replMode":false}\n')
+        write_text_atomic(account.dir / ".claude.json", "{}\n")
+        registry = write_registry(self.root / "models.conf", {"roles": {
+            "showrunner.code_mode": "false", f"unit.{self.parent_name}/{self.child_name}.code_mode": "true",
+        }})
+        replacement = fixture_runtime_id("demotion-code-mode-replacement")
+        backend = ClaudeBackendFixture(replacement, account.dir)
+
+        def start(arguments: list[str]) -> int:
+            source = arguments[arguments.index("--resume") + 1]
+            self.assertEqual(source, self.child.current_session)
+            production = read_production(self.parent_name)
+            request = add_unit.UnitLaunch(production=production, branch=self.child_branch, worktree=self.child_tree,
+                plan=add_unit.PlanGiven(self.plan_relative), port=add_unit.OmittedCell(),
+                session=add_unit.ResumedSession(source, self.child_tree), timeout=5,
+                identity=add_unit.UnitIdentity(self.child_name, self.child_name))
+            outcome = add_unit.launch_session(request, add_unit.director_agent(request),
+                                              f"/unit:direct {self.plan_relative}", account)
+            self.assertIsInstance(outcome, herdr.PromptSubmitted)
+            self.assertIsNone(outcome.publication_error)
+            return 0
+
+        self.start.side_effect = start
+        with (mock.patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry),
+                "SHUTDOWN_STATE_DIR": str(self.root / "shutdown")}),
+              mock.patch.object(herdr, "start_server"),
+              mock.patch.object(herdr, "launch_agent", side_effect=backend.launch)):
+            code, output, errors = self.run_command()
+        self.assertEqual(code, 0, output + errors)
+        current = staff.by_id(self.child.id)
+        assert current is not None
+        self.assertEqual((current.kind, current.current_session), ("unit", replacement))
+        self.assertEqual(backend.environment[code_mode.CODE_MODE_ENV], "1")
+        self.assertNotIn("--remote-control", backend.arguments)
+
     def test_placed_or_cleaned_journal_resumes_an_unchanged_unit_without_another_launch(self) -> None:
         with mock.patch.object(demote, "save", wraps=demote.save) as save:
             self.assertEqual(self.run_command()[0], 0)

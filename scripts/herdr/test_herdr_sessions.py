@@ -1145,13 +1145,21 @@ class StandaloneLaunchTests(unittest.TestCase):
     def test_resume_keeps_the_prompt_file_in_the_code_mode_takeover(self) -> None:
         self.check_code_mode_takeover("Review the staging log.\nThen report the outcome.\n")
 
-    def check_code_mode_takeover(self, extra_prompt: str = "") -> None:
+    def test_resume_retries_the_original_native_id_after_a_takeover(self) -> None:
+        self.check_code_mode_takeover(retry=True)
+
+    def test_resume_retries_a_saved_opening_after_the_prompt_file_disappears(self) -> None:
+        self.check_code_mode_takeover("Review the staging log.\n", retry=True, remove_file=True)
+
+    def check_code_mode_takeover(self, extra_prompt: str = "", *, retry: bool = False, remove_file: bool = False) -> None:
         from scripts.agents import code_mode, stop_resume
 
         account = self.numbered_account()
         document = self.root / "production.md"
         _ = document.write_text("# Fixture production\n")
         row = fixture_member("showrunner", name="runner", doc=staff.LiveDoc("natedev", document))
+        if retry:
+            row = staff.update_current_session(row.current_session, staff.native_id(fixture_runtime_id("original-director")))
         _ = staff.set_home(row.id, staff.SessionHome(account))
         run = self.root / "director-run"
         row = staff.set_run(row.id, staff.OpenRun(run))
@@ -1164,8 +1172,8 @@ class StandaloneLaunchTests(unittest.TestCase):
         transcript.parent.mkdir(parents=True)
         write_text_atomic(transcript, original)
         options: list[str] = []
+        prompt_file = self.root / "prompt"
         if extra_prompt:
-            prompt_file = self.root / "prompt"
             write_text_atomic(prompt_file, extra_prompt)
             options.extend(("--prompt-file", str(prompt_file)))
         self.destination()
@@ -1195,14 +1203,37 @@ class StandaloneLaunchTests(unittest.TestCase):
             pending = stop_resume.pending_director_opening(row)
             assert isinstance(pending, code_mode.PendingDirectorOpening)
             self.assertEqual(pending.text, opening.text)
+            if retry:
+                return herdr.AgentLaunched("w1:p1", herdr.PromptNotSubmitted("fixture opening interrupted"))
             return herdr.AgentLaunched("w1:p1", herdr.PromptSubmitted(datetime.now(timezone.utc)))
+
+        def resume(identity: str, **_options: object) -> stop_resume.ClaudeUp:
+            self.assertEqual(identity, row.id)
+            current = staff.by_id(row.id)
+            assert current is not None
+            pending = stop_resume.pending_director_opening(current)
+            assert isinstance(pending, code_mode.PendingDirectorOpening)
+            self.assertEqual((pending.source, pending.session, current.current_session), (old, fresh, fresh))
+            self.assertIn(extra_prompt, pending.text)
+            pending.confirm()
+            return stop_resume.ClaudeUp(fresh, "w1:p1", "claude4")
 
         with (patch.dict(os.environ, {"SHUTDOWN_STATE_DIR": str(self.root / "shutdown")}),
               patch.object(herdr, "read_conversation", return_value=herdr.StoppedConversation()),
-              patch.object(herdr, "launch_prepared_agent", side_effect=launch) as started):
-            result = self.call("resume", row.name, "--session-id", old, "--cwd", str(self.root),
-                               "--config-dir", str(account), *options, "--", "--remote-control", "old name")
-            self.assertEqual(result, (0, ""))
+              patch.object(herdr, "launch_prepared_agent", side_effect=launch) as started,
+              patch.object(stop_resume, "resume", side_effect=resume) as resumed):
+            arguments = ("resume", row.name, "--session-id", old, "--cwd", str(self.root),
+                         "--config-dir", str(account), *options, "--", "--remote-control", "old name")
+            result = self.call(*arguments)
+            if retry:
+                self.assertIn("fixture opening interrupted", result[1])
+                if remove_file:
+                    prompt_file.unlink()
+                self.assertEqual(self.call(*arguments), (0, ""))
+                resumed.assert_called_once()
+            else:
+                self.assertEqual(result, (0, ""))
+                resumed.assert_not_called()
         started.assert_called_once()
         self.assertEqual(transcript.read_text(), original)
 

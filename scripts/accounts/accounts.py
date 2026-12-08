@@ -1805,7 +1805,8 @@ def exec_account(label: str, arguments: list[str], *, probe: bool = False, accou
             raise AccountsError("accounts: --probe is only supported for Claude accounts")
         return _exec_codex_account(label, arguments, account_config=account_config)
     starts_session = session_folder.claude_starts_session(arguments)
-    if probe or isinstance(_launch_member("claude", arguments, os.environ), member_launch.LaunchWithoutStaff):
+    member = member_launch.LaunchWithoutStaff() if probe else _launch_member("claude", arguments, os.environ)
+    if probe or isinstance(member, member_launch.LaunchWithoutStaff):
         if label == "claude":
             if starts_session:
                 check_claude_launch_credit(main_config_dir(), datetime.now(timezone.utc))
@@ -1835,6 +1836,31 @@ def exec_account(label: str, arguments: list[str], *, probe: bool = False, accou
             _ = environment.pop(name, None)
         return _exec_program("claude", program, ["auth", claude_login_cli.COMMAND],
                              models_registry.agent_environment(environment))
+    if starts_session and not probe and environment.get("RELAUNCH_PROMPT_DELIVERY") != "pane":
+        from scripts.agents import code_mode
+        from scripts.herdr import herdr_types
+        from scripts.lib import claude_flags
+        from scripts.production import staff
+
+        reference = claude_flags.parse_claude_flags(arguments).value(claude_flags.RESUME_FLAGS)
+        if reference or isinstance(member, staff.StaffRow):
+            commands = code_mode.director_commands()
+            try:
+                try:
+                    record = staff.local_snapshot()
+                except staff.StaffAbsent:
+                    record = staff.StaffSnapshot(())
+                owner = commands.resume_owner(reference, record) if reference else None
+                if owner is None and isinstance(member, staff.StaffRow):
+                    owner = member
+                if owner is not None:
+                    launch = commands.director_command(owner, record, arguments, environment, Path.cwd())
+                    if isinstance(launch, code_mode.DirectorTakeoverStarted):
+                        print(f"{owner.name}: resumed in Herdr pane {launch.pane}")
+                        return 0
+                    arguments, environment = launch
+            except (OSError, ValueError, staff.StaffRefused, herdr_types.HerdrFailure) as error:
+                raise AccountsError(" ".join(str(error).splitlines())) from error
     if sys.stdin.isatty() and "RELAUNCH_SUPERVISED" not in environment:
         _ = environment.pop(models_registry.OPERATION_ENVIRONMENT[1], None)
         environment["RELAUNCH_AGENT_TOOL"] = "claude"
@@ -2046,6 +2072,10 @@ def _exec_program(tool: Literal["claude", "codex"], program: str, arguments: lis
         with ExitStack() as scope:
             if (tool == "claude" and not isinstance(source, BackgroundClaudeWorker)
                     and session_folder.claude_starts_session(arguments)):
+                from scripts.agents import code_mode
+
+                if environment.get(PROBE_ENV) != "1":
+                    code_mode.ensure_launch(environment)
                 launch = session_folder.claude_launch(arguments)
                 environment = scope.enter_context(session_folder.prepare_launch(launch, environment, Path.cwd(), member=member))
                 arguments = launch.arguments

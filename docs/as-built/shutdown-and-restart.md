@@ -1174,6 +1174,15 @@ The record holds only rows that a restart starts:
   When the setting is true, an ordinary conversation starts a new Code Mode session on the same staff row.
   The opening prompt names the old session, its transcript, and the run folder.
   An unavailable transcript delays the takeover and the command reports the reason.
+- Accounts exec and terminal relaunch use the configured Claude account for a director.
+  They resume a Code Mode conversation under its current ID.
+  When Code Mode is on, they pass an ordinary conversation to the takeover in Herdr.
+- Promotion and demotion use the destination role setting.
+  Producer and standalone clones keep their fork behavior.
+  A clone of a director uses the standalone destination.
+- Herdr resume and add-unit resume accept the original ID while a takeover opening is pending.
+  A stopped replacement retains its saved opening and original ID.
+  Herdr uses the saved opening when the prompt file is missing.
 - The report names the removed entry and gives the reason.
 - `restart --dry-run` prints the same line with `would leave the restart record` and changes nothing.
 - Staff removal, `worker_panes.close`, and the Codex worker stop in `worker_capacity.py` remove IDs with `shutdown_record.forget`.

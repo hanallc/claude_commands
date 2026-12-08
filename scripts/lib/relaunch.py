@@ -19,8 +19,9 @@ from queue import SimpleQueue
 from threading import Lock, Thread
 from typing import NotRequired, TypedDict, cast
 
+from scripts.herdr import herdr_types
 from scripts.production import staff
-from scripts.agents import pane_record
+from scripts.agents import code_mode, pane_record
 from scripts.agents.launch_names import LaunchNames
 from scripts.lib.agent_program import resolve_program
 from scripts.lib.models_registry import agent_environment, claude_arguments
@@ -31,23 +32,44 @@ HOLD_SECONDS = 300
 POLL_SECONDS = 0.5
 
 
-def restored_launch(argv: list[str], environment: dict[str, str]) -> tuple[list[str], dict[str, str]]:
+def restored_launch(argv: list[str], environment: dict[str, str], *,
+                    selected_mode: staff.CodeMode | staff.NoCodeMode | None = None
+                    ) -> tuple[list[str], dict[str, str]]:
     """Restore only this pane's resumed conversation; explicit prompts remain unchanged."""
-    if not argv or Path(argv[0]).name != "claude" or environment.get("HERDR_ENV") != "1":
+    if not argv or Path(argv[0]).name != "claude":
         return argv, environment
     parsed = pane_record.parse_claude_arguments(argv)
     identity = parsed.value(pane_record.RESUME_FLAGS)
     if not identity:
         return argv, environment
-    # herdr and worker cost about half of this file's start; only a restored Claude pane uses them.
-    from scripts.herdr import herdr
-    place = herdr.HerdrPlace(environment.get("HERDR_SESSION", "default"),
-                            environment.get("HERDR_PANE_ID", ""))
-    entry = pane_record.matching_launch(place, identity)
+    entry = None
+    if environment.get("HERDR_ENV") == "1":
+        from scripts.herdr import herdr
+
+        place = herdr.HerdrPlace(environment.get("HERDR_SESSION", "default"),
+                                environment.get("HERDR_PANE_ID", ""))
+        entry = pane_record.matching_launch(place, identity)
     if entry is None:
+        if selected_mode is None:
+            home = Path(environment.get("CLAUDE_CONFIG_DIR") or Path(environment.get("HOME") or Path.home()) / ".claude")
+            mode = code_mode.resume_mode(None, identity, environment, home)
+            if isinstance(mode, staff.CodeMode):
+                name = parsed.value(frozenset({"-n", "--name"}))
+                return [argv[0], *code_mode.director_arguments(argv[1:], name)], code_mode.launch_environment(mode, environment)
         return argv, environment
-    restored = {**environment, **LaunchNames.read().environment(entry)}
+    names = LaunchNames.read()
+    restored = {**environment, **names.environment(entry)}
     restored.update({key: environment[key] for key in NAMED_ACCOUNT_VARIABLES if key in environment})
+    owner = names.tab_record.by_current_session(identity)
+    home = entry.get("config_dir") or entry["environment"].get("CLAUDE_CONFIG_DIR")
+    homes = (Path(home),) if isinstance(home, str) and home else ()
+    mode = code_mode.resume_mode(owner, identity, entry["environment"], *homes) if selected_mode is None else selected_mode
+    if isinstance(mode, staff.CodeMode):
+        name = owner.name if owner is not None else entry.get("name", "")
+        if isinstance(name, str) and name:
+            argv = [argv[0], *code_mode.director_arguments(argv[1:], name)]
+    if selected_mode is not None or isinstance(mode, staff.CodeMode):
+        restored = code_mode.launch_environment(mode, restored)
     if not parsed.has_prompt and environment.get("RELAUNCH_PROMPT_DELIVERY") != "pane":
         workers: ResumeWorkers | WorkersHeld = NO_WORKERS
         pause: staff.Paused | staff.Active = staff.Active()
@@ -153,12 +175,14 @@ def _execute_request(path: Path) -> None:
     os.execvpe(sys.executable, [sys.executable, script, "run", "--", *request["argv"]], environment)
 
 
-def child_launch(argv: list[str], environment: dict[str, str]) -> tuple[list[str], dict[str, str]]:
+def child_launch(argv: list[str], environment: dict[str, str], *,
+                 selected_mode: staff.CodeMode | staff.NoCodeMode | None = None
+                 ) -> tuple[list[str], dict[str, str]]:
     """Build the exact child arguments and environment for a supervisor launch."""
     program = ""
     if argv and argv[0] in ("claude", "codex"):
         program = resolve_program("claude" if argv[0] == "claude" else "codex")
-    argv, environment = restored_launch(argv, environment)
+    argv, environment = restored_launch(argv, environment, selected_mode=selected_mode)
     if program:
         argv = [program, *argv[1:]]
     if argv and Path(argv[0]).name == "claude":
@@ -169,7 +193,26 @@ def child_launch(argv: list[str], environment: dict[str, str]) -> tuple[list[str
 def run(argv: list[str]) -> int:
     """Run a child on this terminal, then consume a restart or wait under a hold."""
     family = os.environ.get("RELAUNCH_AGENT_TOOL", Path(argv[0]).name if argv else "")
-    argv, environment = child_launch(argv, dict(os.environ))
+    environment = dict(os.environ)
+    selected_mode: staff.CodeMode | staff.NoCodeMode | None = None
+    if (argv and family == "claude" and environment.get("RELAUNCH_PROMPT_DELIVERY") != "pane"
+            and (identity := pane_record.parse_claude_arguments(argv).value(pane_record.RESUME_FLAGS))):
+        try:
+            record = staff.local_snapshot()
+        except staff.StaffAbsent:
+            record = staff.StaffSnapshot(())
+        commands = code_mode.director_commands()
+        row = commands.resume_owner(identity, record)
+        if row is not None and row.kind in ("unit", "showrunner"):
+            prepared = commands.director_command(row, record, argv[1:], environment, Path.cwd())
+            if isinstance(prepared, code_mode.DirectorTakeoverStarted):
+                print(f"{row.name}: resumed in Herdr pane {prepared.pane}")
+                return 0
+            arguments, environment = prepared
+            argv = [argv[0], *arguments]
+            selected_mode = staff.CodeMode() if environment.get(code_mode.CODE_MODE_ENV) == "1" else staff.NoCodeMode()
+    argv, environment = (child_launch(argv, environment) if selected_mode is None
+                         else child_launch(argv, environment, selected_mode=selected_mode))
     environment = agent_environment({**environment, "RELAUNCH_SUPERVISED": "1"})
     _ = environment.pop("RELAUNCH_AGENT_TOOL", None)
     if family in ("claude", "codex"):
@@ -243,8 +286,8 @@ def main(arguments: list[str]) -> int:
         return 2
     try:
         return run(arguments[2:])
-    except OSError as error:
-        print(f"could not start child: {error}", file=sys.stderr)
+    except (OSError, ValueError, staff.StaffRefused, herdr_types.HerdrFailure) as error:
+        print(f"could not start child: {' '.join(str(error).splitlines())}", file=sys.stderr)
         return 1
 
 

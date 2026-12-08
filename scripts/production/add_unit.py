@@ -2392,8 +2392,20 @@ def _main(argv: list[str]) -> int:
                 print(f"{request.unit_id} started: {attach_hint(request)}")
                 return 0
             pending = _pending_launch(request)
+            stopped_takeover: staff.StaffRow | None = None
             if isinstance(pending, DeadPendingOpening):
-                pending.record.unlink()
+                fields = read_opening(pending.record)
+                if fields.get("takeover") == "true":
+                    candidate = (identity_record.by_current_session(request.session.session_id)
+                                 if isinstance(request.session, ResumedSession) else None)
+                    if (candidate is not None and candidate.kind == "unit" and candidate.name == request.unit_id
+                            and candidate.parent == staff.ReportsTo(request.production.owner.id)
+                            and candidate.current_session == fields.get("session_id")):
+                        stopped_takeover = candidate
+                    else:
+                        raise Refusal(f"{request.unit_id}: a takeover remains pending for {fields.get('session_id', '')}")
+                else:
+                    pending.record.unlink()
             labeled_session = launched_unit(request)
             stopped_tab: LabeledSessionFound | NoLabeledSession = NoLabeledSession()
             if (
@@ -2421,7 +2433,7 @@ def _main(argv: list[str]) -> int:
                                   + f"end that session, then run {retry}")
             reservation = reserve_admission(request, identity_record, publication_scope)
             _ = publish_unit(ready, record=identity_record)
-            if isinstance(stopped_tab, LabeledSessionFound):
+            if isinstance(stopped_tab, LabeledSessionFound) and stopped_takeover is None:
                 place = stopped_tab.unit.place
                 try:
                     herdr.close_agent(place.session, place.pane)
@@ -2429,7 +2441,29 @@ def _main(argv: list[str]) -> int:
                     raise Refusal(f"cannot end session {place.session}: {error}") from error
             if cast(str, args.autocompact) and isinstance(request.session, ResumedSession):
                 autocompact.record(request.session.session_id, cast(str, args.autocompact))
-            if isinstance(labeled_session, NoLabeledSession):
+            if stopped_takeover is not None:
+                from scripts.agents import stop_resume
+
+                assert isinstance(pending, DeadPendingOpening)
+                saved = stop_resume.pending_director_opening(stopped_takeover)
+                replacement = stopped_takeover.current_session
+                fields = read_opening(pending.record)
+                if isinstance(saved, code_mode.PendingDirectorOpening):
+                    opening_valid = saved.session == replacement and saved.text == fields.get("prompt")
+                else:
+                    transcript = herdr.SessionTranscript(Path(fields["config_dir"]), replacement)
+                    at = datetime.fromisoformat(fields["launched_at"])
+                    opening_valid = isinstance(herdr.submitted_prompt(transcript, fields["prompt"], at), herdr.PromptSubmitted)
+                if not opening_valid:
+                    raise Refusal(f"{request.unit_id}: the saved takeover opening is unavailable")
+                resumed = stop_resume.resume(stopped_takeover.id, keep_workers=True)
+                if not isinstance(resumed, stop_resume.ClaudeUp) or resumed.session_id != replacement:
+                    reason = resumed.reason if isinstance(resumed, stop_resume.ResumeFailed) else "takeover not confirmed"
+                    raise Refusal(f"{request.unit_id}: {reason}")
+                pending.record.unlink(missing_ok=True)
+                recovered_in_code_mode = True
+                outcome = herdr.PromptSubmitted(datetime.now(UTC))
+            elif isinstance(labeled_session, NoLabeledSession):
                 prompt = prompt_for(request)
                 target = unit_account.label if isinstance(request.session, ResumedSession) else ""
                 if isinstance(intent, member_launch.UnitLaunchIntent):

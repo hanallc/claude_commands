@@ -1199,7 +1199,7 @@ class AddUnitLaunchTests(AddUnitTestCase):
             row = next(row for row in staff.find(kind="unit") if row.name == "alpha")
         self.assertEqual(row.code_mode, staff.CodeMode())
 
-    def test_attach_confirms_the_code_mode_replacement(self) -> None:
+    def test_promote_to_unit_confirms_the_code_mode_replacement(self) -> None:
         prior, trace = self.prepare_attach()
         source = "62ccbd64-f22e-5647-b20e-7899aa39d766"
         replacement = fixture_runtime_id("attach-code-mode-replacement")
@@ -1223,6 +1223,12 @@ class AddUnitLaunchTests(AddUnitTestCase):
         self.assertIn(f"attached {replacement} as alpha: one process, pid 202", result.stdout)
 
     def test_resume_original_id_finishes_the_bound_takeover_opening(self) -> None:
+        self.check_resume_original_id()
+
+    def test_resume_original_id_retries_a_stopped_takeover(self) -> None:
+        self.check_resume_original_id(stopped=True)
+
+    def check_resume_original_id(self, *, stopped: bool = False) -> None:
         from scripts.agents import stop_resume
 
         _ = self.successful("alpha", "--plan", "docs/plans/given.md")
@@ -1251,15 +1257,31 @@ class AddUnitLaunchTests(AddUnitTestCase):
             return herdr.AgentLaunched("w1:p1", herdr.PromptNotSubmitted("fixture opening interrupted"))
 
         def liveness(identity: str) -> sessions.LiveSessionProcess | sessions.SessionNotLive:
-            return sessions.LiveSessionProcess(202) if identity == replacement else sessions.SessionNotLive()
+            return sessions.LiveSessionProcess(202) if identity == replacement and not stopped else sessions.SessionNotLive()
+
+        def resume(identity: str, *, keep_workers: bool) -> stop_resume.ResumeFailed | stop_resume.ClaudeUp:
+            self.assertEqual((identity, keep_workers), (row.id, True))
+            self.assertEqual(add_unit.read_opening(pending)["session_id"], replacement)
+            current = staff.by_id(row.id)
+            assert current is not None
+            saved = stop_resume.pending_director_opening(current)
+            assert isinstance(saved, code_mode.PendingDirectorOpening)
+            self.assertEqual((saved.source, saved.session, saved.text), (source, replacement, prompts[0]))
+            if recovered_attempts:
+                saved.confirm()
+                return stop_resume.ClaudeUp(replacement, "w1:p1", "claude2")
+            recovered_attempts.append(identity)
+            return stop_resume.ResumeFailed(replacement, "fixture replacement remains stopped")
 
         arguments = ("alpha", "--resume", source, "--cwd", str(row.worktree.path))
+        recovered_attempts: list[str] = []
         with (patch.object(sessions, "session_liveness", side_effect=liveness),
               patch.object(unit_lookup, "labeled_session", return_value=None),
               patch.object(herdr, "process_placement", return_value=HerdrPlace("agents", "w1:p1")),
               patch.object(herdr.Herdr, "native_session", return_value=replacement),
               patch.object(herdr, "launch_agent", side_effect=start) as launch,
-              patch.object(add_unit, "wait_for_remote_control") as wait):
+              patch.object(add_unit, "wait_for_remote_control") as wait,
+              patch.object(stop_resume, "resume", side_effect=resume) as resume_saved):
             first = self.cli(*arguments)
             self.assertIn("fixture opening interrupted", first.stderr)
             fields = add_unit.read_opening(pending)
@@ -1268,14 +1290,21 @@ class AddUnitLaunchTests(AddUnitTestCase):
             _ = write_registry(self.agent_config, {"roles": {key: "false"}}, update=True)
             with patch.object(herdr.Herdr, "submit_opening_prompt",
                               return_value=herdr.PromptSubmitted(LAUNCHED_AT)) as submit:
+                if stopped:
+                    self.assertIn("fixture replacement remains stopped", self.cli(*arguments).stderr)
+                    self.assertTrue(pending.exists())
                 recovered = self.successful(*arguments)
         self.assertIn("alpha started", recovered.stdout)
         launch.assert_called_once()
         wait.assert_not_called()
-        submit.assert_called_once()
-        opening = cast(herdr.OpeningPrompt, submit.call_args.args[1])
-        self.assertEqual((opening.transcript, opening.text), (herdr.SessionTranscript(home, replacement), prompts[0]))
-        self.assertFalse(opening.may_type)
+        if stopped:
+            self.assertEqual(resume_saved.call_count, 2)
+            submit.assert_not_called()
+        else:
+            submit.assert_called_once()
+            opening = cast(herdr.OpeningPrompt, submit.call_args.args[1])
+            self.assertEqual((opening.transcript, opening.text), (herdr.SessionTranscript(home, replacement), prompts[0]))
+            self.assertFalse(opening.may_type)
         self.assertFalse(pending.exists())
         with patch.dict(os.environ, self.env):
             admitted = unit_membership(self.production_name, "alpha")

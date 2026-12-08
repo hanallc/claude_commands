@@ -3523,6 +3523,53 @@ class AccountsTests(unittest.TestCase):
                 self.assertEqual(child_environment["PRESERVED_MARKER"], "keep")
                 launch.assert_called_once()
 
+    def test_exec_resumes_an_ordinary_director_with_a_code_mode_takeover(self) -> None:
+        from scripts.agents import code_mode, member_launch
+        from scripts.production.staff_test_support import fixture_runtime_id
+
+        self.login_directory("claude3", "director@example.invalid")
+        home = accounts.account_dir("claude3")
+        document = self.root / "production.md"
+        atomic_file.write_text_atomic(document, "# Production\n")
+        row = fixture_member("showrunner", name="runner", doc=staff.LiveDoc(remote.local_machine(), document))
+        row = staff.set_home(row.id, staff.SessionHome(home))
+        transcript = home / "projects" / "fixture" / f"{row.current_session}.jsonl"
+        transcript.parent.mkdir(parents=True)
+        atomic_file.write_text_atomic(transcript, '{"type":"repl-mode","replMode":false}\n')
+        _ = write_registry(Path(os.environ["CONF_DIR"]) / "models.conf",
+                           {"roles": {"showrunner.runner.code_mode": "true"}}, update=True)
+        replacement = fixture_runtime_id("accounts-code-mode-replacement")
+        configured = member_launch.ConfiguredLaunch(accounts.numbered_account_label("claude3", "claude"),
+            member_launch.ModelId("opus"), member_launch.Effort("high"), home)
+
+        def start(_server: str, destination: herdr.NewTab, prepared: herdr.PreparedAgentEnvironment, kind: str,
+                  arguments: list[str], opening: herdr.OpeningPrompt, _timeout: int, **_options: object) -> herdr.AgentLaunched:
+            self.assertEqual((kind, destination.title, prepared.env["CLAUDE_CONFIG_DIR"]), ("claude", row.name, str(home)))
+            self.assertEqual(prepared.env[code_mode.CODE_MODE_ENV], "1")
+            self.assertNotIn("--resume", arguments)
+            self.assertNotIn("--remote-control", arguments)
+            self.assertIn(f"/showrunner:produce {document} resume", opening.text)
+            self.assertIn(str(transcript), opening.text)
+            _ = opening.before_prompt(herdr.SessionTranscript(home, replacement))
+            current = staff.by_id(row.id)
+            assert current is not None
+            self.assertEqual(current.current_session, replacement)
+            return herdr.AgentLaunched("w1:p1", herdr.PromptSubmitted(datetime.now(timezone.utc)))
+
+        with (patch.dict(os.environ, {"SHUTDOWN_STATE_DIR": str(self.root / "shutdown")}),
+              patch.object(member_launch, "configured_launch", return_value=configured),
+              patch.object(herdr, "restore_server"),
+              patch.object(herdr, "prepare_session_environment",
+                           return_value=herdr.PreparedAgentEnvironment(self.root, {})),
+              patch.object(herdr, "read_conversation", return_value=herdr.StoppedConversation()),
+              patch.object(herdr, "launch_prepared_agent", side_effect=start) as launched,
+              patch.object(os, "execvpe") as executed):
+            code, output, errors = self.run_cli("exec", "claude3", "--resume", row.current_session, "--remote-control", "old")
+        self.assertEqual((code, errors), (0, ""))
+        self.assertIn("resumed in Herdr pane w1:p1", output)
+        launched.assert_called_once()
+        executed.assert_not_called()
+
     def test_exec_reports_an_unavailable_claude_executable_with_exit_two(self) -> None:
         self.login_directory("claude2", "main@example.invalid", default=True)
         with patch.object(os, "execvpe", side_effect=FileNotFoundError("fixture executable missing")):

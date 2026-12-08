@@ -920,6 +920,65 @@ class PromoteShowrunnerTests(unittest.TestCase):
         start = next(event for event in self.events if event.startswith("start"))
         self.assertIn(str(selected.dir), start)
 
+    def test_promotion_uses_the_destination_showrunner_code_mode(self) -> None:
+        from scripts.agents import code_mode, member_launch
+        from scripts.lib.test_models_registry import write_registry
+        from scripts.production.staff_test_support import ClaudeBackendFixture
+
+        self.native_unit()
+        selected = self.ready_showrunner_account()
+        self.unit_account = selected
+        row = staff.by_current_session(SESSION)
+        assert row is not None
+        source = selected.dir / "projects" / "fixture" / f"{SESSION}.jsonl"
+        source.parent.mkdir(parents=True, exist_ok=True)
+        write_text_atomic(source, '{"type":"repl-mode","replMode":false}\n')
+        registry = write_registry(self.root / "models.conf", {"roles": {
+            "unit.code_mode": "false", "showrunner.child.code_mode": "true",
+        }})
+        replacement = fixture_runtime_id("promotion-code-mode-replacement")
+        backend = ClaudeBackendFixture(replacement, selected.dir)
+        configured = member_launch.ConfiguredLaunch(accounts.numbered_account_label(selected.label, "claude"),
+            member_launch.ModelId("opus"), member_launch.Effort("high"), selected.dir)
+
+        def interrupt(*args: object, **kwargs: object) -> herdr.AgentLaunched:
+            _ = cast(Callable[..., object], backend.launch)(*args, **kwargs)
+            return herdr.AgentLaunched("w1:p1", herdr.PromptNotSubmitted("fixture opening interrupted"))
+
+        def resume(identity: str, *, keep_workers: bool) -> stop_resume.ClaudeUp:
+            self.assertEqual((identity, keep_workers), (row.id, True))
+            current = staff.by_id(row.id)
+            assert current is not None
+            pending = stop_resume.pending_director_opening(current)
+            assert isinstance(pending, code_mode.PendingDirectorOpening)
+            self.assertEqual((pending.source, pending.session), (SESSION, replacement))
+            pending.confirm()
+            return stop_resume.ClaudeUp(replacement, "w1:p1", selected.label)
+
+        with (mock.patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry),
+                "SHUTDOWN_STATE_DIR": str(self.root / "shutdown")}),
+              mock.patch.object(add_showrunner, "main", START_SHOWRUNNER),
+              mock.patch.object(add_showrunner, "showrunner_appeared", return_value=True),
+              mock.patch.object(member_launch, "configured_launch", return_value=configured),
+              mock.patch.object(sessions, "session_liveness", return_value=sessions.SessionNotLive()),
+              mock.patch.object(herdr, "start_server"),
+              mock.patch.object(herdr, "launch_agent", side_effect=interrupt) as start,
+              mock.patch.object(stop_resume, "resume", side_effect=resume) as retry,
+              mock.patch.object(showrunners, "main", return_value=0) as attach):
+            code, output, errors = self.run_main()
+            self.assertEqual(code, 1, output + errors)
+            self.assertIn("fixture opening interrupted", errors)
+            code, output, errors = self.run_main()
+        self.assertEqual(code, 0, output + errors)
+        start.assert_called_once()
+        retry.assert_called_once()
+        attach.assert_called_once_with(["attach", "child", "parent"])
+        current = staff.by_id(row.id)
+        assert current is not None
+        self.assertEqual((current.kind, current.current_session), ("showrunner", replacement))
+        self.assertEqual(backend.environment[code_mode.CODE_MODE_ENV], "1")
+        self.assertNotIn("--remote-control", backend.arguments)
+
     def test_herdr_promotion_refuses_unconfigured_showrunners_without_stopping(self) -> None:
         self.native_unit()
         with mock.patch.object(accounts, "role_account", side_effect=accounts.AccountsError(

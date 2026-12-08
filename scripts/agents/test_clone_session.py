@@ -537,6 +537,23 @@ class CloneCommandTests(StaffTestCase):
         self.assertEqual(getattr(selected, "dir", None), home)
         cast(Mock, self.publication).assert_called_once()
 
+    def test_director_clone_uses_the_standalone_destination(self) -> None:
+        from scripts.agents import code_mode
+
+        home = self.clone_scratch / ".claude4"
+        self.source("claude", home, ["claude"], footer="Opus 4.8 xhigh")
+        registry = write_registry(self.root / "models.conf", {"roles": {"showrunner.code_mode": "true"}})
+        loaded = herdr.PreparedAgentEnvironment(self.folder, {"CLAUDE_CONFIG_DIR": str(home), code_mode.CODE_MODE_ENV: "1"})
+        cast(Mock, self.prepare).side_effect = None
+        cast(Mock, self.prepare).return_value = loaded
+        with patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry)}):
+            self.assertEqual(shutdown.main(["clone", self.owner.name, "alpha-copy"]), 0)
+        started = cast(Mock, self.launch).call_args
+        self.assertNotIn(code_mode.CODE_MODE_ENV, self.launched_environment().env)
+        self.assertIn(code_mode.CODE_MODE_ENV, self.launched_environment().unset_environment)
+        self.assertIn("--remote-control", cast(list[str], started.args[4]))
+        self.assert_new_row(home)
+
     def test_codex_clone_forks_the_native_id_with_current_settings_and_a_separate_row(self) -> None:
         home = self.clone_scratch / ".codex4"
         self.source("codex", home, ["codex", "--model", "gpt-5", "-c", 'model_reasoning_effort="low"'],

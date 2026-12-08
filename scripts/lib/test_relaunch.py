@@ -54,6 +54,75 @@ class FinishedChild:
 
 
 class UnitResumeCommandTests(StaffTestCase):
+    def test_terminal_relaunch_preserves_or_replaces_the_director_conversation(self) -> None:
+        from datetime import datetime, timezone
+
+        from scripts.agents import code_mode, member_launch
+        from scripts.herdr import herdr
+        from scripts.lib.atomic_file import write_text_atomic
+        from scripts.lib.test_models_registry import write_registry
+
+        home = self.root / "director-account"
+        projects = home / "projects" / "fixture"
+        projects.mkdir(parents=True)
+        write_text_atomic(home / ".claude.json", "{}\n")
+        configured = member_launch.ConfiguredLaunch(accounts.numbered_account_label("claude2", "claude"),
+            member_launch.ModelId("opus"), member_launch.Effort("high"), home)
+        registry = self.root / "models.conf"
+        _ = write_registry(registry, {"roles": {"showrunner.ordinary.code_mode": "true"}})
+        replacement = fixture_runtime_id("terminal-code-mode-replacement")
+
+        for name, pinned in (("ordinary", False), ("pinned", True)):
+            with self.subTest(pinned=pinned):
+                document = self.root / f"{name}.md"
+                write_text_atomic(document, "# Production\n")
+                row = fixture_member("showrunner", name=name, doc=staff.LiveDoc("natedev", document))
+                row = staff.set_home(row.id, staff.SessionHome(home))
+                transcript = projects / f"{row.current_session}.jsonl"
+                write_text_atomic(transcript, json.dumps({"type": "repl-mode", "replMode": pinned}) + "\n")
+
+                def start(_server: str, _destination: herdr.NewTab, prepared: herdr.PreparedAgentEnvironment,
+                          _kind: str, arguments: list[str], opening: herdr.OpeningPrompt, _timeout: int,
+                          **_options: object) -> herdr.AgentLaunched:
+                    self.assertEqual(prepared.env[code_mode.CODE_MODE_ENV], "1")
+                    self.assertEqual(prepared.env["CLAUDE_CONFIG_DIR"], str(home))
+                    self.assertNotIn("--resume", arguments)
+                    self.assertNotIn("--remote-control", arguments)
+                    self.assertIn(f"Take over session {row.current_session}.", opening.text)
+                    self.assertTrue(opening.text.endswith("\n\nReview the staging log."))
+                    _ = opening.before_prompt(herdr.SessionTranscript(home, replacement))
+                    return herdr.AgentLaunched("w1:p1", herdr.PromptSubmitted(datetime.now(timezone.utc)))
+
+                with (patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry),
+                        "SHUTDOWN_STATE_DIR": str(self.root / "shutdown"), "CLAUDE_CONFIG_DIR": str(home),
+                        "RELAUNCH_AGENT_TOOL": "claude", "RELAUNCH_PROMPT_DELIVERY": ""}),
+                      patch.object(relaunch, "resolve_program", return_value="/fixture/claude"),
+                      patch.object(member_launch, "configured_launch", return_value=configured),
+                      patch.object(herdr, "restore_server"),
+                      patch.object(herdr, "prepare_session_environment",
+                                   return_value=herdr.PreparedAgentEnvironment(self.root, {})),
+                      patch.object(herdr, "read_conversation", return_value=herdr.StoppedConversation()),
+                      patch.object(herdr, "launch_prepared_agent", side_effect=start) as takeover,
+                      patch.object(subprocess, "Popen", return_value=FinishedChild()) as child):
+                    status = relaunch.main(["run", "--", "claude", "--resume", row.current_session,
+                                            "--remote-control", "old", "--", "Review the staging log."])
+                if pinned:
+                    self.assertEqual(status, 23)
+                    takeover.assert_not_called()
+                    child.assert_called_once()
+                    arguments = cast(list[str], child.call_args.args[0])
+                    self.assertEqual(arguments[arguments.index("--resume") + 1], row.current_session)
+                    self.assertEqual(arguments[arguments.index("-n") + 1], row.name)
+                    self.assertNotIn("--remote-control", arguments)
+                    self.assertEqual(child.call_args.kwargs["env"][code_mode.CODE_MODE_ENV], "1")
+                else:
+                    self.assertEqual(status, 0)
+                    takeover.assert_called_once()
+                    child.assert_not_called()
+                    current = staff.by_id(row.id)
+                    assert current is not None
+                    self.assertEqual(current.current_session, replacement)
+
     def test_resume_and_account_move_name_the_recorded_command(self) -> None:
         runner = fixture_member("showrunner", name="demo")
         for unit_type in staff.UNIT_TYPES:

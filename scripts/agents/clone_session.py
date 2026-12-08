@@ -345,6 +345,13 @@ def run(reference: str, name: str) -> int:
             prepared = replace(prepared, env=configuration.environment(prepared.env))
         else:
             settings = _live_settings(source, client, home)
+            owner = record.by_current_session(source.identity)
+            if source.kind == "claude" and owner is not None and owner.kind in ("unit", "showrunner"):
+                from scripts.agents import code_mode
+
+                # Director clones start as standalone sessions.
+                prepared = replace(prepared, env=code_mode.launch_environment(staff.NoCodeMode(), prepared.env),
+                                   unset_environment=prepared.unset_environment | {code_mode.CODE_MODE_ENV})
         if client.foreground_launch(source.pane, source.kind) != source.launch:
             raise ValueError(f"{reference}: source changed before the fork")
         arguments = _arguments(source, settings, name)

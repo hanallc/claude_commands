@@ -28,7 +28,7 @@ from typing import NamedTuple, cast
 
 from scripts.production import add_unit, completion_receipt, production_doc, session_staff, staff, staff_sources, unit_config, worker
 from scripts.herdr import herdr_types
-from scripts.agents import remote, stop_resume
+from scripts.agents import code_mode, remote, stop_resume
 from scripts.agents import worker_lifecycle
 
 from scripts.lib.atomic_file import write_text_atomic
@@ -128,6 +128,7 @@ class Promotion(NamedTuple):
     native: Director
     worktree: Path
     unit_type: staff.UnitType = "direct"
+    owner: staff.StaffId | None = None
 
 
 def _git(where: Path, *arguments: str) -> subprocess.CompletedProcess[str]:
@@ -207,9 +208,14 @@ def checked(name: str, child_name: str, doc: Path, *,
         child = read_new_production(doc, child_name, log=log)
         if Path(fields["child_doc"]).resolve() != child.doc.expanduser().resolve():
             raise Refusal(f"{name} has an unfinished promotion to {fields['child_doc']}")
-        owner = record.by_current_session(fields["session_id"])
+        owner = (record.by_id(staff.StaffId(fields["staff_id"])) if fields.get("staff_id")
+                 else code_mode.director_commands().resume_owner(fields["session_id"], record))
         if owner is None:
             raise Refusal(f"{name}: no staff row for the saved promotion session")
+        if owner.current_session != fields["session_id"] and (
+                owner.kind != "showrunner" or owner.name != child_name or owner.parent != staff.ReportsTo(parent.owner.id)
+                or owner.doc != staff.LiveDoc(remote.local_machine(), child.doc.expanduser().resolve())):
+            raise Refusal(f"{name}: the saved promotion owner changed")
         if (owner.kind == "showrunner" and isinstance(owner.worktree, staff.WorktreeUnfilled)
                 and owner.doc == staff.LiveDoc(remote.local_machine(), child.doc.expanduser().resolve())):
             # Promotion clears the location before child registration publishes it.
@@ -226,7 +232,7 @@ def checked(name: str, child_name: str, doc: Path, *,
         else:
             native = unit_lookup.LiveClaude(fields["session"], fields["session_id"], fields["socket"], int(fields["pid"]))
             marked = unit_lookup.LabeledSession(name, native, place)
-        return Promotion(name, parent, child, marked, native, worktree, add_unit.saved_unit_type(fields))
+        return Promotion(name, parent, child, marked, native, worktree, add_unit.saved_unit_type(fields), owner.id)
     from scripts.production.production_lifecycle import require_new_document
 
     child = read_new_production(doc, child_name, log=log)
@@ -257,7 +263,7 @@ def checked(name: str, child_name: str, doc: Path, *,
     ending = add_showrunner.EndingUnitTab(marked.place.pane)
     _ = add_showrunner.checked(child, parent.name, ending=ending, start_in=worktree, config_dir=directory)
     assert isinstance(selected.row.unit_type, staff.UnitDetails)
-    return Promotion(name, parent, child, marked, native, worktree, selected.row.unit_type.value)
+    return Promotion(name, parent, child, marked, native, worktree, selected.row.unit_type.value, selected.row.id)
 
 
 def promotion_record(parent: Production, unit: str) -> Path:
@@ -279,6 +285,7 @@ def save_promotion(promotion: Promotion, target: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     write_text_atomic(path, json.dumps({
         "unit": promotion.unit, "child_doc": str(promotion.child.doc), "target": str(target),
+        "staff_id": promotion.owner,
         "showrunner_log": promotion.child.log_binding.path.as_posix(),
         "session_id": promotion.native.session_id, "session": promotion.marked.place.session,
         "pane": promotion.marked.place.pane,
@@ -492,17 +499,21 @@ def _main(argv: list[str]) -> int:
     if parent_row is None:
         print(f"promote_showrunner: {promotion.parent.name}: native showrunner identity is missing", file=sys.stderr)
         return 2
-    retained = record.by_current_session(promotion.native.session_id) if is_test_role(child_name) else None
+    saved_owner = (record.by_id(promotion.owner) if promotion.owner is not None
+                   else record.by_current_session(promotion.native.session_id))
+    retained = saved_owner if is_test_role(child_name) else None
+    current_session = retained.current_session if retained is not None else promotion.native.session_id
     with (build_folders.hold_checkout_publication(promotion.worktree),
-          retained_director_operation(retained, parent_row, child_name, promotion.native.session_id)):
+          retained_director_operation(retained, parent_row, child_name, current_session)):
         _ = staff_sources.ensure_staff_showrunner(promotion.parent, runtime_id=parent_row.current_session)
         was_pending = pending.exists()
         if not was_pending:
             save_promotion(promotion, target_directory)
         codex = isinstance(promotion.native, BoundCodexDirector)
+        takeover_retry = (was_pending and not codex and saved_owner is not None and saved_owner.kind == "showrunner"
+                          and saved_owner.current_session != promotion.native.session_id)
         try:
-            if codex and was_pending and retained is not None and retained.kind == "showrunner":
-                # The launch receipt recovers the converted director.
+            if takeover_retry or (codex and was_pending and retained is not None and retained.kind == "showrunner"):
                 stopped = True
             else:
                 current = unit_lookup.labeled_session(promotion.parent.name, unit) if was_pending else promotion.marked
@@ -523,18 +534,34 @@ def _main(argv: list[str]) -> int:
             return 1
         native = staff.native_id(promotion.native.session_id)
         document = staff.LiveDoc(remote.local_machine(), promotion.child.doc.resolve())
-        retained = record.by_current_session(native)
+        retained = saved_owner
         previous = (retained.worktree if retained is not None and isinstance(retained.worktree, staff.PresentWorktree)
                     else staff.PresentWorktree(remote.local_machine(), promotion.worktree))
-        new_member = staff_sources.MemberFound(staff.promote_unit(
-            retained.id if retained is not None else native, name=promotion.child.name, parent=parent_row.id,
-            doc=document, showrunner_log=promotion.child.log_binding, previous=previous))
-        if retained is not None and retained.kind == "showrunner":
+        if takeover_retry:
             new_member = staff_sources.MemberFound(staff_sources.ensure_staff_showrunner(promotion.child))
+        else:
+            new_member = staff_sources.MemberFound(staff.promote_unit(
+                retained.id if retained is not None else native, name=promotion.child.name, parent=parent_row.id,
+                doc=document, showrunner_log=promotion.child.log_binding, previous=previous))
+            if retained is not None and retained.kind == "showrunner":
+                new_member = staff_sources.MemberFound(staff_sources.ensure_staff_showrunner(promotion.child))
         try:
             from scripts.production import showrunner_parent
             showrunner_parent.save_notice(promotion.child.name, showrunner_parent.PendingParentNotice("attach", promotion.parent.name))
-            if isinstance(promotion.native, BoundCodexDirector):
+            if takeover_retry:
+                assert saved_owner is not None
+                opening = stop_resume.pending_director_opening(saved_owner)
+                if isinstance(opening, code_mode.PendingDirectorOpening):
+                    if opening.source != promotion.native.session_id or opening.session != saved_owner.current_session:
+                        raise Refusal(f"{child_name}: the pending takeover belongs to another launch")
+                    resumed = stop_resume.resume(saved_owner.id, keep_workers=True)
+                    if not isinstance(resumed, stop_resume.ClaudeUp) or resumed.session_id != opening.session:
+                        reason = resumed.reason if isinstance(resumed, stop_resume.ResumeFailed) else "takeover not confirmed"
+                        raise Refusal(f"{child_name}: {reason}")
+                elif not showrunners.current_name(promotion.child.name):
+                    raise Refusal(f"{child_name}: the saved takeover opening is unavailable")
+                started = showrunners.main(["attach", promotion.child.name, promotion.parent.name])
+            elif isinstance(promotion.native, BoundCodexDirector):
                 started = add_showrunner.main(["--production", promotion.child.name, "--model", model,
                                                "--effort", effort, "--resume", promotion.native.session_id,
                                                "--cwd", str(promotion.worktree), *promotion.native.account_arguments()])

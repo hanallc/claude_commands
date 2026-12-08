@@ -8,8 +8,9 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
+from importlib import import_module
 from pathlib import Path
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Protocol, cast
 
 from scripts.herdr.pane_launch import CODE_MODE_ENV as CODE_MODE_ENV
 from scripts.lib import atomic_file, file_lock, registry_rows
@@ -248,6 +249,54 @@ def launch_form(mode: staff.CodeMode | staff.NoCodeMode, name: str, *, remote_co
     if isinstance(mode, staff.NoCodeMode) and remote_control:
         arguments.extend(("--remote-control", name) if name else ("--remote-control",))
     return arguments
+
+
+def director_arguments(arguments: Sequence[str], name: str, *, resume: str = "") -> list[str]:
+    """Use the staff name and remove Claude's Remote Control option."""
+    from scripts.lib import claude_flags
+
+    options = {"--remote-control", "-n", "--name"}
+    kept = ["-n", name] if name else []
+    if resume:
+        options.update(claude_flags.RESUME_FLAGS)
+        kept[:0] = ["--resume", resume]
+    index = 0
+    while index < len(arguments):
+        argument = arguments[index]
+        index += 1
+        if argument == "--":
+            return [*kept, argument, *arguments[index:]]
+        option, equals, _ = argument.partition("=")
+        if option in claude_flags.CLAUDE_VALUE_FLAGS:
+            end = (index + 1 if not equals and index < len(arguments) and not arguments[index].startswith("-")
+                   else index)
+            if option not in options:
+                kept.extend(arguments[index - 1:end])
+            index = end
+        else:
+            kept.append(argument)
+    return kept
+
+
+@dataclass(frozen=True)
+class DirectorTakeoverStarted:
+    """Herdr confirmed the replacement and its opening."""
+
+    session: str
+    pane: str
+
+
+class DirectorCommands(Protocol):
+    def resume_owner(self, reference: str, record: staff.StaffSnapshot) -> staff.StaffRow | None: ...
+
+    def director_command(self, row: staff.StaffRow, record: staff.StaffSnapshot, arguments: list[str],
+                         environment: dict[str, str], folder: Path
+                         ) -> tuple[list[str], dict[str, str]] | DirectorTakeoverStarted: ...
+
+
+def director_commands() -> DirectorCommands:
+    """Load Herdr's director commands for a direct Claude launch."""
+    return cast(DirectorCommands, cast(object, import_module("scripts.herdr.herdr_sessions")))
 
 
 def _invalid_constant(value: str) -> object:
