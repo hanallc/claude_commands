@@ -328,7 +328,7 @@ class AddUnitLaunchTests(AddUnitTestCase):
         occupied = pilot.name + "-occupied"
         member = fixture_member("unit", name=occupied, parent=pilot.parent.id)
         override = pilot.name + "-override"
-        _ = write_registry(pilot.registry, {"roles": {f"unit.{override}": "claude:opus:high"}}, update=True)
+        _ = write_registry(pilot.registry, {"roles": {f"unit.{override}.model": "claude:opus:high"}}, update=True)
         _ = self.git("commit", "-qam", "Set a private unit override", cwd=pilot.registry.parent.parent)
         _ = self.git("push", "origin", "main", cwd=pilot.registry.parent.parent)
         before = self.repository_state(), self.staff.staff_file.read_bytes(), pilot.registry.read_bytes()
@@ -1366,7 +1366,7 @@ class AddUnitLaunchTests(AddUnitTestCase):
                     _ = write_registry(self.agent_config, {
                         "production.claude": {"director": "opus:xhigh"},
                         "roles": {
-                            "unit.i1716-00e4a339-5-sibling": "codex:gpt-test:high",
+                            "unit.i1716-00e4a339-5-sibling.model": "codex:gpt-test:high",
                             "unit.code_mode": "true",
                             f"unit.{name}.code_mode": "false",
                         },
@@ -1514,7 +1514,7 @@ class AddUnitLaunchTests(AddUnitTestCase):
 
     def test_a_bound_claude_unit_requires_the_bridge_before_staff_admission(self) -> None:
         name = "i1716-00e4a339-5-bridge"
-        _ = write_registry(self.agent_config, {"roles": {f"unit.{name}": "claude:opus:high"}})
+        _ = write_registry(self.agent_config, {"roles": {f"unit.{name}.model": "claude:opus:high"}})
         (self.state / "ready").unlink()
         before = self.staff.staff_file.read_bytes()
         with patch.object(add_unit, "time", RemoteControlDeadlineClock()):

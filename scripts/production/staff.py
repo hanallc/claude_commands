@@ -2927,6 +2927,11 @@ mkdir -p "$directory"
 temporary=$(mktemp "$directory/staff.json.mac-copy.XXXXXXXX")
 trap 'rm -f "$temporary"' EXIT
 cat > "$temporary"
+# A dropped link ends cat with success, so check that the whole record arrived.
+python3 -c 'import json, sys; json.load(open(sys.argv[1], encoding="utf-8"))' "$temporary" 2>/dev/null || {
+    echo "the record reached the Mac incomplete; the Mac keeps its old record" >&2
+    exit 1
+}
 mv -f "$temporary" "$directory/staff.json"
 '''
         seconds = remote.STANDARD_TIME_LIMIT["seconds"]
@@ -4478,6 +4483,7 @@ class ProfileRowTransition(NamedTuple):
 class _ProfileRegistry(Protocol):
     def registry_path(self) -> Path: ...
     def registry_text(self, registry: Path | None = None) -> str: ...
+    def roles_configured(self, configuration: str) -> bool: ...
     def member_profile_keys(self, record: StaffSnapshot, row: StaffRow) -> tuple[str, ...]: ...
     def matches_profile_ownership(self, path: Path, transitions: Sequence[ProfileRowTransition], *, after: bool) -> bool: ...
     def publish_profile_ownership(self, path: Path, transitions: tuple[ProfileRowTransition, ...],
@@ -4658,10 +4664,11 @@ def _profile_conflict(receipt: ProfileOperationReceipt, detail: str) -> StaffRef
 
 
 def _profile_aliases(receipt: ProfileOperationReceipt) -> set[str]:
-    from scripts.lib.registry_rows import RegistryRow, role_row_key
+    from scripts.lib.registry_rows import parse_role_key
 
-    return {"/".join(parsed.components) for key in receipt.keys
-            if (parsed := role_row_key(RegistryRow("roles", key, "", ""))) is not None}
+    # Older receipts omit the model setting from their named keys.
+    return {"/".join(parse_role_key(key + ".model" if key.count(".") == 1 else key).components)
+            for key in receipt.keys}
 
 
 def pending_profile_owner(keys: Sequence[str], identity: StaffId, selector: str = "", *,
@@ -4758,7 +4765,7 @@ def _registry_profile_changes(text: str, members: Sequence[ProfileMemberChange],
     from scripts.lib import registry_rows
 
     saved = registry_rows.role_values(text)
-    role_first = "roles" in registry_rows.parse_registry(text)
+    role_first = _profile_registry().roles_configured(text)
     edits: list[registry_rows.RowChange] = []
     targets: set[tuple[str, str]] = set()
     keys: set[str] = set()
@@ -4780,9 +4787,9 @@ def _registry_profile_changes(text: str, members: Sequence[ProfileMemberChange],
             if any(("roles", setting) in saved for setting in _profile_settings(member, key)):
                 raise StaffRefused(f"{member.before.id}: destination profile {key} already has a [roles] row")
         for source, target in pairs:
+            old_role, new_role = registry_rows.parse_role_key(source), registry_rows.parse_role_key(target)
             for old_key, new_key in zip(_profile_settings(member, source), _profile_settings(member, target), strict=True):
-                value = saved.get(("roles", old_key))
-                if value is None:
+                if ("roles", old_key) not in saved:
                     continue
                 if source not in prior_keys:
                     namesakes = [row for row in original.rows
@@ -4794,12 +4801,7 @@ def _registry_profile_changes(text: str, members: Sequence[ProfileMemberChange],
                 if ("roles", new_key) in targets:
                     raise StaffRefused(f"{member.before.id}: destination profile {new_key} already has a [roles] row")
                 targets.add(("roles", new_key))
-                if saved.get(("roles", new_key), value) != value:
-                    raise ValueError(f"cannot move {old_key}: {new_key} already has a different [roles] row")
-                old_address = registry_rows.role_write_address(registry_rows.parse_role_key(old_key), role_first=role_first)
-                new_address = registry_rows.role_write_address(registry_rows.parse_role_key(new_key), role_first=role_first)
-                edits.extend((registry_rows.RowChange(*old_address, ""),
-                              registry_rows.RowChange(*new_address, f"{new_address[1]}={value}")))
+            edits.extend(registry_rows.move_role_rows(text, old_role, new_role, role_first=role_first))
     wanted = registry_rows.role_values(registry_rows.replay_role_edits(text, edits))
     return tuple(ProfileRowTransition(*registry_rows.role_write_address(registry_rows.parse_role_key(key),
                                                                         role_first=role_first),

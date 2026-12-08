@@ -871,8 +871,8 @@ class AssignLauncherTests(HookAssignmentFixture):
         _ = staff.set_worker_role(target.id, staff.KnownWorkerRole("impl"))
         directory = self.native.fixture.root / "conf"
         registry = directory / "models.conf"
-        _ = write_registry(registry, {"roles": {"worker.implement": "claude:opus:high",
-                            f"worker.{target.id}": "codex:gpt-fixture:high"},
+        _ = write_registry(registry, {"roles": {"worker.implement.model": "claude:opus:high",
+                            f"worker.{target.id}.model": "codex:gpt-fixture:high"},
                             "codex.agents": {"gpt-fixture": "high"}}, update=True)
         added = test_holds.add_fixture_hold("codex", self.prompt, datetime.now(timezone.utc) + timedelta(hours=1))
         self.assertEqual(added.returncode, 0, added.stdout + added.stderr)
@@ -888,8 +888,8 @@ class AssignLauncherTests(HookAssignmentFixture):
                 self.assertIn(test_holds.WORKER_HOLD_QUOTE, result.stderr)
                 self.assertEqual(state.read_bytes(), initial)
                 self.assertEqual(len(self.native.fixture.world.launches), before)
-        _ = write_registry(registry, {"roles": {"worker.implement": "codex:gpt-fixture:high",
-                            f"worker.{target.id}": "claude:opus:high"},
+        _ = write_registry(registry, {"roles": {"worker.implement.model": "codex:gpt-fixture:high",
+                            f"worker.{target.id}.model": "claude:opus:high"},
                             "claude.agents": {"opus": "medium,high"}}, update=True)
         result = invoke_assignment(arguments + ["--to", target.name, "--effort", "medium"], os.environ.copy())
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

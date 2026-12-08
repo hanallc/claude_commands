@@ -113,9 +113,7 @@ def records(text: str) -> list[RegistryRow]:
 def role_row_key(row: RegistryRow) -> RoleKey | None:
     """Read a role key at its installed or current address."""
     if row.section == "roles":
-        if row.key.rpartition(".")[2] in ROLE_SETTINGS and "." in row.key:
-            return parse_role_key(row.key)
-        return parse_role_key(f"{row.key}.model")
+        return parse_role_key(row.key)
     if row.section == "role_service_tiers":
         return parse_role_key(f"{row.key}.service_tier")
     if row.section == "compact_windows" and row.key in COMPACT_ROLES:
@@ -153,7 +151,7 @@ def configuration_rows(text: str) -> tuple[RegistryRow, ...]:
             if "=" not in row.line.partition("#")[0]:
                 raise ValueError(f"missing value separator for role key {row.key!r}")
             encoded = key.encoded()
-            if row.section == "roles" and row.key == encoded:
+            if row.section == "roles":
                 current.add(encoded)
             elif encoded in current:
                 continue
@@ -191,11 +189,11 @@ def parse_registry(text: str) -> dict[str, dict[str, str]]:
 
 
 def role_write_address(key: RoleKey, *, role_first: bool) -> tuple[str, str]:
-    """Use the installed address until the registry has a roles section."""
+    """Keep the installed tier and window addresses before publication."""
     encoded = key.encoded()
-    if role_first or key.setting == "code_mode":
+    if role_first or key.setting in ("model", "code_mode"):
         return "roles", encoded
-    section = {"model": "roles", "service_tier": "role_service_tiers", "compact_window": "compact_windows"}[key.setting]
+    section = {"service_tier": "role_service_tiers", "compact_window": "compact_windows"}[key.setting]
     return section, encoded.removesuffix(f".{key.setting}")
 
 
@@ -222,14 +220,15 @@ def values(text: str) -> dict[tuple[str, str], str]:
     return {address: row.value for address, row in rows(text).items()}
 
 
-def move_role_rows(text: str, old: RoleKey, new: RoleKey) -> list[RowChange]:
+def move_role_rows(text: str, old: RoleKey, new: RoleKey, *, role_first: bool) -> list[RowChange]:
     """Move the named settings to the selected address."""
     if old == new:
         return []
     current = role_values(text)
-    role_first = "roles" in parse_registry(text)
     edits: list[RowChange] = []
     for source, destination in zip(old.settings(), new.settings(), strict=True):
+        if old.role != new.role and source.endswith(".code_mode"):
+            continue
         if ("roles", source) not in current:
             continue
         value = current["roles", source]

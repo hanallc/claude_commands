@@ -586,6 +586,62 @@ class SetModelTests(unittest.TestCase):
                 self.assertEqual((resolved.kind, resolved.model, resolved.effort), (kind, slug, "high"))
         self.assertEqual(models_registry.launch_settings("direct", "test").effort, "medium")
 
+    def migration_registry_fixture(self) -> tuple[str, str]:
+        installed = (
+            REGISTRY.replace("direct=codex\n", "direct=codex\ndesign_roles=codex\n")
+            .replace("[codex.agents]", "fix=sol:medium\nreview=sol:medium\n[codex.agents]")
+            + "\n[design_roles.codex]\ndesigner=astra:medium\nreviewer=astra:medium\n"
+        )
+        candidate = models_registry._role_migration_candidate(  # pyright: ignore[reportPrivateUsage]
+            models_registry.ConfigurationPair(installed, ""))
+        return installed, candidate.models
+
+    def test_installed_set_model_units_keeps_the_ordinary_claude_launch(self) -> None:
+        installed, _ = self.migration_registry_fixture()
+        _ = self.registry.write_text(installed)
+        before = models_registry.launch_settings("production", "director")
+        self.assert_panes(self.invoke("units", "sol", "high"), 0, "100 percent\n")
+        self.assertEqual(models_registry.launch_settings("production", "director"), before)
+        self.assertEqual(models_registry.launch_settings("production", "director", "codex"),
+                         models_registry.LaunchSettings("codex", "gpt-6.2-sol", "high", ""))
+
+    def test_migrated_set_model_refuses_codex_director_defaults(self) -> None:
+        _, migrated = self.migration_registry_fixture()
+        for role in ("units", "showrunners"):
+            with self.subTest(role=role):
+                _ = self.registry.write_text(migrated)
+                code, out, err = self.invoke(role, "sol", "high")
+                self.assertEqual((code, out), (2, ""))
+                self.assertIn("'production' runs only on claude", err)
+                self.assertEqual(self.registry.read_text(), migrated)
+
+    def test_migrated_launch_ignores_old_codex_director_defaults(self) -> None:
+        _, migrated = self.migration_registry_fixture()
+        _ = self.registry.write_text(migrated + "\n[production.codex]\ndirector=sol:high\nshowrunner=sol:high\n")
+        for role in ("director", "showrunner"):
+            with self.subTest(role=role):
+                self.assertEqual(models_registry.launch_settings("production", role).kind, "claude")
+                with self.assertRaisesRegex(ValueError, "'production' runs only on claude"):
+                    _ = models_registry.launch_settings("production", role, "codex")
+
+    def test_migrated_set_model_workers_updates_held_design_defaults(self) -> None:
+        for label, registry in zip(("installed", "migrated"), self.migration_registry_fixture(), strict=True):
+            with self.subTest(format=label):
+                _ = self.registry.write_text(registry)
+                FakeHerdr.calls.clear()
+                designer = replace(self.member("designer", "worker"), role=staff.KnownWorkerRole("astra-designer"))
+                reviewer = replace(self.member("reviewer", "worker"), role=staff.KnownWorkerRole("astra-reviewer"))
+                panes = (self.row("designer", FakePane("codex", "Fixture history"), member=designer),
+                         self.row("reviewer", FakePane("codex", "Fixture history"), member=reviewer))
+                self.assert_panes(self.invoke("workers", "sol", "high", panes=panes), 0, "100 percent\n")
+                for task in ("designer", "reviewer"):
+                    result = models_registry.launch_settings("design_roles", task)
+                    self.assertEqual(result, models_registry.LaunchSettings("codex", "gpt-6.2-sol", "high", ""))
+                self.assertEqual(FakeHerdr.calls, [
+                    (member.name, member.current_session, "/model gpt-6.2-sol --reasoning=high")
+                    for member in (designer, reviewer)
+                ])
+
     def test_unit_move_passes_the_new_default_to_the_native_resume(self) -> None:
         registry = REGISTRY.replace("director=opus:medium", "director=fable:medium")
         for save_first, model, effort in ((True, "opus", "high"), (False, "fable", "medium")):

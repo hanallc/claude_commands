@@ -218,6 +218,30 @@ Systemd restarts the service with the new code.
 The supervisor continues after a failed or timed-out child.
 It releases all child-owned locks when the child exits.
 
+### CPU gate image alert
+
+While an AWS target is on, the account tick starts the image worker before it refreshes charges.
+The process uses the scaler profile to read self-owned images in each `cloud_gate.conf` gate region.
+Before each regional read, the worker checks for a refused key.
+A refused key stops queued reads and keeps the last complete result.
+Each region needs one available image with the description for the configured packages and the host's locked nixpkgs revision.
+An absent image or a failed AWS read sends one urgent `RED ALERT` to bob.
+The alert names the failed regions and tells bob to run the CPU gate image step.
+
+`cpu_gate_image_check_interval_s` sets the check interval to 300 seconds.
+`cpu_gate_image_alert_repeat_s` sets the repeat interval to 900 seconds while any region fails.
+The worker repeats the latest known failures on the first tick at or after the repeat deadline.
+When every region passes again, the worker resets the repeat deadline and sends bob one recovery message if the switch is on.
+`cpu-gate-image-alert.json` records the check and alert times, the first failure time, and the failed regions.
+The AWS section of the Alerts page shows alert 68, `CPU gate images unavailable`.
+The row shows the configured intervals and turns red while a region fails.
+Open the row to see the failed regions, their reasons, and the date and time of the first failure.
+Use the row's switch to silence messages. The row still shows the current state.
+The row returns to green when all regions pass.
+
+Run `scripts/lib/py scripts/aws_target/aws_target.py cpu-gate-image-preview` to print the current result.
+The preview sends no message and saves no alert state.
+
 Every AWS launch uses a one-time Spot request that terminates its box. `test_one_time_spot.py` checks the gate template and the launch calls.
 
 Fixtures in `scripts/aws_target/fixtures/` supply settings for `aws_target` tests.
@@ -1026,7 +1050,6 @@ The estimate counts the image's creation day through the current day.
 All periods use the same rounded daily balances. The Total sums the displayed costs.
 CPU gate deployment records monthly prices from the AWS Price List in the cost ledger.
 The table also uses saved prices for old Hana images.
-Hana image removal drops the saved price after it confirms the snapshot is gone.
 A copy with no recorded cost shows `no price` in each cost column.
 The Prices and quotas card follows the Image storage card.
 Each successful regional Spot reading saves all requested instance types in `requested_types`.
@@ -1352,14 +1375,14 @@ It makes no quota request, paid API call, or local state write.
 The plan identity policy grants both read actions in `ReadSetupInputs`.
 `down` searches configured regions and regions in the saved manifest and stack records.
 It terminates boxes before it deletes their regional stacks.
-Then it deletes copied images, the Ohio CPU gate image, and their snapshots.
-`remove-images` switches the home gates to the official image and deletes the Ohio CPU image and snapshot.
-It keeps regional stacks and copied images. The next approved `up` removes those CPU copies unless it selects replacements.
-Copied image records permit cleanup after an interrupted deployment.
-`down --workload hana` removes the old Hana machine from the identity in `hana/setup.json`. It never reads or changes the gate target.
-Without `--approve-destroy` it only lists the Spot request, box, data disk, stack, control bucket, and `nixos-hana-*` images with their live state.
-With approval it cancels the Spot request, ends the box, and deletes the disk, stack, bucket, images, and snapshots in that order.
-It then deletes the local `hana` records. A rerun skips each part that is already gone.
+Image removal requires `--image-removal-list FILE`.
+Put one approved EC2 image name on each line.
+The command prints the image name, region, and reason for each image it keeps.
+It saves the records for kept images and records the snapshots before it deregisters an image.
+Run `down` again with the list to remove a kept gate image after the stacks are gone.
+`remove-images` switches the home gates to the official image if the list names the current home image.
+It removes the named home gate and former builder images and their snapshots.
+It keeps regional stacks and reports each CPU image it keeps outside the home region.
 
 ### Deploy the CPU gate image
 
@@ -1388,14 +1411,21 @@ The source snapshot size comes from `FullSnapshotSizeInBytes`.
 The AWS Price List provides each regional rate.
 
 Approved `up` uses the existing regional image copy path for each configured region outside Ohio.
-The scaler policy permits both sets of AMIs until the regional stacks are ready and the launch record names the new AMIs.
-Then the command removes the old permissions.
-It deregisters recorded superseded CPU AMIs only in regions where the manifest names a replacement.
-The replacement is the CPU AMI if the manifest names one in that region. Otherwise, it is the official AMI.
-After home image removal, approved `up` keeps any remaining Ohio CPU image records.
-The command keeps the cost of the previous snapshots in the fixed inventory until cleanup.
+It keeps the CPU image that a region uses unless the removal list names that image.
+If the registration is missing or the packages differ, `up` checks both the launch record and the saved image records.
+It also checks pending copy requests that have a saved copy token.
+It refuses before it changes AWS resources if the removal list omits a saved CPU image.
+Run the image step or include the old image name in the removal list.
+The scaler policy permits both images until the regional stacks are ready and the launch record names the replacement.
+Then the command removes the old permissions and removes the named superseded CPU images and their snapshots.
+The fixed inventory includes the cost of every recorded snapshot until cleanup.
 Run the same approved `up` command again if a copy or deletion stops before completion.
 Running instances retain their own root volumes during this cleanup.
+Both image steps print the image status of each configured region and the total available.
+`gate-image` counts the Ohio registration and deployed copies only when EC2 reports them as available for the live packages.
+If EC2 cannot read a region's image, `gate-image` reports the region as unknown.
+It prints the total and returns the first error.
+`up` exits with status 1 when any configured region lacks a CPU image for the live packages.
 The launch templates keep the official image for paired trials, GPU trials, and CPU gates without a recorded copy.
 If the package list changes, CPU gates fetch the configured tools until the new image is deployed.
 The CPU image supplies local tool paths at boot.
@@ -1409,6 +1439,13 @@ It checks the account, saved StackIds, regional gate resources, instances, and p
 It refuses if the gate manifest still lists a region to retire.
 It deletes by StackId and checks CloudFormation for `DELETE_COMPLETE`.
 It prints storage counts before and after deletion and removes verified entries from both regional stack records.
+
+### Remove the old Hana snapshots
+
+`deploy.py remove-hana-snapshots` uses the admin passphrase to list the two old Hana snapshots in Ohio.
+It shows each snapshot's size, start time, and image references.
+With `--approve-destroy`, the command holds the account stack lock during the check and deletion.
+If either snapshot has an image reference, the command refuses both deletions.
 
 ## GPU size trial
 
