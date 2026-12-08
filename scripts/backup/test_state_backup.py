@@ -2,10 +2,13 @@
 from __future__ import annotations
 
 from contextlib import chdir, redirect_stderr, redirect_stdout
+from dataclasses import asdict, replace
+from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from io import BytesIO, StringIO
 import json
 import os
+import shutil
 from pathlib import Path
 import stat
 import subprocess
@@ -13,17 +16,56 @@ import sys
 import tarfile
 from tempfile import TemporaryDirectory
 from typing import cast, final, override
+from uuid import uuid4
 import unittest
 from unittest.mock import patch
 
-from scripts.backup import state_backup
+from scripts.accounts import moves
+from scripts.backup import state_backup, state_backup_peer
 from scripts.backup.state_backup import ALERT_KEY, READ_BLOCK_SIZE, LastBackup, checksum_path
+from scripts.direct import pass_record, phase_reservation, progress_history
+from scripts.herdr import herdr, worker_panes
 from scripts.lib.atomic_file import prepared_replacement
+from scripts.production import staff, worker
 from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE
 
 
 ROOT = Path(__file__).resolve().parents[2]
 TOOL = ROOT / "scripts/backup/state_backup.py"
+PEER_TOOL = ROOT / "scripts/backup/state_backup_peer.py"
+
+
+def submit_recovery_fixture(command: list[str], env: dict[str, str], *, capture: bool = False,
+                            check: bool = True) -> subprocess.CompletedProcess[str]:
+    """Run the restored turn against a private pane and transport."""
+    if Path(command[1]).resolve() != ROOT / "scripts/production/worker.py":
+        raise AssertionError(f"unexpected launcher command {command}")
+    run = Path(command[command.index("--session-dir") + 1])
+    instance = command[command.index("--new-pass-instance-id") + 1]
+    completion = command[command.index("--dispatch-id") + 1]
+    with patch.dict(os.environ, env, clear=True):
+        restored = progress_history.restored_assignment(run, instance, completion)
+        assert isinstance(restored, progress_history.RestoredAssignment), restored
+        record = staff.authority_snapshot()
+        row = record.by_id(restored.key.staff_id)
+        assert row is not None
+        owner = record.parent_of(row)
+        assert owner is not None
+        pane = worker_panes.OpenWorker(row, "fixture-pane", "fixture-terminal", herdr.AgentStatus.IDLE)
+        delivery = pass_record.dispatch_delivery(restored.record)
+        with (patch.object(worker, "_dispatch_ready", return_value=pane),
+              patch.object(worker, "_compact_before_dispatch"),
+              patch.object(herdr, "check_target", return_value=True),
+              patch.object(herdr, "herdr_binary", return_value=env["FIXTURE_HERDR"])):
+            result = worker.dispatch_turn(owner.id, pane, herdr.Herdr("fixture"), delivery.line,
+                                          completion, run=run, instance_id=instance,
+                                          before_input=lambda _row: worker_panes.CloseAllowed())
+        if result is worker.DispatchSubmission.SUBMITTED:
+            progress_history.confirm_assignment_submission(run, instance, completion)
+    completed = subprocess.CompletedProcess(command, result, "submitted\n" if capture else "", "")
+    if check:
+        completed.check_returncode()
+    return completed
 
 
 @final
@@ -54,6 +96,7 @@ class StateBackupTests(unittest.TestCase):
         programs.mkdir()
         config = self.root / "config"
         config.mkdir()
+        _ = shutil.copyfile(ROOT / "config/machines.conf", config / "machines.conf")
         template = (ROOT / "config/state_backup.conf").read_text(encoding="utf-8")
         _ = (config / "state_backup.conf").write_text(
             template.replace("mac.folder = ~/backups/natedev/aws-state", "mac.folder = ~/backup folder/aws-state"),
@@ -85,19 +128,35 @@ leftover_timeout_s = 10
             "TMPDIR": str(self.root),
             "FIXTURE_MAC_HOME": str(mac_home),
             "FIXTURE_SSH_LOG": str(self.ssh_log),
+            "FIXTURE_PEER_TRANSFERS": str(self.root / "peer-transfers.log"),
             "FIXTURE_SEND_LOG": str(self.send_log),
             "FIXTURE_PENDING_ALERT": str(self.state / "alert-pending"),
             "FIXTURE_EXPECTED_MAC_HOST": "fixture-mac",
         }
         self.write_program(programs / "ssh", r"""
 import os
+import shlex
+import subprocess
 import sys
 
 assert sys.argv[1:-1] == ["-o", "BatchMode=yes", "-o", "ConnectTimeout=9", "--", os.environ["FIXTURE_EXPECTED_MAC_HOST"]]
 with open(os.environ["FIXTURE_SSH_LOG"], "a", encoding="utf-8") as log:
     log.write("ssh\n")
+if os.environ.get("FIXTURE_PEER_DISCONNECTED"):
+    sys.exit(255)
+if status := os.environ.get("FIXTURE_SSH_EXIT"):
+    sys.exit(int(status))
+remote = shlex.split(sys.argv[-1])
+peer_transfer = remote[3] == "state-backup-peer"
+if peer_transfer:
+    with open(os.environ["FIXTURE_PEER_TRANSFERS"], "a", encoding="utf-8") as log:
+        log.write(remote[5] + "\n")
 os.environ["HOME"] = os.environ["FIXTURE_MAC_HOME"]
-os.execv("/bin/sh", ["/bin/sh", "-c", sys.argv[-1]])
+command = ["/bin/sh", "-c", sys.argv[-1]]
+if peer_transfer and remote[5] == os.environ.get("FIXTURE_DROP_ACK_FOR"):
+    subprocess.run(command, check=True)
+    sys.exit(255)
+os.execv("/bin/sh", command)
 """)
         self.write_program(programs / "shasum", """
 import hashlib
@@ -144,14 +203,17 @@ with open(os.environ["FIXTURE_SEND_LOG"], "a", encoding="utf-8") as log:
         Each child of the command captures its own output, so the two streams hold all of it.
         """
         output, errors = StringIO(), StringIO()
+        peer = arguments[0].startswith("peer-")
         with patch.dict(os.environ, self.env, clear=True), chdir(self.root), \
                 redirect_stdout(output), redirect_stderr(errors):
-            status = state_backup.main(list(arguments))
-        return subprocess.CompletedProcess([str(TOOL), *arguments], status, output.getvalue(), errors.getvalue())
+            status = (state_backup_peer if peer else state_backup).main(list(arguments))
+        return subprocess.CompletedProcess([str(PEER_TOOL if peer else TOOL), *arguments],
+                                           status, output.getvalue(), errors.getvalue())
 
     def command_line(self, *arguments: str) -> subprocess.CompletedProcess[str]:
+        tool = PEER_TOOL if arguments[0].startswith("peer-") else TOOL
         return subprocess.run(
-            [sys.executable, str(TOOL), *arguments], cwd=self.root, env=self.env,
+            [sys.executable, str(tool), *arguments], cwd=self.root, env=self.env,
             stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False, timeout=20,
         )
 
@@ -450,6 +512,484 @@ os.execvp("mv", sys.argv)
         for path in (*self.mac_folder.iterdir(), self.last_path, destination / "cost-ledger.json"):
             self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
         self.assertEqual(sorted(path.name for path in self.state.iterdir()), ["last.json", "run.lock"])
+
+
+    def staff_for_recovery(self, family: staff.NativeFamily) -> tuple[staff.StaffRow, ...]:
+        ids = [staff.StaffId(str(uuid4())) for _ in range(4)]
+        names = [f"i1716-{ids[0][:8]}-3-{role}" for role in ("producer", "showrunner", "unit", "review")]
+        return (
+            staff.StaffRow(ids[0], "producer", names[0], staff.StaffRoot(), current_session=ids[0]),
+            staff.StaffRow(ids[1], "showrunner", names[1], staff.StaffRoot(), current_session=ids[1]),
+            staff.StaffRow(ids[2], "unit", names[2], staff.ReportsTo(ids[1]), current_session=ids[2],
+                           unit_type=staff.UnitDetails("direct")),
+            staff.StaffRow(ids[3], "worker", names[3], staff.ReportsTo(ids[2]), current_session=ids[3],
+                           role=staff.KnownWorkerRole("review"), ownership=staff.RecordedOwnership(1, family, "natedev")),
+        )
+
+    def save_recovery_staff(self, rows: tuple[staff.StaffRow, ...]) -> Path:
+        record = self.root / "staff" / "staff.json"
+        record.parent.mkdir(exist_ok=True)
+        self.env["STAFF_FILE"] = str(record)
+        _ = record.write_text(staff.StaffSnapshot(rows).encode(), encoding="utf-8")
+        return record
+
+    def use_private_recovery_config(self) -> None:
+        for name in ("models.conf", "cli.conf", "staff.conf"):
+            _ = shutil.copyfile(ROOT / "config" / name, self.root / "config" / name)
+
+    def peer_archive(self, revision: int) -> Path:
+        return self.root / "mac/backups/natedev/test-role-state" / state_backup_peer.revision_name(revision)
+
+    def recorder_fixture(self, run: Path, unit: staff.StaffRow, reviewer: staff.StaffRow, key: pass_record.AssignmentRecoveryKey,
+                         source: bool, recorded: pass_record.AssignmentDeliveryState) -> None:
+        run.mkdir()
+        order = run / "phases/3/work-order.md"
+        phase: dict[str, object] = {"id": "3", "instance_id": key.phase_instance, "work_order_file": str(order)}
+        fields: dict[str, object] = {"run_id": key.run_id, "owner_staff_id": unit.id, "open_phases": [phase]}
+        if source:
+            stage = run / "phases" / "3"
+            stage.mkdir(parents=True)
+            prompt, next_prompt, partial, final_diff, ready, reply = (
+                stage / name for name in ("prompt", "next prompt", "partial.diff", "final.diff", "ready", "reply.md"))
+            first_reply = stage / f"reply_stage1_{key.instance_id}.md"
+            _ = prompt.write_bytes(b"review the partial diff\n")
+            _ = next_prompt.write_bytes(b"review the final diff\n")
+            _ = partial.write_bytes(b"partial diff\n")
+            _ = final_diff.write_bytes(b"final diff bytes\n")
+            _ = ready.write_bytes(b"ready\n")
+            _ = first_reply.write_text(f"DONE {key.instance_id}\n", encoding="utf-8")
+            _ = (stage / "private-draft").write_bytes(b"private draft")
+            _ = (stage / "unselected-transcript.jsonl").write_bytes(b"older compaction marker")
+            _ = order.write_bytes(b"Review the fixture work.")
+            _ = (stage / phase_reservation.STATE_FILE).write_bytes(b'{"reservation_id":"fixture-only"}')
+            actions = pass_record.CompletionActions(summary_file=str(stage / "summary"), status_file=str(stage / "status"))
+            line = (f"Stage 2: the final diff is at {json.dumps(str(final_diff))}. "
+                    + f"Read the unchanged prompt file {json.dumps(str(next_prompt))}. "
+                    + f"End your final reply with this line alone: DONE {key.completion_id}\n")
+            delivery = pass_record.DispatchDelivery(line, key.completion_id, str(reply), str(ready), actions)
+            assert isinstance(reviewer.ownership, staff.RecordedOwnership)
+            agent = pass_record.AgentIdentity(family=reviewer.ownership.family, model="saved-review-model",
+                                              effort="high", session_id="")
+            passed: dict[str, object] = {
+                "kind": "review", "instance_id": key.instance_id, "team_slot": key.slot,
+                "worker_id": reviewer.id, "worker_name": reviewer.name, "status": "active",
+                "called_agent": agent, **pass_record.assignment_identity_fields(phase, agent, reviewer),
+                "prompt_file": str(prompt), "prompt_digest": sha256(prompt.read_bytes()).hexdigest(),
+                "launcher_command": ["worker", "assign", "--prompt", str(prompt), "--reply-file", str(reply)],
+                "delivery": asdict(delivery), "review_stage_hashes": {
+                    str(path): sha256(path.read_bytes()).hexdigest() for path in (final_diff, first_reply, ready, next_prompt)
+                },
+            }
+            pass_record.set_assignment_delivery_state(passed, key.completion_id, recorded)
+            fields["pass"] = {key.slot: passed}
+            fields["frozen_main_agent"] = {"family": reviewer.ownership.family, "model": "saved-director-model", "effort": "low"}
+        pass_record.write_state(run, fields)
+
+    def export_fixture(self, source: Path, rows: tuple[staff.StaffRow, ...],
+                       work_order: str = "phases/3/work-order.md") -> subprocess.CompletedProcess[str]:
+        selectors = [argument for row in rows for argument in ("--member", row.id)]
+        return self.command_line("peer-export", "--run", str(source), *selectors, "--work-order", work_order)
+
+    def test_peer_restore_preserves_final_review_bytes_for_both_native_families(self) -> None:
+        self.use_private_recovery_config()
+        families: tuple[staff.NativeFamily, ...] = ("claude", "codex")
+        for number, family in enumerate(families, 1):
+            with self.subTest(family=family):
+                producer, showrunner, unit, reviewer = self.staff_for_recovery(family)
+                checkout = self.root / "checkout"
+                claimed = self.root / f"{family}-claimed-checkout"
+                claimed.mkdir()
+                document = self.root / "work.md"
+                showrunner = replace(showrunner, doc=staff.LiveDoc("natedev", document))
+                unit = replace(unit, worktree=staff.PresentWorktree("natedev", checkout))
+                rows = (producer, showrunner, unit, reviewer)
+                staff_file = self.save_recovery_staff(rows)
+                instance = str(uuid4())
+                key = pass_record.AssignmentRecoveryKey(str(uuid4()), str(uuid4()), reviewer.id, "review", instance, f"{instance}-2")
+                source, target = self.root / f"{family}-source", self.root / f"{family}-restore"
+                phase = source / "phases/3"
+                self.recorder_fixture(source, unit, reviewer, key, True, pass_record.AssignmentDeliveryState.PREPARED)
+                self.recorder_fixture(target, unit, reviewer, key, False, pass_record.AssignmentDeliveryState.PREPARED)
+                worktree_file = phase / phase_reservation.WORKTREE_FILE
+                worktree_bytes = f"{claimed}\n".encode()
+                _ = worktree_file.write_bytes(worktree_bytes)
+                captured = pass_record.pass_slots(pass_record.read_state(source, resolve_staff=False))[key.slot]
+                self.assertEqual(captured["called_agent"], {"model": "saved-review-model", "effort": "high"})
+                inbox = staff_file.parent / "inbox" / f"{reviewer.id}.pending.json"
+                inbox.parent.mkdir(exist_ok=True)
+                _ = inbox.write_text('{"messages":["held review"]}', encoding="utf-8")
+                with patch.dict(os.environ, self.env, clear=True):
+                    claims = moves.member_move_claim_folder()
+                    claims.mkdir(parents=True, exist_ok=True)
+                    _ = (claims / moves.native_row_key(reviewer.id)).write_text(json.dumps({
+                        "generation": 1, "source_account": "claude3",
+                        "admitted": {"operation": "first", "revision": "1", "account": "codex1"},
+                        "pending": {"operation": "next", "revision": "2", "account": "codex2"},
+                    }), encoding="utf-8")
+                result = self.export_fixture(source, rows)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                archive = self.peer_archive(number)
+                revision = state_backup_peer.read_revision(archive)
+                self.assertEqual(revision.number, number)
+                if number > 1:
+                    self.assertEqual(revision.previous, state_backup.archive_checksum(self.peer_archive(number - 1)))
+                self.assertEqual(revision.files["work-orders/1.md"], b"Review the fixture work.")
+                self.assertIn(b"fixture-only", revision.files["phases/1/mapping.json"])
+                assignment = state_backup_peer.decode_assignment(revision, "assignments/1", source)
+                self.assertEqual(assignment.artifacts[worktree_file].content, worktree_bytes)
+                self.assertEqual(sum(name.startswith("members/") for name in revision.files), 4)
+                member = state_backup_peer.read_object(revision.files[f"members/{reviewer.id}.json"], "member")
+                self.assertEqual(member["messages"], {"messages": ["held review"]})
+                self.assertEqual(member["pending_request"], {"account": "codex2", "driver": "pane", "operation": "next", "revision": "2"})
+                self.assertIn(b'"operation": "first"', revision.files[f"members/{reviewer.id}.json"])
+                self.assertEqual(member["profiles"], [{"instance_id": instance, "agent": {
+                    "family": family, "model": "saved-review-model", "effort": "high",
+                }}])
+                director = state_backup_peer.read_object(revision.files[f"members/{unit.id}.json"], "member")
+                self.assertEqual(director["profiles"], [{"agent": {
+                    "family": family, "model": "saved-director-model", "effort": "low",
+                }}])
+                self.assertIn(f'"path": "{checkout}"'.encode(), revision.files[f"members/{unit.id}.json"])
+                self.assertIn(f'"path": "{document}"'.encode(), revision.files[f"members/{showrunner.id}.json"])
+                self.assertIn(f'"family": "{family}"'.encode(), revision.files[f"members/{reviewer.id}.json"])
+                self.assertFalse(any(b"private draft" in payload or b"older compaction marker" in payload
+                                     or b"partial diff\n" == payload for payload in revision.files.values()))
+                shutil.rmtree(phase)
+                target_phase = target / "phases/3"
+                target_phase.mkdir(parents=True)
+                _ = (target_phase / phase_reservation.WORKTREE_FILE).write_bytes(f"{checkout}\n".encode())
+                final_diff = target / "artifacts/final.diff"
+                for _attempt in range(2):
+                    restored = self.command_line("peer-restore", str(archive), "--into", str(target),
+                                                 "--completion-id", key.completion_id,
+                                                 "--map", str(phase / "final.diff"), str(final_diff))
+                    self.assertEqual(restored.returncode, 0, restored.stderr)
+                    self.assertIn("prepared", restored.stdout)
+                self.assertEqual(final_diff.read_bytes(), b"final diff bytes\n")
+                self.assertEqual((target / "phases/3/ready").read_bytes(), b"ready\n")
+                self.assertEqual((target_phase / phase_reservation.WORKTREE_FILE).read_bytes(), worktree_bytes)
+                self.assertEqual(phase_reservation.phase_worktree_override(target_phase), claimed)
+                saved_state = pass_record.read_state(target, resolve_staff=False)
+                restored_record = pass_record.pass_slots(saved_state)["review"]
+                self.assertTrue(key.matches(restored_record))
+                delivery = pass_record.dispatch_delivery(restored_record)
+                self.assertEqual(delivery.line.count(f"DONE {key.completion_id}"), 1)
+                self.assertEqual(pass_record.assignment_final_diff(delivery.line), str(final_diff))
+                hashes = pass_record.object_dict(restored_record["review_stage_hashes"])
+                assert hashes is not None
+                self.assertEqual(hashes[str(final_diff)], sha256(final_diff.read_bytes()).hexdigest())
+        self.assertFalse(self.send_log.exists())
+        self.assertFalse(self.last_path.exists())
+
+    def test_peer_copy_retries_in_order_and_reuses_a_copy_after_lost_acknowledgment(self) -> None:
+        self.use_private_recovery_config()
+        state = self.state / "test-role-peer"
+        state.mkdir(parents=True)
+        revisions = tuple(state_backup_peer.stage_revision(state, {"file": str(number).encode()}) for number in range(1, 4))
+        self.env["FIXTURE_PEER_DISCONNECTED"] = "1"
+        self.assertEqual(self.command("peer-copy").returncode, 1)
+        self.assertFalse(self.peer_archive(1).exists())
+        self.assertIn("no verified peer revision (3 pending)", self.command("peer-status").stdout)
+        del self.env["FIXTURE_PEER_DISCONNECTED"]
+        self.env["FIXTURE_DROP_ACK_FOR"] = self.peer_archive(2).name
+        lost = self.command("peer-copy")
+        self.assertEqual(lost.returncode, 1, lost.stderr)
+        self.assertIn(f"verified peer revision 2 {revisions[1].digest} (1 pending", self.command("peer-status").stdout)
+        del self.env["FIXTURE_DROP_ACK_FOR"]
+        copied = self.command("peer-copy")
+        self.assertEqual(copied.returncode, 0, copied.stderr)
+        self.assertIn(f"verified peer revision 3 {revisions[-1].digest} (0 pending", self.command("peer-status").stdout)
+        for expected in revisions:
+            self.assertEqual(state_backup_peer.read_revision(self.peer_archive(expected.number)), expected)
+        transfers = self.root / "peer-transfers.log"
+        before = [self.peer_archive(number).name for number in range(1, 4)]
+        self.assertEqual(transfers.read_text().splitlines(), before)
+        replay = self.command("peer-copy")
+        self.assertEqual(replay.returncode, 0, replay.stderr)
+        self.assertEqual(transfers.read_text().splitlines(), before)
+        self.peer_archive(2).unlink()
+        _ = self.peer_archive(3).write_bytes(b"damaged peer bytes")
+        self.assertIn(f"verified peer revision 1 {revisions[0].digest} (2 pending", self.command("peer-status").stdout)
+        repaired = self.command("peer-copy")
+        self.assertEqual(repaired.returncode, 0, repaired.stderr)
+        self.assertEqual(transfers.read_text().splitlines(), [*before, *before[1:]])
+        for expected in revisions:
+            self.assertEqual(state_backup_peer.read_revision(self.peer_archive(expected.number)), expected)
+        _ = checksum_path(self.peer_archive(3)).write_bytes(b"bad checksum")
+        self.assertIn(f"verified peer revision 2 {revisions[1].digest} (1 pending", self.command("peer-status").stdout)
+        self.assertEqual(self.command("peer-copy").returncode, 0)
+        self.assertEqual(transfers.read_text().splitlines(), [*before, *before[1:], before[-1]])
+        self.assertFalse(self.send_log.exists())
+
+    def test_aws_reports_ssh_status_five_as_a_transport_error(self) -> None:
+        self.put("cost-ledger.json")
+        self.env["FIXTURE_SSH_EXIT"] = "5"
+        result = self.command("run")
+        self.check_run_failed(result, "SSH to fixture-mac failed with status 5")
+        self.assertEqual(result.stderr, "state_backup: SSH to fixture-mac failed with status 5\n")
+
+    def test_aws_run_does_not_load_peer_recovery(self) -> None:
+        self.put("cost-ledger.json")
+        result = subprocess.run([sys.executable, "-c", """
+import sys
+from scripts.backup import state_backup
+
+status = state_backup.main(["run"])
+assert "scripts.backup.state_backup_peer" not in sys.modules
+assert "scripts.direct.progress_history" not in sys.modules
+assert "scripts.accounts.moves" not in sys.modules
+raise SystemExit(status)
+"""], cwd=self.root, env=self.env, stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(self.last_path.exists())
+
+    def test_peer_receiver_refuses_an_unrelated_destination(self) -> None:
+        queue = self.state / "test-role-peer"
+        queue.mkdir(parents=True)
+        revision = state_backup_peer.stage_revision(queue, {"artifact": b"recovery bytes"})
+        name = state_backup_peer.revision_name(revision.number)
+        folder = self.root / "mac/unrelated"
+        folder.mkdir()
+        archive = folder / name
+        _ = archive.write_bytes(b"keep these bytes")
+        staged, = state_backup_peer.queued_revisions(queue)
+        with patch.dict(os.environ, self.env, clear=True):
+            destination = replace(state_backup_peer.peer_destination(), folder="~/unrelated")
+            with self.assertRaisesRegex(state_backup.BackupRefused, "the Mac backup path has a symlink or changed"):
+                state_backup_peer.receive_archive(destination, staged, revision.digest, "")
+        self.assertEqual(archive.read_bytes(), b"keep these bytes")
+        self.assertEqual(self.ssh_log.read_text(), "ssh\n")
+
+    def test_peer_copy_uses_the_configured_source_alias(self) -> None:
+        queue = self.state / "test-role-peer"
+        queue.mkdir(parents=True)
+        revision = state_backup_peer.stage_revision(queue, {"artifact": b"recovery bytes"})
+        _ = (self.root / "config/machines.conf").write_text("""\
+aliases = fixture-source fixture-peer
+fixture-source.platform = linux
+fixture-source.hosts = fixture-source
+fixture-peer.platform = darwin
+fixture-peer.hosts = fixture-peer
+""", encoding="utf-8")
+        folder = "backups/fixture-source/test-role-state"
+
+        result = self.command("peer-copy")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        archive = self.root / "mac" / folder / state_backup_peer.revision_name(revision.number)
+        self.assertEqual(state_backup_peer.read_revision(archive), revision)
+
+    def test_peer_copy_refuses_when_no_linux_workstation_is_configured(self) -> None:
+        _ = (self.root / "config/machines.conf").write_text("""\
+aliases = fixture-peer
+fixture-peer.platform = darwin
+fixture-peer.hosts = fixture-peer
+""", encoding="utf-8")
+
+        result = self.command("peer-copy")
+
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stderr, "state_backup: no Linux workstation is configured for the peer backup\n")
+        self.assertFalse(self.ssh_log.exists())
+
+    def test_peer_copy_refuses_the_absolute_aws_alias(self) -> None:
+        queue = self.state / "test-role-peer"
+        queue.mkdir(parents=True)
+        revision = state_backup_peer.stage_revision(queue, {"artifact": b"recovery bytes"})
+        archive = self.peer_archive(revision.number)
+        archive.parent.mkdir(parents=True)
+        _ = archive.write_bytes(b"keep AWS bytes")
+        setting = "mac.folder = ~/backup folder/aws-state"
+        for folder in (str(archive.parent), "/" + str(archive.parent)):
+            with self.subTest(folder=folder):
+                new_setting = f"mac.folder = {folder}"
+                self.replace_setting("state_backup.conf", setting, new_setting)
+                setting = new_setting
+                result = self.command("peer-copy")
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn("the peer backup folder must be separate from mac.folder", result.stderr)
+                self.assertEqual(archive.read_bytes(), b"keep AWS bytes")
+
+    def test_peer_export_requires_the_recorded_work_order(self) -> None:
+        self.use_private_recovery_config()
+        rows = self.staff_for_recovery("claude")
+        _ = self.save_recovery_staff(rows)
+        _, _, unit, reviewer = rows
+        instance = str(uuid4())
+        key = pass_record.AssignmentRecoveryKey(str(uuid4()), str(uuid4()), reviewer.id, "review", instance, f"{instance}-2")
+        source = self.root / "source-run"
+        self.recorder_fixture(source, unit, reviewer, key, True, pass_record.AssignmentDeliveryState.PREPARED)
+        failed = self.export_fixture(source, rows, "phases/3/private-draft")
+        self.assertEqual(failed.returncode, 1, failed.stderr)
+        self.assertIn("select the work orders saved in the recorder passes", failed.stderr)
+        missing = self.command_line("peer-export", "--run", str(source),
+                                    *(argument for row in rows for argument in ("--member", row.id)))
+        self.assertEqual(missing.returncode, 2, missing.stderr)
+        self.assertIn("--work-order", missing.stderr)
+        self.assertFalse(self.ssh_log.exists())
+
+    def test_incomplete_export_leaves_the_verified_revision_available(self) -> None:
+        self.use_private_recovery_config()
+        rows = self.staff_for_recovery("claude")
+        _ = self.save_recovery_staff(rows)
+        _, _, unit, reviewer = rows
+        instance = str(uuid4())
+        key = pass_record.AssignmentRecoveryKey(str(uuid4()), str(uuid4()), reviewer.id, "review", instance, f"{instance}-2")
+        source = self.root / "source-run"
+        self.recorder_fixture(source, unit, reviewer, key, True, pass_record.AssignmentDeliveryState.PREPARED)
+        result = self.export_fixture(source, rows)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        first = self.peer_archive(1)
+        original = first.read_bytes()
+        selectors = [argument for row in rows for argument in ("--member", row.id)]
+        with patch.object(staff, "assignment_delivery_evidence", side_effect=InterruptedError("interrupted staff read")):
+            failed = self.command("peer-export", "--run", str(source), *selectors, "--work-order", "phases/3/work-order.md")
+        self.assertEqual(failed.returncode, 1, failed.stderr)
+        self.assertIn("interrupted staff read", failed.stderr)
+        self.assertEqual(first.read_bytes(), original)
+        self.assertFalse(self.peer_archive(2).exists())
+        self.assertEqual(len(state_backup_peer.queued_revisions(self.state / "test-role-peer")), 1)
+        self.assertFalse(self.send_log.exists())
+
+    def prepare_private_launcher(self) -> None:
+        startup = self.root / "launcher-startup"
+        startup.mkdir()
+        launcher_path = ROOT / "scripts/direct/assign.py"
+        _ = (startup / "sitecustomize.py").write_text(f"""\
+import sys
+
+def enter(frame, event, argument):
+    if event == "call" and frame.f_code.co_filename == {str(launcher_path)!r} and frame.f_code.co_name == "main":
+        sys.setprofile(None)
+        from scripts.backup.test_state_backup import submit_recovery_fixture
+        frame.f_globals["call"] = submit_recovery_fixture
+
+if sys.argv[0] == {str(launcher_path)!r}:
+    sys.setprofile(enter)
+""", encoding="utf-8")
+        self.env["PYTHONPATH"] = os.pathsep.join((str(startup), str(ROOT)))
+        self.env["CLAUDE_PYTHON"] = sys.executable
+        self.env["FIXTURE_HERDR"] = str(self.root / "bin/herdr")
+        director = self.root / "bin/codex"
+        director.symlink_to(sys.executable)
+        self.env["FIXTURE_NATIVE_SENDS"] = str(self.root / "native-sends.log")
+        self.write_program(self.root / "bin/herdr", """\
+import os
+import sys
+
+assert sys.argv[1:6] == ["--session", "fixture", "agent", "prompt", "fixture-pane"]
+with open(os.environ["FIXTURE_NATIVE_SENDS"], "a", encoding="utf-8") as sends:
+    sends.write(sys.argv[6])
+""")
+
+    def resume_fixture(self, run: Path, key: pass_record.AssignmentRecoveryKey,
+                       director: staff.StaffRow) -> subprocess.CompletedProcess[str]:
+        return subprocess.run([
+            str(self.root / "bin/codex"), "-c",
+            "import subprocess, sys; raise SystemExit(subprocess.call(sys.argv[1:]))",
+            "bash", str(ROOT / "scripts/direct/assign.sh"), "--role", "review", "--session-dir", str(run),
+            "--resume-pass", key.instance_id, "--dispatch-id", key.completion_id,
+        ], cwd=self.root, env={**self.env, "CODEX_THREAD_ID": director.current_session},
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False, timeout=20)
+
+    def test_peer_restore_retains_newer_evidence_and_uses_recorder_proof_after_receipt_expiry(self) -> None:
+        self.use_private_recovery_config()
+        self.prepare_private_launcher()
+        state = pass_record.AssignmentDeliveryState
+        phase = staff.DeliveryPhase
+        now = datetime.now(UTC)
+        prepared = staff.PendingDelivery("prepared", 1, phase.PREPARED)
+        rejected = staff.PendingDelivery("rejected", 1, phase.STARTED, "rejected", now, started_at=now)
+        started = staff.PendingDelivery("started", 1, phase.STARTED, started_at=now)
+        accepted = staff.DeliveryReceiptEvidence(now)
+        expired = staff.DeliveryReceiptEvidence(now - timedelta(days=30))
+        newer = staff.PendingDelivery("successor", 2, phase.STARTED, started_at=now)
+        missing = staff.DeliveryEvidenceUnavailable.MISSING
+        cases: tuple[tuple[str, staff.DeliveryEvidence, staff.DeliveryEvidence, int, pass_record.AssignmentDeliveryState], ...] = (
+            ("prepared", prepared, missing, 0, state.PREPARED),
+            ("rejected", rejected, missing, 0, state.REJECTED),
+            ("started", started, missing, 2, state.STARTED),
+            ("newer", prepared, newer, 2, state.STARTED),
+            ("accepted", accepted, missing, 0, state.ACCEPTED),
+            ("expired", expired, missing, 0, state.ACCEPTED),
+        )
+        for number, (name, saved, current, status, expected) in enumerate(cases, 1):
+            with self.subTest(evidence=name):
+                rows = self.staff_for_recovery("claude")
+                _, _, unit, reviewer = rows
+                instance = str(uuid4())
+                completion = f"{instance}-2"
+                key = pass_record.AssignmentRecoveryKey(str(uuid4()), str(uuid4()), reviewer.id, "review", instance, completion)
+                source, target = self.root / f"{name}-source", self.root / f"{name}-target"
+                record = self.save_recovery_staff((*rows[:-1], self.reviewer_with_evidence(reviewer, completion, saved)))
+                proof = state.ACCEPTED if name == "expired" else state.PREPARED
+                self.recorder_fixture(source, unit, reviewer, key, True, proof)
+                self.recorder_fixture(target, unit, reviewer, key, False, proof)
+                exported = self.export_fixture(source, rows)
+                self.assertEqual(exported.returncode, 0, exported.stderr)
+                if name == "newer":
+                    reviewer = replace(reviewer, ownership=staff.RecordedOwnership(2, "claude", "natedev"))
+                _ = self.save_recovery_staff((*rows[:-1], self.reviewer_with_evidence(reviewer, completion, current)))
+                for _attempt in range(2):
+                    result = self.command_line("peer-restore", str(self.peer_archive(number)), "--into", str(target),
+                                               "--completion-id", completion)
+                    self.assertEqual(result.returncode, status, result.stderr)
+                    restored = pass_record.read_state(target, resolve_staff=False)
+                    passed = pass_record.pass_slots(restored)["review"]
+                    self.assertEqual(pass_record.assignment_delivery_state(passed, completion), expected)
+                    if status == 2:
+                        self.assertIn("uncertain dispatch", result.stderr)
+                    else:
+                        self.assertIn(expected.value, result.stdout)
+                    with patch.dict(os.environ, self.env, clear=True):
+                        evidence = staff.assignment_delivery_evidence(reviewer.id, completion)
+                    self.assertEqual(evidence, current if name in ("expired", "newer") else saved)
+                sends = self.root / "native-sends.log"
+                sends.unlink(missing_ok=True)
+                for _attempt in range(2):
+                    launched = self.resume_fixture(target, key, unit)
+                    self.assertEqual(launched.returncode == 0, status == 0, launched.stderr + launched.stdout)
+                sent = sends.read_text() if sends.exists() else ""
+                self.assertEqual(sent.count(f"DONE {completion}"), int(name in ("prepared", "rejected")))
+                live = replace(reviewer, name=f"live-{reviewer.id[:8]}-review")
+                _ = self.save_recovery_staff((*rows[:-1], live))
+                before = record.read_bytes()
+                previous = pass_record.state_path(target).read_bytes()
+                refused = self.command_line("peer-restore", str(self.peer_archive(number)), "--into", str(target),
+                                            "--completion-id", completion)
+                self.assertEqual(refused.returncode, 1, refused.stderr)
+                self.assertIn("no continuing test role", refused.stderr)
+                self.assertEqual(record.read_bytes(), before)
+                self.assertEqual(pass_record.state_path(target).read_bytes(), previous)
+
+    def reviewer_with_evidence(self, reviewer: staff.StaffRow, completion: str,
+                               evidence: staff.DeliveryEvidence) -> staff.StaffRow:
+        if isinstance(evidence, staff.DeliveryReceiptEvidence):
+            return replace(reviewer, delivery_receipts={completion: evidence.accepted_at})
+        if isinstance(evidence, staff.PendingDelivery):
+            return replace(reviewer, pending_deliveries={completion: evidence})
+        return reviewer
+
+    def test_changed_archive_member_refuses_restore_even_with_new_archive_checksum(self) -> None:
+        self.use_private_recovery_config()
+        queue = self.root / "queue"
+        queue.mkdir()
+        revision = state_backup_peer.stage_revision(queue, {"artifact": b"approved"})
+        archive, = state_backup_peer.queued_revisions(queue)
+        with tarfile.open(archive, "r:gz") as original:
+            manifest = original.extractfile(state_backup_peer.PEER_MANIFEST)
+            assert manifest is not None
+            with manifest:
+                manifest_bytes = manifest.read()
+        with tarfile.open(archive, "w:gz") as changed:
+            state_backup_peer.add_peer_file(changed, state_backup_peer.PEER_MANIFEST, manifest_bytes)
+            state_backup_peer.add_peer_file(changed, "artifact", b"changed")
+        self.write_checksum(archive)
+        self.assertNotEqual(state_backup.archive_checksum(archive), revision.digest)
+        restored = self.command("peer-restore", str(archive), "--into", str(self.root / "restore"), "--completion-id", "missing")
+        self.assertEqual(restored.returncode, 1, restored.stderr)
+        self.assertIn("the peer revision files do not match the manifest", restored.stderr)
+        self.assertFalse((self.root / "restore").exists())
 
 
 if __name__ == "__main__":
