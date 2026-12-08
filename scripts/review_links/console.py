@@ -305,7 +305,7 @@ def accounts_move(request: AccountsMoveRequest) -> dict[str, object]:
             report = accounts.preview_move(request.scope, request.target, request.request_id)
         _verify_move_family(request, report)
         if isinstance(request, AccountsMoveSubmission):
-            if saved is None and report["preview_id"] != request.preview_id:
+            if request.profile_key and saved is None and report["preview_id"] != request.preview_id:
                 raise ValueError("The preview is stale or belongs to a different request.")
             if saved is None and not report["eligible"]:
                 raise ValueError(report["reason"])
@@ -391,6 +391,10 @@ def accounts_move_data() -> dict[str, object]:
                                 source=profile.key, override=profile.key == owner.key, revision=revision.value))
     model_keys = {key for row in snapshot.rows if row.section == "roles" and row.key
                   if (key := registry_rows.parse_role_key(row.key)).setting == "model"}
+    receipts = _move_receipts()
+    model_keys.update(registry_rows.parse_role_key(f"{key}.model") for receipt in receipts
+                      if receipt["state"] == "pending" and receipt.get("target") == {"remove_override": True}
+                      and isinstance(key := receipt.get("profile_key"), str))
     for role in sorted(DOCUMENT_PROFILE_ROLES):
         names = ("", *sorted(key.components[0] for key in model_keys if key.role == role and key.components))
         for name in names:
@@ -401,7 +405,7 @@ def accounts_move_data() -> dict[str, object]:
                                 source=profile.key, override=profile.key == owner.key, revision=revision.value,
                                 editable=is_test_role(name)))
     return dict(members=members, accounts=account_rows, profiles=_accounts_profile_choices(snapshot),
-                revision=revision.value, receipts=_move_receipts(), notes=(*reading.notes, *accounts_move_notes()))
+                revision=revision.value, receipts=receipts, notes=(*reading.notes, *accounts_move_notes()))
 
 
 def accounts_move_notes() -> tuple[str, ...]:

@@ -3270,7 +3270,11 @@ function renderMemberProfiles(){
     row.dataset.namedJobRole=role;
     row.dataset.jobProfile=job.profile_key;
     row.querySelector('strong').textContent=job.name;
-    row.querySelector('[data-move-profile-key]').dataset.moveProfileKey=job.profile_key;
+    const button=row.querySelector('[data-move-profile-key]');
+    button.dataset.moveProfileKey=job.profile_key;
+    if(pendingRemoval(history.get(job.id))){
+     button.dataset.moveProfileEntry='remove';button.textContent='Retry removal';
+    }
     previous.after(row);previous=row;
    }
   }
@@ -3354,7 +3358,9 @@ function updateMoveAccounts(){
  const source=member?.account ?? moveAccount;
  const currentFamily=moveAdapter.accounts.find(account=>account.label===source)?.family;
  const family=moveProfile.value.split(':')[0] || member?.profile.split(':')[0] || currentFamily;
- const eligible=moveAdapter.accounts.filter(account=>account.family===family && account.label!==source);
+ const retry=moveHistoryByMember().get(member?.id)?.some(receipt=>receiptState(receipt)==='pending' &&
+  receipt.target?.account===source && (!moveProfile.value || receipt.target.profile===moveProfile.value));
+ const eligible=moveAdapter.accounts.filter(account=>account.family===family && (account.label!==source || retry));
  const choices=eligible.map(account=>moveTargets.find(([label])=>label===account.label)
   ?? [account.label,'','','default','','default','','']);
  if(target && !moveMember.value && !moveProfile.value && !moveProfileEntry &&
