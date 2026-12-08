@@ -25,7 +25,7 @@ from scripts.copies import copies
 from scripts.direct import progress_history
 from scripts.lib import build_folders
 from scripts.lib.build_steps import GATE_RESULT_UNKNOWN_STATUS, MAC_LINUX_PRELAUNCH_REFUSED_STATUS
-from scripts.production import change_review, gate, nightly_run, nightly_schedule, staff, showrunners
+from scripts.production import affected_modules, change_review, gate, nightly_run, nightly_schedule, staff, showrunners
 from scripts.production.staff_test_support import isolated_staff_file, fixture_member, fixture_unit_saved_name
 from scripts.production.gate_modules import GateRefused
 from scripts.production.gate_routes import GateResultUnknown
@@ -34,6 +34,7 @@ from scripts.production.gate_test_support import gate_suites, nightly_child_chec
 from scripts.lib.git_test_support import commit_repository, fixture_git_environment
 from scripts.production.gate_suites_test_support import GateSuitesFixture
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.test_times import gate_record, module_run
 
 
 @final
@@ -74,6 +75,69 @@ class MergeGateTypesTests(GateSuitesFixture):
         self.assertIn("basedpyright: OK", result.stdout)
         history, = self.gate_history()
         self.assertEqual(history["shape"], "types")
+        self.assertEqual(self.git(self.origin, "rev-parse", "main"), self.base)
+
+    @gate_suites("hooks", "notify")
+    def test_evidence_runs_every_module_with_saved_proof_and_writes_no_tree_pass(self) -> None:
+        for relative in affected_modules.MODULE_RUNNER_FILES:
+            path = self.checkout / relative
+            if not path.exists():
+                self.write(path, "# Fixture runner input.\n")
+        _ = self.commit(self.checkout, "Record the fixture inputs")
+        self.configure_gate("rerun.max_failed_modules=0")
+        profile = module_run.ModuleToolProfile(
+            module_run.ModuleHostKind.AWS, module_run.ModuleToolVersions("3.13", "2.51", "22", "141"),
+            nix_profile=("/nix/store/fixture-python", "/nix/store/fixture-tools/bin"),
+            controller=module_run.ControllerInputs("c" * 64, "d" * 64),
+            python_launcher=module_run.LauncherIdentity("scripts/lib/py", "a" * 64),
+            python_interpreter=module_run.LauncherIdentity("/bin/python", "b" * 64))
+        paths = ("scripts/hooks/test_first.py", "scripts/notify/test_first.py")
+        box_root = self.root / "evidence"
+        box_root.mkdir()
+        red_fixture = self.state / "red-hooks"
+        changed_fixture = self.state / "red-notify"
+        pass_file = Path(self.environment["GATE_PASSED_DIR"], "passed-trees.jsonl")
+        with (mock.patch.dict(os.environ, {**self.environment, "GATE_CONTROLLER_INPUTS": "fixture"}),
+              mock.patch.object(gate, "gate_module_tool_profile", return_value=profile),
+              mock.patch.object(os, "cpu_count", return_value=1), redirect_stdout(io.StringIO()) as output):
+            tree = affected_modules.ModuleInputTree.read(self.checkout, gate.head_test_tree(self.checkout).tree,
+                                                         Path(self.environment["CONF_DIR"]))
+            assert isinstance(tree, affected_modules.ModuleInputTree)
+            proof: list[gate_record.ModulePass] = []
+            for path in paths:
+                _, suite, module = path.split("/", 2)
+                key = affected_modules.module_input_key(tree, path, [], [], profile)
+                assert isinstance(key, affected_modules.ModuleInputKey)
+                proof.append(gate_record.ModulePass(
+                    gate_record.ReusedModule(suite, module, "earlier", f"{key.version}:{key.digest}"),
+                    {"config_reads": [], "used_reads": []}))
+
+            def run_evidence() -> gate.GateRun:
+                return gate.run_suites(self.checkout, full=True, time_limit=gate_record.NoGateTimeLimit("fixture"),
+                                       mode=gate.SuiteMode.EVIDENCE, machine=gate.WholeMachine(),
+                                       suite_location=gate.GateBoxParent(box_root),
+                                       selected=gate.SelectedModules(paths), module_passes=tuple(proof))
+
+            self.write(red_fixture, "red")
+            self.write(changed_fixture, "red")
+            changed = self.checkout / paths[1]
+            self.write(changed, changed.read_text() + "\n# Change the module input.\n")
+            _ = self.commit(self.checkout, "Change one module input")
+            red = run_evidence()
+            self.assertFalse(red.passed, output.getvalue())
+            self.assertCountEqual([f"scripts/{job.name}" for job in red.executions[:2]], paths)
+            self.assertCountEqual([f"scripts/{job.name}" for job in red.executions[2:]], paths)
+            self.assertEqual(red.unstarted_modules, ())
+            self.assertEqual(red.false_evidence, (proof[0].module,))
+            self.assertEqual(red.reused_modules, ())
+
+            red_fixture.unlink()
+            changed_fixture.unlink()
+            green = run_evidence()
+            self.assertTrue(green.passed, output.getvalue())
+            self.assertCountEqual([f"scripts/{job.name}" for job in green.executions], paths)
+            self.assertEqual(green.reused_modules, ())
+        self.assertFalse(pass_file.exists())
         self.assertEqual(self.git(self.origin, "rev-parse", "main"), self.base)
 
     def test_nightly_type_error_names_the_file_without_requiring_full_test_runs(self) -> None:
@@ -1162,7 +1226,9 @@ class MainRedTests(unittest.TestCase):
 
     def run_end(self, returncode: int, output: str = MAIN_RED_TRACEBACK, *, time_limit_report: str = "") -> None:
         job = gate.GateJobResult("message", "test_send.py", returncode, 0, output)
-        gate.record_main_red(self.repo, gate.GateRun((job,), 0, 0, time_limit_report=time_limit_report))
+        attempts = (job, job) if returncode and not time_limit_report else (job,)
+        gate.record_main_red(self.repo, gate.GateRun((job,), 0, 0, executions=attempts,
+                                                    time_limit_report=time_limit_report))
 
     def saved(self) -> Path:
         path, = (self.root / "state/main-red").glob("*.json")
@@ -1182,6 +1248,42 @@ class MainRedTests(unittest.TestCase):
                               output.getvalue())
                 _ = self.git("checkout", "--", ".")
                 _ = self.git("clean", "-fdq")
+
+    def test_main_deadline_records_only_completed_reds(self) -> None:
+        _ = self.commit("fast-track(fixes): add the send test", main=True)
+        red = gate.GateJobResult("message", "test_send.py", 1, 1, MAIN_RED_TRACEBACK)
+        unconfirmed = gate.GateJobResult("message", "test_once.py", 1, 1, "one failure")
+        stopped = gate.GateJobResult("message", "test_busy.py", 124, 4, "time limit", killed_for="time limit")
+        run = gate.GateRun((red, unconfirmed, stopped), 5, 0, executions=(red, red, unconfirmed, stopped),
+                           time_limit_report="time limit: limit 5 s")
+
+        with mock.patch.object(showrunners, "tell", return_value="told builds") as notice:
+            gate.record_main_red(self.repo, run)
+
+        notice.assert_called_once()
+        self.assertEqual(gate.read_main_red(self.saved()).module, red.name)
+
+    def test_main_red_notice_excludes_the_red_with_false_evidence(self) -> None:
+        _ = self.commit("fast-track(fixes): add the send test", main=True)
+        changed = gate.GateJobResult("message", "test_send.py", 1, 1, MAIN_RED_TRACEBACK)
+        same_key = gate.GateJobResult("message", "test_equal_key.py", 1, 1, "fixture failure")
+        match = gate_record.ReusedModule(same_key.suite, same_key.module, "earlier", "6:" + "a" * 64)
+        run = gate.GateRun((changed, same_key), 3, 0, executions=(changed, same_key, changed, same_key),
+                           false_evidence=(match,))
+        with mock.patch.object(showrunners, "tell", return_value="told builds") as notice:
+            gate.record_main_red(self.repo, run)
+
+        notice.assert_called_once()
+        self.assertEqual(gate.read_main_red(self.saved()).module, changed.name)
+
+    def test_memory_stop_on_main_creates_no_red_issue(self) -> None:
+        _ = self.commit("fast-track(fixes): add the send test", main=True)
+        stopped = gate.GateJobResult("message", "test_send.py", 1, 1, "memory limit",
+                                     killed_for="memory limit", memory_stopped=True)
+        with mock.patch.object(showrunners, "tell", return_value="told builds") as notice:
+            gate.record_main_red(self.repo, gate.GateRun((stopped,), 2, 0, executions=(stopped, stopped)))
+        notice.assert_not_called()
+        self.assertEqual(list((self.root / "state/main-red").glob("*.json")), [])
 
     def test_a_red_main_module_tells_the_author_team_once_until_a_later_main_passes(self) -> None:
         first = self.commit("fast-track(fixes): add the send test", main=True)
@@ -1269,11 +1371,11 @@ class MainRedTests(unittest.TestCase):
         assert self.fixer is not None
         with (mock.patch.object(gate, "datetime", NightlyClock), mock.patch.object(gate, "send_nightly_red") as push,
               mock.patch.object(showrunners, "tell", return_value="told sdlc") as notice, redirect_stdout(io.StringIO())):
-            self.run_end(1, "killed: still running after 600 s, the module time limit")
+            self.run_end(1, "AssertionError: test failed outside a named test")
             team, _key, text = cast(tuple[str, str, str], notice.call_args.args)
             self.assertEqual(team, "sdlc")
             self.assertIn(f"No author unit was found for change {first[:10]}.", text)
-            self.assertIn("the module time limit", text)
+            self.assertIn("test failed outside a named test", text)
             identity = self.saved().stem
             for minutes, expected in ((29, 1), (30, 2), (59, 2), (60, 3)):
                 NightlyClock.current = finished + timedelta(minutes=minutes)

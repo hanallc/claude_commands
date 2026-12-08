@@ -1,6 +1,7 @@
 """Route gate commands through the queue assignment."""
 from __future__ import annotations
 
+import argparse
 from collections.abc import Generator, Sequence
 from contextlib import chdir, contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from dataclasses import replace
@@ -35,7 +36,8 @@ from scripts.direct.wait_for_test_state import wait_until
 from scripts.lib import build_folders, conf, scratch
 from scripts.lib.testing_folders import PreparedTestRunsParent
 from scripts.lib.build_copies import CopyQueuePosition
-from scripts.lib.build_steps import CLAIM_FAILURE_SUFFIX, GATE_PRELAUNCH_REFUSED_STATUS, GATE_UNSETTLED_LAUNCH_STATUS
+from scripts.lib.build_steps import (CLAIM_FAILURE_SUFFIX, GATE_PRELAUNCH_REFUSED_STATUS, GATE_UNSETTLED_LAUNCH_STATUS,
+                                     StepJob, gate_job_for_command)
 from scripts.lib.git_test_support import commit_repository, fixture_git_environment
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
@@ -1200,6 +1202,42 @@ class GateDefaultPlacementTests(unittest.TestCase):
             self.assertEqual(run.call_args.args[0], clone)
             self.assertEqual(run.call_args.kwargs['target'], gate.MacLinuxAssignment(assignment.assignment))
             publish.assert_called_once()
+
+    def test_evidence_places_the_fetched_main_checkout_on_aws(self) -> None:
+        with TemporaryDirectory() as directory:
+            clone = Path(directory)
+            environment = fixture_git_environment(clone)
+            _ = subprocess.run(['git', 'init', '-q', directory], check=True, env=environment)
+            commit = commit_repository(clone, 'Evidence checkout', allow_empty=True, env=environment)
+            words = ('--evidence', '--nightly-copy-commit', commit)
+            args = gate.parse_gate_arguments(words, argparse.ArgumentParser(), repo_default=directory)
+            args.command = ('gate.py', *words)
+            args.gate_job = gate_job_for_command(args.command)
+            self.assertEqual(args.merge_branch, 'main')
+            self.assertEqual(args.gate_job, StepJob(gate.SuiteMode.EVIDENCE.value, branch='main'))
+            grant = placed('claude-aws')
+            run = gate.GateRun((gate.GateJobResult('fixture', 'test_main.py', 0, 1, ''),), 1, 1)
+            with (mock.patch.object(first_step, 'gate_targets', return_value=placement.GateTargets(
+                    ('claude-aws', 'natedev'), ())) as targets,
+                  mock.patch.object(first_step, 'admitted_run', return_value=nullcontext(inherited_admission(grant))) as admit,
+                  mock.patch.object(gate, 'current_gate_placement', return_value=grant) as current,
+                  mock.patch.object(gate, 'run_gate_suites', return_value=run) as suites,
+                  mock.patch.object(gate, 'record_main_red') as record,
+                  mock.patch.object(gate.PassedTreeLedger, 'append_pass') as publish,
+                  mock.patch.object(gate, 'merge_checkpoint') as merge):
+                self.assertEqual(gate.nightly(args, clone), 0)
+            targets.assert_called_once_with(args.command, clone, aws_first=True)
+            self.assertEqual(cast(placement.GateTargets, admit.call_args.kwargs['targets']).names, ('claude-aws',))
+            current.assert_called_once_with(gate.SuiteMode.EVIDENCE, args.gate_job, source=clone)
+            suites.assert_called_once()
+            self.assertEqual(suites.call_args.args, (clone,))
+            options = cast(dict[str, object], suites.call_args.kwargs)
+            self.assertEqual(options['target'], gate.AwsGateAssignment(grant.assignment))
+            self.assertIs(options['mode'], gate.SuiteMode.EVIDENCE)
+            self.assertIs(options['full'], True)
+            record.assert_called_once_with(clone, run)
+            publish.assert_not_called()
+            merge.assert_not_called()
 
     def test_nightly_keeps_placement_status_through_cleanup(self) -> None:
         with TemporaryDirectory() as directory:

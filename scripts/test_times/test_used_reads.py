@@ -174,6 +174,7 @@ class Reads(unittest.TestCase):
         copy = Path(os.environ["TMPDIR"]) / "home" / ".claude" / "scripts" / "lib"
         shutil.copy2(REPOSITORY / "scripts/lib/conf_record.sh", copy / "conf_record.sh")
         shutil.copy2(REPOSITORY / "scripts/lib/buildlog_run.sh", copy / "buildlog_run.sh")
+        os.listdir(copy)
         subprocess.run(["cat", str(copy / "conf_record.sh")], check=True, capture_output=True)
 """, encoding="utf-8")
             # The folder exists before the watch starts. A file in a folder that the watch adds late
@@ -194,6 +195,7 @@ class Reads(unittest.TestCase):
             self.assertNotIn("scripts/lib/buildlog_run.sh", used)
             self.assertNotIn("config/models.conf", used)
             config = cast(list[str], times["config_reads"])
+            self.assertIn("@unverified_folder_listing", config)
             inputs = [conf_reads.parse_input(row) for row in config if row.startswith(conf_reads.INPUT_PREFIX)]
             self.assertIn("models", config)
             self.assertEqual([source.path for source in inputs if source.stem == "models"], ["config/models.conf"])

@@ -74,7 +74,9 @@ from scripts.buildlog import repository, store
 from scripts.lib import test_phase
 from scripts.build_queue.admission_jobs import GATE_JOB_NOT_RECORDED, GateJobNotRecorded, StepJob
 from scripts.build_queue.placement import MAC_LINUX_NO_ANSWER, MAC_LINUX_START_UNCONFIRMED
-from scripts.lib.build_steps import GATE_SCRIPTS, StepNames, command_program, gate_job_from_process, read_step_names
+from scripts.lib.build_steps import (
+    EVIDENCE_RUN_STEP, GATE_SCRIPTS, StepNames, command_program, gate_job_from_process, read_step_names,
+)
 
 from scripts.build_queue.scope_activity import (
     IdleService, LiveBuildRun, NoLiveBuildRun, NotServiceSlice, RunningServiceJob, WaitingServiceJob, UnmatchedServiceJob,
@@ -6475,9 +6477,13 @@ class AdmissionServer:
         switch_check = (target_config.MacSwitchCheck.AT_LAUNCH_PERMISSION
                         if self._replaces_lost_mac_attempt(request, destination)
                         else target_config.MacSwitchCheck.BEFORE_CLAIM)
+        step = request.profile.step
+        job = request.identity.job
+        if destination.provider == "scaler" and isinstance(job, StepJob) and job.step == EVIDENCE_RUN_STEP:
+            step = job.step
         return placement.HostEvidenceKey(destination, request.constraints.session,
             request.constraints.command, generation, request.constraints.repository,
-            request.constraints.package, request.profile.step, settings,
+            request.constraints.package, step, settings,
             request.owner if destination.provider == "local" else placement.NoLocalHoldOwner(),
             request.constraints.command_kind, mac_switch_check=switch_check)
 
@@ -6986,7 +6992,10 @@ class AdmissionServer:
                 eligibility = placement.FixedExclusion(str(error))
             observed_at = self.clock.now()
             if isinstance(eligibility, placement.AllowedHost):
-                mode = SuiteMode.TARGETED if key.step == SuiteMode.TARGETED.value else SuiteMode.GATE
+                try:
+                    mode = SuiteMode(key.step)
+                except ValueError:
+                    mode = SuiteMode.GATE
                 reading = self._scaler_reading(destination.target, mode, command_daily_limit(key.command), command_pin(key.command))
                 eligibility, observed_at = reading.eligibility, reading.started_at
             return placement.FreshHostEvidence(key, observed_at, key.configuration_generation, eligibility)

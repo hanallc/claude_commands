@@ -33,9 +33,9 @@ from scripts.production import affected_modules, checkpoint_gate, gate
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.copies import copies
 from scripts.copies.copies_test_support import copy_fixture_snapshot
-from scripts.lib import build_folders, git_index, limit_stops, process_group, scratch
+from scripts.lib import build_folders, conf_fixture, git_index, limit_stops, process_group, scratch
 from scripts.lib.git_test_support import fixture_git_environment
-from scripts.test_times import gate_record
+from scripts.test_times import gate_record, module_run
 from scripts.production.gate_modules import GateRefused, discover_test_modules, test_module_name
 from scripts.lib.checkout_test_support import copy_runtime
 from scripts.production.gate_test_support import SUITE_MODULE, gate_suites, install_test_runner, seal_runtime, wait_for_file
@@ -199,6 +199,40 @@ class MergeGateSuitesTests(GateSuitesFixture):
                 self.assertTrue(rerun.killed_for.startswith("time limit:"))
                 self.assertEqual(run.jobs, (rerun,))
                 self.assertNotIn("passed on rerun alone", output.getvalue())
+
+    @gate_suites("hooks")
+    def test_rerun_does_not_start_when_the_first_failure_reaches_the_deadline(self) -> None:
+        now = 0.0
+        attempts = 0
+
+        def start(*arguments: object) -> gate.RunningGateJob:
+            nonlocal attempts
+            attempts += 1
+            suite, path, log = cast(str, arguments[0]), cast(Path, arguments[1]), cast(Path, arguments[5])
+            process = cast(subprocess.Popen[str], cast(object, SimpleNamespace(pid=987654321, returncode=None)))
+            self.write(log, "fixture attempt output\n")
+            return gate.RunningGateJob(suite, path, process, now, 0, log.open("r+"), log, path.name)
+
+        def reap(pid: int, _options: int) -> tuple[int, int, resource.struct_rusage]:
+            nonlocal now
+            now = 10.01
+            return pid, 1 << 8, resource.getrusage(resource.RUSAGE_SELF)
+
+        with (mock.patch.dict(os.environ, self.environment),
+              mock.patch.object(time, "monotonic", side_effect=lambda: now),
+              mock.patch.object(time, "sleep"),
+              mock.patch.object(gate, "start_gate_job", side_effect=start),
+              mock.patch.object(os, "wait4", side_effect=reap),
+              mock.patch.object(process_group, "send_process_group"),
+              contextlib.redirect_stdout(io.StringIO()) as output):
+            run = gate.run_suites(self.checkout, machine=gate.WholeMachine(rerun_failed_modules=True),
+                                  time_limit=gate_record.GateTimeLimit(10))
+        self.assertEqual(attempts, 1, output.getvalue())
+        self.assertFalse(run.passed)
+        self.assertEqual(len(run.executions), 1)
+        self.assertIn("limit 10 s", run.time_limit_report)
+        self.assertEqual(run.module_outcomes()["hooks/test_first.py"], "unconfirmed")
+        self.assertEqual(checkpoint_gate.red_names(["gate.py"], output.getvalue()), frozenset())
 
     def test_time_limit_notice_resolves_staff_ids_and_unit_names(self) -> None:
         from scripts.message import roster, send
@@ -1280,9 +1314,9 @@ patch.object(gate, "shared_cpu_pool", side_effect=AssertionError("child requeste
     def test_modules_run_the_checkout_runner_and_import_from_the_checkout(self) -> None:
         runner = install_test_runner(self.checkout)
         marker = self.state / "checkout-runner"
-        # The runner's last main block runs after its imports, so the marker can use Path.
-        head, entry, tail = runner.read_text().rpartition('if __name__ == "__main__":')
-        self.write(runner, head + f'Path({str(marker)!r}).write_text(str(Path(__file__).resolve()))\n\n' + entry + tail)
+        head, entry, tail = runner.read_text().rpartition('if __name__ == "__main__":\n')
+        self.assertTrue(entry)
+        self.write(runner, head + entry + f'    Path({str(marker)!r}).write_text(str(Path(__file__).resolve()))\n' + tail)
         self.write(self.checkout / "checkout_identity.py", 'VALUE = "tested checkout"\n')
         self.write(self.checkout / "scripts/hooks/test_first.py", SUITE_MODULE + '''
     def test_imports_use_the_checkout(self):
@@ -1362,6 +1396,163 @@ patch.object(gate, "shared_cpu_pool", side_effect=AssertionError("child requeste
         self.assertIn("basedpyright: OK", report)
         self.assertEqual(len([call for call in self.calls() if call["tool"] == "basedpyright"]), 1)
         self.assertIn("types/test_x.py", gate.read_measures(self.state / "runner/module_seconds.json"))
+
+    @gate_suites("hooks")
+    def test_aws_deadline_keeps_a_type_check_without_a_start_out_of_jobs(self) -> None:
+        box_root = self.root / "box-gate"
+        box_root.mkdir()
+        now = 0.0
+
+        def compile_after_deadline(_repo: Path) -> None:
+            nonlocal now
+            now = 2.0
+
+        with (mock.patch.dict(os.environ, self.environment),
+              mock.patch.object(time, "monotonic", side_effect=lambda: now),
+              mock.patch.object(gate, "compile_bytecode", side_effect=compile_after_deadline),
+              mock.patch.object(gate, "typecheck_python", return_value=Path(sys.executable)),
+              contextlib.redirect_stdout(io.StringIO())):
+            run = gate.run_suites(self.checkout, type_dirs=("scripts",), machine=gate.WholeMachine(),
+                                  suite_location=gate.GateBoxParent(box_root), time_limit=gate_record.GateTimeLimit(1))
+        self.assertFalse(run.passed)
+        self.assertEqual(run.jobs, ())
+        self.assertEqual(run.executions, ())
+        self.assertEqual(run.test_module_paths(), ("scripts/hooks/test_first.py",))
+
+    @gate_suites("hooks", "notify")
+    def test_whole_tree_reuse_rejects_a_later_named_module_failure(self) -> None:
+        first = self.run_gate("--tests-only")
+        self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+
+        red = self.state / "red-hooks"
+        self.write(red, "red")
+        named = self.run_gate("--tests-only", "--module", "hooks/test_first.py")
+        self.assertEqual(named.returncode, 1, named.stdout + named.stderr)
+
+        self.clear_gate_events()
+        next_gate = self.run_gate("--tests-only")
+        self.assertEqual(next_gate.returncode, 1, next_gate.stdout + next_gate.stderr)
+        self.assertIn("hooks: RED", next_gate.stdout)
+
+        red.unlink()
+        recovered = self.run_gate("--tests-only")
+        self.assertEqual(recovered.returncode, 0, recovered.stdout + recovered.stderr)
+        self.assertNotIn("tests reused from", recovered.stdout)
+        self.clear_gate_events()
+        reused = self.run_gate("--tests-only")
+        self.assertEqual(reused.returncode, 0, reused.stdout + reused.stderr)
+        self.assertIn("tests reused from", reused.stdout)
+        self.assertEqual(self.module_events(), [])
+
+    @gate_suites("hooks")
+    def test_whole_tree_reuse_checks_the_tree_of_a_later_gate_failure(self) -> None:
+        first = self.run_gate("--tests-only")
+        self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+        original = self.git(self.checkout, "rev-parse", "HEAD")
+
+        red = self.state / "red-hooks"
+        self.write(red, "red")
+        self.write(self.checkout / "other.txt", "another tree\n")
+        _ = self.commit(self.checkout, "Change the test tree")
+        other_tree = self.run_gate("--tests-only", "--full")
+        self.assertEqual(other_tree.returncode, 1, other_tree.stdout + other_tree.stderr)
+
+        _ = self.git(self.checkout, "reset", "--hard", original)
+        reused = self.run_gate("--tests-only")
+        self.assertEqual(reused.returncode, 0, reused.stdout + reused.stderr)
+        self.assertIn("tests reused from", reused.stdout)
+        same_tree = self.run_gate("--tests-only", "--full")
+        self.assertEqual(same_tree.returncode, 1, same_tree.stdout + same_tree.stderr)
+
+        next_gate = self.run_gate("--tests-only")
+        self.assertEqual(next_gate.returncode, 1, next_gate.stdout + next_gate.stderr)
+        self.assertIn("hooks: RED", next_gate.stdout)
+
+    @gate_suites("hooks", "notify")
+    def test_full_gate_runs_the_changed_module_and_reuses_the_other_pass(self) -> None:
+        for runner in affected_modules.MODULE_RUNNER_FILES:
+            path = self.checkout / runner
+            if not path.exists():
+                self.write(path, "# Fixture runner input.\n")
+        _ = self.commit(self.checkout, "Include the runner inputs")
+        paths = ["scripts/hooks/test_first.py", "scripts/notify/test_first.py"]
+        profile = module_run.ModuleToolProfile(
+            module_run.ModuleHostKind.LOCAL, module_run.ModuleToolVersions("3.13", "2.51", "22", "141"),
+            python_launcher=module_run.LauncherIdentity("scripts/lib/py", "a" * 64),
+            python_interpreter=module_run.LauncherIdentity("/bin/python", "b" * 64),
+        )
+        with mock.patch.dict(os.environ, self.environment):
+            pass_file = Path(self.environment["GATE_PASSED_DIR"], "passed-trees.jsonl")
+            tree = affected_modules.ModuleInputTree.read(self.checkout, gate.head_test_tree(self.checkout).tree,
+                                                         Path(self.environment["CONF_DIR"]))
+            assert isinstance(tree, affected_modules.ModuleInputTree)
+            def previous_passes(host_profile: module_run.ModuleToolProfile) -> tuple[gate_record.ModulePass, ...]:
+                proof: list[gate_record.ModulePass] = []
+                for path in paths:
+                    _, suite, filename = path.split("/", 2)
+                    key = affected_modules.module_input_key(tree, path, [], [], host_profile)
+                    assert isinstance(key, affected_modules.ModuleInputKey)
+                    proof.append(gate_record.ModulePass(
+                        gate_record.ReusedModule(suite, filename, "prior-run", f"{key.version}:{key.digest}"),
+                        {"config_reads": [], "used_reads": []},
+                    ))
+                return tuple(proof)
+
+            proof = previous_passes(profile)
+            with (mock.patch.object(gate, "gate_module_tool_profile", return_value=profile),
+                  mock.patch.object(gate, "recorded_module_passes", return_value=proof) as recorded_passes,
+                  contextlib.redirect_stdout(io.StringIO()) as output):
+                limit = gate_record.NoGateTimeLimit("fixture")
+                all_reused = gate.run_suites(self.checkout, type_dirs=("scripts",), full=True, time_limit=limit)
+                self.assertTrue(all_reused.passed, output.getvalue())
+                self.assertCountEqual(all_reused.test_module_paths(), paths)
+                self.assertEqual(all_reused.reused_modules, tuple(entry.module for entry in proof))
+                self.assertEqual([job.kind for job in all_reused.executions], [gate.GateJobKind.TYPE_CHECK])
+                self.assertEqual(self.module_events(), [])
+                self.assertEqual(self.gate_run_records()[-1].get("reused_modules"), [entry.module.row() for entry in proof])
+                self.assertEqual(pass_file.read_text() if pass_file.exists() else "", "")
+
+                changed = self.checkout / paths[0]
+                self.write(changed, changed.read_text() + "\n# Change the module input.\n")
+                _ = self.commit(self.checkout, "Change one test module")
+                mixed = gate.run_suites(self.checkout, full=True, time_limit=limit)
+                self.assertTrue(mixed.passed, output.getvalue())
+                self.assertCountEqual(mixed.test_module_paths(), paths)
+                self.assertEqual([job.name for job in mixed.executions], ["hooks/test_first.py"])
+                self.assertEqual(mixed.reused_modules, (proof[1].module,))
+                self.assertIn("Gate module: hooks/test_first.py run", output.getvalue())
+                self.assertIn("Gate module: notify/test_first.py reused from prior-run", output.getvalue())
+                self.assertEqual(pass_file.read_text() if pass_file.exists() else "", "")
+
+                marker = Path(self.environment["GATE_STATE_DIR"], "full-required")
+                self.write(marker, '{"tree": "fixture", "at": "yesterday"}\n')
+                recorded_passes.reset_mock()
+                required = gate.run_suites(self.checkout, time_limit=limit)
+                self.assertTrue(required.passed, output.getvalue())
+                self.assertEqual(required.reused_modules, ())
+                self.assertCountEqual([job.name for job in required.executions],
+                                      ["hooks/test_first.py", "notify/test_first.py"])
+                recorded_passes.assert_not_called()
+                self.assertFalse(marker.exists())
+                self.assertEqual(json.loads(pass_file.read_text())["kind"], "full")
+
+            box_root = self.root / "box-gate"
+            box_root.mkdir()
+            aws_profile = replace(profile, host=module_run.ModuleHostKind.AWS,
+                                  nix_profile=("/nix/store/fixture-python", "/nix/store/fixture-tools/bin"),
+                                  controller=module_run.ControllerInputs("c" * 64, "d" * 64))
+            aws_proof = previous_passes(aws_profile)
+            with (mock.patch.dict(os.environ, {"GATE_CONTROLLER_INPUTS": "fixture"}),
+                  conf_fixture.host_account_home(self.root / "home"),
+                  mock.patch.object(gate, "gate_module_tool_profile", return_value=aws_profile),
+                  contextlib.redirect_stdout(io.StringIO())):
+                guest = gate.run_suites(self.checkout, full=True, time_limit=limit, machine=gate.WholeMachine(),
+                                        suite_location=gate.GateBoxParent(box_root),
+                                        selected=gate.SelectedModules(tuple(paths)), module_passes=aws_proof)
+            self.assertTrue(guest.passed)
+            self.assertCountEqual(guest.test_module_paths(), paths)
+            self.assertEqual([job.name for job in guest.executions], ["hooks/test_first.py"])
+            self.assertEqual(guest.reused_modules, (aws_proof[1].module,))
 
     def test_a_test_file_directly_under_scripts_is_refused_before_jobs_start(self) -> None:
         self.write(self.checkout / "scripts/test_x.py", SUITE_MODULE)

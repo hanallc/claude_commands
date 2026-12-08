@@ -32,7 +32,8 @@ from scripts.lib.process_group import open_descendant_pidfd
 from scripts.lib.process_stat import process_fields
 from scripts.lib.python_startup import sitecustomize as python_startup
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
-from scripts.production import gate
+from scripts.production import affected_modules, gate
+from scripts.production.gate_routes import GateStoppedOnRed, ModuleDidNotRun, ModuleOutcome
 from scripts.test_times import gate_record, module_run
 
 
@@ -65,6 +66,36 @@ class GateBoxTests(unittest.TestCase):
                                 input=queries[-1][8:], stdout=subprocess.PIPE, check=True, timeout=3)
         self.assertEqual(sha256(result.stdout).digest(), sha256(expected).digest())
 
+    def test_all_reused_result_covers_each_module_and_refuses_changed_proof(self) -> None:
+        modules = tuple(gate_record.ReusedModule("fixture", f"test_{name}.py", "prior-run", "6:" + "a" * 64)
+                        for name in ("one", "two"))
+        run = gate.GateRun((), 1, 0, reused_modules=modules)
+        request: dict[str, object] = {
+            "attempt": "current", "commit": "commit", "tree": "tree",
+            "modules": [module.path for module in modules],
+            "module_passes": [{**module.row(), "used_reads": [], "config_reads": []} for module in modules],
+        }
+        wire = gate_box.encode_run(run)
+        decoded = gate_box.decode_run(wire)
+        self.assertEqual(decoded, run)
+        self.assertCountEqual(decoded.test_module_paths(), [module.path for module in modules])
+        self.assertTrue(decoded.passed)
+        record = gate_box.completion_record(run, "current", "commit", "tree", "box-host", 10, 11, "gate")
+        self.assertEqual(record["modules"], [])
+        self.assertEqual(record["tests_run"], 0)
+        reply: dict[str, object] = {"attempt": "current", "commit": "commit", "tree": "tree",
+                                    "host": "box-host", "verdict": "pass", "gate": wire, "record": record}
+        cloud_gate.validate_result(reply, request)
+        changed = {**modules[0].row(), "input_key": "6:" + "b" * 64}
+        with self.assertRaisesRegex(ValueError, "changed the offered module passes"):
+            cloud_gate.validate_result({**reply, "gate": {**wire, "reused_modules": [changed, modules[1].row()]}},
+                                       request)
+        with self.assertRaisesRegex(ValueError, "record has different reused modules"):
+            cloud_gate.validate_result({**reply, "record": {**record, "reused_modules": []}}, request)
+        duplicate = gate.GateJobResult("fixture", "test_one.py", 0, 1, "")
+        with self.assertRaisesRegex(ValueError, "invalid list of reused modules"):
+            _ = gate_box.decode_run(gate_box.encode_run(gate.GateRun((duplicate,), 1, 0, reused_modules=modules)))
+
     def test_boot_carries_the_controller_source_and_guest_payload_identity(self) -> None:
         links = {"step": "size", "production": "1", "expires": "2000000000"}
         source = Path(self.enterContext(tempfile.TemporaryDirectory())) / "gate_box.py"
@@ -78,7 +109,7 @@ class GateBoxTests(unittest.TestCase):
                 expected = shlex.quote(f"{sha256(controller).hexdigest()} {sha256(guest.encode()).hexdigest()}")
                 self.assertIn(f"export GATE_CONTROLLER_INPUTS={expected}", session)
 
-    def test_module_tool_profile_uses_the_boot_profile_order(self) -> None:
+    def test_ordinary_aws_builds_a_module_key_without_basedpyright(self) -> None:
         script = gate_box.user_data({'step': 'size'}, 'f' * 40, 20, 5, 1800)
         session = trial_tests.boot_session(script)
         self.assertIn('export GATE_NIX_TOOL_PROFILE="$system_profile $tool_folders $tool_outputs"', session)
@@ -91,20 +122,97 @@ class GateBoxTests(unittest.TestCase):
         launcher = module_run.LauncherIdentity("scripts/lib/py", sha256((repo / "scripts/lib/py").read_bytes()).hexdigest())
         interpreter = Path(sys.executable).resolve()
         identity = module_run.LauncherIdentity(str(interpreter), sha256(interpreter.read_bytes()).hexdigest())
-        expected = module_run.ModuleToolProfile(host, module_run.ModuleToolVersions("3.13", "2.51", "1.31", "22", "141"),
+        expected = module_run.ModuleToolProfile(host, module_run.ModuleToolVersions("3.13", "2.51", "22", "141"),
                                                profile, launcher, identity, controller)
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        _ = (folder / "python3-3.12").write_text(str(interpreter) + "\n")
         environment = {"GATE_CONTROLLER_INPUTS": " ".join(controller), "PATH": os.defpath}
         with (mock.patch.dict(os.environ, {**environment, "GATE_NIX_TOOL_PROFILE": "  ".join(profile)}, clear=True),
+              mock.patch("shutil.which", return_value=None) as lookup,
               mock.patch.object(subprocess, "run", side_effect=[
+                  subprocess.CompletedProcess([], 0, f"{folder}\n", ""),
                   subprocess.CompletedProcess([], 0, f"{interpreter}\n3.13\n", ""),
-                  *(subprocess.CompletedProcess([], 0, version, "") for version in expected.versions[1:]),
+                  *(subprocess.CompletedProcess([], 0, version, "") for version in expected.versions[1:-1]),
+                  FileNotFoundError("basedpyright"),
               ]) as probe):
-            self.assertEqual(gate_box.aws_module_tool_profile(repo), expected)
-            self.assertEqual(probe.call_count, 5)
+            actual = gate_box.aws_module_tool_profile(repo)
+            self.assertEqual(actual, expected)
+            self.assertEqual(probe.call_count, 6)
+            self.assertEqual(probe.call_args.args[0], ["basedpyright", "--version"])
+            lookup.assert_called_once_with("basedpyright")
+        tree = affected_modules.ModuleInputTree.read(repo, "HEAD", repo / "config")
+        key = affected_modules.module_input_key(tree, "scripts/aws_target/test_gate_box.py", [], [], actual)
+        self.assertIsInstance(key, affected_modules.ModuleInputKey)
         with (mock.patch.dict(os.environ, {**environment, "GATE_NIX_TOOL_PROFILE": "/nix/store/a-system /usr/bin"}),
               mock.patch.object(subprocess, "run") as probe):
             self.assertIs(gate_box.aws_module_tool_profile(repo), module_run.UnknownModuleInput.UNKNOWN)
             probe.assert_not_called()
+
+    def test_installed_controller_accepts_a_guest_stop_on_red(self) -> None:
+        first = gate.GateJobResult('fixture', 'test_red.py', 1, 1, 'first failure')
+        stopped = gate.GateJobResult('fixture', 'test_busy.py', 1, 2, 'memory stop', memory_stopped=True)
+        rerun = gate.GateJobResult('fixture', 'test_red.py', 1, 1, 'confirmed failure')
+        waiting = (ModuleDidNotRun('fixture/test_waiting.py'), ModuleDidNotRun('fixture/test_later.py'))
+        run = gate.GateRun((rerun, stopped), 3, 0, executions=(first, stopped, rerun),
+                           red_stop=GateStoppedOnRed((first.name,), waiting))
+        paths = [f'scripts/{name}' for name in (first.name, stopped.name, *(item.name for item in waiting))]
+        request: dict[str, object] = {'modules': paths}
+        wire = gate_box.encode_run(run)
+        # The installed controller ignores the stop metadata and the job marker.
+        legacy_wire = {key: value for key, value in wire.items() if key != 'stopped_on_red'}
+        legacy_wire['jobs'] = [{key: value for key, value in item.items() if key != 'did_not_run'}
+                               for item in ledger.rows(wire, 'jobs')]
+        legacy = gate_box.decode_run(legacy_wire)
+        self.assertCountEqual(legacy.test_module_paths(), paths)
+        with self.assertRaisesRegex(ValueError, 'job without an execution'):
+            cloud_gate.validate_run_modules(legacy, request)
+
+        decoded = gate_box.decode_run(wire)
+        cloud_gate.validate_run_modules(decoded, request)
+        self.assertFalse(decoded.passed)
+        self.assertCountEqual(decoded.test_module_paths(), paths)
+        self.assertEqual(decoded.module_outcomes(), {first.name: ModuleOutcome.RED, stopped.name: ModuleOutcome.STOPPED,
+                                                   **{item.name: ModuleOutcome.DID_NOT_RUN for item in waiting}})
+        self.assertEqual([item.output for item in decoded.executions], ['first failure', 'memory stop', 'confirmed failure'])
+        record = gate_box.completion_record(decoded, 'attempt', 'commit', 'tree', 'host', 10, 13, 'gate')
+        self.assertEqual([item['module'] for item in ledger.rows(record, 'modules')],
+                         ['test_red.py', 'test_busy.py', 'test_red.py'])
+        for wrong_paths in (paths[:-1], [*paths, 'scripts/fixture/test_extra.py']):
+            with self.assertRaisesRegex(ValueError, 'different module list'):
+                cloud_gate.validate_run_modules(decoded, {'modules': wrong_paths})
+        jobs = ledger.rows(wire, 'jobs')
+        with self.assertRaisesRegex(ValueError, 'different module list'):
+            cloud_gate.validate_run_modules(gate_box.decode_run({**wire, 'jobs': [*jobs, jobs[-1]]}), request)
+
+    def test_stopped_gate_keeps_waiting_modules_out_of_attempt_records(self) -> None:
+        failed = gate.GateJobResult('fixture', 'test_red.py', 1, 1.0, 'failed')
+        wire = gate_box.encode_run(gate.GateRun((failed,), 2.0, 0.0, executions=(failed, failed)))
+        wire['stopped_on_red'] = {'red': ['fixture/test_red.py'], 'did_not_run': ['fixture/test_waiting.py']}
+        run = gate_box.decode_run(wire)
+        request: dict[str, object] = {'modules': ['scripts/fixture/test_red.py', 'scripts/fixture/test_waiting.py']}
+        cloud_gate.validate_run_modules(run, request)
+        self.assertFalse(run.passed)
+        self.assertEqual(gate_box.encode_run(run)['stopped_on_red'], wire['stopped_on_red'])
+        self.assertEqual([execution.module for execution in gate_box.execution_records(run)], ['test_red.py'] * 2)
+        with self.assertRaisesRegex(ValueError, 'different module list'):
+            cloud_gate.validate_run_modules(run, {'modules': ['scripts/fixture/test_red.py']})
+
+    def test_gate_stop_above_rerun_limit_accepts_first_failures(self) -> None:
+        first = gate.GateJobResult('fixture', 'test_first.py', 1, 1, 'first failure')
+        second = gate.GateJobResult('fixture', 'test_second.py', 1, 1, 'first failure')
+        skipped = ModuleDidNotRun('fixture/test_waiting.py')
+        stop = GateStoppedOnRed((first.name, second.name), (skipped,), exceeded_rerun_limit=1)
+        run = gate.GateRun((first, second), 2, 0, executions=(first, second), red_stop=stop)
+        wire = gate_box.encode_run(run)
+        decoded = gate_box.decode_run(wire)
+        self.assertEqual(decoded.red_stop, stop)
+        self.assertEqual(decoded.module_outcomes(), {first.name: ModuleOutcome.RED, second.name: ModuleOutcome.RED,
+                                                     skipped.name: ModuleOutcome.DID_NOT_RUN})
+        for rejected in ({'red': list(stop.red), 'did_not_run': [skipped.name]},
+                         {**stop.record(), 'exceeded_rerun_limit': 2},
+                         {**stop.record(), 'exceeded_rerun_limit': True}):
+            with self.subTest(record=rejected), self.assertRaisesRegex(ValueError, 'invalid stop on red'):
+                _ = gate_box.decode_run({**wire, 'stopped_on_red': rejected})
 
     def test_paired_guest_uploads_warm_up_round_and_finish_stages_in_run_order(self) -> None:
         fixture = trial_tests.PairedTrialTests()
@@ -662,6 +770,9 @@ with mock.patch.object(gate, 'process_memory_mib'):
                     + f'PAIRED_GUEST = {gate_box.PAIRED_GUEST!r}\n'
                     + f'CANDIDATE_GUEST = {candidate_guest!r}\n'
                     + inspect.getsource(gate_box.run_guest)
+                    + '\ndef requested_module_passes(request):\n'
+                    + '    assert "module_passes" not in request\n'
+                    + '    return ()\n'
                     + '\ndef encode_run(run): return {"passed": run.passed}\n'
                     + 'def completion_record(*args, **kwargs): return {"kind": "gate_run"}\n')
                 if candidate_change == 'rename':
@@ -698,7 +809,7 @@ def run_guest(root, links, result):
                     'mode': mode.value, 'type_dirs': ['scripts'], 'type_checker': 'basedpyright==1.39.10',
                     'head': 'e' * 40, 'dirty_paths': ['scripts/fixture/test_one.py'], **source_fields,
                     # Only a merge gate request asks the box to record used reads.
-                    **({'record_used_reads': True} if mode is gate.SuiteMode.GATE else {})}))
+                    **({'record_used_reads': True} if mode in (gate.SuiteMode.GATE, gate.SuiteMode.EVIDENCE) else {})}))
                 # Isolated mode, no site import and late imports keep each stub start small.
                 stub = '#!' + sys.executable + ' -IS\n' + r'''import os, pathlib, sys
 root = pathlib.Path(os.environ['FIXTURE'])
@@ -1106,7 +1217,7 @@ esac
                     self.assertEqual((root / 'received-mode').read_text(), mode.value)
                     self.assertEqual((root / 'received-location').read_text(), 'box /fixture/gate-root')
                     self.assertEqual((root / 'received-memory-stop').read_text(), '5.5')
-                    recording = mode is gate.SuiteMode.GATE
+                    recording = mode in (gate.SuiteMode.GATE, gate.SuiteMode.EVIDENCE)
                     self.assertEqual((root / 'received-record').read_text(), '1' if recording else '')
                     self.assertEqual('used reads: recorded for 0 of 0 modules' in (box / 'gate.log').read_text(), recording)
                     # The box gives the requested type dirs and type checker to its own install step.
@@ -1198,6 +1309,27 @@ esac
         self.assertEqual(module["folder_scans"], ["scripts/fixture"])
         self.assertEqual([row["test"] for row in ledger.rows(module, "tests")], ["Fixture.test_slow"])
 
+    def test_mac_guest_read_audit_survives_result_transfer(self) -> None:
+        key = "4:" + "a" * 64
+        reads = ["scripts/fixture/data.json"]
+        times: gate_record.ModuleTimes = {
+            "wall_s": 2, "cpu_s": 1, "tests_s": 1, "tests_run": 1, "failures": 0, "errors": 0, "skipped": 0,
+            "tests": [{"test": "Fixture.test_ok", "s": 1, "status": "pass"}],
+            "config_reads": [], "used_reads": reads, "input_key": key,
+        }
+        partial: gate_record.ModuleTimes = {**times, "tests": []}
+        gate_record.keep_module_read_audit(times, transport=True)
+        gate_record.keep_module_read_audit(partial, transport=True)
+        jobs = tuple(gate.GateJobResult("fixture", module, 0, 2, "", times=proof,
+                                       wall_clock=gate_record.WallClockSpan(10, 12))
+                     for module, proof in (("test_complete.py", times), ("test_partial.py", partial)))
+        run = gate.GateRun(jobs, 2, 3, executions=jobs)
+        decoded = gate_box.decode_run(cast(object, json.loads(json.dumps(gate_box.encode_run(run)))))
+        record = gate_box.completion_record(decoded, "attempt", "commit", "tree", "fixture-host", 9, 15, "gate")
+        complete, incomplete = ledger.rows(record, "modules")
+        self.assertEqual((complete["reuse_evidence"], complete["input_key"], complete["used_reads"]), ("clean", key, reads))
+        self.assertEqual(incomplete["reuse_evidence"], "unstable")
+
     def test_aws_selection_records_the_assignment(self) -> None:
         from scripts.production.gate_routes import ModuleCoverage
 
@@ -1217,7 +1349,7 @@ esac
         with tempfile.TemporaryDirectory() as temporary:
             folder = Path(temporary)
             job = gate.GateJobResult("fixture", "test_one.py", 0, 2, "")
-            run = gate.GateRun((job,), 2, 0)
+            run = gate.GateRun((job,), 2, 0, executions=(job,))
             keys = {"attempt": "attempt", "commit": "commit", "tree": "tree"}
             guest_record = gate_box.completion_record(run, "attempt", "commit", "tree", "remote-host", 9, 15, "gate")
             self.assertEqual(guest_record["selection"], "full")

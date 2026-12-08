@@ -19,7 +19,7 @@ import os
 import re
 import sqlite3
 import time
-from collections.abc import Callable, Generator, Mapping, Sequence
+from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -33,9 +33,9 @@ from scripts.buildlog import store, parse
 from scripts.lib import conf
 
 if TYPE_CHECKING:
-    from scripts.test_times.gate_record import ReadSetField
+    from scripts.test_times.gate_record import ModulePass, ReadSetField
 
-SCHEMA_VERSION = 47
+SCHEMA_VERSION = 48
 
 
 # These indexes support repeated queries over the current schema.
@@ -49,6 +49,8 @@ COST_INDEXES = (
     "CREATE INDEX IF NOT EXISTS calls_copy ON calls (copy, id)",
     "CREATE INDEX IF NOT EXISTS steps_build_group_history ON steps"
     + " (host, build_history_group, build_base, started_at_us) WHERE finished_s IS NOT NULL",
+    "CREATE INDEX IF NOT EXISTS gate_module_reuse ON gate_modules"
+    + " (suite, module, reuse_evidence, input_key, started_at, run_id) WHERE reuse_evidence IS NOT NULL",
 )
 # Install these indexes on the current file without changing its schema hash.
 GATE_HISTORY_INDEXES = (
@@ -274,6 +276,8 @@ GATE_MODULE_COLUMNS: list[Column] = [
     ("folder_scans_set", "INTEGER", "gate_read_sets.id of the sorted JSON repository folders; NULL means no record"),
     ("content_reads_set", "INTEGER", "gate_read_sets.id of the sorted JSON repository file reads; NULL means no record"),
     ("used_reads_set", "INTEGER", "gate_read_sets.id of the sorted JSON used reads for this attempt; NULL means no record"),
+    ("input_key", "TEXT", "version and digest of the inputs to the attempt"),
+    ("reuse_evidence", "TEXT", "clean or unstable; NULL means no evidence for reuse"),
 ]
 
 GATE_TEST_COLUMNS: list[Column] = [
@@ -540,10 +544,21 @@ TABLES: dict[str, tuple[list[Column], str, str]] = {
     "gate_modules": (
         GATE_MODULE_COLUMNS, "PRIMARY KEY (run_id, suite, module, attempt)", "one row per gate module attempt",
     ),
+    "gate_reused_modules": (
+        [("run_id", "TEXT", "gate_runs.id"), ("src", "TEXT", "source file"),
+         ("suite", "TEXT", "test suite"), ("module", "TEXT", "test module"),
+         ("source_run", "TEXT", "run that executed the module"),
+         ("input_key", "TEXT", "version and digest of the reused inputs")],
+        "PRIMARY KEY (run_id, suite, module)", "modules reused without execution",
+    ),
     "gate_tests": (
         GATE_TEST_COLUMNS,
         "PRIMARY KEY (run_id, suite, module, attempt, test)",
         "per-test rows of a gate module, kept only for tests that failed or took at least slow_test_s (config/test_times.conf)",
+    ),
+    "module_pass_invalidations": (
+        [("suite", "TEXT", "test suite"), ("module", "TEXT", "test module"), ("src", "TEXT", "source file")],
+        "PRIMARY KEY (suite, module, src)", "modules that failed outside a gate timing record",
     ),
     "ssh_attempts": (SSH_ATTEMPT_COLUMNS, "", "SSH attempts, including retained capacity after completion"),
     "queue_bumps": (QUEUE_BUMP_COLUMNS, "", "one row per user or session move to the head of the memory queue"),
@@ -570,8 +585,25 @@ TABLES: dict[str, tuple[list[Column], str, str]] = {
 }
 
 GATE_TABLES = tuple(table for table in TABLES if table.startswith("gate_"))
+GATE_TIMING_TABLES = tuple(table for table in GATE_TABLES if table != "gate_reused_modules")
 
 VIEWS: dict[str, tuple[str, str]] = {
+    "gate_clean_passes": (
+        "latest clean pass per input key for modules with no unstable attempt",
+        """SELECT m.run_id, m.suite, m.module, m.input_key, m.started_at, m.config_reads, m.used_reads_set
+FROM gate_modules AS m
+WHERE m.reuse_evidence = 'clean'
+AND NOT EXISTS (
+    SELECT 1 FROM module_pass_invalidations AS bad
+    WHERE bad.suite = m.suite AND bad.module = m.module)
+AND NOT EXISTS (
+    SELECT 1 FROM gate_modules AS bad
+    WHERE bad.suite = m.suite AND bad.module = m.module AND bad.reuse_evidence = 'unstable')
+AND NOT EXISTS (
+    SELECT 1 FROM gate_modules AS newer
+    WHERE newer.suite = m.suite AND newer.module = m.module AND newer.input_key = m.input_key
+    AND newer.reuse_evidence = 'clean' AND (newer.started_at, newer.run_id) > (m.started_at, m.run_id))""",
+    ),
     "gate_module_reads": (
         "read lists per gate module attempt: config_reads, folder_scans, content_reads and used_reads; NULL means no record",
         """SELECT m.run_id, m.suite, m.module, m.attempt, m.config_reads,
@@ -690,9 +722,11 @@ def complete_gate_index_in(root: Path) -> Path | NoCompleteGateIndex:
     """Prefer the current index, then the newest complete compatible index."""
     expected = {statement.split()[2]: {statement} for statement in schema_statements()
                 if statement.startswith("CREATE TABLE ") and statement.split()[2] in GATE_TABLES}
+    reused_sql, = expected.pop("gate_reused_modules")
     # Timing reports can use the previous schema during the rebuild.
     modules_sql, = expected["gate_modules"]
-    expected["gate_modules"].add(modules_sql.replace(", used_reads_set INTEGER", ""))
+    previous = modules_sql.replace(", input_key TEXT, reuse_evidence TEXT", "")
+    expected["gate_modules"].update((previous, previous.replace(", used_reads_set INTEGER", "")))
     current = index_path_in(root)
     candidates: list[tuple[float, Path]] = []
     read_wait = conf.read("buildlog").number("index_read_wait_seconds")
@@ -706,7 +740,8 @@ def complete_gate_index_in(root: Path) -> Path | NoCompleteGateIndex:
                 tables = dict(cast(list[tuple[str, str]], connection.execute(
                     "SELECT name, sql FROM sqlite_master WHERE type = 'table'"
                 ).fetchall()))
-                if completed is None or any(tables.get(name) not in choices for name, choices in expected.items()):
+                if (completed is None or tables.get("gate_reused_modules", reused_sql) != reused_sql
+                        or any(tables.get(name) not in choices for name, choices in expected.items())):
                     continue
                 completed_at = float(completed[0])
                 if path == current:
@@ -1129,10 +1164,19 @@ def nextest_gpu_class(connection: sqlite3.Connection, step_id: str,
     return NextestGpuClass.UNKNOWN
 
 
+def add_module_pass_invalidation(connection: sqlite3.Connection, record: dict[str, object], src: str) -> None:
+    for module in entries(record, "modules"):
+        suite, name = module.get("suite"), module.get("module")
+        if isinstance(suite, str) and suite and isinstance(name, str) and name:
+            insert(connection, "module_pass_invalidations", {"suite": suite, "module": name, "src": src})
+
+
 def add_gate_run(connection: sqlite3.Connection, record: dict[str, object], src: str, host_folder: Path,
                  verified_read_sets: VerifiedReadSets) -> None:
     """Replace a gate run and all its suite, module, and test rows."""
-    from scripts.test_times.gate_record import TYPE_CHECK_JOB, RecordedConfigReads, config_read_record
+    from scripts.test_times.gate_record import (
+        TYPE_CHECK_JOB, RecordedConfigReads, config_read_record, reused_module, valid_module_key,
+    )
 
     run_id = record.get("id")
     for table in GATE_TABLES[1:]:
@@ -1160,9 +1204,25 @@ def add_gate_run(connection: sqlite3.Connection, record: dict[str, object], src:
     }
     for suite_row in entries(record, "suites"):
         insert(connection, "gate_suites", pick({**suite_row, **parent}, GATE_SUITE_COLUMNS))
+    for saved in entries(record, "reused_modules"):
+        try:
+            reused = reused_module(saved)
+        except ValueError:
+            continue
+        if (reused.suite, reused.module) not in module_keys and reused.source_run != run_id:
+            insert(connection, "gate_reused_modules", {**reused.row(), "run_id": run_id, "src": src})
     for module in module_rows:
         configs = config_read_record(module.get("config_reads"))
         config_reads = json.dumps(sorted(configs.stems)) if isinstance(configs, RecordedConfigReads) else None
+        used_reads_set = module_read_set_id(connection, module, host_folder, "used_reads", verified_read_sets)
+        input_key = module.get("input_key")
+        if not valid_module_key(input_key):
+            input_key = None
+        evidence = module.get("reuse_evidence")
+        if evidence == "clean" and (input_key is None or used_reads_set is None or config_reads is None
+                                    or module.get("attempt") != 1 or module.get("status") != 0
+                                    or module.get("restart") or module.get("times_missing") or module.get("stop_reason")):
+            evidence = "unstable"
         insert(connection, "gate_modules", pick({**module, **parent,
                                                 "module_started_at": module.get("started_at"),
                                                 "module_ended_at": module.get("ended_at"),
@@ -1171,8 +1231,8 @@ def add_gate_run(connection: sqlite3.Connection, record: dict[str, object], src:
                                                     connection, module, host_folder, "folder_scans", verified_read_sets),
                                                 "content_reads_set": module_read_set_id(
                                                     connection, module, host_folder, "content_reads", verified_read_sets),
-                                                "used_reads_set": module_read_set_id(
-                                                    connection, module, host_folder, "used_reads", verified_read_sets)},
+                                                "used_reads_set": used_reads_set, "input_key": input_key,
+                                                "reuse_evidence": evidence if evidence in ("clean", "unstable") else None},
                                                 GATE_MODULE_COLUMNS))
         owner: GateTestOwner = {
             **parent,
@@ -1186,6 +1246,36 @@ def add_gate_run(connection: sqlite3.Connection, record: dict[str, object], src:
                 **owner,
                 "duration_s": test.get("s"),
             }, GATE_TEST_COLUMNS))
+
+
+def latest_module_passes(connection: sqlite3.Connection, paths: Sequence[str], place: str) -> tuple[ModulePass, ...]:
+    """Read the latest eligible first attempt for each module at this place."""
+    from scripts.test_times.gate_record import module_pass
+
+    keys = [path.removeprefix("scripts/").split("/", 1) for path in paths]
+    rows = connection.execute(
+        """SELECT p.suite, p.module, p.run_id, p.input_key, p.config_reads, reads.value
+           FROM json_each(:keys) AS wanted
+           JOIN gate_modules AS latest ON latest.rowid = (
+               SELECT m.rowid FROM gate_modules AS m
+               WHERE m.suite = json_extract(wanted.value, '$[0]')
+                 AND m.module = json_extract(wanted.value, '$[1]')
+                 AND m.reuse_evidence = 'clean' AND instr(m.src, :prefix) = 1
+               ORDER BY m.started_at DESC, m.run_id DESC LIMIT 1
+           )
+           JOIN gate_clean_passes AS p
+             ON p.run_id = latest.run_id AND p.suite = latest.suite AND p.module = latest.module
+           JOIN gate_runs AS run ON run.id = p.run_id AND run.dirty = 0
+           JOIN gate_read_sets AS reads ON reads.id = p.used_reads_set""",
+        {"keys": json.dumps(keys), "prefix": f"{place}/"})
+    proof: list[ModulePass] = []
+    for suite, module, run_id, key, configs, reads in cast(Iterable[tuple[str, str, str, str, str, str]], rows):
+        try:
+            proof.append(module_pass({"suite": suite, "module": module, "source_run": run_id, "input_key": key,
+                                      "config_reads": json.loads(configs), "used_reads": json.loads(reads)}))
+        except (ValueError, TypeError, RecursionError):
+            continue
+    return tuple(proof)
 
 
 def add_call(connection: sqlite3.Connection, record: dict[str, object], src: str) -> None:
@@ -1285,7 +1375,8 @@ def add_ssh_attempt(connection: sqlite3.Connection, record: dict[str, object], s
 
 
 ADDERS = {"gate_run": add_gate_run, "ssh_attempt": add_ssh_attempt, "queue_bump": add_queue_bump, "mac_idle": add_mac_idle, "hold_build": add_hold_build, "hold_event": add_hold_event, "step": add_step, "call": add_call, "ci_run": add_ci_run, "sample": add_sample,
-          "memory_snapshot": add_memory_snapshot, "sccache_sample": add_sccache_sample}
+          "memory_snapshot": add_memory_snapshot, "sccache_sample": add_sccache_sample,
+          "module_pass_invalidation": add_module_pass_invalidation}
 
 
 def forget(connection: sqlite3.Connection, src: str) -> None:
