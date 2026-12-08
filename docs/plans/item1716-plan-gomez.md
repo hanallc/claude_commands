@@ -279,35 +279,56 @@ On December 4, 33 account moves succeeded, with a 31.9-second median and a 116.1
 
 ### Phase 9 — Role-first keys in the model registry  · status: done
 
-**Depends on:** wednesday 6a (merged into gomez at 39feeb1a52)
+nate, 18:43 EST Dec 7 (brain tab): "implement the showrunner setting and make the other settings consistent with the not dumb approach"; 18:53 EST: "no - just implement it". brain accepted the key table. List 2537.
 
-nate, 18:43 EST Dec 7 (brain tab): "implement the showrunner setting and make the other settings consistent with the not dumb approach"; 18:53 EST: "no - just implement it". brain set the names: keep each setting word, put the role first; the family:model:effort value is `model`. List 2537.
+#### As-built
 
-#### Work Order
-
-**Goal:** Every role setting in `config/models.conf` uses the key `role[.instance].setting` in one `[roles]` section, read by one parser and one reader.
-
-**Test roles.** Private registries with producer, showrunner, unit (unique and namesake), the four worker passes, a worker staff ID, designer and reviewer with named instances.
-
-**Spec:**
-
-1. Keys: `<role>[.<instance>].model` (the 6a `[roles]` value), `<role>[.<instance>].service_tier` (from `[role_service_tiers]`), `<role>.compact_window` (from `[compact_windows]`). The instance is encoded with `encode_component` and has no dots; a namesake unit keeps one literal `/`. code-on adds `code_mode` on the same parser.
-2. `registry_rows.RoleKey` gains `setting`. `parse_role_key` splits role, instance and setting, and refuses a missing or unknown setting and a noncanonical instance. One parser.
-3. `models_registry.role_setting(snapshot, role, instance, setting)` is the one reader: the instance row, then the role row, then a named absent state (compact window: settings.json; service tier: the native setting; model: the existing refusal). The profile, tier and compact window readers go through it. No second reader path for `[role_service_tiers]` or `[compact_windows]`.
-4. The migration (`models_registry` near 1565-1712) writes the final form in one step from the installed format. No effective value changes. A second run changes nothing. The installed format keeps working until the 6b publication.
-5. Writers move to the new keys: `agents set-model`, `/default_models` (`models_config.sh`, `default_models.sh`), the Accounts page, `add_unit.py`, `add_showrunner.py`, `autocompact.py`, `sync_codex_catalog.sh`.
-6. Docs state the new form: `config/README.md`, `docs/as-built/agent-registry.md`, `docs/as-built/accounts.md`, `docs/as-built/shutdown-and-restart.md`, `commands/set_model.md`, `commands/default_models.md`.
+- Keys in one `[roles]` section: `<role>[.<instance>].model`, `<role>[.<instance>].service_tier`, `<role>.compact_window` (only for roles that have a window). The instance is encoded with `encode_component`; a namesake unit keeps one literal `/`. code-on adds `code_mode` on the same parser.
+- One parser: `registry_rows.parse_role_key` returns `RoleKey(role, components, setting)`. One reader: `models_registry.role_setting(snapshot, role, instance, setting)` returns `RoleSettingValue(value, key)` or `RoleSettingAbsent()`; it tries the instance row, then the role row.
+- Shell launches and `/default_models` resolve the profile, the active family and the tier through one `role-profile` Python call that reads the registry from stdin. Bash parses no profile.
+- One migration writes the final form from the installed format. A copy of the live registry resolves the same family, model, effort, tier and compact window before and after; a second run changes nothing.
+- Writers choose by the `[roles]` header: on a file with `[roles]` they write only role-first rows; on a file without it they write what 0f87c0ce99 writes, byte for byte. No writer migrates the live file. The live `config/models.conf` keeps the installed format until the 6b publication, which is nate's go.
+- Compact-window diagnostics name the row the file holds.
 
 **Files:**
 
-- `scripts/lib/registry_rows.py`, `scripts/lib/models_registry.py`, `scripts/lib/autocompact.py`, `scripts/lib/conf_fixture.py`, `scripts/agents/set_model.py`, `scripts/agents/member_launch.py`, `scripts/agents/worker_lifecycle.py`, `scripts/review_links/accounts_page.py`, `scripts/accounts/accounts.py`, `scripts/whoami/quota_alert.py`, `scripts/production/add_unit.py`, `scripts/production/add_showrunner.py`, `scripts/production/staff.py`, `scripts/notify/push_catalog.py`, `config/README.md`, `docs/as-built/agent-registry.md`, `docs/as-built/accounts.md`, `docs/as-built/shutdown-and-restart.md`, `commands/set_model.md`, `commands/default_models.md` — impl.
-- `scripts/agents/models_config.sh`, `scripts/agents/default_models.sh`, `scripts/agents/sync_codex_catalog.sh`, `scripts/lib/test_models_registry.py`, `scripts/agents/test_models_config.sh`, `scripts/agents/test_models_conf_publish.py`, `scripts/review_links/test_accounts_page.py`, `scripts/agents/test_member_launch.py`, `scripts/whoami/test_quota_alert.py`, `scripts/production/test_add_unit_accounts.py`, `scripts/production/test_add_showrunner.py`, `scripts/herdr/test_worker_panes.py`, `scripts/agents/test_sync_codex_catalog.sh` — test.
+- `scripts/lib/registry_rows.py`, `scripts/lib/models_registry.py`, `scripts/lib/autocompact.py`, `scripts/lib/conf_fixture.py`, `scripts/agents/set_model.py`, `scripts/agents/member_launch.py`, `scripts/review_links/accounts_page.py`, `scripts/accounts/accounts.py`, `scripts/whoami/quota_alert.py`, `scripts/production/add_unit.py`, `scripts/production/add_showrunner.py`, `scripts/production/staff.py` — keys, parser, reader, migration, Python writers.
+- `scripts/agents/models_config.sh`, `scripts/agents/default_models.sh`, `scripts/agents/sync_codex_catalog.sh` — shell writers and the one resolver call.
+- `config/README.md`, `docs/as-built/agent-registry.md`, `docs/as-built/accounts.md`, `docs/as-built/shutdown-and-restart.md`, `commands/set_model.md`, `commands/default_models.md` — the role-first form.
+- Tests: `scripts/lib/test_models_registry.py`, `scripts/agents/test_models_config.sh`, `scripts/agents/test_sync_codex_catalog.sh`, `scripts/agents/test_models_conf_publish.py`, `scripts/agents/test_set_model.py`, `scripts/agents/test_member_launch.py`, `scripts/agents/test_shutdown_cli.py`, `scripts/agents/test_stop_resume.py`, `scripts/accounts/test_moves.py`, `scripts/review_links/test_accounts_page.py`, `scripts/whoami/test_quota_alert.py`, `scripts/production/test_add_unit_accounts.py`, `scripts/production/test_add_showrunner.py`, `scripts/production/test_unit_move.py`, `scripts/production/test_demote_showrunner.py`, `scripts/production/test_add_unit_rerun.py`, `scripts/production/test_transfer_unit.py`, `scripts/production/test_add_unit_staff_row.py`, `scripts/herdr/test_worker_panes.py`.
+
+**Binds later work:** the 6b publication runs the migration on the live file. Phase 5 item 9 holds the three Phase 9 minors.
+
+### Phase 10 — Restore evidence before a test-role switch publishes its owner  · status: todo
+
+**Depends on:** Phase 9; pugsley phase 3b (`scripts/backup/state_backup_peer.py`, tip from pugsley)
+
+familyplan 19:28 and 20:35 EST Dec 7, from pugsley's phase 3b review: a stopped or remote source stays fenced until the switch restores its evidence.
+
+#### Work Order
+
+**Goal:** A test-role profile switch calls pugsley's restore entry after the destination is proved and before the owner is published, and a group switch keeps every member claim until the group finishes.
+
+**Test roles.** `i1716-` units and workers in private registries and staff files. Live roles take the 0f87c0ce99 path with no new read, check or wait.
+
+**Spec:**
+
+1. In `stop_resume.py` after `DESTINATION_PROVED` (near 1620) and before owner publication, call `state_backup_peer.restore_for_switch(destination=<proved staff id>, native_start=<native session id from the start proof>, account_home=<destination account home>)`.
+2. On `state_backup.BackupRefused`, publish no owner. The switch stays pending with the error text; the fence stays. Retry calls the entry again.
+3. For a live role the entry returns at once; add no other change on the live path.
+4. `set_model.py` group switch (near 1364): keep each member's switch claim until the whole group finishes, then clear all claims of that revision together. A failed group keeps the claims for recovery. A member whose switch already published keeps its claim until the group ends.
+5. Tests: the call order (proved, restored, published); a refusal leaves the owner and the fence; Retry after a refusal; a three-member group where member 2 fails keeps all claims; a full group clears them together; a live role makes no call that changes state.
+
+**Files:**
+
+- `scripts/agents/stop_resume.py`, `scripts/agents/set_model.py` — impl.
+- `scripts/agents/test_stop_resume.py`, `scripts/agents/test_set_model.py` — test.
 
 **Workers:** 2 writers
 
-- `impl` — hub: `scripts/lib/models_registry.py`. Own the files marked impl.
+- `impl` — hub: `scripts/agents/stop_resume.py`. Own the files marked impl.
 - `test` — opens as impl. Own the files marked test.
 
-**Constraints from prior phases:** wednesday 6a readers accept the installed format and `[roles]`; the live file has no `[roles]` section until the 6b publication, which stays nate's go. Live roles keep their effective values. Agree the parser and reader with code-on.
+**Constraints from prior phases:** merge pugsley's 3b tip first. Live roles keep the 0f87c0ce99 behavior. Add no new check or refusal for live roles.
 
-**Acceptance gate:** Parser round trip with encoded and namesake instances. Fallback order for each setting. Migrate a copy of the live `config/models.conf` and require each role, instance and pass to resolve the same family, model, effort, tier and compact window before and after; a second run is a no-op. Each writer writes only role-first rows. Run `bash scripts/agents/test_models_config.sh`, `bash scripts/agents/test_sync_codex_catalog.sh` and the affected gate.
+**Acceptance gate:** The five test groups in Spec 5 pass. Run the affected gate.
