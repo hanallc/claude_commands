@@ -1067,6 +1067,94 @@ sys.exit(7)
             'fixture-admin', 'us-east-1', 1, execute=fake)))
         return subject, fake
 
+    def run_hana_snapshot_removal(self, *, approve: bool = False, used: bool = False,
+                                  first_id: str | None = teardown.OLD_HANA_SNAPSHOTS[0]
+                                  ) -> tuple[int, str, str, list[tuple[str, ...]]]:
+        first, second = teardown.OLD_HANA_SNAPSHOTS
+        snapshots = [{'SnapshotId': second, 'VolumeSize': 300, 'StartTime': '2026-11-25T08:00:00Z'}]
+        if first_id is not None:
+            snapshots.append({'SnapshotId': first_id, 'VolumeSize': 40, 'StartTime': '2026-11-20T08:00:00Z'})
+        images = [{'ImageId': 'ami-disabled', 'State': 'disabled',
+                   'BlockDeviceMappings': [{'Ebs': {'SnapshotId': second}}]}] if used else []
+        calls: list[tuple[str, ...]] = []
+
+        def run(arguments: Sequence[str], **options: object) -> subprocess.CompletedProcess[str]:
+            self.assertEqual(tuple(arguments[:4]), ('aws', '--region', 'us-east-2', 'ec2'))
+            environment = cast(dict[str, str], options['env'])
+            self.assertEqual(environment['AWS_ACCESS_KEY_ID'], 'fixture-admin-id')
+            if approve:
+                with account_stack_lock(self.state) as access:
+                    self.assertIs(access, file_lock.LockResult.BUSY)
+            self.assertEqual(tuple(arguments[-4:]), ('--output', 'json', '--cli-error-format', 'legacy'))
+            operation = tuple(arguments[4:-4])
+            calls.append(operation)
+            reply: dict[str, object]
+            if operation[0] == 'describe-snapshots':
+                self.assertEqual(operation[1:], ('--owner-ids', 'self', '--filters',
+                    'Name=snapshot-id,Values=' + first + ',' + second))
+                reply = {'Snapshots': snapshots}
+            elif operation[0] == 'describe-images':
+                self.assertEqual(operation[1:], ('--include-deprecated', '--include-disabled', '--filters',
+                    'Name=block-device-mapping.snapshot-id,Values=' + first + ',' + second))
+                reply = {'Images': images}
+            elif operation[0] == 'delete-snapshot':
+                reply = {}
+            else:
+                raise AssertionError(operation)
+            return subprocess.CompletedProcess(arguments, 0, json.dumps(reply), '')
+
+        process = SimpleNamespace(**{**cast(Mapping[str, object], vars(subprocess)), 'run': run})
+        argv = ['deploy.py', 'remove-hana-snapshots', '--settings', str(self.settings)]
+        if approve:
+            argv.append('--approve-destroy')
+        with (mock.patch.object(aws_cli, 'subprocess', process), mock.patch.object(sys, 'argv', argv),
+              redirect_stdout(StringIO()) as output, redirect_stderr(StringIO()) as errors):
+            status = deploy.main()
+        return status, output.getvalue(), errors.getvalue(), calls
+
+    def test_remove_hana_snapshots_lists_sizes_dates_and_images(self) -> None:
+        first, second = teardown.OLD_HANA_SNAPSHOTS
+        status, output, errors, calls = self.run_hana_snapshot_removal(used=True)
+        self.assertEqual(status, 0, errors)
+        self.assertEqual(output.splitlines(), ['Old Hana snapshots in us-east-2',
+            f'{first}  40 GiB  2026-11-20T08:00:00Z  Images none',
+            f'{second}  300 GiB  2026-11-25T08:00:00Z  Images ami-disabled'])
+        self.assertEqual([call[0] for call in calls], ['describe-snapshots', 'describe-images'])
+
+    def test_remove_hana_snapshots_checks_both_before_deletion(self) -> None:
+        status, output, errors, calls = self.run_hana_snapshot_removal(approve=True)
+        self.assertEqual(status, 0, errors)
+        self.assertEqual([call[0] for call in calls[:2]], ['describe-snapshots', 'describe-images'])
+        self.assertEqual(calls[2:], [('delete-snapshot', '--snapshot-id', snapshot)
+                                     for snapshot in teardown.OLD_HANA_SNAPSHOTS])
+        self.assertEqual(output.count('deletion complete'), 2)
+
+    def test_remove_hana_snapshots_refuses_both_if_an_image_uses_one(self) -> None:
+        status, output, errors, calls = self.run_hana_snapshot_removal(approve=True, used=True)
+        self.assertEqual(status, 1)
+        self.assertIn('Images ami-disabled', output)
+        self.assertIn('An image uses an old Hana snapshot', errors)
+        self.assertEqual([call[0] for call in calls], ['describe-snapshots', 'describe-images'])
+
+    def test_remove_hana_snapshots_refuses_another_id(self) -> None:
+        argv = ['deploy.py', 'remove-hana-snapshots', 'snap-00000000000000000', '--approve-destroy']
+        with (mock.patch.object(sys, 'argv', argv), mock.patch.object(deploy, 'Deployment') as deployment,
+              self.assertRaises(SystemExit) as stopped, redirect_stderr(StringIO())):
+            _ = deploy.main()
+        self.assertEqual(stopped.exception.code, 2)
+        deployment.assert_not_called()
+        status, _, errors, calls = self.run_hana_snapshot_removal(approve=True, first_id=argv[2])
+        self.assertEqual(status, 1)
+        self.assertIn('AWS returned an unexpected snapshot record', errors)
+        self.assertEqual([call[0] for call in calls], ['describe-snapshots'])
+
+    def test_remove_hana_snapshots_skips_an_absent_snapshot(self) -> None:
+        first, second = teardown.OLD_HANA_SNAPSHOTS
+        status, output, errors, calls = self.run_hana_snapshot_removal(approve=True, first_id=None)
+        self.assertEqual(status, 0, errors)
+        self.assertIn(f'{first}  absent  Images none', output)
+        self.assertEqual(calls[2:], [('delete-snapshot', '--snapshot-id', second)])
+
     def test_remove_gate_image_dry_run_needs_no_credentials_and_writes_nothing(self) -> None:
         self.credentials.unlink()
         before = {path: path.read_bytes() for path in self.root.rglob('*') if path.is_file()}
