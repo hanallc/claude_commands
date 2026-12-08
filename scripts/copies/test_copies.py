@@ -88,12 +88,15 @@ class GateCommandEnvironmentTests(unittest.TestCase):
                   "BUILDLOG_GATE_TARGETS=natedev", "FIXTURE=value"]
         self.assertEqual(copies.gate_assignments(prefix), {"BUILDLOG_GATE_TARGETS": "natedev", "FIXTURE": "value"})
 
-    def test_command_home_selects_its_default_configuration(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            checkout = Path(directory)
-            home = checkout / "home"
-            with copies.gate_target_environment({"HOME": str(home)}, checkout):
-                self.assertEqual(os.environ["CONF_DIR"], str(home / ".claude/config"))
+    def test_command_configuration_does_not_reach_placement(self) -> None:
+        # List 2576: placement reads the host registry, so a private config cannot switch AWS off for its own run.
+        with mock.patch.dict(os.environ, {"CONF_DIR": "/host-config"}):
+            _ = os.environ.pop("BUILDLOG_GATE_TARGETS", None)
+            command = {"CONF_DIR": "private-config", "HOME": "/private-home", "BUILDLOG_GATE_TARGETS": "natedev"}
+            with copies.gate_target_environment(command):
+                self.assertEqual(os.environ["CONF_DIR"], "/host-config")
+                self.assertEqual(os.environ["BUILDLOG_GATE_TARGETS"], "natedev")
+            self.assertNotIn("BUILDLOG_GATE_TARGETS", os.environ)
 
 
 class DetachRunTests(unittest.TestCase):

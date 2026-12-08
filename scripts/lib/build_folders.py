@@ -537,25 +537,10 @@ class BuildFolderSpec:
     machine: str = ""
 
 
-_host_folder_settings: ContextVar[tuple[ConfigRead, str | None] | None] = ContextVar(
-    "host_folder_settings", default=None)
-
-
 def _settings() -> ConfigRead:
     from scripts.lib import conf
 
-    host = _host_folder_settings.get()
-    return host[0] if host is not None else conf.read_or_repository("build_folders")
-
-
-@contextmanager
-def keep_host_folder_settings() -> Generator[None]:
-    """Keep the host folder policy while the queue reads command settings."""
-    token = _host_folder_settings.set((_settings(), os.environ.get("CONF_DIR")))
-    try:
-        yield
-    finally:
-        _host_folder_settings.reset(token)
+    return conf.read_or_repository("build_folders")
 
 
 @final

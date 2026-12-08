@@ -673,14 +673,15 @@ class BatchProbeTests(GateSuitesFixture):
             result = checkpoint_gate.run_test_command(command, self.checkout)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
-    def test_gate_uses_the_command_registry_and_the_host_build_root(self) -> None:
+    def test_gate_uses_the_host_registry_and_the_host_build_root(self) -> None:
+        # List 2576: a command config cannot change the placement of its own gate.
         environment = self.probe_environment()
         host_config = Path(environment["CONF_DIR"])
         _ = write_config_fixture(host_config / "build_folders.conf", "repo_word.origin=claude\n")
         command_config = self.state / "command-config"
         _ = shutil.copytree(host_config, command_config)
-        _ = write_config_fixture(host_config / "build_targets.conf", "targets=mac-linux\n")
-        _ = write_config_fixture(command_config / "build_targets.conf", "targets=natedev\n")
+        _ = write_config_fixture(host_config / "build_targets.conf", "targets=natedev\n")
+        _ = write_config_fixture(command_config / "build_targets.conf", "targets=mac-linux\n")
         _ = write_config_fixture(command_config / "build_folders.conf",
                                  f"roots.build={self.state / 'other-build'}\nroots.build.natedev={self.state / 'other-build'}\n")
         environment["BUILDLOG_GATE_TARGETS"] = ""
