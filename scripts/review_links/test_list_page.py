@@ -23,7 +23,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from itertools import product
 from pathlib import Path
 from typing import BinaryIO, cast, override
-from unittest.mock import Mock, ThreadingMock, patch
+from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlencode, urlsplit
 from uuid import uuid4
 from xml.etree import ElementTree
@@ -6223,7 +6223,7 @@ window.fetch=()=>new Promise(resolve=>{
  choices[1].click();
  check(form.elements.feedback.value==='Use the wide layout.','The choice fills Your words.');
  check(!form.querySelector('[value="question"]').disabled,'Words enable Ask question.');
- check(form.querySelector('[data-later-toggle]').textContent.trim().startsWith('Later'),'The card has Later.');
+ check(!form.querySelector('[data-later-toggle]'),'The question card has no Later (List 2412).');
  form.elements.feedback.value='';
  form.elements.feedback.dispatchEvent(new Event('input',{bubbles:true}));
  choices[1].click();
@@ -6379,88 +6379,6 @@ window.fetch=()=>new Promise(resolve=>{
         shown = "".join(card.markup for card in cards)
         self.assertEqual(re.findall(r"<time[^>]*>([^<]+)</time>", shown),
                          ["Nov 16 18:00 EST", "Nov 27 17:19 EST"])
-
-    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
-    def test_browser_studio_later_reuses_short_preset_after_lost_responses(self) -> None:
-        item = self.studio_team_question()
-        delivered = ThreadingMock(wraps=list_page.deliver_with_outcome)
-        with (patch.object(change_page, "send_to_staff", return_value=None) as send,
-              patch.object(list_page, "deliver_with_outcome", new=delivered),
-              self.studio_review_server() as origin):
-            self.open_studio_review_fixture(origin, "#show=all")
-            self.studio_review_check(r"""
- const item=row(1);
- item.querySelector('.list-toggle').click();
- const readForm=()=>recordDetails(item).querySelector('[data-studio-question-card] [data-review-form]');
- await until(readForm);
- const form=readForm(),notice=form.querySelector('[data-send-status]');
- const toggle=form.querySelector('[data-later-toggle]'),soon=form.querySelector('[data-later-preset="soon"]');
- const post=window.fetch.bind(window),requests=[];
- let now=Date.now();Date.now=()=>now;
- window.fetch=async (url,init)=>{
-  if(init?.method!=='POST' || new URL(url,location.href).pathname!=='/console/studio/card') return post(url,init);
-  const drop=requests.length<2;
-  requests.push(String(init.body));
-  const response=await post(url,init);
-  if(!response.ok) throw new Error('The request failed with HTTP '+response.status+'.');
-  if(drop) throw new Error('The fixture lost the response.');
-  return response;
- };
- form.elements.feedback.value='Wait for the desktop check.';
- toggle.click();soon.click();
- await until(()=>!form.dataset.sending && !notice.hidden);
- check(requests.length===2 && requests[0]===requests[1],'The browser retries the first POST once.');
- now+=1000;
- toggle.click();soon.click();
- await until(()=>!recordIsOpen(item) || !form.dataset.sending && !notice.hidden);
- check(requests.length===3 && requests[2]===requests[0],'Later sends the original deadline and request ID.');
- check(!recordIsOpen(item),'The confirmed reply closes the row.');
-""")
-            delivered.wait_until_called(timeout=TEST_HANG_GUARD_SECS)
-        send.assert_called_once()
-        notice, = the_list.feedback_requests(the_list.load(MORTY.id, item.id)).values()
-        self.assertEqual((notice.state, notice.form_words), ("sent", "Wait for the desktop check."))
-
-    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
-    def test_browser_studio_later_uses_a_new_request_after_an_expired_deadline_refusal(self) -> None:
-        item = self.studio_team_question()
-        delivered = ThreadingMock(wraps=list_page.deliver_with_outcome)
-        with (patch.object(change_page, "send_to_staff", return_value=None) as send,
-              patch.object(list_page, "deliver_with_outcome", new=delivered),
-              self.studio_review_server() as origin):
-            self.open_studio_review_fixture(origin, "#show=all")
-            self.studio_review_check(r"""
- const item=row(1);
- item.querySelector('.list-toggle').click();
- const readForm=()=>recordDetails(item).querySelector('[data-studio-question-card] [data-review-form]');
- await until(readForm);
- const form=readForm(),notice=form.querySelector('[data-send-status]');
- const toggle=form.querySelector('[data-later-toggle]'),soon=form.querySelector('[data-later-preset="soon"]');
- const post=window.fetch.bind(window),requests=[];
- const present=Date.parse(FIXTURE_NOW);let now=present-604800000;Date.now=()=>now;
- window.fetch=async (url,init)=>{
-  if(init?.method==='POST' && new URL(url,location.href).pathname==='/console/studio/card'){
-   requests.push(new URLSearchParams(init.body));
-  }
-  return post(url,init);
- };
- form.elements.feedback.value='Wait for the desktop check.';
- toggle.click();soon.click();
- await until(()=>!form.dataset.sending && !notice.hidden);
- check(notice.textContent.includes('Choose a future parking date.'),'The server refuses the expired deadline.');
- check(requests.length===1,'The confirmed refusal ends the request.');
- now=present;
- toggle.click();soon.click();
- await until(()=>!recordIsOpen(item) || !form.dataset.sending && !notice.hidden);
- check(requests.length===2,'Later sends a second request.');
- check(requests[0].get('request')!==requests[1].get('request'),'The second request has a new ID.');
- check(Date.parse(requests[1].get('later'))>present,'The second request has a future deadline.');
- check(!recordIsOpen(item),'The second request saves the item.');
-""".replace("FIXTURE_NOW", json.dumps(NOW.isoformat())))
-            delivered.wait_until_called(timeout=TEST_HANG_GUARD_SECS)
-        send.assert_called_once()
-        notice, = the_list.feedback_requests(the_list.load(MORTY.id, item.id)).values()
-        self.assertEqual((notice.state, notice.form_words), ("sent", "Wait for the desktop check."))
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_linked_reply_shows_mark_read_and_park_without_schedule_fields(self) -> None:

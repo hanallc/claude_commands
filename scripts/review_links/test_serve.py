@@ -11781,8 +11781,9 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertEqual(response.status, 200, response.body)
         for part in (b'Both layouts fit the list.', b'Use the compact layout.', b'Use the wide layout.',
                      b'so readers can see the controls.', b'Your words', b'>Answer</button>',
-                     b'>Ask question</button>', b'data-later-toggle>Later'):
+                     b'>Ask question</button>'):
             self.assertIn(part, response.body)
+        self.assertNotIn(b'data-later-toggle', response.body)
         self.assertNotIn(b'<dialog', response.body)
         self.assertEqual(self.request(fragment.replace(row.item.id, "L999")).status, 404)
         revision = re.search(rb'name="revision" value="([^"]+)"', response.body)
