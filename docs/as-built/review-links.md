@@ -3829,6 +3829,8 @@ The message includes the List id for a linked picture.
 A private answer record outside the picture folder saves the words, delivery key and recipients whose messages the transport accepted.
 A retry uses the saved delivery key. It sends only to recipients whose messages the transport has yet to accept.
 An accepted pause hold completes the handoff for that recipient.
+A retry can confirm a prior local pause handoff from the sender's record for the same answer and recipient.
+An ordinary queue entry keeps delivery unconfirmed, even if the sender skips a repeat request.
 Mockups says the message system delivers the answer after resume.
 The message system releases the original words with the resume continuation.
 The live picture gets `feedback_at` after the transport accepts the answer for every recipient.
@@ -3860,9 +3862,10 @@ If a save or delivery fails, the server answers 503 and names the step or recipi
 On reload, one card groups the saved attempts for a removed picture under one title and set of look-for points.
 Each attempt shows its saved words, **Not sent yet**, and a **Retry** button.
 The same card shows a different draft when the draft can still be sent.
+An image link opens the picture on that card with its saved attempts and draft.
 Older records without a saved title show the picture id.
 The page also shows Retry if the picture folder remains after its record is removed.
-The retry card leaves the page when delivery is confirmed.
+When a send succeeds, the card keeps any other saved attempt and its Retry button.
 The browser keeps editable drafts separate from saved answer attempts.
 Each edit saves the draft in the tab.
 Before each submit, the browser saves the draft and the action and round for an unchanged answer.
