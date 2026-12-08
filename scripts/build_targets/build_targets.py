@@ -904,7 +904,7 @@ def command_probe_backoff(name: str, *, probe: bool) -> int:
     # A target without an offload probe keeps its backoff until its own route clears it.
     if isinstance(config, ExcludedTarget):
         return 1
-    probe_started_ns = time.time_ns()
+    probe_started_ns = offload.probe_start_ns()
     if isinstance(offload.probe_reachability(offload.ProcessController(), config), offload.UnreachableHost):
         return 1
     offload.record_reachable(name, probe_started_ns=probe_started_ns)
