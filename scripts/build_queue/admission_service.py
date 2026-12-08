@@ -6959,7 +6959,7 @@ class AdmissionServer:
             directory = build_hold.holder_directory()
             holds = build_hold.home_holds(directory)
             unknown = placement.ResourceHolderUnknown()
-            if not holds.in_force:
+            if not local and not holds.in_force:
                 return placement.AllowedHost(), unknown
             lineage = (build_targets.read_caller_lineage(self.proc.path, owner.pid, owner.start_time)
                        if isinstance(owner, placement.SubmittingOwner) and owner.host == self.host
