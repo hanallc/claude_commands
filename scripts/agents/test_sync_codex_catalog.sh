@@ -65,15 +65,15 @@ effective_registry() {
 
 test_registry_comments() (
     local_format="$1"
-    revision="$2"
+    fixtures="$SCRIPT_DIR/../lib/fixtures/role_migration/$local_format"
     directory="$TEST_DIR/$local_format"
     AGENTS="$directory/models.conf"
     CODEX_CONFIG="$directory/config.toml"
     MODELS_CACHE="$directory/models_cache.json"
     SYNC_STATE="$directory/state/last_success"
     mkdir -p "$directory"
-    git -C "$SCRIPT_DIR" show "$revision:config/models.conf" > "$AGENTS"
-    git -C "$SCRIPT_DIR" show "$revision:config/cli.conf" > "$directory/cli.conf"
+    cp "$fixtures/models.conf.fixture" "$AGENTS"
+    cp "$fixtures/cli.conf.fixture" "$directory/cli.conf"
     printf '%s\n' 'model = "gpt-6.2-sol"' > "$CODEX_CONFIG"
     "$SCRIPT_DIR/../lib/py" - "$AGENTS" "$MODELS_CACHE" <<'PYTHON'
 import json
@@ -101,8 +101,8 @@ for violation in violations:
 raise SystemExit(1 if violations else 0)
 PYTHON
 )
-test_registry_comments legacy 93d06844f6^
-test_registry_comments migrated 93d06844f6
+test_registry_comments legacy
+test_registry_comments migrated
 
 test_model_families() (
     AGENTS="$TEST_DIR/families/models.conf"

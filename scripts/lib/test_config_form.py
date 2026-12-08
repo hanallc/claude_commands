@@ -923,15 +923,12 @@ class ConfigFormTests(unittest.TestCase):
         self.assertEqual(list(_code_problems(root, code_files)), [])
 
     def test_migration_candidate_form(self) -> None:
-        root = Path(__file__).resolve().parents[2]
+        legacy = Path(__file__).with_name("fixtures") / "role_migration" / "legacy"
         files = [Path(models_registry.REGISTRY_PATH), Path(models_registry.CLI_PATH)]
-
-        def legacy_config(path: Path) -> str:
-            return subprocess.check_output(["git", "show", f"93d06844f6^:{path.as_posix()}"], cwd=root,
-                                           text=True, timeout=TEST_HANG_GUARD_SECS)
-
         registry, cli = files
-        before = models_registry.ConfigurationPair(legacy_config(registry), legacy_config(cli))
+        before = models_registry.ConfigurationPair(
+            (legacy / f"{registry.name}.fixture").read_text(encoding="utf-8"),
+            (legacy / f"{cli.name}.fixture").read_text(encoding="utf-8"))
         after = models_registry._role_migration_candidate(before)  # pyright: ignore[reportPrivateUsage]
         with tempfile.TemporaryDirectory() as folder:
             fixture = Path(folder)
