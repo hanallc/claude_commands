@@ -138,15 +138,9 @@ On December 4, 33 account moves succeeded, with a 31.9-second median and a 116.1
 
 **Open note (spec 15, brain 2026-12-07 17:54):** the workers-stay notice never names a destination. A staff delivery receipt records the delivery ID and `accepted_at` but not the native account, so a receipt is no proof of acceptance on an account (a unit moved from codex2 to codex3 keeps its old receipt). brain kept "no destination without proof" and added no runtime record. A test covers the codex2 to codex3 case. To name a destination later, the receipt must record the Codex account.
 
-### Phase 6c — Config key for the Codex workers move, off path  · status: todo
+### Phase 6c — Config key for the Codex workers move, off path  · status: done
 
-nate's order (List 2399, brain's tab 07:31 PST Dec 8): a visible switch on the Accounts page for whether Codex workers move to Claude automatically, off to start. This phase adds the key and the off path. The on path is its own later phase; the page waits for nate's mockup answer.
-
-1. Write `codex_workers.move_to_claude=off` to `config/accounts.conf` (`# one of: on, off`). nate's order (07:38 PST) is the go for the write; this phase is a fast track on the live (old) models form. Key absent also gives off.
-2. Off: an empty Codex pool switches no family. The units enter no-worker mode, and nate gets the push. This is the Phase 6b manual policy, opened for live roles by the key. The move to a second Codex account with room stays.
-3. On: every result equals main's, byte for byte. Revert: set the key on.
-4. One reader of the key in `scripts/whoami/quota_alert.py` gives the policy. `quota_test_role()` keeps only test isolation (private `HOME` and state, unit names, child environment, test recipients). No second gate.
-5. No Accounts page code.
+**As built:** on branch `pugsley-qk` (`d754c44efd`) from origin/main `00d39f6c79`, nate's order (List 2399, 07:31-07:42 PST Dec 8). `config/accounts.conf` writes `codex_workers.move_to_claude=off` (`on` or `off`; absent gives `off`). `workers_move_to_claude()` in `scripts/whoami/quota_alert.py` is the one reader; policy branches use `_manual_family_selection()` (key off, or a private `QUOTA_TEST_ROLE`). Off: an empty Codex pool keeps the family, starts no-worker mode and pushes `quota.codex_workers_stay` with the wait time. On: every path is main's. A move to a second Codex account with room stays, and a workers move nate queued (also to Claude) still runs. `QUOTA_TEST_ROLE` keeps only test isolation. Revert: set the key `on`. The on-path fixes and the Accounts page switch are later work (wednesday; the page waits for nate's mockup answer).
 
 ### Phase 6a — `/default_models` writes for the role tables  · status: done
 
