@@ -11091,6 +11091,7 @@ addEventListener('DOMContentLoaded', async () => {
     def test_reopened_review_card_uses_the_current_test_owner(self) -> None:
         _, case, cache = self.review_save_bug_fixture()
         _ = write_config_fixture(conf.path("machines"))
+        _ = write_config_fixture(conf.path("models"))
         prefix = f"i1716-{uuid4().hex[:8]}-4"
         member = fixture_member("producer", name=f"{prefix}-before")
         member = staff.publish_owner(member, member.current_session, "claude", "natedev", started_at=datetime.now(timezone.utc))
