@@ -297,6 +297,8 @@ def output_record(repo: str, unit: str, short_name: str) -> RecordedWorktreeOutp
 
 
 UNIT_WORKTREE_NAME = "worktree"
+# A merge checkpoint writes this file in the Git directory of the gate checkout that it keeps between merges.
+CHECKPOINT_GATE_OWNER = "checkpoint-gate-owner"
 
 
 def main_unit_branch(unit: str) -> str:

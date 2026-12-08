@@ -1460,8 +1460,12 @@ def saved_copy_removals(units: Sequence[Path]) -> Iterator[build_folders.Numbere
 def finished_build_folders(root: Path, plan: removal_guard.RemovalList | removal_guard.ListMode,
                            cutoff: float, *, scope: SweepScope = ALL_SWEEP_FOLDERS,
                            on_assess: Callable[[Path], None] = ignore_sweep_path,
-                           on_failure: Callable[[Path, SweepFailure], None] = ignore_sweep_failure) -> FinishedBuildFolders:
-    """List saved copy removals and expired folders for review, and assess finished worktree output."""
+                           on_failure: Callable[[Path, SweepFailure], None] = ignore_sweep_failure,
+                           remove_copies: bool = False) -> FinishedBuildFolders:
+    """List saved copy removals and expired folders for review, and assess finished worktree output.
+
+    With remove_copies, a numbered copy is listed for removal only; it gets no "kept" line and no manual row.
+    """
     if isinstance(scope, AllSweepFolders):
         records = build_folders.numbered_copy_records()
         forms = build_folders.form_folders(root, removal_guard.PROTECTED_TOP)
@@ -1508,15 +1512,16 @@ def finished_build_folders(root: Path, plan: removal_guard.RemovalList | removal
     for path, locations in saved.items():
         if locations and unused.issuperset(locations):
             copy_paths.add(path)
-            print(f"kept for a manual removal list: {path} (sweep, saved numbered copy removal)")
-            if isinstance(plan, removal_guard.RemovalList):
-                _ = plan.add_manual(removal_guard.Tool.BUILD, path, root, 0, "saved numbered copy removal")
+            list_copy(plan, path, root, "saved numbered copy removal", remove=remove_copies)
     finished = [path for path in finished if path in unused]
     for path in old:
         if path not in unused:
             continue
         if isinstance(expiry_candidates[path], build_folders.BuildCopy):
             copy_paths.add(path)
+            if remove_copies:
+                list_copy(plan, path, root, "expired build folder", remove=True)
+                continue
         print(f"kept for a manual removal list: {path} (sweep, expired build folder)")
         if isinstance(plan, removal_guard.RemovalList):
             _ = plan.add_manual(removal_guard.Tool.BUILD, path, root, 0, "expired build folder")
@@ -1537,6 +1542,17 @@ def finished_build_folders(root: Path, plan: removal_guard.RemovalList | removal
                     guard, path, plan, FINISHED_REASON, runner_uses, check_use=check_use, on_failure=on_failure,
                 )
     return FinishedBuildFolders(tuple(finished), tuple(FinishedNumberedCopy(path) for path in sorted(copy_paths)))
+
+
+def list_copy(plan: removal_guard.RemovalList | removal_guard.ListMode, path: Path, root: Path, reason: str, *,
+              remove: bool) -> None:
+    """Print one verdict for a numbered copy: listed for removal, or kept for a manual removal list."""
+    if remove:
+        print(f"listed for removal: {path} (sweep, {reason})")
+        return
+    print(f"kept for a manual removal list: {path} (sweep, {reason})")
+    if isinstance(plan, removal_guard.RemovalList):
+        _ = plan.add_manual(removal_guard.Tool.BUILD, path, root, 0, reason)
 
 
 def assess_finished_numbered_copy(row: FinishedNumberedCopy, on_failure: Callable[[Path, SweepFailure], None]) -> None:

@@ -760,7 +760,7 @@ class AccountsPageTests(unittest.TestCase):
         _ = self.enterContext(patch.object(usage_store, "store_file", return_value=scratch / "home" / "usage.json"))
         _ = self.enterContext(patch.object(moves, "store_file", return_value=scratch / "moves.jsonl"))
         source_config = Path(__file__).resolve().parents[2] / "config"
-        copy_console_config_fixture(source_config, configuration)
+        _ = copy_console_config_fixture(source_config, configuration)
         registry = configuration / "models.conf"
         _ = write_config_fixture(configuration / "accounts.conf", ACCOUNT_SETTINGS + LOGIN_CARD_SETTINGS)
         _ = write_config_fixture(configuration / "console.conf", PAGE_STATUS_SETTINGS)
@@ -5189,12 +5189,14 @@ window.accountsMoveAdapter={
   return 0.2126*channels[0]+0.7152*channels[1]+0.0722*channels[2];
  };
  const assertApply=(sent,expected)=>check(
-  sent?.preview_id===expected.preview_id && sent?.request_id===expected.request.request_id,
-  'submit uses the preview ID and request ID');
+  sent?.preview_id===expected.preview_id && sent?.request_id===expected.request.request_id &&
+  JSON.stringify(sent.scope)===JSON.stringify(expected.request.scope) &&
+  JSON.stringify(sent.target)===JSON.stringify(expected.request.target),
+  'submit uses the original scope, target, preview ID and request ID');
  try{
   for(const width of [390,900]){
    frameElement.style.width=width+'px';frameElement.style.height='600px';await flush();
-   check(addButtonsAligned(),'F018: Add override buttons align at '+width+' pixels');
+   check(addButtonsAligned(),'Add override buttons align at '+width+' pixels');
   }
   const initialPage=freshPage;
   const initialJob=jobSetting();
@@ -5215,7 +5217,7 @@ window.accountsMoveAdapter={
   submit.click();
   check(!when('now').checked && preview.hidden && saves.length===clearsBefore+1 &&
    posted().group==='units' && posted().clear==='first',
-   'F001: No next move clears the saved move after Now');
+   'No next move clears the saved move after Now');
   if(saves.length>clearsBefore) saves.at(-1).resolve({ok:true,json:async()=>({state:'saved'})});
   await flush();if(dialog.open) cancel();
 
@@ -5227,13 +5229,13 @@ window.accountsMoveAdapter={
    if(kind==='submit'){
     when('percent').checked=true;
     submit.click();
-    check(saves.length===count,'F007: Submit refuses a stale Now preview');
+    check(saves.length===count,'Submit refuses a stale Now preview');
    }
    await flush();
-   check(when('percent').checked && preview.hidden,'F007: '+kind+' removes the stale Now preview');
+   check(when('percent').checked && preview.hidden,kind+' removes the stale Now preview');
    submit.click();
    check(saves.length===count+1 && posted().to==='claude2' && posted().percent==='4.5',
-    'F007: '+kind+' permits the percent schedule after the Now preview clears');
+    kind+' permits the percent schedule after the Now preview clears');
    for(const save of saves.slice(count)) save.resolve({ok:true,json:async()=>({state:'saved'})});
    await flush();if(dialog.open) cancel();
   }
@@ -5253,7 +5255,7 @@ window.accountsMoveAdapter={
    'preview shows the targets, eligibility count and refusal reasons');
   check(visible(field('[data-move-add-override]')) && !visible(member()) && !visible(profile()) &&
    !visible(field('[data-move-remove]')) && field('[data-move-hint]').innerText==='Move the units to claude2 now.' &&
-   submit.innerText==='Move','F012: the account preview hides the override fields and uses Move in the hint');
+   submit.innerText==='Move','the account preview hides the override fields and uses Move in the hint');
   const priorTheme=document.documentElement.dataset.theme;
   field('[data-move-cancel]').focus({preventScroll:true});
   for(const name of ['light','dark','contrast']){
@@ -5262,7 +5264,7 @@ window.accountsMoveAdapter={
    for(const button of [field('[data-move-add-override]'),submit]){
     const style=getComputedStyle(button), edge=luminance(style.borderTopColor);
     check(parseFloat(style.borderTopWidth)>0 && (Math.max(edge,card)+0.05)/(Math.min(edge,card)+0.05)>=3,
-     'F019: the unfocused '+button.innerText+' edge meets 3:1 contrast in the '+name+' theme');
+     'the unfocused '+button.innerText+' edge meets 3:1 contrast in the '+name+' theme');
    }
   }
   if(priorTheme===undefined) delete document.documentElement.dataset.theme;
@@ -5281,7 +5283,7 @@ window.accountsMoveAdapter={
    visible(cue) && cue.innerText==='Scroll for more members' &&
    scroll?.getBoundingClientRect().bottom<=submit.getBoundingClientRect().top &&
    submit.getBoundingClientRect().bottom<=innerHeight,
-   'F011: on mobile the title and current account stay visible while the preview list scrolls');
+   'on mobile the title and current account stay visible while the preview list scrolls');
   frameElement.style.width='900px';frameElement.style.height='600px';await flush();
   const first=previewRows[0], failed=previewRows[3];
   const pending={...first,operation_id:prefix+'-account-op',state:'pending'};
@@ -5300,10 +5302,10 @@ window.accountsMoveAdapter={
   const resultRowsFor=state=>[...document.querySelectorAll('[data-move-result-rows] > li')]
    .filter(row=>row.querySelector('strong + span').innerText.trim()==='· '+state && visible(row));
   check(counts()==='1 pending · 1 failed' && resultRowsFor('pending').length===1 && resultRowsFor('failed').length===1,
-   'F015: failed rows do not increase the pending count');
+   'failed rows do not increase the pending count');
   check(profileMark('units')===counts() && profileStatus(unitMembers[0])==='pending' &&
-   profileStatus(unitMembers[3])==='failed','F015: Role profiles shows the same pending and failed states as Move results');
-  check(addButtonsAligned(),'F018: group counts do not shift the Add override buttons');
+   profileStatus(unitMembers[3])==='failed','Role profiles shows the same pending and failed states as Move results');
+  check(addButtonsAligned(),'group counts do not shift the Add override buttons');
   const recovered={...failedResult,state:'proved',reason:'',
    proof:{profile:failed.desired_profile,account:failed.desired_account,revision:failed.revision}};
   const staleRetry={...pending,desired_account:first.actual_account,state:'proved',
@@ -5317,22 +5319,22 @@ window.accountsMoveAdapter={
   assertApply(applies[1],accountPreview);
   check(previews.length===previewsBeforeRetry &&
    applies[1]?.preview_id===accountPreview.preview_id && applies[1]?.request_id===accountPreview.request.request_id,
-   'F006: reopening a retry uses both original IDs');
+   'reopening a retry uses both original IDs');
   check(receipt(unitMembers[0],'pending')?.textContent.includes(first.desired_account) &&
-   !receipt(unitMembers[0],'proved'),'F002: retry proof for another target cannot replace the published target');
+   !receipt(unitMembers[0],'proved'),'retry proof for another target cannot replace the published target');
   check(!dialog.open && receipt(unitMembers[3],'proved')?.textContent.includes(failedResult.operation_id),
    'retry keeps the operation ID and updates the same result');
   check(counts()==='1 pending · 1 proved' && resultRowsFor('pending').length===1 && resultRowsFor('proved').length===1,
-   'F015: the result count and rows use the same status words');
+   'the result count and rows use the same status words');
   check(profileMark('units')===counts() && profileStatus(unitMembers[0])==='pending' &&
-   profileStatus(unitMembers[3])==='proved','F015: Role profiles shows the same pending and proved states as Move results');
+   profileStatus(unitMembers[3])==='proved','Role profiles shows the same pending and proved states as Move results');
   const provedRow=receipt(unitMembers[3],'proved');
   const resultDetails=provedRow?.querySelector('details');
   check(resultDetails && !resultDetails.open && !provedRow.innerText.includes(failedResult.operation_id) &&
-   !provedRow.innerText.includes(failedResult.revision),'F016: the result hides the operation ID and revision');
+   !provedRow.innerText.includes(failedResult.revision),'the result hides the operation ID and revision');
   resultDetails?.querySelector('summary').click();
   check(resultDetails?.open && textIncludes(resultDetails.innerText,failedResult.operation_id,failedResult.revision),
-   'F016: the result exposes the operation ID and revision when its details open');
+   'the result exposes the operation ID and revision when its details open');
 
   frameElement.style.width='390px';frameElement.style.height='580px';await flush();
   const added=row(producer,desired,producer.account,'producer.'+producer.id,'add-rev');
@@ -5350,7 +5352,7 @@ window.accountsMoveAdapter={
   check(textIncludes(preview.textContent,actual,desired,producer.name),'the profile preview shows actual and desired profiles');
   const profileHeading=field('[data-move-fields] legend');
   check(profileHeading.innerText==='Role profile' && getComputedStyle(profileHeading).textTransform==='none',
-   'F020: the profile heading uses sentence case');
+   'the profile heading uses sentence case');
   const producerName=field('[data-move-member-text]');
   for(const width of [390,900]){
    frameElement.style.width=width+'px';await flush();
@@ -5359,7 +5361,7 @@ window.accountsMoveAdapter={
    const lines=[...text.getClientRects()];
    check(producerName?.innerText===producer.name+' · producer' && lines.length>0 && lines.every(line=>
     line.left>=picker.left && line.right<=picker.right && line.top>=picker.top && line.bottom<=picker.bottom),
-    'F013: the member picker displays the full name and role at '+width+' pixels');
+    'the member picker displays the full name and role at '+width+' pixels');
   }
   frameElement.style.width='390px';await flush();
   const theme=document.documentElement.dataset.theme;
@@ -5369,7 +5371,7 @@ window.accountsMoveAdapter={
    for(const control of [member(),profile()]){
     const style=getComputedStyle(control), edge=luminance(style.borderTopColor), fill=luminance(style.backgroundColor);
     check(parseFloat(style.borderTopWidth)>0 && (Math.max(edge,fill)+0.05)/(Math.min(edge,fill)+0.05)>=3,
-     'F017: the unfocused dropdown outline has at least 3:1 contrast in the '+name+' theme');
+     'the unfocused dropdown outline has at least 3:1 contrast in the '+name+' theme');
    }
   }
   if(theme===undefined) delete document.documentElement.dataset.theme;
@@ -5377,7 +5379,7 @@ window.accountsMoveAdapter={
   const addDetails=preview.querySelector('details');
   check(preview.innerText.includes('Member override') && !preview.innerText.includes(added.source) &&
    !preview.innerText.includes(added.revision) && addDetails?.textContent.includes(added.revision),
-   'F016: the preview shows a plain source and puts the revision in details');
+   'the preview shows a plain source and puts the revision in details');
   const producerPending={...added,operation_id:prefix+'-producer-op',state:'pending'};
   resultRows=[producerPending];
   receipts.set(producerPending.operation_id,producerPending);
@@ -5402,10 +5404,14 @@ window.accountsMoveAdapter={
   receipts.set(producerPending.operation_id,{...producerPending,state:'proved',
    proof:{profile:added.desired_profile,account:added.desired_account,revision:added.revision}});
   await refresh();
+  check(receipt(producer,'proved') && !entry('change','producers'),
+   'a receipt for a different revision stays in history and leaves the current profile alone');
+  Object.assign(producer,{override:true,profile:added.desired_profile,revision:added.revision});
+  await refresh();
   check(entry('change','producers')?.dataset.moveSelectedMember===producer.id &&
    entry('remove','producers')?.dataset.moveSelectedMember===producer.id &&
    entry('change','producers')?.parentElement.textContent.includes(added.desired_profile),
-   'F003: a proved Add shows the new profile with Change and Remove');
+   'a proved Add shows the new profile with Change and Remove');
 
   const unit=unitMembers[4], combined=row(unit,desired,'claude2','unit.'+unit.id,'combined-rev');
   previewRows=[combined];
@@ -5413,7 +5419,7 @@ window.accountsMoveAdapter={
   const addOverride=field('[data-move-add-override]');
   addOverride?.click();
   check(!visible(addOverride) && visible(member()) && visible(profile()),
-   'F012: Add override reveals the member and profile fields in the same form');
+   'Add override reveals the member and profile fields in the same form');
   choose(member(),unit.id);
   choose(profile(),desired);
   target('claude2').click();
@@ -5421,11 +5427,13 @@ window.accountsMoveAdapter={
   const combinedPreview=previews.at(-1);
   check(combinedPreview?.request.scope.member===unit.id && combinedPreview.request.target.profile===desired &&
    combinedPreview.request.target.account==='claude2','the same preview sends both changes for one member');
-  const combinedPending={...combined,operation_id:prefix+'-combined-op',state:'pending'};
-  resultRows=[combinedPending];
-  receipts.set(combinedPending.operation_id,combinedPending);
+  const combinedScheduled={...combined,operation_id:prefix+'-combined-op',state:'saved'};
+  resultRows=[combinedScheduled];
+  receipts.set(combinedScheduled.operation_id,combinedScheduled);
   submit.click();await flush();
   assertApply(applies[3],combinedPreview);
+  check(receipt(unit,'saved') && profileStatus(unit)==='saved' && !receipt(unit,'pending'),
+   'a scheduled member move shows as saved');
 
   const workerDefault='codex:sol:high';
   const removed=row(worker,workerDefault,worker.account,'worker.review',10);
@@ -5440,13 +5448,13 @@ window.accountsMoveAdapter={
   check(textIncludes(preview.textContent,removed.source,workerDefault),'removal names the inherited row and profile');
   check(dialog.innerText.includes('Use inherited profile') && !dialog.innerText.includes('Keep current profile') &&
    preview.innerText.includes('Reviewer default') && !preview.innerText.includes(removed.source),
-   'F014: removal shows the inherited profile and names the reviewer default');
+   'removal shows the inherited profile and names the reviewer default');
   frameElement.style.width='900px';await flush();
   const remove=field('[data-move-remove]'), removeBounds=remove.closest('label').getBoundingClientRect();
   const inheritedBounds=field('[data-move-inherited]').getBoundingClientRect();
   check(remove.checked && inheritedBounds.left>=removeBounds.right && inheritedBounds.left-removeBounds.right<=16 &&
    inheritedBounds.top<removeBounds.bottom && inheritedBounds.bottom>removeBounds.top,
-   'F021: Use inherited profile sits beside the checked Remove override control');
+   'Use inherited profile sits beside the checked Remove override control');
   frameElement.style.width='390px';await flush();
   const workerPending={...removed,operation_id:prefix+'-remove-op',state:'pending'};
   resultRows=[workerPending];
@@ -5481,14 +5489,14 @@ window.accountsMoveAdapter={
   resultRows=[{...nextJob,operation_id:prefix+'-job-op',state:'saved'}];
   submit.click();await flush();
   assertApply(applies[5],jobPreview);
-  check(!dialog.open && receipt(designer,'saved') && jobSetting().textContent===updatedDefault &&
-   jobSetting().title===nextJob.source,'the saved profile fills the gap before the server revision arrives');
+  check(!dialog.open && receipt(designer,'saved') && jobSetting().textContent===designer.profile &&
+   jobSetting().title===designer.source,'the current job profile comes from the server snapshot');
   freshPage=SAVED_SETTINGS;await refresh();
   check(jobSetting().textContent===updatedDefault && jobSetting().title===nextJob.source,
    'the saved next job profile survives the refresh');
   freshPage=LATER_SETTINGS;await refresh();
   check(receipt(designer,'saved') && jobSetting().textContent===designer.profile &&
-   jobSetting().title===designer.source,'F008: a newer server setting supersedes the saved receipt');
+   jobSetting().title===designer.source,'a newer server setting supersedes the saved receipt');
 
   const movedUnit=unitMembers[0];
   movedUnit.account=first.desired_account;
@@ -5505,10 +5513,10 @@ window.accountsMoveAdapter={
   check(!dialog.open && currentRows.length===1 && currentRows[0].dataset.moveState===profileStatus(movedUnit) &&
    profileStatus(movedUnit)==='pending' && history?.querySelector('summary').innerText==='Earlier moves for this member' &&
    !history.open && !currentRows[0].innerText.includes('· proved'),
-   'F015: both views show one current status and keep the earlier result in history');
+   'both views show one current status and keep the earlier result in history');
   history?.querySelector('summary').click();
   check(visible(earlierMove) && earlierMove.textContent.includes(pending.operation_id),
-   'F015: the earlier result keeps its original operation ID');
+   'the earlier result keeps its original operation ID');
 
   openUnits();when('now').click();await flush();
   resultRows=null;
@@ -5523,6 +5531,14 @@ window.accountsMoveAdapter={
    check(dialog.open && !submit.disabled && alert.textContent===expected && alert.hidden===!expected,
     'the submit alert shows only the supplied reason for '+(responseReason || rejection?.message || rejection?.reason || 'an empty reply'));
   }
+  const refusedRequest=applies.at(-1).request_id;
+  applyError={reason:'The preview is stale.',refused:true};
+  submit.click();await flush();
+  check(preview.hidden && submit.disabled && alert.textContent==='The preview is stale.',
+   'a refused preview cannot be submitted again');
+  when('percent').click();when('now').click();await flush();
+  check(previews.at(-1).request.request_id!==refusedRequest && !preview.hidden,
+   'a fresh preview uses a new request ID after refusal');
   cancel();
  }catch(error){failures.push(String(error));}
  await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
