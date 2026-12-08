@@ -5399,7 +5399,7 @@ background:var(--done-bg);line-height:1.45}
 background:light-dark(#fdf3dc,rgb(237 196 109/.1));line-height:1.45}
 .list-needs-me p{margin:0}
 .list-needs-me strong{color:light-dark(#835600,#edc46d)}
-.list-done p span:first-child{color:var(--ink-3)}
+.list-done p:not(.list-done-mark) span:first-child{color:var(--ink-3)}
 .list-done .list-done-mark{display:block;margin-bottom:6px}
 .list-done-mark span{display:inline-block;padding:1px 8px;border-radius:4px;background:var(--done);color:var(--card);
 font-weight:700}
