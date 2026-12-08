@@ -12945,7 +12945,7 @@ addEventListener('DOMContentLoaded', async () => {
         question = case.status.slots(asked.page, 'C1').question
         assert isinstance(question, change_page.OpenQuestion)
         original = case.fixture.production
-        event = f'Review {key}: works superseded the question {question.question_id} before the answer arrived.'
+        event = 'Change review: works superseded the question before the answer arrived.'
         parent = case.fixture.unit.parent
         assert isinstance(parent, staff.ReportsTo)
         owner = staff.snapshot().by_id(parent.id)

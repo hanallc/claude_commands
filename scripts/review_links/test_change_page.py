@@ -2011,7 +2011,7 @@ class ChangePageTests(unittest.TestCase):
         def send(target: staff.StaffId, sender: str, message: str, **_options: str) -> None:
             del sender
             messages.append((target, message))
-            if "Change review page-owner/C1:" in message:
+            if "Change: Numbered moves" in message:
                 started.set()
                 if not release.wait(10):
                     raise RuntimeError("test did not release the send")
@@ -2021,12 +2021,12 @@ class ChangePageTests(unittest.TestCase):
             try:
                 self.assertTrue(started.wait(10))
                 change_page.recover_pending(status)
-                self.assertEqual([target for target, message in messages if "Change review page-owner/C3:" in message],
+                self.assertEqual([target for target, message in messages if "Change: Internal comments clarified" in message],
                                  list(delivery.alert_recipients))
             finally:
                 release.set()
             sent.result(10)
-        self.assertCountEqual([target for target, message in messages if "Change review page-owner/C1:" in message],
+        self.assertCountEqual([target for target, message in messages if "Change: Numbered moves" in message],
                               delivery.recipients)
         self.assertIsInstance(status.slots(self.page, "C3").validation, change_page.ValidationRequested)
         self.assertNotIn(delivery.attempt, status.request_attempts)
@@ -2582,7 +2582,7 @@ class ChangePageTests(unittest.TestCase):
         self.assertEqual(read.call_args.args, (self.review_list,))
         self.assertEqual(len(self.messages), 2)
         for row in ("C1", "C3"):
-            self.assertEqual(sum(f"Change review page-owner/{row}:" in message for _, _, message in self.messages), 1)
+            self.assertEqual(sum({"C1": "Change: Numbered moves", "C3": "Change: Internal comments clarified"}[row] in message for _, _, message in self.messages), 1)
             self.assertIsInstance(status.slots(self.page, row).validation, change_page.ValidationRequested)
         before = self.review_list.read_bytes()
         change_page.recover_pending(change_page.DeliveryStatus(self.root))
@@ -2601,7 +2601,7 @@ class ChangePageTests(unittest.TestCase):
         change_page.recover_pending(restarted)
         change_page.recover_pending(restarted)
         self.assertEqual(len(self.messages), 1)
-        self.assertIn("Change review page-owner/C1: the user asks you to validate this", self.messages[0][2])
+        self.assertIn("Change review: the user asks you to validate this", self.messages[0][2])
         self.assertIn(f"List: {self.review_list}", self.messages[0][2])
         self.assertIn("Production: page-owner", self.messages[0][2])
         self.assertIn("User feedback: Keep these words", self.messages[0][2])
@@ -2699,7 +2699,7 @@ class ChangePageTests(unittest.TestCase):
                 self.assertEqual(change_review.review_snapshot(listing).reviewed[-1]["Verdict"], "works")
                 self.assertIn(self.production, change_routing.list_documents(listing.read_text()))
                 self.assertEqual([recipient for recipient, _, _ in self.messages], [runner.name] * number)
-                self.assertIn(f"Change review page-owner/C{number}: works", self.messages[-1][2])
+                self.assertIn("Change review: works", self.messages[-1][2])
         self.assertEqual({row["#"]: row["Verdict"] for row in change_review.review_snapshot(listing).reviewed},
                          {"C1": "works", "C2": "works"})
 
@@ -2729,7 +2729,7 @@ class ChangePageTests(unittest.TestCase):
             self.assertEqual(self.request(self.page_path, self.answer()).status, 303)
         first, second, alert = calls
         self.assertEqual(first, second)
-        self.assertIn("Change review page-owner/C1: works", first)
+        self.assertIn("Change review: works", first)
         self.assertIn("delivery needs attention", alert)
         self.assertEqual(self.messages, [("page-owner", change_page.SENDER, alert)])
         pause.assert_called_once_with(0)
@@ -4712,7 +4712,7 @@ class ChangePageTests(unittest.TestCase):
             change_page.recover_pending(change_page.DeliveryStatus(self.root))
             recovered = restarted.slots(self.page, "C1").question
             self.assertEqual(recovered, replace(pending, delivery=change_page.NoDelivery()))
-            self.assertEqual(sum(message.startswith("Change review page-owner/C1: the user asks a question")
+            self.assertEqual(sum(message.startswith("Change review: the user asks a question")
                                  for _, _, message in self.messages), 1)
 
         with self.subTest(delivery="feedback retries through the question path"):
@@ -6568,6 +6568,15 @@ class ChangeDetailsTests(unittest.TestCase):
         for merged in ("", "2026-11-13 later · not a hash", "merged 2026-11-13"):
             with self.subTest(merged=merged):
                 self.assertEqual(change_page.ChangeDetails.read({"Merged": merged}, "C1").lines(), [("change", "C1")])
+
+
+
+class ReviewHeadingTests(unittest.TestCase):
+    def test_a_change_message_names_the_list_item_and_no_row_id(self) -> None:
+        # List 2304: '#2290' names the item; a row with no item shows no number.
+        self.assertEqual(change_page.review_heading({"#": "C7", change_review.ITEM: "L2290"}), "Change review #2290")
+        self.assertEqual(change_page.review_heading({"#": "C7"}), "Change review")
+        self.assertEqual(change_page.review_heading({"#": "C7", change_review.ITEM: "C7"}), "Change review")
 
 
 if __name__ == "__main__":

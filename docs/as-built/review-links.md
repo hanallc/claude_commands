@@ -2739,7 +2739,7 @@ If Mark read requests the next step, it adds the words to that request.
 Opening a row leaves its unread state and status chip unchanged.
 This rule also applies to direct links, refreshes, and reloads.
 A newer update stays unread if it arrives before the read saves.
-After the item is read, the log shows “Question Q<n> — nate” and “Answer — <producer>” at their recorded times.
+After the item is read, the log shows “Question — nate” and “Answer — <producer>” at their recorded times.
 Each of these rows has a left bar in the Review question color and a bold Question or Answer label.
 The List and Review use the same question color rule.
 Mark read restores the List queue for the saved item state and its active parking condition.
@@ -4783,6 +4783,7 @@ Both machines import `/etc/nixos/modules/common/review-links.nix`. It defines th
 - The configured sweep deletes expired snapshots.
   A session end deletes nothing.
 - The skill gives a link only after `curl` on the same machine returns `200`, and only for the review-links service, never for a hand-run server.
+- Pages and messages show no I, C, Q, P or E number (List 2304). A change with a List item shows the item as `#2290`. A change with no item shows no number. Commands in messages keep the row and question ids, so an agent can act on them.
 
 ## Gotchas
 

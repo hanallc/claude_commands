@@ -2020,7 +2020,7 @@ class DeliveryStatus:
         """Remove the old Change wait before the new Review action saves."""
         with self.locked():
             slots = self.slots(page, row['#'])
-            event = wait_supersession(page, row, outcome, slots)
+            event = wait_supersession(row, outcome, slots)
             if event:
                 change_review.record_review_log(page.review_list, row['#'], event, page.production)
                 log_wait_supersession(page, row, event)
@@ -2028,14 +2028,12 @@ class DeliveryStatus:
             return event
 
 
-def wait_supersession(page: ReviewPage, row: dict[str, str], outcome: str, slots: DeliverySlots) -> str:
+def wait_supersession(row: dict[str, str], outcome: str, slots: DeliverySlots) -> str:
     """Describe the wait that this action replaces."""
     if not slots.validation_requested and not isinstance(slots.question, OpenQuestion):
         return ''
-    previous = ('question '+slots.question.question_id if isinstance(slots.question, OpenQuestion)
-                else 'showrunner check')
-    shown = change_review.display_id(row, route_owner(page, row).tab)
-    return f'Review {shown}: {outcome} superseded the {previous} before the answer arrived.'
+    previous = 'question' if isinstance(slots.question, OpenQuestion) else 'showrunner check'
+    return f'{review_heading(row)}: {outcome} superseded the {previous} before the answer arrived.'
 
 
 def log_wait_supersession(page: ReviewPage, row: dict[str, str], event: str, *, retry: bool = False,
@@ -2677,7 +2675,8 @@ def closeout_before_save(page: ReviewPage, doc: Path, row_id: str, verdict: str,
         return ''
     except (*SEND_ERRORS, feature_log.ProposalCloseoutBlocked) as error:
         reason = error.diagnostic if isinstance(error, feature_log.ProposalCloseoutBlocked) else str(error)
-        message = f"Change review {row_id} stays open: feature log failed.\n{reason}\nList: {page.review_list}"
+        message = (f"{review_heading(answer_row(page, row_id))} stays open: feature log failed.\n{reason}\n"
+                   f"List: {page.review_list}")
         try:
             row = answer_row(page, row_id)
             owner = route_owner(page, row)
@@ -2775,7 +2774,7 @@ def submit(page: ReviewPage, body: str, status: DeliveryStatus, *,
                 raise question_record.AnswerRefused("A verdict for this change is being saved.")
             if not during_validation and isinstance(owner, change_routing.UnroutedChange):
                 raise question_record.AnswerRefused("this row has no showrunner to receive the request")
-            sender = question_sender(row, recipients) if during_validation else None
+            sender = question_sender(recipients) if during_validation else None
             if during_validation and sender is None:
                 raise question_record.AnswerRefused("the saved validator is unavailable")
             _ = row_production(page, row)
@@ -2913,7 +2912,7 @@ def submit(page: ReviewPage, body: str, status: DeliveryStatus, *,
         message = review_message(message_page, row, verdict, *details)
     except Exception as error:
         print(f"review-links {row_id}: the verdict is saved. Message build failed: {error}", file=sys.stderr)
-        message = verdict_message(message_page, row, change_review.display_id(row, owner.tab), production_name, verdict, *details)
+        message = verdict_message(message_page, row, production_name, verdict, *details)
     return (MessageDelivery(message_page, row_id, recipients, message, attempt, owner.showrunner_recipients, result.cleanup)
             if recipients else NoMessageDelivery(result.cleanup))
 
@@ -3026,7 +3025,7 @@ def finish_saved_verdict(cleanup: change_review.PendingVerdictCleanup, status: D
         try:
             _ = close_feature_log(current.feature_review, current.verdict)
         except feature_log.ProposalCloseoutBlocked as error:
-            message = (f"Change review {current.row} is saved: feature log failed.\n"
+            message = (f"{review_heading(answer_row(page, current.row))} is saved: feature log failed.\n"
                        f"{error.diagnostic}\nList: {current.path}")
             owner = route_owner(page, answer_row(page, current.row))
             if not owner.showrunner_recipients:
@@ -3053,47 +3052,50 @@ def finish_verdict_cleanup(delivery: MessageDelivery | NoMessageDelivery,
 
 
 def review_message(page: ReviewPage, row: dict[str, str], headline: str, *details: str) -> str:
-    shown, production = change_message_identity(page, row)
-    return verdict_message(page, row, shown, production, headline, *details)
+    return verdict_message(page, row, message_production(page), headline, *details)
 
 
-def change_message_identity(page: ReviewPage, row: dict[str, str]) -> tuple[str, str]:
-    return (change_review.display_id(row, route_owner(page, row).tab),
-            unit_lookup.doc_owner(page.production, staff.snapshot()).name)
+def message_production(page: ReviewPage) -> str:
+    return unit_lookup.doc_owner(page.production, staff.snapshot()).name
 
 
-def verdict_message(page: ReviewPage, row: dict[str, str], shown: str, production: str, headline: str, *details: str) -> str:
-    return "\n".join((f"Change review {shown}: {headline}", f"List: {page.review_list}",
+def review_heading(row: dict[str, str]) -> str:
+    """Name a change by the List item that holds it, as '#2290'; a change with no item shows no number (List 2304)."""
+    item = row.get(change_review.ITEM, "").strip()
+    return f"Change review #{item[1:]}" if re.fullmatch(r"L[1-9][0-9]*", item) else "Change review"
+
+
+def verdict_message(page: ReviewPage, row: dict[str, str], production: str, headline: str, *details: str) -> str:
+    return "\n".join((f"{review_heading(row)}: {headline}", f"List: {page.review_list}",
                       f"Production: {production}", f"Change: {row['Change']}", *details))
 
 
 def validation_message(page: ReviewPage, row: dict[str, str], identity: str, feedback: str, *,
-                       sender: tuple[str, str] | None = None) -> str:
+                       sender: str | None = None) -> str:
     """Include the current validation ID in the native answer command."""
-    shown, owner = change_message_identity(page, row) if sender is None else sender
+    owner = message_production(page) if sender is None else sender
     command = ('~/.claude/scripts/lib/py ~/.claude/scripts/production/change_review.py verdict'
                + ' --production '+shlex.quote(owner)+' --list '+shlex.quote(str(page.review_list))
                + ' --row '+shlex.quote(row['#'])+' --validation '+shlex.quote(identity)
                + " --verdict '<works or problem>'")
-    return verdict_message(page, row, shown, owner, 'the user asks you to validate this', f'Validation id: {identity}',
+    return verdict_message(page, row, owner, 'the user asks you to validate this', f'Validation id: {identity}',
                            f'User feedback: {feedback}', 'Answer with this command:\n'+command)
 
 
-def question_sender(row: dict[str, str],
-                    recipients: tuple[staff.StaffId, ...]) -> tuple[str, str] | None:
+def question_sender(recipients: tuple[staff.StaffId, ...]) -> str | None:
     if not recipients:
         return None
     validator = staff.snapshot().by_id(recipients[0])
     if validator is None:
         return None
-    return change_review.display_id(row, validator.name), validator.name
+    return validator.name
 
 
 def _request_message(page: ReviewPage, row: dict[str, str], identity: str, text: str, feedback: bool, *,
-                     sender: tuple[str, str] | None = None) -> str:
+                     sender: str | None = None) -> str:
     label = "Feedback" if feedback else "Question"
-    shown, owner = change_message_identity(page, row) if sender is None else sender
-    return verdict_message(page, row, shown, owner, "the user sends feedback to act on" if feedback else "the user asks a question",
+    owner = message_production(page) if sender is None else sender
+    return verdict_message(page, row, owner, "the user sends feedback to act on" if feedback else "the user asks a question",
                            f"{label} id: {identity}", f"{label}: {text}",
                            'Answer with this command:\n'+reply_command(
                                page.review_list.stem.removeprefix(change_review.PREFIX)+'/'+row['#'],identity))
@@ -3910,7 +3912,7 @@ def recover_pending(status: DeliveryStatus, *,
                                                 if intent.kind == "verdict" else owner.showrunner_recipients)
                     question = decoded.question
                     if intent.kind == "question" and isinstance(question, OpenQuestion):
-                        sender = question_sender(row, recipients) if validation_question else None
+                        sender = question_sender(recipients) if validation_question else None
                         message = _request_message(page, row, question.question_id, question.text,
                                                    isinstance(question, OpenFeedback), sender=sender)
                     elif intent.kind == "validation":
