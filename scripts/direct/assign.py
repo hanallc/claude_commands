@@ -131,6 +131,19 @@ def absolute_reply_file(value: str) -> str:
     return value
 
 
+def recovery_options_allowed() -> bool:
+    """Check the local caller before adding the recovery options."""
+    from scripts.production import staff
+    from scripts.production.development_roles import is_test_role
+
+    try:
+        session = staff.runtime_id()
+        row = staff.local_by_current_session(session) if session else None
+    except (OSError, ValueError, staff.StaffRefused):
+        return False
+    return row is not None and row.kind in ("unit", "showrunner") and is_test_role(row.name)
+
+
 def parse_arguments() -> Arguments:
     if any(argument.partition("=")[0] == "--summary" for argument in sys.argv[1:]):
         print("assign: --summary was renamed to --reply-file; give an absolute path to the reply file", file=sys.stderr)
@@ -152,8 +165,10 @@ def parse_arguments() -> Arguments:
         _ = parser.add_argument("--" + option, default="")
     _ = parser.add_argument("--reply-file", type=absolute_reply_file, default=argparse.SUPPRESS)
     _ = parser.add_argument("--completion-actions", default="{}")
-    _ = parser.add_argument("--resume-pass", default="")
-    _ = parser.add_argument("--dispatch-id", default="")
+    recovery_flags = ("--resume-pass", "--dispatch-id")
+    if any(argument.partition("=")[0] in recovery_flags for argument in sys.argv[1:]) and recovery_options_allowed():
+        for option in recovery_flags:
+            _ = parser.add_argument(option, default="")
     _ = parser.add_argument("--prompt", default="")
     _ = parser.add_argument("--cwd", default=str(Path.cwd()))
     _ = parser.add_argument("--lens", choices=PHASE_REVIEW_LENSES, default="")

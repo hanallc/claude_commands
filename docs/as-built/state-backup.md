@@ -34,6 +34,7 @@ Edit `~/.claude/config/state_backup.conf` on natedev.
 | `exclude.patterns` | Space-separated patterns for paths to omit, including logs, locks, and presigned URL files. |
 | `interval_minutes` | Minutes between timer starts. |
 | `mac.folder` | Archive folder on the Mac. A leading `~/` uses the Mac account's home folder. |
+| `peer.folder` | Test-role archive folder on the Mac. Set it to `~/backups/natedev/test-role-state`. |
 
 The backup uses the `mac` target in `config/build_targets.conf`. It reads the SSH host and connection timeout from that target's settings file, `config/mac_test.conf`.
 
@@ -50,6 +51,22 @@ The backup uses the `mac` target in `config/build_targets.conf`. It reads the SS
 ```
 
 The tool checks the archive SHA-256 before it extracts files. It refuses absolute paths, parent traversal, links, and special files.
+
+## Test-role peer backup
+
+Run the peer commands from the Mac backup sender. Use the unit's recorded work order and the four continuing test staff IDs.
+
+```sh
+~/.claude/scripts/lib/py ~/.claude/scripts/backup/state_backup_peer.py peer-export \
+  --run "$run" --member "$producer" --member "$showrunner" --member "$director" \
+  --member "$worker" --work-order "$work_order"
+~/.claude/scripts/lib/py ~/.claude/scripts/backup/state_backup_peer.py peer-copy
+~/.claude/scripts/lib/py ~/.claude/scripts/backup/state_backup_peer.py peer-status
+~/.claude/scripts/lib/py ~/.claude/scripts/backup/state_backup_peer.py peer-restore \
+  "$archive" --into "$destination_run" --completion-id "$completion_id"
+```
+
+`peer-copy` retries the queued revisions in order. `peer-status` reports the verified revision and lag. `peer-restore` restores the selected assignment into an existing test run.
 
 ## NixOS user service and timer
 

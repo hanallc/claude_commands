@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import fcntl
 import hashlib
+import inspect
 import json
 import os
 import select
@@ -11,7 +12,7 @@ import subprocess
 import sys
 import time
 import unittest
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Mapping
 from contextlib import ExitStack, contextmanager
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
@@ -800,6 +801,23 @@ with ExitStack() as cleanup:
         second_id = submitted[-1][1].split("DONE ")[-1].split()[0].removesuffix(".")
         self.assertTrue((self.phase / "review_summary_1.txt").read_text().endswith(f"DONE {second_id}\n"))
 
+    def test_live_director_gets_argparse_error_for_recovery_options(self) -> None:
+        instance = str(uuid4())
+        arguments = ["--role", "review", "--session-dir", str(self.fixture.run_dir),
+                     "--resume-pass", instance, "--dispatch-id", instance]
+        with (patch.object(assign, "require_live_director"),
+              patch.object(progress_history, "restored_assignment") as restore,
+              patch.object(staff, "authority_snapshot", wraps=staff.authority_snapshot) as authority):
+            result = invoke_cli(assign, assign.main, arguments, os.environ.copy(), ROOT)
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(result.stdout, "")
+        self.assertTrue(result.stderr.endswith(
+            f"assign.sh: error: unrecognized arguments: --resume-pass {instance} --dispatch-id {instance}\n"),
+            result.stderr)
+        self.assertNotIn("[--resume-pass", result.stderr)
+        restore.assert_not_called()
+        authority.assert_not_called()
+
     def test_restored_review_resumes_the_verified_final_diff_once(self) -> None:
         self.assert_restored_review_resumes_once("codex")
 
@@ -1491,6 +1509,29 @@ class AssignLauncherTests(HookAssignmentFixture):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         execute.assert_called_once()
         self.assertEqual(execute.call_args.args[1:3], (self.project.resolve(), self.prompt.resolve()))
+
+    def test_live_phase_start_keeps_metrics_without_resolving_the_owner_again(self) -> None:
+        work_order = self.session_dir / "work-order.md"
+        write_text_atomic(work_order, "Review the fixture.\n")
+        resolve_owner = unit_runs.run_owner
+
+        def check_owner_lookup(fields: Mapping[str, object],
+                               record: staff.StaffSnapshot) -> staff.StaffRow | unit_runs.RunOwnerUnrecorded:
+            self.assertNotEqual(inspect.stack(context=0)[1].function, "_start_phase")
+            return resolve_owner(fields, record)
+
+        with patch.object(unit_runs, "run_owner", new=check_owner_lookup):
+            self.record("start-phase", "--phase-id", "8", "--phase-title", "Second phase",
+                        "--work-order-file", str(work_order))
+        state = read_object(pass_record.state_path(self.session_dir))
+        phase = pass_record.open_phase_named(state, "8")
+        assert phase is not None
+        self.assertNotIn("work_order_file", phase)
+        history = Path(pass_record.string(state["history_file"]))
+        events = [assign.object_map(cast(object, json.loads(line))) for line in history.read_text().splitlines()]
+        event, = (entry for entry in events if entry.get("phase_instance_id") == phase["instance_id"]
+                  and entry.get("event_type") == "phase_started")
+        self.assertEqual(event["work_order_lines"], 1)
 
     def test_herdr_assignments_in_open_phases_use_distinct_berth_sessions(self) -> None:
         key = phase_reservation.SESSION_ENVIRONMENT
