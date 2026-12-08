@@ -73,8 +73,8 @@ def snapshot_generation() -> str:
     return _snapshot_generation
 
 
-OWNER_PAGES = frozenset(("accounts", "alerts", "aws", "builds", "disks", "images", "list", "aws_machines", "placement_disk",
-                         "rebuilds", "review", "settings", "studio"))
+OWNER_PAGES = frozenset(("accounts", "alerts", "aws", "builds", "disks", "images", "jack_panel", "list", "aws_machines",
+                         "placement_disk", "rebuilds", "review", "settings", "studio"))
 TITLE_ELEMENT = re.compile(rb"<h1(?=[\s>])[^>]*>.*?</h1>", re.DOTALL)
 STATUS_ELEMENT = re.compile(rb'\s*<p class="page-status"(?=[\s>])[^>]*>.*?</p>', re.DOTALL)
 PAGE_TOP = '<div class="page-top">'
@@ -156,7 +156,7 @@ def with_owner(content: bytes, page: str, owner: staff.StaffRow | NoShownOwner, 
         return content
     control = owner_control(page, owner, members, recipient=recipient, actions=actions).encode()
     area = HEADING_ACTIONS.encode() + control + b'</div>'
-    heading = TITLE_ELEMENT.search(content, main.end())
+    heading = TITLE_ELEMENT.search(content, 0 if page == "jack_panel" else main.end())
     top = PAGE_TOP.encode()
     if heading is None:
         row = area + b'<div class="page-heading"></div>'

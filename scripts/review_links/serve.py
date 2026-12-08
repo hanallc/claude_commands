@@ -144,11 +144,15 @@ def published_console_page(root: Path, path: str) -> str:
     return page if path == f"/{relative.as_posix()}" else ""
 
 
+POC_DOCUMENTS = {
+    placement_disk.PAGE_PATH: ("placement_disk", "Placement disk POC"),
+    placement_disk.JACK_PANEL_PATH: ("jack_panel", "Jack panel"),
+}
 CONSOLE_DOCUMENTS = {
     accounts_page.PAGE_PATH: "accounts", alerts_page.PAGE_PATH: "alerts", images.PAGE_PATH: "images", list_page.PAGE_PATH: "list",
     review_page.PAGE_PATH: "review", f"/console/{change_page.REBUILDS_NAME}": "rebuilds",
-    placement_disk.PAGE_PATH: "placement_disk", settings_page.PAGE_PATH: "settings", studio_page.PAGE_PATH: "list",
-    for_you_page.PAGE_PATH: "review",
+    settings_page.PAGE_PATH: "settings", studio_page.PAGE_PATH: "list", for_you_page.PAGE_PATH: "review",
+    **{path: page for path, (page, _) in POC_DOCUMENTS.items()},
 }
 
 # Keep the old action path for open tabs and held sends.
@@ -2083,14 +2087,15 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 return None
             self.html_response(200, owned_document(content, "alerts"))
             return None
-        if route.path == placement_disk.PAGE_PATH:
+        if poc := POC_DOCUMENTS.get(route.path):
+            page, title = poc
             try:
-                content = placement_disk.render()
+                content = placement_disk.render(page)
             except (OSError, ValueError) as error:
-                print(f"review-links placement disk: {error}", file=sys.stderr)
-                self.html_response(503, change_page.document("<p>The Placement disk POC page is not available.</p>"))
+                print(f"review-links {page.replace('_', ' ')}: {error}", file=sys.stderr)
+                self.html_response(503, change_page.document(f"<p>The {title} page is not available.</p>"))
                 return None
-            self.html_response(200, owned_document(content, "placement_disk"))
+            self.html_response(200, owned_document(content, page))
             return None
         try:
             location = old_console_link(root, self.path)

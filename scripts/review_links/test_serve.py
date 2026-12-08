@@ -1561,8 +1561,11 @@ addEventListener('DOMContentLoaded', async () => {
         owner = fixture_member("producer", name="console-owner")
         poc = self.root.parent / placement_disk.PAGE_NAME
         _ = poc.write_bytes(change_page.document("<h1>placement_disk</h1>"))
+        jack_panel = self.root.parent / "jack-panel-hide.html"
+        _ = jack_panel.write_bytes(change_page.document("<h1>Jack panel</h1>"))
         _ = write_config_fixture(conf.path("console"), "".join(
-            f"page.{page}.owner={owner.id}\n" for page in sorted(page_frame.OWNER_PAGES)) + f"placement_disk.file={poc}\n")
+            f"page.{page}.owner={owner.id}\n" for page in sorted(page_frame.OWNER_PAGES))
+            + f"placement_disk.file={poc}\njack_panel.file={jack_panel}\n")
         for name, leaf in (("aws_page", aws_page.PAGE_NAME), ("disks", disks_page.PAGE_NAME),
                            ("memory_feed", memory_files.PAGE_NAME)):
             folder = self.root / name
@@ -1580,6 +1583,7 @@ addEventListener('DOMContentLoaded', async () => {
             "builds": f"/memory_feed/{memory_files.PAGE_NAME}",
             "disks": f"/disks/{disks_page.PAGE_NAME}",
             "images": images.PAGE_PATH,
+            "jack_panel": placement_disk.JACK_PANEL_PATH,
             "list": list_page.PAGE_PATH,
             "placement_disk": placement_disk.PAGE_PATH,
             "rebuilds": f"/console/{change_page.REBUILDS_NAME}",
@@ -1684,6 +1688,26 @@ addEventListener('DOMContentLoaded', async () => {
                               + page_frame.HEADING_MEASURE.encode() + b'</aside>', response.body)
                 self.assertIn(b'data-page-owner="placement_disk"', response.body)
 
+    def test_jack_panel_page_reads_its_file_on_each_request(self) -> None:
+        owner = fixture_member("producer", name="console-owner")
+        poc = self.root.parent / "jack-panel-hide.html"
+        _ = write_config_fixture(conf.path("console"), f"page.jack_panel.owner={owner.id}\njack_panel.file={poc}\n")
+        missing = self.request(placement_disk.JACK_PANEL_PATH)
+        self.assertEqual(missing.status, 503, missing.body)
+        self.assertIn(b"The Jack panel page is not available.", missing.body)
+        for heading in (b"Jack panel", b"Jack panel revised"):
+            with self.subTest(heading=heading):
+                _ = poc.write_bytes(b'<!doctype html><html><head><title>POC</title></head><body>'
+                                    + b'<aside aria-labelledby="title"><h1 id="title">' + heading + b'</h1></aside>'
+                                    + b'<main id="stage"></main></body></html>')
+                response = self.request(placement_disk.JACK_PANEL_PATH)
+                self.assertEqual(response.status, 200, response.body)
+                self.assertNotIn("content-security-policy", response.headers)
+                panel, _, scene = response.body.partition(b'</aside>')
+                self.assertIn(b'data-page-owner="jack_panel"', panel)
+                self.assertIn(b'<h1 id="title">' + heading + b'</h1>', panel)
+                self.assertIn(b'<main id="stage"></main>', scene)
+
     def test_placement_disk_file_expands_the_home_folder(self) -> None:
         home = self.root.parent / "home"
         _ = write_config_fixture(conf.path("console"), "placement_disk.file=~/poc/page.html\n")
@@ -1781,9 +1805,11 @@ addEventListener('DOMContentLoaded', async () => {
                           ownership=staff.RecordedOwnership(2, "codex", "mac"))
         placement_source = self.root / "placement-fixture.html"
         _ = placement_source.write_bytes(change_page.document("<h1>Placement disk</h1>"))
+        jack_source = self.root / "jack-fixture.html"
+        _ = jack_source.write_bytes(change_page.document("<h1>Jack panel</h1>"))
         _ = write_config_fixture(conf.path("console"),
                                  "".join(f"page.{page}.owner={member.id}\n" for page in sorted(shared))
-                                 + f"placement_disk.file={placement_source}\n")
+                                 + f"placement_disk.file={placement_source}\njack_panel.file={jack_source}\n")
         published = self.root / "published"
         published.mkdir()
         static_routes = {
@@ -19668,11 +19694,14 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         from scripts.accounts.test_accounts import PaneWorkerMoveTests
         from scripts.accounts.test_moves import ProfileWorkerGroupTests, WorkerGroupAdmissionTests
         from scripts.agents import restart
+        from scripts.herdr.test_worker_panes import PaneWorld
         from scripts.lib.fixture_test_support import set_up_fixture
         from scripts.review_links.test_accounts_page import status_row
 
         fixture = set_up_fixture(self.addCleanup, PaneWorkerMoveTests())
-        _ = self.enterContext(fixture.world.process_starts())
+        world = fixture.world
+        assert isinstance(world, PaneWorld)
+        self.enterContext(world.process_starts())
         prefix = f"i1716-{uuid4().hex[:12]}-5"
         worker = fixture.worker(prefix + "-worker")
         fixture.dispatch(worker)
@@ -19766,13 +19795,16 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         from scripts.accounts.test_moves import ProfileWorkerGroupTests, WorkerGroupAdmissionTests
         from scripts.agents import restart, set_model
         from scripts.herdr import herdr
+        from scripts.herdr.test_worker_panes import PaneWorld
         from scripts.lib.fixture_test_support import set_up_fixture
         from scripts.message import codex_daemon
         from scripts.production import session_staff, unit_lookup
         from scripts.review_links.test_accounts_page import status_row
 
         fixture = set_up_fixture(self.addCleanup, PaneWorkerMoveTests())
-        _ = self.enterContext(fixture.world.process_starts())
+        world = fixture.world
+        assert isinstance(world, PaneWorld)
+        self.enterContext(world.process_starts())
         prefix = f"i1716-{uuid4().hex[:12]}-5"
         worker = fixture.worker(prefix + "-worker")
         fixture.dispatch(worker)
