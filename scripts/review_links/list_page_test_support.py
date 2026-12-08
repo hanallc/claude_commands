@@ -2698,18 +2698,18 @@ window.fixtureRefreshList=async()=>{
                                include_detail=include_detail, accepted_hold=accepted_hold, top_priority=top_priority)
 
         def send(recipient: staff.StaffId, _sender: str, message: str, *,
-                 key: str, **_options: bool) -> Literal["pending", "skipped"] | None:
+                 key: str, **_options: bool) -> change_page.DeliveryOutcome:
             if tell_after_failure and message.endswith(tell_words):
                 self.assertEqual(recipient, DWIGHT.id)
                 tells.append(message)
-                return None
+                return change_page.DeliveryConfirmed()
             self.assertTrue(message.endswith(words))
             if recipient == OWNER.id and len(posted) == 1:
-                return "pending"
+                return change_page.DeliveryUnconfirmed()
             if (recipient, key) in accepted:
-                return "skipped"
+                return change_page.DeliveryConfirmed(already_accepted=True)
             accepted.add((recipient, key))
-            return None
+            return change_page.DeliveryConfirmed()
 
         script = r"""
 (async()=>{

@@ -61,6 +61,25 @@ class AgentsLogTests(unittest.TestCase):
                 code = exit_status.code if isinstance(exit_status.code, int) else 1
         return subprocess.CompletedProcess([str(SCRIPT), *arguments], code, output.getvalue(), errors.getvalue())
 
+    def test_document_and_producer_roles_keep_the_ordinary_review_lens_states(self) -> None:
+        self.state.mkdir()
+        roles = {"ordinary": ("review", "contract"), "missing": ("review", ""),
+                 "historical": ("review", "simplify"), "designer": ("designer", ""),
+                 "reviewer": ("reviewer", ""), "producer": ("producer", "")}
+        _ = self.log_path.write_text("".join(json.dumps({"id": identity, "role": role, "at": AT.isoformat(),
+                                                        **({"lens": lens} if lens else {})}) + "\n"
+                                            for identity, (role, lens) in roles.items()))
+        log = agents_log.assignments(self.log_path)
+        self.assertEqual(log.problems, ())
+        self.assertEqual(log.assignments["ordinary"][0].review_lens, agents_log.KnownReviewLens("contract"))
+        self.assertEqual(log.assignments["missing"][0].review_lens, agents_log.ReviewLensUnrecorded())
+        self.assertEqual(log.assignments["historical"][0].review_lens, agents_log.HistoricalSimplifyLens())
+        self.assertNotEqual(log.assignments["missing"][0], log.assignments["historical"][0])
+        for identity in ("designer", "reviewer", "producer"):
+            entry = log.assignments[identity][0]
+            self.assertEqual(entry.role, identity)
+            self.assertEqual(entry.review_lens, agents_log.LensNotApplicable())
+
     def cli_line(self, *arguments: str) -> subprocess.CompletedProcess[str]:
         # One test keeps the real start, so the script entry and the lib/py start stay tested.
         return subprocess.run(
@@ -179,22 +198,21 @@ class AgentsLogTests(unittest.TestCase):
         ))
 
     def test_cli_append_accepts_every_role_and_lens(self) -> None:
-        for role in ("showrunner", "director", "impl", "test", "fix", "review", "worker",
-                     "interactive", "subagent"):
+        roles = ("showrunner", "director", "impl", "test", "fix", "review", "worker",
+                 "interactive", "subagent", "producer", "designer", "reviewer")
+        lenses = ("adversary", "contract", "craft", "ux", "rerun")
+        for role in roles:
             with self.subTest(role=role):
                 result = self.cli("append", "--id", role, "--role", role)
                 self.assertEqual((result.returncode, result.stderr), (0, ""))
-        for lens in ("adversary", "contract", "craft", "ux"):
+        for lens in lenses:
             with self.subTest(lens=lens):
                 result = self.cli("append", "--id", lens, "--role", "review", "--lens", lens)
                 self.assertEqual((result.returncode, result.stderr), (0, ""))
         records = self.records()
-        self.assertEqual(len(records), 13)
-        self.assertEqual({record["role"] for record in records[:9]},
-                         {"showrunner", "director", "impl", "test", "fix", "review", "worker",
-                          "interactive", "subagent"})
-        self.assertEqual({record["lens"] for record in records[9:]},
-                         {"adversary", "contract", "craft", "ux"})
+        self.assertEqual(len(records), len(roles) + len(lenses))
+        self.assertEqual({record["role"] for record in records[:len(roles)]}, set(roles))
+        self.assertEqual({record["lens"] for record in records[len(roles):]}, set(lenses))
         for record in records:
             recorded_at = datetime.fromisoformat(cast("str", record["at"]))
             self.assertEqual(recorded_at.microsecond, 0)
@@ -488,7 +506,7 @@ class AgentsLogTests(unittest.TestCase):
         for query, expected in (
             (AT, implement),
             (AT + timedelta(minutes=30), implement),
-            (retired_at, agents_log.Assignment(retired_at, "review", None)),
+            (retired_at, agents_log.Assignment(retired_at, "review", agents_log.HistoricalSimplifyLens())),
             (review.at, review),
             (AT + timedelta(days=1), review),
         ):

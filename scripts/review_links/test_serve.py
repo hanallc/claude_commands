@@ -35,7 +35,7 @@ from scripts.production.staff_test_support import legacy_producer_fixture
 import zlib
 from collections.abc import Callable, Generator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, contextmanager, nullcontext, redirect_stderr, redirect_stdout, suppress
+from contextlib import ExitStack, closing, contextmanager, nullcontext, redirect_stderr, redirect_stdout, suppress
 from dataclasses import asdict, dataclass, field, replace
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
@@ -60,6 +60,7 @@ from scripts.alerts import switch
 from scripts.agents import remote
 from scripts.agents.remote import local_machine
 from scripts.build_queue import admission_wire, kill_action, memory_feed, memory_files
+from scripts.disks import disks_page
 from scripts.for_you.action import ActionListItem, ActionStore, NoActionListItem, review_place
 from scripts.message import send_result, session_send
 from scripts.review_links.test_for_you import comparison_cache_details
@@ -1722,6 +1723,115 @@ addEventListener('DOMContentLoaded', async () => {
         return self.held_http("POST", settings_page.PAGE_PATH, body,
                               headers={"Content-Type": "application/x-www-form-urlencoded"})
 
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the owner action tests.")
+    def test_configured_and_server_only_owner_controls_read_the_current_test_owner(self) -> None:
+        settings_file = Path(serve.__file__).parents[2] / "config" / "console.conf"
+        configured = {key.split(".")[1] for key in conf.read(settings_file).values()
+                      if key.startswith("page.") and key.endswith(".owner")}
+        shared = configured | set(serve.CONSOLE_DOCUMENTS.values())
+        self.assertEqual(shared, set(page_frame.OWNER_PAGES))
+        prefix = f"i1716-{uuid4().hex[:8]}-4"
+        member = fixture_member("producer", name=f"{prefix}-before")
+        first = replace(member, ownership=staff.RecordedOwnership(1, "claude", "natedev"))
+        current = replace(first, name=f"{prefix}-current", current_session=staff.StaffId(str(uuid4())),
+                          ownership=staff.RecordedOwnership(2, "codex", "mac"))
+        placement_source = self.root / "placement-fixture.html"
+        _ = placement_source.write_bytes(change_page.document("<h1>Placement disk</h1>"))
+        _ = write_config_fixture(conf.path("console"),
+                                 "".join(f"page.{page}.owner={member.id}\n" for page in sorted(shared))
+                                 + f"placement_disk.file={placement_source}\n")
+        published = self.root / "published"
+        published.mkdir()
+        static_routes = {
+            aws_page.PAGE_NAME: "aws", machines_page.PAGE_NAME: "aws_machines",
+            disks_page.PAGE_NAME: "disks", memory_files.PAGE_NAME: "builds",
+        }
+        for filename in static_routes:
+            _ = (published / filename).write_bytes(change_page.document("<h1>Fixture</h1>"))
+        folder = self.root / "console"
+        folder.mkdir(exist_ok=True)
+        _ = (folder / change_browser.MANIFEST).write_text('{"token":"fixture","initial":""}')
+
+        routes = {**serve.CONSOLE_DOCUMENTS, **{f"/published/{leaf}": page for leaf, page in static_routes.items()}}
+        routes[list_page.PAGE_PATH] = "studio"
+        routes[studio_page.PAGE_PATH] = "studio"
+        redirects = {
+            list_page.PAGE_PATH: studio_page.PAGE_PATH,
+            "/console/changes.html": review_page.PAGE_PATH,
+            "/console/questions.html": review_page.PAGE_PATH,
+            investigations_page.PAGE_PATH: review_page.PAGE_PATH,
+        }
+        self.assertEqual(set(routes.values()) | {"list"}, shared)
+        browser = shared_chrome(self)
+        first_members = staff.StaffSnapshot((first,))
+        current_members = staff.StaffSnapshot((current,))
+        with (patch.object(staff, "local_snapshot", return_value=first_members),
+              patch.object(staff, "snapshot", return_value=first_members),
+              patch.object(staff, "authority_snapshot", return_value=current_members),
+              patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.object(aws_page, "output_folder", return_value=published),
+              patch.object(machines_page, "output_folder", return_value=published),
+              patch.object(disks_page, "output_folder", return_value=published),
+              patch.object(memory_files, "configured_output_folder", return_value=published),
+              patch.object(self.server.accounts_cache, "get", return_value=change_page.document("<h1>Accounts</h1>"))):
+            for path, target in redirects.items():
+                with self.subTest(redirect=path):
+                    response = self.request(path)
+                    self.assertEqual(response.status, 303, response.body)
+                    self.assertEqual(urlsplit(response.headers["location"]).path, target)
+                    self.assertNotIn(b"data-owner-new", response.body)
+            for path in (review_page.PAGE_PATH + "?index=1", "/console/for-you.json"):
+                with self.subTest(data_route=path):
+                    response = self.request(path)
+                    self.assertEqual(response.status, 200, response.body)
+                    self.assertNotIn(b"data-owner-new", response.body)
+            for mobile, width, height in ((False, 1440, 900), (True, 390, 844)):
+                _ = browser.command("Emulation.setDeviceMetricsOverride",
+                                    {"width": width, "height": height, "deviceScaleFactor": 1, "mobile": mobile}, browser.session)
+                for path, page in sorted(routes.items()):
+                    with self.subTest(path=path, mobile=mobile):
+                        browser.navigate(f"http://127.0.0.1:{self.port}{path}")
+                        result = browser.command("Runtime.evaluate", {"awaitPromise": True, "expression": """
+(async (page, owner, name) => {
+ const control = document.querySelector(`[data-page-owner="${page}"]`);
+ const button = control?.querySelector('[data-owner-new]');
+ if (!button || !control.textContent.includes(name)) throw Error('The current owner control is missing.');
+ const fetchOriginal = window.fetch;
+ let options;
+ const response = new Promise(resolve => { options = resolve; });
+ window.fetch = async (...args) => {
+  const reply = await fetchOriginal(...args);
+  const url = new URL(args[0], location.href);
+  if (url.searchParams.get('page') === page) {
+   void reply.clone().json().then(options);
+  }
+  return reply;
+ };
+ button.click();
+ if (!document.querySelector('#review-new-item')?.open) throw Error('The owner action did not open.');
+ const data = await Promise.race([response, new Promise(resolve => setTimeout(resolve, 5000))]);
+ const selected = page === 'studio' ? data?.page_owner : data?.page_assignee;
+ if (selected !== owner || !data.assignees?.some(row => row.id === owner && row.name === name)) {
+  throw Error('The owner action did not select the current role.');
+ }
+ document.querySelector('#review-new-item [data-cancel]').click();
+})""" + f"({json.dumps(page)}, {json.dumps(current.id)}, {json.dumps(current.name)})"}, browser.session)
+                        self.assertNotIn("exceptionDetails", result, result)
+
+    def test_a_live_named_page_owner_does_not_read_the_test_default_from_authority(self) -> None:
+        member = fixture_member("producer", name="fixture-live-owner")
+        default = fixture_member("showrunner", name=f"i1716-{uuid4().hex[:8]}-4-default")
+        _ = write_config_fixture(conf.path("console"),
+                                 f"page.settings.owner={member.id}\nowner.default={default.id}\n")
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot((member, default))),
+              patch.object(staff, "authority_snapshot", side_effect=OSError("Staff is unavailable.")) as authority):
+            response = self.request(settings_page.PAGE_PATH)
+        self.assertEqual(response.status, 200, response.body)
+        self.assertIn(b'data-page-owner="settings"', response.body)
+        self.assertIn(b'New item for fixture-live-owner', response.body)
+        authority.assert_not_called()
+
     def test_settings_has_the_shared_owner_control(self) -> None:
         morty = fixture_member("producer", name="morty")
         _ = write_config_fixture(conf.path("console"), f"page.settings.owner={morty.id}\n")
@@ -2985,6 +3095,47 @@ addEventListener('DOMContentLoaded', async () => {
                 self.assertEqual(first["list_number"], item.number)
                 assert isinstance(item.report, the_list.ListReport)
                 self.assertEqual(first["key"], item.report.evidence_key)
+
+    def test_mac_caller_proof_files_one_item_with_the_original_author(self) -> None:
+        case = self.review_fixture()
+        cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
+        self.addCleanup(cache.close)
+        prefix = f"i1716-{uuid4().hex[:8]}-4"
+        _ = write_config_fixture(conf.path("machines"))
+        producer = fixture_member("producer", name=f"{prefix}-producer")
+        showrunner = fixture_member("showrunner", name=f"{prefix}-showrunner")
+        unit = fixture_member("unit", name=f"{prefix}-charts", parent=showrunner.id)
+        caller = fixture_member("producer", name=f"{prefix}-caller")
+        caller = staff.publish_owner(caller, caller.current_session, "codex", "mac", started_at=datetime.now(timezone.utc))
+        owner = staff.resolve_native_owner(staff.snapshot(), caller.current_session)
+        assert isinstance(owner, staff.StaffOwner)
+        keeper = self.configure_list_keeper()
+        _ = conf.path("producer_map").write_text(f"{unit.id} = {producer.id}\n", encoding="utf-8")
+        options = new_item.Options(self.server.new_item_token, ())
+        draft = "r6-" + uuid4().hex
+        body = new_item.request_body(options, new_item.ItemType.BUG, producer.id, "The chart has a gap.",
+                                     unit.id, draft, new_item_dialog.PageRecipient.PRODUCER,
+                                     caller=new_item.FilingCaller.from_owner(owner))
+
+        with (patch.object(self.server, "review_cache", cache), patch.object(self.server, "delivery_status", case.status),
+              capture_sender("send_to_staff"), self.lose_list_send_response() as replies):
+            with self.assertRaises(RemoteDisconnected):
+                _ = self.new_item_http(body, finished=True)
+            _ = staff.publish_owner(caller, staff.StaffId(str(uuid4())), "claude", "mac", started_at=datetime.now(timezone.utc))
+            response = self.new_item_http(body, finished=True)
+            self.assertEqual(response.status, 200, response.body)
+            self.assertEqual(json.loads(response.body)["list_number"], replies[0]["list_number"])
+            fresh_draft = body.replace(draft.encode(), ("r6-" + uuid4().hex).encode())
+            stale = self.new_item_http(fresh_draft, finished=True)
+            self.assertEqual(stale.status, 409, stale.body)
+            self.assertIn(b"no longer the current owner", stale.body)
+            self.assertNotIn(b"generation", stale.body)
+        item, = the_list.records(keeper.id)
+        self.assertEqual((item.owner, item.producer, item.unit), (unit.id, producer.id, unit.name))
+        self.assertIs(item.requested_by, the_list.RequestedBy.NATE)
+        self.assertIn(caller.name, "\n".join(event.source for event in item.log))
+        author = cast(dict[str, object], json.loads((self.submission_draft_folder(draft) / "list-filing.json").read_text()))
+        self.assertEqual(author["author"], caller.id)
 
     def test_enhancement_command_files_and_prefixes_the_list_title_at_the_word_limit(self) -> None:
         first_line = "Show the next check in the row."
@@ -7120,7 +7271,7 @@ addEventListener('DOMContentLoaded', async () => {
 
         with capture_sender("send_message") as send:
             with (patch.object(unrouted_alert, "message_outcome", side_effect=fail_producer),
-                  patch.object(change_page, "send_to_staff", return_value="pending")):
+                  patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryUnconfirmed())):
                 response = self.new_item_http(body, finished=True)
             self.assertEqual(response.status, 200, response.body)
             self.assertEqual(copy_saved_before_send, [True])
@@ -7155,7 +7306,7 @@ addEventListener('DOMContentLoaded', async () => {
             return (pending, "The producer is offline.") if recipient == producer.id else (sent, "")
 
         with (patch.object(unrouted_alert, "message_outcome", side_effect=fail_producer),
-              patch.object(change_page, "send_to_staff", return_value="pending") as send):
+              patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryUnconfirmed()) as send):
             response = self.new_item_http(body, finished=True)
             self.assertEqual(response.status, 200, response.body)
             send.assert_called_once()
@@ -10651,9 +10802,10 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertEqual(cache.get().records[key].state, review_items.ReviewState.OPEN)
         self.assertEqual(investigation.records(morty.id), [])
 
-    def answered_review_submission(self, case: test_review_page.ReviewPageTests, cache: review_page.ReviewSnapshotCache
+    def answered_review_submission(self, case: test_review_page.ReviewPageTests, cache: review_page.ReviewSnapshotCache,
+                                   *, recipient: staff.StaffRow | None = None
                                    ) -> tuple[str, staff.StaffRow, review_page.ReviewSnapshot]:
-        owner = fixture_member('producer', name='item-producer')
+        owner = recipient or fixture_member('producer', name='item-producer')
         kind = new_item_dialog.SubmissionKind.QUESTION
         request = case.submission_request(kind, owner.id)
         with capture_sender('send_to_staff'):
@@ -10694,6 +10846,138 @@ addEventListener('DOMContentLoaded', async () => {
         _, report = self.review_save_report(form, attempt, 'The reply was lost.')
         self.assertEqual(report['bug'], self.review_bug_link(bug))
         self.assertEqual(investigation.records(morty.id), [bug])
+
+    @contextmanager
+    def lose_first_staff_delivery_reply(self, identity: staff.StaffId) -> Generator[list[str]]:
+        """Keep transport acceptance in the private staff record and lose its first reply."""
+        _ = write_config_fixture(conf.path("staff"))
+        _ = write_config_fixture(conf.path("machines"))
+        calls: list[str] = []
+        accepted: list[str] = []
+
+        def wire(recipient: str, _sender: str, _message: str, *options: str) -> tuple[change_page.ConsoleWordsOutcome, str]:
+            self.assertEqual(recipient, f"staff:{identity}")
+            delivery = options[options.index("--delivery-id") + 1]
+            self.assertEqual(delivery, options[options.index("--key") + 1])
+            calls.append(delivery)
+            if staff.delivery_recorded(identity, delivery):
+                return send_result.ConfirmedSendOutcome(send_result.OutcomeHeader(
+                    "skipped", "the earlier copy has durable acceptance", "")), ""
+            owner = staff.resolve_owner(staff.authority_snapshot(), identity)
+            assert isinstance(owner, staff.StaffOwner)
+            reservation = staff.reserve_delivery(owner, delivery)
+            assert isinstance(reservation, staff.DeliveryReservation)
+            self.assertTrue(staff.start_delivery(reservation))
+            self.assertTrue(staff.mark_delivery_proof(reservation, "accepted"))
+            self.assertTrue(staff.confirm_delivery(reservation))
+            accepted.append(delivery)
+            return send_result.UnconfirmedSendOutcome(), "Fixture lost the reply."
+
+        with patch.object(unrouted_alert, "message_outcome", side_effect=wire), capture_sender("send_message"):
+            yield calls
+        self.assertEqual(accepted, calls[:1])
+
+    def test_saved_review_retry_preserves_the_accepted_delivery_after_transfer(self) -> None:
+        _, case, cache = self.review_save_bug_fixture()
+        member = fixture_member("producer", name=f"i1716-{uuid4().hex[:8]}-4-review-owner")
+        member = staff.publish_owner(member, member.current_session, "claude", "natedev", started_at=datetime.now(timezone.utc))
+        key, _, snapshot = self.answered_review_submission(case, cache, recipient=member)
+        form = case.card_body(snapshot, key, "read", "Keep these words with the decision.")
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\ndelivery_tries=1\ndelivery_pause_seconds=0\n")
+        attempt = secrets.token_hex(16)
+        headers = {send_hold.HOLD_HEADER: "1", review_page.SAVE_ATTEMPT_HEADER: attempt}
+        fields = review_page.review_fields(form)
+        retry = urlencode({"row": key, "token": fields["token"][0], "failure_attempt": attempt})
+        with self.lose_first_staff_delivery_reply(member.id) as calls:
+            status, reply = self.post(review_page.PAGE_PATH, form, headers=headers)
+            self.assertEqual(status, 200, reply)
+            self.assertTrue(json.loads(reply)["retry_delivery"])
+            self.assertNotIn(b"generation", reply)
+            _ = staff.publish_owner(member, staff.StaffId(str(uuid4())), "codex", "natedev", started_at=datetime.now(timezone.utc))
+            status, reply = self.post(review_page.DELIVERY_RETRY_PATH, retry, origin=f"http://127.0.0.1:{self.port}")
+            self.assertEqual(status, 200, reply)
+            self.assertTrue(json.loads(reply)["words_saved"])
+            self.assertNotIn("send_failure", cast(dict[str, object], json.loads(reply)))
+        self.assertEqual(calls, calls[:1] * 2)
+
+    def test_reopened_review_card_uses_the_current_test_owner(self) -> None:
+        _, case, cache = self.review_save_bug_fixture()
+        _ = write_config_fixture(conf.path("machines"))
+        prefix = f"i1716-{uuid4().hex[:8]}-4"
+        member = fixture_member("producer", name=f"{prefix}-before")
+        member = staff.publish_owner(member, member.current_session, "claude", "natedev", started_at=datetime.now(timezone.utc))
+        key, _, snapshot = self.answered_review_submission(case, cache, recipient=member)
+        moved = staff.publish_owner(member, staff.StaffId(str(uuid4())), "codex", "natedev", started_at=datetime.now(timezone.utc))
+        current = staff.rename(moved.id, f"{prefix}-current")
+        with patch.object(cache, "get", return_value=snapshot):
+            reply = self.request(review_page.PAGE_PATH + "?" + urlencode({"body": key, "view": "card"}))
+        self.assertEqual(reply.status, 200, reply.body)
+        self.assertIn(current.name.encode(), reply.body)
+        self.assertNotIn(current.current_session.encode(), reply.body)
+
+    def test_reopened_change_card_reads_the_changed_assignee_with_the_same_staff_rows(self) -> None:
+        case = self.review_fixture(changes=1)
+        prefix = f"i1716-{uuid4().hex[:8]}-4"
+        unit = case.fixture.unit
+        before = fixture_member("showrunner", name=f"{prefix}-before",
+                                doc=staff.LiveDoc(local_machine(), case.fixture.production_copy("before")))
+        after = fixture_member("showrunner", name=f"{prefix}-after",
+                               doc=staff.LiveDoc(local_machine(), case.fixture.production_copy("after")))
+        first_unit = fixture_member("unit", name=f"{prefix}-one", parent=before.id)
+        next_unit = fixture_member("unit", name=f"{prefix}-two", parent=after.id)
+        listing = case.fixture.review_list
+        source = listing.read_text().replace(unit.id, first_unit.id)
+        _ = listing.write_text(source)
+        cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
+        self.addCleanup(cache.close)
+        previous = cache.get()
+        key = "page-owner/C1"
+        self.assertEqual(previous.records[key].owner, before.id)
+        _ = listing.write_text(source.replace(first_unit.id, next_unit.id))
+        with (patch.object(self.server, "review_cache", cache), patch.object(self.server, "root", case.root),
+              patch.object(cache, "get", return_value=previous)):
+            response = self.request(review_page.PAGE_PATH + "?" + urlencode({"body": key, "view": "card"}))
+        self.assertEqual(response.status, 200, response.body)
+        self.assertIn(after.name.encode(), response.body)
+        self.assertNotIn(before.name.encode(), response.body)
+
+    def test_explicit_resend_reply_reaches_the_test_owner_after_a_family_switch(self) -> None:
+        case = self.review_fixture()
+        _ = write_config_fixture(conf.path("staff"))
+        _ = write_config_fixture(conf.path("machines"))
+        member = fixture_member("producer", name=f"i1716-{uuid4().hex[:8]}-4-reply-owner")
+        member = staff.publish_owner(member, member.current_session, "claude", "natedev", started_at=datetime.now(timezone.utc))
+        request = case.submission_request(new_item_dialog.SubmissionKind.QUESTION, member.id)
+        saved = review_submissions.submit(request)
+        accepted: list[tuple[str, str]] = []
+
+        def send(recipient: str, _sender: str, _message: str, *options: str
+                 ) -> tuple[change_page.ConsoleWordsOutcome, str]:
+            self.assertEqual(recipient, f"staff:{member.id}")
+            key = options[options.index("--delivery-id") + 1]
+            self.assertEqual(options[options.index("--key") + 1], key)
+            if staff.delivery_recorded(member.id, key):
+                return send_result.ConfirmedSendOutcome(send_result.OutcomeHeader(
+                    "skipped", "the earlier copy has durable acceptance", "")), ""
+            owner = staff.resolve_owner(staff.authority_snapshot(), member.id)
+            assert isinstance(owner, staff.StaffOwner)
+            reservation = staff.reserve_delivery(owner, key)
+            assert isinstance(reservation, staff.DeliveryReservation)
+            self.assertTrue(staff.start_delivery(reservation))
+            self.assertTrue(staff.mark_delivery_proof(reservation, "accepted"))
+            self.assertTrue(staff.confirm_delivery(reservation))
+            accepted.append((owner.native_address, key))
+            return send_result.ConfirmedSendOutcome(send_result.OutcomeHeader("sent", "", "")), ""
+
+        with patch.object(unrouted_alert, "message_outcome", side_effect=send), capture_sender("send_message"):
+            self.assertEqual(change_page.resend_submission_reply(saved.key), saved.id)
+            moved = staff.publish_owner(member, staff.StaffId(str(uuid4())), "codex", "natedev",
+                                        started_at=datetime.now(timezone.utc))
+            self.assertEqual(change_page.resend_submission_reply(saved.key), saved.id)
+        before, after = accepted
+        self.assertEqual(before[0], f"session:{member.current_session}")
+        self.assertEqual(after[0], f"codex:{moved.current_session}")
+        self.assertNotEqual(before[1], after[1])
 
     def test_lost_held_response_reply_reports_the_delivery_failure_after_expiry(self) -> None:
         morty, case, cache = self.review_save_bug_fixture()
@@ -11373,7 +11657,7 @@ addEventListener('DOMContentLoaded', async () => {
         body = case.body(key, "later", "Wait for the desktop check.") + "&" + urlencode({
             "revision": shown[1].decode(), "later": until.isoformat()})
         tries = conf.read("review_links").whole("delivery_tries")
-        with (patch.object(change_page, "send_to_staff", side_effect=[*(["pending"] * tries), "skipped"]) as send,
+        with (patch.object(change_page, "send_to_staff", side_effect=[*([change_page.DeliveryUnconfirmed()] * tries), change_page.DeliveryConfirmed(True)]) as send,
               patch.object(change_page, "studio_alert_targets", return_value=()) as route):
             status, reply = self.post(review_page.PAGE_PATH, body, headers={review_page.DELIVERY_RESULT_HEADER: "1"})
             self.assertEqual(status, 200, reply)
@@ -11426,7 +11710,7 @@ addEventListener('DOMContentLoaded', async () => {
 
         headers = {review_page.DELIVERY_RESULT_HEADER: "1"}
         with (patch.object(the_list, "_save", side_effect=save_item),
-              patch.object(change_page, "send_to_staff", side_effect=[None, "skipped"]) as send):
+              patch.object(change_page, "send_to_staff", side_effect=[None, change_page.DeliveryConfirmed(True)]) as send):
             status, reply = self.post(review_page.PAGE_PATH, body, headers=headers)
             self.assertEqual(status, 200, reply)
             self.assertNotIn(b"send_failure", reply)
@@ -11454,7 +11738,7 @@ addEventListener('DOMContentLoaded', async () => {
         _ = write_config_fixture(conf.path("review_links"), "delivery_tries=1\ndelivery_pause_seconds=0\n")
         failure = RuntimeError("The owner is offline.")
         team = fixture_member("showrunner", name="alert-team")
-        with (patch.object(change_page, "send_to_staff", side_effect=[failure, None, failure, "skipped"]) as send,
+        with (patch.object(change_page, "send_to_staff", side_effect=[failure, None, failure, change_page.DeliveryConfirmed(True)]) as send,
               patch.object(change_page, "studio_alert_targets", return_value=(team.id,)) as route):
             status, reply = self.post(review_page.PAGE_PATH, body, headers=headers)
             self.assertEqual(status, 200, reply)
@@ -11503,7 +11787,7 @@ addEventListener('DOMContentLoaded', async () => {
         assert isinstance(delivery, change_page.MessageDelivery)
         _ = write_config_fixture(conf.path("review_links"), "delivery_tries=1\ndelivery_pause_seconds=0\n")
         with (patch.object(change_page, "studio_alert_targets", return_value=()),
-              patch.object(change_page, "send_to_staff", side_effect=["pending", "skipped"]) as send):
+              patch.object(change_page, "send_to_staff", side_effect=[change_page.DeliveryUnconfirmed(), change_page.DeliveryConfirmed(True)]) as send):
             self.assertIsInstance(change_page.deliver_with_outcome(delivery, case.status),
                                   change_page.DeliveryUnconfirmed)
             intent, = case.status.slots(delivery.page, delivery.row).intents()
@@ -11524,7 +11808,7 @@ addEventListener('DOMContentLoaded', async () => {
         words = "Use the wide layout."
         body = case.body(key, "answer", words) + "&" + urlencode({"revision": shown[1].decode()})
         _ = write_config_fixture(conf.path("review_links"), "delivery_tries=1\ndelivery_pause_seconds=0\n")
-        with patch.object(change_page, "send_to_staff", side_effect=["pending", None]) as send:
+        with patch.object(change_page, "send_to_staff", side_effect=[change_page.DeliveryUnconfirmed(), None]) as send:
             with patch.object(case.status, "record_studio_failure_locked", side_effect=OSError("The team record failed.")):
                 status, reply = self.post(review_page.PAGE_PATH, body, headers={review_page.DELIVERY_RESULT_HEADER: "1"})
             self.assertEqual(status, 200, reply)
@@ -11543,7 +11827,7 @@ addEventListener('DOMContentLoaded', async () => {
         case, key, row = self.filed_studio_team_question()
         _ = write_config_fixture(conf.path("review_links"), "delivery_tries=1\ndelivery_pause_seconds=0\n")
         words = ("Does the wide layout fit on a laptop?", "Use the wide layout.")
-        with (patch.object(change_page, "send_to_staff", return_value="pending") as pending,
+        with (patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryUnconfirmed()) as pending,
               patch.object(change_page, "studio_alert_targets", return_value=())):
             for action, text in zip(("question", "answer"), words, strict=True):
                 data = self.server.review_cache.get().body(
@@ -11584,7 +11868,7 @@ addEventListener('DOMContentLoaded', async () => {
         case, key, row = self.filed_studio_team_question()
         _ = write_config_fixture(conf.path("review_links"), "delivery_tries=1\ndelivery_pause_seconds=0\n")
         delivery = self.save_studio_question_for_recovery(case, key, row, "question", "Does the wide layout fit?")
-        with (patch.object(change_page, "send_to_staff", return_value="pending"),
+        with (patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryUnconfirmed()),
               patch.object(change_page, "studio_alert_targets", return_value=())):
             self.assertIsInstance(change_page.deliver_with_outcome(delivery, case.status), change_page.DeliveryUnconfirmed)
         fields = case.status.closeout_fields(delivery.page, delivery.row)
@@ -11721,7 +12005,7 @@ addEventListener('DOMContentLoaded', async () => {
         first_id = first.page.saved.get("question_id", "")
         self.assertTrue(first_id)
         alert_error = OSError("The alert write failed.") if mode == "new-alert" else None
-        with (patch.object(change_page, "send_to_staff", return_value="pending") as pending,
+        with (patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryUnconfirmed()) as pending,
               patch.object(case.status, "record_studio_failure_locked", wraps=case.status.record_studio_failure_locked,
                            side_effect=alert_error),
               patch.object(change_page, "studio_alert_targets", return_value=())):
@@ -12764,6 +13048,54 @@ addEventListener('DOMContentLoaded', async () => {
                     self.assertEqual(status, 400, body)
                     self.assertIn(page_frame.action_failure('change-save-failure', f'Not saved: {reason}').encode(), body)
         self.assertEqual((listing.read_bytes(), claim.read_bytes(), case.fixture.messages), before)
+
+    def test_selected_change_replays_the_test_owner_delivery_result_after_a_lost_redirect(self) -> None:
+        for reason in ("Delivery is pending.", "owner transfer is fenced", "owner is stopped", "incomplete owner proof"):
+            with self.subTest(reason=reason):
+                case = self.review_fixture(changes=1)
+                member = fixture_member("showrunner", name=f"i1716-{uuid4().hex[:8]}-4-owner",
+                                        doc=staff.LiveDoc(local_machine(), case.fixture.production_copy("delivery")))
+                _ = staff.move(case.fixture.unit.id, staff.ReportsTo(member.id))
+                folder = self.root / uuid4().hex[:6]
+                folder.mkdir()
+                manifest: change_page.PageManifest = {
+                    "review_list": str(case.fixture.review_list), "production": str(case.fixture.production),
+                    "rows": ["C1"], "token": "fixture",
+                }
+                _ = (folder / change_page.MANIFEST).write_text(json.dumps(manifest))
+                path = f"/{folder.name}/changes.html"
+                selected: list[staff.StaffId] = []
+
+                def send(recipient: staff.StaffId, *_args: str, **_options: str) -> change_page.DeliveryOutcome:
+                    selected.append(recipient)
+                    if reason == "Delivery is pending.":
+                        return change_page.DeliveryUnconfirmed(needs_staff_receipt=True)
+                    raise change_page.FinalSendFailure(reason)
+
+                def post_verdict() -> str:
+                    with closing(HTTPConnection("127.0.0.1", self.port, timeout=TEST_HANG_GUARD_SECS)) as connection:
+                        body = urlencode({"row": "C1", "token": "fixture", "outcome": "works", "feedback": ""})
+                        connection.request("POST", path, body, {"Content-Type": "application/x-www-form-urlencoded"})
+                        response = connection.getresponse()
+                        self.assertEqual(response.status, 303, response.read())
+                        location = response.getheader("Location")
+                    assert location is not None
+                    return location
+
+                with (patch.object(self.server, "delivery_status", case.status),
+                      patch.object(change_page, "send_to_staff", side_effect=send),
+                      patch.object(change_page.DeliveryStatus, "send_pending_alerts")):
+                    first_location = post_verdict()
+                    first_recipients = selected.copy()
+                    with patch.object(self.server, "delivery_status", change_page.DeliveryStatus(case.status.root)):
+                        location = post_verdict()
+                        self.assertEqual(location, first_location)
+                        rendered = self.request(location)
+                self.assertIn(member.id, selected)
+                self.assertEqual(selected, first_recipients)
+                self.assertEqual(rendered.status, 200, rendered.body)
+                self.assertIn(reason.encode(), rendered.body)
+                self.assertNotIn(b"generation", rendered.body)
 
     def test_review_refuses_a_verdict_while_a_change_is_validating(self) -> None:
         case = self.review_fixture(changes=1)
@@ -16782,7 +17114,7 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
                                      [(keeper.id, notice), (owner.id, notice)])
                     send.reset_mock()
 
-    def go_fixture(self, *, waiting: bool = False, producer: staff.StaffRow | None = None,
+    def go_fixture(self, *, waiting: bool = False, producer: staff.StaffRow | None = None, target: staff.StaffRow | None = None,
                    page_path: str = list_page.PAGE_PATH
                    ) -> tuple[staff.StaffRow, staff.StaffRow, the_list.ListItem, the_list.Ask, str]:
         """Open one Go ask for a unit row; return the signed Go form body.
@@ -16794,8 +17126,8 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         _ = self.enterContext(patch.object(review_link, "tailscale_ip",
                                           side_effect={4: "192.0.2.1", 6: "2001:db8::1"}.__getitem__))
         morty, item = self.list_keeper_item("Merge the needsme unit")
-        unit = staff.StaffRow(staff.StaffId("fixture-unit"), "unit", "devtools", staff.StaffRoot(),
-                              current_session=staff.StaffId("fixture-unit-session"))
+        unit = target or staff.StaffRow(staff.StaffId("fixture-unit"), "unit", "devtools", staff.StaffRoot(),
+                                        current_session=staff.StaffId("fixture-unit-session"))
         rows = (morty, unit) if producer is None else (morty, unit, producer)
         _ = self.enterContext(patch.object(staff, "snapshot", return_value=staff.StaffSnapshot(rows)))
         _ = self.enterContext(patch.object(serve, "tailscale_ip", return_value="127.0.0.1"))
@@ -16816,7 +17148,7 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         return sorted((self.root / go_ledger.LEDGER_FOLDER).glob("*.json"))
 
     def post_go(self, body: str, *, client: str = "127.0.0.1",
-                send_error: Exception | Callable[..., Literal["pending"] | None] | None = None
+                send_error: Exception | Callable[..., change_page.DeliveryOutcome | None] | None = None
                 ) -> tuple[int, bytes, Mock]:
         """Post one Go and wait until its delivery ends."""
         delivered = threading.Event()
@@ -16877,6 +17209,28 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         for sent_call in delivery.call_args_list:
             messages.setdefault(cast(str, sent_call.args[0]), []).append(cast(str, sent_call.args[2]))
         return messages
+
+    def test_saved_list_notice_reuses_its_receipt_after_a_family_switch(self) -> None:
+        member = fixture_member("producer", name=f"i1716-{uuid4().hex[:8]}-4-list-owner")
+        member = staff.publish_owner(member, member.current_session, "claude", "natedev", started_at=datetime.now(timezone.utc))
+        _ = write_config_fixture(conf.path("console"), f"page.list.owner={member.id}\n")
+        _ = write_config_fixture(conf.path("review_links"), "delivery_tries=1\ndelivery_pause_seconds=0\n")
+        item = the_list.add(member.id, "Keep a record of this decision", owner=member.id, source="fixture author", changes={})
+        request, token = list_page.signed_item_request(list_page.ListRecord(member.id, item), list_page.form_secret(self.root))
+        body = urlencode({"keeper": member.id, "id": item.id, "request": request, "token": token,
+                          "action": "park", "until": "delivered", "words": "Keep the parking notes."})
+        submission = list_page.submit(self.root, body)
+        assert isinstance(submission, list_page.ListActionWithWords)
+        with self.lose_first_staff_delivery_reply(member.id) as calls:
+            self.assertIsInstance(self.server.deliver_list_notice(submission.words), change_page.DeliveryUnconfirmed)
+            _ = staff.publish_owner(member, staff.StaffId(str(uuid4())), "codex", "natedev", started_at=datetime.now(timezone.utc))
+            for _ in range(2):
+                self.assertIsInstance(self.server.deliver_list_notice(submission.words), change_page.DeliveryConfirmed)
+        self.assertEqual(calls, calls[:1] * 2)
+        saved = the_list.load(member.id, item.id)
+        self.assertEqual(saved.owner, member.id)
+        self.assertEqual(saved.log[0].source, "fixture author")
+        self.assertIs(saved.requested_by, the_list.RequestedBy.NATE)
 
     def test_list_words_http_retries_the_saved_delivery_once_without_parking(self) -> None:
         morty, item = self.list_keeper_item("Park with words")
@@ -17026,13 +17380,40 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         self.assertEqual((notice().state, go_ledger.read(self.root, go_id)["sent"]), ("sent", {unit.id: True, morty.id: True}))
         self.assertEqual(self.restart_and_recover_all(), [])
 
+    def test_list_go_keeps_unconfirmed_staff_delivery_pending_for_recovery(self) -> None:
+        prefix = f"i1716-{uuid4().hex[:8]}-4"
+        showrunner = fixture_member("showrunner", name=f"{prefix}-showrunner")
+        target = fixture_member("unit", name=f"{prefix}-target", parent=showrunner.id)
+        morty, unit, _item, _ask, body = self.go_fixture(waiting=True, target=target)
+        body += "&" + urlencode({"words": "Keep the notes."})
+
+        def send(recipient: staff.StaffId, *_args: str, **_options: str) -> change_page.DeliveryOutcome:
+            if recipient == unit.id:
+                return change_page.DeliveryUnconfirmed(needs_staff_receipt=True)
+            return change_page.DeliveryConfirmed()
+
+        with (patch.object(change_page, "alert_delivery_failures") as alert,
+              patch.object(the_list, "log_go_not_delivered") as log):
+            status, output, _ = self.post_go(body, send_error=send)
+            self.assertEqual(status, 200, output)
+            go_id = self.go_ledger_records()[0].stem
+            self.assertIsInstance(list_page.go_words_status(self.root, go_id), change_page.DeliveryUnconfirmed)
+            entry = go_ledger.read(self.root, go_id)
+            self.assertTrue(entry["sent"][morty.id])
+            self.assertFalse(entry["sent"][unit.id])
+            self.assertFalse(entry["reported"][unit.id])
+            with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()):
+                self.assertEqual(list_page.deliver_go(self.root, go_id, retry_words=True), change_page.DeliveryConfirmed())
+            alert.assert_not_called()
+            log.assert_not_called()
+
     def test_list_go_words_retry_only_the_recipient_whose_send_is_pending(self) -> None:
         morty, unit, item, _ask, body = self.go_fixture(waiting=True)
         body += "&" + urlencode({"words": "Check the notes."})
 
         def pending_morty(recipient: staff.StaffId, _sender: str, _message: str,
-                          **_options: str) -> Literal["pending"] | None:
-            return "pending" if recipient == morty.id else None
+                          **_options: str) -> change_page.DeliveryOutcome:
+            return change_page.DeliveryUnconfirmed() if recipient == morty.id else change_page.DeliveryConfirmed()
 
         with patch.object(change_page, "alert_delivery_failures") as alert:
             code, reply, initial = self.post_go(body, send_error=pending_morty)
@@ -17071,13 +17452,13 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         park_fields = {"keeper": morty.id, "id": parked.id, "request": request, "token": token,
                        "action": "park", "until": "delivered", "words": "Keep the parking notes."}
         park = list_page.submit(self.root, urlencode(park_fields))
-        with patch.object(change_page, "send_to_staff", return_value="pending") as park_send:
+        with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryUnconfirmed()) as park_send:
             self.assertIsInstance(list_page.deliver_with_outcome(park), change_page.DeliveryUnconfirmed)
         body += "&" + urlencode({"words": "Keep the approval notes."})
 
         def pending_morty(recipient: staff.StaffId, _sender: str, _message: str,
-                          **_options: str) -> Literal["pending"] | None:
-            return "pending" if recipient == morty.id else None
+                          **_options: str) -> change_page.DeliveryOutcome:
+            return change_page.DeliveryUnconfirmed() if recipient == morty.id else change_page.DeliveryConfirmed()
 
         code, reply, go_send = self.post_go(body, send_error=pending_morty)
         self.assertEqual(code, 200, reply)

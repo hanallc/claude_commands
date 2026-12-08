@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import sqlite3
 import subprocess
@@ -13,7 +14,11 @@ from datetime import datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import cast, final
+from unittest.mock import patch
+from uuid import uuid4
 
+from scripts.production import staff
+from scripts.usage import collect
 from scripts.usage.collect import REMOTE_BOOTSTRAP, reader_payload
 from scripts.usage.collect_test_support import (
     CODEX_ACTIVITIES,
@@ -55,6 +60,92 @@ print(json.dumps({
 
 @final
 class MacCollectTests(MacCollectorFixture):
+    def test_remote_codex_hard_link_keeps_the_saved_turn_key_after_path_replacement(self) -> None:
+        native = str(uuid4())
+        source = self.mac_home / ".codex/sessions/2026/10/11/rollout-job.jsonl"
+        offset, _ = self.write_codex_session(source, native)
+        _ = self.mac_collect()
+        alias = source.with_name("rollout-earlier.jsonl")
+        alias.hardlink_to(source)
+        _ = self.mac_collect()
+        self.assertEqual(self.values(self.turns("codex", native), "turn_key"), [(f"{source.name}:{offset}",)])
+        source.unlink()
+        replacement = str(uuid4())
+        replacement_offset, _ = self.write_codex_session(source, replacement)
+        run = self.mac_collect()
+        self.assert_source_additions(run.output, "codex", 1, "mac")
+        self.assertEqual(self.values(self.turns("codex", native), "turn_key"), [(f"{source.name}:{offset}",)])
+        self.assertEqual(self.values(self.turns("codex", replacement), "turn_key"),
+                         [(f"{source.name}:{replacement_offset}",)])
+        second_offset = alias.stat().st_size
+        token_line = alias.read_bytes().splitlines(keepends=True)[2]
+        self.append_bytes(alias, token_line.replace(b"21:34:59Z", b"21:35:05Z"))
+        _ = self.mac_collect()
+        self.assertEqual(self.values(self.turns("codex", native), "turn_key"),
+                         [(f"{source.name}:{offset}",), (f"{source.name}:{second_offset}",)])
+
+    def test_mac_job_receipt_replays_after_native_cleanup_and_rejects_a_bad_count(self) -> None:
+        native = str(uuid4())
+        job_id = f"i1716-{native[:8]}-4-reviewer"
+        path = self.mac_home / ".codex/sessions/2026/10/11/rollout-job.jsonl"
+        turn_offset, _ = self.write_codex_session(path, native)
+        start = datetime.fromisoformat("2026-10-10T21:34:57+00:00")
+        job = collect.DocumentUsageJob(job_id, "mac", "reviewer", "codex", native, start)
+        turns = tuple(turn for turn in collect.read_file("mac", path, "codex", 0) if isinstance(turn, collect.Turn))
+        self.assertEqual([turn.key for turn in turns], [f"{path.name}:{turn_offset}"])
+        first = self.mac_collect()
+        self.assertNotIn("document_jobs", first.output)
+        folder = self.mac_home / ".local/state/usage-model/document-usage"
+        _ = collect.write_job_usage(job, collect.JobUsageOutcome.INTERRUPTED, collect.CompleteJobUsage(),
+                                    turns, folder=folder)
+        filename = folder / collect.job_receipt_name(job_id)
+        good = filename.read_bytes()
+        bad = collect.json_fields(good)
+        bad["turn_count"] = 0
+        _ = filename.write_text(json.dumps(bad))
+        refused = self.mac_collect()
+        self.assertIn("mac document_jobs: 0 turns added; partial", refused.output)
+        self.assertEqual(self.rows("SELECT * FROM document_usage_jobs"), [])
+        _ = filename.write_bytes(good)
+        overlap = self.mac_collect()
+        self.assertIn("mac document_jobs: 0 turns added; ready", overlap.output)
+        path.unlink()
+        self.db_path.unlink()
+        fresh = self.mac_collect()
+        self.assertIn("mac document_jobs: 1 turns added; ready", fresh.output)
+        replayed = self.mac_collect()
+        self.assertIn("mac document_jobs: 0 turns added; ready", replayed.output)
+        rows = self.rows("SELECT * FROM turns WHERE machine = 'mac' AND agent_id = ?", (native,))
+        self.assertEqual(self.values(rows, "family", "role", "attribution", "input", "cache_write_5m", "cache_write_1h",
+                                     "cache_read", "output"), [("codex", "reviewer", "recorded", 20, 0, 0, 10, 2)])
+        self.assertEqual(self.values(self.rows("SELECT * FROM document_usage_jobs"), "job_id", "outcome", "capture"),
+                         [(job_id, "interrupted", "complete")])
+        self.assertEqual(filename.read_bytes(), good)
+
+    def test_mac_imports_an_older_producer_start_without_changing_the_local_turn(self) -> None:
+        identity, native = (staff.StaffId(str(uuid4())) for _ in range(2))
+        remote_rollout = self.mac_home / ".codex/sessions/2026/10/11/rollout-producer.jsonl"
+        local_rollout = self.codex_root / "2026/10/11/rollout-producer.jsonl"
+        _ = self.write_codex_session(remote_rollout, native)
+        _ = self.write_codex_session(local_rollout, native)
+        start = datetime.fromisoformat("2026-10-10T21:34:58+00:00")
+        receipt = staff.OwnerReceipt(identity, native, "codex", "mac", start)
+        row = staff.StaffRow(identity, "producer", f"i1716-{identity[:8]}-4-producer", staff.StaffRoot(),
+                             current_session=native, owner_receipts=(receipt,),
+                             ownership=staff.RecordedOwnership(1, "codex", "mac"))
+        authority = self.root / "private-staff.json"
+        _ = authority.write_text(staff.StaffSnapshot(()).encode())
+        with patch.dict(os.environ, {"STAFF_FILE": str(authority)}):
+            _ = self.mac_collect()
+            self.assertEqual(self.values(self.turns("codex", native), "role"), [(None,), (None,)])
+            _ = authority.write_text(staff.StaffSnapshot((row,)).encode())
+            for _ in range(2):
+                _ = self.mac_collect()
+                rows = self.rows("SELECT machine, role, attribution FROM turns WHERE agent_id = ? ORDER BY machine", (native,))
+                self.assertEqual(self.all_values(rows), [("mac", "producer", "recorded"), ("natedev", None, "unassigned")])
+                starts = self.rows("SELECT machine, family, at FROM producer_usage_starts WHERE agent_id = ?", (native,))
+                self.assertEqual(self.all_values(starts), [("mac", "codex", start.isoformat())])
+
     def test_remote_session_files_keep_matching_request_and_edit_offsets_as_text_keys(self) -> None:
         sessions = self.mac_home / ".codex/sessions"
         shutil.rmtree(sessions)

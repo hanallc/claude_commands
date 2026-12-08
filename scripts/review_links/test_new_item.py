@@ -26,6 +26,7 @@ from uuid import uuid4
 
 from scripts.agents.remote import local_machine
 from scripts.console_text.test_support import accepting_console_text, real_review_question
+from scripts.herdr import herdr
 from scripts.lib import conf, file_lock, main_publish
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
@@ -651,6 +652,134 @@ class NewItemTests(ServerFixture):
         self.assertEqual(output.getvalue(), new_item.usage() + "\n")
         self.assertEqual((self.server.reads, self.server.posts), (0, []))
 
+    def test_the_mac_forwards_a_live_named_caller_without_reading_staff(self) -> None:
+        session = str(uuid4())
+        arguments = ["bug", "models", "Fix the chart."]
+        with (mock.patch("platform.system", return_value="Darwin"),
+              mock.patch.dict(os.environ, {"CODEX_THREAD_ID": session, "CLAUDE_CODE_SESSION_ID": "",
+                                           "CLAUDE_SESSION_NAME": "", "HERDR_SESSION": "fixture",
+                                           "HERDR_PANE_ID": "p1"}),
+              mock.patch.object(herdr.Herdr, "__init__", return_value=None),
+              mock.patch.object(herdr.Herdr, "listed", return_value=[
+                  {"pane_id": "p1", "session_id": session, "label": "live-caller"}]),
+              mock.patch.object(staff, "local_by_current_session", side_effect=staff.StaffUnreadable("Unavailable")) as local,
+              mock.patch.object(staff, "snapshot", side_effect=staff.StaffUnreadable("Unavailable")) as authority,
+              mock.patch.object(main_publish, "ssh", return_value=subprocess.CompletedProcess([], 0, "", "")) as ssh):
+            self.assertEqual(new_item.main(arguments), 0)
+        local.assert_not_called()
+        authority.assert_not_called()
+        self.assertEqual(shlex.split(cast(str, ssh.call_args.args[0])), [
+            "env", "CODEX_THREAD_ID=", f"CLAUDE_CODE_SESSION_ID={session}",
+            "$HOME/.claude/scripts/lib/py", "$HOME/.claude/scripts/review_links/new_item.py", *arguments])
+
+    def test_mac_live_forward_is_silent_when_the_pane_label_is_unreadable(self) -> None:
+        session = str(uuid4())
+        arguments = ["bug", "models", "Fix the chart."]
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with (mock.patch("platform.system", return_value="Darwin"),
+              mock.patch.dict(os.environ, {"CODEX_THREAD_ID": session, "CLAUDE_CODE_SESSION_ID": "",
+                                           "CLAUDE_SESSION_NAME": "", "HERDR_SESSION": "fixture",
+                                           "HERDR_PANE_ID": "p1"}),
+              mock.patch.object(herdr.Herdr, "__init__", return_value=None),
+              mock.patch.object(herdr.Herdr, "listed", return_value=[
+                  {"pane_id": "p1", "terminal_id": "t1", "workspace_id": "w1", "session_id": session, "label": 9}]),
+              mock.patch.object(staff, "local_by_current_session", side_effect=staff.StaffUnreadable("Unavailable")),
+              mock.patch.object(staff, "snapshot", side_effect=staff.StaffUnreadable("Unavailable")) as authority,
+              mock.patch.object(main_publish, "ssh", return_value=subprocess.CompletedProcess(
+                  [], 4, "Remote output.\n", "Remote diagnostic.\n")) as ssh,
+              redirect_stdout(stdout), redirect_stderr(stderr)):
+            self.assertEqual(new_item.main(arguments), 4)
+        authority.assert_not_called()
+        self.assertEqual((stdout.getvalue(), stderr.getvalue()), ("Remote output.\n", "Remote diagnostic.\n"))
+        self.assertEqual(shlex.split(cast(str, ssh.call_args.args[0])), [
+            "env", "CODEX_THREAD_ID=", f"CLAUDE_CODE_SESSION_ID={session}",
+            "$HOME/.claude/scripts/lib/py", "$HOME/.claude/scripts/review_links/new_item.py", *arguments])
+
+    def test_mac_codex_caller_without_pane_metadata_forwards_the_recorded_owner(self) -> None:
+        identity, thread = (staff.StaffId(str(uuid4())) for _ in range(2))
+        member = staff.StaffRow(identity, "producer", f"i1716-{uuid4().hex[:8]}-4-caller", staff.StaffRoot(),
+                                current_session=thread, ownership=staff.RecordedOwnership(7, "codex", "mac"))
+        staff_file = self.folder / "staff.json"
+        _ = staff_file.write_text(json.dumps({"schema": 2, "rows": [member.to_json()]}), encoding="utf-8")
+        arguments = ["bug", "models", "Fix the chart."]
+        with (mock.patch("platform.system", return_value="Darwin"),
+              mock.patch.dict(os.environ, {"CODEX_THREAD_ID": thread, "CLAUDE_CODE_SESSION_ID": "",
+                                           "CLAUDE_SESSION_NAME": "", "HERDR_SESSION": "",
+                                           "HERDR_PANE_ID": "", "STAFF_FILE": str(staff_file)}),
+              mock.patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((member,))),
+              mock.patch.object(main_publish, "ssh", return_value=subprocess.CompletedProcess([], 0, "", "")) as ssh):
+            self.assertEqual(new_item.main(arguments), 0)
+        command = shlex.split(cast(str, ssh.call_args.args[0]))
+        self.assertEqual(command[1:3], [f"CODEX_THREAD_ID={thread}", "CLAUDE_CODE_SESSION_ID="])
+        self.assertEqual(json.loads(command[3].removeprefix("NEW_ITEM_CALLER_PROOF=")),
+                         {"address": f"codex:{thread}", "host": "mac", "generation": 7})
+        self.assertEqual(command[6:], arguments)
+
+    def test_mac_codex_caller_keeps_the_thread_and_rejects_stale_proof(self) -> None:
+        caller_id, thread = (staff.StaffId(str(uuid4())) for _ in range(2))
+        caller = staff.StaffRow(caller_id, "producer", f"i1716-{uuid4().hex[:8]}-4-caller", staff.StaffRoot(),
+                                current_session=thread, ownership=staff.RecordedOwnership(7, "codex", "mac"))
+        record = staff.StaffSnapshot((*MEMBERS.rows, caller))
+        self.map_row(MODELS, BOB)
+        arguments = ["bug", "models", "The chart has a gap."]
+        with (mock.patch("platform.system", return_value="Darwin"),
+              mock.patch.object(herdr.Herdr, "__init__", return_value=None),
+              mock.patch.object(herdr.Herdr, "listed", return_value=[
+                  {"pane_id": "p1", "session_id": thread, "label": caller.name}]),
+              mock.patch.object(staff, "snapshot", return_value=record),
+              mock.patch.dict(os.environ, {"CODEX_THREAD_ID": thread, "CLAUDE_CODE_SESSION_ID": "",
+                                           "CLAUDE_SESSION_NAME": "", "HERDR_SESSION": "fixture",
+                                           "HERDR_PANE_ID": "p1"}),
+              mock.patch.object(main_publish, "ssh", return_value=subprocess.CompletedProcess([], 0, "", "")) as ssh):
+            self.assertEqual(new_item.main(arguments), 0)
+        command = shlex.split(cast(str, ssh.call_args.args[0]))
+        self.assertEqual(command[1:3], [f"CODEX_THREAD_ID={thread}", "CLAUDE_CODE_SESSION_ID="])
+        variables = dict(variable.split("=", 1) for variable in command[1:4])
+        self.assertEqual(command[6:], arguments)
+        proof = {"address": f"codex:{thread}", "host": "mac", "generation": 7}
+        self.assertEqual(json.loads(variables["NEW_ITEM_CALLER_PROOF"]), proof)
+
+        with (mock.patch("platform.system", return_value="Linux"), mock.patch.dict(os.environ, variables),
+              mock.patch.object(staff, "snapshot", return_value=record)):
+            code, _, _ = self.run_main(*arguments)
+            self.assertEqual(code, new_item.Outcome.FILED)
+            self.assertEqual(self.server.posts[-1]["caller"], proof)
+            self.assertEqual(self.server.posts[-1]["assignee_id"], MODELS.id)
+            moved = replace(caller, current_session=staff.StaffId(str(uuid4())),
+                            ownership=staff.RecordedOwnership(8, "claude", "natedev"))
+            with mock.patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((*MEMBERS.rows, moved))):
+                code, _, error = self.run_main(*arguments)
+            self.assertEqual(code, new_item.Outcome.REFUSED)
+            self.assertIn("no longer the current owner", error)
+        self.assertEqual(len(self.server.posts), 1)
+
+    def test_a_conflict_keeps_the_test_caller_draft_for_a_new_owner(self) -> None:
+        thread = staff.StaffId(str(uuid4()))
+        caller = staff.StaffRow(staff.StaffId(str(uuid4())), "producer", f"i1716-{uuid4().hex[:8]}-4-caller",
+                                staff.StaffRoot(), current_session=thread,
+                                ownership=staff.RecordedOwnership(1, "codex", "mac"))
+        moved = replace(caller, current_session=staff.StaffId(str(uuid4())),
+                        ownership=staff.RecordedOwnership(2, "codex", "mac"))
+        self.map_row(MODELS, BOB)
+        arguments = ("bug", "models", "Keep the original draft.")
+        drafts: list[str] = []
+
+        def post(_address: for_you.ConsoleAddress, _options: new_item.Options, _kind: new_item.ItemType,
+                 draft: new_item.PendingListDraft, _words: str, *,
+                 caller: new_item.FilingCaller) -> new_item.ServerReply:
+            drafts.append(draft.request_id)
+            self.assertEqual(caller.address, f"codex:{thread if len(drafts) == 1 else moved.current_session}")
+            return new_item.ServerReply(409, {"error": "The caller moved."}) if len(drafts) == 1 else new_item.ServerReply(
+                200, {"id": "I7", "list_number": 3, "version": "1"})
+
+        with mock.patch.object(new_item, "post_item", side_effect=post):
+            for member in (caller, moved):
+                with (mock.patch.dict(os.environ, {"CODEX_THREAD_ID": member.current_session, "NEW_ITEM_CALLER_PROOF": ""}),
+                      mock.patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((*MEMBERS.rows, member)))):
+                    _ = self.run_main(*arguments)
+        self.assertEqual(len(drafts), 2)
+        self.assertEqual(drafts[0], drafts[1])
+
     def test_post_body_has_the_window_fields(self) -> None:
         self.map_row(MODELS, BOB)
         code, _, _ = self.run_main("proposal", "models", "Add a chart.", "Next week.")
@@ -857,11 +986,12 @@ class NewItemTests(ServerFixture):
 
 class ScheduledNoticeTests(unittest.TestCase):
     def test_a_notice_uses_the_urgent_route_and_a_kept_notice_is_not_delivered(self) -> None:
-        notice = review_submissions.ListAssignmentNotice(staff.StaffId("staff-producer"), "producer", "Fix the page.")
+        notice = review_submissions.ListAssignmentNotice(BOB.id, "producer", "Fix the page.")
         for word, code, delivered in (("SENT", 0, True), ("KEPT", 0, False), ("QUEUED", 1, True)):
             with self.subTest(outcome=word):
                 result = subprocess.CompletedProcess([], code, f"{word}: fixture\n", "")
                 with (mock.patch.object(subprocess, "run", return_value=result) as run,
+                      staff.supplied_snapshot(staff.StaffSnapshot((BOB,))),
                       redirect_stderr(io.StringIO())):
                     self.assertEqual(new_item._deliver_scheduled_notice(notice, "L7", "review:notice"), delivered)  # pyright: ignore[reportPrivateUsage]
                 argv = cast(list[str], run.call_args.args[0])
@@ -1457,7 +1587,7 @@ function storedRecipient(id) {
                     self.assertEqual(output.getvalue(),
                                      f"Accepted the reply command for delivery to the owner of {saved.id}.\n")
                     send.assert_called_once_with(owner.id, change_page.SENDER,
-                                                 f"Reply command for {saved.id}.\n\n{expected}")
+                                                 f"Reply command for {saved.id}.\n\n{expected}", action_key=mock.ANY)
                     send.reset_mock()
                     if item_type == new_item.ItemType.QUESTION:
                         with (mock.patch.object(change_page, "send_to_staff", side_effect=RuntimeError(token)),

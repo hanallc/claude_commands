@@ -21,7 +21,7 @@ import subprocess
 import sys
 import tempfile
 from collections.abc import Iterable, Iterator, Sequence
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 from enum import Enum
 from fnmatch import fnmatchcase
@@ -36,7 +36,10 @@ from scripts.lib.transcripts import open_transcript, uncompressed_path
 from scripts.usage.activity import (
     RequestActivity, RequestEvidence, Waiting, activity_name, claude_atoms, codex_atoms, decode_activity, wait_action,
 )
-from scripts.usage.agents_log import Assignment, Lens, Role, RoleLog, assignments, state_dir
+from scripts.usage.agents_log import (
+    Assignment, KnownReviewLens as KnownReviewLens, LensNotApplicable as LensNotApplicable,
+    ReviewLens as ReviewLens, ReviewLensUnrecorded as ReviewLensUnrecorded, Role, RoleLog, assignments, state_dir,
+)
 from scripts.usage.rollouts import (
     KnownThreadOpening, ThreadRolloutBuilder, complete_lines as complete_lines, decode_rollout, is_compaction,
     is_edit, parse_timestamp, token_usage,
@@ -79,7 +82,8 @@ class CodexThread:
 Agent = ClaudeSession | ClaudeSubagent | CodexThread
 Family = Literal["claude", "codex"]
 LogFamily = Literal["claude", "codex", "history"]
-SourceFamily = Literal["claude", "codex", "history", "checkpoints", "readings", "baseline_readings", "account_roles"]
+SourceFamily = Literal["claude", "codex", "history", "checkpoints", "readings", "baseline_readings", "account_roles",
+                       "document_jobs"]
 LOG_FAMILIES: tuple[LogFamily, ...] = ("claude", "codex", "history")
 FILE_NAMED_CODEX_KEYS_VERSION = 8
 WORKER_ACCOUNT_ROLES_VERSION = 9
@@ -121,24 +125,6 @@ class ModelNotReported:
 
 
 Model = ReportedModel | ModelNotReported
-
-
-@dataclass(frozen=True)
-class KnownReviewLens:
-    value: Lens
-
-
-@dataclass(frozen=True)
-class ReviewLensUnrecorded:
-    pass
-
-
-@dataclass(frozen=True)
-class LensNotApplicable:
-    pass
-
-
-ReviewLens = KnownReviewLens | ReviewLensUnrecorded | LensNotApplicable
 
 
 @dataclass(frozen=True)
@@ -186,6 +172,63 @@ class Turn:
     tokens: RawTokens
     before_first_edit: bool
     activity: RequestActivity
+
+
+DocumentJobRole = Literal["designer", "reviewer"]
+
+
+@dataclass(frozen=True)
+class DocumentUsageJob:
+    job_id: str
+    host: str
+    role: DocumentJobRole
+    family: Family
+    native_id: str
+    started_at: datetime
+
+    @property
+    def agent(self) -> ClaudeSession | CodexThread:
+        if self.family == "claude":
+            return ClaudeSession(self.host, self.native_id)
+        return CodexThread(self.host, self.native_id)
+
+
+@dataclass(frozen=True)
+class CompleteJobUsage:
+    pass
+
+
+@dataclass(frozen=True)
+class UnmeasuredJobInterval:
+    since: datetime
+    until: datetime
+
+
+JobUsageCapture = CompleteJobUsage | UnmeasuredJobInterval
+
+
+class JobUsageOutcome(Enum):
+    PENDING = "pending"
+    COMPLETED = "completed"
+    INTERRUPTED = "interrupted"
+    FAILED = "failed"
+
+
+@dataclass(frozen=True)
+class JobUsageTurn:
+    key: str
+    at: datetime
+    model: Model
+    effort: Effort
+    tokens: RawTokens
+
+
+@dataclass(frozen=True)
+class JobUsageReceipt:
+    job: DocumentUsageJob
+    outcome: JobUsageOutcome
+    capture: JobUsageCapture
+    turns: tuple[JobUsageTurn, ...]
 
 
 @dataclass(frozen=True)
@@ -414,6 +457,156 @@ def claude_turn_key(record: dict[str, object]) -> str:
     return json.dumps((message_id, record.get("requestId")), separators=(",", ":"))
 
 
+TOKEN_FIELDS = ("input", "cache_write_5m", "cache_write_1h", "cache_read", "output")
+
+
+def token_values(tokens: RawTokens) -> tuple[int, int, int, int, int]:
+    return tokens.input, tokens.cache_write_5m, tokens.cache_write_1h, tokens.cache_read, tokens.output
+
+
+def job_usage_folder() -> Path:
+    return state_dir() / "document-usage"
+
+
+def job_receipt_name(job_id: str) -> str:
+    return hashlib.sha256(job_id.encode()).hexdigest() + ".json"
+
+
+def receipt_text(fields: dict[str, object], name: str) -> str:
+    value = fields.get(name)
+    if not isinstance(value, str) or not value.strip() or not value.isprintable():
+        raise ValueError(f"invalid usage receipt {name}")
+    return value
+
+
+def receipt_date(fields: dict[str, object], name: str) -> datetime:
+    stamp = datetime.fromisoformat(receipt_text(fields, name))
+    if stamp.utcoffset() is None:
+        raise ValueError(f"usage receipt {name} needs a UTC offset")
+    return stamp.astimezone(timezone.utc)
+
+
+def receipt_token(fields: dict[str, object], name: str) -> int:
+    value = fields.get(name)
+    if type(value) is not int or not 0 <= value <= MAX_SQLITE_INTEGER:
+        raise ValueError(f"invalid usage receipt {name}")
+    return value
+
+
+def encode_job_usage(receipt: JobUsageReceipt) -> dict[str, object]:
+    job = receipt.job
+    capture = receipt.capture
+    turns = [{"key": turn.key, "at": turn.at.isoformat(),
+              "model": turn.model.value if isinstance(turn.model, ReportedModel) else None,
+              "effort": turn.effort.value if isinstance(turn.effort, ReportedEffort) else None,
+              "tokens": asdict(turn.tokens)} for turn in receipt.turns]
+    return {"version": 1, "job_id": job.job_id, "host": job.host, "role": job.role, "family": job.family,
+            "native_id": job.native_id, "started_at": job.started_at.isoformat(), "outcome": receipt.outcome.value,
+            "capture": ({"state": "unmeasured", "since": capture.since.isoformat(), "until": capture.until.isoformat()}
+                        if isinstance(capture, UnmeasuredJobInterval) else {"state": "complete"}),
+            "turn_count": len(turns), "turns": turns}
+
+
+def decode_job_usage(fields: dict[str, object], name: str) -> JobUsageReceipt:
+    job_id = receipt_text(fields, "job_id")
+    role, family = fields.get("role"), fields.get("family")
+    if (receipt_token(fields, "version") != 1 or name != job_receipt_name(job_id)
+            or role not in ("designer", "reviewer") or family not in ("claude", "codex")):
+        raise ValueError("invalid document usage job identity")
+    job = DocumentUsageJob(job_id, receipt_text(fields, "host"), role, family,
+                           receipt_text(fields, "native_id"), receipt_date(fields, "started_at"))
+    outcome = JobUsageOutcome(receipt_text(fields, "outcome"))
+    saved_capture = object_fields(fields.get("capture"))
+    capture: JobUsageCapture
+    if saved_capture.get("state") == "complete" and outcome is not JobUsageOutcome.PENDING:
+        capture = CompleteJobUsage()
+    elif saved_capture.get("state") == "unmeasured":
+        since, until = receipt_date(saved_capture, "since"), receipt_date(saved_capture, "until")
+        if not job.started_at <= since <= until:
+            raise ValueError("invalid unmeasured job interval")
+        capture = UnmeasuredJobInterval(since, until)
+    else:
+        raise ValueError("invalid job usage capture state")
+    turns = fields.get("turns")
+    if not isinstance(turns, list) or receipt_token(fields, "turn_count") != len(cast(list[object], turns)):
+        raise ValueError("invalid usage receipt turn count")
+    dated: dict[str, JobUsageTurn] = {}
+    for value in cast(list[object], turns):
+        turn = object_fields(value)
+        key, at = receipt_text(turn, "key"), receipt_date(turn, "at")
+        if key in dated or at < job.started_at:
+            raise ValueError("invalid or repeated job usage turn")
+        model, effort = (turn.get(field) for field in ("model", "effort"))
+        if any(value is not None and (not isinstance(value, str) or not value.isprintable()) for value in (model, effort)):
+            raise ValueError("invalid job usage model or effort")
+        tokens = object_fields(turn.get("tokens"))
+        counts = RawTokens(*(receipt_token(tokens, field) for field in TOKEN_FIELDS))
+        dated[key] = JobUsageTurn(key, at, reported_model(model), reported_effort(effort), counts)
+    return JobUsageReceipt(job, outcome, capture, tuple(dated.values()))
+
+
+def read_job_usage(job_id: str, *, folder: Path | None = None) -> JobUsageReceipt:
+    path = (folder if folder is not None else job_usage_folder()) / job_receipt_name(job_id)
+    return decode_job_usage(json_fields(path.read_bytes()), path.name)
+
+
+def merge_job_turn(previous: JobUsageTurn, current: JobUsageTurn, family: Family) -> JobUsageTurn:
+    if previous == current:
+        return previous
+    if family == "codex":
+        raise ValueError("conflicting Codex usage for the same job turn")
+    counts = RawTokens(*(max(before, after) for before, after in zip(token_values(previous.tokens), token_values(current.tokens))))
+    return replace(previous, at=min(previous.at, current.at), tokens=counts)
+
+
+def merge_job_capture(previous: JobUsageCapture, current: JobUsageCapture, *, new_turns: bool) -> JobUsageCapture:
+    if isinstance(previous, CompleteJobUsage):
+        return previous
+    if isinstance(current, CompleteJobUsage):
+        return current if new_turns else previous
+    return UnmeasuredJobInterval(min(previous.since, current.since), max(previous.until, current.until))
+
+
+def write_job_usage(job: DocumentUsageJob, outcome: JobUsageOutcome, capture: JobUsageCapture,
+                    measurements: Iterable[Turn], *, folder: Path | None = None) -> JobUsageReceipt:
+    """Commit dated usage before the launcher removes the job's native store."""
+    from scripts.lib.atomic_file import write_text_atomic
+
+    folder = folder if folder is not None else job_usage_folder()
+    name = job_receipt_name(job.job_id)
+    path = folder / name
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with (folder / f"{name}.lock").open("ab") as lock:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        turns: dict[str, JobUsageTurn] = {}
+        try:
+            previous = read_job_usage(job.job_id, folder=folder)
+        except FileNotFoundError:
+            previous = None
+        else:
+            if previous.job != job or (previous.outcome is not JobUsageOutcome.PENDING
+                                       and outcome not in (previous.outcome, JobUsageOutcome.PENDING)):
+                raise ValueError("job usage conflicts with its saved identity or outcome")
+            if previous.outcome is not JobUsageOutcome.PENDING:
+                outcome = previous.outcome
+            turns.update((turn.key, turn) for turn in previous.turns)
+        saved_count = len(turns)
+        for turn in measurements:
+            if turn.agent != job.agent:
+                raise ValueError("usage turn belongs to another native job")
+            if turn.at.utcoffset() is None:
+                raise ValueError("usage turn date needs a UTC offset")
+            current = JobUsageTurn(turn.key, turn.at, turn.model, turn.effort, turn.tokens)
+            turns[turn.key] = merge_job_turn(turns[turn.key], current, job.family) if turn.key in turns else current
+        if previous is not None:
+            capture = merge_job_capture(previous.capture, capture, new_turns=len(turns) > saved_count)
+        receipt = JobUsageReceipt(job, outcome, capture, tuple(sorted(turns.values(), key=lambda turn: (turn.at, turn.key))))
+        fields = encode_job_usage(receipt)
+        validated = decode_job_usage(fields, name)
+        write_text_atomic(path, json.dumps(fields, separators=(",", ":")) + "\n", new_file_mode=0o600)
+    return validated
+
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS turns (
     machine TEXT NOT NULL, family TEXT NOT NULL, kind TEXT NOT NULL,
@@ -445,6 +638,25 @@ CREATE TABLE IF NOT EXISTS attribution_inputs (
     machine TEXT NOT NULL, family TEXT NOT NULL, parent_id TEXT NOT NULL,
     agent_id TEXT NOT NULL, history TEXT NOT NULL,
     PRIMARY KEY (machine, family, parent_id, agent_id)
+);
+CREATE TABLE IF NOT EXISTS document_usage_jobs (
+    job_id TEXT PRIMARY KEY, host TEXT NOT NULL, role TEXT NOT NULL, family TEXT NOT NULL,
+    native_id TEXT NOT NULL, started_at TEXT NOT NULL, outcome TEXT NOT NULL,
+    capture TEXT NOT NULL, unmeasured_since TEXT, unmeasured_until TEXT
+);
+CREATE TABLE IF NOT EXISTS document_usage_turns (
+    machine TEXT NOT NULL, family TEXT NOT NULL, parent_id TEXT NOT NULL,
+    agent_id TEXT NOT NULL, turn_key TEXT NOT NULL, job_id TEXT NOT NULL,
+    PRIMARY KEY (machine, family, parent_id, agent_id, turn_key)
+);
+CREATE TABLE IF NOT EXISTS codex_turn_corrections (
+    machine TEXT NOT NULL, agent_id TEXT NOT NULL, turn_key TEXT NOT NULL,
+    model TEXT NOT NULL, effort TEXT, before_first_edit INTEGER NOT NULL,
+    PRIMARY KEY (machine, agent_id, turn_key)
+);
+CREATE TABLE IF NOT EXISTS producer_usage_starts (
+    machine TEXT NOT NULL, family TEXT NOT NULL, agent_id TEXT NOT NULL, at TEXT NOT NULL,
+    PRIMARY KEY (machine, family, agent_id, at)
 );
 CREATE TABLE IF NOT EXISTS role_log_sources (
     machine TEXT PRIMARY KEY, problems INTEGER NOT NULL, state TEXT NOT NULL, read_at TEXT NOT NULL
@@ -591,6 +803,7 @@ class RoleResolver:
     directors: dict[Agent, tuple[Assignment, ...]] = field(default_factory=dict)
     worker_ids: set[str] = field(default_factory=set)
     histories: dict[Agent, tuple[Assignment, ...]] = field(default_factory=dict)
+    producers: dict[Agent, tuple[Assignment, ...]] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         candidates: dict[str, set[str]] = {}
@@ -608,6 +821,7 @@ class RoleResolver:
             history = self.log.assignments.get(agent.agent_id, ())
             if isinstance(agent, ClaudeSession) and agent.agent_id in self.worker_ids:
                 history += self.log.assignments.get(agent.agent_id[:8], ())
+            history += self.producers.get(agent, ())
             self.histories[agent] = tuple(sorted(history, key=lambda entry: entry.at))
         history = self.histories[agent]
         index = bisect_right(history, at, key=lambda entry: entry.at)
@@ -621,12 +835,11 @@ class RoleResolver:
                 assignment = director
         if not isinstance(assignment, Assignment):
             return UnassignedAttribution()
-        lens: ReviewLens = LensNotApplicable()
-        if assignment.role == "review":
-            lens = (KnownReviewLens(assignment.lens) if assignment.lens is not None
-                    else ReviewLensUnrecorded())
-        return (EstimatedAttribution(assignment.role, lens) if assignment.approximate
-                else RecordedAttribution(assignment.role, lens))
+        lens = assignment.review_lens
+        report_lens = (LensNotApplicable() if assignment.role != "review" else
+                       lens if isinstance(lens, KnownReviewLens) else ReviewLensUnrecorded())
+        return (EstimatedAttribution(assignment.role, report_lens) if assignment.approximate
+                else RecordedAttribution(assignment.role, report_lens))
 
 
 def save_measurement(db: sqlite3.Connection, value: Measurement, resolver: RoleResolver) -> int:
@@ -655,12 +868,12 @@ def save_measurement(db: sqlite3.Connection, value: Measurement, resolver: RoleR
                        (machine, family, parent_id, agent_id, value.at.isoformat()))
         return 0
     tokens = value.tokens
+    model = value.model.value if isinstance(value.model, ReportedModel) else "unreported"
+    effort = value.effort.value if isinstance(value.effort, ReportedEffort) else None
     activity, action = activity_name(value.activity), wait_action(value.activity)
     result = db.execute("INSERT OR IGNORE INTO turns VALUES (" + ",".join("?" for _ in range(21)) + ")",
                         (machine, family, kind, parent_id, agent_id, value.key, value.at.isoformat(),
-                         value.model.value if isinstance(value.model, ReportedModel) else "unreported",
-                         value.effort.value if isinstance(value.effort, ReportedEffort) else None,
-                         tokens.input, tokens.cache_write_5m, tokens.cache_write_1h,
+                         model, effort, tokens.input, tokens.cache_write_5m, tokens.cache_write_1h,
                          tokens.cache_read, tokens.output, int(value.before_first_edit),
                          *attribution_columns(resolver.resolve(value.agent, value.at)), activity, action))
     if result.rowcount == 0 and family == "claude":
@@ -676,11 +889,121 @@ def save_measurement(db: sqlite3.Connection, value: Measurement, resolver: RoleR
                         activity, action, machine, value.key))
     elif result.rowcount == 0:
         # A re-read request sets its activity without counting as added.
+        key = (machine, family, parent_id, agent_id, value.key)
         _ = db.execute("UPDATE turns SET activity = ?, wait_action = ? " +
                        "WHERE machine = ? AND family = ? AND parent_id = ? AND agent_id = ? AND turn_key = ? " +
                        "AND (activity IS NOT ? OR wait_action IS NOT ?)",
-                       (activity, action, machine, family, parent_id, agent_id, value.key, activity, action))
+                       (activity, action, *key, activity, action))
+        # The receipt supplies the counts. The transcript supplies the native metadata.
+        native_flags = (model, effort, int(value.before_first_edit))
+        updated = db.execute("""
+            UPDATE turns AS t SET model = ?, effort = ?, before_first_edit = ?
+            WHERE (t.machine, t.family, t.parent_id, t.agent_id, t.turn_key) = (?, ?, ?, ?, ?)
+              AND EXISTS (SELECT 1 FROM document_usage_turns AS j
+                          WHERE (j.machine, j.family, j.parent_id, j.agent_id, j.turn_key)
+                              = (t.machine, t.family, t.parent_id, t.agent_id, t.turn_key))
+            """, (*native_flags, *key))
+        if not updated.rowcount:
+            # Keep corrections available for a later job receipt.
+            _ = db.execute("""
+                INSERT INTO codex_turn_corrections
+                SELECT t.machine, t.agent_id, t.turn_key, ?, ?, ? FROM turns AS t
+                WHERE (t.machine, t.family, t.parent_id, t.agent_id, t.turn_key) = (?, ?, ?, ?, ?)
+                  AND ((t.model, t.effort, t.before_first_edit) IS NOT (?, ?, ?)
+                       OR EXISTS (SELECT 1 FROM codex_turn_corrections AS c
+                                  WHERE (c.machine, c.agent_id, c.turn_key) = (t.machine, t.agent_id, t.turn_key)))
+                ON CONFLICT(machine, agent_id, turn_key) DO UPDATE SET
+                    model = excluded.model, effort = excluded.effort, before_first_edit = excluded.before_first_edit
+                """, (*native_flags, *key, *native_flags))
     return result.rowcount
+
+
+def save_job_usage(db: sqlite3.Connection, machine: str, receipt: JobUsageReceipt) -> int:
+    job = receipt.job
+    _, family, kind, parent_id, agent_id = identity_columns(job.agent)
+    if job.host != machine:
+        raise ValueError("document usage receipt belongs to another host")
+    identity = (machine, job.role, family, agent_id, job.started_at.isoformat())
+    outcome = receipt.outcome.value
+    capture = receipt.capture
+    added = 0
+    new_turns = False
+    with db:
+        previous = cast(sqlite3.Row | None, db.execute(
+            "SELECT host, role, family, native_id, started_at, outcome, capture, unmeasured_since, unmeasured_until "
+            + "FROM document_usage_jobs WHERE job_id = ?", (job.job_id,)).fetchone())
+        if previous is not None:
+            if tuple(previous)[:5] != identity or (previous[5] != "pending" and outcome not in (previous[5], "pending")):
+                raise ValueError("document usage job conflicts with its ledger identity or outcome")
+            if previous[5] != "pending":
+                outcome = cast(str, previous[5])
+        for turn in receipt.turns:
+            key = (machine, family, parent_id, agent_id, turn.key)
+            tokens = turn.tokens
+            counts = token_values(tokens)
+            inserted = db.execute("INSERT OR IGNORE INTO turns VALUES (" + ",".join("?" * 21) + ")",
+                                  (machine, family, kind, parent_id, agent_id, turn.key, turn.at.isoformat(),
+                                   turn.model.value if isinstance(turn.model, ReportedModel) else "unreported",
+                                   turn.effort.value if isinstance(turn.effort, ReportedEffort) else None,
+                                   *counts, 1, job.role, None, "recorded", "not_applicable", "unclassified", None))
+            native = None
+            if not inserted.rowcount:
+                # Claude can share a request across native sessions on the same host.
+                scope = ("machine = ? AND family = ? AND turn_key = ?" if family == "claude" else
+                         "(machine, family, parent_id, agent_id, turn_key) = (?, ?, ?, ?, ?)")
+                lookup = (machine, family, turn.key) if family == "claude" else key
+                native = cast(sqlite3.Row | None, db.execute(
+                    "SELECT parent_id, agent_id, at, input, cache_write_5m, cache_write_1h, cache_read, output "
+                    + "FROM turns WHERE " + scope, lookup).fetchone())
+                if native is None:
+                    raise ValueError("document usage turn is missing from the ledger")
+                native_parent, native_agent = cast(tuple[str, str], tuple(native)[:2])
+                key = (machine, family, native_parent, native_agent, turn.key)
+            link = db.execute("INSERT OR IGNORE INTO document_usage_turns VALUES (?, ?, ?, ?, ?, ?)",
+                              (*key, job.job_id))
+            new_turns = new_turns or bool(link.rowcount)
+            if not link.rowcount:
+                saved_job = cast(sqlite3.Row, db.execute("SELECT job_id FROM document_usage_turns "
+                                 + "WHERE (machine, family, parent_id, agent_id, turn_key) = (?, ?, ?, ?, ?)",
+                                 key).fetchone())
+                if saved_job[0] != job.job_id:
+                    raise ValueError("native usage turn belongs to another document job")
+            if native is not None:
+                # Codex receipts supply the counts for their recorded turns.
+                if family == "codex" and not link.rowcount and tuple(native)[2:] != (turn.at.isoformat(), *counts):
+                    raise ValueError("document usage turn conflicts with a saved receipt")
+                merge_columns = ", ".join(f"{name} = MAX({name}, ?)" for name in TOKEN_FIELDS)
+                if family == "codex":
+                    merge_columns = ", ".join(f"{name} = ?" for name in TOKEN_FIELDS)
+                at = "?" if family == "codex" else "MIN(at, ?)"
+                _ = db.execute(f"UPDATE turns SET {merge_columns}, at = {at}, role = ?, lens = NULL, "
+                               + "attribution = 'recorded', lens_state = 'not_applicable' "
+                               + "WHERE (machine, family, parent_id, agent_id, turn_key) = (?, ?, ?, ?, ?)",
+                               (*counts, turn.at.isoformat(), job.role, *key))
+                if family == "codex" and link.rowcount:
+                    _ = db.execute("""
+                        UPDATE turns AS t
+                        SET model = c.model, effort = c.effort, before_first_edit = c.before_first_edit
+                        FROM codex_turn_corrections AS c
+                        WHERE (t.machine, t.family, t.parent_id, t.agent_id, t.turn_key) = (?, ?, ?, ?, ?)
+                          AND (c.machine, c.agent_id, c.turn_key) = (t.machine, t.agent_id, t.turn_key)
+                        """, key)
+                    _ = db.execute("DELETE FROM codex_turn_corrections WHERE (machine, agent_id, turn_key) = (?, ?, ?)",
+                                   (machine, agent_id, turn.key))
+            added += inserted.rowcount
+        if previous is not None:
+            saved_capture = (CompleteJobUsage() if previous[6] == "complete" else
+                             UnmeasuredJobInterval(datetime.fromisoformat(cast(str, previous[7])),
+                                                   datetime.fromisoformat(cast(str, previous[8]))))
+            capture = merge_job_capture(saved_capture, capture, new_turns=new_turns)
+        state = "unmeasured" if isinstance(capture, UnmeasuredJobInterval) else "complete"
+        since = capture.since.isoformat() if isinstance(capture, UnmeasuredJobInterval) else None
+        until = capture.until.isoformat() if isinstance(capture, UnmeasuredJobInterval) else None
+        _ = db.execute("INSERT INTO document_usage_jobs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                       + "ON CONFLICT(job_id) DO UPDATE SET outcome = excluded.outcome, capture = excluded.capture, "
+                       + "unmeasured_since = excluded.unmeasured_since, unmeasured_until = excluded.unmeasured_until",
+                       (job.job_id, *identity, outcome, state, since, until))
+    return added
 
 
 def reattribute(db: sqlite3.Connection, machine: str, resolver: RoleResolver) -> None:
@@ -693,7 +1016,7 @@ def reattribute(db: sqlite3.Connection, machine: str, resolver: RoleResolver) ->
         history = (*resolver.log.assignments.get(agent_id, ()),
                    *(resolver.log.assignments.get(agent_id[:8], ())
                      if isinstance(agent, ClaudeSession) and agent_id in resolver.worker_ids else ()),
-                   *resolver.directors.get(agent, ()))
+                   *resolver.directors.get(agent, ()), *resolver.producers.get(agent, ()))
         signature = hashlib.sha256(repr(history).encode()).hexdigest()
         key = (machine, family, parent_id, agent_id)
         saved = cast(sqlite3.Row | None, db.execute(
@@ -702,8 +1025,11 @@ def reattribute(db: sqlite3.Connection, machine: str, resolver: RoleResolver) ->
         if saved is not None and saved[0] == signature:
             continue
         rows = db.execute("SELECT machine, family, kind, parent_id, agent_id, turn_key, at, " +
-                          "role, lens, attribution, lens_state FROM turns " +
-                          "WHERE machine = ? AND family = ? AND parent_id = ? AND agent_id = ?", key)
+                          "role, lens, attribution, lens_state FROM turns t " +
+                          "WHERE machine = ? AND family = ? AND parent_id = ? AND agent_id = ? " +
+                          "AND NOT EXISTS (SELECT 1 FROM document_usage_turns j " +
+                          "WHERE (j.machine, j.family, j.parent_id, j.agent_id, j.turn_key) " +
+                          "= (t.machine, t.family, t.parent_id, t.agent_id, t.turn_key))", key)
         for row in cast(Iterable[sqlite3.Row], rows):
             at = parse_timestamp(cast(str, row["at"]))
             if at is None:
@@ -744,16 +1070,54 @@ def saved_evidence(value: object) -> RequestEvidence:
                            bool(fields.get("status")))
 
 
+def codex_source_identity(value: object) -> str | None:
+    if isinstance(value, list):
+        fields = cast(list[object], value)
+        if len(fields) == 2 and all(isinstance(field, int) for field in fields):
+            return f"{fields[0]}:{fields[1]}"
+    return None
+
+
+def codex_opening_digest(line: bytes) -> str:
+    return hashlib.sha256(line).hexdigest() if line else ""
+
+
+@dataclass(frozen=True)
+class CodexSourceName:
+    basename: str
+    opening_digest: str
+
+
+def codex_source_names(path: Path, context: dict[str, object]) -> dict[str, CodexSourceName]:
+    names: dict[str, CodexSourceName] = {}
+    for identity, value in object_fields(context.get("prior_codex_names")).items():
+        fields = object_fields(value)
+        basename, digest = fields.get("basename"), fields.get("opening_digest")
+        if isinstance(basename, str) and isinstance(digest, str) and digest:
+            names[identity] = CodexSourceName(basename, digest)
+    identity = codex_source_identity(context.get("identity"))
+    digest = context.get("codex_opening_digest")
+    if identity is not None and isinstance(digest, str) and digest:
+        name = context.get("codex_name")
+        names[identity] = CodexSourceName(name if isinstance(name, str) else uncompressed_path(path).name, digest)
+    return names
+
+
 def read_file(machine: str, path: Path, family: Family,
-              previous: int, saved: str | None = None) -> Iterator[ThreadMeasurement | FileCursor]:
+              previous: int, saved: str | None = None, *,
+              codex_name: str | None = None) -> Iterator[ThreadMeasurement | FileCursor]:
     """Read new complete lines with the context stored at the last committed offset."""
     stat = path.stat()
     held = json_fields(saved) if saved else {}
     identity = [stat.st_dev, stat.st_ino]
+    prior_codex_names = codex_source_names(path, held) if family == "codex" else {}
     resumed = (held.get("parser") is True and held.get("identity") == identity and stat.st_size >= previous
                and stat.st_size >= cast(int, held.get("size", 0)))
     if path.suffix == ".zst" and held.get("identity") == identity:
         resumed = True
+    saved_opening = held.get("codex_opening_digest")
+    if family == "codex" and not isinstance(saved_opening, str):
+        resumed = False
     if resumed and held.get("size") == stat.st_size:
         if held.get("mtime") == stat.st_mtime_ns and held.get("ctime") == stat.st_ctime_ns:
             return
@@ -762,7 +1126,7 @@ def read_file(machine: str, path: Path, family: Family,
         previous = 0
     if not saved and previous == stat.st_size:
         return
-    context = CodexContext(machine, uncompressed_path(path).name)
+    context = CodexContext(machine, codex_name if codex_name is not None else uncompressed_path(path).name)
     agent = claude_identity(machine, path)
     edit_seen = False
     # One Claude message spans a line per content block; user lines between them keep it open.
@@ -771,6 +1135,7 @@ def read_file(machine: str, path: Path, family: Family,
     opening_seen = False
     folder_seen = False
     completed = 0
+    opening_digest = saved_opening if resumed and isinstance(saved_opening, str) else ""
     if resumed:
         context.agent = (CodexThread(machine, cast(str, held["agent"]))
                          if held.get("agent") else ThreadNotIdentified())
@@ -819,23 +1184,32 @@ def read_file(machine: str, path: Path, family: Family,
                     if not isinstance(value, NoMeasurement):
                         values.append(value)
                 else:
+                    if offset == 0:
+                        opening_digest = codex_opening_digest(line)
                     values.extend(context.consume(line.decode("utf-8"), offset))
             except (ValueError, UnicodeError, RecursionError):
                 pass
             if offset >= previous:
                 yield from values
             completed = offset + len(line)
-    held = {"parser": True, "identity": identity, "size": stat.st_size, "mtime": stat.st_mtime_ns, "ctime": stat.st_ctime_ns,
-            "agent": context.agent.agent_id if isinstance(context.agent, CodexThread) else None,
-            "model": context.model.value if isinstance(context.model, ReportedModel) else None,
-            "effort": context.effort.value if isinstance(context.effort, ReportedEffort) else None,
-            "codex_edit": context.edit_seen,
-            "opening": (context.lifecycle.opening.at.isoformat()
-                        if isinstance(context.lifecycle.opening, KnownThreadOpening) else None),
-            "edit": edit_seen, "opening_seen": opening_seen, "folder_seen": folder_seen,
-            "message_key": message_key, "evidence": evidence_fields(evidence),
-            "codex_evidence": evidence_fields(context.evidence)}
-    yield FileCursor(completed, json.dumps(held, separators=(",", ":")))
+    next_context: dict[str, object] = {
+        "parser": True, "identity": identity, "size": stat.st_size, "mtime": stat.st_mtime_ns, "ctime": stat.st_ctime_ns,
+        "agent": context.agent.agent_id if isinstance(context.agent, CodexThread) else None,
+        "model": context.model.value if isinstance(context.model, ReportedModel) else None,
+        "effort": context.effort.value if isinstance(context.effort, ReportedEffort) else None,
+        "codex_edit": context.edit_seen,
+        "opening": (context.lifecycle.opening.at.isoformat()
+                    if isinstance(context.lifecycle.opening, KnownThreadOpening) else None),
+        "edit": edit_seen, "opening_seen": opening_seen, "folder_seen": folder_seen,
+        "message_key": message_key, "evidence": evidence_fields(evidence),
+        "codex_evidence": evidence_fields(context.evidence),
+    }
+    if family == "codex":
+        # A surviving link can still use the name of a file that this path replaced.
+        _ = prior_codex_names.pop(f"{stat.st_dev}:{stat.st_ino}", None)
+        next_context.update(codex_name=context.file_name, codex_opening_digest=opening_digest,
+                            prior_codex_names={identity: asdict(name) for identity, name in prior_codex_names.items()})
+    yield FileCursor(completed, json.dumps(next_context, separators=(",", ":")))
 
 
 def save_cursor(db: sqlite3.Connection, machine: str, path: str, cursor: FileCursor) -> None:
@@ -845,14 +1219,14 @@ def save_cursor(db: sqlite3.Connection, machine: str, path: str, cursor: FileCur
 
 
 def collect_file(db: sqlite3.Connection, machine: str, path: str, local_path: Path,
-                 family: Family, resolver: RoleResolver) -> int:
+                 family: Family, resolver: RoleResolver, *, codex_name: str | None = None) -> int:
     added = 0
     with db:
         saved = cast(sqlite3.Row | None, db.execute(
             "SELECT offset, context FROM cursors WHERE machine = ? AND path = ?", (machine, path)).fetchone())
         previous = cast(int, saved[0]) if saved is not None else 0
         context = cast(str | None, saved[1]) if saved is not None else None
-        for value in read_file(machine, local_path, family, previous, context):
+        for value in read_file(machine, local_path, family, previous, context, codex_name=codex_name):
             if isinstance(value, FileCursor):
                 save_cursor(db, machine, path, value)
             else:
@@ -1034,6 +1408,37 @@ def local_directors(machine: str) -> dict[Agent, tuple[Assignment, ...]]:
     return evidence
 
 
+def import_producer_starts(db: sqlite3.Connection) -> None:
+    from scripts.production import staff
+    from scripts.production.development_roles import is_test_role
+
+    try:
+        membership = staff.local_snapshot()
+    except staff.StaffAbsent:
+        return
+    except staff.StaffUnreadable as error:
+        print(f"usage collect: producer starts: {' '.join(str(error).splitlines())}", file=sys.stderr)
+        return
+    with db:
+        _ = db.executemany("INSERT OR IGNORE INTO producer_usage_starts VALUES (?, ?, ?, ?)", (
+            (staff.worktree_host(start.host), start.family, start.native_session,
+             start.started_at.astimezone(timezone.utc).isoformat())
+            for row in membership.rows if row.kind == "producer" and is_test_role(row.name)
+            for start in row.owner_receipts if start.staff_id == row.id))
+
+
+def producer_starts(db: sqlite3.Connection, machine: str) -> dict[Agent, tuple[Assignment, ...]]:
+    evidence: dict[Agent, tuple[Assignment, ...]] = {}
+    rows = db.execute("SELECT family, agent_id, at FROM producer_usage_starts WHERE machine = ? ORDER BY at",
+                      (machine,))
+    for row in cast(Iterable[sqlite3.Row], rows):
+        family, agent_id, at = cast(tuple[str, str, str], tuple(row))
+        agent = ClaudeSession(machine, agent_id) if family == "claude" else CodexThread(machine, agent_id)
+        assignment = Assignment(datetime.fromisoformat(at), "producer", None)
+        evidence[agent] = (*evidence.get(agent, ()), assignment)
+    return evidence
+
+
 def role_source(path: Path) -> tuple[RoleLog, SourceState]:
     try:
         if not path.exists():
@@ -1061,7 +1466,7 @@ def save_turn_source(db: sqlite3.Connection, machine: str, family: SourceFamily,
 
 
 def source_line(machine: str, source: str, added: int, state: SourceState, detail: str = "") -> None:
-    unit = "turns" if source in ("claude", "codex", "agents") else "outcomes"
+    unit = "turns" if source in ("claude", "codex", "agents", "document_jobs") else "outcomes"
     print(f"{machine} {source}: {added} {unit} added; {state.value}{detail}")
 
 
@@ -1097,33 +1502,125 @@ def source_paths(root: Path, family: LogFamily) -> tuple[tuple[Path, ...], Sourc
                 state = SourceState.PARTIAL
 
     find(root_entries, patterns)
-    return tuple(sorted(paths, key=lambda path: (path.parent.name == "subagents", path))), state
+    ordered = sorted(paths, key=lambda path: (path.parent.name == "subagents", path))
+    if family != "claude":
+        return tuple(ordered), state
+    unique: list[Path] = []
+    files: set[tuple[int, int]] = set()
+    for path in ordered:
+        try:
+            stat = path.stat()
+        except OSError:
+            state = SourceState.PARTIAL
+            continue
+        identity = (stat.st_dev, stat.st_ino)
+        if identity not in files:
+            files.add(identity)
+            unique.append(path)
+    return tuple(unique), state
+
+
+def codex_scan_paths(root: Path, contexts: dict[str, str | None]) -> tuple[dict[Path, str], SourceState]:
+    paths, state = source_paths(root, "codex")
+    groups: dict[str, list[Path]] = {}
+    for path in paths:
+        try:
+            info = path.stat()
+        except OSError:
+            state = SourceState.PARTIAL
+            continue
+        identity = f"{info.st_dev}:{info.st_ino}"
+        groups.setdefault(identity, []).append(path)
+    known: dict[str, dict[str, str]] = {}
+    cursor_sources: dict[Path, str] = {}
+    for path, context in contexts.items():
+        if context is not None and Path(path).is_relative_to(root):
+            fields = json_fields(context)
+            for identity, name in codex_source_names(Path(path), fields).items():
+                _ = known.setdefault(identity, {}).setdefault(name.opening_digest, name.basename)
+            identity = codex_source_identity(fields.get("identity"))
+            if identity is not None:
+                cursor_sources[Path(path)] = identity
+    sources: dict[Path, str] = {}
+    for identity, aliases in groups.items():
+        # The cursor follows the path. The turn key follows the file.
+        path = next((path for path in aliases if cursor_sources.get(path) == identity),
+                    next((path for path in aliases if str(path) in contexts), aliases[0]))
+        basename = uncompressed_path(path).name
+        candidates = known.get(identity, {})
+        if any(name != basename for name in candidates.values()):
+            # A new file can reuse a deleted file's inode.
+            try:
+                with open_transcript(path) as source:
+                    digest = codex_opening_digest(source.readline())
+            except OSError:
+                state = SourceState.PARTIAL
+                continue
+            basename = candidates.get(digest, basename)
+        sources[path] = basename
+    return sources, state
+
+
+def job_usage_paths() -> tuple[tuple[Path, ...], SourceState]:
+    try:
+        return tuple(sorted(path for path in job_usage_folder().iterdir() if path.suffix == ".json")), SourceState.READY
+    except FileNotFoundError:
+        return (), SourceState.MISSING
+    except OSError:
+        return (), SourceState.UNREADABLE
+
+
+def local_job_usage(db: sqlite3.Connection, machine: str) -> None:
+    paths, state = job_usage_paths()
+    if state is SourceState.MISSING:
+        return
+    added = 0
+    for path in paths:
+        try:
+            receipt = decode_job_usage(json_fields(path.read_bytes()), path.name)
+            added += save_job_usage(db, machine, receipt)
+        except (OSError, ValueError) as error:
+            state = SourceState.PARTIAL
+            print(f"usage collect: {path.name}: {' '.join(str(error).splitlines())}", file=sys.stderr)
+    with db:
+        save_turn_source(db, machine, "document_jobs", state)
+    source_line(machine, "document_jobs", added, state)
 
 
 def collect_local(db: sqlite3.Connection, args: CommandLine) -> None:
     claude, claude_state = source_paths(args.claude_root, "claude")
-    codex, codex_state = source_paths(args.codex_root, "codex")
+    cursors = cast(Iterable[sqlite3.Row], db.execute("SELECT path, context FROM cursors WHERE machine = ?",
+                                                   (args.machine,)))
+    codex, codex_state = codex_scan_paths(args.codex_root, {cast(str, row[0]): cast(str | None, row[1])
+                                                          for row in cursors})
     history, history_state = source_paths(history_root() / "runs", "history")
     log, log_state = role_source(args.agents_log)
-    resolver = RoleResolver(log, known_sessions(db, args.machine, claude), local_directors(args.machine))
+    producers = producer_starts(db, args.machine)
+    resolver = RoleResolver(log, known_sessions(db, args.machine, claude), local_directors(args.machine),
+                            producers=producers)
     with db:
         if log_state is not SourceState.UNREADABLE:
             reattribute(db, args.machine, resolver)
         save_role_source(db, args.machine, log, log_state)
-    sources: tuple[tuple[LogFamily, tuple[Path, ...], SourceState], ...] = (
-        ("claude", claude, claude_state), ("codex", codex, codex_state), ("history", history, history_state))
-    for family, paths, state in sources:
+    sources: dict[LogFamily, tuple[Iterable[Path], SourceState]] = {
+        "claude": (claude, claude_state),
+        "codex": (codex, codex_state),
+        "history": (history, history_state),
+    }
+    for family, (paths, state) in sources.items():
         added = 0
         for path in paths:
             try:
                 added += (collect_history_file(db, args.machine, path) if family == "history"
-                          else collect_file(db, args.machine, str(path), path, family, resolver))
+                          else collect_file(db, args.machine, str(path), path, family, resolver,
+                                            codex_name=codex.get(path) if family == "codex" else None))
             except OSError:
                 state = SourceState.PARTIAL
         with db:
             save_turn_source(db, args.machine, family, state)
         source_line(args.machine, family, added, state)
     source_line(args.machine, "agents", 0, log_state, f"; {len(log.problems)} problems")
+    local_job_usage(db, args.machine)
 
 
 # Only the bootstrap is a separate program; all reading uses this module.
@@ -1145,7 +1642,7 @@ for name, source in request['modules'].items():
 """ + call + "\n"
 
 
-REMOTE_BOOTSTRAP = bootstrap_program("sys.modules['scripts.usage.collect'].read_mac(request['cursors'])")
+REMOTE_BOOTSTRAP = bootstrap_program("sys.modules['scripts.usage.collect'].read_mac(request['cursors'], request['contexts'])")
 
 
 def emit_remote(record: dict[str, object]) -> None:
@@ -1205,11 +1702,12 @@ def history_record(event: RunHistoryEvent) -> dict[str, object]:
             "fields": {name: history_column(event, name) for name in event.fields}}
 
 
-def read_mac(offsets: dict[str, int]) -> None:
+def read_mac(offsets: dict[str, int], contexts: dict[str, str]) -> None:
     """Run from the in-memory modules on the Mac; never open a database there."""
     home = Path.home()
     claude, claude_state = source_paths(home / ".claude/projects", "claude")
-    codex, codex_state = source_paths(home / ".codex/sessions", "codex")
+    codex_contexts: dict[str, str | None] = {path: contexts.get(path) for path in offsets}
+    codex, codex_state = codex_scan_paths(home / ".codex/sessions", codex_contexts)
     history, history_state = source_paths(history_root() / "runs", "history")
     emit_remote({"type": "manifest", "claude": [str(path) for path in claude],
                  "claude_state": claude_state.value, "codex_state": codex_state.value,
@@ -1221,26 +1719,44 @@ def read_mac(offsets: dict[str, int]) -> None:
                          "at": assignment.at.isoformat(), "role": assignment.role,
                          "approximate": assignment.approximate})
     emit_remote({"type": "attribution_ready"})
-    sources: tuple[tuple[LogFamily, tuple[Path, ...]], ...] = (
-        ("claude", claude), ("codex", codex), ("history", history))
-    for family, paths in sources:
+    sources: dict[LogFamily, Iterable[Path]] = {"claude": claude, "codex": codex, "history": history}
+    for family, paths in sources.items():
         for path in paths:
             name = str(path)
             try:
                 previous = offsets.get(name, 0)
-                if path.stat().st_size == previous:
+                if family != "codex" and path.stat().st_size == previous:
                     continue
-                emit_remote({"type": "file", "kind": family, "path": name})
-                values = (read_history_file("mac", path, previous) if family == "history"
-                          else read_file("mac", path, family, previous))
+                if family == "codex":
+                    # Read legacy cursors again to record the source identity.
+                    saved = contexts.get(name, "")
+                    values = read_file("mac", path, family, previous if saved else 0, saved, codex_name=codex[path])
+                else:
+                    values = (read_history_file("mac", path, previous) if family == "history"
+                              else read_file("mac", path, family, previous))
+                started = False
                 for value in values:
+                    if not started:
+                        emit_remote({"type": "file", "kind": family, "path": name})
+                        started = True
                     record: dict[str, object] = ({"type": "cursor", "offset": value.offset}
                                                  if isinstance(value, FileCursor) else history_record(value)
                                                  if isinstance(value, RunHistoryEvent) else measurement_record(value))
                     record.update(path=name, family=family)
+                    if family == "codex" and isinstance(value, FileCursor):
+                        record["context"] = value.context
                     emit_remote(record)
             except OSError:
                 emit_remote({"type": "problem", "family": family, "path": name})
+    receipts, state = job_usage_paths()
+    for path in receipts:
+        try:
+            receipt = decode_job_usage(json_fields(path.read_bytes()), path.name)
+            emit_remote({"type": "job_usage", "name": path.name, "receipt": encode_job_usage(receipt)})
+        except (OSError, ValueError):
+            state = SourceState.PARTIAL
+    if state is not SourceState.MISSING:
+        emit_remote({"type": "job_usage_state", "state": state.value})
 
 
 class RemoteReadFailed(Exception):
@@ -1440,6 +1956,8 @@ class MacReadProgress:
     totals: dict[LogFamily, int] = field(default_factory=lambda: {family: 0 for family in LOG_FAMILIES})
     completed_files: int = 0
     role_snapshot: RoleSourceSnapshot | RoleSnapshotPending = field(default_factory=RoleSnapshotPending)
+    job_state: SourceState = SourceState.MISSING
+    job_turns: int = 0
 
 
 def receive_measurements(db: sqlite3.Connection, records: Iterator[dict[str, object]],
@@ -1451,7 +1969,9 @@ def receive_measurements(db: sqlite3.Connection, records: Iterator[dict[str, obj
             if remote_string(record, "path") != path or remote_string(record, "family") != family:
                 raise RemoteReadFailed("remote file changed before its cursor")
             if record.get("type") == "cursor":
-                save_cursor(db, machine, path, FileCursor(remote_integer(record, "offset")))
+                context = record.get("context")
+                save_cursor(db, machine, path, FileCursor(remote_integer(record, "offset"),
+                                                          context if isinstance(context, str) else None))
                 return added
             if record.get("type") == "problem":
                 raise RemoteFileUnreadable()
@@ -1496,13 +2016,29 @@ def consume_remote(db: sqlite3.Connection, lines: Iterable[str], machine: str, s
         if record_type == "attribution_ready":
             if attribution_ready or not isinstance(snapshot, RoleSourceSnapshot):
                 raise RemoteReadFailed("unexpected remote attribution marker")
-            resolver = RoleResolver(snapshot.log, known_sessions(db, machine, paths), directors)
+            resolver = RoleResolver(snapshot.log, known_sessions(db, machine, paths), directors,
+                                    producers=producer_starts(db, machine))
             with db:
                 if snapshot.state is not SourceState.UNREADABLE:
                     reattribute(db, machine, resolver)
                 save_role_source(db, machine, snapshot.log, snapshot.state)
             progress.role_snapshot = snapshot
             attribution_ready = True
+            continue
+        if record_type == "job_usage" and attribution_ready:
+            try:
+                receipt = decode_job_usage(remote_object(record, "receipt"), remote_string(record, "name"))
+                progress.job_turns += save_job_usage(db, machine, receipt)
+                progress.completed_files += 1
+                if progress.job_state is SourceState.MISSING:
+                    progress.job_state = SourceState.READY
+            except (ValueError, RemoteReadFailed):
+                progress.job_state = SourceState.PARTIAL
+            continue
+        if record_type == "job_usage_state" and attribution_ready:
+            state = remote_state(record, "state")
+            if progress.job_state is not SourceState.PARTIAL:
+                progress.job_state = state
             continue
         if record_type == "director":
             if attribution_ready or isinstance(snapshot, RoleSnapshotPending):
@@ -1544,7 +2080,7 @@ def consume_remote(db: sqlite3.Connection, lines: Iterable[str], machine: str, s
     raise RemoteReadFailed("remote command status missing")
 
 
-def reader_payload(offsets: dict[str, int]) -> str:
+def reader_payload(offsets: dict[str, int], contexts: dict[str, str] | None = None) -> str:
     root = Path(__file__).resolve().parents[2]
     # The bootstrap runs each module in this order, so collect comes after its imports.
     modules = {name: (root / relative).read_text(encoding="utf-8") for name, relative in (
@@ -1555,7 +2091,7 @@ def reader_payload(offsets: dict[str, int]) -> str:
         ("scripts.usage.rollouts", "scripts/usage/rollouts.py"),
         ("scripts.usage.collect", "scripts/usage/collect.py"),
     )}
-    return json.dumps({"modules": modules, "cursors": offsets}, separators=(",", ":"))
+    return json.dumps({"modules": modules, "cursors": offsets, "contexts": contexts or {}}, separators=(",", ":"))
 
 
 def collect_mac(db: sqlite3.Connection) -> None:
@@ -1563,14 +2099,20 @@ def collect_mac(db: sqlite3.Connection) -> None:
 
     machine = "mac"
     progress = MacReadProgress()
-    cursor_rows = db.execute("SELECT path, offset FROM cursors WHERE machine = ?", (machine,))
-    offsets = {cast(str, row[0]): cast(int, row[1])
-               for row in cast(Iterable[sqlite3.Row], cursor_rows)}
+    cursors = cast(Iterable[sqlite3.Row], db.execute("SELECT path, offset, context FROM cursors WHERE machine = ?",
+                                                   (machine,)))
+    offsets: dict[str, int] = {}
+    contexts: dict[str, str] = {}
+    for row in cursors:
+        path, offset, context = cast(tuple[str, int, str | None], tuple(row))
+        offsets[path] = offset
+        if context is not None:
+            contexts[path] = context
     command = shlex.join(("python3", "-c", REMOTE_BOOTSTRAP)) + '; printf "\\nrc=%s\\n" "$?"'
     detail = ""
     ssh_detail = ""
     try:
-        payload = reader_payload(offsets)
+        payload = reader_payload(offsets, contexts)
         with build_folders.tool_folder("usage-mac") as directory, tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace") as errors:
             process: subprocess.Popen[str] = subprocess.Popen(
                 ["ssh", "-o", "BatchMode=yes", MAC_HOST, command],
@@ -1599,6 +2141,8 @@ def collect_mac(db: sqlite3.Connection) -> None:
     except (OSError, UnicodeError, RemoteReadFailed) as error:
         state = SourceState.PARTIAL if progress.completed_files else SourceState.UNREACHABLE
         progress.states = {family: state for family in LOG_FAMILIES}
+        if progress.job_state is not SourceState.MISSING:
+            progress.job_state = SourceState.PARTIAL
         detail = " (" + (ssh_detail or " ".join(str(error).splitlines())) + ")"
         if isinstance(progress.role_snapshot, RoleSnapshotPending):
             with db:
@@ -1609,8 +2153,12 @@ def collect_mac(db: sqlite3.Connection) -> None:
     with db:
         for family in LOG_FAMILIES:
             save_turn_source(db, machine, family, progress.states[family])
+        if progress.job_state is not SourceState.MISSING:
+            save_turn_source(db, machine, "document_jobs", progress.job_state)
     for family in LOG_FAMILIES:
         source_line(machine, family, progress.totals[family], progress.states[family], detail)
+    if progress.job_state is not SourceState.MISSING:
+        source_line(machine, "document_jobs", progress.job_turns, progress.job_state, detail)
     snapshot = progress.role_snapshot
     if isinstance(snapshot, RoleSourceSnapshot):
         source_line(machine, "agents", 0, snapshot.state, f"; {len(snapshot.log.problems)} problems")
@@ -1740,6 +2288,7 @@ def collect_pass(args: CommandLine) -> int:
         _ = db.execute("PRAGMA journal_mode=WAL")
         _ = db.executescript(SCHEMA)
         migrate_store(db)
+        import_producer_starts(db)
         collect_local(db, args)
         if args.no_mac:
             with db:

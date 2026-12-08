@@ -441,6 +441,38 @@ def list_destination(item: ReviewItem) -> investigation.ListDestination | invest
     return item.moved_report
 
 
+def refresh_card_owner(root: Path, snapshot: ReviewSnapshot, key: str) -> ReviewSnapshot:
+    """Reload a test card and its owner when the user opens it."""
+    from scripts.production.development_roles import is_test_role
+
+    item = snapshot.records.get(key)
+    if item is None or not any(is_test_role(row.name) for row in snapshot.members.rows):
+        return snapshot
+    recipients = review_action_recipients(item, snapshot.members)
+    identities = {item.owner, *(identity for route in recipients.values() for identity in route)}
+    test_ids = {identity for identity in identities
+                if (row := snapshot.members.by_id(identity)) is not None and is_test_role(row.name)}
+    if not test_ids:
+        return snapshot
+    members = staff.authority_snapshot()
+    try:
+        current = review_items.read_current(root, item, members)
+    except (FileNotFoundError, review_items.ReviewRecordMissing) as error:
+        raise LookupError("This item is no longer on the list.") from error
+    current = review_items.normalize_times(current, snapshot.zone)
+    if current == item and all(page_frame.console_owner(members, identity) == page_frame.console_owner(snapshot.members, identity)
+                               for identity in test_ids):
+        return snapshot
+    item = current
+    records = {**snapshot.records, key: item}
+    names = staff_names.StaffNames(members)
+    assets = dict(snapshot.assets)
+    retain_asset(item, assets)
+    entry = card_entry(item, members, names, snapshot.zone)
+    entries = [entry if saved["key"] == key else saved for saved in snapshot.entries]
+    return replace(snapshot, records=records, entries=entries, members=members, names=names, assets=assets)
+
+
 def report_url(destination: investigation.ListDestination) -> str:
     return page_frame.STUDIO_PAGE_PATH + page_frame.list_item_fragment(destination.keeper, destination.number)
 
@@ -2324,8 +2356,10 @@ def details(item: ReviewItem, inputs: ReviewBodyInputs, *,
 
 
 def owner_name(item: ReviewItem, members: staff.StaffSnapshot) -> str:
-    return (review_items.OWNER_UNAVAILABLE if isinstance(item.source, review_items.UnownedQuestionSource)
-            else review_items.owner_name(item.owner, members))
+    if isinstance(item.source, review_items.UnownedQuestionSource):
+        return review_items.OWNER_UNAVAILABLE
+    row = page_frame.owner_row(members, item.owner)
+    return row.name if row is not None else review_items.owner_name(item.owner, members)
 
 
 def render(root: Path, *, show: str = 'open') -> bytes:

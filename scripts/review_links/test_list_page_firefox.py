@@ -15,7 +15,7 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import BinaryIO, Literal, cast, override
+from typing import BinaryIO, cast, override
 from unittest.mock import patch
 from urllib.parse import urlencode, urlsplit
 from scripts.agents.remote import local_machine
@@ -3334,6 +3334,9 @@ async function reloadAndRetry(number,expected){
  if(frame.contentDocument===previous) throw new Error('The browser did not reload.');
  openIfClosed(number);
  await until(()=>retries(number).length===expected.length,'Restore the pending retries.');
+ if([...frame.contentDocument.querySelectorAll('[role=status]')]
+  .some(status=>status.textContent.includes('The sender has not confirmed delivery.')))
+  throw new Error('The reload showed a delivery error.');
  draft(number,'New draft.');
  for(const [words,recipient,label,what=''] of expected){
   const matches=row=>retryText(row)===words && (retryWhat(row)?.textContent ?? '')===what;
@@ -3396,12 +3399,15 @@ const park=preset=>card=>{
         tries = conf.read("review_links").whole("delivery_tries")
         attempts: dict[tuple[staff.StaffId, str], int] = {}
 
-        def send(recipient: staff.StaffId, _sender: str, message: str, *, key: str, **_options: str) -> Literal["pending"] | None:
+        def send(recipient: staff.StaffId, _sender: str, message: str, *, key: str,
+                 **_options: str) -> change_page.DeliveryOutcome:
             delivery = recipient, key
             attempts[delivery] = attempts.get(delivery, 0) + 1
             pending_tries = tries if "Words for second Park." in message else int(
                 "Words for first Park." in message or recipient == OWNER.id)
-            return "pending" if attempts[delivery] <= pending_tries else None
+            if attempts[delivery] <= pending_tries:
+                return change_page.DeliveryUnconfirmed()
+            return change_page.DeliveryConfirmed()
 
         with (patch.object(serve, "ReviewLinksHandler", Probe),
               patch.object(review_page.ReviewSnapshotCache, "start"),
