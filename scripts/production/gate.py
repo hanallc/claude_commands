@@ -3541,8 +3541,8 @@ class NightlyAlertSent:
 
 
 @dataclass(frozen=True)
-class NightlyPushPending:
-    """An old result with no record of which service ran the check."""
+class LegacyNightlyPushIneligible:
+    """The saved result has no service identity and cannot send a push."""
 
 
 @dataclass(frozen=True)
@@ -3571,7 +3571,7 @@ class NightlyRedResult:
     tests: str
     received: NightlyNoticeUnreceived | NightlyNoticeReceived = NightlyNoticeUnreceived()
     assignment: NightlyFixUnassigned | NightlyFixAssigned = NightlyFixUnassigned()
-    delivery: NightlyPushPending | NightlyPushSuppressed | NightlyPushWaitingForAssignment | NightlyPushAccepted = (
+    delivery: LegacyNightlyPushIneligible | NightlyPushSuppressed | NightlyPushWaitingForAssignment | NightlyPushAccepted = (
         NightlyPushSuppressed())
     alerted: NightlyAlertUnsent | NightlyAlertSent = NightlyAlertUnsent()
 
@@ -3651,7 +3651,7 @@ def read_nightly_red(path: Path) -> NightlyRedResult:
     failures = record.lines(saved, "failures")
     identity = record.identity(saved)
     received, delivery = (record.table(saved.get(key)) for key in ("received", "delivery"))
-    push: NightlyPushPending | NightlyPushSuppressed | NightlyPushWaitingForAssignment | NightlyPushAccepted
+    push: LegacyNightlyPushIneligible | NightlyPushSuppressed | NightlyPushWaitingForAssignment | NightlyPushAccepted
     if "after" in delivery:
         push = NightlyPushWaitingForAssignment(record.at(delivery, "after"))
     elif delivery.get("suppressed") is True:
@@ -3659,7 +3659,7 @@ def read_nightly_red(path: Path) -> NightlyRedResult:
     elif delivery:
         push = NightlyPushAccepted(record.at(delivery, "at"))
     else:
-        push = NightlyPushPending()
+        push = LegacyNightlyPushIneligible()
     return NightlyRedResult(identity, record.text(saved, "branch"), record.text(saved, "tree"),
         record.at(saved, "finished"), failures, record.text(saved, "types"), record.text(saved, "tests"),
         NightlyNoticeReceived(record.at(received, "at")) if received else NightlyNoticeUnreceived(),
@@ -3734,14 +3734,14 @@ def assign_nightly_red(unit: str, identity: str = "") -> int:
     return 0
 
 
-def alert_nightly_unassigned(result: NightlyRedResult) -> NightlyRedResult:
+def alert_nightly_unassigned(directory: Path, result: NightlyRedResult) -> bool:
     """Tell the production owner once in each assignment window that a red result has no assigned fix."""
 
     window = timedelta(minutes=conf.read("gate").whole("nightly_assign_minutes"))
     now = datetime.now(UTC)
     since = datetime.fromisoformat(result.alerted.at if isinstance(result.alerted, NightlyAlertSent) else result.finished)
     if now - since < window:
-        return result
+        return False
     owner = nightly_owner_name(GateArguments(merge_branch=result.branch))
     minutes = int((now - datetime.fromisoformat(result.finished)).total_seconds() // 60)
     job = read_step_names().shown("test-nightly")
@@ -3751,33 +3751,35 @@ def alert_nightly_unassigned(result: NightlyRedResult) -> NightlyRedResult:
         + f"Assign the fix: gate.py nightly-assigned --result {result.id} --unit UNIT.")
     print(f"Nightly assignment alert: {outcome}", flush=True)
     if outcome != f"told {owner}":
-        return result
-    return replace(result, alerted=NightlyAlertSent(now.isoformat()))
+        return False
+    save_nightly_red(directory, replace(result, alerted=NightlyAlertSent(now.isoformat())))
+    return True
+
+
+def check_nightly_reds(check: Callable[[Path, NightlyRedResult], bool], error_label: str) -> tuple[bool, bool]:
+    if not (gate_state_dir() / "nightly-red").is_dir():
+        return False, False
+    changed = failed = False
+    with nightly_red_lock() as directory:
+        for path in sorted(directory.glob("*.json")):
+            try:
+                result = read_nightly_red(path)
+                if isinstance(result.assignment, NightlyFixUnassigned):
+                    changed = check(directory, result) or changed
+            except (GateRefused, ImportError, OSError, ValueError, subprocess.SubprocessError) as error:
+                print(f"{error_label}: {error}", file=sys.stderr)
+                failed = True
+    return changed, failed
 
 
 def check_nightly_assignments() -> int:
-    changed, failed = alert_main_red_unassigned()
-    if (gate_state_dir() / "nightly-red").is_dir():
-        with nightly_red_lock() as directory:
-            for path in sorted(directory.glob("*.json")):
-                try:
-                    result = read_nightly_red(path)
-                    if isinstance(result.assignment, NightlyFixUnassigned):
-                        try:
-                            alerted = alert_nightly_unassigned(result)
-                            if alerted is not result:
-                                save_nightly_red(directory, alerted)
-                                changed = True
-                                result = alerted
-                        except (GateRefused, ImportError, OSError, ValueError, subprocess.SubprocessError) as error:
-                            print(f"Nightly assignment alert: {error}", file=sys.stderr)
-                            failed = True
-                        changed = send_nightly_red(directory, result) or changed
-                except (GateRefused, ImportError, OSError, ValueError, subprocess.SubprocessError) as error:
-                    print(f"Nightly result check: {error}", file=sys.stderr)
-                    failed = True
-    print("done" if changed else "unchanged")
-    return int(failed)
+    # Try the main-red lock before the nightly scan.
+    with main_red_lock() if (gate_state_dir() / "main-red").is_dir() else nullcontext() as directory:
+        pushed, push_failed = check_nightly_reds(send_nightly_red, "Nightly result check")
+        main_alerted, main_failed = alert_main_red_unassigned(directory) if directory is not None else (False, False)
+    alerted, alert_failed = check_nightly_reds(alert_nightly_unassigned, "Nightly assignment alert")
+    print("done" if pushed or main_alerted or alerted else "unchanged")
+    return int(push_failed or main_failed or alert_failed)
 
 
 MAIN_REF = "refs/remotes/origin/main"
@@ -4033,34 +4035,31 @@ def assign_main_red(row: staff.StaffRow, identity: str) -> int:
     return 0
 
 
-def alert_main_red_unassigned() -> tuple[bool, bool]:
+def alert_main_red_unassigned(directory: Path) -> tuple[bool, bool]:
     """Tell the team once in each assignment window that an open main red result has no assigned fix."""
-    if not (gate_state_dir() / "main-red").is_dir():
-        return False, False
     changed = failed = False
     window = timedelta(minutes=conf.read("gate").whole("nightly_assign_minutes"))
-    with main_red_lock() as directory:
-        for path in sorted(directory.glob("*.json")):
-            try:
-                result = read_main_red(path)
-                now = datetime.now(UTC)
-                since = datetime.fromisoformat(result.alerted.at if isinstance(result.alerted, NightlyAlertSent)
-                                               else result.finished)
-                if (not isinstance(result.assignment, NightlyFixUnassigned) or not isinstance(result.closed, MainRedOpen)
-                        or now - since < window):
-                    continue
-                minutes = int((now - datetime.fromisoformat(result.finished)).total_seconds() // 60)
-                outcome = showrunners.tell(result.team, f"main-red-unassigned:{result.id}",
-                    f"Test module {result.module} is red on main since commit {result.commit[:10]}"
-                    + f" and has no assigned fix after {minutes} minutes."
-                    + f" Assign the fix: gate.py nightly-assigned --result {result.id} --unit UNIT.", sender="gate")
-                print(f"Main red assignment alert: {outcome}", flush=True)
-                if outcome == f"told {result.team}":
-                    save_main_red(directory, replace(result, alerted=NightlyAlertSent(now.isoformat())))
-                    changed = True
-            except (GateRefused, OSError, ValueError, subprocess.SubprocessError) as error:
-                print(f"Main red result check: {error}", file=sys.stderr)
-                failed = True
+    for path in sorted(directory.glob("*.json")):
+        try:
+            result = read_main_red(path)
+            now = datetime.now(UTC)
+            since = datetime.fromisoformat(result.alerted.at if isinstance(result.alerted, NightlyAlertSent)
+                                           else result.finished)
+            if (not isinstance(result.assignment, NightlyFixUnassigned) or not isinstance(result.closed, MainRedOpen)
+                    or now - since < window):
+                continue
+            minutes = int((now - datetime.fromisoformat(result.finished)).total_seconds() // 60)
+            outcome = showrunners.tell(result.team, f"main-red-unassigned:{result.id}",
+                f"Test module {result.module} is red on main since commit {result.commit[:10]}"
+                + f" and has no assigned fix after {minutes} minutes."
+                + f" Assign the fix: gate.py nightly-assigned --result {result.id} --unit UNIT.", sender="gate")
+            print(f"Main red assignment alert: {outcome}", flush=True)
+            if outcome == f"told {result.team}":
+                save_main_red(directory, replace(result, alerted=NightlyAlertSent(now.isoformat())))
+                changed = True
+        except (GateRefused, OSError, ValueError, subprocess.SubprocessError) as error:
+            print(f"Main red result check: {error}", file=sys.stderr)
+            failed = True
     return changed, failed
 
 

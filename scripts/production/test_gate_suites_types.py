@@ -745,6 +745,48 @@ class NightlyPushTests(unittest.TestCase):
                 self.assertEqual(sent.call_count, expected)
             self.assertIsInstance(gate.read_nightly_red(path).delivery, gate.NightlyPushAccepted)
 
+    def test_nightly_check_sends_the_due_push_before_owner_alerts(self) -> None:
+        finished = datetime(2026, 11, 11, 8, 0, tzinfo=UTC)
+        deadline = finished + timedelta(minutes=30)
+        older = finished - timedelta(days=1)
+        for backlog in ("nightly-red", "main-red"):
+            with (self.subTest(backlog=backlog), tempfile.TemporaryDirectory() as directory,
+                  mock.patch.dict(os.environ, {"GATE_STATE_DIR": directory}),
+                  self.execution(gate.GateRun((), 0, 0)) as sent, mock.patch.object(gate, "datetime", NightlyClock),
+                  redirect_stdout(io.StringIO())):
+                state = Path(directory)
+                nightly = state / "nightly-red"
+                nightly.mkdir()
+                due = gate.NightlyRedResult("due", "main", self.tree, finished.isoformat(), (),
+                    "failed", "not part of this check", delivery=gate.NightlyPushWaitingForAssignment(deadline.isoformat()))
+                gate.save_nightly_red(nightly, due)
+                if backlog == "nightly-red":
+                    gate.save_nightly_red(nightly, gate.NightlyRedResult("a-older", "main", self.tree,
+                        older.isoformat(), (), "failed", "not part of this check",
+                        delivery=gate.NightlyPushAccepted(older.isoformat())))
+                else:
+                    main = state / "main-red"
+                    main.mkdir()
+                    gate.save_main_red(main, gate.MainRedResult("older", "test/example.py", self.commit,
+                        self.tree, self.commit, older.isoformat(), "sdlc", ()))
+
+                def tell(owner: str, _key: str, _text: str, *, sender: str = "") -> str:
+                    del sender
+                    sent.assert_called_once()
+                    self.assertIsInstance(gate.read_nightly_red(nightly / "due.json").delivery, gate.NightlyPushAccepted)
+                    return f"told {owner}"
+
+                NightlyClock.current = deadline
+                with mock.patch.object(showrunners, "tell", side_effect=tell) as alerts:
+                    if backlog == "main-red":
+                        with gate.main_red_lock(), redirect_stderr(io.StringIO()):
+                            self.assertEqual(gate.main(["nightly-check"]), 1)
+                        alerts.assert_not_called()
+                        sent.assert_not_called()
+                    self.assertEqual(gate.main(["nightly-check"]), 0)
+                sent.assert_called_once()
+                self.assertEqual(alerts.call_count, 2)
+
     def test_an_unassigned_red_alerts_the_production_owner_each_window_until_assigned(self) -> None:
         run = gate.GateRun((gate.GateJobResult("types", "basedpyright", 1, 0, "",
             kind=gate.GateJobKind.TYPE_CHECK),), 0, 0)

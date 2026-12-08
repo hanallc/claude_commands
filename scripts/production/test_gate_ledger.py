@@ -696,7 +696,7 @@ class MergeGateLedgerTests(MergeGateFixture):
                     state.mkdir(parents=True)
                     gate.save_nightly_red(state, gate.NightlyRedResult("legacy", "main", "trial-tree",
                         (now - timedelta(days=1)).isoformat(), ("types/basedpyright",), "failed", "not part of this check",
-                        delivery=gate.NightlyPushPending()))
+                        delivery=gate.LegacyNightlyPushIneligible()))
                 else:
                     run = gate.GateRun((passed if case == "success" else failed,), 0, 0)
                     with (mock.patch.object(gate, "run_gate_suites", return_value=run),
