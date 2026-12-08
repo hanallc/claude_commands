@@ -296,8 +296,7 @@ class AccountsConfigurationTests(unittest.TestCase):
             with patch.dict(os.environ, {"CONF_DIR": temporary}):
                 account_config = conf.read("accounts")
                 configured = account_config.values()
-                typed_parsers = {agent_accounts.CLAUDE_CREDIT_USE_KEY: agent_accounts.parse_claude_credit_accounts,
-                                 "codex_workers.move_to_claude": conf.on_off}
+                typed_parsers = {agent_accounts.CLAUDE_CREDIT_USE_KEY: agent_accounts.parse_claude_credit_accounts}
                 readers: dict[str, set[str]] = {key: {"value"} for key in typed_parsers}
                 sources = [*(root / "scripts/accounts").glob("*.py"), *(root / "scripts/whoami").glob("*.py")]
                 for source in sources:
@@ -10897,8 +10896,9 @@ class PickerTests(unittest.TestCase):
             "why": "manual", "scope": "group", "window": "unknown", "cause": "by hand"}
         moves.append_move(request)
         stamp = self.now.isoformat()
-        moves.append_routing(moves.RoutedToClaude(kind="routed to claude", at=stamp, tool="codex",
-            fallback_at=stamp, owner="codex1", cause="credits off", why="credits off", moved=["direct", "fix"]))
+        with moves.store_file().open("a", encoding="utf-8") as output:
+            _ = output.write(json.dumps(dict(kind="routed to claude", at=stamp, tool="codex",
+                fallback_at=stamp, owner="codex1", cause="credits off", why="credits off", moved=["direct", "fix"])) + "\n")
         with patch.object(accounts, "datetime", PickerTime):
             text = accounts.status_report(detail=True)
         self.assertIn("by hand", text)
@@ -10909,13 +10909,17 @@ class PickerTests(unittest.TestCase):
         self.assertIn("direct", routing)
         self.assertIn("— open", routing)
         self.assertNotIn("routed to claude", text.split("Codex work routing:", 1)[0])
-        moves.append_routing(moves.RoutedBack(kind="routed back", at=stamp, tool="codex",
-            fallback_at=stamp, owner="codex1", restored=["direct"], kept=["fix"]))
         failed_at = (self.now + timedelta(minutes=1)).isoformat()
-        moves.append_routing(moves.RoutedToClaude(kind="routed to claude", at=failed_at, tool="codex",
-            fallback_at=failed_at, owner="unknown", cause="refusal", why="Codex refused work for quota", moved=["direct"]))
-        moves.append_routing(moves.RoutingNotRestored(kind="routing not restored", at=failed_at, tool="codex",
-            fallback_at=failed_at, owner="unknown", outcome="failed", restored=[], kept=[], failed=["worker (unreadable)"]))
+        with moves.store_file().open("a", encoding="utf-8") as output:
+            for row in (
+                dict(kind="routed back", at=stamp, tool="codex", fallback_at=stamp, owner="codex1",
+                     restored=["direct"], kept=["fix"]),
+                dict(kind="routed to claude", at=failed_at, tool="codex", fallback_at=failed_at, owner="unknown",
+                     cause="refusal", why="Codex refused work for quota", moved=["direct"]),
+                dict(kind="routing not restored", at=failed_at, tool="codex", fallback_at=failed_at, owner="unknown",
+                     outcome="failed", restored=[], kept=[], failed=["worker (unreadable)"]),
+            ):
+                _ = output.write(json.dumps(row) + "\n")
         with patch.object(accounts, "datetime", PickerTime):
             routing = accounts.status_report(detail=True).split("Codex work routing:", 1)[1]
         self.assertEqual(routing.count("routed to claude"), 2)
@@ -10929,8 +10933,10 @@ class PickerTests(unittest.TestCase):
     def test_status_detail_shows_scheduled_claude_routing_as_auto(self) -> None:
         self.codex("default", "worker@example.invalid")
         stamp = self.now.isoformat()
-        moves.append_routing(moves.RoutedToClaude(kind="routed to claude", at=stamp, tool="codex",
-            fallback_at=stamp, owner="codex1", cause="auto", why="auto: workers-once", moved=["direct"]))
+        path = moves.store_file()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        _ = path.write_text(json.dumps(dict(kind="routed to claude", at=stamp, tool="codex",
+            fallback_at=stamp, owner="codex1", cause="auto", why="auto: workers-once", moved=["direct"])) + "\n")
         with patch.object(accounts, "datetime", PickerTime):
             text = accounts.status_report(detail=True)
         routing = text.split("Codex work routing:", 1)[1]

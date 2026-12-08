@@ -1145,9 +1145,10 @@ class MoveJournalTests(unittest.TestCase):
         failed_common: moves.MoveCommon = {**self.common(), "move_id": "failed"}
         moves.append_move(moves.FailedMove(**failed_common, kind="failed", reason="refused"))
         moves.append_move(unrelated)
-        moves.append_routing(moves.RoutedToClaude(kind="routed to claude", at=self.common()["at"],
-            tool="codex", fallback_at=self.common()["at"], owner="codex1", cause="auto",
-            why="auto: workers-claude", moved=["direct"]))
+        with moves.store_file().open("a", encoding="utf-8") as output:
+            _ = output.write(json.dumps(dict(kind="routed to claude", at=self.common()["at"],
+                tool="codex", fallback_at=self.common()["at"], owner="codex1", cause="auto",
+                why="auto: workers-claude", moved=["direct"])) + "\n")
         evidence = moves.recorded_auto_entries()
         self.assertIsInstance(evidence, moves.RecordedAutoEntries)
         assert isinstance(evidence, moves.RecordedAutoEntries)
@@ -1192,19 +1193,13 @@ class MoveJournalTests(unittest.TestCase):
         self.assertFalse(recovery.exists())
         self.assertTrue(any(call.args[1] == fcntl.LOCK_EX for call in flock.call_args_list))
 
-    def test_move_and_routing_appends_write_one_complete_encoded_line(self) -> None:
+    def test_move_append_writes_one_complete_encoded_line(self) -> None:
         with patch.object(os, "write", wraps=os.write) as write:
             moves.append_move(self.requested())
         write.assert_called_once()
         line = cast(bytes, write.call_args.args[1])
         self.assertTrue(line.endswith(b"\n"))
         self.assertEqual(json.loads(line)["move_id"], "transition-1")
-        with patch.object(os, "write", wraps=os.write) as write:
-            moves.append_routing(moves.RoutedToClaude(kind="routed to claude", at=self.common()["at"],
-                tool="codex", fallback_at=self.common()["at"], owner="codex1", cause="auto",
-                why="auto: route", moved=["direct"]))
-        write.assert_called_once()
-        self.assertTrue(cast(bytes, write.call_args.args[1]).endswith(b"\n"))
 
     def test_append_after_schema_invalid_torn_tail_preserves_readable_replay_history(self) -> None:
         """F003: syntactically valid JSON can still be an interrupted journal row."""
@@ -1551,23 +1546,6 @@ class MoveJournalTests(unittest.TestCase):
         self.assertIsInstance(loaded[-1].get("from"), moves.HomeAccountUnresolved)
         self.assertEqual(len(moves.read_journal()), len(raw))
         self.assertEqual(path.read_bytes(), original)
-
-    def test_routing_writes_once_per_kind_and_fallback_without_resolving_unknown_owner(self) -> None:
-        entry: moves.RoutedToClaude = {"kind": "routed to claude", "at": self.common()["at"],
-            "tool": "codex", "fallback_at": "2026-10-13T11:00:00Z", "owner": "unknown",
-            "cause": "credits off", "why": "credits off", "moved": ["direct", "fix"]}
-        moves.append_routing(entry)
-        moves.append_routing(entry)
-        recovery: moves.RoutedBack = {"kind": "routed back", "at": "2026-10-13T13:00:00Z",
-            "tool": "codex", "fallback_at": entry["fallback_at"], "owner": "unknown",
-            "restored": ["direct"], "kept": ["fix"]}
-        moves.append_routing(recovery)
-        moves.append_routing(recovery)
-        self.assertEqual(len(moves.store_file().read_text().splitlines()), 2)
-        self.assertEqual(moves.read_moves(), [])
-        self.assertEqual([entry["kind"] for entry in moves.read_journal()], ["routed to claude", "routed back"])
-        with self.assertRaises(ValueError):
-            moves.append_routing({**entry, "owner": "default"})
 
     def test_reader_skips_malformed_lines_and_keeps_later_valid_transitions(self) -> None:
         first = moves.WaitedMove(**self.common(), kind="waited", window="five_hour", reset="2026-10-13T12:19:00+00:00")
