@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
+from concurrent.futures import Future
 from dataclasses import replace
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -46,13 +47,13 @@ from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
 QUOTA_PLAN_KEY = plan_identity.PlanCredentials('AKIAFIXTUREEXAMPLE00', 'Fixture000' * 4,
                                                plan_identity.PlanAccount('aws', '123456789012'))
+FIXTURE_STOP_POLICY = 'arn:aws:iam::fixture-account:policy/fixture-stop'
 
 
 class LaunchStopLambdaTests(unittest.TestCase):
     def test_home_expiry_stops_at_the_limit_or_an_unknown_region(self) -> None:
         home, west = 'us-east-2', 'us-west-2'
         deployment = 'fixture-deployment'
-        policy = 'arn:aws:iam::123456789012:policy/fixture-stop'
 
         class FixtureClientError(OSError):
             pass
@@ -64,11 +65,12 @@ class LaunchStopLambdaTests(unittest.TestCase):
                 {'Key': 'ExpiresAt', 'Value': '0'},
             ]}
 
-        for total, unknown, check_only, regional in (
-            (16, False, False, False), (17, False, False, False),
-            (16, True, False, False), (16, True, True, False), (17, False, False, True),
+        for total, failure, check_only, regional in (
+            (16, '', False, False), (17, '', False, False),
+            (16, 'request', False, False), (16, 'request', True, False), (17, '', False, True),
+            (16, 'client', False, False), (16, 'short', False, False), (16, 'deadline', False, False),
         ):
-            with self.subTest(total=total, unknown=unknown, check_only=check_only, regional=regional):
+            with self.subTest(total=total, failure=failure, check_only=check_only, regional=regional):
                 commands: list[list[str]] = []
                 reads: list[str] = []
                 expired: list[str] = []
@@ -87,6 +89,8 @@ class LaunchStopLambdaTests(unittest.TestCase):
                     if service == 'iam':
                         return SimpleNamespace(attach_user_policy=attach_user_policy)
                     self.assertEqual(service, 'ec2')
+                    if region_name == west and failure == 'client':
+                        raise RuntimeError('fixture regional client failed')
 
                     def pages(*, Filters: list[dict[str, object]]) -> Generator[dict[str, object]]:
                         filters = {row['Name']: row['Values'] for row in Filters}
@@ -95,7 +99,7 @@ class LaunchStopLambdaTests(unittest.TestCase):
                             'tag:Workload': ['cloud-claude-gate'], 'instance-state-name': states})
                         if region_name:
                             reads.append(region_name)
-                        if region_name == west and unknown:
+                        if region_name == west and failure == 'request':
                             raise FixtureClientError('fixture regional request failed')
                         batches = (
                             [machine(9), machine(10, 'pending'), machine(11)],
@@ -120,33 +124,46 @@ class LaunchStopLambdaTests(unittest.TestCase):
                 def config(**options: object) -> dict[str, object]:
                     return options
 
-                modules = {'boto3': SimpleNamespace(client=client),
-                           'botocore.config': SimpleNamespace(Config=config),
-                           'botocore.exceptions': SimpleNamespace(BotoCoreError=OSError, ClientError=FixtureClientError)}
+                modules = {'boto3': SimpleNamespace(client=client,
+                               session=SimpleNamespace(Session=lambda: SimpleNamespace(client=client))),
+                           'botocore.config': SimpleNamespace(Config=config)}
                 environment = {'DEPLOYMENT': deployment}
                 if not regional:
                     environment.update(LAUNCH_STOP_LIMIT='17', LAUNCH_STOP_REGIONS=f'{home},{west}',
-                                       LAUNCH_STOP_POLICY=policy, SCALER_USER='fixture-scaler')
+                                       LAUNCH_STOP_POLICY=FIXTURE_STOP_POLICY, SCALER_USER='fixture-scaler')
                 template = deploy.region_gate_template() if regional else remote.read_record(deploy.TEMPLATE)
                 function = ledger.mapping(ledger.mapping(template['Resources'])['GateExpiryFunction'])
                 body = ledger.text(ledger.mapping(ledger.mapping(function['Properties'])['Code']), 'ZipFile')
                 scope: dict[str, object] = {}
+                remaining = {'deadline': (30_000, 7_000), 'short': (6_000,)}.get(failure, (30_000, 30_000))
+                context = SimpleNamespace(get_remaining_time_in_millis=mock.Mock(side_effect=remaining))
+                submit = mock.Mock(side_effect=[Future[int](), Future[int]()])
+                shutdown = mock.Mock()
                 with (mock.patch.dict(sys.modules, modules), mock.patch.dict(os.environ, environment, clear=True),
                       redirect_stdout(StringIO())):
                     exec(compile(body, 'expiry-fixture', 'exec'), scope)
-                    handler = cast(Callable[[dict[str, bool], None], object], scope['handler'])
-                    result = handler({'check_launch_stop': True} if check_only else {}, None)
-                self.assertCountEqual(reads, [] if regional else [home, west])
+                    if failure == 'deadline':
+                        scope['ThreadPoolExecutor'] = mock.Mock(return_value=SimpleNamespace(
+                            submit=submit, shutdown=shutdown))
+                    handler = cast(Callable[[dict[str, bool], SimpleNamespace], object], scope['handler'])
+                    result = handler({'check_launch_stop': True} if check_only else {}, context)
+                if failure == 'deadline':
+                    self.assertEqual(submit.call_count, 2)
+                    shutdown.assert_called_once_with(wait=False, cancel_futures=True)
+                expected_reads = [] if regional or failure in {'short', 'deadline'} else [home]
+                if expected_reads and failure != 'client':
+                    expected_reads.append(west)
+                self.assertCountEqual(reads, expected_reads)
                 if check_only:
                     self.assertEqual(result, {'count': 8, 'unknown_regions': [west],
                                               'regions': [home, west], 'limit': 17})
                     self.assertEqual(expired, [])
                 else:
                     self.assertEqual(expired, [machine(1)['InstanceId']])
-                attached = not (check_only or regional) and (total == 17 or unknown)
+                attached = not (check_only or regional) and (total == 17 or bool(failure))
                 self.assertEqual([args[5:] for args in commands], [
                     ['iam', 'attach-user-policy', '--user-name', 'fixture-scaler',
-                     '--policy-arn', policy, '--output', 'json'],
+                     '--policy-arn', FIXTURE_STOP_POLICY, '--output', 'json'],
                 ] if attached else [])
 
 
@@ -1524,7 +1541,7 @@ sys.exit(7)
         outputs = {'GateBucket': 'fixture-bucket', 'GateLaunchTemplate': 'fixture-template',
                    'GateLaunchVersion': '1', 'GateSecurityGroup': 'fixture-group', 'GateRoleId': 'fixture-role',
                    'GateProfileArn': 'fixture-profile', 'ScalerUserName': 'fixture-scaler',
-                   'GateLaunchStopPolicyArn': 'arn:aws:iam::123456789012:policy/fixture-stop',
+                   'GateLaunchStopPolicyArn': FIXTURE_STOP_POLICY,
                    'GateLaunchStopFunction': 'fixture-expiry'}
         faults = probe_faults or {}
         fault_attempts: dict[str, int] = {}
@@ -1575,7 +1592,7 @@ sys.exit(7)
                 self.assertEqual(args[region_index + 4:][:2], ['--user-name', 'fixture-scaler'])
                 reply = {'AttachedPolicies': [
                     {'PolicyArn': outputs['GateLaunchStopPolicyArn']},
-                    {'PolicyArn': 'arn:aws:iam::123456789012:policy/fixture-budget'},
+                    {'PolicyArn': 'arn:aws:iam::fixture-account:policy/fixture-budget'},
                 ]}
             elif launch_stop is not None and operation == 'invoke':
                 self.assertEqual(args[args.index('--function-name') + 1], 'fixture-expiry')
@@ -4309,6 +4326,34 @@ sys.exit(7)
                     'list-attached-user-policies', 'invoke', 'detach-user-policy')], expected)
                 self.assertLess(operations.index('execute-change-set'), operations.index('invoke'))
 
+    def test_gate_launch_stop_counts_a_removed_region_until_its_stack_is_gone(self) -> None:
+        home, west = 'us-east-2', 'us-west-2'
+        count: dict[str, object] = {'regions': [home], 'limit': 17, 'count': 16, 'unknown_regions': []}
+        stacks = {west: {'StackStatus': 'DELETE_IN_PROGRESS'}}
+        subject, commands = self.gate_fixture(launch_stop=count, regional_stacks=stacks)
+        _ = (self.state / gate_retirement.STACK_NAMES).write_text(json.dumps({west: 'fixture-build-gates-' + west}))
+
+        for returned_regions, active, status, refusal, expected in (
+            ([home], 16, 'CREATE_COMPLETE', 'incomplete', f'{home},{west}'),
+            ([home, west], 17, 'DELETE_IN_PROGRESS', 'stays attached', f'{home},{west}'),
+            ([home], 16, '', '', home),
+        ):
+            with self.subTest(status=status, active=active):
+                stacks[west]['StackStatus'] = status
+                count.update(regions=returned_regions, count=active)
+                commands.clear()
+                if refusal:
+                    with self.assertRaisesRegex(deploy.DeploymentRefused, refusal):
+                        _ = subject.gate_up(approve_resources=True, clear_launch_stop=True)
+                else:
+                    self.assertFalse(subject.gate_up(approve_resources=True, clear_launch_stop=True))
+                self.assertTrue(any(west in args and 'describe-stacks' in args for args in commands))
+                change = next(args for args in commands if 'create-change-set' in args)
+                rows = ledger.rows({'parameters': cast(object, json.loads(change[change.index('--parameters') + 1]))},
+                                   'parameters')
+                self.assertIn({'ParameterKey': 'GateLaunchStopRegions', 'ParameterValue': expected}, rows)
+                self.assertEqual(any('detach-user-policy' in args for args in commands), not refusal)
+
     def test_gate_setup_grants_the_test_machines_in_list_order(self) -> None:
         subject, commands = self.gate_fixture()
         self.configure_gate(
@@ -4779,17 +4824,31 @@ sys.exit(7)
                     self.assertEqual(len(self.commands('execute-change-set')), before)
                     self.assertFalse((self.root / 'update-change-set.json').exists())
 
-    def test_account_update_supplies_the_new_image_read_parameter_for_deployed_gates(self) -> None:
+    def test_account_update_supplies_new_parameters_for_deployed_gates_once(self) -> None:
         subject = self.update_fixture()
-        (self.state / 'gate-deployment.json').touch()
+        _ = (self.state / 'gate-deployment.json').write_text('{}')
+        path = self.root / 'fake-stack.json'
+        live = remote.read_record(path)
+        previous = ledger.mapping(live['parameters'])
+        previous.update(EnableGates='true', GateExpiryMinutes='2', GateLaunchStopLimit='19')
+        live['parameters'] = previous
+        _ = path.write_text(json.dumps(live))
         text_setting(self.root / 'cloud_gate.conf', 'spot_candidate_regions', 'us-east-2 eu-west-1')
         _ = subject.apply(approve_resources=True)
         arguments = cast(list[str], self.commands('create-change-set')[-1]['args'])
         values = cast(object, json.loads(arguments[arguments.index('--parameters') + 1]))
-        parameters = {row['ParameterKey']: row for row in ledger.rows({'rows': values}, 'rows')}
+        rows = ledger.rows({'rows': values}, 'rows')
+        parameters = {row['ParameterKey']: row for row in rows}
+        self.assertEqual(len(rows), len(parameters))
+        for row in rows:
+            self.assertNotEqual('ParameterValue' in row, 'UsePreviousValue' in row)
         self.assertEqual(parameters['EnableGates'], {'ParameterKey': 'EnableGates', 'UsePreviousValue': True})
         self.assertEqual(parameters['GateImageReadRegions'], {
             'ParameterKey': 'GateImageReadRegions', 'ParameterValue': 'us-east-2,eu-west-1'})
+        self.assertEqual(parameters['GateLaunchStopRegions'], {
+            'ParameterKey': 'GateLaunchStopRegions', 'ParameterValue': 'us-east-1'})
+        self.assertEqual(parameters['GateExpiryMinutes'], {'ParameterKey': 'GateExpiryMinutes', 'ParameterValue': '1'})
+        self.assertEqual(parameters['GateLaunchStopLimit'], {'ParameterKey': 'GateLaunchStopLimit', 'ParameterValue': '17'})
 
     def test_update_refuses_removal_for_each_protected_type(self) -> None:
         subject = self.update_fixture()

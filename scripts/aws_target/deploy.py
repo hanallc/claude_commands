@@ -1008,17 +1008,21 @@ class Deployment:
         stack_id = ledger.text(deployment_record(self.directory), 'stack_id')
         _ = self._stack(settings)
         notification = parameters.get('NotificationEmail') or '<notification address>'
-        values: list[dict[str, object]] = [
-            {'ParameterKey': key, 'ParameterValue': value} for key, value in parameters.items()
-        ]
         if (self.directory / 'gate-deployment.json').exists():
             template = ledger.mapping(cast(object, json.loads(TEMPLATE.read_text())))
-            values.extend({'ParameterKey': key, 'UsePreviousValue': True}
-                          for key in ledger.mapping(template['Parameters'])
-                          if (key.startswith('Gate') or key == 'EnableGates') and key != 'GateImageReadRegions')
-            # Older stacks have no previous value for this parameter.
-            values.append({'ParameterKey': 'GateImageReadRegions',
-                           'ParameterValue': _gate_image_read_regions(_gate_spot_candidate_regions(cloud_gate.settings()))})
+            stack = ledger.rows(api.call('describe-stacks', '--stack-name', stack_id,
+                                         service='cloudformation'), 'Stacks')[0]
+            definitions = ledger.mapping(template['Parameters'])
+            overrides = {
+                **parameters,
+                'GateImageReadRegions': _gate_image_read_regions(_gate_spot_candidate_regions(cloud_gate.settings())),
+                'GateLaunchStopRegions': self._gate_launch_stop_regions(api, settings.stack_name, (settings.region,), stack),
+            }
+            gate_definitions = {key: value for key, value in definitions.items()
+                                if key.startswith('Gate') or key == 'EnableGates'}
+            values = gate_update_values(stack, overrides, gate_definitions)
+        else:
+            values = [{'ParameterKey': key, 'ParameterValue': value} for key, value in parameters.items()]
         name = 'update-' + uuid4().hex
         started = self.clock()
         change: dict[str, object] = {}
@@ -2098,6 +2102,7 @@ class Deployment:
         gpu_caps = {size: min(trial_policy.cap, hana_caps.get(size, trial_policy.cap)) for size in gpu_types}
         deployment_id = ledger.text(saved, 'deployment_id')
         parameters = gate_parameters(settings, values, partition, account, deployment_id, networks, gpu_types)
+        parameters['GateLaunchStopRegions'] = self._gate_launch_stop_regions(api, settings.stack_name, regions, stack)
         allow_cpu_gate_images(parameters, partition, cpu_images)
         cpu_rollout = bool(cpu_images) or any(row.get('cpu_image') for row in previous_regions)
         transition = parameters.copy()
@@ -2183,6 +2188,28 @@ class Deployment:
         probe_passed = self._probe_gate_gpu(settings, values, manifest, gpu_caps, admin_api=api,
                                            scaler_arn=scaler_arn, partition=partition, account_id=account)
         return images_ready and probe_passed
+
+    def _gate_launch_stop_regions(self, api: AwsCli, stack_name: str, regions: tuple[str, ...],
+                                  stack: dict[str, object]) -> str:
+        """Keep removed regions in the count until their stacks are gone."""
+        manifest_path = self.directory / 'gate-deployment.json'
+        manifest = remote.read_record(manifest_path) if manifest_path.exists() else {}
+        stack_path = self.directory / gate_retirement.STACK_NAMES
+        saved = remote.read_record(stack_path) if stack_path.exists() else {}
+        candidates = set(saved)
+        if 'regions' in manifest:
+            candidates.update(ledger.text(row, 'region') for row in ledger.rows(manifest, 'regions'))
+        for row in ledger.rows(stack, 'Parameters'):
+            if row.get('ParameterKey') == 'GateLaunchStopRegions':
+                candidates.update(filter(None, ledger.text(row, 'ParameterValue').split(',')))
+        retained: list[str] = []
+        for region in sorted(candidates.difference(regions)):
+            if not REGION_NAME.fullmatch(region):
+                raise DeploymentRefused('The saved gate region is invalid.')
+            regional = describe_regional_stack(api.in_region(region), f'{stack_name}-gates-{region}')
+            if regional and regional.get('StackStatus') != 'DELETE_COMPLETE':
+                retained.append(region)
+        return ','.join((*regions, *retained))
 
     def _clear_launch_stop(self, api: AwsCli, outputs: dict[str, str], parameters: dict[str, str]) -> None:
         """Detach the count block only after the deployed function confirms room."""
@@ -2728,7 +2755,7 @@ def describe_regional_stack(api: AwsCli, stack: str) -> dict[str, object]:
     try:
         stacks = ledger.rows(api.call('describe-stacks', '--stack-name', stack, service='cloudformation'), 'Stacks')
     except AwsUnavailable as error:
-        if 'does not exist' in str(error):
+        if 'ValidationError' in str(error) and 'does not exist' in str(error):
             return {}
         raise
     return stacks[0] if stacks else {}

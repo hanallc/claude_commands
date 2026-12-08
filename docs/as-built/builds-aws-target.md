@@ -581,9 +581,10 @@ The regional expiry function terminates expired boxes in that region.
 
 The home expiry function checks the fleet each time it runs.
 `expiry_schedule_minutes` sets the interval.
-The function reads all pages in every deployed gate region.
+The function reads all pages in every configured gate region and each removed region with a live stack.
 It counts distinct pending and running instances with the deployment's `GateDeployment` tag and `Workload=cloud-claude-gate`.
-At `launch_stop_machine_limit`, or if a region read fails, it attaches the fleet count block to the scaler user.
+It attaches the fleet count block when the count reaches `launch_stop_machine_limit`.
+It also attaches the block when a region check fails or the scan uses its time budget.
 The block denies `ec2:RunInstances` and `ec2:StartInstances`.
 The scaler can still terminate instances.
 The expiry role can attach only the count block, and only to the scaler user.
