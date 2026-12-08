@@ -24,7 +24,7 @@ from unittest import mock
 from scripts.accounts import accounts, moves, refusals
 from scripts.agents import remote
 from scripts.herdr import herdr
-from scripts.lib import agent_program, conf, process_start
+from scripts.lib import agent_program, conf, operation_deadline, process_start
 from scripts.lib.process_stop import ProcessLifetime
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import codex_hard_stop, staff
@@ -518,6 +518,50 @@ class CodexHardStopTests(unittest.TestCase):
         self.assertEqual([failure.pid for failure in report.unverified], [13010])
         self.assertEqual(kill.call_args_list, [mock.call(targets[pid]) for pid in report.killed])
 
+    def test_mac_stop_shares_one_identity_deadline_for_81_live_processes(self) -> None:
+        root = self.enterContext(isolated_hard_stop())
+        shutdown = root / "shutdown.conf"
+        _ = shutdown.write_text("# whole: 1..\nkill_grace_seconds=2\n")
+        home = root / ".codex1"
+        home.mkdir()
+        payload = (1).to_bytes(4, sys.byteorder) + b"/opt/codex\0\0codex\0CODEX_HOME=" + os.fsencode(home) + b"\0"
+        pids = tuple(range(31001, 31082))
+        targets = {pid: codex_hard_stop.MacSignalTarget(ProcessLifetime(pid, "fixture"), pid, 1) for pid in pids}
+        kill = mock.Mock()
+        reader = mock.Mock(pids=mock.Mock(return_value=pids), identity=mock.Mock(side_effect=targets.__getitem__),
+                           executable=mock.Mock(return_value="/opt/codex"), arguments=mock.Mock(return_value=payload),
+                           exits=mock.Mock(return_value=set(pids)), kill=kill)
+        identity = staff.StaffId("01a145de-ed00-7000-8000-000000000001")
+        test = staff.StaffRow(identity, "producer", "i1716-fixture-producer", staff.STAFF_ROOT,
+                              current_session=identity, ownership=staff.RecordedOwnership(1, "codex", "mac"))
+        zero = codex_hard_stop.WeeklyZero("Codex", "fixture@example.invalid", datetime(2026, 11, 29, tzinfo=timezone.utc))
+        read, write = os.pipe()
+        self.addCleanup(os.close, read)
+        os.set_blocking(read, False)
+        elapsed = 0.0
+        with os.fdopen(write, "wb") as sender:
+            def identity_timeout(_pid: int, _agent: str) -> herdr.NativeAgentProcess:
+                nonlocal elapsed
+                timeout = operation_deadline.remaining()
+                elapsed += timeout
+                if elapsed >= 20:
+                    sender.close()
+                raise subprocess.TimeoutExpired("fixture identity", timeout)
+
+            with (mock.patch.object(time, "monotonic", side_effect=lambda: elapsed),
+                  mock.patch.object(codex_hard_stop, "sys", SimpleNamespace(platform="darwin")),
+                  mock.patch.object(codex_hard_stop, "MacProcesses", return_value=reader),
+                  mock.patch.object(conf, "read", return_value=conf.read(shutdown)),
+                  mock.patch.object(usage_store, "store_file", return_value=root / "usage.json"),
+                  mock.patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot((test,))),
+                  mock.patch.object(herdr, "native_process", side_effect=identity_timeout) as native):
+                report = codex_hard_stop.stop_live(home,
+                    mac_authorization=codex_hard_stop.MacStopAuthorization(codex_hard_stop.MacStopRequestChannel(read), zero))
+        self.assertEqual(len(report.killed), 81)
+        self.assertEqual(report, codex_hard_stop.HardStopReport(pids, ()))
+        self.assertEqual(kill.call_args_list, [mock.call(targets[pid]) for pid in pids])
+        native.assert_called_once_with(pids[0], "codex")
+
     def test_mac_codex_stop_uses_the_stop_request_when_the_local_store_is_empty(self) -> None:
         root = self.enterContext(isolated_hard_stop())
         shutdown = root / "shutdown.conf"
@@ -529,8 +573,8 @@ class CodexHardStopTests(unittest.TestCase):
         target = codex_hard_stop.MacSignalTarget(ProcessLifetime(13001, "fixture"), 13001, 1)
         pids, process_identity = mock.Mock(return_value=(13001,)), mock.Mock(return_value=target)
         exits, kill = mock.Mock(return_value={13001}), mock.Mock()
-        reader = mock.Mock(pids=pids, identity=process_identity,
-                           executable=mock.Mock(return_value="/opt/codex"), arguments=mock.Mock(return_value=payload),
+        executable, arguments = mock.Mock(return_value="/opt/codex"), mock.Mock(return_value=payload)
+        reader = mock.Mock(pids=pids, identity=process_identity, executable=executable, arguments=arguments,
                            exits=exits, kill=kill)
         identity = staff.StaffId("01a145de-ed00-7000-8000-000000000001")
         live = staff.StaffRow(identity, "producer", "live-producer", staff.STAFF_ROOT, current_session=identity)
@@ -583,22 +627,32 @@ class CodexHardStopTests(unittest.TestCase):
                 report = codex_hard_stop.run_mac_codex_stop(request, read)
                 self.assertEqual(report.killed, (13001,))
 
-            with self.subTest("live stop precedes a later identity timeout"):
+            with (self.subTest("interleaved live processes stop in scan order"),
+                  mock.patch.object(time, "monotonic", return_value=0.0)):
                 other = codex_hard_stop.MacSignalTarget(ProcessLifetime(13002, "fixture"), 13002, 1)
-                pids.return_value = (13001, 13002)
-                process_identity.side_effect = {13001: target, 13002: other}.__getitem__
-                exits.return_value = {13001, 13002}
+                child = codex_hard_stop.MacSignalTarget(ProcessLifetime(13003, "fixture"), 13003, 13001)
+                pids.return_value = (13001, 13002, 13003)
+                process_identity.side_effect = {13001: target, 13002: other, 13003: child}.__getitem__
+                child_payload = payload.replace(b"/opt/codex\0\0codex\0", b"/bin/child\0\0child\0", 1)
+                arguments.side_effect = {13001: payload, 13002: payload, 13003: child_payload}.__getitem__
+                executable.side_effect = {13001: "/opt/codex", 13002: "/opt/codex", 13003: "/bin/child"}.__getitem__
+                exits.return_value = {13001, 13002, 13003}
                 kill.reset_mock()
+                native.reset_mock()
+                signal_counts: list[int] = []
 
                 def read_identity(pid: int, _agent: str) -> herdr.NativeAgentProcess:
                     if pid == 13001:
                         raise ValueError("no published identity for the live process")
-                    kill.assert_called_once_with(target)
+                    signal_counts.append(kill.call_count)
                     raise subprocess.TimeoutExpired("ps", 1)
 
                 native.side_effect = read_identity
                 report = codex_hard_stop.run_mac_codex_stop(codex_hard_stop.MacCodexStopRequest(zero), read)
-                self.assertEqual(report.killed, (13001, 13002))
+                self.assertEqual(report.killed, (13001, 13002, 13003))
+                self.assertEqual(kill.call_args_list, [mock.call(process) for process in (target, other, child)])
+                self.assertEqual(native.call_args_list, [mock.call(pid, "codex") for pid in (13001, 13002)])
+                self.assertEqual(signal_counts, [1])
 
             with self.subTest("retained native claim without a staff row"):
                 snapshot.return_value = staff.StaffSnapshot(())

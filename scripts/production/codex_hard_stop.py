@@ -18,8 +18,9 @@ from contextlib import ExitStack, closing
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
 from enum import Enum
-from functools import cache
+from functools import cache, cached_property
 from importlib import import_module
+from itertools import groupby
 from pathlib import Path
 from typing import Literal, NotRequired, Protocol, TYPE_CHECKING, TypedDict, cast, final
 from uuid import UUID
@@ -36,6 +37,7 @@ from scripts.whoami.agent_accounts import ClaudeConfigHome, ClaudeConfigLayout
 
 CLEANUP_HOME_ENV = "CODEX_HARD_STOP_HOME"
 CLEANUP_REQUEST_ENV = "CODEX_HARD_STOP_REQUEST"
+MAC_STOP_IDENTITY_SECONDS = 0.25
 CLAUDE_ACCOUNT_OVERRIDE_PREFIXES = tuple(
     os.fsencode(name) + b"=" for name in agent_program.CLAUDE_PROVIDER_OVERRIDES
 )
@@ -126,6 +128,10 @@ class WeeklyZero:
 class MacStopAuthorization:
     channel: MacStopRequestChannel
     weekly_zero: WeeklyZero
+
+    @cached_property
+    def identity_deadline(self) -> float:
+        return time.monotonic() + MAC_STOP_IDENTITY_SECONDS
 
     def verify_before_signal(self) -> None:
         self.weekly_zero.verify_no_newer_allowance()
@@ -506,7 +512,6 @@ class QuotaStopPlan:
 
 
 NO_RECOVERY_LEADERS: frozenset[ProcessLifetime] = frozenset()
-MAC_STOP_IDENTITY_SECONDS = 0.25
 
 
 def _owner_stop_signal(home: Path | ClaudeConfigHome, agent: AgentKind,
@@ -556,8 +561,9 @@ def _owner_stop_signal(home: Path | ClaudeConfigHome, agent: AgentKind,
 
     for leader in dict.fromkeys(process.leader for process in processes if not recovery or process.leader in recovery):
         try:
-            if mac_zero:
-                with operation_deadline.within(time.monotonic() + MAC_STOP_IDENTITY_SECONDS):
+            if isinstance(authorization, MacStopAuthorization):
+                with operation_deadline.within(authorization.identity_deadline):
+                    operation_deadline.check()
                     identity = read_identity(leader)
                     operation_deadline.check()
             else:
@@ -1235,17 +1241,25 @@ def _stop_mac(home: Path | ClaudeConfigHome, agent: AgentKind,
         failures: list[ProcessStopFailure] = []
         deferred: list[ProcessLifetime] = []
         if isinstance(authorization, MacStopAuthorization):
-            leaders: dict[ProcessLifetime, list[AccountStopProcess]] = {}
-            for match in checked:
-                if not recovery or match.leader in recovery:
-                    leaders.setdefault(match.leader, []).append(match)
-            for members in leaders.values():
-                plan = _owner_stop_signal(home, agent, tuple(members), signal_match, recovery=frozenset(recovery),
-                                          authorization=authorization)
-                report = _signal_matches(plan.processes, plan.signal, before_signal, after_signals)
+            recovery_leaders = frozenset(recovery)
+            plans: dict[ProcessLifetime, QuotaStopPlan] = {}
+            for leader, matches in groupby(checked, key=lambda match: match.leader):
+                if recovery_leaders and leader not in recovery_leaders:
+                    continue
+                members = tuple(matches)
+                plan = plans.get(leader)
+                if plan is None:
+                    plan = QuotaStopPlan(members, signal_match)
+                    if authorization.identity_deadline > time.monotonic():
+                        plan = _owner_stop_signal(home, agent, members, signal_match, recovery=recovery_leaders,
+                                                  authorization=authorization)
+                    plans[leader] = plan
+                    deferred.extend(plan.deferred)
+                if not plan.processes:
+                    continue
+                report = _signal_matches(members, plan.signal, before_signal, after_signals)
                 killed.extend(report.killed)
                 failures.extend(report.failures)
-                deferred.extend(plan.deferred)
         else:
             report = _signal_matches(tuple(checked), signal_match, before_signal, after_signals)
             killed.extend(report.killed)
@@ -1383,6 +1397,7 @@ def run_mac_codex_stop(request: MacCodexStopRequest, stdin: int) -> HardStopRepo
     from scripts.whoami import agent_accounts
 
     channel = _mac_request_channel(stdin)
+    authorization = MacStopAuthorization(channel, request.weekly_zero)
     login = request.weekly_zero.login.casefold()
 
     def holds_login(home: Path) -> bool:
@@ -1404,7 +1419,7 @@ def run_mac_codex_stop(request: MacCodexStopRequest, stdin: int) -> HardStopRepo
                 raise PermissionError("the Mac Codex login changed before the stop")
 
         report = stop_live(home, before_signal=verify_home_before_signal,
-                           mac_authorization=MacStopAuthorization(channel, request.weekly_zero), recovery=request.recovery)
+                           mac_authorization=authorization, recovery=request.recovery)
         killed.extend(report.killed)
         failures.extend(report.failures)
         awaiting.extend(report.awaiting_exit)
