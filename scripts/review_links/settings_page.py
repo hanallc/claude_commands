@@ -543,7 +543,6 @@ border-top:1px solid var(--line);font-size:13px}
 .unlock-machines span,.unlock-note{color:var(--ink-2)}
 .unlock-notes{padding:10px 16px 12px;border-top:1px solid var(--line)}
 .unlock-note{margin:0;font-size:12px;line-height:1.45}
-.unlock-note+.unlock-note{margin-top:4px}
 @media(max-width:680px){.settings-columns,#undo-time .setting-slider{grid-template-columns:minmax(0,1fr);row-gap:4px}}
 @media(max-width:470px){:is([data-filter-row=theme],[data-filter-row=time-zone]).record-filter-row{
 grid-template-columns:minmax(0,1fr)}
