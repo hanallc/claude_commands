@@ -250,14 +250,17 @@ class GuestTests(unittest.TestCase):
             _ = (root / 'timeline.log').write_text('fixture timeline\n')
             runner = root / 'module_run.py'
             _ = runner.write_text('import json, os, pathlib, socket, sys, threading\n'
-                + f'root=pathlib.Path({str(root)!r})\n'
-                + "name=sys.argv[2]\n(root/name).write_text(json.dumps({'args':sys.argv[1:], 'env':dict(os.environ)}))\n"
-                + "if name=='test_stuck.py':\n"
-                + "    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as ready:\n"
-                + f"        ready.sendto(b'ready', {str(ready_path)!r})\n"
-                + "    threading.Event().wait()\n"
-                + "pathlib.Path(os.environ['TEST_TIMES_OUT']).write_text(json.dumps({'wall_s':1, 'cpu_s':1, 'tests_s':1, 'tests_run':3, 'skipped':1, 'failures':1, 'errors':0, 'tests':[]}))\n"
-                + "print('fixture failure')\nsys.exit(1)\n")
+                + 'if __name__ == "__main__":\n'
+                + f'    root=pathlib.Path({str(root)!r})\n'
+                + "    name=sys.argv[2]\n"
+                + "    (root/name).write_text(json.dumps({'args':sys.argv[1:], 'env':dict(os.environ)}))\n"
+                + "    if name=='test_stuck.py':\n"
+                + "        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as ready:\n"
+                + f"            ready.sendto(b'ready', {str(ready_path)!r})\n"
+                + "        threading.Event().wait()\n"
+                + "    pathlib.Path(os.environ['TEST_TIMES_OUT']).write_text(json.dumps({'wall_s':1, 'cpu_s':1, 'tests_s':1, 'tests_run':3, 'skipped':1, 'failures':1, 'errors':0, 'tests':[]}))\n"
+                + "    print('fixture failure')\n"
+                + "    sys.exit(1)\n")
             types = root / 'basedpyright'
             _ = types.write_text('#!' + sys.executable + '\nimport json, pathlib, sys\n'
                 + f'pathlib.Path({str(root / "types-args")!r}).write_text(json.dumps(sys.argv[1:]))\n'

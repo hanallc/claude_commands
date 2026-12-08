@@ -27,6 +27,7 @@ import posixpath
 import re
 import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -1218,7 +1219,7 @@ def folder_paths(folder: ListedDirectory | RecursiveDirectory | WholeRepository,
             return (path for path in changed if path == prefix or path.startswith(prefix + "/"))
 
 
-MODULE_INPUT_VERSION: Final = 4
+MODULE_INPUT_VERSION: Final = 6
 MODULE_RUNNER_FILES: Final = (
     "scripts/aws_target/gate_box.py",
     "scripts/lib/py",
@@ -1278,20 +1279,46 @@ class ModuleInputTree:
 
         if marker in self._folder_hashes:
             return self._folder_hashes[marker]
-        if marker == "/**":
-            folder = WholeRepository()
-        elif marker == "/":
-            folder = ListedDirectory(".")
-        else:
-            path = marker.removesuffix("/**") if marker.endswith("/**") else marker[:-1]
-            entry = self.entries.get(path)
-            if not _used_read_path(path) or entry is None or entry.kind != "tree":
+        recursive = marker.endswith("/**")
+        directory = "." if marker in {"/", "/**"} else marker.removesuffix("/**" if recursive else "/")
+        if directory != ".":
+            entry = self.entries.get(directory)
+            if not _used_read_path(directory) or entry is None or entry.kind != "tree":
                 return UnknownModuleInput.UNKNOWN
-            folder = RecursiveDirectory(path) if marker.endswith("/**") else ListedDirectory(path)
-        members = folder_paths(folder, self.entries.keys(), self.parents)
+        pending = [directory]
+        listing: list[tuple[str, str]] = []
+        try:
+            while pending:
+                parent = pending.pop()
+                relative = "" if parent == "." else parent + "/"
+                members = self.parents.get(parent, set())
+                checkout_path = self.repository / parent
+                if checkout_path.is_symlink():
+                    return UnknownModuleInput.UNKNOWN
+                with os.scandir(checkout_path) as checkout:
+                    names = {relative + entry.name: entry for entry in checkout}
+                if names.keys() != members:
+                    return UnknownModuleInput.UNKNOWN
+                for name, entry in names.items():
+                    mode = entry.stat(follow_symlinks=False).st_mode
+                    expected = self.entries[name].mode
+                    if stat.S_ISDIR(mode):
+                        actual = "040000"
+                        if recursive:
+                            pending.append(name)
+                    elif stat.S_ISLNK(mode):
+                        actual = "120000"
+                    elif stat.S_ISREG(mode):
+                        actual = "100755" if mode & stat.S_IXUSR else "100644"
+                    else:
+                        return UnknownModuleInput.UNKNOWN
+                    if actual != expected:
+                        return UnknownModuleInput.UNKNOWN
+                    listing.append((name, expected))
+        except OSError:
+            return UnknownModuleInput.UNKNOWN
         # A listing uses entry names and modes. File bodies have their own read entries.
-        listing = [(name, self.entries[name].mode) for name in sorted(members)]
-        digest = sha256(json.dumps(listing).encode()).hexdigest()
+        digest = sha256(json.dumps(sorted(listing)).encode()).hexdigest()
         self._folder_hashes[marker] = digest
         return digest
 
@@ -1356,10 +1383,15 @@ def module_input_key(candidate: ModuleInputTree | UnknownModuleInput, module: st
                 source = conf_reads.parse_input(row)
             except (ValueError, RecursionError):
                 return unknown
+            # An isolated child can use fixture defaults without loading the audit hook.
+            if (source.location == "repository" and source.path == f"config/{source.stem}.conf"
+                    and source.policy.directory_set and not source.policy.repository_fallback):
+                return unknown
             if source.policy != policy or candidate.config_source_hash(source) != source.digest:
                 return unknown
             sources.append(source)
         elif row.startswith("@"):
+            # Recovery and implicit fixture reads do not describe the effective configuration.
             return unknown
         else:
             stems.add(row)
@@ -1394,7 +1426,9 @@ def module_input_key(candidate: ModuleInputTree | UnknownModuleInput, module: st
             return unknown
         configs.append((stem, live if isinstance(live, str) else "", fallback.object if fallback is not None else ""))
 
-    inputs = (MODULE_INPUT_VERSION, module, files, folders, configs, sources, policy, profile.host, profile.versions,
+    versions = profile.versions
+    tools = versions[:-1] if versions.basedpyright is None else versions
+    inputs = (MODULE_INPUT_VERSION, module, files, folders, configs, sources, policy, profile.host, tools,
               profile.python_launcher, profile.python_interpreter, profile.nix_profile,
               profile.controller)
     return ModuleInputKey(MODULE_INPUT_VERSION, sha256(json.dumps(inputs).encode()).hexdigest())

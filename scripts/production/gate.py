@@ -102,9 +102,11 @@ from scripts.production import affected_modules, showrunners, staff  # noqa: E40
 from scripts.production.gate_modules import GateRefused, discover_test_modules, is_test_module, test_module_name
 from scripts.production.gate_routes import (
     ALL_MODULES as ALL_MODULES, AllModules as AllModules, GatePlacementIncomplete, GateResultUnknown, GateTookNoRun,
-    GateJobKind as GateJobKind, GateJobResult as GateJobResult, GateRun as GateRun, GuestGateBlocked,
-    ModuleCoverage, NoGateRecord, RecordSelection, SelectedModules as SelectedModules,
+    GateJobKind as GateJobKind, GateJobResult as GateJobResult, GateRun as GateRun,
+    GateStop, GateStoppedOnRed, GuestGateBlocked,
+    ModuleCoverage, ModuleDidNotRun, ModuleOutcome, NoGateRecord, RecordSelection, SelectedModules as SelectedModules,
     SuiteMode as SuiteMode, TreeSelection as TreeSelection,
+    hold_stop_reason, report_module_outcomes,
 )
 from scripts.production.affected_modules import (  # noqa: E402
     AffectedSelection, CertifiedBase, FullSuite, NoCertifiedBase, RecordsFresh, RecordsTooOld, SelectionRun,
@@ -118,7 +120,7 @@ from scripts.lib.testing_folders import PreparedTestRunsParent, private_roots, t
 from scripts.lib.user_zone import user_zone  # noqa: E402
 from scripts.lib.process_failure import failure_detail  # noqa: E402
 from scripts.lib import scratch  # noqa: E402
-from scripts.test_times import gate_record
+from scripts.test_times import gate_record, module_run
 from scripts.build_queue import admission_client, admission_records, admission_wire, placement  # noqa: E402
 from scripts.build_queue.placement import MAC_LINUX_NO_ANSWER, MAC_LINUX_START_UNCONFIRMED
 from scripts.build_queue import progress_profile
@@ -203,6 +205,7 @@ class GateArguments(argparse.Namespace):
     promote_only: bool = False
     full: bool = False
     nightly: bool = False
+    evidence: bool = False
     nightly_copy_commit: str | None = None
     types_only: bool = False
     modules: list[str] = field(default_factory=list)
@@ -587,7 +590,8 @@ def gate_reservation(repo: Path, temporary: Path, hold: BuildHoldWait | NoBuildH
     if not temporary.is_dir():
         raise GateRefused(f"gate temporary directory is missing: {temporary}")
     try:
-        program: str | Sequence[str] = (mode.value, "--type-dirs", *type_dirs) if type_dirs else mode.value
+        step = SuiteMode.GATE.value if mode is SuiteMode.EVIDENCE else mode.value
+        program: str | Sequence[str] = (step, "--type-dirs", *type_dirs) if type_dirs else step
         before_check = (no_hold_wait if isinstance(hold, NoBuildHoldCheck)
                         else AdmissionHoldCheck(hold.wait_until_free, hold.admits))
         with queue_place(program, repo, before_check=before_check,
@@ -1445,7 +1449,7 @@ def read_time_limit(vcpus: int, modules: Sequence[str], jobs: int,
 
 
 def used_reads_due() -> bool:
-    """Read the report index: an AWS merge gate records used reads until the first green one of the day."""
+    """Check whether a passing AWS merge gate recorded reads today."""
     from scripts.buildlog import index
 
     path = index.index_path()
@@ -1791,10 +1795,93 @@ def clean_test_tree(repo: Path) -> CleanTestTree | UnrecordableTestTree:
     return head_test_tree(repo)
 
 
+def checkout_checks_all_tracked_files(repo: Path) -> bool:
+    """Refuse reuse if Git can skip an edit to a tracked file."""
+    listing = checked_git(repo, "ls-files", "-v", "-z")
+    return all(entry.startswith("H ") for entry in listing.split("\0") if entry)
+
+
 def head_test_tree(repo: Path) -> CleanTestTree:
     ref = checked_git(repo, "rev-parse", "--symbolic-full-name", "HEAD")
     commit, tree = checked_git(repo, "show", "-s", "--no-show-signature", "--format=%H%n%T", ref).splitlines()
     return CleanTestTree(tree, commit, ref.removeprefix("refs/heads/"))
+
+
+def gate_module_tool_profile(repo: Path, location: GateSuiteLocation
+                             ) -> module_run.ModuleToolProfile | module_run.UnknownModuleInput:
+    if isinstance(location, GateBoxParent):
+        from scripts.aws_target.gate_box import aws_module_tool_profile
+
+        return aws_module_tool_profile(repo)
+    host = (module_run.ModuleHostKind.MAC_LINUX if isinstance(location, MacLinuxGuestGateParent)
+            else module_run.ModuleHostKind.LOCAL)
+    return module_run.read_module_tool_profile(repo, host)
+
+
+def recorded_module_passes(paths: Sequence[str], place: str, *, refresh: bool) -> tuple[gate_record.ModulePass, ...]:
+    """Read clean attempts from the build log index, or run without reuse."""
+    from scripts.buildlog import index
+
+    try:
+        path = index.index_path()
+        if refresh:
+            if not path.exists() and not any(store.root().glob("*/*.jsonl")):
+                return ()
+            _ = index.update()
+        elif not path.exists():
+            return ()
+        with closing(index.read_only()) as connection:
+            return index.latest_module_passes(connection, paths, place)
+    except (conf.Unusable, OSError, sqlite3.Error, ValueError) as error:
+        print(f"Module passes unavailable: {' '.join(str(error).split())}", file=sys.stderr, flush=True)
+        return ()
+
+
+def matching_module_passes(proof: Sequence[gate_record.ModulePass], paths: set[str],
+                           candidate: affected_modules.ModuleInputTree, profile: module_run.ModuleToolProfile
+                           ) -> tuple[gate_record.ReusedModule, ...]:
+    matched: list[gate_record.ReusedModule] = []
+    seen: set[str] = set()
+    with cancellation.deferred_stops():
+        for entry in proof:
+            cancellation.check()
+            module = entry.module
+            if module.path not in paths or module.path in seen:
+                raise GateRefused("Module pass names differ from the gate selection")
+            seen.add(module.path)
+            key = affected_modules.module_input_key(candidate, module.path, entry.reads["used_reads"],
+                                                    entry.reads["config_reads"], profile)
+            if isinstance(key, affected_modules.ModuleInputKey) and module.input_key == f"{key.version}:{key.digest}":
+                matched.append(module)
+    return tuple(matched)
+
+
+def keep_gate_module_keys(repo: Path, tested: CleanTestTree | UnrecordableTestTree,
+                          profile: module_run.ModuleToolProfile | module_run.UnknownModuleInput,
+                          executions: Sequence[GateJobResult], *,
+                          candidate: affected_modules.ModuleInputTree, watch: module_run.ChildReadWatch) -> None:
+    if not isinstance(tested, CleanTestTree) or isinstance(profile, module_run.UnknownModuleInput):
+        return
+    try:
+        watch.drain()
+        if not watch.complete or clean_test_tree(repo) != tested or not checkout_checks_all_tracked_files(repo):
+            return
+        keys: list[tuple[gate_record.ModuleTimes, str]] = []
+        with cancellation.deferred_stops():
+            for job in executions:
+                cancellation.check()
+                if job.kind is not GateJobKind.TEST_MODULE or not isinstance(job.times, dict):
+                    continue
+                key = affected_modules.module_input_key(candidate, f"scripts/{job.name}", job.times.get("used_reads"),
+                                                         job.times.get("config_reads"), profile)
+                if isinstance(key, affected_modules.ModuleInputKey):
+                    keys.append((job.times, f"{key.version}:{key.digest}"))
+        watch.drain()
+        if watch.complete:
+            for times, key in keys:
+                times["input_key"] = key
+    except (GateRefused, OSError, ValueError) as error:
+        print(f"Module keys unavailable: {' '.join(str(error).split())}", file=sys.stderr, flush=True)
 
 
 @dataclass(frozen=True)
@@ -1870,12 +1957,14 @@ class PassedTreeLedger:
                     if (record.get("kind", "full") == "full"
                             and record["tree"] == self.tree.tree and record["host"] == host_name()
                             and record["suites"] == self.suites):
+                        at = datetime.fromisoformat(cast(str, record["at"]))
+                        if gate_record.module_failed_after(self.tree.tree, at):
+                            return False
                         if report:
-                            at = datetime.fromisoformat(cast(str, record["at"]))
                             when = at.astimezone(user_zone()).strftime("%Y-%m-%d %H:%M:%S %Z")
                             print(f"tests reused from {self.tree.tree[:12]} ({when}, {record['source']}, {record['checkout']})", flush=True)
                         return True
-        except (OSError, ValueError) as error:
+        except (OSError, ValueError, TypeError) as error:
             self.report_error(error)
         return False
 
@@ -1971,7 +2060,7 @@ def finalize_gate(cloud: AssignedCloudGateRoute, routed: RoutedGateTree, run: Ga
     tree, dirty = read_gate_checkout(cloud, routed.repo)
     if tree != routed.tree or not tested_tree_matches:
         raise GateRefused("The checkout changed during the gate")
-    if run.passed and not dirty and isinstance(pending, PendingTestPass):
+    if run.eligible_for_pass_ledger and not dirty and isinstance(pending, PendingTestPass):
         pending.publish_if_eligible(tree, modules_match)
     if isinstance(pending, PendingEmptyAffectedPass):
         record_gate_run(pending.ledger, (), (), {}, {}, started_at=pending.started_at, wall_s=0.0,
@@ -2066,18 +2155,15 @@ def record_gate_run(ledger: PassedTreeLedger, executions: Sequence[GateJobResult
                     hold_wait_s: float, selection: AffectedSelection | FullSuite | SelectedModules, reused: bool,
                     reason: str, status: int, max_jobs: int, peak_mib: float, cap_mib: float,
                     aborted: bool, mode: SuiteMode,
-                    folder_start: gate_record.GateFolderStart | GateFolderAllocation = GateFolderAllocation.NOT_ALLOCATED
+                    folder_start: gate_record.GateFolderStart | GateFolderAllocation = GateFolderAllocation.NOT_ALLOCATED,
+                    red_stop: GateStoppedOnRed | GateStop = GateStop.NO_CONFIRMED_RED,
+                    reused_modules: Sequence[gate_record.ReusedModule] = (),
                     ) -> None:
     """Build one gate record without changing the gate verdict."""
     end = gate_run_end(status)
     try:
         slow_test_s = gate_record.slow_test_s()
-        recorded_executions = [
-            gate_record.Execution(job.suite, job.module, job.seconds, job.cpu_seconds,
-                                  job.peak_mib, job.returncode, job.restart, job.times, job.output,
-                                  wall_clock=job.wall_clock)
-            for job in executions
-        ]
+        recorded_executions = [job.execution_record() for job in executions]
         modules = gate_record.module_runs(recorded_executions, slow_test_s)
         suites: list[gate_record.SuiteRun] = [
             {"suite": suite, "wall_s": suite_finished.get(suite, began) - began,
@@ -2109,6 +2195,12 @@ def record_gate_run(ledger: PassedTreeLedger, executions: Sequence[GateJobResult
             "dirty_path_count": len(tested.dirty_paths) if isinstance(tested, UnrecordableTestTree) else 0,
             "suites": suites, "modules": modules, "slow_test_s": slow_test_s,
         }
+        if reused_modules:
+            run["reused_modules"] = [module.row() for module in reused_modules]
+        if isinstance(red_stop, GateStoppedOnRed):
+            run["stopped_on_red"] = red_stop.record()
+            if reason != "time limit":
+                run["reason"] = gate_record.STOPPED_ON_RED_REASON
         if not isinstance(folder_start, GateFolderAllocation):
             run.update(pid=folder_start["pid"], suite_folders=[folder_start["folder"]])
             if "process_start" in folder_start:
@@ -2281,11 +2373,12 @@ def run_suites(repo: Path, type_dirs: Sequence[str] = (),
                suite_location: GateSuiteLocation = CHECKOUT_TEST_RUNS,
                local_grant: LocalGateAssignment | NoLocalGateGrant = NO_LOCAL_GATE_GRANT,
                selected: AllModules | SelectedModules | NamedModules = ALL_MODULES,
-               time_limit: gate_record.GateTimeLimit | gate_record.NoGateTimeLimit | gate_record.ReadGateTimeLimit = gate_record.READ_GATE_TIME_LIMIT) -> GateRun:
+               time_limit: gate_record.GateTimeLimit | gate_record.NoGateTimeLimit | gate_record.ReadGateTimeLimit = gate_record.READ_GATE_TIME_LIMIT,
+               module_passes: tuple[gate_record.ModulePass, ...] = ()) -> GateRun:
     with unwind_gate_on_sigterm() if source != "checkpoint" else nullcontext():
         return _run_suites(repo, type_dirs, module_time_limit_s, max_running_jobs, source=source, full=full,
                            mode=mode, machine=machine, suite_location=suite_location, local_grant=local_grant,
-                           selected=selected, time_limit=time_limit)
+                           selected=selected, time_limit=time_limit, module_passes=module_passes)
 
 
 def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float, max_running_jobs: int, *,
@@ -2293,9 +2386,12 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
                 machine: SharedMachine | HoldExemptNamedModuleMachine | WholeMachine,
                 suite_location: GateSuiteLocation,
                 local_grant: LocalGateAssignment | NoLocalGateGrant, selected: AllModules | SelectedModules | NamedModules,
-                time_limit: gate_record.GateTimeLimit | gate_record.NoGateTimeLimit | gate_record.ReadGateTimeLimit) -> GateRun:
+                time_limit: gate_record.GateTimeLimit | gate_record.NoGateTimeLimit | gate_record.ReadGateTimeLimit,
+                module_passes: tuple[gate_record.ModulePass, ...]) -> GateRun:
+    evidence = mode is SuiteMode.EVIDENCE
     shared = not isinstance(machine, WholeMachine)
-    rerun_failed_modules = shared or isinstance(selected, (SelectedModules, NamedModules)) or machine.rerun_failed_modules
+    rerun_failed_modules = (evidence or shared or isinstance(selected, (SelectedModules, NamedModules))
+                            or machine.rerun_failed_modules)
     named = isinstance(selected, NamedModules)
     placed = isinstance(local_grant, LocalGateAssignment)
     under_parent = shared and named and not placed and isinstance(outer_reservation(match_cpu_pool=True), OuterReservation)
@@ -2322,7 +2418,7 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
     report_pending_jobs = isinstance(machine, WholeMachine) and machine.report_pending_jobs
     if isinstance(machine, WholeMachine):
         max_running_jobs = os.cpu_count() or 1
-    if named:
+    if named and shared:
         module_time_limit_s = math.inf
     elif module_time_limit_s <= 0:
         raise GateRefused("module time limit must be positive")
@@ -2338,9 +2434,17 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
     tested_tree: CleanTestTree | UnrecordableTestTree = UnrecordableTestTree("whole machine")
     if hold is not None:
         hold.wait_until_free()
-    if shared and not named:
+    box_gate = isinstance(suite_location, GateBoxParent)
+    record_box = box_gate and isinstance(selected, (SelectedModules, NamedModules)) and bool(os.environ.get("GATE_CONTROLLER_INPUTS"))
+    record_guest = isinstance(suite_location, MacLinuxGuestGateParent)
+    if shared or record_box or record_guest:
         try:
-            tested_tree = clean_test_tree(repo)
+            # The remote runners check out a synthetic commit for a dirty source tree.
+            subject = checked_git(repo, "show", "-s", "--format=%s", "HEAD") if record_box or record_guest else ""
+            if subject in {"Cloud gate snapshot", "Mac Linux gate snapshot"}:
+                tested_tree = UnrecordableTestTree("remote snapshot of a dirty checkout")
+            else:
+                tested_tree = clean_test_tree(repo)
         except (GateRefused, OSError) as error:
             tested_tree = UnrecordableTestTree(str(error))
             print(f"Test tree unavailable; tests cannot be reused or recorded: {str(error).replace(chr(10), '; ')}", flush=True)
@@ -2361,7 +2465,7 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
     reused = False
     selection: AffectedSelection | FullSuite | SelectedModules | NamedModules = (
         selected if isinstance(selected, (SelectedModules, NamedModules)) else FullSuite("whole machine"))
-    if shared and not named:
+    if shared and not (named or evidence):
         ledger = PassedTreeLedger(repo, source, tested_tree, suites)
         if isinstance(selected, AllModules):
             required = full_required() if mode is SuiteMode.GATE else NO_FULL_RUN_REQUIRED
@@ -2381,6 +2485,18 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
                 if isinstance(selection, AffectedSelection):
                     selected_paths = set(selection.modules)
                     modules = [(suite, path) for suite, path in modules if path in selected_paths]
+    record_attempts = sys.platform == "linux" and not reused and bool(modules) and (
+        record_box or (shared or record_guest) and not named)
+    tool_profile: module_run.ModuleToolProfile | module_run.UnknownModuleInput = module_run.UnknownModuleInput.UNKNOWN
+    input_tree: affected_modules.ModuleInputTree | module_run.UnknownModuleInput = module_run.UnknownModuleInput.UNKNOWN
+    checkout_watch: module_run.ChildReadWatch | None = None
+    config_watch: module_run.ChildReadWatch | None = None
+    reused_modules: tuple[gate_record.ReusedModule, ...] = ()
+    evidence_matches: tuple[gate_record.ReusedModule, ...] = ()
+    full_local = shared and isinstance(selection, FullSuite) and not reused
+    reuse_local = full_local and isinstance(required, NoFullRunRequired)
+    full_box = record_box and isinstance(selected, SelectedModules) and mode is SuiteMode.GATE
+    record_inputs = False
     module_progress = machine.module_progress if isinstance(machine, WholeMachine) else None
 
     def print_module_record(line: str) -> None:
@@ -2417,11 +2533,19 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
     slow_modules: list[str] = []
     history_path = state_directory / "module_history.json"
     history = read_history(history_path) if shared else {}
-    pending = deque(GateJobRequest(suite, path, test_module_name(repo, suite, path))
-                    for suite, path in (module_order(modules, timings, repo) if not reused else []))
+    pending: deque[GateJobRequest] = deque()
+    retries: deque[GateJobRequest] = deque()
     running: list[RunningGateJob] = []
     results: list[GateJobResult] = []
     executions: list[GateJobResult] = []
+    failed: list[GateJobResult] = []
+    confirmed_red: list[str] = []
+    did_not_run: list[ModuleDidNotRun] = []
+    deadline_waiting: list[ModuleDidNotRun] = []
+    started_modules: set[tuple[str, str]] = set()
+    stop_on_red = rerun_failed_modules and not (named or evidence)
+    ordinary_failures = 0
+    exceeded_rerun_limit: int | None = None
     job_started = False
     first_runs: dict[tuple[str, str], GateJobResult] = {}
     memory_reruns: dict[tuple[str, str], int] = {}
@@ -2455,8 +2579,18 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
         return (result.memory_stopped and result.returncode != 0 and not result.tripwire_tripped
                 and memory_reruns.get((result.suite, result.module), 0) < memory_stop_reruns)
 
+    def keep_keys() -> None:
+        if (record_inputs and isinstance(input_tree, affected_modules.ModuleInputTree) and checkout_watch is not None
+                and any(job.kind is GateJobKind.TEST_MODULE for job in executions)):
+            keep_gate_module_keys(repo, tested_tree, tool_profile, executions, candidate=input_tree, watch=checkout_watch)
+
     def record(status: int, aborted: bool) -> None:
         with cancellation.defer_cleanup_signals():
+            if named and shared:
+                gate_record.write_pass_invalidations(
+                    ((job.suite, job.module) for job in executions if job.ordinary_failure),
+                    tree=tested_tree.tree if isinstance(tested_tree, CleanTestTree) else "",
+                )
             end = gate_run_end(status)
             if ledger is None or admission is None or isinstance(selection, NamedModules) or (
                     aborted and not job_started and end != "sigterm"):
@@ -2468,27 +2602,67 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
                 record_gate_run(ledger, executions, results, suite_started, suite_finished, started_at=started_at,
                                 wall_s=wall_s, hold_wait_s=waited, selection=selection, reused=reused,
                                 reason=reason, status=status, max_jobs=max_running_jobs, peak_mib=admission.peak_mib,
-                                cap_mib=admission.governor_mib, aborted=aborted, mode=mode, folder_start=journal.start)
+                                cap_mib=admission.governor_mib, aborted=aborted, mode=mode, folder_start=journal.start,
+                                red_stop=red_stop(), reused_modules=reused_modules)
             journal.end_write_finished = True
+
+    def red_stop() -> GateStoppedOnRed | GateStop:
+        if confirmed_red:
+            return GateStoppedOnRed(tuple(sorted(confirmed_red)), tuple(did_not_run),
+                                    exceeded_rerun_limit=exceeded_rerun_limit)
+        return GateStop.NO_CONFIRMED_RED
+
+    def stop_on_failures(failures: Sequence[GateJobResult]) -> None:
+        nonlocal pending
+        if not confirmed_red:
+            continuing: deque[GateJobRequest] = deque()
+            for request in pending:
+                if (request.kind is GateJobKind.TEST_MODULE
+                        and (request.suite, request.module) not in started_modules):
+                    did_not_run.append(ModuleDidNotRun(f"{request.suite}/{request.module}"))
+                else:
+                    continuing.append(request)
+            pending = continuing
+        confirmed_red.extend(result.name for result in failures)
 
     def suite_result() -> GateRun:
         coverage = ModuleCoverage.COMPLETE if len(modules) == module_count else ModuleCoverage.SUBSET
-        return GateRun(tuple(results), elapsed, admission.peak_mib if admission is not None else 0.0, reused,
-                       isinstance(selection, (AffectedSelection, SelectedModules)), tuple(executions),
-                       time_limit_report, coverage=coverage)
+        run = GateRun(tuple(results), elapsed, admission.peak_mib if admission is not None else 0.0, reused,
+                      isinstance(selection, (AffectedSelection, SelectedModules)), tuple(executions),
+                      time_limit_report, coverage=coverage, red_stop=red_stop(),
+                      deadline_waiting=tuple(deadline_waiting), reused_modules=reused_modules)
+        if evidence_matches:
+            outcomes = run.module_outcomes()
+            return replace(run, false_evidence=tuple(match for match in evidence_matches
+                                                     if outcomes.get(match.name) is ModuleOutcome.RED))
+        return run
+
+    def reuse_inputs_unchanged() -> bool:
+        if checkout_watch is None:
+            return False
+        checkout_watch.drain()
+        if config_watch is not None:
+            config_watch.drain()
+        return checkout_watch.complete and (config_watch is None or config_watch.complete)
 
     @contextmanager
     def record_suite() -> Generator[None, None, None]:
-        nonlocal elapsed
+        nonlocal elapsed, reused_modules, evidence_matches
         token = _ACTIVE_GATE_FOLDER_JOURNAL.set(journal)
         try:
             yield
             waited = hold.seconds if hold is not None else 0.0
             elapsed = time.monotonic() - began - (waited - initial_hold_seconds)
+            keep_keys()
+            if reused_modules and (clean_test_tree(repo) != tested_tree or not reuse_inputs_unchanged()):
+                reused_modules = ()
+                raise GateRefused("Module inputs changed during the gate")
+            if evidence_matches and (clean_test_tree(repo) != tested_tree or not reuse_inputs_unchanged()):
+                evidence_matches = ()
             status = int(not suite_result().passed)
             record(status, aborted=False)
         except BaseException:
-            if not journal.end_write_finished and not isinstance(journal.start, GateFolderAllocation):
+            if not journal.end_write_finished and (named and shared or not isinstance(journal.start, GateFolderAllocation)):
                 record(1, aborted=True)
             raise
         finally:
@@ -2501,7 +2675,6 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
     plan = admission_client.caller_step_plan()
     if isinstance(plan, admission_records.NoStepPlan):
         plan = admission_records.StepPlan(1, 1)
-    box_gate = isinstance(suite_location, GateBoxParent)
     # A custom box root can differ from its memory mount. Pass its checked boundary to the modules.
     gate_info = gate_parent.stat() if box_gate and build_folders.gate_module_mount(gate_parent) != gate_parent else None
     with ((build_folders.use_gate_publication_root(gate_parent) if box_gate else nullcontext()),
@@ -2511,7 +2684,8 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
            if isinstance(suite_location, MacLinuxGuestGateParent) else nullcontext()),
           (build_folders.verified_guest_removal_root(gate_parent, (gate_info.st_dev, gate_info.st_ino))
            if gate_info is not None else nullcontext()),
-          (gate_recovery(repo) if shared else private_gate_recovery(repo, gate_parent)) as recovery, record_suite(),
+          (gate_recovery(repo) if shared else private_gate_recovery(repo, gate_parent)) as recovery,
+          ExitStack() as input_watches, record_suite(),
           gate_temporary(recovery, folder_tool, gate_parent) as temporary,
           ExitStack() as module_folders,
           admission_client.declared_step(plan),
@@ -2519,18 +2693,59 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
            gate_reservation(repo, temporary, hold_check, type_dirs=type_dirs, mode=mode) if needs_shared_slots
            else nullcontext(None)) as reservation,
           (cpu_pool_scope() if needs_shared_slots else nullcontext(NoSharedCPU())) as cpu_pool):
+        if record_attempts and isinstance(tested_tree, CleanTestTree):
+            tool_profile = gate_module_tool_profile(repo, suite_location)
         # The wall time and the time limit start here, after the queue admits the gate.
         began = time.monotonic()
         started_at = datetime.now(UTC).timestamp()
         deadline = began + time_limit.seconds if isinstance(time_limit, gate_record.GateTimeLimit) else float("inf")
         initial_hold_seconds = hold.seconds if hold is not None else 0.0
-        environment = {**os.environ, "TMPDIR": str(temporary), "BUILDLOG_CALLER": mode.value}
+        compile_bytecode(repo)
+        if isinstance(tested_tree, CleanTestTree) and isinstance(tool_profile, module_run.ModuleToolProfile):
+            input_tree = affected_modules.ModuleInputTree.read(repo, tested_tree.tree, conf.directory())
+            if isinstance(input_tree, affected_modules.ModuleInputTree):
+                try:
+                    checkout_watch = module_run.ChildReadWatch(input_tree.repository, checkout_folders=input_tree.parents)
+                    _ = input_watches.callback(checkout_watch.close)
+                    record_inputs = checkout_watch.complete and clean_test_tree(repo) == tested_tree
+                except (GateRefused, OSError) as error:
+                    print(f"Module reads unavailable: {' '.join(str(error).split())}", file=sys.stderr, flush=True)
+        if (record_inputs and (reuse_local or full_box or evidence) and isinstance(input_tree, affected_modules.ModuleInputTree)
+                and isinstance(tool_profile, module_run.ModuleToolProfile)):
+            module_paths = {path.relative_to(repo).as_posix() for _, path in modules}
+            proof = (recorded_module_passes(sorted(module_paths), store.host_name(), refresh=True)
+                     if reuse_local else module_passes)
+            if proof:
+                try:
+                    if checkout_checks_all_tracked_files(repo):
+                        if input_tree.config_directory != input_tree.repository_config:
+                            config_watch = module_run.ChildReadWatch(input_tree.config_directory, checkout_folders=(".",))
+                            _ = input_watches.callback(config_watch.close)
+                        matches = matching_module_passes(proof, module_paths, input_tree, tool_profile)
+                        if reuse_inputs_unchanged():
+                            if evidence:
+                                evidence_matches = matches
+                            else:
+                                reused_modules = matches
+                except (GateRefused, OSError) as error:
+                    print(f"Module passes unavailable: {' '.join(str(error).split())}", file=sys.stderr, flush=True)
+        if not reused:
+            reused_paths = {repo / module.path for module in reused_modules}
+            runnable = [(suite, path) for suite, path in modules if path not in reused_paths]
+            pending.extend(GateJobRequest(suite, path, test_module_name(repo, suite, path))
+                           for suite, path in module_order(runnable, timings, repo))
+        caller = SuiteMode.GATE.value if evidence else mode.value
+        environment = {**os.environ, "TMPDIR": str(temporary), "BUILDLOG_CALLER": caller}
+        if not box_gate:
+            _ = environment.pop(module_run.RECORD_USED_READS, None)
+        _ = environment.pop(module_run.RECORD_MODULE_INPUTS, None)
+        if record_inputs:
+            environment.update({module_run.RECORD_USED_READS: "1", module_run.RECORD_MODULE_INPUTS: "1"})
         if placed:
             local_grant.mark_children(environment)
         elif reservation is not None:
             environment = reservation.child_environment(environment)
         _ = environment.pop("PYTHONPATH", None)
-        compile_bytecode(repo)
         # A prefix hides the bytecode beside each source and the compiled standard library.
         _ = environment.pop("PYTHONPYCACHEPREFIX", None)
         types_python = typecheck_python() if type_dirs else ""
@@ -2543,8 +2758,8 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
             results.append(result)
             executions.append(result)
         requests = {(job.kind, job.suite, job.module): job for job in pending}
-        progress_total = len(pending)
-        progress_done = 0
+        progress_total = len(pending) + len(reused_modules)
+        progress_done = len(reused_modules)
         def publish_progress() -> None:
             if progress_total and reservation is not None:
                 progress_profile.publish_counter(reservation.sidecar,
@@ -2553,7 +2768,7 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
         publish_progress()
         try:
             with cancellation.deferred_stops():
-                while pending or running:
+                while pending or running or retries:
                     cancellation.check()
                     for job in running[:]:
                         cancellation.check()
@@ -2573,6 +2788,8 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
                                 break
                         try:
                             result = finish_gate_job(job, status)
+                            if record_inputs and isinstance(result.times, dict):
+                                gate_record.keep_module_read_audit(result.times, transport=record_guest)
                             executions.append(result)
                         finally:
                             if isinstance(job.cpu_slot, SharedCPUSlot):
@@ -2583,31 +2800,33 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
                         if shared and result.memory_stopped:
                             tell_memory_stop(repo, job, governor_gib, mode, can_retry_memory_stop(result))
                         if not shared and result.returncode:
-                            print(f"--- {result.suite}/{result.module} exit={result.returncode} ---\n"
+                            print(f"--- module attempt failure: {result.name} exit={result.returncode} ---\n"
                                   + failure_log_tail(result.output) + "\n--- end module failure ---", flush=True)
                         if not shared:
                             print_module_record(f"{result.suite}/{result.module} exit={result.returncode}"
                                                 + f" seconds={result.seconds:.2f}"
-                                                + (" stopped" if result.killed_for else ""))
+                                                + (" stopped" if result.outcome is ModuleOutcome.STOPPED else ""))
                         cpu_key = f"{job.suite}/{result.module}"
                         run_cpu[cpu_key] = run_cpu.get(cpu_key, 0.0) + result.cpu_seconds
                         if status < 0 and not job.killed_for and not result.tripwire_tripped and hold is not None and not hold.admits():
                             executions[-1] = replace(result, restart="hold")
-                            pending.appendleft(requests[(job.kind, job.suite, job.module)])
-                            print(f"{job.suite}/{result.module}: stopped during a natedev hold; queued again", flush=True)
+                            (retries if rerunning else pending).appendleft(requests[(job.kind, job.suite, job.module)])
+                            print(f"{result.name}: stopped during a {hold_stop_reason()}; queued again", flush=True)
                             continue
-                        progress_done += 1
-                        publish_progress()
+                        if not rerunning:
+                            progress_done += 1
+                            publish_progress()
                         # A rerun of the failed tests only does not measure the whole module.
                         whole = isinstance(requests[(job.kind, job.suite, job.module)].tests, WholeModule)
-                        if not job.killed_for and whole:
+                        if result.outcome is not ModuleOutcome.STOPPED and whole:
                             cpu_measures[cpu_key] = result.cpu_seconds
-                        if not job.killed_for and whole and job.peak_memory_mib:
+                        if result.outcome is not ModuleOutcome.STOPPED and whole and job.peak_memory_mib:
                             if job.kind is GateJobKind.TYPE_CHECK:
                                 types_peaks[types_key] = job.peak_memory_mib
                             else:
                                 module_peaks[f"{job.suite}/{result.module}"] = job.peak_memory_mib
-                        if job.kind is GateJobKind.TEST_MODULE and not rerunning:
+                        if (job.kind is GateJobKind.TEST_MODULE and not rerunning
+                                and result.outcome is not ModuleOutcome.STOPPED):
                             key, seconds = f"{job.suite}/{result.module}", result.seconds
                             past = history.get(key) or ([timings[key]] if key in timings else [])
                             if past and slower_than_recorded(seconds, statistics.median(past)):
@@ -2624,13 +2843,18 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
                             if result.returncode == 0:
                                 print(f"Rerun alone: {result.suite}/{result.module} passed "
                                       + f"(first run exit {first.returncode}, {first.seconds:.2f} s)", flush=True)
+                            elif stop_on_red and first.ordinary_failure and result.ordinary_failure:
+                                stop_on_failures((result,))
                         else:
                             results.append(result)
+                            if rerun_failed_modules and result.ordinary_failure:
+                                ordinary_failures += 1
+                                failed.append(result)
                         if job.kind is GateJobKind.TEST_MODULE:
                             suite_finished[job.suite] = job.started + result.seconds
                     now = time.monotonic()
                     hold_seconds_now = hold.waited_s() - initial_hold_seconds if hold is not None else 0.0
-                    if (pending or running) and now >= deadline + hold_seconds_now and not time_limit_report:
+                    if (pending or running or retries) and now >= deadline + hold_seconds_now and not time_limit_report:
                         time_limit_report = stop_at_time_limit(
                             running, results, began + hold_seconds_now, deadline + hold_seconds_now)
                         if (time_limit_report and isinstance(time_limit, gate_record.GateTimeLimit)
@@ -2638,19 +2862,26 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
                                 and not isinstance(suite_location, GateBoxParent)):
                             _record_gate_time_stop(time_limit.history_factor, f"{mode.value} {sha[:12]}".rstrip())
                         reason = "time limit"
-                        for request in pending:
-                            result = GateJobResult(request.suite, request.module, 124, 0,
-                                                   "did not start before the time limit", time_limit_report, kind=request.kind)
-                            position = next((i for i, previous in enumerate(results)
-                                             if (previous.kind, previous.suite, previous.module)
-                                             == (result.kind, result.suite, result.module)), len(results))
-                            if position == len(results):
-                                results.append(result)
-                            elif report_pending_jobs:
-                                print(f"--- {result.suite}/{result.module} rerun alone exit=124 ---\n{result.output}",
-                                      flush=True)
-                            executions.append(result)
+                        resolved = {(job.kind, job.suite, job.module) for job in results}
+                        attempted = {(job.kind, job.suite, job.module): job for job in executions}
+                        for request in (*pending, *retries):
+                            cancellation.check()
+                            name = (request.suite, request.module)
+                            if request.kind is GateJobKind.TEST_MODULE and name not in started_modules:
+                                deadline_waiting.append(ModuleDidNotRun(f"{request.suite}/{request.module}"))
+                                continue
+                            key = (request.kind, *name)
+                            if key not in resolved:
+                                previous = attempted.get(key)
+                                if previous is not None:
+                                    results.append(previous)
+                                elif not box_gate:
+                                    results.append(GateJobResult(
+                                        *name, 124, 0, time_limit_report, time_limit_report, kind=request.kind))
+                                resolved.add(key)
                         pending.clear()
+                        retries.clear()
+                        failed.clear()
                     if ((admission is not None and admission.sample_due(now))
                             or (isinstance(box_memory_stop, BoxModuleMemoryStop)
                                 and running and now >= next_box_memory_sample_at)):
@@ -2683,8 +2914,34 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
                                                   f"exceeds {module_memory_limit_text}")
                                 print(f"{job.suite}/{job.module} {job.killed_for}", flush=True)
                                 stop_gate_jobs([job])
-                    while (pending and len(running) < max_running_jobs
-                           and (admission is None or admission.admits(recorded_peaks.reservation_mib(pending[0])))
+                    if not running and not time_limit_report:
+                        if failed and (not pending or stop_on_red):
+                            if evidence or ordinary_failures <= rerun_limit:
+                                for result in failed:
+                                    key = (result.kind, result.suite, result.module)
+                                    requests[key] = replace(requests[key], tests=rerun_scope(result))
+                                    first_runs[(result.suite, result.module)] = result
+                                    retries.append(requests[key])
+                            elif stop_on_red:
+                                exceeded_rerun_limit = rerun_limit
+                                stop_on_failures(failed)
+                            failed.clear()
+                        if not pending and not retries:
+                            for result in results:
+                                cancellation.check()
+                                if can_retry_memory_stop(result):
+                                    name = (result.suite, result.module)
+                                    memory_reruns[name] = memory_reruns.get(name, 0) + 1
+                                    _ = first_runs.setdefault(name, result)
+                                    retries.append(requests[(result.kind, *name)])
+                        if not pending and retries and reservation is not None and progress_total:
+                            progress_total = 0
+                            progress_profile.clear_counter(reservation.sidecar)
+                        rerunning = bool(retries)
+                    ready = retries if rerunning else pending
+                    pause_new = bool(failed) and stop_on_red
+                    while (ready and (rerunning or not pause_new) and len(running) < max_running_jobs
+                           and (admission is None or admission.admits(recorded_peaks.reservation_mib(ready[0])))
                            and (not rerunning or not running)):
                         cancellation.check()
                         if hold is not None and not hold.admits():
@@ -2707,7 +2964,11 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
                                     break
                         else:
                             slot = cpu_pool
-                        request = pending.popleft()
+                        if time.monotonic() >= deadline + hold_seconds_now:
+                            if isinstance(slot, SharedCPUSlot):
+                                slot.release()
+                            break
+                        request = ready.popleft()
                         suite, path = request.suite, request.path
                         folder_cleanup = ExitStack()
                         _ = module_folders.callback(folder_cleanup.close)
@@ -2727,6 +2988,12 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
                                 [*scope_prefix, python, str(runner), str(path.parent), path.name,
                                  *(request.tests.names if isinstance(request.tests, FailedTests) else ())])
                         with cancellation.defer_cleanup_signals():
+                            if time.monotonic() >= deadline + hold_seconds_now:
+                                ready.appendleft(request)
+                                folder_cleanup.close()
+                                if isinstance(slot, SharedCPUSlot):
+                                    slot.release()
+                                break
                             if request.kind is GateJobKind.TYPE_CHECK:
                                 job = start_gate_job(suite, path, argv, repo, job_environment, log, kind=request.kind)
                             else:
@@ -2738,31 +3005,11 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
                                 print(f"Starting module: {job.suite}/{job.module}", flush=True)
                             job_started = True
                         if job.kind is GateJobKind.TEST_MODULE:
+                            started_modules.add((job.suite, job.module))
                             _ = suite_started.setdefault(suite, job.started)
                         if admission is not None:
                             admission.reserve(job.process.pid, recorded_peaks.reservation_mib(request))
-                    if rerun_failed_modules and not time_limit_report and not pending and not running:
-                        failed = [] if rerunning else [result for result in results
-                                  if result.kind is GateJobKind.TEST_MODULE and result.returncode and not result.killed_for
-                                  and not result.tripwire_tripped]
-                        if len(failed) > rerun_limit:
-                            print(f"{len(failed)} modules failed; this is a real breakage, not load; no ordinary reruns", flush=True)
-                            failed = []
-                        memory_failed = [result for result in results if can_retry_memory_stop(result)]
-                        for result in memory_failed:
-                            key = (result.suite, result.module)
-                            memory_reruns[key] = memory_reruns.get(key, 0) + 1
-                        rerunning = True
-                        for result in failed:
-                            request_key = (result.kind, result.suite, result.module)
-                            requests[request_key] = replace(requests[request_key], tests=rerun_scope(result))
-                        for result in [*failed, *memory_failed]:
-                            _ = first_runs.setdefault((result.suite, result.module), result)
-                            pending.append(requests[(result.kind, result.suite, result.module)])
-                        if pending and reservation is not None:
-                            progress_total = 0
-                            progress_profile.clear_counter(reservation.sidecar)
-                    if running or pending:
+                    if running or pending or retries:
                         time.sleep(0.05)
         finally:
             # Reap this runner's groups before the gate folder cleanup.
@@ -2771,6 +3018,12 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
                 with cancellation.deferred_stops():
                     for job in running:
                         cancellation.check()
+                        if record_attempts and not named and job.kind is GateJobKind.TEST_MODULE:
+                            executions.append(GateJobResult(
+                                job.suite, job.module, job.process.returncode or 124, time.monotonic() - job.started, "",
+                                killed_for=job.killed_for or "gate stopped before the module finished",
+                                wall_clock=gate_record.WallClockSpan(job.started_at, time.time()),
+                            ))
                         job.output.close()
                         if isinstance(job.cpu_slot, SharedCPUSlot):
                             job.cpu_slot.release()
@@ -2784,9 +3037,14 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
             reservation.status = int(any(result.returncode for result in results))
     hold_seconds = hold.seconds if hold is not None else 0.0
     run = suite_result()
+    if (full_local or full_box or evidence) and (report := run.module_report()):
+        print(report, flush=True)
+    if not evidence and ordinary_failures > rerun_limit:
+        print(f"{ordinary_failures} modules failed; this is a real breakage, not load; no more ordinary reruns", flush=True)
     peak_mib = run.peak_memory_mib
     ending_load = one_minute_load()
     maximum_load = max(maximum_load, ending_load)
+    waiting_suites = {module.name.split("/", 1)[0] for module in run.unstarted_modules}
     for suite in suites:
         if reused:
             print(f"{suite}: OK reused", flush=True)
@@ -2794,10 +3052,12 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
         suite_results = [result for result in results
                          if result.kind is GateJobKind.TEST_MODULE and result.suite == suite]
         if suite in suite_started:
-            failed = any(module.returncode for module in suite_results)
-            print(f"{suite}: {'RED' if failed else 'OK'} {suite_finished[suite] - suite_started[suite]:.2f}s", flush=True)
+            suite_failed = any(module.returncode for module in suite_results)
+            print(f"{suite}: {'RED' if suite_failed else 'OK'} {suite_finished[suite] - suite_started[suite]:.2f}s", flush=True)
         elif report_pending_jobs and suite_results:
             print(f"{suite}: RED (did not start)", flush=True)
+        elif suite in waiting_suites:
+            continue
         else:
             print(f"{suite}: skipped (not affected)", flush=True)
             continue
@@ -2815,6 +3075,11 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
     for result in results:
         if result.kind is GateJobKind.TYPE_CHECK:
             print(f"basedpyright: {'RED' if result.returncode else 'OK'}\n{result.output}", flush=True)
+    if isinstance(run.red_stop, GateStoppedOnRed) and not isinstance(suite_location, MacLinuxGuestGateParent):
+        print(run.red_stop.report(), flush=True)
+    if (not run.passed or first_runs) and not isinstance(suite_location, MacLinuxGuestGateParent):
+        if outcomes := run.module_outcomes():
+            print(report_module_outcomes(outcomes), flush=True)
     for slow in slow_modules:
         print(f"Slow module: {slow} ({SLOW_MODULE_FACTOR:g}x or more)", flush=True)
     if hold_seconds > 0:
@@ -2827,7 +3092,7 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
     cpu_jobs = ", ".join(f"{run_cpu[key]:.2f} s {key}" for key in most_cpu) or "(none)"
     print(f"Most CPU: {cpu_jobs}; total {sum(run_cpu.values()):.2f} s", flush=True)
     print(f"One-minute load: start={starting_load:.2f} max={maximum_load:.2f} end={ending_load:.2f}", flush=True)
-    if run.passed and not reused and ledger is not None and isinstance(selection, (AffectedSelection, FullSuite)):
+    if not reused and ledger is not None and isinstance(selection, (AffectedSelection, FullSuite)) and run.eligible_for_pass_ledger:
         pending_pass = PendingTestPass(ledger, selection, discovered, required)
         routed = routed_gate_tree(repo)
         if isinstance(routed, RoutedGateTree):
@@ -3886,20 +4151,21 @@ def _main_red_team(repo: Path, commit: str, job: GateJobResult, receipts: Sequen
 
 
 def _main_run(repo: Path, run: GateRun, commit: str, parent: str) -> MainRun:
-    jobs = [job for job in run.jobs if job.kind is GateJobKind.TEST_MODULE]
+    outcomes = run.module_outcomes()
+    false_evidence = {match.name for match in run.false_evidence}
+    failed = [job for job in run.jobs if outcomes.get(job.name) is ModuleOutcome.RED and job.name not in false_evidence]
     red: list[MainRunRed] = []
-    if any(job.returncode for job in jobs):
+    if failed:
         members = staff.snapshot()
         owner_id = nightly_owner(GateArguments(merge_branch="main"))
         owner = members.by_id(staff.StaffId(owner_id))
         receipts = _nightly_merge_receipts()
         limit = conf.read("gate").whole("nightly.type_line_bytes")
-        for job in jobs:
-            if job.returncode:
-                team, change = _main_red_team(repo, commit, job, receipts, members, owner, owner_id)
-                red.append(MainRunRed(f"{job.suite}/{job.module}", team, change, _main_red_lines(job.output, limit)))
+        for job in failed:
+            team, change = _main_red_team(repo, commit, job, receipts, members, owner, owner_id)
+            red.append(MainRunRed(job.name, team, change, _main_red_lines(job.output, limit)))
     return MainRun(commit, parent, checked_git(repo, "rev-parse", f"{commit}^{{tree}}"),
-                   tuple(f"{job.suite}/{job.module}" for job in jobs if not job.returncode), tuple(red))
+                   tuple(name for name, outcome in outcomes.items() if outcome is ModuleOutcome.PASSED), tuple(red))
 
 
 def _count_main_run(directory: Path, repo: Path, run: MainRun, *, owner_told: bool = False) -> None:
@@ -3958,13 +4224,11 @@ def record_main_red(repo: Path, run: GateRun, *, owner_told: bool = False) -> No
 
     A run counts on an origin/main first-parent commit. A run on a main candidate, a commit whose
     first parent is on main such as a merge gate's merge commit, is kept; record_pushed_main counts
-    it after the push. A team run on its own change does not count. A run stopped at its time limit
-    or by SIGTERM did not finish. A run of a checkout with uncommitted changes does not count: its
-    results are not those of the commit. A red on a newer main commit joins the open result of its module,
-    and a pass on a later main commit closes it. With owner_told, the production owner already has
-    the notice, so a red without a team gets no second one.
+    it after the push. A deadline counts only completed outcomes. Team changes, uncommitted changes,
+    and runs stopped by SIGTERM do not count. A later red on main joins the open result for the module.
+    A later pass closes that result. When owner_told is true, the production owner already has the notice.
     """
-    if run.time_limit_report or _GATE_RECEIVED_SIGTERM.get():
+    if _GATE_RECEIVED_SIGTERM.get():
         return
     try:
         listing = git(repo, "rev-list", "--first-parent", MAIN_REF)
@@ -3979,6 +4243,8 @@ def record_main_red(repo: Path, run: GateRun, *, owner_told: bool = False) -> No
             print(f"Main red: the checkout at {commit[:10]} has uncommitted changes; its run does not count.", flush=True)
             return
         result = _main_run(repo, run, commit, parent)
+        if run.time_limit_report and not (result.red or result.passed):
+            return
         with main_red_lock(wait=True) as directory:
             if commit in main:
                 _count_main_run(directory, repo, result, owner_told=owner_told)
@@ -4411,11 +4677,14 @@ def _stop_nightly_child_on_error(child: subprocess.Popen[bytes]) -> Generator[No
 def launch_nightly(args: GateArguments) -> int:
     """Hold the tested copy until its gate process exits."""
     from scripts.production import nightly_run
-    unit = _nightly_unit(args)
+    unit = "nightly" if args.evidence and not (args.unit or args.production) else _nightly_unit(args)
     state = NightlyChildState.NOT_STARTED
     status: int | None = None
 
     def report_not_run(reason: BaseException) -> None:
+        if args.evidence:
+            print(f"Evidence run did not start. {nightly_run.not_run_reason(reason)}", file=sys.stderr, flush=True)
+            return
         if not _GATE_RECEIVED_SIGTERM.get():
             try:
                 nightly_run.tell_not_run(args.merge_branch, args.production, nightly_run.not_run_reason(reason))
@@ -4429,7 +4698,8 @@ def launch_nightly(args: GateArguments) -> int:
             _ = nightly_git(repo, "fetch", "origin",
                             f"+refs/heads/{args.merge_branch}:refs/remotes/origin/{args.merge_branch}")
             commit = checked_git(repo, "rev-parse", f"refs/remotes/origin/{args.merge_branch}")
-            with copies.standing(unit, repo, copies.CommittedSource(commit), step="test-nightly") as clone:
+            step = SuiteMode.EVIDENCE.value if args.evidence else "test-nightly"
+            with copies.standing(unit, repo, copies.CommittedSource(commit), step=step) as clone:
                 script = clone / "scripts/production/gate.py"
                 if not script.is_file():
                     raise GateRefused(f"Nightly gate script not found: {script}")
@@ -4477,14 +4747,16 @@ def nightly(args: GateArguments, clone: Path) -> int:
     commit = checked_git(clone, "rev-parse", "HEAD")
     if commit != args.nightly_copy_commit:
         raise GateRefused(f"Nightly checkout HEAD is {commit}, expected {args.nightly_copy_commit}")
+    if args.evidence:
+        with cancellation.deferred_stops():
+            confirm_nightly_start()
+        return evidence_run(args, clone)
     run: GateRun | NightlyRunState = NightlyRunState.NOT_STARTED
     result_sent = False
     owns_nightly = False
     try:
         with cancellation.deferred_stops():
-            if descriptor := os.environ.pop(_NIGHTLY_START_FD_ENV, ""):
-                with os.fdopen(int(descriptor), "wb", buffering=0) as confirm:
-                    _ = confirm.write(b"1")
+            confirm_nightly_start()
             owns_nightly = True
         tree = checked_git(clone, "rev-parse", "HEAD^{tree}")
         owner = nightly_owner(args)
@@ -4503,7 +4775,8 @@ def nightly(args: GateArguments, clone: Path) -> int:
                                         kind=GateJobKind.RUNNER_FAILURE),), 0, 0)
         marker = gate_state_dir() / "full-required"
         if run.passed:
-            marker.unlink(missing_ok=True)
+            if not run.reused_modules:
+                marker.unlink(missing_ok=True)
             result_sent = True
             push_nightly_result(args, run)
             record_main_red(clone, run)
@@ -4538,6 +4811,26 @@ def nightly(args: GateArguments, clone: Path) -> int:
             _sweep_nightly_build_folders()
 
 
+def confirm_nightly_start() -> None:
+    """Tell the parent that the child has taken the checked copy."""
+    if descriptor := os.environ.pop(_NIGHTLY_START_FD_ENV, ""):
+        with os.fdopen(int(descriptor), "wb", buffering=0) as confirm:
+            _ = confirm.write(b"1")
+
+
+def evidence_run(args: GateArguments, clone: Path) -> int:
+    """Run the full AWS evidence check on the prepared main checkout."""
+    with gate_suite_target(args, clone, NO_GATE_ASSIGNMENT) as target:
+        if not isinstance(target, AwsGateAssignment):
+            raise GateRefused("The evidence run requires an AWS assignment")
+        run = run_gate_suites(clone, module_time_limit_s=args.module_time_limit_s, full=True,
+                              mode=SuiteMode.EVIDENCE, gate_job=args.gate_job, target=target,
+                              daily_limit=daily_limit_scope(args.daily_limit_words),
+                              pin=gate_pin(args.box_type_pin, args.region_pin))
+    record_main_red(clone, run)
+    return int(not run.passed)
+
+
 def add_suite_arguments(parser: argparse.ArgumentParser, *, repo_default: str) -> None:
     _ = parser.add_argument("--repo", "--checkout", default=repo_default)
     _ = parser.add_argument("--module-time-limit-s", type=float, default=DEFAULT_MODULE_TIME_LIMIT_S,
@@ -4554,7 +4847,10 @@ def combine_gate_runs(first: GateRun, second: GateRun, *, seconds: float) -> Gat
     return GateRun(first.jobs + second.jobs, seconds, max(first.peak_memory_mib, second.peak_memory_mib),
                    selection_certified=True,
                    executions=(first.executions or first.jobs) + (second.executions or second.jobs),
-                   time_limit_report=reports)
+                   time_limit_report=reports,
+                   red_stop=first.red_stop if isinstance(first.red_stop, GateStoppedOnRed) else second.red_stop,
+                   deadline_waiting=first.deadline_waiting + second.deadline_waiting,
+                   reused_modules=first.reused_modules + second.reused_modules)
 
 
 @dataclass(frozen=True)
@@ -4594,7 +4890,12 @@ def gate_placement_targets(args: GateArguments, source: Path) -> placement.GateT
     from scripts.build_targets.gate_targets import home_only_reason
 
     # A direct gate cannot take AWS, so it keeps natedev and Mac Linux while AWS is on.
-    requested = first_step.gate_targets(args.command, source, aws_first=False)
+    requested = first_step.gate_targets(args.command, source, aws_first=args.evidence)
+    if args.evidence:
+        aws = tuple(name for name in requested.names if gate_target_kind(name) not in ("natedev", "mac-linux"))
+        if not aws:
+            raise GateAssignmentRefused("The evidence run requires an enabled AWS target")
+        return requested.restrict(aws, "The evidence run requires AWS")
     if not requested.names:
         return requested
     flag = gate_natedev_only_flag(args.command)
@@ -4633,8 +4934,9 @@ def gate_suite_target(args: GateArguments, source: Path, target: GateTarget) -> 
         if assignment.destination.target not in targets.names:
             raise GateAssignmentRefused("The queue returned a target outside the gate request")
         admitted.handoff(source)
-        mode = SuiteMode.TARGETED if args.affected else SuiteMode.GATE
-        placed = current_gate_placement(mode, args.gate_job, source=source if args.tests_only or args.affected else None)
+        mode = SuiteMode.EVIDENCE if args.evidence else SuiteMode.TARGETED if args.affected else SuiteMode.GATE
+        placed = current_gate_placement(mode, args.gate_job,
+                                        source=source if args.tests_only or args.affected or args.evidence else None)
         if isinstance(placed, NoGateAssignment):
             raise GateAssignmentRefused("The queue returned no gate placement")
         if placed != grant.grant:
@@ -4885,7 +5187,7 @@ def run_gate_suites(repo: Path, type_dirs: Sequence[str] = (),
         if (not type_dirs or outcome.time_limit_report
                 or any(job.kind is GateJobKind.TYPE_CHECK for job in outcome.jobs)):
             return outcome
-        number = 1 if outcome.tests_reused or not outcome.jobs else 2
+        number = 1 if outcome.tests_reused or not (outcome.jobs or outcome.reused_modules) else 2
         with admission_client.declared_step(admission_records.StepPlan(number, number)):
             local = run_local_subset((), type_dirs)
         return combine_gate_runs(outcome, local, seconds=outcome.seconds + local.seconds)
@@ -4941,12 +5243,17 @@ def run_gate_suites(repo: Path, type_dirs: Sequence[str] = (),
                 raise GateSettlementPending(f'Mac Linux guest took no run. {outcome.reason}. '
                                             + f'Cannot save the placement refusal. {error}') from error
             raise MacLinuxTookNoRun(f"Mac Linux guest took no run: {outcome.reason}")
-        first_failures = {(job.suite, job.module): job for job in reversed(outcome.executions)
-                          if job.kind is GateJobKind.TEST_MODULE and job.returncode
-                          and not (job.killed_for or job.tripwire_tripped or job.restart)}
+        first_failures = {job.name: job for job in reversed(outcome.executions)
+                          if job.kind is GateJobKind.TEST_MODULE and job.returncode and not job.restart}
+        if named and isinstance(record, NoGateRecord) and isinstance(selection, TreeSelection):
+            gate_record.write_pass_invalidations(
+                ((job.suite, job.module) for job in outcome.executions or outcome.jobs if job.ordinary_failure),
+                tree=selection.tree,
+            )
+        outcomes = outcome.module_outcomes()
         for job in outcome.jobs:
-            if (job.kind is GateJobKind.TEST_MODULE and job.returncode == 0
-                    and (first := first_failures.get((job.suite, job.module))) is not None):
+            if (outcomes.get(job.name) is ModuleOutcome.FLAKE
+                    and (first := first_failures.get(job.name)) is not None):
                 print(f"--- {job.suite}/{job.module} passed on rerun alone; first run exit={first.returncode} ---"
                       + f"\n{first.output}", flush=True)
         if not outcome.passed:
@@ -4954,14 +5261,24 @@ def run_gate_suites(repo: Path, type_dirs: Sequence[str] = (),
             if outcome.time_limit_report:
                 print(outcome.time_limit_report, file=sys.stderr, flush=True)
             for job in outcome.jobs:
-                if job.returncode:
-                    first = first_failures.get((job.suite, job.module))
+                if job.returncode and job.kind is GateJobKind.TYPE_CHECK:
+                    print(f"basedpyright: RED\n{job.output}", file=sys.stderr, flush=True)
+                elif job.returncode:
+                    first = first_failures.get(job.name)
                     if first is not None and first != job:
                         print(f"--- {job.suite}/{job.module} first run exit={first.returncode} ---\n{first.output}",
                               file=sys.stderr, flush=True)
                     print(f"--- {job.suite}/{job.module} exit={job.returncode} ---\n{job.output}",
                           file=sys.stderr, flush=True)
+            if isinstance(outcome.red_stop, GateStoppedOnRed):
+                print(outcome.red_stop.report(), file=sys.stderr, flush=True)
+            reported_outcomes = {name: verdict for name, verdict in outcomes.items()
+                                 if verdict is not ModuleOutcome.PASSED}
+            if reported_outcomes:
+                print(report_module_outcomes(reported_outcomes), file=sys.stderr, flush=True)
         else:
+            if first_failures and outcomes:
+                print(report_module_outcomes(outcomes), flush=True)
             modules = sum(job.kind is GateJobKind.TEST_MODULE for job in outcome.jobs)
             minutes, seconds = divmod(round(outcome.seconds), 60)
             head = checked_git(repo, "rev-parse", "HEAD")[:10]
@@ -5025,7 +5342,7 @@ def run_gate_suites(repo: Path, type_dirs: Sequence[str] = (),
             # A named run writes no gate_run on any machine, as run_suites does for NamedModules.
             run = run_selected(selection, NoGateRecord())
             return replace(run, selection_certified=False, coverage=ModuleCoverage.SUBSET)
-        if mode is SuiteMode.GATE:
+        if mode in (SuiteMode.GATE, SuiteMode.EVIDENCE):
             return run_selected(ALL_MODULES, RecordSelection("full"))
 
         selected: AllModules | TreeSelection = ALL_MODULES
@@ -5071,18 +5388,20 @@ def gate_output_path() -> str:
 def time_limit_notice(run: GateRun, output: str) -> str:
     """Give the owner the limit, a count and the first names of each group, and where the full report is."""
     header = run.time_limit_report.split("\n", 1)[0].split("; running modules:", 1)[0]
-    groups = (("Stopped at the limit", [job for job in run.jobs if job.killed_for and job.seconds]),
-              ("Did not start", [job for job in run.jobs if job.killed_for and not job.seconds]),
-              ("Failed", [job for job in run.jobs if job.returncode and not job.killed_for]))
+    started = {job.name for job in run.executions}
+    groups = (("Stopped at the limit", [job.name for job in run.jobs if job.killed_for and (job.seconds or job.name in started)]),
+              ("Did not start", [job.name for job in run.jobs if job.killed_for and not job.seconds and job.name not in started]
+               + [module.name for module in run.unstarted_modules]),
+              ("Failed", [job.name for job in run.jobs if job.ordinary_failure]))
     # The notice names this many modules in each group; the gate output keeps the full report.
     shown = conf.read("gate").whole("time_limit_notice.names")
     lines = [header]
-    for label, jobs in groups:
-        if not jobs:
+    for label, modules in groups:
+        if not modules:
             continue
-        names = ", ".join(f"{job.suite}/{job.module}" for job in jobs[:shown])
-        more = len(jobs) - shown
-        lines.append(f"{label}: {len(jobs)} modules: {names}" + (f" and {more} more" if more > 0 else ""))
+        names = ", ".join(modules[:shown])
+        more = len(modules) - shown
+        lines.append(f"{label}: {len(modules)} modules: {names}" + (f" and {more} more" if more > 0 else ""))
     lines.append(f"Full report: {output}")
     return "\n".join(lines)
 
@@ -5195,6 +5514,7 @@ def parse_gate_arguments(arguments: Sequence[str], parser: argparse.ArgumentPars
     _ = parser.add_argument("--tests-only", action="store_true")
     _ = parser.add_argument("--affected", action="store_true", help="run affected tests in a temporary test folder")
     _ = parser.add_argument("--nightly", action="store_true", help="fetch and fully test origin/<merge-branch> in a shared clone")
+    _ = parser.add_argument("--evidence", action="store_true", help="run every module of origin/main on AWS")
     _ = parser.add_argument("--nightly-copy-commit", help=argparse.SUPPRESS)
     _ = parser.add_argument("--types-only", action="store_true",
                             help="type check this checkout of <merge-branch> and run no test module")
@@ -5207,12 +5527,18 @@ def parse_gate_arguments(arguments: Sequence[str], parser: argparse.ArgumentPars
     _ = parser.add_argument(REGION_FLAG, dest="region_pin", default="",
                             help="launch only in this AWS region; the region must be in the cloud_gate regions")
     args = parser.parse_args(arguments, namespace=GateArguments(repo=repo_default))
+    if args.evidence:
+        if args.nightly or args.types_only or args.tests_only or args.affected or args.promote_only or args.promote or args.modules:
+            parser.error("--evidence requires a full test run of origin/main")
+        if args.merge_branch not in ("", "main"):
+            parser.error("--evidence requires origin/main")
+        args.merge_branch = "main"
     if args.affected and (args.tests_only or args.nightly or args.promote_only or args.promote):
         parser.error("--affected cannot be combined with --tests-only, --nightly or promotion")
     if args.promote_only and not args.merge_branch:
         parser.error("--promote-only needs --merge-branch")
-    if args.nightly_copy_commit is not None and not args.nightly:
-        parser.error("--nightly-copy-commit needs --nightly")
+    if args.nightly_copy_commit is not None and not (args.nightly or args.evidence):
+        parser.error("--nightly-copy-commit needs --nightly or --evidence")
     if args.nightly and not args.merge_branch:
         parser.error("--nightly needs --merge-branch")
     if args.nightly and not (args.unit or args.production):
@@ -5227,7 +5553,7 @@ def parse_gate_arguments(arguments: Sequence[str], parser: argparse.ArgumentPars
     if error := first_step.gate_module_mode_error(
             has_modules=bool(args.modules), tests_only=args.tests_only, affected=args.affected):
         parser.error(error)
-    if not (args.tests_only or args.affected or args.promote_only or args.nightly or args.types_only):
+    if not (args.tests_only or args.affected or args.promote_only or args.nightly or args.types_only or args.evidence):
         required = ("merge_branch", "unit_branch", "checkpoint", "previous_checkpoint", "unit", "phase")
         missing = [name.replace("_", "-") for name in required if not getattr(args, name)]
         if missing:
@@ -5258,7 +5584,7 @@ def check_prepared_gate_source(arguments: Sequence[str], parser: argparse.Argume
         _ = parse_nightly_arguments(arguments, parser)
         return
     args = parse_gate_arguments(arguments, parser, repo_default=".")
-    if args.nightly and args.unit:
+    if (args.nightly or args.evidence) and args.unit:
         try:
             _ = _nightly_unit(args)
         except admission_records.CopyError as error:
@@ -5320,7 +5646,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.types_only:
             with unwind_gate_on_sigterm():
                 return type_check(args, Path(args.repo).expanduser().resolve(), partial(checked_gate_target, args))
-        target = NO_GATE_ASSIGNMENT if args.nightly else checked_gate_target(args)
+        fresh_copy = args.nightly or args.evidence
+        target = NO_GATE_ASSIGNMENT if fresh_copy else checked_gate_target(args)
         with ExitStack() as scope:
             if isinstance(target, NoGateAssignment):
                 if args.promote_only:
@@ -5328,8 +5655,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 elif args.modules and isinstance(parent := outer_reservation(match_cpu_pool=True), OuterReservation):
                     scope.enter_context(first_step.report_parent_gate_targets(parent))
                     target = "natedev"
-            checkpoint = not (args.affected or args.tests_only or args.nightly or args.promote_only)
-            with unwind_gate_on_sigterm(settle_sigint=args.nightly) if not checkpoint else nullcontext():
+            checkpoint = not (args.affected or args.tests_only or fresh_copy or args.promote_only)
+            with unwind_gate_on_sigterm(settle_sigint=fresh_copy) if not checkpoint else nullcontext():
                 return run_gate_command(args, target)
     except GatePlacementIncomplete as error:
         print(error, file=sys.stderr, flush=True)
@@ -5379,7 +5706,7 @@ def run_gate_command(args: GateArguments, target: GateTarget) -> int:
             assigned = cleanup.enter_context(gate_suite_target(args, source, target))
             return run_tests_only(args, mode, assigned)
     try:
-        if args.nightly:
+        if args.nightly or args.evidence:
             if args.nightly_copy_commit is None:
                 return launch_nightly(args)
             return nightly(args, Path(__file__).resolve().parents[2])
@@ -5397,7 +5724,7 @@ def run_gate_command(args: GateArguments, target: GateTarget) -> int:
     except GatePlacementIncomplete:
         raise
     except (admission_records.CopyError, GateRefused, OSError, subprocess.SubprocessError, KeyboardInterrupt) as error:
-        if args.nightly and isinstance(error, KeyboardInterrupt):
+        if (args.nightly or args.evidence) and isinstance(error, KeyboardInterrupt):
             return 128 + signal.SIGINT
         print(f"REFUSED: {error}", file=sys.stderr, flush=True)
         return 1

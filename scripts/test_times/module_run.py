@@ -111,9 +111,9 @@ class ModuleHostKind(StrEnum, metaclass=_ModuleHostKindType):
 class ModuleToolVersions(NamedTuple):
     python: str
     git: str
-    basedpyright: str
     node: str
     chromium: str
+    basedpyright: str | None = None
 
 
 class LauncherIdentity(NamedTuple):
@@ -143,7 +143,8 @@ class ModuleToolProfile:
     controller: ControllerInputs | None = None
 
     def complete(self) -> bool:
-        return (all(version.strip() for version in self.versions)
+        return (all(version.strip() for version in self.versions[:-1])
+                and (self.versions.basedpyright is None or bool(self.versions.basedpyright.strip()))
                 and self.python_launcher is not None and self.python_launcher.complete()
                 and self.python_interpreter is not None and self.python_interpreter.complete()
                 and (self.controller is None if self.host is not ModuleHostKind.AWS
@@ -190,20 +191,29 @@ def read_module_tool_profile(repo: Path, host: ModuleHostKind, *, nix_profile: t
                              controller: ControllerInputs | None = None
                              ) -> ModuleToolProfile | UnknownModuleInput:
     """Read the versions once on the machine that runs the modules."""
+    from shutil import which
+
     from scripts.lib.process_failure import failure_detail
 
     overrides = {"CLAUDE_PYTHON", "GATE_PYTHON", "PYTHONHOME", "PYTHONEXECUTABLE", "__PYVENV_LAUNCHER__",
-                 "VIRTUAL_ENV", "CONDA_PREFIX"}
+                 "VIRTUAL_ENV", "CONDA_PREFIX", "BASH_ENV"}
     if (overrides.intersection(os.environ) or not _known_nix_profile(host, nix_profile)
             or (host is ModuleHostKind.AWS and (controller is None or not controller.complete()))):
         return UnknownModuleInput.UNKNOWN
-    commands = ("git", os.environ.get("GATE_BASEDPYRIGHT", "basedpyright"), "node", "google-chrome")
+    checker = os.environ.get("GATE_BASEDPYRIGHT", "basedpyright")
+    commands = (("git", True), ("node", True), ("google-chrome", True), (checker, False))
     try:
         root = repo.resolve()
         python = root / "scripts/lib/py"
         launcher = _observe_launcher(python, repository=root)
         if launcher is None:
             return UnknownModuleInput.UNKNOWN
+        cache = subprocess.run([str(python), "--cache-folder"], cwd=repo, stdin=subprocess.DEVNULL,
+                               capture_output=True, text=True, timeout=5, check=True)
+        folder = Path(cache.stdout.rstrip("\n"))
+        if not folder.is_absolute():
+            return UnknownModuleInput.UNKNOWN
+        cache_file = folder / "python3-3.12"
         program = "import sys; print(sys.executable); print('Python', sys.version.split()[0])"
         probe = subprocess.run([str(python), "-I", "-c", program],
                                cwd=repo, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5, check=False)
@@ -213,13 +223,21 @@ def read_module_tool_profile(repo: Path, host: ModuleHostKind, *, nix_profile: t
         parts = probe.stdout.splitlines()
         if len(parts) != 2 or not Path(parts[0]).is_absolute() or not parts[1].strip():
             return UnknownModuleInput.UNKNOWN
-        interpreter = _observe_launcher(Path(parts[0]))
-        if interpreter is None:
+        selected = Path(cache_file.read_text().partition("\n")[0])
+        if not selected.is_absolute():
+            return UnknownModuleInput.UNKNOWN
+        interpreter = _observe_launcher(selected)
+        if interpreter is None or interpreter.resolved != Path(parts[0]).resolve(strict=True):
             return UnknownModuleInput.UNKNOWN
         versions = [parts[1]]
-        for command in commands:
-            probe = subprocess.run([command, "--version"], cwd=repo, stdin=subprocess.DEVNULL,
-                                   capture_output=True, text=True, timeout=5, check=False)
+        for command, required in commands:
+            try:
+                probe = subprocess.run([command, "--version"], cwd=repo, stdin=subprocess.DEVNULL,
+                                       capture_output=True, text=True, timeout=5, check=False)
+            except FileNotFoundError:
+                if required or which(command) is not None:
+                    raise
+                continue
             if probe.returncode:
                 print(f"{command} --version: {failure_detail(probe)}", file=sys.stderr)
                 return UnknownModuleInput.UNKNOWN
@@ -229,7 +247,8 @@ def read_module_tool_profile(repo: Path, host: ModuleHostKind, *, nix_profile: t
             if not version:
                 return UnknownModuleInput.UNKNOWN
             versions.append(version)
-        if not launcher.unchanged() or not interpreter.unchanged():
+        if (Path(cache_file.read_text().partition("\n")[0]) != selected
+                or not launcher.unchanged() or not interpreter.unchanged()):
             return UnknownModuleInput.UNKNOWN
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
         return UnknownModuleInput.UNKNOWN
@@ -423,8 +442,7 @@ class RepositoryReadAudit:
 # A record that can be incomplete (a full event queue or a watch that cannot be added) is not written,
 # so the module has no record and a selection keeps it.
 #
-# The record costs about 14% of the test CPU, so only a module run with RECORD_USED_READS=1 records.
-# The AWS merge gate sets it until the first green merge gate of the day (bob, List 643, Dec 1).
+# The record costs about 14% of the test CPU. The gate sets RECORD_USED_READS=1 when it needs the record.
 
 USED_READS_LOG: Final = "USED_READS_LOG"
 RECORD_USED_READS: Final = "RECORD_USED_READS"
@@ -432,14 +450,27 @@ RECORD_USED_READS: Final = "RECORD_USED_READS"
 RECORD_MODULE_INPUTS: Final = "RECORD_MODULE_INPUTS"
 TIMES_KEY: Final = "used_reads"
 
-IN_MOVED_TO: Final = 0x00000080
+IN_MODIFY: Final = 0x00000002
+IN_ATTRIB: Final = 0x00000004
+IN_CLOSE_WRITE: Final = 0x00000008
 IN_CLOSE_NOWRITE: Final = 0x00000010
+IN_MOVED_FROM: Final = 0x00000040
+IN_MOVED_TO: Final = 0x00000080
 IN_CREATE: Final = 0x00000100
+IN_DELETE: Final = 0x00000200
+IN_DELETE_SELF: Final = 0x00000400
+IN_MOVE_SELF: Final = 0x00000800
+IN_UNMOUNT: Final = 0x00002000
 IN_Q_OVERFLOW: Final = 0x00004000
+IN_DONT_FOLLOW: Final = 0x02000000
 IN_ISDIR: Final = 0x40000000
 IN_NONBLOCK: Final = os.O_NONBLOCK
 IN_CLOEXEC: Final = os.O_CLOEXEC
 WATCH_MASK: Final = IN_CLOSE_NOWRITE | IN_CREATE | IN_MOVED_TO
+CHECKOUT_CHANGE_MASK: Final = (
+    IN_MODIFY | IN_ATTRIB | IN_CLOSE_WRITE | IN_MOVED_FROM | IN_MOVED_TO | IN_CREATE | IN_DELETE
+    | IN_DELETE_SELF | IN_MOVE_SELF | IN_UNMOUNT | IN_DONT_FOLLOW
+)
 EVENT_HEADER: Final = struct.Struct("iIII")
 
 
@@ -518,16 +549,21 @@ def install_used_read_log(roots: tuple[str, ...], log: str) -> None:
             del frame
         return copy, imports
 
-    def in_config_reader() -> bool:
+    def config_reader() -> str:
         frame = sys._getframe(2)  # pyright: ignore[reportPrivateUsage]  # documented CPython API
+        kind = ""
         try:
             while frame is not None:
                 code = frame.f_code
-                if ((code.co_name == "_read_config_input" and code.co_filename.endswith("/lib/conf.py"))
-                        or (code.co_name == "read_text" and code.co_filename.endswith("/lib/conf_reads.py"))):
-                    return True
+                if code.co_filename.endswith("/lib/conf.py"):
+                    if code.co_name == "_read_repository":
+                        return "fixture"
+                    if code.co_name == "_read_config_input":
+                        kind = "config"
+                elif code.co_name == "read_text" and code.co_filename.endswith("/lib/conf_reads.py"):
+                    kind = "config"
                 frame = frame.f_back
-            return False
+            return kind
         finally:
             del frame
 
@@ -544,9 +580,12 @@ def install_used_read_log(roots: tuple[str, ...], log: str) -> None:
                 path = absolute(arguments[0], cwd)
                 if not under_roots(path) or not is_file(path):
                     return
-                if (config_inputs and path.endswith(".conf") and "\r" not in path and "\n" not in path
-                        and in_config_reader()):
-                    return
+                if config_inputs and path.endswith(".conf") and "\r" not in path and "\n" not in path:
+                    reader = config_reader()
+                    if reader == "fixture":
+                        emit("i", path)
+                    if reader:
+                        return
                 copy, _ = frames()
                 if not copy:
                     emit("f", path)
@@ -603,10 +642,11 @@ class NoChildReadWatch:
 
 @final
 class ChildReadWatch:
-    """Watch a folder tree for the files that any process reads in it."""
+    """Watch temporary folder reads or changes in a Git checkout."""
 
-    def __init__(self, root: Path) -> None:
+    def __init__(self, root: Path, *, checkout_folders: Iterable[str] | None = None) -> None:
         self.root = root
+        self.watch_changes = checkout_folders is not None
         self.libc = ctypes.CDLL(None, use_errno=True)
         self.descriptor = cast(int, self.libc.inotify_init1(IN_NONBLOCK | IN_CLOEXEC))
         if self.descriptor < 0:
@@ -614,10 +654,17 @@ class ChildReadWatch:
         self.folders: dict[int, str] = {}
         self.reads: set[str] = set()
         self.complete = True
-        self.add_tree(str(root))
+        if checkout_folders is None:
+            self.add_tree(str(root))
+        else:
+            for folder in checkout_folders:
+                if not self.add(str(root / folder)):
+                    self.complete = False
+                    break
 
     def add(self, folder: str) -> bool:
-        watch = cast(int, self.libc.inotify_add_watch(self.descriptor, os.fsencode(folder), WATCH_MASK))
+        mask = CHECKOUT_CHANGE_MASK if self.watch_changes else WATCH_MASK
+        watch = cast(int, self.libc.inotify_add_watch(self.descriptor, os.fsencode(folder), mask))
         if watch < 0:
             # A folder that went away holds no later read; any other failure loses reads.
             if ctypes.get_errno() != 2:
@@ -645,6 +692,9 @@ class ChildReadWatch:
             try:
                 data = os.read(self.descriptor, 1 << 16)
             except BlockingIOError:
+                return
+            if self.watch_changes:
+                self.complete = False
                 return
             offset = 0
             while offset < len(data):
@@ -701,6 +751,8 @@ def used_paths(entries: Iterable[str], watched: Iterable[str], repository: str, 
     used: set[str] = set()
     for line in entries:
         kind, _, path = line.partition("\t")
+        if kind == "i":
+            continue
         mapped = repository_path(path, repository, temporary, folder=kind in {"d", "r"})
         if mapped is not None:
             used.add(mapped + "**" if kind == "r" else mapped)
@@ -722,16 +774,26 @@ def add_used_reads(times: Path, log: Path, watch: ChildReadWatch, repository: Pa
         if not isinstance(decoded, dict):
             return
         entries = log.read_bytes().decode("utf-8", "surrogateescape").split("\n") if log.is_file() else []
-        if (any(line and ("\r" in line or line.partition("\t")[0] not in {"f", "d", "r"}) for line in entries)
+        if (any(line and ("\r" in line or line.partition("\t")[0] not in {"f", "d", "r", "i"}) for line in entries)
                 or any("\r" in path or "\n" in path for path in watch.reads)):
             return
         record = cast_record(cast(dict[object, object], decoded))
+        repository_root = os.path.realpath(repository)
+        temporary_root = os.path.realpath(watch.root)
         if config_log is not None:
             if not config_log.is_file():
                 return
-            record["config_reads"] = sorted(set(config_log.read_text(encoding="utf-8").splitlines()))
-        record[TIMES_KEY] = used_paths(entries, watch.reads, os.path.realpath(repository),
-                                       os.path.realpath(watch.root))
+            config_reads = set(config_log.read_text(encoding="utf-8").splitlines())
+            if any(line.startswith("i\t") for line in entries):
+                config_reads.add("@implicit_fixture")
+            # A listing in a copy can differ from the checkout listing.
+            if any(kind in {"d", "r"} and path.startswith(temporary_root + "/")
+                   and not path.startswith(repository_root + "/")
+                   and repository_path(path, repository_root, temporary_root, folder=True) is not None
+                   for kind, _, path in (line.partition("\t") for line in entries)):
+                config_reads.add("@unverified_folder_listing")
+            record["config_reads"] = sorted(config_reads)
+        record[TIMES_KEY] = used_paths(entries, watch.reads, repository_root, temporary_root)
         with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=times.parent,
                                          prefix=f".{times.name}.", delete=False) as handle:
             temporary = handle.name

@@ -19,10 +19,27 @@ import subprocess
 
 from scripts.lib.process_group import process_group_signal_source
 from scripts.lib.python_startup import sitecustomize as python_startup
-from scripts.production.gate_routes import GateJobKind, GateJobResult, GateRun, SuiteMode
+from scripts.production.gate_routes import (
+    GateJobKind, GateJobResult, GateRun, GateStop, GateStoppedOnRed, ModuleDidNotRun, SuiteMode,
+)
 
 if TYPE_CHECKING:
     from scripts.test_times import gate_record, module_run
+
+
+def requested_module_passes(request: dict[str, object]) -> tuple[gate_record.ModulePass, ...]:
+    from scripts.aws_target import ledger
+    from scripts.test_times import gate_record
+
+    key = 'evidence_passes' if request.get('mode') == SuiteMode.EVIDENCE.value else 'module_passes'
+    return tuple(gate_record.module_pass(row) for row in ledger.rows(request, key)) if key in request else ()
+
+
+def reused_module_results(row: dict[str, object], key: str = 'reused_modules') -> tuple[gate_record.ReusedModule, ...]:
+    from scripts.aws_target import ledger
+    from scripts.test_times import gate_record
+
+    return tuple(gate_record.reused_module(item) for item in ledger.rows(row, key)) if key in row else ()
 
 
 def aws_module_tool_profile(repo: Path) -> module_run.ModuleToolProfile | module_run.UnknownModuleInput:
@@ -413,13 +430,17 @@ try:
             if recording:
                 from scripts.test_times.module_run import RECORD_USED_READS
                 os.environ[RECORD_USED_READS] = '1'
+            paths = tuple(gate_request['modules'])
+            selected = (gate_runner.NamedModules(paths) if gate_request.get('named_modules') is True
+                        else gate_runner.SelectedModules(paths))
             gate = gate_runner.run_suites(repo, gate_runner.box_type_dirs(gate_request.get('type_dirs', ()),
                                                                           gate_request.get('type_checker', '')),
                                         full=gate_request.get('full', False), machine=machine,
                                         suite_location=suite_location,
                                         time_limit=gate_runner.gate_record.GateTimeLimit(deadline_s),
                                         module_time_limit_s=links['module_time_limit_s'],
-                                        selected=gate_runner.SelectedModules(tuple(gate_request['modules'])),
+                                        selected=selected,
+                                        module_passes=requested_module_passes(gate_request),
                                         mode=gate_runner.SuiteMode(links['mode']))
             result['history_limit_stopped'] = history_sets_deadline and bool(gate.time_limit_report)
             if recording:
@@ -483,6 +504,7 @@ def run_guest(root: Path, links: dict[str, object], result: dict[str, object]) -
     namespace: dict[str, object] = {
         'root': root, 'links': links, 'result': result, 'log': root / 'gate.log', 'gate_request': request,
         'encode_run': encode_run, 'completion_record': completion_record,
+        'requested_module_passes': requested_module_passes,
     }
     exec(GUEST_TRANSFERS, namespace)
     if request.get('task') == 'paired':
@@ -1240,9 +1262,20 @@ def encode_run(run: object) -> dict[str, object]:
         return row
 
     jobs = [encode_job(job) for job in run.jobs]
-    # A missing executions list means the executions are the jobs: no module ran twice.
-    executions = {} if run.executions == run.jobs else {'executions': [encode_job(job) for job in run.executions]}
-    return {'jobs': jobs, **executions,
+    # Older controllers check module coverage in jobs alone. Keep these rows out of executions.
+    unstarted = run.unstarted_modules
+    for item in unstarted:
+        suite, module = item.name.split('/', 1)
+        skipped_job = GateJobResult(suite, module, 124, 0, '', killed_for='module did not run', kind=item.kind)
+        jobs.append({**encode_job(skipped_job), 'did_not_run': True})
+    executions = ({} if not unstarted and run.executions == run.jobs
+                  else {'executions': [encode_job(job) for job in run.executions]})
+    red_stop = {'stopped_on_red': run.red_stop.record()} if isinstance(run.red_stop, GateStoppedOnRed) else {}
+    waiting = ({'deadline_waiting': [item.name for item in run.deadline_waiting]}
+               if run.time_limit_report or run.deadline_waiting else {})
+    reused = {'reused_modules': [module.row() for module in run.reused_modules]} if run.reused_modules else {}
+    evidence = {'false_evidence': [match.row() for match in run.false_evidence]} if run.false_evidence else {}
+    return {'jobs': jobs, **executions, **red_stop, **waiting, **reused, **evidence,
             'seconds': run.seconds, 'peak_memory_mib': run.peak_memory_mib,
             'tests_reused': run.tests_reused, 'selection_certified': run.selection_certified,
             'time_limit_report': run.time_limit_report}
@@ -1288,26 +1321,98 @@ def decode_run(value: object) -> GateRun:
         return GateJobResult(text(row, 'suite'), text(row, 'module'), status, number(row, 'seconds'),
                              str(row['output']), str(row['killed_for']), row['tripwire_tripped'] is True,
                              GateJobKind[text(row, 'kind')], number(row, 'cpu_seconds'), measured,
-                             number(row, 'peak_mib'), restart, wall_clock=wall_clock)
+                             number(row, 'peak_mib'), restart, memory_stopped=row.get('memory_stopped') is True,
+                             wall_clock=wall_clock)
+
+    def module_names(row: dict[str, object], key: str) -> tuple[str, ...]:
+        values = row[key]
+        if not isinstance(values, list):
+            raise ValueError(f'{key}: expected module names')
+        names: list[str] = []
+        for name in cast(list[object], values):
+            if not isinstance(name, str) or not name or any(char.isspace() for char in name):
+                raise ValueError(f'{key}: expected module names')
+            names.append(name)
+        if len(names) != len(set(names)):
+            raise ValueError(f'{key}: repeated module name')
+        return tuple(names)
 
     row = mapping(value)
     # A newer box leaves out the executions list when it equals the jobs list.
     for key in ('tests_reused', 'selection_certified'):
         if type(row[key]) is not bool:
             raise ValueError(f'{key}: expected a boolean')
-    return GateRun(tuple(job(item) for item in rows(row, 'jobs')), number(row, 'seconds'),
+    encoded_jobs = rows(row, 'jobs')
+    jobs = tuple(job(item) for item in encoded_jobs if item.get('did_not_run') is not True)
+    placeholders = tuple(job(item) for item in encoded_jobs if item.get('did_not_run') is True)
+    executions = tuple(job(item) for item in rows(row, 'executions')) if 'executions' in row else jobs
+    waiting = module_names(row, 'deadline_waiting') if 'deadline_waiting' in row else ()
+    stopped = mapping(row['stopped_on_red']) if 'stopped_on_red' in row else {}
+    skipped = module_names(stopped, 'did_not_run') if 'stopped_on_red' in row else ()
+    if placeholders:
+        names = {result.name for result in placeholders}
+        if ('executions' not in row or len(names) != len(placeholders) or names != set(waiting).union(skipped)
+                or any(result.kind is not ModuleDidNotRun(result.name).kind or result.seconds != 0 or result.returncode != 124
+                       or not isinstance(result.wall_clock, gate_record.WallClockNotRecorded)
+                       for result in placeholders)):
+            raise ValueError('The result has a different module list')
+    report = str(row.get('time_limit_report', ''))
+    if report:
+        running = set(report.split('\n', 1)[0].partition('running modules: ')[2].split(', '))
+        legacy_modules = 'deadline_waiting' not in row
+
+        def placeholder(result: GateJobResult) -> bool:
+            # Older boxes list an unstarted type check even when they send deadline_waiting.
+            legacy_job = (result.kind is GateJobKind.TYPE_CHECK and (result.suite, result.module) == gate_record.TYPE_CHECK_JOB
+                          or legacy_modules and result.kind is GateJobKind.TEST_MODULE)
+            return (legacy_job and result.returncode == 124 and result.seconds == 0
+                    and result.killed_for.startswith('time limit:') and result.name not in running
+                    and isinstance(result.wall_clock, gate_record.WallClockNotRecorded))
+
+        started = {result.name for result in executions if not placeholder(result)}
+        legacy_waiting = tuple(result.name for result in jobs if placeholder(result) and result.name not in started)
+        waiting += legacy_waiting
+        jobs = tuple(result for result in jobs if result.name not in legacy_waiting)
+        executions = tuple(result for result in executions if result.name not in legacy_waiting)
+    attempted = {result.name for result in (*jobs, *executions)}
+    reused = reused_module_results(row)
+    reused_names = {module.name for module in reused}
+    if (len(reused_names) != len(reused) or reused_names.intersection(attempted)
+            or reused_names.intersection(waiting) or reused_names.intersection(skipped)):
+        raise ValueError('The result has an invalid list of reused modules')
+    if waiting and (not row.get('time_limit_report') or len(waiting) != len(set(waiting)) or attempted.intersection(waiting)):
+        raise ValueError('The result has an invalid list of modules at the deadline')
+    red_stop: GateStop | GateStoppedOnRed = GateStop.NO_CONFIRMED_RED
+    if 'stopped_on_red' in row:
+        red = module_names(stopped, 'red')
+        failures = {job.name for job in jobs if job.ordinary_failure}
+        attempts: dict[str, int] = {}
+        for result in executions:
+            if result.ordinary_failure:
+                attempts[result.name] = attempts.get(result.name, 0) + 1
+        exceeded_rerun_limit = None
+        if 'exceeded_rerun_limit' in stopped:
+            limit = stopped['exceeded_rerun_limit']
+            if type(limit) is not int or not 0 <= limit < len(attempts):
+                raise ValueError('The result has an invalid stop on red')
+            exceeded_rerun_limit = limit
+        required_attempts = 2 if exceeded_rerun_limit is None else 1
+        if (not red or not set(red) <= failures or any(attempts.get(name, 0) < required_attempts for name in red)
+                or attempted.intersection(skipped) or set(waiting).intersection(skipped)):
+            raise ValueError('The result has an invalid stop on red')
+        red_stop = GateStoppedOnRed(red, tuple(ModuleDidNotRun(name) for name in skipped),
+                                    exceeded_rerun_limit=exceeded_rerun_limit)
+    return GateRun(jobs, number(row, 'seconds'),
                    number(row, 'peak_memory_mib'), row['tests_reused'] is True,
-                   row['selection_certified'] is True, tuple(job(item) for item in rows(row, 'executions' if 'executions' in row else 'jobs')),
-                   str(row.get('time_limit_report', '')))
+                   row['selection_certified'] is True, executions,
+                   report, red_stop=red_stop,
+                   deadline_waiting=tuple(ModuleDidNotRun(name) for name in waiting), reused_modules=reused,
+                   false_evidence=reused_module_results(row, 'false_evidence'))
 
 
 def execution_records(value: GateRun) -> list[gate_record.Execution]:
     """Keep every attempt's output for the gate record writer."""
-    from scripts.test_times import gate_record
-    return [gate_record.Execution(job.suite, job.module, job.seconds, job.cpu_seconds, job.peak_mib,
-                                  job.returncode, job.restart, job.times, job.output,
-                                  wall_clock=job.wall_clock)
-            for job in value.executions or value.jobs]
+    return [job.execution_record() for job in value.executions or value.jobs]
 
 
 def completion_selection(mode: str, *, split: bool) -> Literal["full", "affected", "subset"]:
@@ -1330,7 +1435,7 @@ def completion_record(value: object, attempt: str, commit: str, tree: str, host:
     suites = [{'suite': suite, 'wall_s': max((job.seconds for job in value.jobs if job.suite == suite), default=0),
                'status': int(any(job.returncode for job in value.jobs if job.suite == suite))}
               for suite in sorted({job.suite for job in value.jobs})]
-    return {'kind': 'gate_run', 'v': record.RECORD_VERSION, 'id': 'gate-' + attempt, 'host': host,
+    entry: dict[str, object] = {'kind': 'gate_run', 'v': record.RECORD_VERSION, 'id': 'gate-' + attempt, 'host': host,
             'started_at': datetime.fromtimestamp(started, UTC).isoformat(),
             'ended_at': datetime.fromtimestamp(ended, UTC).isoformat(), 'wall_s': value.seconds,
             'hold_wait_s': 0, 'selection': completion_selection(mode, split=split),
@@ -1341,3 +1446,10 @@ def completion_record(value: object, attempt: str, commit: str, tree: str, host:
             'aborted': False, 'dirty': False, 'dirty_paths': [], 'dirty_path_count': 0,
             'suites': suites, 'modules': modules, 'slow_test_s': gate_record.slow_test_s(),
             'tests_run': sum(module['tests_run'] for module in modules)}
+    if value.reused_modules:
+        entry['reused_modules'] = [module.row() for module in value.reused_modules]
+    if isinstance(value.red_stop, GateStoppedOnRed):
+        entry['stopped_on_red'] = value.red_stop.record()
+        if not value.time_limit_report:
+            entry['reason'] = gate_record.STOPPED_ON_RED_REASON
+    return entry

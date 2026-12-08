@@ -18,6 +18,7 @@ import posixpath
 import signal
 import subprocess
 import sqlite3
+import sys
 import tempfile
 import unittest
 from typing import ClassVar, cast, override
@@ -131,6 +132,52 @@ class ModuleInputKeyTests(unittest.TestCase):
             _ = live.write_text("value=local\nvalue.another-host=override\n")
             self.assertIs(self.key(configs=self.config_evidence(live)), module_run.UnknownModuleInput.UNKNOWN)
 
+    def test_key_refuses_an_isolated_childs_implicit_fixture_config(self) -> None:
+        self.write("config/disks.conf", "drives=/\n")
+        self.commit()
+        root = self.config_dir.parent
+        code = f"""\
+from pathlib import Path
+import sys
+from types import SimpleNamespace
+from unittest.mock import patch
+sys.path.insert(0, {str(Path(affected.__file__).resolve().parents[2])!r})
+from scripts.lib import conf, conf_reads
+from scripts.test_times import module_run
+repo, live, reads, log, times = map(Path, sys.argv[1:6])
+conf_reads.set_shift_read_log(str(log.with_suffix('.shift')))
+with conf_reads.record_reads(log, conf_reads.ConfigInputScope(repo, live)):
+    with patch.object(conf, 'repository_root', return_value=repo):
+        if sys.argv[6] == 'implicit':
+            config = conf.read_or_repository('disks')
+            assert 'drives.natedev' in config.settings
+        else:
+            config = conf.read(repo / 'config/disks.conf')
+            assert 'drives.natedev' not in config.settings
+watch = SimpleNamespace(drain=lambda: None, complete=True, reads=set(), root=live)
+module_run.add_used_reads(times, reads, watch, repo, log)
+"""
+        for mode in ("explicit", "implicit"):
+            with (self.subTest(mode=mode), mock.patch.dict(os.environ, {"CONF_DIR": str(self.config_dir)})):
+                if mode == "implicit":
+                    _ = os.environ.pop(conf.RECOVERY_REPOSITORY_FALLBACK_ENV, None)
+                else:
+                    os.environ[conf.RECOVERY_REPOSITORY_FALLBACK_ENV] = "1"
+                reads, log, times = (root / f"{mode}-{name}" for name in ("used", "config", "times"))
+                _ = times.write_text("{}")
+                result = subprocess.run([sys.executable, "-I", "-c", code, str(self.repo), str(self.config_dir),
+                                         str(reads), str(log), str(times), mode], cwd=root,
+                                        capture_output=True, text=True, check=False, timeout=10)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                evidence = cast(dict[str, object], json.loads(times.read_text()))
+                configs = evidence["config_reads"]
+                key = self.key(reads=evidence["used_reads"], configs=configs)
+                if mode == "implicit":
+                    self.assertNotIn("@implicit_fixture", cast(list[object], configs))
+                    self.assertIs(key, module_run.UnknownModuleInput.UNKNOWN)
+                else:
+                    self.assertIsInstance(key, affected.ModuleInputKey)
+
     def test_config_lookup_policy_changes_the_key_with_the_same_bytes(self) -> None:
         self.commit()
         source = self.config_dir / "demo.conf"
@@ -152,7 +199,7 @@ class ModuleInputKeyTests(unittest.TestCase):
         tree = candidate if candidate is not None else affected.ModuleInputTree.read(self.repo, "HEAD", self.config_dir)
         tools = profile if profile is not None else module_run.ModuleToolProfile(
             module_run.ModuleHostKind.NATEDEV,
-            module_run.ModuleToolVersions("3.13.1", "2.51.0", "1.31.0", "22.0.0", "141.0.0"),
+            module_run.ModuleToolVersions("3.13.1", "2.51.0", "22.0.0", "141.0.0"),
             python_launcher=self.launcher, python_interpreter=self.interpreter,
         )
         return affected.module_input_key(tree, self.module, [] if reads == () else reads,
@@ -177,19 +224,36 @@ class ModuleInputKeyTests(unittest.TestCase):
         self.commit()
         direct = self.key(["data/listed/"])
         recursive = self.key(["data/listed/**"])
-        root = self.key(["/"])
-        root_recursive = self.key(["/**"])
-        for key in (direct, recursive, root, root_recursive):
+        for key in (direct, recursive):
             self.assertIsInstance(key, affected.ModuleInputKey)
+        for listing in ("/", "/**"):
+            self.assertIs(self.key([listing]), module_run.UnknownModuleInput.UNKNOWN)
         self.write("data/listed/nested/another.txt", "added\n")
         self.commit()
         self.assertEqual(self.key(["data/listed/"]), direct)
         self.assertNotEqual(self.key(["data/listed/**"]), recursive)
-        self.assertEqual(self.key(["/"]), root)
-        self.assertNotEqual(self.key(["/**"]), root_recursive)
         self.write("data/listed/another.txt", "added\n")
         self.commit()
         self.assertNotEqual(self.key(["data/listed/"]), direct)
+
+    def test_ignored_entries_refuse_the_key_for_the_listed_directory(self) -> None:
+        ignored = "data/listed/nested/ignored.txt"
+        self.write(".gitignore", f"/{ignored}\n")
+        self.commit()
+        direct = ["data/listed/nested/"]
+        recursive = ["data/listed/**"]
+        before = self.key(direct)
+        self.assertIsInstance(before, affected.ModuleInputKey)
+        self.assertIsInstance(self.key(recursive), affected.ModuleInputKey)
+
+        self.write(ignored, "visible in the listing\n")
+        self.assertFalse(affected.dirty_paths(self.repo))
+        for reads in (direct, recursive):
+            self.assertIs(self.key(reads), module_run.UnknownModuleInput.UNKNOWN)
+        self.assertIsInstance(self.key(["data/listed/"]), affected.ModuleInputKey)
+
+        (self.repo / ignored).unlink()
+        self.assertEqual(self.key(direct), before)
 
     def test_git_listing_keeps_carriage_returns_and_non_utf8_bytes(self) -> None:
         path = os.fsdecode(b"data/listed/a\rb\xff")
@@ -199,6 +263,7 @@ class ModuleInputKeyTests(unittest.TestCase):
         before = self.key(reads)
         self.assertIsInstance(before, affected.ModuleInputKey)
         _ = (self.repo / path).rename(self.repo / path.replace("\r", "\n"))
+        self.assertIs(self.key(reads), module_run.UnknownModuleInput.UNKNOWN)
         self.commit()
         after = self.key(reads)
         self.assertIsInstance(after, affected.ModuleInputKey)
@@ -206,7 +271,7 @@ class ModuleInputKeyTests(unittest.TestCase):
 
     def test_aws_guest_launcher_changes_the_key(self) -> None:
         self.commit()
-        versions = module_run.ModuleToolVersions("3.13", "2.51", "1.31", "22", "141")
+        versions = module_run.ModuleToolVersions("3.13", "2.51", "22", "141")
         tools = module_run.ModuleToolProfile(module_run.ModuleHostKind.AWS, versions,
                                              ("/nix/store/system", "/nix/store/tools/bin"),
                                              python_launcher=self.launcher, python_interpreter=self.interpreter,
@@ -274,16 +339,20 @@ class ModuleInputKeyTests(unittest.TestCase):
 
     def test_tool_versions_host_kind_and_nix_profile_change_the_key(self) -> None:
         self.commit()
-        versions = module_run.ModuleToolVersions("3.13.1", "2.51.0", "1.31.0", "22.0.0", "141.0.0")
+        versions = module_run.ModuleToolVersions("3.13.1", "2.51.0", "22.0.0", "141.0.0")
         tools = module_run.ModuleToolProfile(module_run.ModuleHostKind.NATEDEV, versions, python_launcher=self.launcher,
                                              python_interpreter=self.interpreter)
         original = self.key(profile=tools)
         self.assertIsInstance(original, affected.ModuleInputKey)
-        for index, field in enumerate(("python", "git", "basedpyright", "node", "chromium")):
+        for index, field in enumerate(versions._fields[:-1]):
             with self.subTest(field=field):
                 changed = module_run.ModuleToolVersions(*(
-                    "changed" if position == index else value for position, value in enumerate(versions)))
+                    "changed" if position == index else value for position, value in enumerate(versions[:-1])))
                 self.assertNotEqual(self.key(profile=replace(tools, versions=changed)), original)
+        installed = replace(tools, versions=versions._replace(basedpyright="basedpyright 1.32.0"))
+        upgraded = replace(tools, versions=versions._replace(basedpyright="basedpyright 1.33.0"))
+        self.assertIsInstance(self.key(profile=installed), affected.ModuleInputKey)
+        self.assertNotEqual(self.key(profile=installed), self.key(profile=upgraded))
         interpreter = replace(tools, python_interpreter=module_run.LauncherIdentity("/bin/python3", "e" * 64))
         self.assertNotEqual(self.key(profile=interpreter), original)
         self.assertIs(self.key(profile=replace(tools, python_interpreter=None)), module_run.UnknownModuleInput.UNKNOWN)
@@ -321,10 +390,10 @@ class ModuleInputKeyTests(unittest.TestCase):
             with self.subTest(configs=configs):
                 self.assertIs(self.key(configs=configs), unknown)
         self.assertIs(affected.ModuleInputTree.read(self.repo, "missing-tree", self.config_dir), unknown)
-        bad_tools = module_run.ModuleToolVersions("3.13", "", "1.31", "22", "141")
+        bad_tools = module_run.ModuleToolVersions("3.13", "", "22", "141")
         self.assertIs(self.key(profile=module_run.ModuleToolProfile(module_run.ModuleHostKind.NATEDEV, bad_tools)),
                       unknown)
-        tools = module_run.ModuleToolVersions("3.13", "2.51", "1.31", "22", "141")
+        tools = module_run.ModuleToolVersions("3.13", "2.51", "22", "141")
         self.assertIs(self.key(profile=module_run.ModuleToolProfile(module_run.ModuleHostKind.AWS, tools)),
                       unknown)
         (self.config_dir / "demo.conf").mkdir()

@@ -13,11 +13,16 @@ from scripts.lib import conf
 from scripts.lib.proc_text import read_proc_text
 
 
+EVIDENCE_RUN_STEP = "evidence-run"
+
+
 @dataclass(frozen=True)
 class StepNames:
     settings: Mapping[str, str]
 
     def shown(self, step: str) -> str:
+        if step == EVIDENCE_RUN_STEP:
+            return "evidence run"
         return self.settings.get(f"names.{step}", step)
 
     def queue_name(self, step: str) -> str:
@@ -112,10 +117,10 @@ SCRIPT_SUFFIXES = frozenset({".awk", ".bash", ".fish", ".js", ".lua", ".mjs", ".
 VERIFY_VERBS = frozenset({"check", "test", "lint", "doc", "build", "example", "final", "example-test"})
 RECORDED_VERBS = VERIFY_VERBS | CARGO_BUILD_VERBS | {"cargo", "fmt", "sweep", "taplo", "rust-analyzer",
     "gate", "integrate", "test-all", "test-modules",
-    "test-affected", "test-nightly", "fast-track", "toolchain-trial", "promote", HAND_MADE.step}
+    "test-affected", "test-nightly", EVIDENCE_RUN_STEP, "fast-track", "toolchain-trial", "promote", HAND_MADE.step}
 QUEUE_STEP_DISPLAY = {"run": "cargo run", "test-modules": "test named", HAND_MADE.step: "hand made"}
 GATE_SCRIPTS = frozenset({"gate.py"})
-GATE_STEPS = frozenset({"gate", "test-affected"})
+GATE_STEPS = frozenset({"gate", "test-affected", EVIDENCE_RUN_STEP})
 # A known AWS fault prevented a verdict. Request placement after settlement.
 GATE_MACHINE_FAILURE_STATUS = 75
 # The assigned target started no tests. A claim failure can allow the queue to place the gate again.
@@ -325,6 +330,8 @@ def command_job(argv: Sequence[str]) -> StepJob | OtherCommand:
     if "--affected" in arguments:
         return _test_job(arguments, affected=True)
     branch = _option(arguments, "--merge-branch")
+    if "--evidence" in arguments:
+        return StepJob(EVIDENCE_RUN_STEP, branch="main")
     if "--nightly" in arguments or "--types-only" in arguments:
         return StepJob("test-nightly", branch=branch)
     if "--promote-only" in arguments:

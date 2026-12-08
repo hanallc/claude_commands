@@ -1433,7 +1433,8 @@ def base_red_check(production: ProductionDocument, red: checkpoint_gate.RedCheck
     if not split.base:
         return red
     base_labels = checkpoint_gate.red_labels(split.base)
-    if not split.unit and all(item.mac_only for item in split.base):
+    if (not split.unit and all(item.mac_only for item in split.base)
+            and not any(item.modules_did_not_run for item in red.red)):
         _ = require_tested_tip(production, base_tip)
         _ = good(git(checkout, "reset", "--keep", tested_tip), "red")
         file_mac_base_bugs(production, checkpoint, base, log, split.base)
@@ -2929,8 +2930,11 @@ class MainRed(NamedTuple):
 
 
 def main_red(command: Sequence[str], probe: subprocess.CompletedProcess[str], modules: frozenset[str]) -> MainRed | None:
-    """Read the batch's red modules that fail with an ordinary test failure in a main probe."""
-    failed = checkpoint_gate.red_names(command, probe.stdout + probe.stderr) & modules
+    """Read the modules with a confirmed red in the main probe."""
+    output = probe.stdout + probe.stderr
+    named = (checkpoint_gate.confirmed_gate_red(output) if checkpoint_gate.runs_gate(command)
+             else checkpoint_gate.red_names(command, output))
+    failed = named & modules
     return MainRed(failed) if probe.returncode == 1 and failed else None
 
 
