@@ -2638,13 +2638,6 @@ def launch_stop_machine_limit(values: conf.ConfigRead) -> int:
         'launch_stop_machine_limit', conf.positive_whole, recover_invalid=False)
 
 
-def gate_expiry_timeout_s(values: conf.ConfigRead) -> int:
-    seconds = values.value('expiry_timeout_s', conf.positive_whole, recover_invalid=False)
-    if seconds < 15:
-        raise DeploymentRefused('expiry_timeout_s must be at least 15 seconds for the fleet scan and the IAM reserve.')
-    return seconds
-
-
 def gate_parameters(settings: DeploymentSettings, values: conf.ConfigRead, partition: str, account: str,
                     deployment_id: str, networks: list[RegionalNetwork], gpu_types: list[str]) -> dict[str, str]:
     from scripts.aws_target.cloud_gate import CPU_TRIAL_VCPUS
@@ -2675,7 +2668,7 @@ def gate_parameters(settings: DeploymentSettings, values: conf.ConfigRead, parti
         'GateExpiryMinutes': str(values.whole('expiry_schedule_minutes')),
         'GateLaunchStopLimit': str(launch_stop_machine_limit(values)),
         'GateLaunchStopRegions': ','.join((settings.region, *(network.region for network in networks))),
-        'GateExpiryTimeout': str(gate_expiry_timeout_s(values)),
+        'GateExpiryTimeout': str(values.whole('expiry_timeout_s')),
         'GateExpiryMemory': str(values.whole('expiry_memory_mib')),
     }
 
