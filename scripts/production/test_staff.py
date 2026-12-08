@@ -874,6 +874,77 @@ class DocumentLookupTests(StaffCommandTestCase):
             self.assertEqual(record.by_member_reference(bound.id), bound)
 
 
+class StaffDutyTests(StaffCommandTestCase):
+    def test_agents_duty_list_shows_the_holder(self) -> None:
+        holder = fixture_member("producer", name="cleaner")
+        duty = staff.Duty.SCRATCH_FOLDER_CLEANER
+        _ = staff.move_duty(duty, holder.id)
+        before = self.staff_state()
+        result = self.agents("duty", "list")
+        self.assertEqual(result.stderr, "")
+        self.assertEqual(result.stdout.splitlines(), [
+            f"{value}: {holder.name} ({holder.id})" if value == duty else f"{value}: no holder"
+            for value in staff.Duty
+        ])
+        self.assertEqual(self.staff_state(), before)
+
+    def test_agents_duty_list_shows_no_holder(self) -> None:
+        _ = fixture_member("producer", name="producer")
+        result = self.agents("duty", "list")
+        self.assertEqual(result.stderr, "")
+        self.assertEqual(result.stdout.splitlines(), [f"{duty}: no holder" for duty in staff.Duty])
+
+    def test_duty_round_trips_and_unknown_duty_refuses(self) -> None:
+        row = fixture_member("producer", name="cleaner")
+        self.assertNotIn("duties", row.to_json())
+        duty = staff.Duty.SCRATCH_FOLDER_CLEANER
+        holder = replace(row, duties=(duty,))
+        raw = holder.to_json()
+        self.assertEqual(raw["duties"], [duty.value])
+        self.assertEqual(staff.StaffRow.from_json(raw), holder)
+        self.assertNotIn("duties", staff.StaffRow.from_json({**raw, "duties": []}).to_json())
+        with self.assertRaisesRegex(staff.StaffUnreadable, "unknown staff duty.*unexpected"):
+            _ = staff.StaffRow.from_json({**raw, "duties": ["unexpected"]})
+
+    def test_staff_write_refuses_two_current_duty_holders(self) -> None:
+        first = fixture_member("producer", name="first")
+        second = fixture_member("producer", name="second")
+        duty = staff.Duty.SCRATCH_FOLDER_CLEANER
+        holder = replace(first, duties=(duty,))
+        parked = replace(second, duties=(duty,), doc=staff.WrappedDoc("natedev", self.root / "wrapped.md"))
+        before = self.write_document({"schema": 2, "rows": [holder.to_json(), parked.to_json()]})
+        with self.assertRaisesRegex(staff.StaffRefused, "several current staff rows hold the duty"):
+            _ = staff.set_doc(second.id, staff.LiveDoc("natedev", self.root / "live.md"))
+        self.assertEqual(self.staff_file.read_bytes(), before)
+
+    def test_agents_duty_moves_one_holder_and_rejects_ineligible_recipients(self) -> None:
+        runner, unit, worker = self.tree()
+        retired = fixture_member("unit", name="old", parent=runner.id,
+                                 worktree=staff.RemovedWorktree("natedev", self.root / "old"))
+        exited = fixture_member("producer", name="exited")
+        _ = staff.set_hold(exited.id, staff.Exited("2026-12-08T00:00:00+00:00", "operator", "fixture"))
+        duty = staff.Duty.SCRATCH_FOLDER_CLEANER
+        command = ("duty", "move", duty.value, "--to")
+        self.assertIsInstance(staff.duty_holder(staff.snapshot(), duty), staff.NoDutyHolder)
+        first = self.agents(*command, runner.id)
+        self.assertEqual((first.stdout, first.stderr), (f"{duty}: none -> {runner.name}\n", ""))
+        with self.machine("mac"):
+            second = self.agents(*command, unit.name)
+        self.assertEqual((second.stdout, second.stderr), (f"{duty}: {runner.name} -> {unit.name}\n", ""))
+        record = staff.snapshot()
+        self.assertEqual(record.by_id(runner.id), runner)
+        self.assertEqual(staff.duty_holder(record, duty), replace(unit, duties=(duty,)))
+        before = self.staff_file.read_bytes()
+        same = self.agents(*command, unit.id)
+        self.assertEqual((same.stdout, same.stderr), (f"{duty}: {unit.name} -> {unit.name}\n", ""))
+        self.assertEqual(self.staff_file.read_bytes(), before)
+        for rejected in (worker, retired, exited):
+            with self.subTest(recipient=rejected.name):
+                result = self.agents(*command, rejected.id, code=2)
+                self.assertIn("choose an active unit, showrunner, or producer", result.stderr)
+                self.assertEqual(self.staff_file.read_bytes(), before)
+
+
 class StaffTests(StaffCommandTestCase):
     def test_guard_classifies_every_staff_record_field(self) -> None:
         relevant = staff.GUARD_ENROLLMENT_FIELDS

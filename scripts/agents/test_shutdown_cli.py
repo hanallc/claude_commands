@@ -1080,6 +1080,55 @@ class ShutdownRepositoryFixture(unittest.TestCase):
 
 
 class RetireUnitTests(ShutdownRepositoryFixture):
+    def test_unit_retirement_hands_over_its_duty_before_cleanup_and_retries(self) -> None:
+        record = staff.snapshot()
+        unit = record.by_id(self.unit_staff_id)
+        assert unit is not None
+        parent = record.parent_of(unit)
+        assert parent is not None
+        duty = staff.Duty.SCRATCH_FOLDER_CLEANER
+        _ = staff.move_duty(duty, unit.id)
+        before = self.staff.staff_file.read_bytes()
+        code, output = self.retire()
+        self.assertNotEqual(code, 0, output)
+        self.assertIn(duty.value, output)
+        self.assertIn(f"showrunner {parent.name} ({parent.id})", output)
+        self.assertIn(f"agents retire {unit.id} --duty-to {parent.id}", output)
+        self.assertEqual(self.staff.staff_file.read_bytes(), before)
+        self.assertEqual(self.stops(), [])
+        with mock.patch.object(shutdown, "retirement_retire", side_effect=OSError("fixture interrupted retirement")):
+            code, output = self.retire("--duty-to", parent.id)
+        self.assertNotEqual(code, 0, output)
+        self.assertIn("fixture interrupted retirement", output)
+        self.assertEqual(staff.by_id(unit.id), unit)
+        holder = replace(parent, duties=(duty,))
+        self.assertEqual(staff.duty_holder(staff.snapshot(), duty), holder)
+        with mock.patch.object(shutdown, "retirement_production_of", return_value=read_production(holder)):
+            code, output = self.retire()
+        self.assertEqual(code, 0, output)
+        self.assertIsNone(staff.by_id(unit.id))
+        self.assertEqual(staff.duty_holder(staff.snapshot(), duty), holder)
+
+    def test_showrunner_retirement_requires_and_moves_its_duty(self) -> None:
+        document = self.root / "old-show.md"
+        _ = document.write_text("# Old show\n", encoding="utf-8")
+        row = fixture_member("showrunner", name="old-show", doc=staff.LiveDoc("natedev", document))
+        producer = fixture_member("producer", name="cleaner")
+        duty = staff.Duty.SCRATCH_FOLDER_CLEANER
+        _ = staff.move_duty(duty, row.id)
+        before = self.staff.staff_file.read_bytes()
+        code, output = self.retire(reference=row.id)
+        self.assertNotEqual(code, 0, output)
+        self.assertIn(duty.value, output)
+        self.assertIn(f"producer {producer.name} ({producer.id})", output)
+        self.assertIn(f"agents retire {row.id} --duty-to {producer.id}", output)
+        self.assertEqual(self.staff.staff_file.read_bytes(), before)
+        self.assertEqual(self.stops(), [])
+        code, output = self.retire("--duty-to", producer.name, reference=row.id)
+        self.assertEqual(code, 0, output)
+        self.assertIsNone(staff.by_id(row.id))
+        self.assertEqual(staff.duty_holder(staff.snapshot(), duty), replace(producer, duties=(duty,)))
+
     remote_protection_document: Path | None = None
     @cached_property
     def pane_world(self) -> PaneWorld:

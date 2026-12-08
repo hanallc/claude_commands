@@ -20,6 +20,13 @@ The fixed `id` identifies a member across session changes.
 `set_run` stores the open run path.
 `clear_run` clears pointers that match the supplied run path.
 
+`StaffRow.duties` stores a set of duties as a tuple of `Duty` values. The one value is `scratch-folder-cleaner`.
+The JSON row stores the duty names in `duties`. The writer omits the key for an empty set.
+The reader refuses an unknown duty name.
+The staff writer permits one current row per duty. `staff.duty_holder` finds that row or returns `NoDutyHolder`.
+`agents duty list` uses this lookup for each `Duty` value.
+An exit keeps the duties on their current row. An exited row cannot receive duties.
+
 `Kind` is `Literal["showrunner", "unit", "worker", "producer", "session"]`.
 A session has `StaffRoot` as its parent.
 Its `launch_folder` field records where it starts.
