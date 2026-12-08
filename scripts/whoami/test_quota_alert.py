@@ -154,11 +154,14 @@ class WeeklyZeroHardStopTests(support.CodexZeroEpisodeFixture):
         (home / "sessions").mkdir()
         parent = fixture_member("showrunner", name="fixture-quota-showrunner")
         live = fixture_member("unit", name="fixture-live-unit", parent=parent.id)
-        test = fixture_member("unit", name="i1716-fixture-quota-unit", parent=parent.id)
+        test = fixture_worker("i1716-fixture-quota-worker", parent.id, backend=staff.CodexBackend(home))
         test = staff.publish_owner(test, test.current_session, "codex", "natedev", started_at=self.now)
         signals: list[int] = []
         require_owner = staff.require_current_owner
         stop_account = accounts.quota_stop_account
+        read_leader = codex_hard_stop.leader_session
+        read_process = codex_hard_stop._stop_process  # pyright: ignore[reportPrivateUsage]
+        read_staff = staff.local_snapshot
 
         def assert_reads_are_unlocked() -> None:
             self.assertEqual(signals, [7])
@@ -167,10 +170,28 @@ class WeeklyZeroHardStopTests(support.CodexZeroEpisodeFixture):
                 self.assertIs(held, file_lock.LockResult.ACQUIRED)
             with staff.slot_operation(test.id, test.name, join=False):
                 pass
+            with worker_panes.worker_id_lock(test.id):
+                pass
             claim_file = moves.latest_request_path("").parent.with_name("latest-requests.lock")
             claim_file.parent.mkdir(parents=True, exist_ok=True)
             with claim_file.open("a") as claim:
                 fcntl.flock(claim, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+        def leader_session(path: Path, leader: ProcessLifetime) -> codex_hard_stop.RecordedCodexSession | codex_hard_stop.CodexSessionUnreadable:
+            if signals == [7]:
+                assert_reads_are_unlocked()
+            return read_leader(path, leader)
+
+        def stop_process(root: Path, pid: int, account: codex_hard_stop.AccountDirectory | codex_hard_stop.ClaudeAccountDirectories,
+                         agent: codex_hard_stop.AgentKind) -> codex_hard_stop.AccountStopProcess | codex_hard_stop.ProcessNotEligible:
+            if signals == [7]:
+                assert_reads_are_unlocked()
+            return read_process(root, pid, account, agent)
+
+        def snapshot() -> staff.StaffSnapshot:
+            if signals == [7]:
+                assert_reads_are_unlocked()
+            return read_staff()
 
         def read_owner(owner: staff.StaffOwner) -> None:
             assert_reads_are_unlocked()
@@ -198,6 +219,9 @@ class WeeklyZeroHardStopTests(support.CodexZeroEpisodeFixture):
               mock.patch.object(socket, "gethostname", return_value=role_map.ROLE_MAP_HOST),
               mock.patch.object(remote, "local_machine", return_value="natedev"),
               mock.patch.object(codex_hard_stop, "pin_process", side_effect=pin),
+              mock.patch.object(codex_hard_stop, "leader_session", side_effect=leader_session),
+              mock.patch.object(codex_hard_stop, "_stop_process", side_effect=stop_process),
+              mock.patch.object(staff, "local_snapshot", side_effect=snapshot),
               mock.patch.object(signal, "pidfd_send_signal", create=True, side_effect=record_signal),
               mock.patch.object(staff, "require_current_owner", side_effect=read_owner) as authority,
               mock.patch.object(accounts, "quota_stop_account", side_effect=read_stop_account) as capacity,

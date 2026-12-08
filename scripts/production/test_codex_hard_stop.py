@@ -13,7 +13,7 @@ import tempfile
 import time
 import unittest
 from collections.abc import Generator
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -37,6 +37,7 @@ class CodexHardStopTests(unittest.TestCase):
     def setUp(self) -> None:
         directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"STAFF_FILE": str(directory / "staff.json")})))
+        _ = self.enterContext(mock.patch.object(moves, "store_file", return_value=directory / "moves.jsonl"))
 
     def test_live_owner_stops_without_a_claim_lock_or_recovery(self) -> None:
         identity = staff.StaffId("01a145de-ed00-7000-8000-000000000001")
@@ -61,6 +62,32 @@ class CodexHardStopTests(unittest.TestCase):
                 read_staff.assert_called_once_with()
                 claim.assert_not_called()
                 recover.assert_not_called()
+
+    def test_bad_move_claim_refuses_one_process_and_continues(self) -> None:
+        identity = staff.StaffId("01a145de-ed00-7000-8000-000000000001")
+        row = staff.StaffRow(identity, "producer", "i1716-fixture-producer", staff.STAFF_ROOT,
+                             current_session=identity, ownership=staff.RecordedOwnership(1, "codex", "natedev"))
+        leader = ProcessLifetime(41, "fixture-start")
+        processes = tuple(codex_hard_stop.AccountStopProcess(
+            codex_hard_stop.AccountProcess(lifetime, "/opt/codex", ("codex",)), leader)
+            for lifetime in (leader, ProcessLifetime(42, "fixture-child")))
+        prepare = codex_hard_stop._owner_stop_signal  # pyright: ignore[reportPrivateUsage]
+        send = codex_hard_stop._signal_matches  # pyright: ignore[reportPrivateUsage]
+        signals: list[codex_hard_stop.AccountStopProcess] = []
+        with (mock.patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot((row,))),
+              mock.patch.object(staff, "require_current_owner"),
+              mock.patch.object(remote, "local_machine", return_value="natedev"),
+              mock.patch.object(codex_hard_stop, "leader_session", return_value=codex_hard_stop.RecordedCodexSession(identity)),
+              mock.patch.object(accounts, "try_quota_member_move", return_value=False),
+              mock.patch.object(accounts, "quota_stop_account", return_value="codex1"),
+              mock.patch.object(moves, "member_move_claim", side_effect=[ValueError("invalid claim"),
+                                moves.NoAdmittedMemberMove.NONE])):
+            plan = prepare(Path("/fixture/.codex1"), "codex", processes, signals.append, recovery=frozenset({leader}))
+            report = send(plan.processes, plan.signal, codex_hard_stop.StopWithoutCleanup.REQUESTED,
+                          codex_hard_stop.StopWithoutCleanup.REQUESTED)
+        self.assertEqual(signals, [processes[1]])
+        self.assertEqual(report.killed, (42,))
+        self.assertEqual(report.failures, (codex_hard_stop.ProcessStopFailure(41, "cannot kill process: invalid claim"),))
 
     def test_claude_stop_ignores_an_unreadable_process_with_an_unrelated_command(self) -> None:
         root = self.enterContext(isolated_hard_stop())
@@ -500,9 +527,11 @@ class CodexHardStopTests(unittest.TestCase):
         login = "fixture@example.invalid"
         payload = (1).to_bytes(4, sys.byteorder) + b"/opt/codex\0\0codex\0CODEX_HOME=" + os.fsencode(home) + b"\0"
         target = codex_hard_stop.MacSignalTarget(ProcessLifetime(13001, "fixture"), 13001, 1)
-        reader = mock.Mock(pids=mock.Mock(return_value=(13001,)), identity=mock.Mock(return_value=target),
+        pids, process_identity = mock.Mock(return_value=(13001,)), mock.Mock(return_value=target)
+        exits, kill = mock.Mock(return_value={13001}), mock.Mock()
+        reader = mock.Mock(pids=pids, identity=process_identity,
                            executable=mock.Mock(return_value="/opt/codex"), arguments=mock.Mock(return_value=payload),
-                           exits=mock.Mock(return_value={13001}))
+                           exits=exits, kill=kill)
         identity = staff.StaffId("01a145de-ed00-7000-8000-000000000001")
         live = staff.StaffRow(identity, "producer", "live-producer", staff.STAFF_ROOT, current_session=identity)
         test = replace(live, name="i1716-fixture-producer", ownership=staff.RecordedOwnership(1, "codex", "mac"))
@@ -524,8 +553,6 @@ class CodexHardStopTests(unittest.TestCase):
               mock.patch.object(agent_accounts, "codex_account", return_value=agent_accounts.KnownCodexAccount(home, login, "codex1")),
               mock.patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot((live,))) as snapshot,
               mock.patch.object(staff, "require_current_owner"),
-              mock.patch.object(moves, "member_move_claim", return_value=moves.NoAdmittedMemberMove.NONE),
-              mock.patch.object(moves, "claim_lock", side_effect=nullcontext),
               mock.patch.object(accounts, "quota_recovery_target", return_value=no_room) as pick,
               mock.patch.object(refusals, "stored_reading", return_value=refusals.NoReading()) as local_reading,
               mock.patch.object(herdr, "native_process", side_effect=subprocess.TimeoutExpired("ps", 1)) as native):
@@ -550,6 +577,42 @@ class CodexHardStopTests(unittest.TestCase):
                 local_reading.assert_not_called()
                 self.assertEqual(recovered.killed, (13001,))
                 self.assertEqual(recovered.failures, ())
+
+            with self.subTest("unreadable recovery identity"):
+                native.side_effect = subprocess.TimeoutExpired("ps", 1)
+                report = codex_hard_stop.run_mac_codex_stop(request, read)
+                self.assertEqual(report.killed, (13001,))
+
+            with self.subTest("live stop precedes a later identity timeout"):
+                other = codex_hard_stop.MacSignalTarget(ProcessLifetime(13002, "fixture"), 13002, 1)
+                pids.return_value = (13001, 13002)
+                process_identity.side_effect = {13001: target, 13002: other}.__getitem__
+                exits.return_value = {13001, 13002}
+                kill.reset_mock()
+
+                def read_identity(pid: int, _agent: str) -> herdr.NativeAgentProcess:
+                    if pid == 13001:
+                        raise ValueError("no published identity for the live process")
+                    kill.assert_called_once_with(target)
+                    raise subprocess.TimeoutExpired("ps", 1)
+
+                native.side_effect = read_identity
+                report = codex_hard_stop.run_mac_codex_stop(codex_hard_stop.MacCodexStopRequest(zero), read)
+                self.assertEqual(report.killed, (13001, 13002))
+
+            with self.subTest("retained native claim without a staff row"):
+                snapshot.return_value = staff.StaffSnapshot(())
+                pids.return_value = (13001,)
+                kill.reset_mock()
+                native.side_effect = None
+                move = moves.MemberMoveRequest("fixture", "revision", "codex2", moves.NativeGroupMove(identity, identity))
+                _ = moves.queue_member_move(identity, move)
+                claim = moves.admit_member_move(identity, move, move.revision)
+                self.assertIsInstance(claim, moves.MemberMoveClaim)
+                report = codex_hard_stop.run_mac_codex_stop(codex_hard_stop.MacCodexStopRequest(zero), read)
+                kill.assert_not_called()
+                self.assertEqual(report.failures, (codex_hard_stop.ProcessStopFailure(13001,
+                    "cannot kill process: an account move owns the session"),))
 
     def test_mac_codex_stop_runs_for_each_home_that_holds_the_login(self) -> None:
         root = self.enterContext(isolated_hard_stop())
