@@ -393,7 +393,7 @@ def _studio_closed_form(shown: bool, token: str) -> str:
     control = record_table.labelled_chip_row(
         "Show closed items in The Studio", switch, filter_key="studio-closed",
         label_html='<strong>Show closed items in The Studio</strong><span id="studio-closed-help">'
-        + 'When off, the Studio hides closed items. A link to a closed item in an open item still opens it.</span>')
+        + 'A link to a closed item in an open item still opens it.</span>')
     return (f'<form method="post" action="{PAGE_PATH}" class="settings-row" id="studio-closed">'
             + f'<input type="hidden" name="token" value="{html.escape(token, quote=True)}">'
             + control + page_frame.action_failure("studio-closed-error") + '</form>')
@@ -424,6 +424,15 @@ def _unlock_state(state: github_unlock.Warm | github_unlock.Locked | github_unlo
     return "unknown"
 
 
+def _settings_slider(identity: str, label: str, *, minimum: Decimal, maximum: Decimal,
+                     step: Decimal, value: Decimal, live: Decimal, unit: str = "") -> str:
+    slider = setting_controls.slider(identity, label, minimum=minimum, maximum=maximum,
+                                     step=step, value=value, live=live, decimals=0, unit=unit)
+    if value == live:
+        slider = slider.replace(f'id="{identity}-now">', f'id="{identity}-now" hidden>', 1)
+    return slider
+
+
 def unlock_card() -> str:
     """Render the GitHub unlock time with the shared Slider and Go button."""
     setting = console_tune.SETTINGS[(console_tune.SETTINGS_PAGE, github_unlock.UNLOCK_DAYS_KEY)]
@@ -441,10 +450,10 @@ def unlock_card() -> str:
             + '<div><strong class="setting-title">GitHub unlock</strong>'
             + '<p id="github-unlock-help" class="setting-help">Days GitHub stays unlocked after github-warmup.</p></div>'
             + '<div class="unlock-control">'
-            + setting_controls.slider("github-unlock-days", "Days", minimum=setting.minimum, maximum=setting.maximum,
-                                      step=setting.step, value=live, live=live, decimals=0).replace(
-                                          'aria-describedby="github-unlock-days-now"',
-                                          'aria-describedby="github-unlock-help github-unlock-days-now"', 1)
+            + _settings_slider("github-unlock-days", "Days", minimum=setting.minimum, maximum=setting.maximum,
+                               step=setting.step, value=live, live=live).replace(
+                                   'aria-describedby="github-unlock-days-now"',
+                                   'aria-describedby="github-unlock-help github-unlock-days-now"', 1)
             + setting_controls.go_button("github-unlock-go", "Go", page=console_tune.SETTINGS_PAGE,
                                          key=github_unlock.UNLOCK_DAYS_KEY)
             + f'</div></div><ul class="unlock-machines">{machines}</ul>'
@@ -461,10 +470,10 @@ def render(root: Path, config: conf.ConfigRead, token: str) -> bytes:
     except conf.Unusable as error:
         return _document(f'<p class="action-failure" role="alert">{html.escape(str(error))}</p>')
     selected = _effective_seconds(_allowed_choice(_current(UNDO_TIME.read(root)), bounds), config)
-    control = setting_controls.slider(
+    control = _settings_slider(
         "undo-seconds", "Undo time", minimum=Decimal(bounds.shortest), maximum=Decimal(bounds.longest),
         step=Decimal(1), value=Decimal(min(max(selected, bounds.shortest), bounds.longest)),
-        live=Decimal(selected), decimals=0, unit="s")
+        live=Decimal(selected), unit="s")
     control = (control.replace('aria-describedby="undo-seconds-now"',
                                'aria-describedby="undo-time-help undo-seconds-now"', 1)
                .replace('<label for="undo-seconds-value">',
@@ -506,11 +515,14 @@ main{max-width:920px}
 .settings-row .record-filter-row strong{margin-bottom:3px}
 [data-filter-row=theme]>div{padding:3px;border:1px solid var(--line);border-radius:8px;background:var(--bg);gap:2px}
 [data-filter-row=theme] button{justify-content:center;min-height:26px;padding:0 10px;border:0;border-radius:5px;background:none}
-[data-filter-row=theme] button[aria-pressed=true]{background:var(--filter-selected-bg)}
+[data-filter-row=theme] button[aria-pressed=true]{background:color-mix(in srgb,var(--filter-selected-bg) 75%,var(--accent))}
+#studio-closed button.setting-switch[aria-checked=false]{box-shadow:inset 0 0 0 2px var(--ink-3)}
 .settings-columns,#undo-time .setting-slider{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,340px);
 align-items:center;gap:0 20px}
 .setting-description{grid-row:span 2}
 .settings-group .setting-slider>output{margin:0;font-size:14px;line-height:20px;font-weight:600;text-align:right}
+.settings-group .setting-slider-track{background:linear-gradient(90deg,var(--accent) var(--setting-fill),
+color-mix(in srgb,var(--ink-2) 65%,var(--card)) var(--setting-fill))}
 .settings-group .setting-slider-marks{height:15px;font-size:11px;font-weight:500}
 .settings-group .setting-slider-now{top:1px}
 #github-unlock-days{display:grid;grid-template-columns:1fr auto}
@@ -600,9 +612,20 @@ THEME_SCRIPT = r'''
 '''
 
 SCRIPT = r'''
+function connectSettingsSlider(root){
+ const slider=pageSettingControls.connectSlider(root);
+ const caption=root.querySelector('.setting-slider-now');
+ const {setValue,setLive}=slider;
+ const drawMarks=()=>{caption.hidden=slider.value===slider.live;};
+ slider.input.addEventListener('input',drawMarks);
+ slider.setValue=value=>{setValue(value);drawMarks();};
+ slider.setLive=(value,note)=>{setLive(value,note);drawMarks();};
+ drawMarks();
+ return slider;
+}
 (() => {
  const form=document.getElementById('undo-time'), error=document.getElementById('settings-error');
- const slider=pageSettingControls.connectSlider(document.getElementById('undo-seconds'));
+ const slider=connectSettingsSlider(document.getElementById('undo-seconds'));
  // The Now mark shows the saved time; the slider moves to it unless the user moved it again during the save.
  let toast, again=false;
  const select=(seconds,move=true)=>{
@@ -662,7 +685,7 @@ UNLOCK_SCRIPT = r'''
  const root=document.getElementById('github-unlock-days'), go=document.getElementById('github-unlock-go');
  if(!root || !go) return;
  const card=document.getElementById('github-unlock');
- const slider=pageSettingControls.connectSlider(root);
+ const slider=connectSettingsSlider(root);
  let newestRead=0;
  go.addEventListener('setting-saved',async()=>{
   const read=++newestRead;
