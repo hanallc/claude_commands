@@ -69,7 +69,7 @@ class ClaudeExpiryTests(support.SeededQuotaReminderFixture):
 
     def check(self, at: datetime, *, left: float = 10, reset: str = "", rate: float = 1) -> None:
         self.save_rates(at, {"claude2": rate}, left=left)
-        _ = self.alert([self.note("claude2.md", "active", str(left), reset)], at)
+        _ = self.alert([self.note("claude2.md", "active", str(left), reset, login="claude2@example.invalid")], at)
 
     def save_rates(self, at: datetime, rates: dict[str, float], *, left: float = 10) -> None:
         rows = [json.dumps({"account": label, "at": (at - timedelta(minutes=step * 10)).isoformat(),
@@ -280,10 +280,11 @@ class ClaudeExpiryTests(support.SeededQuotaReminderFixture):
 
     def test_only_the_account_with_scheduled_coverage_stays_silent(self) -> None:
         self.configure_reminder_models()
+        self.save_reminder_target("claude2", 10, self.now)
         self.save_reminder_target("claude3", 80, self.now)
         _ = next_moves.add_next_move("units", 1, "claude3")
         self.save_rates(self.now, {"claude2": 2, "claude3": 2})
-        _ = self.alert([self.note("claude2.md", "active", "10"),
+        _ = self.alert([self.note("claude2.md", "active", "10", login="claude2@example.invalid"),
                         self.note("claude3.md", "active", "10", login="claude3@example.invalid")])
 
         self.assertEqual(self.expiry_accounts(), ["claude3"])
@@ -292,8 +293,9 @@ class ClaudeExpiryTests(support.SeededQuotaReminderFixture):
         self.now = datetime.fromisoformat("2026-12-08T06:03:00-08:00")
         self.resets = (self.now + timedelta(days=2)).isoformat()
         self.configure_reminder_models(producer="fable")
+        self.save_reminder_target("claude3", 1, self.now)
         _ = next_moves.add_next_move("producers", 1, "claude6")
-        note = self.note("claude3.md", "active", "1")
+        note = self.note("claude3.md", "active", "1", login="claude3@example.invalid")
         _ = note.path.write_text(note.path.read_text().replace("role: unit", "role: producer"))
         producer = note_file.read_note(note.path)
         assert isinstance(producer, note_file.Note)
@@ -361,6 +363,7 @@ class ClaudeExpiryTests(support.SeededQuotaReminderFixture):
         }, update=True)
         self.assertEqual(accounts.group_model_families("units"),
                          frozenset({refusals.ModelFamily("opus"), refusals.ModelFamily("sonnet")}))
+        self.save_reminder_target("claude2", 1, self.now)
         self.save_reminder_target("claude6", 80, self.now)
         _ = next_moves.add_next_move("units", 1, "claude6")
         refusals.write_refusal(refusals.AccountRefusal(
@@ -401,8 +404,52 @@ class ClaudeExpiryTests(support.SeededQuotaReminderFixture):
         self.assertEqual([push.id for push in self.noted], ["quota.claude_expiry"])
         self.assertIn("claude6: the source Fable quota is above the move threshold", self.noted[0].title)
 
+    def test_a_fable_reset_before_the_hold_ends_keeps_the_expiry_reminder(self) -> None:
+        self.configure_reminder_models()
+        self.save_reminder_target("claude6", 80, self.now, fable=80)
+        entry = next_moves.ClaudeGroupMove("fixture", "units", 1, 15, "claude6", self.now,
+                                         measure=next_moves.QuotaMeasure.FABLE)
+        next_moves.write_next_moves((entry,))
+        self.save_rates(self.now, {"claude2": 2}, left=1)
+        login = "claude2@example.invalid"
+        note = self.note("claude2.md", "active", "1", login=login)
+        weekly = usage_store.StoredWindow(left=1, at=self.now.isoformat(), resets=self.resets)
+        fable = weekly.copy()
+        fable["resets"] = (self.now + timedelta(minutes=16)).isoformat()
+        store_usage("Claude", login, usage_store.StoredUsage(weekly=weekly, weekly_fable=fable))
+
+        _ = self.alert([note])
+        self.assertEqual(self.noted, [])
+
+        fable["resets"] = (self.now + timedelta(minutes=5)).isoformat()
+        store_usage("Claude", login, usage_store.StoredUsage(weekly=weekly, weekly_fable=fable))
+        _ = self.alert([note])
+
+        self.assertEqual([push.id for push in self.noted], ["quota.claude_expiry"])
+        self.assertIn("claude6: the hold ends at or after the source Fable reset", self.noted[0].title)
+
+    def test_a_stale_source_reading_keeps_the_all_models_expiry_reminder(self) -> None:
+        self.configure_reminder_models()
+        _ = write_config_fixture(conf.path("accounts"), "usage_stale_minutes=11\n")
+        self.save_reminder_target("claude6", 80, self.now)
+        _ = next_moves.add_next_move("units", 1, "claude6")
+        observed = self.now - timedelta(minutes=12)
+        self.save_rates(observed, {"claude2": 6}, left=0.1)
+        note = self.note("claude2.md", "active", "0.1", login="claude2@example.invalid")
+        self.save_reminder_target("claude2", 0.1, self.now - timedelta(minutes=11))
+
+        _ = self.alert([note])
+        self.assertEqual(self.noted, [])
+
+        self.save_reminder_target("claude2", 0.1, observed)
+        _ = self.alert([note])
+
+        self.assertEqual([push.id for push in self.noted], ["quota.claude_expiry"])
+        self.assertIn("claude6: the source weekly quota is unavailable", self.noted[0].title)
+
     def test_a_hold_that_ends_after_run_out_keeps_the_expiry_reminder(self) -> None:
         self.configure_reminder_models()
+        self.save_reminder_target("claude2", 1, self.now)
         self.save_reminder_target("claude6", 80, self.now)
         entry = next_moves.ClaudeGroupMove("fixture", "units", 1, 120, "claude6", self.now)
         next_moves.write_next_moves((entry,))
@@ -416,6 +463,7 @@ class ClaudeExpiryTests(support.SeededQuotaReminderFixture):
         from scripts.accounts import refusal_watch
 
         self.configure_reminder_models()
+        self.save_reminder_target("claude2", 1, self.now)
         self.save_reminder_target("claude6", 80, self.now)
         mode = next_moves.FixedHold(120)
         entry = next_moves.ClaudeGroupMove("fixture", "units", 1, mode, "claude6", self.now)
@@ -446,6 +494,7 @@ class ClaudeExpiryTests(support.SeededQuotaReminderFixture):
 
     def test_legacy_stale_token_keeps_both_reminders_and_names_the_expired_login(self) -> None:
         self.configure_reminder_models()
+        self.save_reminder_target("claude2", 1, self.now)
         self.save_reminder_target("claude6", 80, self.now)
         _ = next_moves.add_next_move("units", 1, "claude6")
         login = "claude6@example.invalid"
@@ -462,6 +511,7 @@ class ClaudeExpiryTests(support.SeededQuotaReminderFixture):
 
     def test_missing_local_token_keeps_the_saved_expired_login_reason(self) -> None:
         self.configure_reminder_models()
+        self.save_reminder_target("claude2", 1, self.now)
         self.save_reminder_target("claude6", 80, self.now)
         _ = next_moves.add_next_move("units", 1, "claude6")
         login = "claude6@example.invalid"

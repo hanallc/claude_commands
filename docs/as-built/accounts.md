@@ -84,8 +84,10 @@ An in-use Claude account qualifies when its remaining weekly quota is at or belo
 The quota check sends at most one expiry push per account per weekly period.
 Both pushes stay silent when each Claude group on the account has a queued move to a target with capacity.
 The expiry push still sends if the move cannot start before the forecast run-out time.
-A Fable trigger covers an all-models forecast only when the saved Fable reading already meets the trigger.
-For an all-models trigger, the forecast gives the time when the source reaches the threshold.
+A Fable trigger covers an all-models forecast only when the saved Fable reading already meets the threshold.
+If the Fable reset time is known, the hold must end before that time.
+An all-models trigger requires a saved source reading within the move runner's configured age limit.
+The forecast gives the time when the source reaches the all-models threshold.
 The check includes any remaining hold time after the trigger.
 An unstarted half-point hold does not have a confirmed end time.
 The check includes producers, showrunners, and units.

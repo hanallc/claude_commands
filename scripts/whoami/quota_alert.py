@@ -1178,10 +1178,13 @@ def _claude_reminder_history() -> role_map.RecordedAutoMoves | role_map.Unreadab
 
 def _claude_reminder_timing_problem(
     head: next_moves.ClaudeGroupMove, now: datetime, forecast: WeeklyForecast,
-    source_fable: refusals.ReadingWindow | refusals.NoWindow,
+    source_reading: refusals.FreshReading | refusals.StaleReading | refusals.NoReading,
+    stale_after: timedelta,
     started: next_moves.StartedHold | next_moves.HoldNotStarted,
 ) -> str | None:
     """Check the earliest start that saved readings and the hold support."""
+    from scripts.accounts import accounts
+
     empty_at = forecast.empty_at
     assert empty_at is not None
     if isinstance(head.at_reset, next_moves.TargetReset):
@@ -1191,13 +1194,19 @@ def _claude_reminder_timing_problem(
         return f"the target resets {when} the forecast run-out time"
 
     seconds_to_empty = (empty_at - now).total_seconds()
+    fable_reset = None
     if head.measure is next_moves.QuotaMeasure.FABLE:
+        source_fable = accounts.fable_weekly_reading(source_reading, now, stale_after)
         if isinstance(source_fable, refusals.NoWindow):
             return "the source Fable quota is unavailable"
         if source_fable.left > head.at_percent:
             return "the source Fable quota is above the move threshold"
+        if isinstance(source_fable.reset, refusals.KnownReset):
+            fable_reset = source_fable.reset.at
         trigger_due = True
     else:
+        if not isinstance(source_reading, refusals.FreshReading):
+            return "the source weekly quota is unavailable"
         trigger_due = forecast.remaining_percent <= head.at_percent
     seconds_after_trigger = (seconds_to_empty if trigger_due
                              else 3600 * head.at_percent / forecast.used_per_hour)
@@ -1211,6 +1220,8 @@ def _claude_reminder_timing_problem(
     if hold_seconds >= seconds_after_trigger:
         return ("the hold ends at or after the forecast run-out time" if hold_seconds > 0
                 else "the move reaches its threshold at the forecast run-out time")
+    if fable_reset is not None and hold_seconds >= (fable_reset - now).total_seconds():
+        return "the hold ends at or after the source Fable reset"
     return None
 
 
@@ -1251,13 +1262,11 @@ def _claude_reminder_roles(note: AgentNote, roles: tuple[str, ...], now: datetim
         return roles_text
     saved = usage_store.load()
     stale_after = timedelta(minutes=accounts.read_account_settings().whole("usage_stale_minutes"))
-    source_fable: refusals.ReadingWindow | refusals.NoWindow = refusals.NoWindow()
     started: dict[str, next_moves.StartedHold] = {}
+    source_reading: refusals.FreshReading | refusals.StaleReading | refusals.NoReading = refusals.NoReading()
     if forecast is not None:
-        if any(head.measure is next_moves.QuotaMeasure.FABLE for head in heads.values()):
-            source = saved.get(usage_store.key("Claude", note.get("login") or ""), {})
-            reading = refusals.usage_reading_with_age("claude", source, now, stale_after)
-            source_fable = accounts.fable_weekly_reading(reading, now, stale_after)
+        source = saved.get(usage_store.key("Claude", note.get("login") or ""), {})
+        source_reading = refusals.usage_reading_with_age("claude", source, now, stale_after)
         held_heads = tuple(head for head in heads.values() if head.hold_mode != next_moves.FixedHold(0))
         if held_heads:
             started = _claude_reminder_started_holds(held_heads)
@@ -1268,7 +1277,7 @@ def _claude_reminder_roles(note: AgentNote, roles: tuple[str, ...], now: datetim
     problems: dict[str, str] = {}
     for group, head in heads.items():
         if forecast is not None:
-            timing = _claude_reminder_timing_problem(head, now, forecast, source_fable,
+            timing = _claude_reminder_timing_problem(head, now, forecast, source_reading, stale_after,
                                                     started.get(head.id, next_moves.HOLD_NOT_STARTED))
             if timing is not None:
                 problems[group] = f"{group} → {head.to}: {timing}"
