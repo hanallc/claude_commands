@@ -7732,7 +7732,7 @@ class WorkerCommandTests(unittest.TestCase):
         self.assertEqual(worker_panes.worker_pass(row, self.run_dir), {})
 
         def reap(_directory: str) -> list[str]:
-            request = worker._parked_restore_request.get()
+            request = worker.current_parked_restore_request()
             assert isinstance(request, worker.ParkedRestoreRequest)
             request.started_panes[row.id] = "w2:p1"
             return ["orphan"]

@@ -23,6 +23,7 @@ from scripts.direct.assign_launcher_test_support import AssignLauncherFixture
 from scripts.production import unit_lookup
 from scripts.message import sessions
 from scripts.lib import atomic_file, build_folders, main_push_lock
+from scripts.lib.models_registry import LaunchSettings
 from scripts.lib.fixture_test_support import set_up_fixture
 from scripts.lib.test_models_registry import write_registry
 from scripts.lint.memory_test_support import config_environment, write_main_checkout_fixture
@@ -31,7 +32,7 @@ from scripts.production.production_doc import Refusal, read_production
 from scripts.production import staff, unit_config
 from scripts.production.staff_test_support import fixture_runtime_id, unit_membership
 from scripts.production.test_add_unit_accounts import PILOT_PROFILE, pilot_cli, prepare_pilot_launch, write_pilot_account
-from scripts.whoami import agent_accounts
+from scripts.whoami import agent_accounts, quota_state
 from scripts.worktree import worktree_records, worktrees
 
 
@@ -92,6 +93,8 @@ class PendingShowrunnerTests(add_showrunner_test_support.AddShowrunnerFixture):
 
         def foreground(_pane: str) -> pane_launch.CurrentLaunch:
             if starting:
+                (claim,) = (Path(self.env["SHOWRUNNER_STATE_DIR"]) / "pending-codex").glob("*.json")
+                self.assertEqual(add_unit.read_opening(claim)["pane"], pane)
                 raise herdr.CodexPaneStarting(herdr.StartingCodexPane(pid))
             entry = pane_launch.launch(pane, foreground_identity, str(doc.parent), environment, arguments, kind="codex")
             entry.update(pid=foreground_pid, proc_start=foreground_started)
@@ -406,9 +409,10 @@ class AddUnitRerunTests(AddUnitTestCase):
                     self.assertEqual(self.herdr_calls(), [])
 
         assert_authority_refuses(None, self.git("--git-dir", str(pilot.remote), "rev-parse", "main"))
-        with patch.object(add_unit, "reserve_admission", side_effect=OSError("interrupted before enrollment")):
+        with patch.object(quota_state, "no_worker_mode", side_effect=intent.is_file):
             interrupted = pilot_cli(self, pilot.name, *options)
-        self.assertIn("interrupted before enrollment", interrupted.stderr)
+        self.assertEqual(interrupted.returncode, 2, interrupted.stdout + interrupted.stderr)
+        self.assertIn("pilot start deferred: no-worker mode", interrupted.stderr)
         saved = cast(dict[str, object], json.loads(intent.read_text()))
         saved_intent = intent.read_bytes()
         commit = self.git("--git-dir", str(pilot.remote), "rev-parse", "main")
@@ -470,6 +474,8 @@ class AddUnitRerunTests(AddUnitTestCase):
         environment: dict[str, str] = {}
         starts: list[herdr.ExistingPane] = []
         starting = True
+        capacity_lost = False
+        verify_director = add_unit.verify_codex_director
 
         def start(host: str, destination: herdr.ExistingPane, prepared: herdr.PreparedAgentEnvironment,
                   kind: str, options: list[str], prompt: object, timeout_ms: int, *, agent: str,
@@ -493,6 +499,13 @@ class AddUnitRerunTests(AddUnitTestCase):
             entry.update(pid=pid, proc_start="pilot-start")
             return entry
 
+        def verify_then_lose_capacity(place: herdr.HerdrPlace, home: Path, folder: Path,
+                                      settings: LaunchSettings) -> add_unit.VerifiedDirectorPane:
+            nonlocal capacity_lost
+            verified = verify_director(place, home, folder, settings)
+            capacity_lost = True
+            return verified
+
         def submit(_pane: str, prompt: herdr.OpeningPrompt, at: datetime, _timeout: int) -> herdr.PromptSubmitted:
             self.assertEqual(prompt.transcript, herdr.SessionTranscript(pilot.account_home, identity))
             self.assertEqual(add_unit.read_opening(opening)["session_id"], identity)
@@ -513,6 +526,8 @@ class AddUnitRerunTests(AddUnitTestCase):
               patch.object(herdr, "native_process", return_value=herdr.NativeAgentProcess(
                   herdr.EnvironmentThread(identity), "pilot-start", environment)),
               patch.object(pane_record, "process_arguments", side_effect=process_arguments),
+              patch.object(add_unit, "verify_codex_director", side_effect=verify_then_lose_capacity),
+              patch.object(quota_state, "no_worker_mode", side_effect=lambda: capacity_lost),
               patch.object(herdr.Herdr, "submit_opening_prompt", side_effect=submit) as submitted):
             pending = pilot_cli(self, pilot.name, *options)
             self.assertIn("identity is unavailable", pending.stderr)
@@ -523,6 +538,7 @@ class AddUnitRerunTests(AddUnitTestCase):
             submitted.assert_not_called()
             starting = False
             resumed = pilot_cli(self, pilot.name, *options)
+            self.assertTrue(capacity_lost)
             self.assertEqual(resumed.returncode, 0, resumed.stderr)
             opened.assert_called_once()
             submitted.assert_called_once()
