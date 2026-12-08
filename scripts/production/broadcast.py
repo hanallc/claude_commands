@@ -940,7 +940,6 @@ def _remote_broadcast(sender: str, texts: Mapping[BroadcastGroup, str], message_
         if candidate == delivery_id or (not delivery_id and re.fullmatch(r"[0-9a-f]{32}", candidate)):
             peer_id = candidate
     announcement = message_kind is SessionMessageKind.USER_ANNOUNCEMENT
-    machine_failure = f"{host}: NOT sent: "
     sent = 0
     for line in done.stdout.splitlines():
         origin = host
@@ -953,8 +952,11 @@ def _remote_broadcast(sender: str, texts: Mapping[BroadcastGroup, str], message_
             if line == f"NOT sent: {initiator_staff_failure}":
                 deliveries.append(_machine_not_sent(here, initiator_staff_failure, message_kind))
                 continue
-        if line.startswith(machine_failure) and (announcement or line.startswith(machine_failure + STAFF_PROBLEM)):
-            deliveries.append(_machine_not_sent(host, line.removeprefix(machine_failure), message_kind))
+        machine, separator, failure = line.partition(": NOT sent: ")
+        # Older peers use the initiator's name for their own staff failure.
+        if (separator and machine in (host, here)
+                and (failure.startswith(STAFF_PROBLEM) or (machine == host and announcement))):
+            deliveries.append(_machine_not_sent(host, failure, message_kind))
             continue
         if announcement:
             if line.startswith(NOT_REACHED_SUMMARY):
