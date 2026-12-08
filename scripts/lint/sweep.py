@@ -2081,6 +2081,8 @@ def remove_listed_output(row: removal_guard.ListedEntry, guard: removal_guard.Re
                          ) -> removal_guard.Removed | removal_guard.Kept:
     on_failure = SWEEP_NOTICES.get().record_failure
     try:
+        # The guard checks the path template before the removal opens any folder.
+        _ = guard.checked_location(row.path)
         with build_folders.authorized_removal_parent(row.path, root=guard.root) as parent:
             return finished_output.remove_listed_output(
                 row, guard, parent=parent, check_use=form_folder_use, on_failure=on_failure,
@@ -3457,6 +3459,13 @@ def send_floor_holder_messages(holders: Sequence[FloorHolder], free: int, floor:
         if send_holder_message(session, message, repeat=key, lint_settings=lint_settings).accepted:
             told.update(paths)
     return frozenset(told)
+
+
+def mac_switched_off() -> bool:
+    """The machine switch enabled.mac=off stops the Mac disk floor push (List 2531)."""
+    from scripts.mac_test import mac_test
+
+    return mac_test.machine_switched_off("mac")
 
 
 def disk_floor_channels() -> FloorAlertChannels:
@@ -5069,7 +5078,7 @@ def notify_floor_problem(outcome: FloorOutcome | tmp_sweep.SweepAssessment, *, l
             save_delivery(FloorAlertDelivery(delivery, FloorChannelOutcome.NOT_ATTEMPTED))
         if phone_pending and identity_saved and isinstance(crossing, OpenPhoneCrossing):
             phone = fit_disk_floor_push(free, phone_floor, choices, lint_settings=lint_settings, machine=machine)
-            if not switch.allowed(DISK_FLOOR_ALERT):
+            if not switch.allowed(DISK_FLOOR_ALERT) or machine is FloorMachine.MAC and mac_switched_off():
                 save_delivery(FloorAlertDelivery(FloorChannelOutcome.NOT_ATTEMPTED, FloorChannelOutcome.SWITCHED_OFF))
             elif not isinstance(phone, NoPhoneAlert):
                 result = send_phone_push(phone,
@@ -5936,6 +5945,9 @@ def worktree_locked(path: Path) -> bool:
         return False
 
 
+UNUSED_FOLDER_SWEEP_LOCK = "unused-folders.lock"
+
+
 def sweep_unused_folders(dry_run: bool, *, now: float, lint_settings: conf.ConfigRead,
                          scope: finished_output.SweepScope = finished_output.ALL_SWEEP_FOLDERS) -> int:
     """List expired build folders, finished worktree output and finished worktrees for review.
@@ -5943,16 +5955,29 @@ def sweep_unused_folders(dry_run: bool, *, now: float, lint_settings: conf.Confi
     Output is finished at once when its worktree is removed. Other folders expire by their use stamp.
     With removal.mode=remove, remove free finished output, finished worktrees, and idle numbered copies.
     """
+    from scripts.lint import tmp_sweep
+
     _ = lint_settings
-    notices = SweepNotices()
-    token = SWEEP_NOTICES.set(NoSweepNotices() if dry_run else notices)
-    try:
-        status = assess_unused_folders(dry_run, now, scope, notices)
+    with ExitStack() as held:
         if not dry_run:
-            notices.publish()
-        return status
-    finally:
-        SWEEP_NOTICES.reset(token)
+            lock_path = tmp_sweep.state_dir() / UNUSED_FOLDER_SWEEP_LOCK
+            lock_path.parent.mkdir(parents=True, exist_ok=True)
+            lock = held.enter_context(lock_path.open("a"))
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                # Two sweeps judge the same folders at one time; the second stops before its first check.
+                print("lint sweep: another unused-folder sweep runs; this sweep stops")
+                return 0
+        notices = SweepNotices()
+        token = SWEEP_NOTICES.set(NoSweepNotices() if dry_run else notices)
+        try:
+            status = assess_unused_folders(dry_run, now, scope, notices)
+            if not dry_run:
+                notices.publish()
+            return status
+        finally:
+            SWEEP_NOTICES.reset(token)
 
 
 def assess_unused_folders(dry_run: bool, now: float, scope: finished_output.SweepScope,
@@ -5961,8 +5986,10 @@ def assess_unused_folders(dry_run: bool, now: float, scope: finished_output.Swee
     settings = conf.read_or_repository("build_folders")
     cutoff = now - settings.whole("folders.unused_days") * 86400
     plan = removal_guard.ListMode.PRINT_ONLY if dry_run else removal_guard.RemovalList(removal_guard.Tool.BUILD)
+    remove_copies = not dry_run and settings.text("removal.mode") == "remove"
     finished = (finished_output.finished_build_folders(
-        root, plan, cutoff, scope=scope, on_assess=notices.observed.add, on_failure=notices.record_failure)
+        root, plan, cutoff, scope=scope, on_assess=notices.observed.add, on_failure=notices.record_failure,
+        remove_copies=remove_copies)
                 if removal_guard.is_real_directory(root)
                 else finished_output.FinishedBuildFolders())
     worktree_rows = (finished_worktree_rows(plan) if isinstance(scope, finished_output.AllSweepFolders)
@@ -6038,6 +6065,13 @@ def _sweep_mac_unused_folders() -> None:
         subprocess.CompletedProcess(argv, process.returncode, stdout, stderr).check_returncode()
 
 
+def _mac_switched_off() -> bool:
+    """A Mac that is off by its switch is not a sweep failure."""
+    from scripts.mac_test import mac_test
+
+    return mac_test.machine_switched_off("mac")
+
+
 def sweep_unused_folders_all_machines() -> int:
     """Sweep unused build folders on natedev and the Mac."""
     status = 0
@@ -6046,6 +6080,8 @@ def sweep_unused_folders_all_machines() -> int:
             if machine == "natedev":
                 if main(["--unused-folders"]):
                     raise RuntimeError("the build folder sweep failed")
+            elif _mac_switched_off():
+                print("Nightly build folder sweep on Mac skipped: the Mac is off by its switch (enabled.mac=off).")
             else:
                 _sweep_mac_unused_folders()
         except (Exception, KeyboardInterrupt) as error:

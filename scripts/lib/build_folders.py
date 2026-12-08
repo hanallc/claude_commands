@@ -1080,17 +1080,23 @@ def inherited_guest_publication_home() -> AbstractContextManager[None]:
     return use_guest_publication_home(Path(home)) if home else nullcontext()
 
 
+_GUEST_RUNNER_VARIABLES = (_MAC_LINUX_HOST_HOME, "GUEST_REMOVAL_ROOT", "GUEST_REMOVAL_IDENTITY", "GUEST_REMOVAL_HOST_ROOT")
+
+
 @contextmanager
-def without_guest_publication_home() -> Generator[None]:
-    """Keep the guest runner's host home from test code and the gates that a test starts."""
-    token = _gate_publication_home.set(None)
-    previous = os.environ.pop(_MAC_LINUX_HOST_HOME, None)
+def without_guest_runner_state() -> Generator[None]:
+    """Keep the guest runner's host home, gate root and removal root from test code and the gates that a test starts."""
+    tokens = (_gate_publication_home.set(None), _gate_publication_root.set(None),
+              _guest_removal_root.set(NoGuestRemovalRoot.UNSET))
+    previous = {name: os.environ.pop(name) for name in _GUEST_RUNNER_VARIABLES if name in os.environ}
     try:
         yield
     finally:
-        _gate_publication_home.reset(token)
-        if previous is not None:
-            os.environ[_MAC_LINUX_HOST_HOME] = previous
+        home, root, guest = tokens
+        _guest_removal_root.reset(guest)
+        _gate_publication_root.reset(root)
+        _gate_publication_home.reset(home)
+        os.environ.update(previous)
 
 
 @contextmanager
@@ -5785,6 +5791,8 @@ def authorized_removal_parent(path: Path, *, root: Path | UseConfiguredValue = U
     if ".." in path.parts:
         raise RemovalTreeChanged(f"{path}: a removal path cannot contain '..'")
     alias, real, build = _removal_roots(path, root)
+    if not path.is_relative_to(alias):
+        raise RemovalTreeChanged(f"{path}: the removal path is outside {alias}")
     canonical = real / path.relative_to(alias)
     in_lock_tree = any(canonical.is_relative_to(build / name) for name in (_UNIT_LOCKS, _CLAIM_LOCKS))
     if (canonical in (real, build, Path("/build")) or not canonical.name

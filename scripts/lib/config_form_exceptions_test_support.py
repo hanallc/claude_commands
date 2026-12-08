@@ -355,18 +355,6 @@ KEY_FORM_KEYS: tuple[KeyException, ...] = tuple(
         ("build_targets", "Lane keys use repository names as recorded.", ExceptionLifetime.PERMANENT, (
             "lanes.mac.cargo-liner",
             "lanes.natedev.cargo-liner",
-            "lanes.natedev.cargo-liner-port",
-            "lanes.natedev.cargo-liner-tile",
-            "lanes.natedev.cargo-liner-tile-58h",
-            "lanes.natedev.hana_catalyst-assembly",
-            "lanes.natedev.hana_catalyst-cables",
-            "lanes.natedev.hana_catalyst-merge-gate",
-            "lanes.natedev.hana_catalyst-spacetime-praxis",
-            "lanes.natedev.tool-based-ui-frame-time",
-            "lanes.natedev.tool-based-ui-geometry-material",
-            "lanes.natedev.tool-based-ui-startup",
-            "lanes.natedev.tool-based-ui-trunk",
-            "lanes.natedev.widget-enhancements",
         )),
         ("build_admission", "The build queue uses hyphenated program and repository names.", ExceptionLifetime.PERMANENT, (
             "peak_hold_seconds.test-affected",

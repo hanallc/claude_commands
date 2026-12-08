@@ -183,6 +183,8 @@ The checkpoint skips the rerun and the base check after a copy setup failure.
 Bump gates use `copies.py gate-step` when they have placement targets.
 The checkpoint passes no target names to `gate-step`; `gate-step` selects the configured targets (List 845).
 A claude gate uses the configured targets that its placement rules permit when the caller gives no targets.
+While AWS can start a gate (`enabled.claude-aws=on`), that gate goes only to AWS. While AWS is off, it goes to natedev when `lanes.natedev.claude_commands` is above 0 (List 2521).
+A direct `gate.py` run cannot take AWS, so it keeps natedev and Mac Linux while AWS is on.
 See [Gate placement](build-targets.md#gate-placement).
 If the guest cannot return a result after a test started, the gate reports status 80 and gives the reason.
 Each failure with a stream status names that status and the last 1200 characters of the stream standard error (`stream_report`).
