@@ -1707,7 +1707,9 @@ const saved = linked ? {id:'Q1',key:'question/owner/Q1'} : {id:'I1',key:'bug/own
 const report = outcome.startsWith('report-');
 const builds = report || outcome === 'skipped-list';
 if (report) saved.list_number = 17;
-if (outcome === 'report-receipt') Object.assign(saved, {list_owner:'builds', list_producer:'sdlc'});
+if (outcome === 'report-receipt') Object.assign(saved, {
+ list_owner:'builds', list_producer:'sdlc', list_url:'/console/studio.html#item=keeper%2FL17'
+});
 const filing = Promise.withResolvers(), confirmFiling = Promise.withResolvers();
 let realSends = 0;
 window.fetch = async (path, options = {}) => {
@@ -1844,6 +1846,12 @@ const type = text => {
    const receipt = outcome === 'report-receipt' ? 'List item 17. Owner builds. Producer sdlc.' : 'List item 17.';
    check(toastVisible() && !undoToast.querySelector('button') && undoToast.querySelector('span').textContent === receipt,
          'The same toast shows the List receipt at full opacity.');
+   const link = undoToast.querySelector('a');
+   const destination = link && new URL(link.href);
+   check(saved.list_url ? destination?.pathname === '/console/' &&
+          destination.searchParams.get('page') === 'studio' &&
+          destination.searchParams.get('at.studio') === saved.list_url && link.target === '_top' &&
+          link.textContent === 'List item 17.' : !link, 'The verified receipt links to its Studio item.');
    const [fade] = undoToast.getAnimations();
    check(fade.effect.getTiming().duration === 3000, 'The List receipt starts a new three-second fade.');
    fade.finish();
@@ -3439,6 +3447,10 @@ window.fetch = (path, options) => {
     def test_a_retry_does_not_capture_another_page(self) -> None:
         self._check_capture_lifecycle("retry-other-page")
 
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for live page capture.")
+    def test_cancel_after_a_refused_send_releases_the_capture(self) -> None:
+        self._check_capture_lifecycle("refused-cancel")
+
     def _check_capture_lifecycle(self, *outcomes: str) -> None:
         probe = r"""
 const failures = [], fetchHTTP = window.fetch;
@@ -3542,6 +3554,9 @@ window.fetch = async (path, options = {}) => {
  }
  sends.push({payload, signal:options.signal, holdId:new Headers(options.headers).get('X-Undo-Request')});
  if (sends.length === 1) {
+  if (outcome === 'refused-cancel') {
+   return Response.json({reason:'The title is too long.'},{status:400});
+  }
   if (outcome.startsWith('undo-')) {
    return Response.json({hold,seconds:30},{status:202,headers:{'X-Send-Hold':'held'}});
   }
@@ -3691,6 +3706,14 @@ async function checkOtherPage() {
    check(first.defer_capture?.document_gzip === upload.payload.page_capture.document_gzip &&
          sends[0].signal && sends[0].signal !== upload.signal,
          'A pending capture is sent with the held request.');
+  }
+  if (outcome === 'refused-cancel') {
+   check(dialog.open && notice.textContent.includes('The title is too long.') && !words.readOnly,
+         'A fresh refusal restores the editable draft.');
+   close.click();
+   check(upload.aborted && discarded.includes(key), 'Cancel after a refusal discards the capture.');
+   checkReleased();
+   return;
   }
   if (['lost','error-close'].includes(outcome)) {
    check(dialog.open && !notice.hidden && words.readOnly && !upload.signal?.aborted,

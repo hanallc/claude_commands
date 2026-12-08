@@ -26,6 +26,15 @@ QUESTION_WAITING = "The {owner_role} will answer this"
 LIST_PAGE_PATH = "/console/list.html"
 STUDIO_PAGE_PATH = "/console/studio.html"
 
+# Lucide pencil from github.com/lucide-icons/lucide/blob/main/icons/pencil.svg.
+EDIT_PENCIL = (
+    '<svg class="lucide lucide-pencil" width="15" height="15" viewBox="0 0 24 24"'
+    ' fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"'
+    ' aria-hidden="true" focusable="false">'
+    '<path d="M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352'
+    'a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497z"/><path d="m15 5 4 4"/></svg>'
+)
+
 
 def list_row_toggle(number: str, label: str, **attributes: str) -> str:
     """Render the button that opens and closes a List row."""
@@ -83,6 +92,26 @@ class NoShownOwner:
     """There is no staff name to show in the page heading."""
 
 
+def console_owner(members: staff.StaffSnapshot, identity: staff.StaffId) -> staff.OwnerResolution:
+    """Resolve test ownership and keep the existing route for live rows."""
+    from scripts.production.development_roles import is_test_role
+
+    row = members.by_id(identity)
+    if row is not None and not is_test_role(row.name):
+        return staff.LegacyOwner(row)
+    return staff.resolve_owner(members, identity)
+
+
+def owner_row(members: staff.StaffSnapshot, identity: staff.StaffId) -> staff.StaffRow | None:
+    """Find the staff row for a console label or document."""
+    owner = console_owner(members, identity)
+    if isinstance(owner, (staff.StaffOwner, staff.LegacyOwner)):
+        return owner.row
+    if isinstance(owner, (staff.OwnerFenced, staff.OwnerStopped)):
+        return owner.owner.row
+    return members.by_id(identity)
+
+
 RESERVED_PAGE_ACTIONS = frozenset(("new-item", "owner"))
 
 
@@ -102,6 +131,7 @@ def owner_control(page: str, owner: staff.StaffRow | NoShownOwner, members: staf
 
     name = ""
     if isinstance(owner, staff.StaffRow):
+        owner = owner_row(members, owner.id) or owner
         rendered = staff_names.StaffNames(members).html(owner.id, owner.name)
         name = f'<span class="page-owner-name">{rendered}</span>'
     button = ""
@@ -719,10 +749,10 @@ function createPageRefresh(load,seconds=()=>0,hold=()=>'',initial){
 }
 '''
 
-CODE_FENCE_CLOSE = r"[ \t]*```[ \t]*\r?$"
+CODE_FENCE_CLOSE = r"[ \t]*(?P=fence)[ \t]*\r?$"
 CODE_BLOCK = re.compile(
-    rf"(?m)^[ \t]*```[^`\n]*\n((?:(?!{CODE_FENCE_CLOSE})[^\n]*\n)*){CODE_FENCE_CLOSE}"
-    + r"|^[ \t]*`([^`\n]+)`[ \t]*\r?$"
+    rf"(?m)^[ \t]*(?:(?P<fence>`{{3,}}+)[^`\n]*\n(?:(?!{CODE_FENCE_CLOSE})[^\n]*+\n)*+{CODE_FENCE_CLOSE}"
+    + r"|`([^`\n]+)`[ \t]*\r?$)"
 )
 
 
@@ -740,11 +770,11 @@ def code_block_run(text: str) -> tuple[re.Match[str], ...]:
 
 def code_block_html(block: re.Match[str]) -> str:
     """Build a code block with the shared copy button."""
-    text = block[1]
-    if text is None:
-        return copy_code_block(block[2])
-    text = text[:-2] if text.endswith("\r\n") else text.removesuffix("\n")
-    return copy_code_block(text)
+    if (inline := block[2]) is not None:
+        return copy_code_block(inline)
+    _, _, after_opening = block[0].partition("\n")
+    body, _, _ = after_opening.rpartition("\n")
+    return copy_code_block(body.removesuffix("\r"))
 
 
 def copy_code_block(text: str) -> str:
@@ -993,6 +1023,45 @@ function bindConsoleDialog(dialog,close){
 CONSOLE_DIALOG_ASSETS = f'<style>{CONSOLE_DIALOG_STYLE}</style><script>{CONSOLE_DIALOG_SCRIPT}</script>'
 
 
+LIST_ITEM_DIALOG = (
+    '<style>#review-bug-dialog{width:min(1060px,calc(100vw - 32px))}'
+    + '#review-bug-dialog .review-bug-content{display:flex;padding:0}'
+    + '#review-bug-dialog iframe{width:100%;height:72dvh;border:0}</style>'
+    + console_dialog('review-bug-dialog', 'review-bug-title', 'List item',
+                     '<iframe title="List item"></iframe>', body_class='review-bug-content'))
+
+LIST_ITEM_DIALOG_SCRIPT = r'''
+const bugDialog=document.getElementById('review-bug-dialog'),bugFrame=bugDialog.querySelector('iframe');
+let bugOrigin;
+bindConsoleDialog(bugDialog,()=>bugDialog.close());
+bugDialog.addEventListener('close',()=>{
+ bugFrame.removeAttribute('src');
+ const {link,key}=bugOrigin ?? {};
+ let target=link;
+ if(key && !link.isConnected){
+  const card=document.querySelector('[data-list-item-focus="'+CSS.escape(key)+'"]');
+  const selector='a[data-review-item-link][href="'+CSS.escape(link.getAttribute('href'))+'"]';
+  target=card?.querySelector(selector) ?? card;
+ }
+ target?.focus({preventScroll:true});
+ bugOrigin=null;
+});
+bugFrame.addEventListener('load',()=>bugFrame.contentDocument?.addEventListener('keydown',event=>{
+ if(event.key==='Escape' && !event.defaultPrevented && !event.isComposing &&
+  !bugFrame.contentDocument.querySelector('dialog[open]')) bugDialog.close();
+}));
+document.addEventListener('click',event=>{
+ const link=event.target.closest('a[data-review-item-link], #review-draft-list a[data-review-bug-link]');
+ if(!link || event.defaultPrevented || event.button!==0 || event.metaKey || event.ctrlKey ||
+  event.shiftKey || event.altKey) return;
+ event.preventDefault();
+ bugOrigin={link,key:link.closest('[data-list-item-focus]')?.dataset.listItemFocus};
+ bugFrame.src=link.href;
+ bugDialog.showModal();
+});
+'''
+
+
 def review_action_groups(closing_buttons: str, returning_buttons: str, later_controls: str = "", *,
                          returning_heading_html: str = "") -> str:
     """Render the Review action groups that have controls."""
@@ -1078,7 +1147,8 @@ document.addEventListener('click',async event=>{
 # A plain click on a data-image-zoom link opens its image in a panel over the page (item 707).
 # The panel spans the area of the image, such as the item with its log, so more of the image shows.
 # It starts at Fit. The + and - tools and keys, or a click on the image, step it from Fit up to 4x.
-# A click keeps the point under the pointer in place. The panel scrolls a large image.
+# A click keeps the point under the pointer in place. A click at 4x returns to Fit.
+# A mouse drags an image larger than the panel, with a hand cursor; touch and trackpads scroll it.
 # Escape, the close tool or a click outside the panel closes it and returns focus to the link.
 # A click with a modifier key, or any other button, keeps the browser's link action.
 # In a data-image-zoom-group, the left and right arrow keys and the arrow buttons show the previous
@@ -1118,14 +1188,17 @@ pointer-events:none;visibility:hidden}
 border-bottom-width:2px;border-radius:4px;background:#fff;font:700 16px/18px system-ui,sans-serif;text-align:center}
 [data-image-zoom-frame]{flex:1 1 auto;min-height:0;overflow:auto;overscroll-behavior:contain;background:var(--bg,#121211)}
 [data-image-zoom-dialog] img{display:block;width:auto;height:auto;max-width:100%;margin:0 auto;
-border:0;border-radius:0;cursor:zoom-in}
-[data-image-zoom-dialog][data-image-zoom-most] img{cursor:default}
+border:0;border-radius:0;cursor:zoom-in;user-select:none}
+[data-image-zoom-dialog][data-image-zoom-most] img{cursor:zoom-out}
+[data-image-zoom-dialog][data-image-zoom-moves] img{cursor:grab}
+[data-image-zoom-dialog][data-image-zoom-moving] img{cursor:grabbing}
 '''
 
 ZOOM_SCRIPT = DIALOG_ROOT_SCRIPT + r'''(() => {
 const make=(tag,name)=>{const part=document.createElement(tag);if(name) part.setAttribute(name,'');return part;};
 const dialog=make('dialog','data-image-zoom-dialog'), panel=make('div','data-image-zoom-panel');
 const tools=make('div','data-image-zoom-tools'), frame=make('div','data-image-zoom-frame'), image=make('img');
+image.draggable=false;
 const badge=make('div','data-image-zoom-badge'), level=make('span','data-image-zoom-level'), gap=make('span','data-image-zoom-gap');
 dialog.setAttribute('role','dialog');dialog.setAttribute('aria-modal','true');dialog.tabIndex=-1;
 badge.setAttribute('aria-live','polite');badge.hidden=true;level.setAttribute('aria-live','polite');
@@ -1181,6 +1254,7 @@ function layout(){
  level.textContent=at ? LEVELS[at]+'×' : 'Fit';
  smaller.disabled=at===0;larger.disabled=at===LEVELS.length-1;
  dialog.toggleAttribute('data-image-zoom-most',at===LEVELS.length-1);
+ dialog.toggleAttribute('data-image-zoom-moves',frame.scrollWidth>frame.clientWidth || frame.scrollHeight>frame.clientHeight);
 }
 // The point under the pointer, or the middle of the panel, stays in place as the image grows or shrinks.
 function zoomTo(next,x,y){
@@ -1249,7 +1323,33 @@ for(const {step,button} of steps) button.addEventListener('click',()=>{move(step
 smaller.addEventListener('click',()=>{zoomTo(at-1);keepKeys(smaller);});
 larger.addEventListener('click',()=>{zoomTo(at+1);keepKeys(larger);});
 closer.addEventListener('click',close);
-image.addEventListener('click',event=>zoomTo(at+1,event.clientX,event.clientY));
+// A mouse press that moves 4px or more is a drag, never a click. It moves an image larger than the panel.
+let drag=null, dragged=false;
+image.addEventListener('pointerdown',event=>{
+ if(drag) return;
+ dragged=false;
+ if(event.pointerType!=='mouse' || event.button!==0) return;
+ drag={id:event.pointerId,x:event.clientX,y:event.clientY,left:frame.scrollLeft,top:frame.scrollTop};
+ image.setPointerCapture(event.pointerId);
+});
+image.addEventListener('pointermove',event=>{
+ if(drag?.id!==event.pointerId) return;
+ const across=event.clientX-drag.x, down=event.clientY-drag.y;
+ if(!dragged && Math.hypot(across,down)<4) return;
+ dragged=true;
+ if(!dialog.hasAttribute('data-image-zoom-moves')) return;
+ dialog.toggleAttribute('data-image-zoom-moving',true);
+ frame.scrollLeft=drag.left-across;frame.scrollTop=drag.top-down;
+});
+const stopDrag=event=>{
+ if(drag?.id!==event.pointerId) return;
+ drag=null;dialog.removeAttribute('data-image-zoom-moving');
+};
+for(const name of ['pointerup','pointercancel','lostpointercapture']) image.addEventListener(name,stopDrag);
+image.addEventListener('click',event=>{
+ if(dragged){dragged=false;return;}
+ zoomTo(at===LEVELS.length-1 ? 0 : at+1,event.clientX,event.clientY);
+});
 document.addEventListener('click',event=>{
  if(dialog.open && event.target===dialog){close();return;}
  if(event.defaultPrevented || event.button!==0 || event.shiftKey || event.ctrlKey || event.metaKey || event.altKey) return;

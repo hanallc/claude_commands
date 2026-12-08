@@ -18,7 +18,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable, Generator, Iterable, Sequence
-from contextlib import AbstractContextManager, ExitStack, contextmanager
+from contextlib import AbstractContextManager, ExitStack, contextmanager, suppress
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from functools import partial
@@ -79,12 +79,31 @@ def production_lock() -> Generator[None]:
 
 
 def git(checkout: Path, *arguments: str) -> str:
-    result = subprocess.run(["git", "-C", str(checkout), *arguments], capture_output=True,
-                            text=True, check=False, timeout=_move_timeout("rename_command_timeout_seconds"))
+    changes_lock = arguments[:2] in (("worktree", "lock"), ("worktree", "unlock"))
+    writes_checkout = (changes_lock or arguments[:2] in (("worktree", "move"), ("worktree", "repair"))
+                       or arguments[:1] == ("switch",))
+    command = ["git", "-C", str(checkout), *arguments]
+    timeout = _move_timeout("rename_command_timeout_seconds")
+    if writes_checkout:
+        result = _write_git(checkout, command, timeout, changes_lock=changes_lock)
+    else:
+        result = subprocess.run(command, capture_output=True, text=True, check=False, timeout=timeout)
     _check_move_deadline()
     if result.returncode:
         raise RenameRefused(f"git {' '.join(arguments)}: {failure_detail(result)}")
     return result.stdout.rstrip("\n")
+
+
+def _write_git(checkout: Path, command: list[str], timeout: float, *,
+               changes_lock: bool) -> subprocess.CompletedProcess[str]:
+    from scripts.lib import process_supervisor
+
+    stores = (git_files.locate(checkout).git_dir,) if changes_lock else ()
+    with build_folders.child_publication_descriptors((), repository=checkout, git_changes=stores) as descriptors:
+        if changes_lock:
+            return process_supervisor.run(command, timeout=timeout, pass_fds=descriptors)
+        return subprocess.run(command, capture_output=True, text=True, check=False,
+                              timeout=timeout, pass_fds=descriptors)
 
 
 def checkout_folders(folder: Path) -> git_files.Checkout:
@@ -159,17 +178,19 @@ def move_worktree(checkout: Path, old_branch: str, new_branch: str, old: Path, n
                 raise RenameRefused(f"{new}: the repository folder differs from the origin")
             _ = move_managed_checkout(managed_move_api(), old, folder, destination)
     elif old.exists():
-        if exists(new):
-            raise RenameRefused(f"destination already exists: {new}")
-        _ = git(checkout, "worktree", "move", str(old), str(new))
-    if not (new / ".git").is_file():
-        raise RenameRefused(f"unit worktree missing: {new}")
-    _ = git(checkout, "worktree", "repair", str(new))
-    current = checked_out_branch(new)
-    if current not in (old_branch, new_branch):
-        raise RenameRefused(f"{new} switched to {current}")
-    check_tip(checkout, old_branch, tip)
-    _ = git(new, "switch", new_branch)
+        with build_folders.hold_checkout_publication(old, new):
+            if exists(new):
+                raise RenameRefused(f"destination already exists: {new}")
+            _ = git(checkout, "worktree", "move", str(old), str(new))
+    with build_folders.hold_checkout_publication(new):
+        if not (new / ".git").is_file():
+            raise RenameRefused(f"unit worktree missing: {new}")
+        _ = git(checkout, "worktree", "repair", str(new))
+        current = checked_out_branch(new)
+        if current not in (old_branch, new_branch):
+            raise RenameRefused(f"{new} switched to {current}")
+        check_tip(checkout, old_branch, tip)
+        _ = git(new, "switch", new_branch)
 
 
 def _events(path: Path) -> list[dict[str, object]]:
@@ -236,11 +257,13 @@ def merge_into(worktree: Path, ref: str, message: str) -> str:
     if subprocess.run(["git", "-C", str(worktree), "merge-base", "--is-ancestor", ref, "HEAD"],
                       capture_output=True, check=False).returncode == 0:
         return git(worktree, "rev-parse", "HEAD")
-    merged = subprocess.run(["git", "-C", str(worktree), "merge", "--no-ff", "-m", message, ref],
-                            capture_output=True, text=True, check=False)
-    if merged.returncode:
-        _ = subprocess.run(["git", "-C", str(worktree), "merge", "--abort"], capture_output=True, check=False)
-        raise RenameRefused(f"merging {ref} into {worktree} conflicts; resolve it there, then rerun")
+    with build_folders.child_publication_descriptors((worktree,), repository=worktree) as descriptors:
+        merged = subprocess.run(["git", "-C", str(worktree), "merge", "--no-ff", "-m", message, ref],
+                                capture_output=True, text=True, check=False, pass_fds=descriptors)
+        if merged.returncode:
+            _ = subprocess.run(["git", "-C", str(worktree), "merge", "--abort"], capture_output=True,
+                               check=False, pass_fds=descriptors)
+            raise RenameRefused(f"merging {ref} into {worktree} conflicts; resolve it there, then rerun")
     return git(worktree, "rev-parse", "HEAD")
 
 
@@ -479,7 +502,8 @@ def _owner_git_checkout(doc: staff.LiveDoc | staff.WrappedDoc) -> Path:
 
 def continue_rename(row: staff.StaffRow, pending: PendingRename) -> bool:
     """Keep the old unit allocation lock until the rename record is cleared."""
-    with ExitStack() as allocation_locks:
+    names = folder_publication_names(pending.source, pending.destination)
+    with build_folders.hold_publication_names(names, wait=True), ExitStack() as allocation_locks:
         if rename_complete(staff.snapshot(), row, pending):
             if _renames_unit_folder(pending.source, pending.destination):
                 transaction = unit_folder_rename(pending.source, pending.destination)
@@ -663,7 +687,7 @@ class UnitFolderRename(Protocol):
 
     def hold_copy_allocations(self) -> AbstractContextManager[None]: ...
 
-    def hold_outputs(self) -> AbstractContextManager[None]: ...
+    def hold_outputs(self, *, journal: Path | None = None) -> AbstractContextManager[None]: ...
 
     def finish(self) -> None: ...
 
@@ -713,8 +737,9 @@ def prepare_checkout_move(source: Path, checkout: Path, destination: Path,
 
 
 def relocate_linked_checkout(checkout: Path, destination: Path) -> Path:
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    _ = git(checkout, "worktree", "move", "--force", "--force", str(checkout), str(destination))
+    with build_folders.hold_checkout_publication(checkout, destination):
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        _ = git(checkout, "worktree", "move", "--force", "--force", str(checkout), str(destination))
     return destination
 
 
@@ -966,13 +991,61 @@ def _renames_unit_folder(source: Path, destination: Path) -> bool:
             and isinstance(worktree_destination(source, source), ManagedWorktreeDestination))
 
 
+def folder_publication_names(source: Path, destination: Path) -> tuple[build_folders.PublicationName, ...]:
+    registrations: list[Path] = []
+    for path in (source, destination):
+        if path.is_dir():
+            with suppress(git_files.NotACheckout):
+                registrations.append(git_files.locate(path).git_dir)
+    names = (*build_folders.checkout_publication_names(source), *build_folders.checkout_publication_names(destination),
+             *build_folders.path_change_names((source, destination)))
+    stores = build_folders.path_change_names(registrations)
+    if _renames_unit_folder(source, destination):
+        parents = tuple(build_folders.PublicationName(name.root, name.path.parent) for name in names
+                        if name.path.parent != name.root)
+        return tuple(dict.fromkeys((*names, *parents, *stores)))
+    return tuple(dict.fromkeys((*names, *stores)))
+
+
+def _showrunner_move_source(row: staff.StaffRow) -> Path:
+    doc = row.doc
+    if not isinstance(doc, staff.LiveDoc):
+        raise RenameRefused(f"{row.name}: move-folder requires a live production document")
+    if doc.machine != remote.local_machine():
+        raise RenameRefused(f"{row.name}: run move-folder on {doc.machine}")
+    try:
+        return session_staff.showrunner_folder(doc.path)
+    except production_doc.Refusal as error:
+        raise RenameRefused(str(error)) from error
+
+
+def _unit_move_source(row: staff.StaffRow | None, pending: PendingRename | None) -> Path | None:
+    if pending is not None:
+        return pending.source
+    if row is not None:
+        if row.kind == "showrunner":
+            return _showrunner_move_source(row)
+        if isinstance(row.worktree, (staff.PresentWorktree, staff.RemovedWorktree)):
+            return row.worktree.path
+    return None
+
+
+def _unit_move_publication_names(source: Path | None, destination: Path) -> frozenset[build_folders.PublicationName]:
+    if source is None:
+        return frozenset(build_folders.checkout_publication_names(destination))
+    return frozenset(folder_publication_names(source, destination))
+
+
 def move_idle_folder(
     unit: staff.StaffId, destination: Path, *, branch: str | KeepBranch,
     allocation_locks: ExitStack | AllocationLockScope = AllocationLockScope.MOVE_ONLY,
 ) -> bool:
     """Move the folder and branch without changes to the session."""
     destination = destination.expanduser().resolve()
-    with (worker_lifecycle.operation_deadline(timeout=_move_timeout("rename_command_timeout_seconds")),
+    held_source = _unit_move_source(staff.snapshot().by_id(unit), pending_rename(unit))
+    names = _unit_move_publication_names(held_source, destination)
+    with (build_folders.hold_publication_names(names, wait=True),
+          worker_lifecycle.operation_deadline(timeout=_move_timeout("rename_command_timeout_seconds")),
           staff.row_operation(str(unit)), ExitStack() as move_locks):
         _check_move_deadline()
         record = staff.snapshot()
@@ -983,6 +1056,9 @@ def move_idle_folder(
         if location.machine != remote.local_machine():
             raise ValueError(f"{unit}: run rename on {location.machine}")
         pending = pending_rename(unit)
+        current_source = _unit_move_source(row, pending)
+        if current_source != held_source or _unit_move_publication_names(current_source, destination) != names:
+            raise RenameRefused(f"{row.name}: the unit location changed during move lock acquisition")
         if pending is not None:
             if destination != pending.destination or branch != pending.branch or row.name != pending.name:
                 raise RenameRefused(f"{row.name}: finish the pending rename to {pending.name}")
@@ -1007,7 +1083,7 @@ def move_idle_folder(
             print(f"{row.name}: folder and branch kept while work runs in the worktree; rerun rename when idle")
             return False
         if not isinstance(transaction, NoUnitFolderRename):
-            with transaction.hold_outputs():
+            with transaction.hold_outputs(journal=rename_move_path(unit) if pending is not None else None):
                 if folder.exists():
                     git_dir = checkout_folders(folder).git_dir
                     _ = _lock_move(folder, unit)
@@ -1186,7 +1262,7 @@ class ShowrunnerFolderMove:
     paths: CheckoutPathRewrite
 
     @classmethod
-    def read(cls, row: staff.StaffRow, destination: Path) -> ShowrunnerFolderMove:
+    def read(cls, row: staff.StaffRow, old: Path, destination: Path) -> ShowrunnerFolderMove:
         doc = row.doc
         if not isinstance(doc, staff.LiveDoc):
             raise RenameRefused(f"{row.name}: move-folder requires a live production document")
@@ -1197,10 +1273,6 @@ class ShowrunnerFolderMove:
             raise RenameRefused(f"{row.name}: move-folder cannot move an enrolled showrunner's main checkout")
         if doc.path.resolve(strict=True) != doc.path:
             raise RenameRefused(f"{doc.path}: use the production document's real path")
-        try:
-            old = session_staff.showrunner_folder(doc.path)
-        except production_doc.Refusal as error:
-            raise RenameRefused(str(error)) from error
         checkout = checkout_folders(old)
         if checkout.git_dir == checkout.common_dir:
             raise RenameRefused(f"{row.name}: move-folder requires a linked showrunner checkout")
@@ -1347,18 +1419,28 @@ def read_showrunner_account(row: staff.StaffRow, launch: SessionLaunch) -> accou
 def _move_folder(unit: staff.StaffId, destination: Path, *, branch: str | KeepBranch = KeepBranch.CURRENT) -> bool:
     """Defer running work, then move the idle worktree and resume the director."""
     destination = destination.expanduser().resolve()
+    held_source = _unit_move_source(staff.snapshot().by_id(unit), pending_rename(unit))
+    names = _unit_move_publication_names(held_source, destination)
     with ExitStack() as locks, ExitStack() as timing:
         _ = timing.enter_context(worker_lifecycle.operation_deadline(timeout=_move_timeout("rename_command_timeout_seconds")))
+        _ = locks.enter_context(build_folders.hold_publication_names(names, wait=True))
         _ = locks.enter_context(staff.row_operation(str(unit)))
         _check_move_deadline()
         record = staff.snapshot()
         row = record.by_id(unit)
         if row is None or row.kind not in ("unit", "showrunner"):
             raise ValueError(f"{unit}: move-folder requires a unit or showrunner")
-        if (pending := pending_rename(unit)) is not None:
+        pending = pending_rename(unit)
+        current_source = _unit_move_source(row, pending)
+        if current_source != held_source or _unit_move_publication_names(current_source, destination) != names:
+            raise RenameRefused(f"{row.name}: the unit location changed during move lock acquisition")
+        if pending is not None:
             raise RenameRefused(f"{row.name}: finish the pending rename to {pending.name}")
         location = row.worktree
-        showrunner = ShowrunnerFolderMove.read(row, destination) if row.kind == "showrunner" else None
+        showrunner = None
+        if row.kind == "showrunner":
+            assert current_source is not None
+            showrunner = ShowrunnerFolderMove.read(row, current_source, destination)
         if showrunner is not None:
             source = showrunner.paths.old
             if isinstance(branch, str):
@@ -1553,6 +1635,8 @@ def _move_folder(unit: staff.StaffId, destination: Path, *, branch: str | KeepBr
                 print(f"{row.name}: folder move deferred while {', '.join(work)} runs; rerun when idle")
                 return False
             if showrunner_changes is not None:
+                _ = locks.enter_context(build_folders.hold_publication_names(
+                    showrunner_changes.transcripts.publication_names(), extend=True))
                 showrunner_changes.prepare()
             if not isinstance(apply_move, NoCheckoutMove):
                 _check_move_deadline()

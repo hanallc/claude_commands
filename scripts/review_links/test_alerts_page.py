@@ -15,7 +15,7 @@ from scripts.console_text.test_support import accepting_console_text
 from scripts.lint.memory_test_support import copy_config_file_fixture, write_config_fixture
 from scripts.review_links import alerts_page, console_tune
 from scripts.review_links.browser_test_support import firefox_probe_results
-from scripts.review_links.test_setting_controls import assert_shared_switches
+from scripts.review_links.setting_controls_test_support import assert_shared_switches
 
 REPOSITORY = Path(__file__).resolve().parents[2]
 SPEND = active.ActiveAlert("AWS spend reached the daily limit: $21 of $20.", 1_000.0, "New AWS work drains to natedev.",
@@ -110,7 +110,9 @@ class AlertsPageTests(unittest.TestCase):
             self.assertIsInstance(alerts_page.save_switch("4", "off"), console_tune.Saved)
             self.assertEqual(publish.call_args.args, (switch.FILE, switch.KEY, "4"))
             self.assertIsInstance(alerts_page.save_switch("1", "off"), console_tune.Saved)
-            self.assertEqual(publish.call_args.args, (*alerts_page.OWN_SETTINGS[1], "off"))
+            self.assertEqual(publish.call_args.args, (switch.FILE, switch.KEY, "1"))
+            self.assertIsInstance(alerts_page.save_switch("18", "off"), console_tune.Saved)
+            self.assertEqual(publish.call_args.args, (*alerts_page.OWN_SETTINGS[18], "off"))
 
         def publish_to_fixture(file: str, key: str, value: str, *, why: str, user_words: str) -> console_tune.Saved:
             del why, user_words

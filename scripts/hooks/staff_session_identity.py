@@ -8,13 +8,14 @@ except FileNotFoundError:
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from enum import Enum
 import json
 import os
 import sys
 from typing import cast
 
-from scripts.agents import pane_record
+from scripts.agents import pane_record, remote
 from scripts.herdr import pane_launch
 from scripts.message import sessions
 from scripts.production import staff
@@ -135,8 +136,13 @@ def handle(payload: Mapping[str, object], environment: Mapping[str, str]) -> Cle
         return ClearIdentityResult.UNSTAFFED
     proof = prove(payload, environment)
     if payload.get("hook_event_name") != "SessionEnd":
+        owner = record.by_current_session(proof.old_id)
         try:
-            _ = staff.update_current_session(proof.old_id, proof.new_id)
+            if owner is not None and isinstance(owner.ownership, staff.RecordedOwnership):
+                start = staff.NativeOwnerStart("claude", remote.local_machine(), datetime.now(timezone.utc))
+                _ = staff.update_current_session(proof.old_id, proof.new_id, expected_owner=owner, owner_start=start)
+            else:
+                _ = staff.update_current_session(proof.old_id, proof.new_id)
         except staff.StaffNotFound:
             current = staff.initial_snapshot()
             if current.by_current_session(proof.old_id) is None and current.by_current_session(proof.new_id) is None:
