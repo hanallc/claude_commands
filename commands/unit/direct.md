@@ -553,7 +553,8 @@ For every decision raised by review, repair, or phase review:
   split, merge, or renumber phases; preserve scope, API, invariants, tests, and
   ownership. Update affected Work Orders and continue automatically.
 - If current-phase correctness has at least two buildable unresolved answers,
-  apply <DecisionEconomy/>; stop and ask only when the tradeoff survives it.
+  apply <DecisionEconomy/>; when the tradeoff survives it, file it with `/unit:question`
+  (a production unit sends it to its showrunner) and end the turn with `decision:`.
 - If only a later phase is affected, write a `**Pending decision:**` block using
   `~/.claude/docs/direct_plan_format.md`, report the deferral, and continue.
   That phase's pre-dispatch check will stop on it.

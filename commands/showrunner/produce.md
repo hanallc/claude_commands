@@ -315,7 +315,7 @@ When you have no text for nate, end the turn with `—` alone.
     their priorities, what they intend, and their taste where the guide is
     silent, <DesignAuthority/>). Never bring them a choice you can settle.
 - **Open questions.** Add each new question to `open_for_user` (**Open-questions list** below).
-  Ask it once in full, in the form above <Throughout/>, in the first reply to a message that nate writes.
+  When nate writes, ask the first due question once in full, in the form above <Throughout/>; the List keeps the rest.
   While nate is away, the List carries the question; the turn ends with `—` alone.
   The status line gives the count of `OUTSTANDING` items due now.
   Include steps that only the user can do.
