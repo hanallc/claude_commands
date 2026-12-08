@@ -13,9 +13,9 @@ The page uses the ordered move log on natedev.
 See `docs/accounts.md` for the CLI, holds, and groups with more than one move.
 
 At 2% weekly or below, an in-use Claude account with an uncovered group sends one phone reminder per episode.
-For example, the title is “claude3 has 2% left with no move”.
+For example, the title is “claude3 (units) has 2% left with no move”.
 Both next-move reminders use the full account labels and show positive quota below 1% as `<1%`.
-The action is “In the natedev session, type /agents move <group> <account>.”
+The action is “Move it on the Accounts page.”
 The reminder has no body.
 Only entries that target another account and have readable role history count as coverage.
 Entries that cover every group on the account suppress the reminder.
@@ -38,20 +38,24 @@ It skips refills and gaps over 15 minutes, including gaps that cross the lookbac
 It also skips spans that start at 100% used or have two readings at 0% used.
 The alert needs a positive rate and a known future reset.
 The weekly balance used for the forecast must come from the current weekly window.
-The quota check sends `quota.claude_expiry` when the forecast is before the reset and fewer than `claude_expiry.alert_hours` away.
+The quota check sends `quota.claude_expiry` at or below `claude_expiry.alert_percent` if the forecast is before the weekly reset.
+The threshold defaults to 10% in `config/showrunners.conf`.
+The quota check sends at most one expiry push per account per weekly period.
 Scheduled moves suppress the push when they cover every group on that account.
 Consumed moves give no coverage.
-The push title is `<account> runs out <time>`, with the forecast time in the user's zone.
-Its action is `Type /agents move <role> <account>`, and it has no body.
-The repeat interval starts at the attempt time and uses `claude_expiry.repeat_hours`.
-Both keys are in `config/showrunners.conf`.
-The lead time is 12 hours and the repeat interval is 2 hours.
-During silence, the quota check skips the expiry push and saves no attempt.
-The first quota check after silence uses the current forecast.
-A clear send failure removes the attempt so the next check can retry.
-An unconfirmed result keeps the attempt until the repeat interval ends.
-A forecast outside the alert window, a missing reading, or scheduled coverage suppresses the push.
-The next weekly window has its own repeat interval.
+The push title is `<account> (<roles>) runs out <time>`.
+The forecast uses the user's time zone.
+The title shows the time alone for today and the weekday and time for later days.
+Its action is “Move it on the Accounts page.” The push has no body.
+The quota check skips the expiry push during silence or when the Alerts switch is off.
+The check saves no attempt for those skips.
+An expiry check holds the account lock through reservation, delivery, and rollback.
+A check skips the account if another check holds its lock.
+A confirmed send failure releases the attempt so the next check can retry.
+If a previous attempt exists, the check restores it.
+A timeout or output error after the sender starts keeps the attempt.
+A new weekly period starts when the reported reset is at least half a week after the reset saved with the last attempt.
+A missing reading or a forecast at or after the reset leaves the push available for a later check.
 The expiry template requires current approval before sending.
 
 Claude sends no weekly session alert, 30-minute repeat, showrunner relay, `Quota restored:` notice or instruction to start no new work. `/quota_ack` and its acknowledgement state are removed. `/quota_refresh` still refreshes readings when the user reports a reset; routing restoration is recorded in the moves journal without a session notice. A scheduled move consumes its entry when its group selection is recorded, keeps the usual safe shutdown/showrunner notices, and sends no phone alert.
@@ -283,6 +287,48 @@ Advice reads the saved store.
 
 `~/.claude/scripts/lib/py ~/.claude/scripts/accounts/accounts.py burn --since <ISO> [--until <ISO>]` reports points spent per observed day for each account and the roles it served. It reads `~/.local/state/agent-notes/readings.jsonl` and `~/.local/state/accounts/roles.jsonl`; before 2026-10-13 00:00 UTC, the login in `~/.claude`'s note label identifies historical showrunner usage. From that cutover onward, readings are labeled by account alone, with no role attribution. Historical unit directory selections resolve to the note label of that directory's login before matching readings. An unreadable historical identity refuses the report; it never picks a note label without one. Role changes split the report, including when unit directors share the account in `~/.claude`. Decreases between paired readings measure spend; an increase in remaining allowance starts a new span, so a weekly refill never becomes negative spend. Window edges and role changes within an observation interval divide its spend in proportion to elapsed time. Unobserved time and the interval across a refill contribute neither spend nor observed days. One reading alone gives no rate. `--until` defaults to now; an ISO timestamp without an offset is interpreted in the user's zone, set in `~/.claude/config/user_zone.conf`. The command reads local data and launches nothing.
 
+## Automatic move to Claude
+
+`codex_workers.move_to_claude` in `config/accounts.conf` selects the policy for Codex workers.
+
+| Value | Policy |
+| --- | --- |
+| Absent | Disable automatic fallback to Claude. |
+| `off` | Disable automatic fallback to Claude. This is the shipped default. |
+| `on` | Restore the previous automatic move to Claude for live roles. |
+
+The quota pass uses the same setting with both model registry formats.
+The config reader warns about an invalid value and tries to recover a committed value.
+If recovery fails, the quota pass uses `off`.
+
+`QUOTA_TEST_ROLE` isolates test delivery and child processes for a test role with private `HOME` and quota state.
+A role with this marker keeps manual family selection with either setting.
+
+### Manual family selection
+
+An operator request can change the saved family.
+With the setting off, an account move queued on the Accounts page still runs, including a move to Claude.
+Quota refusal, credits-off exhaustion and recovery keep the saved family.
+The pass records and closes each pending legacy family change once.
+It keeps the current family, including an operator edit after the legacy change.
+The next worker launch reads the saved family.
+
+The account picker can still move Codex workers to another Codex account.
+Queued account moves and known reset times remain part of its advice.
+When no Codex account has room, no-worker mode starts on the worker account host and the user receives a push.
+
+The phone credit forecast gives the balance and run-out information.
+The log can also name an eligible Codex account, a queued move or a known reset time.
+The refusal notice names the account that refused work and reports the current work state.
+Its action tells the user where to add credits for that account.
+
+The credits-off notice reports the observed wait or pause.
+The notice names no destination, because a receipt does not record the account.
+A retry checks the current worker and queue state before it sends the notice.
+
+`/quota_refresh` reports the observed account state without sending a notice when the key is `off`.
+It keeps the saved family.
+
 ## Codex weekly usage at zero
 
 `codex_credit_accounts` in `config/accounts.conf` names the Codex accounts that may spend paid credits. Every other Codex account uses only its included usage. The setting follows the account label, including a numbered account held in `~/.codex`.
@@ -322,6 +368,7 @@ The ancestry check follows the parent of a wrapper with an empty command line.
 It continues past an ancestor whose executable it cannot read due to permissions.
 The quota pass scans the process table once.
 It pins each match by pidfd and verifies its account home, lifetime, and Codex tree.
+It reads the native session identity once per leader for the ownership check.
 It skips Claude processes and processes from other users.
 It checks all pinned matches before it sends SIGKILL to each verified process.
 It reports unreadable processes (with the first PID) when account evidence matches or a Codex executable has an unreadable home.

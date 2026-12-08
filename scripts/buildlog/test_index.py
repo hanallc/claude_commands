@@ -427,6 +427,138 @@ class IndexTests(unittest.TestCase):
         self.assertEqual(self.rows("SELECT module, content_reads FROM gate_module_reads ORDER BY module"),
                          [("test_changed.py", None), ("test_gone.py", None), ("test_named.py", None)])
 
+    def test_inline_used_reads_keep_one_canonical_set(self) -> None:
+        template = gate_run()["modules"][0]
+        run: Record = {**gate_run(), "kind": "gate_run", "v": 1, "id": "inline",
+                       "modules": [{**template, "used_reads": ["docs/", "README.md", "docs/"]},
+                                   {**template, "module": "test_empty.py", "used_reads": []}]}
+        self.write(self.host_file, run, {**run, "id": "repeat"})
+        _ = index.update()
+        self.assertEqual(self.rows("SELECT run_id, module, used_reads FROM gate_module_reads ORDER BY run_id, module"),
+                         [(run_id, module, reads) for run_id in ("inline", "repeat")
+                          for module, reads in (("test_empty.py", "[]"),
+                                                ("test_example.py", '["README.md", "docs/"]'))])
+        self.assertEqual(self.rows("SELECT count(*) FROM gate_read_sets"), [(2,)])
+
+    def test_sidecar_used_reads_keep_the_verified_list(self) -> None:
+        template = gate_run()["modules"][0]
+        run: Record = {**gate_run(), "kind": "gate_run", "v": 1, "id": "sidecar",
+                       "modules": [{**template, "used_reads": ["docs/**", "README.md"]}]}
+        kept = gate_record.row_with_kept_read_sets(run, self.host_file.parent)
+        module = cast(list[Record], kept["modules"])[0]
+        self.assertNotIn("used_reads", module)
+        self.write(self.host_file, kept)
+        _ = index.update()
+        self.assertEqual(self.rows("SELECT used_reads FROM gate_module_reads WHERE run_id = 'sidecar'"),
+                         [('["README.md", "docs/**"]',)])
+
+    def test_used_read_sidecars_come_from_the_imported_log_root(self) -> None:
+        exported = self.root.with_name("exported-buildlog")
+        source = exported / self.host_file.relative_to(self.root)
+        module = gate_run()["modules"][0]
+        run: Record = {**gate_run(), "kind": "gate_run", "v": 1}
+        local = gate_record.row_with_kept_read_sets(
+            {**run, "id": "local", "modules": [{**module, "used_reads": ["local.py"]}]},
+            self.host_file.parent)
+        copied = gate_record.row_with_kept_read_sets(
+            {**run, "id": "copied", "modules": [{**module, "used_reads": ["copied.py"]}]}, source.parent)
+        self.write(source, copied, local)
+        self.assertEqual(index.update_in(exported), 2)
+        store.append_line(source, {**copied, "id": "later"})
+        self.assertEqual(index.update_in(exported), 1)
+        with closing(sqlite3.connect(index.read_only_uri(exported), uri=True)) as connection:
+            self.assertEqual(connection.execute(
+                "SELECT run_id, used_reads FROM gate_module_reads ORDER BY run_id"
+            ).fetchall(), [("copied", '["copied.py"]'), ("later", '["copied.py"]'), ("local", None)])
+
+    def test_import_reuses_a_verified_sidecar_until_the_file_changes(self) -> None:
+        module = gate_run()["modules"][0]
+        run = gate_record.row_with_kept_read_sets(
+            {**gate_run(), "kind": "gate_run", "v": 1,
+             "modules": [{**module, "used_reads": ["first.py"]}]}, self.host_file.parent)
+        self.write(self.host_file, {**run, "id": "first"})
+        self.write(self.host_file.with_name("2026-11.jsonl"), *(
+            {**run, "id": run_id} for run_id in ("second", "damaged", "restored")))
+        digest = str(cast(list[Record], run["modules"])[0]["used_reads_set"])
+        path = gate_record.read_set_path(self.host_file.parent, digest)
+        original = path.read_bytes()
+        stamp = path.stat()
+        insert = index.insert
+
+        def change_after_insert(connection: sqlite3.Connection, table: str, row: Record) -> None:
+            insert(connection, table, row)
+            if table == "gate_modules" and row["run_id"] == "second":
+                _ = path.write_bytes(original.replace(b"first", b"other"))
+                os.utime(path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+            if table == "gate_modules" and row["run_id"] == "damaged":
+                replacement = path.with_suffix(".new")
+                _ = replacement.write_bytes(original)
+                _ = replacement.replace(path)
+
+        with (mock.patch.object(index, "insert", change_after_insert),
+              mock.patch.object(gate_record, "kept_read_set_text", wraps=gate_record.kept_read_set_text) as verify):
+            self.assertEqual(index.update(), 4)
+            self.assertEqual(verify.call_count, 3)
+            store.append_line(self.host_file, {**run, "id": "later"})
+            self.assertEqual(index.update(), 1)
+            self.assertEqual(verify.call_count, 4)
+        self.assertEqual(self.rows("SELECT run_id, used_reads FROM gate_module_reads ORDER BY run_id"),
+                         [("damaged", None), ("first", '["first.py"]'), ("later", '["first.py"]'),
+                          ("restored", '["first.py"]'), ("second", '["first.py"]')])
+
+    def test_missing_and_damaged_used_reads_index_as_absent(self) -> None:
+        template = gate_run()["modules"][0]
+        text = '["docs/"]'
+        digest = gate_record.read_set_digest(text)
+        path = gate_record.read_set_path(self.host_file.parent, digest)
+        run: Record = {**gate_run(), "kind": "gate_run", "v": 1}
+        self.write(self.host_file, {**run, "id": "known",
+                                   "modules": [{**template, "used_reads": ["docs/"]}]})
+        _ = index.update()
+        store.append_line(self.host_file, {**run, "id": "missing", "modules": [
+            {**template, "used_reads_set": digest},
+            {**template, "module": "test_omitted.py"},
+            {**template, "module": "test_invalid.py", "used_reads": [1]},
+            {**template, "module": "test_bad_digest.py", "used_reads_set": "invalid"},
+        ]})
+        _ = index.update()
+        self.assertEqual(self.rows("SELECT used_reads FROM gate_module_reads WHERE run_id = 'missing'"), [(None,)] * 4)
+        path.parent.mkdir(parents=True)
+        for number, damage in enumerate((b'["different/"]', b'["docs/"', b'[1]', b'\xff')):
+            with self.subTest(damage=damage):
+                _ = path.write_bytes(damage)
+                run_id = f"damaged-{number}"
+                store.append_line(self.host_file, {**run, "id": run_id,
+                                                  "modules": [{**template, "used_reads_set": digest}]})
+                _ = index.update()
+                self.assertEqual(self.rows("SELECT used_reads FROM gate_module_reads WHERE run_id = ?", run_id),
+                                 [(None,)])
+        self.assertEqual(self.rows("SELECT used_reads FROM gate_module_reads WHERE run_id = 'known'"), [(text,)])
+
+    def test_used_reads_belong_to_their_run_and_attempt_after_a_schema_rebuild(self) -> None:
+        template = gate_run()["modules"][0]
+        run: Record = {**gate_run(), "kind": "gate_run", "v": 1, "id": "rerun",
+                       "modules": [{**template, "used_reads": ["initial.py"]},
+                                   {**template, "attempt": 2, "used_reads": ["retry.py"]}]}
+        self.write(self.host_file, run, {**run, "id": "other",
+                                        "modules": [{**template, "used_reads": ["other.py"]}]})
+        columns, key, description = index.TABLES["gate_modules"]
+        legacy_columns = [column for column in columns if column[0] != "used_reads_set"]
+        with (mock.patch.dict(index.TABLES, {"gate_modules": (legacy_columns, key, description)}),
+              mock.patch.object(index, "GATE_MODULE_COLUMNS", legacy_columns),
+              mock.patch.object(index, "VIEWS", {name: view for name, view in index.VIEWS.items()
+                                                  if name != "gate_module_reads"})):
+            self.assertEqual(index.update(), 2)
+            legacy = index.index_path()
+        self.assertEqual(index.complete_gate_index_in(self.root), legacy)
+        self.assertEqual(index.update(), 2)
+        self.assertNotEqual(index.index_path(), legacy)
+        self.assertEqual(self.rows("SELECT run_id, module, attempt, used_reads FROM gate_module_reads "
+                                   + "ORDER BY run_id, attempt"),
+                         [("other", "test_example.py", 1, '["other.py"]'),
+                          ("rerun", "test_example.py", 1, '["initial.py"]'),
+                          ("rerun", "test_example.py", 2, '["retry.py"]')])
+
     def test_update_enables_the_configured_spill_threshold(self) -> None:
         spill_pages = conf.read("buildlog").whole("index_spill_pages")
         with closing(index.open_for_update(index.index_path())) as writer:
@@ -749,7 +881,7 @@ class IndexTests(unittest.TestCase):
         read_file = index.read_file
 
         def observed(connection: sqlite3.Connection, path: Path, src: str, known: tuple[int, str] | None,
-                     touched_calls: set[str]) -> int:
+                     touched_calls: set[str], verified_read_sets: index.VerifiedReadSets) -> int:
             descriptor = os.open(self.root / index.LOCK_NAME, os.O_RDWR | os.O_CREAT, 0o644)
             try:
                 fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -759,7 +891,7 @@ class IndexTests(unittest.TestCase):
             finally:
                 os.close(descriptor)
             seen.append((current.exists(), staging.exists(), lock_free))
-            return read_file(connection, path, src, known, touched_calls)
+            return read_file(connection, path, src, known, touched_calls, verified_read_sets)
 
         with mock.patch.object(index, "read_file", observed):
             self.assertEqual(index.update(), 2)
@@ -1913,12 +2045,16 @@ Summary [ 0.020s] 2 tests run: 2 passed, 1 skipped
         self.write(
             self.host_file,
             call("old"),
+            call("mac-zero-wall", target="mac", wall_s=0, ended_at="2026-10-02T12:01:00.125Z"),
             call(
                 "offloaded",
                 mac="declined",
                 mac_reason="no_tests",
                 local_reason="needs Linux filesystem semantics",
                 mac_s=12.5,
+                wait_s=16_200,
+                wall_s=300,
+                ended_at="2026-10-02T16:35:00.000Z",
             ),
         )
 
@@ -1929,6 +2065,7 @@ Summary [ 0.020s] 2 tests run: 2 passed, 1 skipped
                 "SELECT id, mac, mac_reason, local_reason, mac_s FROM calls ORDER BY id"
             ),
             [
+                ("mac-zero-wall", None, None, None, None),
                 (
                     "offloaded",
                     "declined",
@@ -1940,6 +2077,38 @@ Summary [ 0.020s] 2 tests run: 2 passed, 1 skipped
             ],
         )
         self.assertGreater(index.SCHEMA_VERSION, 23)
+        self.assertEqual(
+            self.rows("SELECT wait_s FROM calls WHERE id = 'offloaded'"),
+            [(16_200,)],
+        )
+        self.assertEqual(
+            [(key, *index.call_wait_and_run(call_s, linked_step_s)) for key, call_s, linked_step_s in
+             self.rows("SELECT id, call_s, linked_step_s FROM call_times ORDER BY id")],
+            [("mac-zero-wall", None, None), ("offloaded", None, None), ("old", None, None)],
+        )
+
+        mac_file = self.root / "mac" / "2026-10.jsonl"
+        mac_file.parent.mkdir()
+        self.write(
+            mac_file,
+            call("short-wall", host="mac", wall_s=34, ended_at="2026-10-02T12:00:34.000Z"),
+            step("mac-run", host="mac", call_id="offloaded", duration_s=300.0),
+            step("mac-long-step", host="mac", call_id="short-wall", duration_s=35.0),
+            step("mac-preparation", host="mac", call_id="mac-zero-wall", duration_s=10.25),
+            step("mac-test", host="mac", call_id="mac-zero-wall", duration_s=24.75),
+        )
+        _ = index.update()
+
+        self.assertEqual(
+            [(key, *index.call_wait_and_run(call_s, linked_step_s)) for key, call_s, linked_step_s in
+             self.rows("SELECT id, call_s, linked_step_s FROM call_times ORDER BY id")],
+            [
+                ("mac-zero-wall", 25.125, 35.0),
+                ("offloaded", 16_200.0, 300.0),
+                ("old", None, None),
+                ("short-wall", None, None),
+            ],
+        )
 
     def test_copy_call_fields_reach_index_and_old_records_read_as_null(self) -> None:
         self.write(

@@ -16,7 +16,7 @@ from unittest import mock
 
 from scripts.build_queue import admission_service, head_stall
 from scripts.build_queue.loan_starts import last_kill
-from scripts.buildlog import cli, machine_facts, machine_watch, memory, sample, store
+from scripts.buildlog import ci, cli, machine_facts, machine_watch, memory, sample, store
 from scripts.buildlog.test_index import use_test_log
 from scripts.lint.memory_test_support import config_environment
 from scripts.message.session_send_test_support import forbid_real_sender
@@ -60,6 +60,7 @@ class MemoryStopTests(unittest.TestCase):
         _ = self.enterContext(mock.patch.object(machine_watch, "watch_once"))
         _ = self.enterContext(mock.patch.object(head_stall, "watch_once"))
         _ = self.enterContext(mock.patch.object(machine_facts, "sample_once"))
+        _ = self.enterContext(mock.patch.object(ci, "check_runner_losses"))
         _ = self.enterContext(mock.patch.object(subprocess, "run", side_effect=self.run_command))
         _ = self.enterContext(mock.patch.object(admission_service, "run_admission_sender", side_effect=self.run_sender))
         self.add_journal("old", START - 1, "An earlier journal entry.")

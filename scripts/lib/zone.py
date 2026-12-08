@@ -114,10 +114,14 @@ def pull_mac(checkout: Path) -> main_publish.MacPulled | main_publish.MacPullFai
 
 
 def _counted(output: str) -> tuple[bool, str]:
-    """broadcast.py's recipient lines as counts, with each line that did not arrive."""
-    lines = output.splitlines()
-    sent = sum(1 for line in lines if re.search(r" - sent\b", line))
-    missed = [line for line in lines if "NOT sent" in line]
+    """Count deliveries and name the missed recipients."""
+    sent = 0
+    missed: list[str] = []
+    for line in output.splitlines():
+        if "NOT sent" in line or re.search(r" - skipped(?=: |$)", line):
+            missed.append(line)
+        elif re.search(r" - sent\b", line):
+            sent += 1
     return not missed, f"{sent} sent" + "".join(f"\n  {line}" for line in missed)
 
 

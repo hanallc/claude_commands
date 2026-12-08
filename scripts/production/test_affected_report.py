@@ -16,6 +16,7 @@ from scripts.buildlog import index
 from scripts.lib.git_test_support import commit_repository
 from scripts.production import affected_modules as affected
 from scripts.production import affected_report
+from scripts.test_times import gate_record
 from scripts.test_times.gate_record import module_read_record
 
 
@@ -114,6 +115,32 @@ class AffectedReportTests(unittest.TestCase):
         self.assertEqual(replay.selection.modules, (Path(name),))
         self.assertIn(affected.SelectionMatch(affected.EvidenceKind.IMPORT, "scripts/checks/subject.py",
                                               name, "import in the base"), replay.selection.evidence[0].matches)
+
+    def test_replay_matches_used_read_directory_markers(self) -> None:
+        repo = self.new_repository()
+        name = "scripts/checks/test_reader.py"
+        (repo / name).parent.mkdir(parents=True)
+        _ = (repo / name).write_text("VALUE = 1\n")
+        for folder in ("listed/nested", "recursive/nested"):
+            (repo / folder).mkdir(parents=True)
+            _ = (repo / folder / "existing.txt").write_text("first\n")
+        _ = (repo / "file.txt").write_text("first\n")
+        base = commit_repository(repo, "Add directories and a reader")
+        for filename in ("root.txt", "listed/add.txt", "listed/nested/add.txt",
+                         "recursive/nested/existing.txt", "file.txt"):
+            _ = (repo / filename).write_text("second\n")
+        head = commit_repository(repo, "Change read inputs")
+        reads = gate_record.used_read_record([], ["/", "listed/", "recursive/**", "file.txt"])
+        replay = affected_report.replay(repo, base, head, {name: reads})
+        self.assertEqual(replay.selection.modules, (Path(name),))
+        self.assertEqual({(match.kind, match.changed_path, match.detail) for match in replay.selection.evidence[0].matches},
+                         {(affected.EvidenceKind.RECORDED_FOLDER, "root.txt", "."),
+                          (affected.EvidenceKind.RECORDED_FOLDER, "listed/add.txt", "listed"),
+                          (affected.EvidenceKind.RECORDED_FOLDER, "recursive/nested/existing.txt", "recursive/**/*"),
+                          (affected.EvidenceKind.RECORDED_FILE, "file.txt", "")})
+        whole = gate_record.used_read_record([], ["/**"])
+        self.assertEqual(whole.folder_scans, gate_record.RecordedFolderScans(frozenset({gate_record.WholeRepository()})))
+        self.assertEqual(whole.content_reads, gate_record.RecordedContentReads(frozenset()))
 
     def test_replay_resolves_absolute_scans_in_the_original_checkout(self) -> None:
         repo = self.new_repository()

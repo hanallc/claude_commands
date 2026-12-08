@@ -1,23 +1,26 @@
 # Build this system once on natedev, then import it into the official gate image.
-{ runtimeRoots, toolchain, hanaNextest ? false }:
+{ runtimeRoots, toolchain, hanaNextest ? false, withNvidia ? true }:
 { config, lib, pkgs, modulesPath, ... }:
 {
-  imports = [ "${modulesPath}/virtualisation/amazon-image.nix" ];
+  imports = [ "${modulesPath}/virtualisation/amazon-image.nix" ] ++ lib.optional withNvidia {
+    services.xserver.videoDrivers = [ "nvidia" ];
+    hardware.graphics.enable = true;
+    hardware.nvidia = {
+      package = config.boot.kernelPackages.nvidiaPackages.production;
+      open = false;
+      modesetting.enable = true;
+      nvidiaSettings = false;
+    };
+  };
   nixpkgs.hostPlatform = "x86_64-linux";
   nixpkgs.config.allowUnfree = true;
   system.stateVersion = "26.05";
   networking.hostName = "gpu-size-trial";
   time.timeZone = "UTC";
   nix.settings.experimental-features = [ "nix-command" "flakes" ];
-  services.xserver.videoDrivers = [ "nvidia" ];
-  hardware.graphics.enable = true;
-  hardware.nvidia = {
-    package = config.boot.kernelPackages.nvidiaPackages.production;
-    open = false;
-    modesetting.enable = true;
-    nvidiaSettings = false;
-  };
-  environment.systemPackages = with pkgs; [ python3 vulkan-tools git curl toolchain ]
+  environment.systemPackages = with pkgs; [ python3 ]
+    ++ lib.optional withNvidia vulkan-tools
+    ++ [ git curl toolchain ]
     ++ lib.optional (!hanaNextest) cargo-nextest;
   system.extraDependencies = runtimeRoots;
   users.users.gpu-trial = {

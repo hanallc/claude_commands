@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from enum import Enum
 from importlib import import_module
 from pathlib import Path
-from typing import NamedTuple, TypedDict, cast, override
+from typing import NamedTuple, NotRequired, TypedDict, cast, override
 
 
 from scripts.lib.atomic_file import write_bytes_atomic
@@ -49,6 +49,7 @@ class Showrunner(TypedDict):
     session: str
     # Where a message reaches it now. Empty while it is not running.
     socket: str
+    address: NotRequired[str]
     # The production name comes from the showrunner staff row.
     name: str
     # The user's zone setting. A production doc's own User zone line is no longer read.
@@ -303,6 +304,16 @@ def _registered(timer: TimerRegistration, *,
     owner = membership.by_id(staff.StaffId(timer.target[8:]))
     if owner is None:
         raise ValueError(f"{timer.target}: no showrunner staff row")
+    reach = staff.resolve_owner(membership, owner.id)
+    doc = str(owner.doc.path) if isinstance(owner.doc, (staff.LiveDoc, staff.WrappedDoc)) else ""
+    if isinstance(reach, (staff.OwnerFenced, staff.OwnerUnproved)):
+        raise OSError(reach.reason)
+    if isinstance(reach, staff.OwnerStopped):
+        return Showrunner(session="", socket="", name=timer.name, zone=timer.zone, doc=doc)
+    address = f"staff:{owner.id}" if isinstance(reach, staff.StaffOwner) else ""
+    if isinstance(reach, staff.StaffOwner) and (
+            reach.family == "codex" or staff.worktree_host(reach.host) != staff.worktree_host(remote.local_machine())):
+        return Showrunner(session="", socket="", address=address, name=timer.name, zone=timer.zone, doc=doc)
     current = owner.current_session
     target = "session:" + current
     if isinstance(known_sessions, DiscoverSessions):
@@ -314,8 +325,10 @@ def _registered(timer: TimerRegistration, *,
         live = record is not None and messaging_socket_exists(record)
         socket = record["messagingSocketPath"] if record is not None and live else ""
         name = owner.name if live else ""
-    doc = str(owner.doc.path) if isinstance(owner.doc, (staff.LiveDoc, staff.WrappedDoc)) else ""
-    return Showrunner(session=name, socket=socket or "", name=timer.name, zone=timer.zone, doc=doc)
+    result = Showrunner(session=name, socket=socket or "", name=timer.name, zone=timer.zone, doc=doc)
+    if address:
+        result["address"] = address
+    return result
 
 
 def registered_showrunners(
@@ -349,6 +362,37 @@ def registered_showrunners(
                 failures.append(failure)
             print(failure.diagnostic, file=sys.stderr)
     return ShowrunnerDiscovery(found, tuple(failures))
+
+
+def running_for_wrap(child: Showrunner, membership: staff.StaffSnapshot) -> bool:
+    """Check current native liveness for a registered child."""
+    if child["socket"]:
+        return True
+    address = child.get("address", "")
+    if not address.startswith("staff:"):
+        return False
+    owner = staff.resolve_owner(membership, staff.StaffId(address.removeprefix("staff:")))
+    if not isinstance(owner, staff.StaffOwner):
+        return False
+    if staff.worktree_host(owner.host) != staff.worktree_host(remote.local_machine()):
+        from scripts.message import roster
+
+        peer = roster.peer_roster(os.environ, roster.peer_authority(membership))
+        if any(staff.worktree_host(entry.machine) == staff.worktree_host(owner.host)
+               and (entry.thread == roster.CodexThread(owner.native_session) if owner.family == "codex"
+                    else entry.session == roster.ClaudeSession(owner.native_session)) for entry in peer.entries):
+            return True
+        if peer.problems:
+            raise OSError(peer.problems[0])
+        return False
+    if owner.family == "claude":
+        return False
+    from scripts.herdr import herdr
+
+    observed = herdr.read_conversation(owner.native_session, "codex")
+    if isinstance(observed, herdr.UnknownConversation):
+        raise OSError(observed.reason)
+    return isinstance(observed, herdr.LiveConversation)
 
 
 def production_of(session_id: str, state_dir: Path | None = None, *,
@@ -464,8 +508,11 @@ def current_address(production_name: str, *, deadline: float = math.inf) -> str:
 
 
 def _address_in(production_name: str, runners: list[Showrunner]) -> str:
-    socket = next((runner["socket"] for runner in runners if runner["name"] == production_name), "")
-    return f"uds:{socket}" if socket else ""
+    for runner in runners:
+        if runner["name"] == production_name:
+            socket = runner["socket"]
+            return runner.get("address", f"uds:{socket}" if socket else "")
+    return ""
 
 
 def named(showrunner: str) -> Showrunner:
@@ -523,21 +570,25 @@ class NoticeDelivery:
 
 
 def send_to_address(address: str, key: str, text: str, *, recipient: str,
-                    sender: str = "showrunners") -> NoticeDelivery:
+                    sender: str = "showrunners", delivery_id: str = "") -> NoticeDelivery:
     """Send to a known session address with the same report as production notices."""
+    identity = ("--delivery-id", delivery_id) if delivery_id else ()
     sent = subprocess.run(session_send.send_argv("--to", address, "--from", sender, "--key", key,
-                           "--text", text, send_script=SEND), capture_output=True, text=True, check=False)
+                           "--text", text, *identity, send_script=SEND), capture_output=True, text=True, check=False)
     if sent.returncode != 0:
         return NoticeDelivery((f"could not tell {recipient}: {sent.stderr.strip() or f'send.py exited {sent.returncode}'}",),
                               failed=(recipient,))
     return NoticeDelivery((f"told {recipient}",))
 
 
-def deliver(production_name: str, key: str, text: str, *, sender: str = "showrunners") -> NoticeDelivery:
+def deliver(production_name: str, key: str, text: str, *, sender: str = "showrunners",
+            delivery_id: str = "") -> NoticeDelivery:
     """Resolve a production's current address and report whether its notice failed."""
     address = current_address(production_name)
     if not address:
         return NoticeDelivery((f"{production_name} is not running: tell it when it starts",))
+    if delivery_id:
+        return send_to_address(address, key, text, recipient=production_name, sender=sender, delivery_id=delivery_id)
     return send_to_address(address, key, text, recipient=production_name, sender=sender)
 
 

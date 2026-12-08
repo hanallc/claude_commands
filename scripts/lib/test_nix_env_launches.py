@@ -24,11 +24,13 @@ from scripts.notify.user_action import NoActionRequired
 from scripts.direct.assign_launcher_test_support import backend_fixture_command
 from scripts.direct import test_claude_worker
 from scripts.accounts import accounts
-from scripts.lib import nix_env
+from scripts.lib import nix_env, session_folder
 from scripts.lib.test_models_registry import write_registry
 from scripts.production import staff
 from scripts.production.production_doc import Production
-from scripts.production.staff_test_support import isolated_staff_file, unit_membership
+from scripts.production.staff_test_support import (
+    create_staff_launch_claude_account, isolated_staff_file, unit_membership, write_staff_launch_accounts,
+)
 from scripts.agents.remote import local_machine
 from scripts.lib.nix_env_test_support import NixFixture
 from scripts.whoami import account
@@ -57,6 +59,8 @@ class HerdrLaunchTests(NixFixture):
     @override
     def setUp(self) -> None:
         super().setUp()
+        write_staff_launch_accounts(self.home, claude="claude3")
+        create_staff_launch_claude_account("claude3", "nix-launch-fixture@example.invalid")
         _ = self.enterContext(patch.object(herdr, "shared_session", return_value="fixture-server"))
         _ = self.enterContext(patch.object(herdr, "start_server"))
         _ = self.enterContext(patch.object(herdr.Herdr, "run_in_pane"))
@@ -279,6 +283,7 @@ class ShellLaunchTests(NixFixture):
     @override
     def setUp(self) -> None:
         super().setUp()
+        self.env[session_folder.ROOT_ENV] = str(self.root / "session")
         self.scripts = copy_helpers(self.home, *VERIFY_HELPERS, "scripts/accounts", "scripts/maintenance",
                                     "scripts/astra", "scripts/usage", "scripts/cli_agent", "scripts/make_a_worktree")
         _ = (self.scripts / "agents/claude_account.sh").write_text('claude_launch_environment() { return 0; }\n')

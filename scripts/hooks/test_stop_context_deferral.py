@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from importlib import import_module
 import json
 import os
+import resource
 import shutil
 import subprocess
 import sys
@@ -11,12 +14,15 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
-from typing import override
+from typing import cast, override
 
+from scripts.lib.in_process_test_support import call_main
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import commit_config_fixture, write_config_fixture
+from scripts.production.cli_fixture import process_boundary, process_boundary_for_case
 
 HOOK = Path(__file__).with_name("stop-context-deferral.py")
+hook_main = cast(Callable[[], None], import_module(f"scripts.hooks.{HOOK.stem}").main)
 # One bytecode folder serves every hook start in this module. A fresh copy has no
 # bytecode, so without it each start compiles every imported module again.
 BYTECODE = tempfile.TemporaryDirectory(prefix="stop-context-deferral-bytecode-")
@@ -94,9 +100,11 @@ class ContextDeferralTests(unittest.TestCase):
                                  "PYTHONDONTWRITEBYTECODE": ""})
 
     def call(self, **payload: object) -> subprocess.CompletedProcess[str]:
-        return subprocess.run([sys.executable, str(HOOK)], input=json.dumps(payload), text=True,
-                              capture_output=True, check=False, env=self.environment,
-                              timeout=TEST_HANG_GUARD_SECS)
+        raw = json.dumps(payload)
+        if process_boundary_for_case(self):
+            return subprocess.run([sys.executable, str(HOOK)], input=raw, text=True, capture_output=True,
+                                  check=False, env=self.environment, timeout=TEST_HANG_GUARD_SECS)
+        return call_main(hook_main, [HOOK], env=self.environment, input=raw)
 
     def assert_allowed(self, result: subprocess.CompletedProcess[str]) -> None:
         self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
@@ -143,7 +151,9 @@ class ContextDeferralTests(unittest.TestCase):
                 result = self.call(last_assistant_message=text)
                 self.assertEqual((result.returncode, result.stdout, result.stderr), (2, "", REASON + "\n"))
 
-    def test_long_text_without_sentence_ends_finishes_within_two_seconds(self) -> None:
+    @process_boundary
+    def test_long_text_without_sentence_ends_uses_under_two_cpu_seconds(self) -> None:
+        # CPU time catches a slow pattern. Clock time also grows when other work loads the machine.
         cases = {
             "8000_newlines": "\n" * 8000,
             "100000_newlines": "\n" * 100000,
@@ -156,6 +166,7 @@ class ContextDeferralTests(unittest.TestCase):
         for name, text in cases.items():
             with self.subTest(name=name):
                 started = time.perf_counter()
+                before = resource.getrusage(resource.RUSAGE_CHILDREN)
                 try:
                     result = subprocess.run(
                         [sys.executable, str(HOOK)],
@@ -165,10 +176,12 @@ class ContextDeferralTests(unittest.TestCase):
                     )
                 except subprocess.TimeoutExpired:
                     self.fail(f"The context deferral hook did not return a verdict for {name}.")
+                after = resource.getrusage(resource.RUSAGE_CHILDREN)
                 elapsed = time.perf_counter() - started
+                cpu_s = (after.ru_utime + after.ru_stime) - (before.ru_utime + before.ru_stime)
                 self.assert_allowed(result)
-                self.assertLess(elapsed, 2)
-                print(f"CONTEXT_DEFERRAL_SECONDS case={name} seconds={elapsed:.6f}")
+                self.assertLess(cpu_s, 2)
+                print(f"CONTEXT_DEFERRAL_SECONDS case={name} cpu_s={cpu_s:.6f} seconds={elapsed:.6f}")
 
     def test_a_previous_stop_hook_block_prevents_a_second_block(self) -> None:
         self.assert_allowed(self.call(last_assistant_message=TRUE_HITS[0], stop_hook_active=True))
@@ -177,6 +190,7 @@ class ContextDeferralTests(unittest.TestCase):
         self.assert_allowed(self.call())
         self.assert_allowed(self.call(last_assistant_message=""))
 
+    @process_boundary
     def test_missing_or_bad_patterns_allow_the_stop_without_output(self) -> None:
         valid = self.patterns.read_text(encoding="utf-8")
         self.patterns.unlink()
@@ -187,6 +201,7 @@ class ContextDeferralTests(unittest.TestCase):
                 _ = self.patterns.write_text(content, encoding="utf-8")
                 self.assert_allowed(self.call(last_assistant_message=TRUE_HITS[0]))
 
+    @process_boundary
     def test_config_changes_take_effect_on_the_next_call(self) -> None:
         _ = self.patterns.write_text(
             "action: I will defer\nmarker: until tomorrow\nexclude: hook\n", encoding="utf-8")
@@ -194,6 +209,7 @@ class ContextDeferralTests(unittest.TestCase):
         self.assertEqual((result.returncode, result.stderr), (2, REASON + "\n"))
         self.assert_allowed(self.call(last_assistant_message=TRUE_HITS[0]))
 
+    @process_boundary
     def test_a_smaller_window_allows_a_plan_outside_its_region(self) -> None:
         text = "I will finish the work after compaction."
         result = self.call(last_assistant_message=text)
@@ -206,6 +222,7 @@ class ContextDeferralTests(unittest.TestCase):
         result = self.call(last_assistant_message="I will check the work after compaction.")
         self.assertEqual((result.returncode, result.stderr), (2, REASON + "\n"))
 
+    @process_boundary
     def test_invalid_entries_allow_the_stop_without_output(self) -> None:
         valid = self.window_config.read_text(encoding="utf-8")
         self.window_config.unlink()
@@ -222,6 +239,7 @@ class ContextDeferralTests(unittest.TestCase):
         result = self.call(last_assistant_message=TRUE_HITS[0])
         self.assertEqual((result.returncode, result.stdout, result.stderr), (2, "", REASON + "\n"))
 
+    @process_boundary
     def test_a_committed_window_recovers_a_missing_or_invalid_live_window(self) -> None:
         valid = self.window_config.read_text(encoding="utf-8")
         commit_config_fixture(self.window_config)
@@ -234,6 +252,7 @@ class ContextDeferralTests(unittest.TestCase):
             result = self.call(last_assistant_message=TRUE_HITS[0])
             self.assertEqual((result.returncode, result.stdout, result.stderr), (2, "", REASON + "\n"))
 
+    @process_boundary
     def test_missing_required_kinds_allow_the_stop_without_output(self) -> None:
         lines = self.patterns.read_text(encoding="utf-8").splitlines()
         for kind in ("action", "exclude"):
@@ -242,6 +261,7 @@ class ContextDeferralTests(unittest.TestCase):
                     "\n".join(line for line in lines if not line.startswith(kind + ":")), encoding="utf-8")
                 self.assert_allowed(self.call(last_assistant_message=TRUE_HITS[0]))
 
+    @process_boundary
     def test_absent_phrase_kinds_disable_only_their_rule(self) -> None:
         lines = self.patterns.read_text(encoding="utf-8").splitlines()
         for kind in ("marker", "state", "later"):
