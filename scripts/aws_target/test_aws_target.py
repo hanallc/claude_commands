@@ -1,6 +1,7 @@
 """Test AWS CLI error codes and the prices that the AWS page shows."""
 import ast
 from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stderr
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -18,7 +19,7 @@ import unittest
 from unittest import mock
 
 from scripts.alerts import active, switch
-from scripts.aws_target import aws_target, aws_trial, deploy, ledger, plan_identity, price_days, run_cost, spot_table
+from scripts.aws_target import aws_target, aws_trial, deploy, key_refusal, ledger, plan_identity, price_days, run_cost, spot_table
 from scripts.aws_target.aws_cli import AwsUnavailable, aws_error_code
 from scripts.aws_target.test_machines import machine_entries
 from scripts.aws_target.ledger_test_support import AwsSettingsFixture, CostFixture, account_fixture_path, instant, write_settled_bill
@@ -412,6 +413,31 @@ class CpuGateImageAlertTests(AwsSettingsFixture):
         self.assertNotIn('ami-deadbeef', message)
         self.assertNotIn('123456789012', message)
         self.assertEqual(active.active()[aws_target.CPU_GATE_IMAGE_ALERT].notice, message)
+
+    def test_key_refusal_stops_queued_reads_and_preserves_the_last_result(self) -> None:
+        self.tick()
+        self.reads.clear()
+        self.notices.clear()
+        self.images['eu-west-1'] = 'available'
+        path = self.state / aws_target.CPU_GATE_IMAGE_ALERT_STATE
+        previous_state = aws_target.read_cpu_gate_image_alert_state(path)
+        previous_alert = active.active()[aws_target.CPU_GATE_IMAGE_ALERT]
+        self.now += 10
+
+        def refuse_after_read(arguments: Sequence[str], *, capture_output: bool, text: bool, timeout: float,
+                              check: bool, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+            result = self.execute(arguments, capture_output=capture_output, text=text, timeout=timeout,
+                                  check=check, env=env)
+            key_refusal.write(self.state, key_refusal.KeyRefused('AuthFailure', self.now, off_seen=False))
+            return result
+
+        with mock.patch.object(aws_target, 'ThreadPoolExecutor', return_value=ThreadPoolExecutor(max_workers=1)):
+            aws_target.cpu_gate_image_alert_tick(self.settings, self.state, execute=refuse_after_read,
+                                                 clock=lambda: self.now)
+        self.assertEqual(self.reads, ['us-east-2'])
+        self.assertEqual(aws_target.read_cpu_gate_image_alert_state(path), previous_state)
+        self.assertEqual(active.active()[aws_target.CPU_GATE_IMAGE_ALERT], previous_alert)
+        self.assertEqual(self.notices, [])
 
     def test_switch_off_silences_the_alert(self) -> None:
         _ = (self.root / 'alerts.conf').write_text(f'off={aws_target.CPU_GATE_IMAGE_ALERT}\n')

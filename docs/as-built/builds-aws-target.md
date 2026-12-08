@@ -222,6 +222,8 @@ It releases all child-owned locks when the child exits.
 
 While an AWS target is on, the account tick starts the image worker before it refreshes charges.
 The process uses the scaler profile to read self-owned images in each `cloud_gate.conf` gate region.
+Before each regional read, the worker checks for a refused key.
+A refused key stops queued reads and keeps the last complete result.
 Each region needs one available image with the description for the configured packages and the host's locked nixpkgs revision.
 An absent image or a failed AWS read sends one urgent `RED ALERT` to bob.
 The alert names the failed regions and tells bob to run the CPU gate image step.

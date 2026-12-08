@@ -402,7 +402,11 @@ def aws_read_reason(error: Exception, limit: int) -> str:
     return admin_secrets.redact(' '.join(line.split()))[:limit]
 
 
-def cpu_gate_image_check(configuration: conf.ConfigRead, *,
+class CpuGateImageCheckHeld(RuntimeError):
+    """A refused key stopped the CPU gate image check."""
+
+
+def cpu_gate_image_check(configuration: conf.ConfigRead, *, directory: Path | None = None,
                          execute: AwsExecutor = execute_command) -> tuple[int, dict[str, str]]:
     """Read the current CPU gate image status in each gate region."""
     from scripts.aws_target import admin_secrets
@@ -424,6 +428,8 @@ def cpu_gate_image_check(configuration: conf.ConfigRead, *,
         return len(regions), dict.fromkeys(regions, f'read failed ({reason})')
 
     def read_region(region: str) -> str:
+        if directory is not None and isinstance(key_refusal.read(directory), key_refusal.KeyRefused):
+            raise CpuGateImageCheckHeld
         try:
             reply = api.in_region(region).call('describe-images', '--owners', 'self', '--filters',
                                                f'Name=description,Values={description}')
@@ -502,9 +508,14 @@ def cpu_gate_image_alert_tick(settings_path: Path, directory: Path, *, execute: 
         count = 0
         if cpu_gate_image_check_due(configuration, state, now):
             state['last_check'] = now
-            saved_state = json.dumps(state) + '\n'
-            write_text_atomic(path, saved_state)
-            count, failures = cpu_gate_image_check(configuration, execute=execute)
+            claimed_state = json.dumps(state) + '\n'
+            write_text_atomic(path, claimed_state)
+            try:
+                count, failures = cpu_gate_image_check(configuration, directory=directory, execute=execute)
+            except CpuGateImageCheckHeld:
+                write_text_atomic(path, saved_state)
+                return
+            saved_state = claimed_state
             state['failures'] = failures
         elif not cpu_gate_image_notice_due(configuration, state, now):
             return
