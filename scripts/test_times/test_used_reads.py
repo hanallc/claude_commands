@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from contextlib import ExitStack
+from hashlib import sha256
 from inspect import getsource
 import json
 import os
@@ -159,9 +160,15 @@ class GateModuleRecordTests(unittest.TestCase):
         with ExitStack() as cleanup:
             root = Path(cleanup.enter_context(tempfile.TemporaryDirectory())).resolve()
             module = cleanup.enter_context(build_folders.tool_folder("module", root))
+            fixture_repository = root / "repository"
+            models = fixture_repository / "config" / "models.conf"
+            models.parent.mkdir(parents=True)
+            model_text = b"[assignments]\ndirect=codex\n"
+            _ = models.write_bytes(model_text)
             case = root / "test_reads.py"
-            _ = case.write_text(f"""import os, shutil, subprocess, unittest
+            _ = case.write_text(f"""import json, os, shutil, subprocess, unittest
 from pathlib import Path
+from unittest.mock import patch
 from scripts.lib import conf_reads
 
 REPOSITORY = Path({str(REPOSITORY)!r})
@@ -170,7 +177,10 @@ class Reads(unittest.TestCase):
     def test_reads(self):
         _ = (REPOSITORY / "scripts/lib/conf.sh").read_text()
         _ = (REPOSITORY / "config/review/code.md").read_text()
-        _ = conf_reads.read_text(REPOSITORY / "config/models.conf")
+        scope = json.loads(os.environ[conf_reads.CONF_INPUT_SCOPE])
+        scope[0] = {str(fixture_repository)!r}
+        with patch.dict(os.environ, {{conf_reads.CONF_INPUT_SCOPE: json.dumps(scope)}}):
+            _ = conf_reads.read_text(Path({str(models)!r}))
         copy = Path(os.environ["TMPDIR"]) / "home" / ".claude" / "scripts" / "lib"
         shutil.copy2(REPOSITORY / "scripts/lib/conf_record.sh", copy / "conf_record.sh")
         shutil.copy2(REPOSITORY / "scripts/lib/buildlog_run.sh", copy / "buildlog_run.sh")
@@ -196,7 +206,9 @@ class Reads(unittest.TestCase):
             config = cast(list[str], times["config_reads"])
             inputs = [conf_reads.parse_input(row) for row in config if row.startswith(conf_reads.INPUT_PREFIX)]
             self.assertIn("models", config)
-            self.assertEqual([source.path for source in inputs if source.stem == "models"], ["config/models.conf"])
+            self.assertEqual([(source.location, source.path, source.digest) for source in inputs
+                              if source.stem == "models"],
+                             [("repository", "config/models.conf", sha256(model_text).hexdigest())])
 
 
 if __name__ == "__main__":

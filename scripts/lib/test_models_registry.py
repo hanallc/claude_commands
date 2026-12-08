@@ -215,14 +215,14 @@ merge_branch.claude.model=opus:high
                 with self.subTest(host=host, format=label):
                     self.assertEqual(models_registry.cli_family("interactive", configuration, host_name=host), family)
 
-    def test_role_migration_on_the_repository_registry_is_idempotent(self) -> None:
+    def test_role_migration_on_a_private_copy_of_the_old_registry_is_idempotent(self) -> None:
         from scripts.accounts import accounts
         from scripts.review_links import accounts_page
-        from scripts.whoami import quota_alert
 
-        config = Path(__file__).resolve().parents[2] / "config"
-        registry = self.write(self.repo / "config/models.conf", (config / "models.conf").read_text())
-        cli = self.write(self.repo / "config/cli.conf", (config / "cli.conf").read_text())
+        checkout = Path(__file__).resolve().parents[2]
+        registry, cli = (self.write(self.repo / relative, subprocess.check_output(
+            ["git", "show", f"93d06844f6^:{relative}"], cwd=checkout, text=True, timeout=TEST_HANG_GUARD_SECS))
+            for relative in ("config/models.conf", "config/cli.conf"))
         installed = registry_rows.parse_registry(registry.read_text())
         cache = self.write(self.root / "models_cache.json", json.dumps({"models": [
             {"slug": slug, "visibility": "list"} for slug in installed["codex.agents"]]}))
@@ -231,6 +231,16 @@ merge_branch.claude.model=opus:high
         _ = self.write(self.home / ".local/state/accounts/groups.json", '{"units":"claude1"}')
         self.seed()
         environment = {**self.environment, "CODEX_MODELS_CACHE_FILE": str(cache)}
+
+        def listed_worker_pairs() -> list[tuple[str, str, str, str]]:
+            rows = subprocess.check_output(
+                ["bash", "-c", 'source "$1"; agents_list_function direct', "list-worker-pairs",
+                 str(checkout / "scripts/agents/models_config.sh")], text=True, timeout=TEST_HANG_GUARD_SECS,
+                env={**environment, "CONF_DIR": str(registry.parent), "MODELS_CONFIG_TIER_ONLY": "1"})
+            fields = (dict(token.split("=", 1) for token in row.split())
+                      for row in rows.splitlines() if row.startswith("task=") and " active=yes " in row)
+            return sorted((row["task"], row["family"], row["agent"], row["effort"]) for row in fields)
+
         with (patch.dict(os.environ, environment, clear=True),
               patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot(())),
               patch.object(models_registry, "_migration_worker_hold_account", return_value="fixture-account")):
@@ -251,21 +261,24 @@ merge_branch.claude.model=opus:high
             after_snapshot = models_registry.RegistryReadSnapshot(reader_path, preview.after.models)
             with before_snapshot.share():
                 families = tuple(accounts.group_model_families(group) for group in ("producers", "showrunners", "units"))
-                self.assertIn("direct", quota_alert.codex_work(quota_alert.registry_assignments()))
+            for family in ("claude", "codex"):
+                section = f"direct.{family}"
+                self.assertEqual(sections[section], installed[section])
+            self.assertEqual(models_registry.checked_compact_windows(preview.before.models),
+                             models_registry.checked_compact_windows(preview.after.models))
             with after_snapshot.share():
                 self.assertEqual(families, tuple(accounts.group_model_families(group)
                                                 for group in ("producers", "showrunners", "units")))
-                assignments = quota_alert.registry_assignments()
-                self.assertEqual({key for key in quota_alert.codex_work(assignments) if key.startswith("worker.")},
-                                 {"worker.implement", "worker.test", "worker.fix", "worker.review"})
-                self.assertEqual(quota_alert.codex_work(assignments, switchable_only=True), [])
             for models, section in ((preview.before.models, "design_roles.codex"), (preview.after.models, "roles")):
                 markup = accounts_page._role_profiles(models, 1)  # pyright: ignore[reportPrivateUsage]
                 for role in ("designer", "reviewer"):
                     key = f"{section}.{role}" + (".model" if section == "roles" else "")
                     self.assertIn(f'title="{key}">codex:astra:xhigh</span>', markup)
+            before_pairs = listed_worker_pairs()
             _ = registry.write_text(preview.after.models)
             _ = cli.write_text(preview.after.cli)
+            self.assertEqual(len(before_pairs), 4)
+            self.assertEqual(listed_worker_pairs(), before_pairs)
             _ = self.git("commit", "--quiet", "-am", "Migrate the fixture registry")
             second = models_registry.preview_role_migration(self.repo)
         expected = {
