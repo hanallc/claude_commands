@@ -65,4 +65,4 @@ The start refusal shows Nate's words and the end time.
 
 The natedev `clear` and `drain` commands and the Mac `block` command use the same prompt record proof.
 They accept only a session record from a natedev account.
-`quote_max_age_hours` in `config/holds.conf` sets the maximum age of the words.
+`quote_max_age_hours` in `config/holds.conf`: a hold of natedev or the Mac needs a typed request of nate. This is the most hours that the request can be old. An older request permits no hold.
