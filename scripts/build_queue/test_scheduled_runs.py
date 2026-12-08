@@ -54,6 +54,7 @@ class TimerFixture:
         self.next_run: datetime = READ_AT + timedelta(hours=1)
         self.journal: list[dict[str, str]] = []
         self.commands: list[tuple[str, ...]] = []
+        self.paths: list[dict[str, str]] = []
 
     def run(self, command: Sequence[str], **_options: object) -> subprocess.CompletedProcess[str]:
         self.commands.append(tuple(command))
@@ -63,6 +64,8 @@ class TimerFixture:
                 {"unit": f"{timer}.timer", "activates": f"{timer}.service", "next": timestamp, "last": 0}
                 for timer in self.timers
             ])
+        elif command[0] == "systemctl" and "list-paths" in command:
+            output = json.dumps(self.paths)
         elif command[0] == "systemctl" and "show" in command:
             output = "\n\n".join(
                 f"Id={timer}.timer\nUnit={timer}.service\nNextElapseUSecRealtime=@{timestamp // 1_000_000}\n"
@@ -152,6 +155,26 @@ class ScheduledRunsTests(unittest.TestCase):
         self.assertTrue(nightly["description"])
         self.assertEqual(sum("list-timers" in command for command in timers.commands), 1)
         self.assertEqual(sum("show" in command for command in timers.commands), 1)
+
+    def test_schedule_includes_path_units_that_start_the_same_service(self) -> None:
+        timers = TimerFixture((SYNC, NIGHTLY))
+        for path in ("/fixture/settings", "/fixture/catalog"):
+            timers.paths.append({"path": path, "condition": "PathChanged", "unit": "catalog-watch.path",
+                                 "activates": f"{SYNC}.service"})
+        timers.paths.append({"path": "/fixture/nightly", "condition": "PathExists", "unit": "nightly-watch.path",
+                             "activates": "other.service"})
+        for invocation, minutes in ((1, 10), (2, 9)):
+            timers.journal.extend(journal_run(SYNC, invocation, READ_AT - timedelta(minutes=minutes), seconds=1))
+        with mock.patch.object(subprocess, "run", side_effect=timers.run):
+            report = scheduled_runs.ScheduledRuns().refresh(READ_AT)
+
+        jobs = {job["timer"]: job for job in report["jobs"]}
+        sync = jobs[f"{SYNC}.timer"]
+        self.assertEqual(sync["schedule"],
+                         "Every 15min from the end of the last run on natedev, and when its watched files change")
+        self.assertEqual(sync["week"]["count"], 2)
+        self.assertNotIn("watched", jobs[f"{NIGHTLY}.timer"]["schedule"])
+        self.assertEqual(sum("list-paths" in command for command in timers.commands), 1)
 
     def test_refresh_keeps_a_running_invocation_and_reads_only_new_journal_records(self) -> None:
         timers = TimerFixture((SYNC,))

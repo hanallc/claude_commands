@@ -3726,13 +3726,16 @@ The Builds page shows one timeline row for each natedev user timer except `produ
 It shows the last 24 hours by default. The second window shows the last seven days.
 Each green mark shows a passed invocation. Each red mark shows a failed invocation.
 The report combines overlapping marks at the display resolution and keeps exact run counts.
+Each row counts all invocations of the timer's service, including those from other triggers.
 An invocation gets a result when systemd records its end.
 The tooltip shows the job description, the systemd schedule, and the next run in the user’s time zone.
+The schedule also describes active path units that can start the same service.
 `scheduled_run_texts.py` holds the job names and descriptions.
 If a timer has no description, the page names that timer and shows the other jobs.
 
 The existing report refresh publishes the timeline in `report.json`.
-It uses two systemctl calls for all timers and one journal read for invocation boundaries.
+It uses three systemctl calls for timer inventory, timer properties, and active path units.
+It uses one journal read for invocation boundaries.
 The first refresh and each change to the service set read seven days.
 Other refreshes read from the previous refresh with a two-second overlap.
 The report refresh runs every 300 seconds by default.

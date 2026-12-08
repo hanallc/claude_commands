@@ -161,7 +161,7 @@ def timer_properties(output: str) -> dict[str, list[str]]:
     return result
 
 
-def schedule_text(rules: Collection[str]) -> str:
+def schedule_text(rules: Collection[str], path_conditions: Collection[str]) -> str:
     descriptions: list[str] = []
     for rule in rules:
         key, _, value = rule.partition("=")
@@ -175,7 +175,13 @@ def schedule_text(rules: Collection[str]) -> str:
         elif key in ("OnStartupUSec", "OnBootUSec", "OnActiveUSec"):
             event = {"OnStartupUSec": "login", "OnBootUSec": "boot", "OnActiveUSec": "timer activation"}[key]
             descriptions.append(f"{value} after {event}")
-    return (", ".join(descriptions) if descriptions else "Schedule unavailable") + " on natedev"
+    schedule = (", ".join(descriptions) if descriptions else "Schedule unavailable") + " on natedev"
+    if path_conditions:
+        if all(condition in ("PathChanged", "PathModified") for condition in path_conditions):
+            schedule += ", and when its watched files change"
+        else:
+            schedule += ", and when a watched path meets its trigger condition"
+    return schedule
 
 
 def timer_inventory() -> dict[str, dict[str, object]]:
@@ -185,6 +191,20 @@ def timer_inventory() -> dict[str, dict[str, object]]:
         raise ValueError("expected a systemd timer list")
     return {name: row for value in cast(list[object], rows) if (row := json_object(value))
               and (name := text(row, "unit")).endswith(".timer") and not name.startswith("producer-batch-")}
+
+
+def path_conditions_by_service() -> dict[str, set[str]]:
+    output = command("systemctl", "--user", "list-paths", "--output=json", "--no-pager")
+    rows = cast(object, json.loads(output))
+    if not isinstance(rows, list):
+        raise ValueError("expected a systemd path list")
+    conditions: defaultdict[str, set[str]] = defaultdict(set)
+    for value in cast(list[object], rows):
+        row = json_object(value)
+        service = text(row, "activates")
+        if service.endswith(".service") and text(row, "unit").endswith(".path"):
+            conditions[service].add(text(row, "condition"))
+    return conditions
 
 
 def read_timers(*, require_text: bool = True) -> Timers:
@@ -197,8 +217,11 @@ def read_timers(*, require_text: bool = True) -> Timers:
         return result
     properties = timer_properties(command("systemctl", "--user", "show", "--no-pager",
                                           "--property=Id,TimersCalendar,TimersMonotonic", "--", *known))
-    result.known.extend(Timer(name, text(timers[name], "activates"), schedule_text(properties.get(name, ())),
-                              unix_seconds(timers[name].get("next"))) for name in known)
+    paths = path_conditions_by_service()
+    for name in known:
+        service = text(timers[name], "activates")
+        schedule = schedule_text(properties.get(name, ()), paths.get(service, ()))
+        result.known.append(Timer(name, service, schedule, unix_seconds(timers[name].get("next"))))
     return result
 
 
