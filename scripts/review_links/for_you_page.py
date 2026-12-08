@@ -33,8 +33,7 @@ def requester_fields(row: for_you.ForYouRow, names: staff_names.StaffNames,
         target = targets.get(row.item.number)
         if target is not None:
             href = page_frame.STUDIO_PAGE_PATH + target.fragment(only_item=True)
-            label = (f'<a class="list-number-reference" data-review-item-link="" aria-haspopup="dialog"'
-                     f' href="{html.escape(href)}">{label}</a>')
+            label = item_links.studio_dialog_link(href, label, style=' class="list-number-reference"', review_overlay=True)
         fields.append(('Item', label))
     return fields
 
@@ -42,7 +41,10 @@ def requester_fields(row: for_you.ForYouRow, names: staff_names.StaffNames,
 def _item_targets(rows: tuple[for_you.ForYouRow, ...],
                   members: staff.StaffSnapshot) -> Mapping[int, item_links.ItemLinkTarget]:
     """Read only the List items that the open actions name."""
-    identities = frozenset(f"L{row.item.number}" for row in rows if isinstance(row.item, ActionListItem))
+    numbers = {row.item.number for row in rows if isinstance(row.item, ActionListItem)}
+    numbers.update(number for row in rows if row.key.startswith("question/")
+                   for number in item_links.reference_numbers(_refusal_body(row.reason)))
+    identities = frozenset(f"L{number}" for number in numbers)
     if not identities:
         return item_links.NO_ITEM_TARGETS
     aliases: dict[Path, list[staff.StaffId]] = {}
@@ -73,16 +75,20 @@ def question_link(row: for_you.ForYouRow) -> str:
 
 def _refusal_body(text: str) -> str:
     """Render the stored command with the shared question renderer and code block."""
+    def prose(part: str) -> str:
+        return change_browser.paragraph_text_html(REFUSAL_HEADING.sub(r"### \1", part))
+
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
     lead, _, following = text.partition("\n\n")
     command, _, context = following.partition("\n\n")
     lines = command.splitlines()
-    content = ""
+    content: list[str] = []
     if lines and all(line.startswith("    ") for line in lines):
-        content = change_browser.question_paragraphs(lead)
-        content += page_frame.copy_code_block("\n".join(line[4:] for line in lines))
+        content.append(change_browser.question_paragraphs(lead))
+        content.append(page_frame.copy_code_block("\n".join(line[4:] for line in lines)))
         text = context
-    body = change_browser.question_paragraphs(REFUSAL_HEADING.sub(r"### \1", text))
-    return f'<div class="for-you-question">{content}{body}</div>'
+    content.append(page_frame.render_code_blocks(text, prose))
+    return '<div class="for-you-question">' + "".join(content) + '</div>'
 
 
 def card(row: for_you.ForYouRow, *,
@@ -97,7 +103,7 @@ def card(row: for_you.ForYouRow, *,
                         for label, sentence in sentences)
         details = f'<div class="for-you-facts">{lines}</div>'
     elif row.key.startswith("question/"):
-        details = _refusal_body(row.reason)
+        details = item_links.link_html(_refusal_body(row.reason), targets.get, item_links.ItemLinkLocation.REVIEW_DIALOG)
     else:
         reasons = dict.fromkeys(request.reason for request in row.requests if request.reason)
         reason = "\n".join(reasons) or row.reason
