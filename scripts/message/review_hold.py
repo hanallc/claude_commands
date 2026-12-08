@@ -268,6 +268,10 @@ class DirectorTimerUnavailable(RuntimeError):
     """The message needs direct delivery."""
 
 
+class DirectorGroupFull(DirectorTimerUnavailable):
+    """The open director group has no room for the message."""
+
+
 class DirectorReleaseLockBusy(TimeoutError):
     """A lock prevented the director group release."""
 
@@ -825,6 +829,10 @@ def _key_marker(key: str) -> str:
     return f"\n<!-- review key {hashlib.sha256(key.encode()).hexdigest()} -->\n"
 
 
+def _entry_marker(message: ReviewMessage) -> str:
+    return f"\n<!-- review entry {hashlib.sha256(message.message_id.encode()).hexdigest()} -->\n"
+
+
 def _group_marker(receipt: str) -> str:
     return f"\n<!-- review group {hashlib.sha256(receipt.encode()).hexdigest()} -->\n"
 
@@ -881,18 +889,22 @@ def file_release(key: BatchRecipientKey, batch: ReservedMessageBatch, at: float)
     if held:
         target = held_file(key)
         header = f"{_release_header(at)} ({batch.id[:12]})"
-        marker = _key_marker(batch.receipt)
         try:
             existing = target.read_text(encoding="utf-8")
         except FileNotFoundError:
             existing = ""
-        location = existing.find(marker)
-        if location == -1:
-            section = f"{header}{marker}\n{numbered_entries(held)}\n"
-            write_text_atomic(target, existing + ("\n" if existing else "") + section, new_file_mode=0o600)
-        else:
-            header = existing[:location].splitlines()[-1]
-        filed = held_notice(len(held), target, header)
+        # Each entry has its own marker. A retry or a changed reservation files only the entries that are not saved.
+        missing = tuple(item for item in held if _entry_marker(item) not in existing)
+        if missing:
+            markers = "".join(_entry_marker(item) for item in missing)
+            existing += ("\n" if existing else "") + f"{header}{markers}\n{numbered_entries(missing)}\n"
+            write_text_atomic(target, existing, new_file_mode=0o600)
+        sections: dict[str, int] = {}
+        for item in held:
+            before = existing[:existing.find(_entry_marker(item))].splitlines()
+            section = next(line for line in reversed(before) if line.startswith(RELEASED_AT))
+            sections[section] = sections.get(section, 0) + 1
+        filed = "\n".join(held_notice(count, target, section) for section, count in sections.items())
         notice = f"{notice}\n\n{filed}" if notice else filed
     return notice
 
@@ -1229,6 +1241,9 @@ def keep_producer_message(key: BatchRecipientKey, message: ReviewMessage, *,
             if any(item.key == message.key for item in saved):
                 return AlreadyKeptForReview()
         pending = tuple(item for item in state.messages if not message.key or item.key != message.key)
+        if wait is BatchWait.DIRECTOR and director_batch_notice_bytes((*pending, message)) > director_batch_bytes():
+            # Check the size under the same lock as the save, so two senders cannot overflow the group.
+            raise DirectorGroupFull()
         updated = replace(state, messages=(*pending, message), ready=state.ready or urgent, wait=wait,
                           generation=generation, director_owner=director_owner)
         release = _release_time(updated)
