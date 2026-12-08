@@ -45,12 +45,13 @@ class FailedProbeTests(OffloadCommandFixture):
         super().setUp()
         self.box_settings = self.root / "box.conf"
         _ = write_config_fixture(self.box_settings,
-            "offload=on\nhost=fake-box\nlinux_only.hana=\n"
+            "host=fake-box\nlinux_only.hana=\n"
             + "shell_timeout_s=2\nparity.rustc=fixture\nparity.nextest=fixture\n"
             + "parity.mend=fixture\nparity.scripts_commit=fixture\n", template="mac_test")
-        _ = (self.root / "build_targets.conf").write_text(
+        _ = write_config_fixture(self.root / "build_targets.conf",
             "targets=mac,natedev,box\nkind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac_test.conf\n"
             + "kind.natedev=local\nplatform.natedev=linux\nkind.box=ssh\nplatform.box=macos\nsettings.box=box.conf\n"
+            + "enabled.box=on\nlanes.box.hana=1\nlanes.box.other=1\n"
             + UNREACHABLE_WAIT_FIXTURE)
         self.environment.update({name: "" for name in (
             "UNIT_RUN_DIR", "UNIT_SESSION_DIR", "UNIT_TEAM_ROLE", "CODEX_THREAD_ID", "CLAUDE_CODE_SESSION_ID")})
@@ -234,7 +235,7 @@ class FailedProbeTests(OffloadCommandFixture):
             "session": None, "showrunner": None,
             "state": "active", "ci": "not_configured", "free_message": {"kind": "not_needed"}}))
         self.assertEqual(self.free(), "blocked")
-        _ = write_config_fixture(self.box_settings, "offload=off\n", template="mac_test")
+        _ = write_config_fixture(self.root / "build_targets.conf", "enabled.box=off\n")
         self.assertEqual(self.free(), "off")
 
     def test_reach_error_prints_only_the_last_nonempty_stderr_line(self) -> None:
@@ -624,8 +625,8 @@ raise SystemExit("Unexpected remote command: " + command)
 class StepRecoveryTests(VerifyLintScopeFixture):
     def test_each_compiling_lint_command_has_one_placement_episode(self) -> None:
         settings = self.root / "mac_test.conf"
-        _ = write_config_fixture(settings, f"offload=on\nlinux_only.{self.root.name}=\n")
-        _ = (self.root / "build_targets.conf").write_text(
+        _ = write_config_fixture(settings, f"linux_only.{self.root.name}=\n")
+        _ = write_config_fixture(self.root / "build_targets.conf",
             "targets=natedev,mac\nkind.natedev=local\nplatform.natedev=linux\n"
             + "kind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac_test.conf\n" + UNREACHABLE_WAIT_FIXTURE)
         state = self.root / "mac-state"
@@ -668,11 +669,11 @@ class StepRecoveryTests(VerifyLintScopeFixture):
 
     def test_local_work_finishes_while_a_new_step_recovers_mac(self) -> None:
         _ = write_config_fixture(self.root / "mac_test.conf",
-            "offload=on\nhost=fake-mac\nci_repo=\n"
+            "host=fake-mac\nci_repo=\n"
             + f"linux_only.{self.root.name}=\n"
             + "parity.rustc=fixture\nparity.nextest=fixture\nparity.mend=fixture\n"
             + "parity.scripts_commit=fixture\n", template="mac_test")
-        _ = (self.root / "build_targets.conf").write_text(
+        _ = write_config_fixture(self.root / "build_targets.conf",
             "targets=natedev,mac\nkind.natedev=local\nplatform.natedev=linux\n"
             + "kind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac_test.conf\n" + UNREACHABLE_WAIT_FIXTURE)
         state = self.root / "mac-state"
@@ -700,7 +701,10 @@ class StepRecoveryTests(VerifyLintScopeFixture):
             + 'with Path(os.environ["PACKAGE_ROOT"], "script-copies").open("a") as output:\n'
             + '    output.write(json.dumps(sys.argv[1:]) + "\\n")\n')
         # The gate can set TMPDIR inside a scratch root that rejects fixed build folders.
-        build_root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="mac-build-", dir="/tmp"))).resolve()
+        private = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="mac-build-", dir="/tmp"))).resolve()
+        build_root = private / "build"
+        # The fake Mac keeps its publication locks in the private folder, as a test run.
+        self.environment[build_folders.GATE_MODULE_TEMP_DIR] = str(private)
         build_config = self.root / "build_folders.conf"
         _ = write_config_fixture(build_config, "forms.build.mac=per-repository\n")
         write_private_build_roots(build_config, build_root)

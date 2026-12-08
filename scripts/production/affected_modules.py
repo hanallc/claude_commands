@@ -31,9 +31,9 @@ import subprocess
 import sys
 import tempfile
 from time import monotonic
-from typing import Final, cast
+from typing import TYPE_CHECKING, Final, cast
 
-from scripts.lib import cancellation, conf
+from scripts.lib import cancellation, conf, conf_reads
 from scripts.mac_test.eligibility import MAC_LINUX_TARGET
 from scripts.test_times.gate_record import (
     ListedDirectory, ModuleReadRecord, NoConfigReadRecord, NoContentReadRecord,
@@ -47,7 +47,10 @@ from scripts.production.source_facts import (
     ScanScope, SourceBindings, SourceFacts, SourceFileRoot, SourceGraph, UnrootedPath,
     ValidPython, extract_facts, extract_slice, path_tokens,
 )
-from scripts.style.git_process import GitBlob, parse_status_z, parse_tree_listing, read_batch_blob
+from scripts.style.git_process import GitBlob, TreeEntry, parse_status_z, read_batch_blob
+
+if TYPE_CHECKING:
+    from scripts.test_times.module_run import ModuleToolProfile, NoLiveConfig, UnknownModuleInput
 
 
 @dataclass(frozen=True)
@@ -526,9 +529,25 @@ def module_dependencies(module: str, tracked: set[str]) -> set[str]:
     return candidates & tracked
 
 
+def revision_entries(repo: Path, revision: str, *, directories: bool = False,
+                     env: Mapping[str, str] | None = None) -> dict[str, TreeEntry]:
+    options = ("-rzt", "--full-tree") if directories else ("-rz",)
+    result = subprocess.run(["git", "-C", str(repo), "ls-tree", *options, revision],
+                            capture_output=True, check=False, env=env)
+    if result.returncode:
+        raise GraphError(os.fsdecode(result.stderr).strip() or "git ls-tree failed")
+    entries: dict[str, TreeEntry] = {}
+    for row in result.stdout.split(b"\0"):
+        if row:
+            metadata, path = row.split(b"\t", 1)
+            mode, kind, object_id = metadata.decode("ascii").split()
+            entries[os.fsdecode(path)] = TreeEntry(mode, kind, object_id)
+    return entries
+
+
 def revision_files(repo: Path, revision: str, *, env: Mapping[str, str] | None = None) -> dict[str, str]:
-    listing = git_output(repo, "ls-tree", "-rz", revision, env=env)
-    return {path: entry.object for path, entry in parse_tree_listing(listing).items() if entry.kind == "blob"}
+    return {path: entry.object for path, entry in revision_entries(repo, revision, env=env).items()
+            if entry.kind == "blob"}
 
 
 def blob_texts(repo: Path, blobs: set[str], *, env: Mapping[str, str] | None = None) -> dict[str, str]:
@@ -1188,8 +1207,8 @@ def changed_path_parents(repo: Path, changed: set[str], base_paths: set[str]) ->
     return parents
 
 
-def folder_paths(folder: ListedDirectory | RecursiveDirectory | WholeRepository, changed: set[str],
-                 parents: dict[str, set[str]]) -> Iterable[str]:
+def folder_paths(folder: ListedDirectory | RecursiveDirectory | WholeRepository, changed: Iterable[str],
+                 parents: Mapping[str, set[str]]) -> Iterable[str]:
     match folder:
         case WholeRepository():
             return changed
@@ -1197,6 +1216,188 @@ def folder_paths(folder: ListedDirectory | RecursiveDirectory | WholeRepository,
             return parents.get(directory, ())
         case RecursiveDirectory(prefix):
             return (path for path in changed if path == prefix or path.startswith(prefix + "/"))
+
+
+MODULE_INPUT_VERSION: Final = 4
+MODULE_RUNNER_FILES: Final = (
+    "scripts/aws_target/gate_box.py",
+    "scripts/lib/py",
+    "scripts/lib/package_root.py",
+    "scripts/lib/python_startup/sitecustomize.py",
+    "scripts/production/gate.py",
+    "scripts/test_times/module_run.py",
+)
+
+
+@dataclass(frozen=True)
+class ModuleInputKey:
+    version: int
+    digest: str
+
+
+def _used_read_path(path: str) -> bool:
+    return not any(part in {"", ".", ".."} for part in path.split("/")) and not any(
+        char in path for char in ("\0", "\r", "\n"))
+
+
+@dataclass(frozen=True)
+class ModuleInputTree:
+    """Share the tree, folder digests and live config digests across modules."""
+
+    entries: Mapping[str, TreeEntry]
+    parents: Mapping[str, set[str]]
+    repository: Path
+    config_directory: Path
+    repository_config: Path
+    _folder_hashes: dict[str, str] = field(default_factory=dict, init=False, repr=False, compare=False)
+    _config_hashes: dict[Path, tuple[conf.ConfigurationStamp, str | UnknownModuleInput]] = field(
+        default_factory=dict, init=False, repr=False, compare=False)
+    _config_blob_hashes: dict[str, str | UnknownModuleInput] = field(
+        default_factory=dict, init=False, repr=False, compare=False)
+
+    @classmethod
+    def read(cls, repo: Path, revision: str, config_directory: Path) -> ModuleInputTree | UnknownModuleInput:
+        from scripts.test_times.module_run import UnknownModuleInput
+
+        if not revision or revision.startswith("-"):
+            return UnknownModuleInput.UNKNOWN
+        try:
+            entries = revision_entries(repo, revision, directories=True)
+            repository = repo.resolve()
+            live = config_directory.resolve()
+            fallback = (repo / "config").resolve()
+        except (GraphError, OSError, RuntimeError, ValueError):
+            return UnknownModuleInput.UNKNOWN
+        parents: dict[str, set[str]] = defaultdict(set)
+        for path in entries:
+            parents[path.rpartition("/")[0] or "."].add(path)
+        return cls(entries, parents, repository, live, fallback)
+
+    def folder_hash(self, marker: str) -> str | UnknownModuleInput:
+        from scripts.test_times.module_run import UnknownModuleInput
+
+        if marker in self._folder_hashes:
+            return self._folder_hashes[marker]
+        if marker == "/**":
+            folder = WholeRepository()
+        elif marker == "/":
+            folder = ListedDirectory(".")
+        else:
+            path = marker.removesuffix("/**") if marker.endswith("/**") else marker[:-1]
+            entry = self.entries.get(path)
+            if not _used_read_path(path) or entry is None or entry.kind != "tree":
+                return UnknownModuleInput.UNKNOWN
+            folder = RecursiveDirectory(path) if marker.endswith("/**") else ListedDirectory(path)
+        members = folder_paths(folder, self.entries.keys(), self.parents)
+        # A listing uses entry names and modes. File bodies have their own read entries.
+        listing = [(name, self.entries[name].mode) for name in sorted(members)]
+        digest = sha256(json.dumps(listing).encode()).hexdigest()
+        self._folder_hashes[marker] = digest
+        return digest
+
+    def config_hash(self, filename: str) -> str | NoLiveConfig | UnknownModuleInput:
+        from scripts.test_times.module_run import NoLiveConfig, live_config_hash
+
+        if self.config_directory == self.repository_config:
+            return NoLiveConfig.MISSING
+        return live_config_hash(self.config_directory / filename, self._config_hashes)
+
+    def config_source_hash(self, source: conf_reads.ConfigInput) -> str | NoLiveConfig | UnknownModuleInput:
+        from scripts.test_times.module_run import UnknownModuleInput
+
+        path = source.path
+        if not _used_read_path(path):
+            return UnknownModuleInput.UNKNOWN
+        if source.location == "live":
+            if path != f"{source.stem}.conf":
+                return UnknownModuleInput.UNKNOWN
+            path = f"config/{path}"
+        entry = self.entries.get(path)
+        if entry is None or entry.mode not in {"100644", "100755"}:
+            return UnknownModuleInput.UNKNOWN
+        if source.location == "live" and self.config_directory != self.repository_config:
+            return self.config_hash(source.path)
+        if (digest := self._config_blob_hashes.get(entry.object)) is not None:
+            return digest
+        try:
+            blob = subprocess.run(["git", "-C", str(self.repository), "cat-file", "blob", entry.object],
+                                  capture_output=True, check=True)
+            has_override = conf.may_have_host_override(blob.stdout.decode("utf-8"))
+        except (OSError, UnicodeError, subprocess.SubprocessError):
+            return UnknownModuleInput.UNKNOWN
+        digest = UnknownModuleInput.UNKNOWN if has_override else sha256(blob.stdout).hexdigest()
+        self._config_blob_hashes[entry.object] = digest
+        return digest
+
+
+def module_input_key(candidate: ModuleInputTree | UnknownModuleInput, module: str,
+                     used_reads: object, config_reads: object, profile: ModuleToolProfile | UnknownModuleInput
+                     ) -> ModuleInputKey | UnknownModuleInput:
+    """Hash a module's recorded inputs on the candidate tree."""
+    from scripts.test_times.module_run import UnknownModuleInput
+
+    unknown = UnknownModuleInput.UNKNOWN
+    if (isinstance(candidate, UnknownModuleInput) or isinstance(profile, UnknownModuleInput)
+            or not profile.complete() or not _used_read_path(module) or not is_test_module(module)):
+        return unknown
+    try:
+        reads = module_read_record(config_reads, None, used_reads)
+    except ValueError:
+        return unknown
+    if not isinstance(reads.content_reads, RecordedContentReads) or not isinstance(reads.config_reads, RecordedConfigReads):
+        return unknown
+
+    policy = conf_reads.lookup_policy()
+    sources: list[conf_reads.ConfigInput] = []
+    stems: set[str] = set()
+    for row in sorted(reads.config_reads.stems):
+        if row.startswith(conf_reads.INPUT_PREFIX):
+            try:
+                source = conf_reads.parse_input(row)
+            except (ValueError, RecursionError):
+                return unknown
+            if source.policy != policy or candidate.config_source_hash(source) != source.digest:
+                return unknown
+            sources.append(source)
+        elif row.startswith("@"):
+            return unknown
+        else:
+            stems.add(row)
+    if {source.stem for source in sources} != stems:
+        return unknown
+
+    files: list[tuple[str, str, str]] = []
+    folders: list[tuple[str, str]] = []
+    for path in sorted(reads.content_reads.paths | {module, *MODULE_RUNNER_FILES}):
+        if path.endswith(("/", "/**")):
+            digest = candidate.folder_hash(path)
+            if isinstance(digest, UnknownModuleInput):
+                return unknown
+            folders.append((path, digest))
+        else:
+            entry = candidate.entries.get(path)
+            if not _used_read_path(path) or entry is None or entry.mode not in {"100644", "100755"}:
+                return unknown
+            files.append((path, entry.mode, entry.object))
+
+    configs: list[tuple[str, str, str]] = []
+    for stem in sorted(stems):
+        if (not _used_read_path(stem) or "/" in stem or stem.endswith(".conf")
+                or f"{stem.upper().replace('-', '_')}_CONFIG_FILE" in os.environ):
+            return unknown
+        filename = f"{stem}.conf"
+        fallback = candidate.entries.get(f"config/{filename}")
+        if fallback is not None and fallback.mode not in {"100644", "100755"}:
+            return unknown
+        live = candidate.config_hash(filename)
+        if isinstance(live, UnknownModuleInput):
+            return unknown
+        configs.append((stem, live if isinstance(live, str) else "", fallback.object if fallback is not None else ""))
+
+    inputs = (MODULE_INPUT_VERSION, module, files, folders, configs, sources, policy, profile.host, profile.versions,
+              profile.python_launcher, profile.python_interpreter, profile.nix_profile,
+              profile.controller)
+    return ModuleInputKey(MODULE_INPUT_VERSION, sha256(json.dumps(inputs).encode()).hexdigest())
 
 
 def source_blobs(paths: set[str], blobs: dict[str, str]) -> set[str]:

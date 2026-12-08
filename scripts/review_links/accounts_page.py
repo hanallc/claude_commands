@@ -17,10 +17,13 @@ import sys
 import time
 from typing import Literal, TypedDict, cast
 
-from scripts.accounts import account_faults, accounts, login_sittings, moves, next_moves, role_activity
-from scripts.lib import atomic_file, conf, file_lock, live_settings, waiting_rows
-from scripts.review_links import change_page, console_theme, console_tune, page_frame, page_version, review_link
+from scripts.accounts import account_faults, accounts, login_sittings, moves, next_moves, role_activity, session_state
+from scripts.hooks import context_usage
+from scripts.lib import atomic_file, autocompact, conf, file_lock, live_settings, models_registry, registry_rows, waiting_rows
+from scripts.production import staff
+from scripts.review_links import change_page, console_theme, console_tune, page_frame, page_version, review_link, setting_controls
 from scripts.review_links.console_tune import Refused as Refused, Saved as Saved, SaveFailed as SaveFailed
+from scripts.review_links.quota_badge import QuotaLevel as QuotaLevel, quota_icon as quota_icon
 from scripts.whoami import agent_accounts, github_unlock, mac_fallback_token, quota_alert, run_out, token_expiry
 from scripts.whoami.note_file import InvalidAccountLabel, NoResetKnown
 # The alias keeps the module apart from this page's quota_state() path function.
@@ -48,12 +51,6 @@ class MoveInProgress:
 
 
 QUOTA_CLEAR_FILE = ".accounts-quota-cleared.json"
-
-
-class QuotaLevel(StrEnum):
-    NONE = "none"
-    WARNING = "warning"
-    URGENT = "urgent"
 
 
 @dataclass(frozen=True)
@@ -207,13 +204,6 @@ def clear_quota(root: Path, label: str, level: str, reset: str) -> Saved | Refus
     except (OSError, ValueError):
         return SaveFailed("The cleared quota could not be saved.")
     return Saved()
-
-
-QUOTA_ICONS = {QuotaLevel.WARNING: "triangle-alert", QuotaLevel.URGENT: "octagon-alert"}
-
-
-def quota_icon(level: QuotaLevel) -> str:
-    return page_frame.icon_svg(QUOTA_ICONS[level])
 
 
 def _quota_button(label: str, alert: QuotaAlert) -> str:
@@ -521,10 +511,11 @@ ACCOUNT_COLUMNS = tuple(
     for heading, align in (
         ("", "left"), ("account", "left"), ("", "left"), ("left", "right"), ("Fable left", "right"),
         ("used / hour", "right"), ("empty at", "right"), ("role", "left"), ("", "left"), ("next", "left"),
-        ("weekly reset", "right"), ("resets", "right"), ("credits", "right"), ("enabled", "left"),
+        ("weekly reset", "right"), ("resets", "right"), ("Fable resets", "right"), ("credits", "right"), ("enabled", "left"),
     )
 )
 ROLE_COUNT_COLUMNS = ("busy", "idle", "total")
+DOCUMENT_ROLES = ("designer", "reviewer")
 # Paused and exited sessions are not running. They have no column: a warning icon after the role total names them.
 NOT_RUNNING_STATES: tuple[Literal["paused", "exited"], ...] = ("paused", "exited")
 BUSY_LINE_HEADING = "busy, last 24 h"
@@ -533,6 +524,63 @@ ROLE_COLUMNS = (
       for key in ("role", "", BUSY_LINE_HEADING, "account", "next")),
     *(accounts.BoardColumn(key=key, heading=key, align="right") for key in ROLE_COUNT_COLUMNS),
 )
+MAX_CONTEXT_COLUMN = accounts.BoardColumn(key="max context", heading="max context", align="right")
+CONTEXT_MIN = 200_000
+CONTEXT_STEP = 25_000
+CONTEXT_RESERVE = context_usage.OUTPUT_RESERVE_TOKENS + context_usage.PRECOMPUTE_RESERVE_TOKENS
+CONTEXT_ROLES_BY_LABEL: dict[str, models_registry.CompactRole] = {f"{role}s": role for role in models_registry.COMPACT_ROLES}
+# Claude compaction records since Dec 2 show this window for sessions without a saved row.
+CLAUDE_DEFAULT_CONTEXT_WINDOW = 400_000
+CONTEXT_MAX = CONTEXT_MIN + (autocompact.HIGHEST - CONTEXT_RESERVE - CONTEXT_MIN) // CONTEXT_STEP * CONTEXT_STEP
+
+
+@dataclass(frozen=True)
+class RoleContextWindows:
+    windows: Mapping[models_registry.CompactRole, int]
+
+    @classmethod
+    def from_registry(cls, text: str) -> RoleContextWindows:
+        windows: dict[models_registry.CompactRole, int] = {}
+        for role, value in models_registry.checked_compact_windows(text).items():
+            if value != autocompact.AUTO:
+                window = context_usage.parse_window(value)
+                if window is None:
+                    raise ValueError(f"Cannot read the max context for {role}.")
+                windows[role] = window
+        return cls(windows)
+
+
+class RoleCountsOnly(StrEnum):
+    REPORT = "role counts without account controls"
+
+
+@dataclass(frozen=True)
+class ContextWindowSaved:
+    role: models_registry.CompactRole
+    window: int
+    notice: str = ""
+
+
+def save_context(role: str, tokens: str) -> ContextWindowSaved | Refused | SaveFailed:
+    if role not in models_registry.COMPACT_ROLES:
+        return Refused("Choose a role for max context.")
+    if re.fullmatch(r"[0-9]{6}", tokens) is None:
+        return Refused("Choose a max context in whole thousands.")
+    trigger = int(tokens)
+    if not CONTEXT_MIN <= trigger <= CONTEXT_MAX or trigger % 1_000:
+        return Refused(f"Choose a max context from {CONTEXT_MIN // 1_000}k to {CONTEXT_MAX // 1_000}k in whole thousands.")
+    try:
+        saved = models_registry.save_compact_window(role, trigger + CONTEXT_RESERVE)
+        window = RoleContextWindows.from_registry(saved.text).windows.get(role)
+        if window is None:
+            raise ValueError(f"The registry has no saved max context for {role}.")
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        return SaveFailed(f"Max context could not be saved. {error}")
+    if saved.publication is models_registry.RegistryPublication.UNCONFIRMED:
+        return ContextWindowSaved(role, window, f"Max context is saved locally. Publication failed. {saved.detail}")
+    return ContextWindowSaved(role, window)
+
+
 # The busy line of each role, in SVG pixels: the line area, then the hour labels under it.
 BUSY_LINE_WIDTH = 288
 BUSY_LINE_HEIGHT = 22
@@ -544,7 +592,7 @@ BUSY_LINE_LABEL_HOURS = 3
 # The statusline.conf key of the codex pair row tint, and the strength of that tint over the card.
 PAIR_TINT_KEY = "background.codex-pair"
 PAIR_TINT_PERCENT = 12
-ACCOUNT_DETAIL_COLUMNS = "1,0,2,3,4,5,6,10,11,12,13"
+ACCOUNT_DETAIL_COLUMNS = "1,0,2,3,4,5,6,10,11,12,13,14"
 DASH = '<span class="next-muted">—</span>'
 
 
@@ -562,9 +610,12 @@ def _sort_orders(values: list[SortValues], descending: tuple[str, ...]) -> dict[
 def _split_card(title: str, name: str, default: str, columns: Sequence[accounts.BoardColumn],
                 rows: list[str], orders: dict[str, list[int]] | dict[str, list[accounts.AccountRowPlacement]],
                 *, descending: tuple[str, ...] = (), unsorted: tuple[str, ...] = (),
-                sort_field: str = "", attributes: str = "", after: str = "") -> str:
-    head = "".join(f'<th class="{column["align"]}">{html.escape(column["heading"])}</th>' if column["key"] in unsorted
-                   else _sort_heading(column, default, descending, sort_field=sort_field) for column in columns)
+                sort_field: str = "", attributes: str = "", after: str = "",
+                heading_markup: Mapping[str, str] | None = None) -> str:
+    headings = heading_markup or {}
+    head = "".join(f'<th class="{column["align"]}">{headings.get(column["key"], html.escape(column["heading"]))}</th>'
+                   if column["key"] in unsorted else _sort_heading(column, default, descending, sort_field=sort_field)
+                   for column in columns)
     orders_json = html.escape(json.dumps(orders), quote=True)
     return (f'<section class="card" data-sort-table="{name}" data-sort-default="{default}" '
             f'data-sort-orders="{orders_json}"{attributes}><h2>{title}</h2><div class="scroll">'
@@ -677,13 +728,6 @@ def _account_login_title(login: str) -> str:
     except UnicodeEncodeError:
         return fallback
     return login or fallback
-
-
-def _credit_switch(label: str, on: bool) -> str:
-    label = html.escape(label, quote=True)
-    checked = "true" if on else "false"
-    return (f'<button type="button" class="credit-switch" role="switch" aria-checked="{checked}" '
-            f'aria-label="Credit use for {label}" data-credit-account="{label}"></button>')
 
 
 def _claude_credit_cell(credits: agent_accounts.ClaudeCreditUsage | agent_accounts.NoClaudeCreditReading) -> str:
@@ -885,10 +929,10 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
             dim = (isinstance(row.weekly_left_percent, (int, float)) and row.weekly_left_percent <= fable_dim_left)
             fable_text = (f'<span class="{fable_tone} fable-dim" title="{FABLE_DIM_TITLE.format(limit=fable_dim_left)}">'
                           if dim else f'<span class="{fable_tone}">') + f'{fable_left}</span>'
-        reset_count = row.limit_reset_count if row.tool == "codex" and isinstance(row.limit_reset_count, int) else None
-        reset_count_text = (
-            '<span class="next-muted" title="Claude does not give this count to our tools.">—</span>'
-            if row.tool == "claude" else DASH if reset_count is None else str(reset_count))
+        reset_count = row.limit_reset_count if isinstance(row.limit_reset_count, int) else None
+        reset_count_text = DASH if reset_count is None else str(reset_count)
+        fable_count = row.fable_reset_count if row.tool == "claude" and isinstance(row.fable_reset_count, int) else None
+        fable_count_text = DASH if fable_count is None else str(fable_count)
         current, reset = accounts.weekly_rate_reading(row)
         empty_title = ""
         if (row.tool == "codex" and row.use_credits and row.weekly_left_percent == 0
@@ -950,6 +994,7 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
             "Fable left": shown_fable, "used / hour": rate,
             "empty at": empty.at.timestamp() if isinstance(empty, run_out.RunOutAt) else None,
             "resets": reset.timestamp() if isinstance(reset, datetime) else None, "reset count": reset_count,
+            "Fable resets": fable_count,
             "credits": float("inf") if credit_sort == "unlimited" else
             credit_sort if isinstance(credit_sort, (int, float)) else None,
             "enabled": 1 if credit_use else None,
@@ -970,13 +1015,14 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
             + _cell(_swatch(cells["label"])) + _cell(left, "right") + _cell(fable_text, "right")
             + _cell(rate_text, "right", title=rate_title) + _cell(empty_text, "right")
         )
-        enabled = (_credit_switch(label, credit_use) if live_settings.is_credit_account_label(label, row.tool)
+        enabled = (setting_controls.switch(f"Credit use for {label}", on=credit_use,
+                    binding=setting_controls.SwitchData(setting_controls.SwitchHook.CREDIT_ACCOUNT, label))
+                   if live_settings.is_credit_account_label(label, row.tool)
                    else _spans(cells["enabled"]))
         reset_span_attributes = reset_attributes.get(label, ' class="weekly-reset-unknown"')
         reset_text = f'<span{reset_span_attributes}>{_spans(cells["resets"])}</span>'
-        account_end = (_cell(reset_text, "right")
-                       + _cell(reset_count_text, "right") + _cell(credits, "right", title=credit_title)
-                       + _cell(enabled))
+        account_end = (_cell(reset_text, "right") + _cell(reset_count_text, "right") + _cell(fable_count_text, "right")
+                       + _cell(credits, "right", title=credit_title) + _cell(enabled))
         for index, line in enumerate(_shown_lines(lines)):
             spans = line["cells"]["roles"]
             visible_role = [span for span in spans if span["text"] != " ✓"] if spans[0]["text"] != "spare" else []
@@ -988,7 +1034,7 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
                            + _cell("") + _cell("", "right") * 4)
                         + _cell(_spans(visible_role)) + _cell(_swatch(visible_role))
                         + _cell(_tip_target(f"pair-auto-{label}", "next-muted", "", "auto", pair_text) if paired else _next_cell(line, move, labels, reading.zone), "left next-cell")
-                        + (account_end if index == 0 else _cell("", "right") * 3 + _cell("")) + "</tr>")
+                        + (account_end if index == 0 else _cell("", "right") * 4 + _cell("")) + "</tr>")
             values.append({**account_values, "role": role.casefold() or None, "next": _next_sort_value(move)})
             labels_in_row_order.append(label)
     steps = "".join(f"<li>{html.escape(note.removeprefix('* '))}</li>" for note in reading.hand_steps)
@@ -1159,18 +1205,65 @@ def _busy_line(role: str, color: str, samples: Sequence[role_activity.RoleBusySa
             f'stroke-linecap="round">{lines}</g>{"".join(marks)}</svg>')
 
 
+def _context_cell(label: str, context: RoleContextWindows | RoleCountsOnly) -> str:
+    if isinstance(context, RoleCountsOnly):
+        return ""
+    role = CONTEXT_ROLES_BY_LABEL.get(label)
+    if role is None:
+        return _cell("", "right")
+    return _context_cell_markup(role, context.windows.get(role))
+
+
+def _context_cell_markup(role: models_registry.CompactRole, current: int | None) -> str:
+    label = f"{role}s"
+    window = CLAUDE_DEFAULT_CONTEXT_WINDOW if current is None else current
+    value = context_usage.trigger_tokens(window)
+    shown = (value + 500) // 1_000
+    text = f"{shown}k"
+    if current is None:
+        tip = f"Claude default: no saved value. Claude's {window:,} window compacts at about {value:,}"
+    else:
+        tip = f"Saves {window:,} so the session compacts at {value:,}"
+    saved_window = "" if current is None else str(current)
+    saved = _tip_target(f"context-value-{label}", "context-value",
+                        f' data-context-value="{saved_window}"', text, tip)
+    draft_value = shown * 1_000
+    draft_tip = f"Saves {draft_value + CONTEXT_RESERVE:,} so the session compacts at {draft_value:,}"
+    draft = _tip_target(f"context-draft-{label}", "context-value",
+                        f' data-context-draft="{value}" aria-live="polite"', text, draft_tip)
+    at_min = " disabled" if value <= CONTEXT_MIN else ""
+    at_max = " disabled" if value >= CONTEXT_MAX else ""
+    save_disabled = " disabled" if not CONTEXT_MIN <= draft_value <= CONTEXT_MAX else ""
+    return (f'<td class="right" data-context-cell="{role}">' + saved + f'<div data-context-editor="{role}">'
+                 + f'<button type="button" class="mv-action" data-context-step="-1"'
+                 + f' aria-label="Decrease max context for {label}"{at_min}>−</button>'
+                 + draft
+                 + f'<button type="button" class="mv-action" data-context-step="1"'
+                 + f' aria-label="Increase max context for {label}"{at_max}>+</button>'
+                 + f'<button type="button" class="mv-action" data-context-save{save_disabled}>Save</button></div></td>')
+
+
+def with_saved_context(page: bytes, role: models_registry.CompactRole, window: int) -> bytes:
+    """Update the cached cell for one confirmed save."""
+    before, cell, remainder = page.partition(f'<td class="right" data-context-cell="{role}">'.encode())
+    if not cell:
+        return page
+    return before + _context_cell_markup(role, window).encode() + remainder.partition(b"</td>")[2]
+
+
 def _roles_table(reading: accounts.StatusReading, groups: dict[str, list[tuple[str, accounts.BoardRow]]],
                  labels: dict[str, accounts.BoardSpan], selected: dict[str, tuple[str, ...]],
                  total: accounts.BoardRow, colors: dict[str, str],
-                 samples: Sequence[role_activity.RoleBusySample]) -> str:
+                 samples: Sequence[role_activity.RoleBusySample], context: RoleContextWindows | RoleCountsOnly) -> str:
+    context_column = isinstance(context, RoleContextWindows)
     rows: list[str] = []
     values: list[SortValues] = []
     placements: list[list[accounts.AccountRowPlacement]] = []
     facts = {row.label: row for row in reading.rows}
     role_names = sorted(set(groups) | set(accounts.CLAUDE_GROUPS) | {accounts.CODEX_ROLE})
     # With no worker capacity, leftover Codex processes are not workers: the row and the total count none.
-    no_workers = worker_quota_state.no_worker_mode()
-    counted = {role: [] if no_workers and role == accounts.CODEX_ROLE else groups.get(role, []) for role in role_names}
+    no_capacity: set[str] = {accounts.CODEX_ROLE, *DOCUMENT_ROLES} if worker_quota_state.no_worker_mode() else set()
+    counted = {role: [] if role in no_capacity else groups.get(role, []) for role in role_names}
     not_running = {role: _not_running(role, counted[role], facts) for role in role_names}
     all_counts = sum((counts for counts, _ in not_running.values()), Counter[str]())
     all_names = {state: [name for _, names in not_running.values() for name in names[state]]
@@ -1178,7 +1271,7 @@ def _roles_table(reading: accounts.StatusReading, groups: dict[str, list[tuple[s
     all_text = _not_running_text(all_counts, all_names)
     icon = page_frame.icon_svg("triangle-alert") if all_text else ""
     for role in role_names:
-        if no_workers and role == accounts.CODEX_ROLE:
+        if role in no_capacity:
             values.append({"role": role.casefold(), "account": None, "next": _next_sort_value("unselected"),
                            **{key: 0 for key in ROLE_COUNT_COLUMNS}})
             placements.append([accounts.AccountRowPlacement(index=len(rows), details=True)])
@@ -1186,7 +1279,7 @@ def _roles_table(reading: accounts.StatusReading, groups: dict[str, list[tuple[s
             color = accounts.account_color(role_span[0].get("color", ""))
             zero = "".join(_cell("0" + (_not_running_slot(f"role-not-running-{role}", "", icon) if key == "total" else ""),
                                  "right") for key in ROLE_COUNT_COLUMNS)
-            rows.append("<tr>" + _cell(_spans(role_span)) + _cell(_swatch(role_span))
+            rows.append("<tr>" + _cell(_spans(role_span)) + _cell(_swatch(role_span)) + _context_cell(role, context)
                         + _cell(_busy_line(role, color.css if isinstance(color, accounts.AccountColor) else "", samples,
                                            reading.checked_at, reading.zone), "left busy-cell")
                         + _cell('<span class="next-muted">no capacity</span>') + _cell(DASH, "left next-cell")
@@ -1225,7 +1318,7 @@ def _roles_table(reading: accounts.StatusReading, groups: dict[str, list[tuple[s
         line_color = color.css if isinstance(color, accounts.AccountColor) else ""
         group_rows = [accounts.AccountRowPlacement(index=len(rows), details=True)]
         placements.append(group_rows)
-        rows.append("<tr>" + _cell(_spans(role_span)) + _cell(_swatch(role_span))
+        rows.append("<tr>" + _cell(_spans(role_span)) + _cell(_swatch(role_span)) + _context_cell(role, context)
                     + _cell(_busy_line(role, line_color, samples, reading.checked_at, reading.zone), "left busy-cell")
                     + _cell(name) + _cell(next_text, "left next-cell") + count_cells + "</tr>")
         for label, line in sorted(other_accounts, key=_role_assignment_order):
@@ -1236,24 +1329,112 @@ def _roles_table(reading: accounts.StatusReading, groups: dict[str, list[tuple[s
             count_cells = _role_counts(row_id, detail, _not_running_text(*_not_running(role, detail, facts)), icon,
                                        show_breakdown=line["cells"]["total"][0]["text"] == "unknown")
             group_rows.append(accounts.AccountRowPlacement(index=len(rows), details=False))
-            rows.append("<tr>" + _cell("") * 3 + _cell(_spans([account_span]))
+            rows.append("<tr>" + _cell("") * 2 + (_cell("", "right") if context_column else "")
+                        + _cell("") + _cell(_spans([account_span]))
                         + _cell(_next_text("none", labels, reading.zone), "left next-cell") + count_cells + "</tr>")
     cells = total["cells"]
-    left_out = groups.get(accounts.CODEX_ROLE, []) if no_workers else []
-    rows.append('<tr data-summary>' + _cell(_spans(cells["label"])) + _cell("") * 4
+    left_out = [assignment for role in no_capacity for assignment in groups.get(role, [])]
+    rows.append('<tr data-summary>' + _cell(_spans(cells["label"])) + _cell("") * (5 if context_column else 4)
                 + "".join(_cell(_spans(_less(cells[key], _role_count_total(left_out, key)))
                                 + (_not_running_slot("role-not-running-total", all_text, icon)
                                    if key == "total" else ""), "right")
                           for key in ROLE_COUNT_COLUMNS) + "</tr>")
     orders = {key: [row for index in order for row in placements[index]]
               for key, order in _sort_orders(values, ROLE_COUNT_COLUMNS).items()}
-    return _split_card("Roles", "roles", "role", ROLE_COLUMNS, rows, orders,
-                       descending=ROLE_COUNT_COLUMNS, unsorted=(BUSY_LINE_HEADING,), attributes=' data-detail-columns="0,1,2"')
+    if not context_column:
+        return _split_card("Roles", "roles", "role", ROLE_COLUMNS, rows, orders, descending=ROLE_COUNT_COLUMNS,
+                           unsorted=(BUSY_LINE_HEADING,), attributes=' data-detail-columns="0,1,2"')
+    heading = ('<button type="button" data-context-edit aria-label="Edit max context"'
+               + ' title="Edit max context" aria-pressed="false">' + page_frame.EDIT_PENCIL + '</button> max context')
+    columns = (*ROLE_COLUMNS[:2], MAX_CONTEXT_COLUMN, *ROLE_COLUMNS[2:])
+    return _split_card("Roles", "roles", "role", columns, rows, orders, descending=ROLE_COUNT_COLUMNS,
+                       unsorted=(BUSY_LINE_HEADING, MAX_CONTEXT_COLUMN["key"]), attributes=' data-detail-columns="0,1,2,3"',
+                       heading_markup={MAX_CONTEXT_COLUMN["key"]: heading})
 
 
 def board(reading: accounts.StatusReading, alerts: Mapping[str, QuotaAlert] | None = None, *,
           role_arrivals: Sequence[run_out.RoleArrival] = ()) -> str:
-    """Render the account facts, roles, and hand steps from the same reading."""
+    """Render the account and role report without the context editor."""
+    return _board(reading, alerts, role_arrivals, RoleCountsOnly.REPORT)
+
+
+@dataclass(frozen=True)
+class DocumentJobSessions:
+    """Local observations and staff IDs for the private move page."""
+
+    membership: staff.StaffSnapshot
+    observed: accounts.LocalRoleSessions
+
+
+class DocumentJobDisplay(StrEnum):
+    LIVE_ROLES = "live roles"
+
+
+def _document_role_row(row: accounts.StatusRow, sessions: DocumentJobSessions) -> accounts.StatusRow:
+    names = row.named_sessions_by_role.copy()
+    models = row.models_by_role.copy()
+    model_names = row.model_names_by_role.copy()
+    roles = list(row.roles)
+    counts = [row.role_counts[index] if index < len(row.role_counts) else accounts.NoRoleCount()
+              for index in range(len(roles))]
+    folder = Path(row.folder).expanduser()
+    observed = sessions.observed
+    ordinary = observed.counts.get((folder, "workers"), {}).copy()
+    separated: dict[str, dict[str, session_state.SessionState]] = {}
+    for identity, member in sessions.membership.rows_by_current_session.items():
+        if member.kind == "worker" and isinstance(member.role, staff.KnownWorkerRole):
+            role = member.role.value.removeprefix("astra-")
+            if role in DOCUMENT_ROLES and identity in ordinary:
+                separated.setdefault(role, {})[identity] = ordinary.pop(identity)
+    if separated and "workers" in roles:
+        separated["workers"] = ordinary
+    for role in DOCUMENT_ROLES:
+        legacy = f"astra-{role}"
+        if legacy in roles and role not in roles:
+            roles[roles.index(legacy)] = role
+            names[role] = names.pop(legacy, ())
+            models[role] = models.pop(legacy, Counter())
+            model_names[role] = model_names.pop(legacy, {})
+        if role in separated:
+            separated[role] = (observed.counts.get((folder, legacy), {})
+                               | observed.counts.get((folder, role), {}) | separated[role])
+    for role in (*DOCUMENT_ROLES, "workers"):
+        if role not in separated:
+            continue
+        members = separated[role]
+        states = Counter(members.values())
+        busy, paused, exited = (states[state] for state in ("busy", "paused", "exited"))
+        count = accounts.RoleSessionCounts(busy, len(members) - busy - paused - exited, paused, exited)
+        if role in roles:
+            counts[roles.index(role)] = count
+        else:
+            roles.append(role)
+            counts.append(count)
+        named: list[accounts.NamedSession] = []
+        models[role] = Counter()
+        model_names[role] = {}
+        for identity, state in members.items():
+            key = (folder, identity)
+            model: accounts.SessionModel = observed.models.get(key) or accounts.SessionModelUnknown()
+            if isinstance(model, accounts.ObservedSessionModel):
+                models[role][model] += 1
+            name = observed.model_session_names.get(key)
+            if not name and role in DOCUMENT_ROLES:
+                member = sessions.membership.by_current_session(identity)
+                if member is not None:
+                    name = member.name
+            if name:
+                named.append(accounts.NamedSession(name, state))
+                model_names[role].setdefault(model, accounts.ModelSessionNames()).names.append(name)
+        names[role] = tuple(named)
+    if not separated and tuple(roles) == row.roles:
+        return row
+    return replace(row, roles=tuple(roles), role_counts=tuple(counts), named_sessions_by_role=names,
+                   models_by_role=models, model_names_by_role=model_names)
+
+
+def _board(reading: accounts.StatusReading, alerts: Mapping[str, QuotaAlert] | None,
+           role_arrivals: Sequence[run_out.RoleArrival], context: RoleContextWindows | RoleCountsOnly) -> str:
     lines = accounts.status_board(reading, include_empty_total=True)["rows"]
     rows_by_account: dict[str, list[accounts.BoardRow]] = {}
     labels: dict[str, accounts.BoardSpan] = {}
@@ -1272,7 +1453,7 @@ def board(reading: accounts.StatusReading, alerts: Mapping[str, QuotaAlert] | No
     colors = accounts.role_colors()
     samples = role_activity.read(reading.checked_at)
     return (_accounts_table(reading, rows_by_account, labels, alerts or {}, colors, role_arrivals)
-            + _roles_table(reading, groups, labels, selected, lines[-1], colors, samples))
+            + _roles_table(reading, groups, labels, selected, lines[-1], colors, samples, context))
 
 
 def _model_cell(row: accounts.ModelsBoardRow, column: accounts.BoardColumn) -> str:
@@ -1288,20 +1469,63 @@ def _model_cell(row: accounts.ModelsBoardRow, column: accounts.BoardColumn) -> s
 def models_board(reading: accounts.StatusReading) -> str:
     colors = accounts.role_colors()
     table = accounts.models_board(reading, colors)
-    role_labels = {role: _spans([accounts.board_role_span(role, colors)]) for role in accounts.MODEL_ROLES}
-    head = "".join(_sort_heading(column, "model", accounts.MODEL_COUNT_COLUMNS,
+    jobs = tuple(role for role in DOCUMENT_ROLES if any(role in row.roles for row in reading.rows))
+    for role in jobs:
+        _add_model_job_column(table, reading, role)
+    columns = (*accounts.MODEL_COLUMNS[:-1],
+               *(accounts.BoardColumn(key=job, heading=job, align="right") for job in jobs),
+               accounts.MODEL_COLUMNS[-1])
+    role_labels = {role: _spans([accounts.board_role_span(role, colors)]) for role in (*accounts.MODEL_ROLES, *jobs)}
+    head = "".join(_sort_heading(column, "model", (*accounts.MODEL_COUNT_COLUMNS, *jobs),
                                 label_markup=role_labels.get(column["key"], ""))
                    + ('<th class="left"></th>' if column["key"] == "model" else "")
-                   for column in accounts.MODEL_COLUMNS)
+                   for column in columns)
     rows = "".join(("<tr data-summary>" if index == len(table.rows) - 1 else "<tr>") + "".join(
         _model_cell(row, column)
         + (f'<td class="left">{_swatch(row["cells"]["model"])}</td>' if column["key"] == "model" else "")
-        for column in accounts.MODEL_COLUMNS) + "</tr>" for index, row in enumerate(table.rows))
+        for column in columns) + "</tr>" for index, row in enumerate(table.rows))
     orders = html.escape(json.dumps(table.orders), quote=True)
     return (f'<section class="card models-card" data-sort-table="models" data-sort-orders="{orders}" '
             + 'data-detail-columns="0,1">'
             + f'<h2>Models</h2><div class="scroll"><table aria-label="Models"><thead><tr>{head}</tr></thead>'
             + f'<tbody>{rows}</tbody></table></div></section>')
+
+
+def _add_model_job_column(table: accounts.ModelsBoard, reading: accounts.StatusReading, role: str) -> None:
+    counts: Counter[tuple[str, str]] = Counter()
+    names: dict[tuple[str, str], list[str]] = {}
+    for row in reading.rows:
+        for model, count in row.models_by_role.get(role, Counter[accounts.ObservedSessionModel]()).items():
+            effort = model.effort + ("-launch" if model.launch_only else "")
+            counts[model.model, effort] += count
+        if role not in row.roles:
+            continue
+        index = row.roles.index(role)
+        activity = row.role_counts[index] if index < len(row.role_counts) else accounts.NoRoleCount()
+        if isinstance(activity, accounts.RoleSessionCounts):
+            counts["unknown", "-"] += activity.total - row.models_by_role.get(role, Counter()).total()
+        for model, sessions in row.model_names_by_role.get(role, {}).items():
+            key = ((model.model, model.effort + ("-launch" if model.launch_only else ""))
+                   if isinstance(model, accounts.ObservedSessionModel) else ("unknown", "-"))
+            names.setdefault(key, []).extend(sessions.names)
+    counts["total", ""] = counts.total()
+    names["total", ""] = [name for sessions in names.values() for name in sessions]
+    keys = [(row["model_name"], row["effort"]) for row in table.rows]
+    for row, key in zip(table.rows, keys):
+        row["cells"][role] = [accounts.BoardSpan(text=str(counts[key]), kind="fact",
+                                                tone="default" if counts[key] else "inactive")]
+        if sessions := names.get(key):
+            row["session_names"][role] = tuple(sorted(sessions, key=str.casefold))
+            row["session_names"]["total"] = tuple(sorted((*row["session_names"].get("total", ()), *sessions),
+                                                         key=str.casefold))
+    for suffix, descending in (("", True), ("-reverse", False)):
+        order: list[accounts.AccountRowPlacement] = []
+        previous = ""
+        for index in sorted(range(len(keys) - 1), key=lambda index: counts[keys[index]], reverse=descending):
+            name = keys[index][0]
+            order.append(accounts.AccountRowPlacement(index=index, details=name != previous))
+            previous = name
+        table.orders[role + suffix] = order
 
 
 def _step_markup(step: token_expiry.RenewalStep) -> str:
@@ -1590,6 +1814,18 @@ def _stopped_move_card(move: moves.MoveProgress, stop: moves.StoppedGroupMove, z
     return "".join(lines) + _move_members(move)
 
 
+def _move_bar(total: int, label: str, *, moved: int, starting: int, stopping: int, failed: int) -> str:
+    track = total - moved - starting - stopping - failed
+    segments = (("done", moved), ("start", starting), ("now", stopping), ("failed", failed), ("track", track))
+    bar = "".join(f'<span class="mv-{state}" style="width:{count / total:.3%}"></span>'
+                  for state, count in segments if count)
+    return f'<div class="mv-bar" role="img" aria-label="{label}">{bar}</div>'
+
+
+def _move_wait_text(waiting: moves.MemberWaiting) -> str:
+    return f"Waits for {html.escape(waiting.holder)} to end."
+
+
 def _move_current(move: moves.MoveProgress, now: datetime, zone: tzinfo, wait_seconds: float | Literal["configured"],
                   retryable: Collection[tuple[str, str]]) -> str:
     moved = [row.state for row in move.members if isinstance(row.state, moves.MemberMoved)]
@@ -1611,7 +1847,8 @@ def _move_current(move: moves.MoveProgress, now: datetime, zone: tzinfo, wait_se
     else:
         timing = "time left unknown"
     cause = _move_cause(move)
-    head = (f'<p class="mv-head"><span class="bold">{html.escape(move.group)} → {target}</span>'
+    batch = html.escape(move.batch_id, quote=True)
+    head = (f'<p class="mv-head" data-move-batch="{batch}"><span class="bold">{html.escape(move.group)} → {target}</span>'
             + f'<span class="next-muted"> · {cause} · started {_move_time(move.started, zone)}</span></p>')
     if move.stopped is not None:
         return head + _stopped_move_card(move, move.stopped, zone)
@@ -1625,14 +1862,9 @@ def _move_current(move: moves.MoveProgress, now: datetime, zone: tzinfo, wait_se
     lines = [head]
     start_verb = "starts" if len(starting) == 1 else "start"
     if any(row.kind is not moves.MoveMemberKind.REQUEST for row in move.members):
-        track = total - len(moved) - len(moving) - len(failed)
-        segments = (("done", len(moved)), ("start", len(starting)), ("now", len(stopping)), ("failed", len(failed)),
-                    ("track", track))
-        bar = "".join(f'<span class="mv-{state}" style="width:{count / total:.3%}"></span>'
-                      for state, count in segments if count)
         starting_summary = f"{len(starting)} {start_verb}" if starting else ""
         label = f"{len(moved)} of {total} moved" + (f", {starting_summary}" if starting_summary else "")
-        lines.extend((f'<div class="mv-bar" role="img" aria-label="{label}">{bar}</div>',
+        lines.extend((_move_bar(total, label, moved=len(moved), starting=len(starting), stopping=len(stopping), failed=len(failed)),
                       f'<p class="mv-line">{_move_result(len(moved), total, len(failed), len(already), starting_summary)}'
                       + f'<span class="next-muted"> · {timing}</span>{action}</p>'))
     else:
@@ -1640,7 +1872,7 @@ def _move_current(move: moves.MoveProgress, now: datetime, zone: tzinfo, wait_se
     for row in move.members:
         if isinstance(row.state, moves.MemberWaiting):
             lines.append(f'<p class="mv-line"><span class="next-muted">Now:</span> '
-                         + f'Waits for {html.escape(row.state.holder)} to end.</p>')
+                         + f'{_move_wait_text(row.state)}</p>')
     if stopping:
         verb = "stops" if len(stopping) == 1 else "stop"
         names = html.escape(_joined([row.member.name for row, _ in stopping]))
@@ -1659,40 +1891,66 @@ def _move_current(move: moves.MoveProgress, now: datetime, zone: tzinfo, wait_se
     return "".join(lines) + _move_holder_notes(move, wait_seconds) + _move_members(move)
 
 
-def _move_history(history: Sequence[moves.MoveProgress], zone: tzinfo, wait_seconds: float | Literal["configured"],
+def _move_history(history: Sequence[moves.MoveProgress], now: datetime, zone: tzinfo,
+                  wait_seconds: float | Literal["configured"],
                   retryable: Collection[tuple[str, str]]) -> str:
-    rows: list[str] = []
+    running_rows: list[str] = []
+    earlier_rows: list[str] = []
     for move in history:
+        batch = html.escape(move.batch_id, quote=True)
         moved = [row.state for row in move.members if isinstance(row.state, moves.MemberMoved)]
         already = [row.state for row in move.members if isinstance(row.state, moves.MemberAlreadyOnTarget)]
         failed = [(row.member, row.state) for row in move.members if isinstance(row.state, moves.MemberMoveFailed)]
         result = _move_result(len(moved), len(move.members), len(failed), len(already))
         ended = [state.ended for state in (*moved, *already)] + [state.ended for _, state in failed]
-        failures = "".join(_move_failure(move, member, failure, retryable) for member, failure in failed)
-        holder_notes = _move_holder_notes(move, wait_seconds)
-        if move.stopped is not None:
-            result = _stopped_move_card(move, move.stopped, zone)
-        elif all(row.kind is moves.MoveMemberKind.REQUEST for row in move.members):
-            result = failures
-        elif failures or holder_notes:
-            result = (f'<details data-move-details="{html.escape(move.batch_id, quote=True)}"><summary>{result}</summary>'
-                      + failures + holder_notes + "</details>")
+        active = move.active
+        if active:
+            waiting = next((row.state for row in move.members if isinstance(row.state, moves.MemberWaiting)), None)
+            if waiting is not None:
+                label = _move_wait_text(waiting)
+                bar = ""
+            else:
+                running = [row.state for row in move.members if isinstance(row.state, moves.MemberMoving)]
+                starting = sum(state.stopped for state in running)
+                label = f"{len(moved)} of {len(move.members)} moved"
+                starting_summary = f", {starting} {'starts' if starting == 1 else 'start'}" if starting else ""
+                bar = _move_bar(len(move.members), label + starting_summary, moved=len(moved), starting=starting,
+                                stopping=len(running) - starting, failed=len(failed))
+            result = (f'<div class="mv-dialog-result"><div class="mv-row-progress">{bar}<strong>{label}</strong></div>'
+                      + f'<button type="button" class="mv-action" data-show-move-progress="{batch}">Show</button></div>')
+        else:
+            failures = "".join(_move_failure(move, member, failure, retryable) for member, failure in failed)
+            holder_notes = _move_holder_notes(move, wait_seconds)
+            if move.stopped is not None:
+                result = _stopped_move_card(move, move.stopped, zone)
+            elif all(row.kind is moves.MoveMemberKind.REQUEST for row in move.members):
+                result = failures
+            elif failures or holder_notes:
+                result = (f'<details data-move-details="{batch}"><summary>{result}</summary>'
+                          + failures + holder_notes + "</details>")
         target = move.target if isinstance(move.target, str) else "destination unavailable"
         started = _move_time(move.started, zone)
-        clear = (f'<button type="button" class="mv-clear" data-clear-move="{html.escape(move.batch_id, quote=True)}"'
-                 f' aria-label="Clear the move of {html.escape(started, quote=True)}">Clear</button>')
-        rows.append(f'<tr data-move-row="{html.escape(move.batch_id, quote=True)}">' + _cell(started)
-                    + _cell(html.escape(f"{move.group} → {target}"))
-                    + _cell(_move_cause(move)) + _cell(result)
-                    + _cell(_move_duration(max(ended, default=move.started) - move.started), "right")
-                    + _cell(clear, "right") + "</tr>")
-    if not rows:
+        row_marker = clear = ""
+        if not active:
+            row_marker = f' data-move-row="{batch}"'
+            clear = (f'<button type="button" class="mv-clear" data-clear-move="{batch}"'
+                     f' aria-label="Clear the move of {html.escape(started, quote=True)}">Clear</button>')
+        elapsed = (now if active else max(ended, default=move.started)) - move.started
+        row = (f'<tr{row_marker}>' + _cell(started) + _cell(html.escape(f"{move.group} → {target}"))
+               + _cell(_move_cause(move)) + _cell(result)
+               + _cell(_move_duration(elapsed), "right") + _cell(clear, "right") + "</tr>")
+        (running_rows if active else earlier_rows).append(row)
+    if not running_rows and not earlier_rows:
         return '<p class="next-muted">No earlier moves.</p>'
-    return ('<div class="mv-clear-all"><button type="button" class="mv-clear" data-clear-move="all">Clear all</button></div>'
-            + '<div class="scroll"><table aria-label="Earlier moves"><thead><tr><th class="left">started</th>'
+    clear_all = ('<div class="mv-clear-all"><button type="button" class="mv-clear" data-clear-move="all">Clear all</button></div>'
+                 if earlier_rows else "")
+    title = "Moves" if running_rows else "Earlier moves"
+    running_body = f'<tbody aria-label="Running moves">{"".join(running_rows)}</tbody>' if running_rows else ""
+    earlier_body = f'<tbody aria-label="Earlier moves">{"".join(earlier_rows)}</tbody>' if earlier_rows else ""
+    return (clear_all + f'<div class="scroll"><table aria-label="{title}"><thead><tr><th class="left">started</th>'
             + '<th class="left">move</th><th class="left">cause</th><th class="left">result</th>'
             + '<th class="right">time</th><th class="right"></th></tr></thead>'
-            + "<tbody>" + "".join(rows) + "</tbody></table></div>")
+            + running_body + earlier_body + "</table></div>")
 
 
 def _move_ended_at(move: moves.MoveProgress) -> datetime:
@@ -1708,19 +1966,22 @@ def moves_board(history: Sequence[moves.MoveProgress], now: datetime, zone: tzin
                 wait_seconds: float | Literal["configured"] = "configured",
                 retryable: Collection[tuple[str, str]] = (), *,
                 shown_after_end: timedelta | Literal["configured"] = "configured") -> str:
-    """Show each running move, by hand or automatic, and each move that ended within the shown time.
-
-    With no such move, the card is not on the page.
-    """
+    """Show running and recent moves. Keep earlier results available to the open page."""
     if shown_after_end == "configured":
         shown_after_end = timedelta(minutes=conf.read("review_links").whole(MOVES_SHOWN_AFTER_END_KEY))
-    current = [f'<div class="mv-current"{" data-move-active" if move.active else ""}>'
-               + f'{_move_current(move, now, zone, wait_seconds, retryable)}</div>'
-               for move in history
-               if move.active or (shown_after_end > timedelta() and now - _move_ended_at(move) < shown_after_end)]
+    current: list[str] = []
+    for move in history:
+        if not move.active and (shown_after_end <= timedelta() or now - _move_ended_at(move) >= shown_after_end):
+            continue
+        active = " data-move-active" if move.active else ""
+        current.append(f'<div class="mv-current"{active}>'
+                       + _move_current(move, now, zone, wait_seconds, retryable) + "</div>")
     if not current:
         return ""
-    return '<section class="card mv-card" aria-label="Moves"><h2>Moves</h2>' + "".join(current) + "</section>"
+    return ('<section class="card mv-card" aria-label="Moves">'
+            + '<header class="lg-heading"><h2>Moves</h2><button type="button" class="console-close"'
+            + ' data-close-move-progress aria-label="Close" title="Close">×</button></header>'
+            + "".join(current) + "</section>")
 
 
 MOVES_SHOWN_AFTER_END_KEY = "accounts_moves_shown_after_end_minutes"
@@ -1783,19 +2044,19 @@ def active_faults(reading: accounts.StatusReading) -> str:
 def moves_dialog(history: Sequence[moves.MoveProgress], zone: tzinfo,
                  wait_seconds: float | Literal["configured"] = "configured",
                  retryable: Collection[tuple[str, str]] = ()) -> str:
-    """Show active and stopped moves above the earlier moves."""
-    latest = history[0] if history and history[0].stopped is not None else None
+    """Show running moves first in the table. Show the latest stopped move above the table."""
+    latest = history[0] if history and history[0].stopped is not None and not history[0].active else None
+    running = [move for move in history if move.active]
     earlier = [move for move in history if not move.active and move is not latest]
     now = datetime.now(timezone.utc)
-    current = "".join('<div class="mv-current">' + _move_current(move, now, zone, wait_seconds, retryable) + "</div>"
-                      for move in history if move.active)
+    current = ""
     if latest is not None:
         batch = html.escape(latest.batch_id, quote=True)
         current += (f'<div class="mv-current" data-move-row="{batch}">'
                     + _move_current(latest, now, zone, wait_seconds, retryable)
                     + f'<p class="mv-clear-all"><button type="button" class="mv-clear" data-clear-move="{batch}">'
                     + 'Clear</button></p></div>')
-    earlier_html = _move_history(earlier, zone, wait_seconds, retryable) if earlier or not current else ""
+    earlier_html = _move_history([*running, *earlier], now, zone, wait_seconds, retryable) if running or earlier or not current else ""
     body = (page_frame.action_failure("moves-clear-failure")
             + f'<div class="mv-card" data-moves-history>{current}<div data-earlier-moves>{earlier_html}</div></div>')
     return page_frame.console_dialog(MOVES_DIALOG, "accounts-moves-title", "Moves", body)
@@ -1865,9 +2126,50 @@ def read_logins_now() -> Saved | Refused | SaveFailed:
     return SaveFailed("The login dates could not be read.")
 
 
-def page() -> bytes:
+class NextJobProfileRevision(StrEnum):
+    UNVERSIONED = "unversioned"
+
+
+def _role_profiles(registry: str, revision: int | NextJobProfileRevision) -> str:
+    snapshot = models_registry.ConfigurationSources(
+        models_registry.registry_path(), registry, registry_rows.configuration_rows(registry))
+    settings = {(row.section, row.key): row.value for row in snapshot.rows}
+    jobs: list[str] = []
+    for role in DOCUMENT_ROLES:
+        setting = models_registry.role_setting(snapshot, role, "", "model")
+        if isinstance(setting, models_registry.RoleSettingValue):
+            profile, source = setting.value, f"roles.{setting.key}"
+        else:
+            family = settings.get(("assignments", "design_roles"), "codex")
+            section = f"design_roles.{family}"
+            pair = settings.get((section, role), "")
+            profile = f"{family}:{pair}" if pair else "Unavailable"
+            source = f"{section}.{role}"
+        version = f' data-job-revision="{revision}"' if isinstance(revision, int) else ""
+        jobs.append(f'<li data-job-profile="{role}"{version}><strong>{role}</strong> '
+                    + f'<span data-job-setting title="{html.escape(source, quote=True)}">{html.escape(profile)}</span>'
+                    + f'<button type="button" data-move-profile-entry="change" data-move-profile-key="{role}" '
+                    + 'aria-haspopup="dialog" aria-expanded="false" hidden>Change</button></li>')
+    return ('<section class="card role-profiles" hidden><h2>Role profiles</h2>'
+            + '<p>Next job</p><ul>' + "".join(jobs) + '</ul><div data-member-profiles hidden></div></section>'
+            + '<section class="card" data-move-results hidden><h2>Move results</h2>'
+            + '<p data-move-counts role="status"></p><ul data-move-result-rows></ul></section>')
+
+
+def page(*, document_jobs: DocumentJobSessions | DocumentJobDisplay = DocumentJobDisplay.LIVE_ROLES,
+         profile_revision: int | NextJobProfileRevision = NextJobProfileRevision.UNVERSIONED,
+         serve_move_form: bool = False) -> bytes:
     """Read the stored accounts status, then render the page."""
-    reading = accounts.read_status(source=accounts.StoredUsageOnly(), include_models=True, include_upcoming_move_lines=False)
+    try:
+        snapshot = models_registry.RegistryReadSnapshot.read()
+        context = RoleContextWindows.from_registry(snapshot.text)
+    except (OSError, ValueError) as error:
+        raise ValueError(f"Cannot read max context from the model registry. {error}") from error
+    with snapshot.share():
+        reading = accounts.read_status(source=accounts.StoredUsageOnly(), include_models=True, include_upcoming_move_lines=False)
+    private_move = isinstance(document_jobs, DocumentJobSessions) or isinstance(profile_revision, int)
+    if isinstance(document_jobs, DocumentJobSessions):
+        reading = replace(reading, rows=tuple(_document_role_row(row, document_jobs) for row in reading.rows))
     try:
         cleared = cleared_quotas(quota_state(review_link.review_root()))
         alerts = active_quotas(accounts.weekly_quotas(reading.rows), quota_alert_settings(), cleared)
@@ -1876,11 +2178,14 @@ def page() -> bytes:
         alerts = {}
     history = moves.read_move_progress()
     retryable = _retryable_members(history, reading)
+    profiles = _role_profiles(snapshot.text, profile_revision) if private_move else ""
+    move_dialog = MOVE_DIALOG.format(override_fields=MOVE_OVERRIDE_FIELDS if private_move else "",
+                                     preview=MOVE_PREVIEW if private_move else "")
     body = (moves_board(history, reading.checked_at, reading.zone, retryable=retryable)
             + logins_board(reading)
             + github_unlock_board(reading, notice_days=accounts.github_unlock_notice_days())
-            + board(reading, alerts, role_arrivals=accounts.read_role_arrivals(history, reading.checked_at))
-            + models_board(reading) + tokens_board(reading))
+            + _board(reading, alerts, accounts.read_role_arrivals(history, reading.checked_at), context)
+            + profiles + models_board(reading) + tokens_board(reading))
     settings = conf.read("review_links")
     refresh_seconds = settings.number("page_refresh_seconds")
     move_refresh_seconds = settings.number(MOVE_REFRESH_KEY)
@@ -1888,6 +2193,7 @@ def page() -> bytes:
     stop_timeout = request_timeout + conf.read("accounts").whole("group_stop_drain_seconds")
     retry_failure = html.escape(move_failure_text(moves.MoveFailureKind.OTHER), quote=True)
     retry_refusals = html.escape(json.dumps([reason.value for reason in moves.MoveRetryRefusal]), quote=True)
+    endpoint = ' data-accounts-move-endpoint' if serve_move_form else ''
     return ('<!doctype html><html lang="en"><head><meta charset="utf-8">'
             + '<meta name="viewport" content="width=device-width,initial-scale=1"><title>Accounts</title>'
             + f'{STYLE}</head><body><main data-refresh-seconds="{refresh_seconds}"'
@@ -1895,7 +2201,7 @@ def page() -> bytes:
             + f' data-request-timeout-seconds="{request_timeout}" data-stop-timeout-seconds="{stop_timeout}"'
             + f' data-retry-failure="{retry_failure}" data-retry-refusals="{retry_refusals}">'
             + page_frame.title("Accounts", "accounts", SCRIPT_VERSION)
-            + f'<div data-accounts>{body}</div></main>' + POPUP + MOVE_DIALOG + QUOTA_PANEL
+            + f'<div data-accounts{endpoint}>{body}</div></main>' + POPUP + move_dialog + QUOTA_PANEL
             + moves_dialog(history, reading.zone, retryable=retryable) + active_faults(reading)
             + '<div class="model-tooltip" hidden aria-hidden="true"></div>'
             + f"<script>{SCRIPT}</script></body></html>").encode()
@@ -1927,7 +2233,7 @@ def main() -> int:
     return 0
 
 
-STYLE = "<style>\n" + console_theme.CSS + page_frame.STYLE + """
+STYLE = "<style>\n" + console_theme.CSS + page_frame.STYLE + setting_controls.SWITCH_STYLE + """
 h2{margin:16px 0 4px}
 [data-accounts] .card>h2:first-child{margin-top:0}
 .mv-head,.mv-line{margin:0 0 6px;font-size:.93rem}
@@ -1946,9 +2252,21 @@ overflow:hidden;background:var(--mv-track)}
 :is(.mv-done+.mv-failed,.mv-failed+.mv-track,.mv-start+.mv-now)::before{
 content:"";position:absolute;inset-block:0;inset-inline-end:100%;width:2px;background:light-dark(#fff,#000)}
 .mv-start+.mv-now::before{background:light-dark(#000,#fff)}
-.mv-current+.mv-current,.mv-units{margin-top:10px;padding-top:10px;border-top:1px solid var(--line)}
+.mv-current:not([hidden])~.mv-current,.mv-units{margin-top:10px;padding-top:10px;border-top:1px solid var(--line)}
 .mv-fault button,.mv-action,[data-read-logins]{margin-left:8px;border:0;border-radius:7px;padding:3px 12px;background:var(--filter-selected-bg);
 color:var(--filter-selected-ink);font:inherit;font-weight:600;cursor:pointer}
+.mv-card>.lg-heading{margin-bottom:8px}
+:is([data-close-move-progress],#accounts-moves-dialog [data-close]){
+box-sizing:border-box;width:32px;height:32px;margin:-1px;
+border:2px solid light-dark(#101010,#eee);border-radius:8px}
+:is([data-close-move-progress],#accounts-moves-dialog [data-close]):focus-visible{
+outline:2px solid var(--accent);outline-offset:2px}
+[data-page-action="accounts-moves"]{position:relative}
+[data-moves-running]::after{content:"";position:absolute;inset-block-start:5px;inset-inline-end:5px;
+width:6px;height:6px;border-radius:50%;background:var(--accent)}
+.mv-dialog-result{display:flex;align-items:center;white-space:nowrap}
+.mv-row-progress{min-width:108px}
+.mv-row-progress .mv-bar{height:5px;margin:0 0 3px}
 .mv-card :is(.mv-action,.mv-fault button){border:1px solid var(--accent)}
 .fable-dim{opacity:.4}
 .mv-fault button:disabled,.mv-action:disabled,[data-read-logins]:disabled{opacity:.5;cursor:default}
@@ -1995,6 +2313,15 @@ font-size:.93rem;font-weight:700;cursor:pointer}
 scrollbar-color:var(--ink-2) var(--line);scrollbar-width:thin}
 .token-steps p{margin:0}
 .roles-table td{vertical-align:top}
+[data-context-edit]{display:inline-flex;align-items:center;justify-content:center;vertical-align:middle;
+min-width:24px;min-height:24px;margin-right:4px;padding:2px;border:0;border-radius:4px;
+background:none;color:var(--ink-3);cursor:pointer}
+[data-context-edit]:is(:hover,:focus-visible,[aria-pressed=true]){color:var(--ink)}
+[data-context-editor]{display:grid;grid-template-columns:auto 1fr auto auto;align-items:center;gap:5px}
+[data-context-draft]{justify-self:end}
+[data-context-editor] .mv-action{margin:0;min-height:28px;padding-inline:9px}
+[data-context-editor] [data-context-step]{min-width:26px;padding-inline:0}
+.roles-table:not([data-context-editing]) [data-context-editor],.roles-table[data-context-editing] [data-context-value]{display:none}
 .busy-cell{padding-top:6px;padding-bottom:2px}
 .busy-line{display:block;overflow:visible}
 .busy-line text{font-size:""" + f"{BUSY_LINE_LABEL_PX}px" + """;fill:var(--ink-3);text-anchor:middle}
@@ -2028,12 +2355,15 @@ th.right .sort-arrow{left:auto;right:calc(100% + var(--sort-arrow-gap))}
 th[aria-sort=ascending] .sort-arrow,th[aria-sort=descending] .sort-arrow{visibility:visible}
 @media(min-width:1124px){
  .card[data-sort-table=accounts]{width:max-content;max-width:calc(100% + (100vw - 1124px) / 2)}
- .accounts-table{--column-gap:clamp(.625rem,2vw - .875rem,.85rem)}
+ .accounts-table{--column-gap:clamp(.4375rem,3.6vw - 2.25rem,.85rem)}
  /* Let the role and credits cells wrap at desktop widths. */
  .accounts-table td:is(:nth-child(8),:nth-last-child(2)){white-space:normal}
  .accounts-table .sort-arrow{--sort-arrow-gap:1px;width:auto;font-size:.75rem}
  .accounts-table th:last-child .sort-label{display:inline-flex;align-items:center;gap:.25em}
  .accounts-table th:last-child .sort-arrow{position:static;transform:none}
+}
+@media(1124px <= width < 1280px){
+ .accounts-table th[data-account-sort="Fable resets"]{white-space:normal}
 }
 .left{text-align:left}.right{text-align:right}
 tbody tr td{border-top:1px solid var(--line)}
@@ -2046,15 +2376,6 @@ color-mix(in srgb,var(--room) 75%,var(--ink)));
 .weekly-reset-ready{color:var(--reset-green)}
 .weekly-reset-exhausted{color:color-mix(in srgb,var(--reset-green),var(--reset-orange) var(--reset-orange-weight))}
 .inactive{color:var(--ink-3)}
-.credit-switch{position:relative;width:30px;height:16px;padding:0;border:0;border-radius:999px;
-vertical-align:middle;background:var(--ink-3);cursor:pointer}
-.credit-switch::before{content:"";position:absolute;top:2px;left:2px;width:12px;height:12px;border-radius:50%;
-background:var(--filter-selected-ink);box-shadow:0 1px 2px var(--edge);transition:transform 120ms ease}
-.credit-switch[aria-checked=true]{background:var(--accent)}
-.credit-switch[aria-checked=true]::before{transform:translateX(14px)}
-.credit-switch:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
-.credit-switch:disabled{cursor:wait}
-@media(prefers-reduced-motion:reduce){.credit-switch::before{transition:none}}
 .color-swatch{width:18px;height:18px;vertical-align:middle;background:var(--ink);border:1px solid var(--ink-3);border-radius:4px;cursor:pointer}
 .color-picker{position:fixed;inset:auto;margin:0;padding:16px;width:280px;box-sizing:border-box;max-width:calc(100vw - 16px);
 max-height:calc(100vh - 16px);overflow:auto;
@@ -2088,7 +2409,7 @@ background:var(--bg);color:var(--ink);cursor:pointer}
 background:transparent;color:var(--ink-2);cursor:pointer}
 .next-button:focus-visible{background:var(--hover)}
 .next-button svg,.next-minus svg{width:14px;height:14px;vertical-align:middle}
-.move-dialog{position:fixed;inset:auto;margin:0;width:fit-content;min-width:330px;max-width:calc(100vw - 16px);
+.move-dialog{position:fixed;inset:auto;margin:0;width:fit-content;min-width:min(330px,calc(100vw - 16px));max-width:calc(100vw - 16px);
 max-height:calc(100vh - 16px);overflow:auto;padding:14px 16px;box-sizing:border-box;
 border:1px solid var(--line);border-radius:10px;background:var(--card);color:var(--ink);box-shadow:0 4px 20px var(--edge);
 font-size:.86rem;font-variant-numeric:tabular-nums}
@@ -2127,12 +2448,57 @@ border-radius:6px;background:var(--bg);color:var(--ink);font:inherit;text-align:
 .move-hint{margin:0 0 12px;padding-top:10px;border-top:1px solid var(--line);color:var(--ink-2);line-height:1.45}
 .move-error{margin:0 0 12px;color:var(--error);overflow-wrap:anywhere}
 .move-actions{display:flex;align-items:center;gap:8px}
-.move-actions button{padding:5px 14px;border:1px solid var(--line);border-radius:7px;background:none;color:inherit;
+.move-actions button,.move-dialog [data-move-add-override]{padding:5px 14px;border:1px solid var(--line);
+border-radius:7px;background:none;color:inherit;
 font:inherit;font-weight:600;cursor:pointer}
 .move-actions button:disabled{opacity:.5;cursor:default}
 .move-actions [data-move-submit]{border-color:var(--filter-selected-bg);background:var(--filter-selected-bg);color:var(--filter-selected-ink)}
 .move-actions [data-move-cancel]{margin-left:auto}
 .move-dialog :focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.move-dialog[data-shared-move]{max-height:calc(100dvh - 16px)}
+.move-dialog[data-shared-move] :is([data-move-add-override],[data-move-submit]){border-color:var(--ink-2)}
+.move-dialog[data-shared-move]:has([data-move-preview]:not([hidden])){
+inset:8px;margin:auto;width:min(660px,calc(100vw - 16px))}
+.move-dialog[data-shared-move]:has([data-move-preview]:not([hidden])) form{
+display:flex;flex-direction:column;max-height:calc(100dvh - 46px)}
+.move-dialog[data-shared-move] form>*{flex-shrink:0}
+.move-form-fields{display:grid;grid-template-columns:minmax(0,2fr) minmax(0,1fr);align-items:start;gap:8px}
+@media(max-width:540px){.move-form-fields{grid-template-columns:minmax(0,1fr)}}
+.move-form-fields[hidden]{display:none}
+.move-form-fields legend{text-transform:none;letter-spacing:normal}
+.move-form-fields label:not([hidden]){display:grid;gap:3px;min-width:0}
+.move-form-fields select{box-sizing:border-box;width:100%;min-width:0;padding:4px 6px;font:inherit;
+color:var(--ink);background:var(--card);border:1px solid var(--ink-2);border-radius:4px}
+.move-member-picker{display:grid;position:relative;min-width:0}
+.move-member-picker>*{grid-area:1/1}
+.move-member-picker select{appearance:none;color:transparent}
+.move-member-picker option{color:var(--ink)}
+.move-member-picker [data-move-member-text]{align-self:center;padding:5px 24px 5px 7px;overflow-wrap:anywhere;pointer-events:none}
+.move-member-picker::after{content:"";position:absolute;right:9px;top:calc(50% - 4px);width:6px;height:6px;
+border:solid var(--ink-2);border-width:0 1px 1px 0;transform:rotate(45deg);pointer-events:none}
+.move-form-fields [data-move-remove-row]:not([hidden]){display:flex;align-items:center;flex-wrap:wrap;gap:4px 12px;grid-column:1/-1}
+.move-form-fields label[data-move-remove-label]{display:flex;align-items:center}
+.move-form-fields [data-move-inherited]{color:var(--ink-2)}
+.move-dialog [data-move-add-override]{align-self:start;margin:0 0 14px}
+.move-dialog form>[data-move-preview]:not([hidden]){display:flex;flex:0 1 auto;flex-direction:column;min-height:0}
+.move-preview-status{display:flex;justify-content:space-between;gap:8px;margin:0 0 8px}
+.move-preview-status span+span{color:var(--ink-2)}
+.move-preview-rows{min-height:0;max-height:20rem;overflow:auto;scrollbar-gutter:stable;
+margin:0 0 12px;padding:0;list-style:none}
+.move-preview-rows li,[data-move-result-rows] li{padding:7px 0;border-top:1px solid var(--line);overflow-wrap:anywhere}
+.move-preview-rows p,[data-move-result-rows] p{margin:2px 0;color:var(--ink-2)}
+.move-row-values{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,15em),1fr));gap:0 12px}
+.role-profiles ul,[data-move-result-rows],[data-move-result-rows] ul{list-style:none;padding:0;margin:0}
+[data-move-result-rows] details ul{padding-inline-start:12px}
+.role-profiles li + li{margin-top:5px}
+.role-profiles button{margin-left:6px}
+.role-profiles [data-move-profile-groups]{display:grid;grid-template-columns:max-content max-content minmax(0,1fr);
+gap:8px 6px;margin-top:14px}
+[data-move-profile-groups] li{display:grid;grid-template-columns:subgrid;grid-column:1/-1;align-items:center}
+.role-profiles [data-move-profile-groups] li{margin-top:0}
+[data-move-profile-groups] button{margin-left:0}
+[data-move-member-mark]{margin-left:6px}
+[data-move-profile-groups] [data-move-member-mark]{margin-left:0}
 .quota-icon{display:inline-grid;place-items:center;vertical-align:middle;width:22px;height:22px;margin:-3px 5px -3px 0;
 padding:2px;border:0;border-radius:5px;background:transparent;cursor:pointer}
 .quota-icon svg{width:16px;height:16px}
@@ -2165,14 +2531,30 @@ maxlength="7" spellcheck="false" autocomplete="off" required>
 <button type="button" data-color-save>Save</button>
 <button type="button" data-color-cancel>Cancel</button></div></dialog>'''
 
+MOVE_OVERRIDE_FIELDS = """<button type="button" data-move-add-override hidden>Add override</button>
+<fieldset class="move-group move-form-fields" data-move-fields hidden disabled><legend>Role profile</legend>
+<label>Override for<span class="move-member-picker"><select data-move-member></select>
+<span data-move-member-text aria-hidden="true"></span></span></label>
+<label data-move-profile-label>Choose profile<select data-move-profile></select></label>
+<div data-move-remove-row hidden><label data-move-remove-label><input type="checkbox" data-move-remove>Remove override</label>
+<span data-move-inherited hidden>Use inherited profile</span></div>
+</fieldset>"""
+
+MOVE_PREVIEW = """<section data-move-preview hidden aria-label="Move preview">
+<p class="move-preview-status"><span data-move-preview-count role="status"></span>
+<span data-move-scroll-cue hidden aria-hidden="true">Scroll for more members</span></p>
+<ul class="move-preview-rows" data-move-preview-rows tabindex="0" aria-label="Members in the move"></ul>
+</section>"""
+
 MOVE_DIALOG = """<dialog class="move-dialog" aria-labelledby="move-title" data-move-dialog>
 <form novalidate>
 <div id="move-title" class="move-title"></div>
 <p class="move-current" data-move-current></p>
 <p class="move-error" hidden data-move-unavailable>The next moves cannot be read now.</p>
-<fieldset class="move-group"><legend class="sr-only">Move to</legend>
+<fieldset class="move-group" data-move-accounts><legend class="sr-only">Move to</legend>
 <div class="move-head" aria-hidden="true"><span>Move to</span><span class="move-all">all models</span><span class="move-fable">Fable</span></div>
 <div data-move-choices></div></fieldset>
+{override_fields}
 <fieldset class="move-group" data-move-when><legend>When</legend>
 <label class="move-choice"><input type="radio" name="when" value="now">now</label>
 <label class="move-choice"><input type="radio" name="when" value="reset" data-move-reset>
@@ -2188,6 +2570,7 @@ MOVE_DIALOG = """<dialog class="move-dialog" aria-labelledby="move-title" data-m
 </div></div>
 </fieldset>
 <p class="move-hint" data-move-instructions><span data-move-hint></span></p>
+{preview}
 <p class="move-error" role="alert" hidden data-move-error></p>
 <div class="move-actions">
 <button type="button" data-move-cancel>Cancel</button>
@@ -2198,8 +2581,84 @@ QUOTA_PANEL = ('<div class="quota-panel" id="quota-panel" role="dialog" aria-lab
                + '<strong id="quota-title"></strong><p data-quota-description></p>'
                + '<button type="button" data-quota-clear>Clear</button></div>')
 
-SCRIPT = page_frame.REFRESH_SCRIPT + page_frame.ACTION_STATUS_SCRIPT + r"""(() => {
+SCRIPT = page_frame.REFRESH_SCRIPT + page_frame.ACTION_STATUS_SCRIPT + "(() => {\n" + (
+    f"const contextMin={CONTEXT_MIN}, contextMax={CONTEXT_MAX}, contextStep={CONTEXT_STEP}, contextReserve={CONTEXT_RESERVE};\n"
+    + f"const contextDefaultWindow={CLAUDE_DEFAULT_CONTEXT_WINDOW};\n"
+) + r"""
 let view = document.querySelector('[data-accounts]');
+let contextSaving=false;
+const contextTokens=new Intl.NumberFormat('en-US');
+const contextShown=value=>Math.round(value/1000);
+function contextSaveTip(value){
+ const window=contextTokens.format(value+contextReserve);
+ return `Saves ${window} so the session compacts at ${contextTokens.format(value)}`;
+}
+function setContextDraft(editor,value){
+ const draft=editor.querySelector('[data-context-draft]');
+ draft.dataset.contextDraft=String(value);
+ draft.textContent=`${contextShown(value)}k`;
+ const shown=contextShown(value)*1000;
+ draft.nextElementSibling.textContent=contextSaveTip(shown);
+ editor.querySelector('[data-context-step="-1"]').disabled=value<=contextMin;
+ editor.querySelector('[data-context-step="1"]').disabled=value>=contextMax;
+ editor.querySelector('[data-context-save]').disabled=shown<contextMin || shown>contextMax;
+ showCountTooltip(hoveredCountCell ?? countCell(document.activeElement));
+}
+function restoreContextDraft(editor){
+ const saved=editor.closest('td').querySelector('[data-context-value]');
+ const window=Number(saved.dataset.contextValue || contextDefaultWindow);
+ setContextDraft(editor,window-contextReserve);
+}
+async function saveContext(editor,button,current){
+ const fallback='Max context could not be saved.';
+ const saved=editor.closest('td').querySelector('[data-context-value]');
+ contextSaving=true;button.disabled=true;
+ updates.abandon();showActionFailure(message);
+ try{
+  const body=new URLSearchParams({context_role:editor.dataset.contextEditor,context_tokens:String(contextShown(current)*1000)});
+  const response=await fetch(location.pathname,{method:'POST',signal:pageRequestSignal(),
+   headers:{'Content-Type':'application/x-www-form-urlencoded'},body});
+  const result=await response.json();
+  if(!response.ok || result.state!=='saved' || !Number.isInteger(result.window)) throw new Error(result.reason || fallback);
+  const value=result.window-contextReserve;
+  saved.dataset.contextValue=String(result.window);
+  saved.textContent=`${contextShown(value)}k`;
+  saved.nextElementSibling.textContent=contextSaveTip(value);
+  if(result.notice) showActionFailure(message,result.notice);
+ }catch(error){
+  showActionFailure(message,saveTimeoutWords(error) || error.message || fallback);
+ }finally{
+  contextSaving=false;restoreContextDraft(editor);updates.changed();
+ }
+}
+document.addEventListener('click',event=>{
+ const button=event.target instanceof Element
+  ? event.target.closest('[data-context-edit],[data-context-save],[data-context-step]') : null;
+ if(!button || button.disabled || contextSaving) return;
+ if(button.hasAttribute('data-context-edit')){
+  const table=button.closest('table');
+  const editing=table.toggleAttribute('data-context-editing');
+  button.setAttribute('aria-pressed',String(editing));
+  if(editing) updates.abandon();
+  else{
+   table.querySelectorAll('[data-context-editor]').forEach(restoreContextDraft);
+   updates.changed();void updates.refresh(true);
+  }
+  return;
+ }
+ const editor=button.closest('[data-context-editor]');
+ const draft=editor.querySelector('[data-context-draft]');
+ const current=Number(draft.dataset.contextDraft);
+ if(button.hasAttribute('data-context-save')){
+  void saveContext(editor,button,current);
+  return;
+ }
+ const direction=Number(button.dataset.contextStep);
+ const steps=(current-contextMin)/contextStep;
+ const nextStep=direction>0 ? Math.floor(steps)+1 : Math.ceil(steps)-1;
+ const value=Math.max(contextMin,Math.min(contextMax,contextMin+nextStep*contextStep));
+ setContextDraft(editor,value);
+});
 let newestRequest = 0;
 const modelTooltip=document.querySelector('.model-tooltip');
 const countCell=node=>node instanceof Element ? node.closest('[data-model-sessions],[data-role-counts],[data-tip]') : null;
@@ -2224,7 +2683,8 @@ function positionCountTooltip(){
  modelTooltip.style.maxHeight=(bottom-top)+'px';
  modelTooltip.hidden=false;
  const size=modelTooltip.getBoundingClientRect();
- const beside=box.right+size.width<=right ? box.right : box.left-size.width;
+ const anchor=cell.closest('[data-context-editor]')?.getBoundingClientRect() ?? box;
+ const beside=anchor.right+size.width<=right ? anchor.right : anchor.left-size.width;
  modelTooltip.style.left=Math.max(left,Math.min(beside,right-size.width))+'px';
  modelTooltip.style.top=Math.max(top,Math.min(box.top,bottom-size.height))+'px';
 }
@@ -2332,6 +2792,35 @@ const moveError=moveForm.querySelector('[data-move-error]'), moveReset=moveForm.
 const moveHint=moveForm.querySelector('[data-move-hint]');
 const moveSubmit=moveForm.querySelector('[data-move-submit]'), moveCancel=moveForm.querySelector('[data-move-cancel]');
 const movePercent=moveForm.elements.namedItem('percent');
+const moveAddOverride=moveForm.querySelector('[data-move-add-override]');
+const moveFields=moveForm.querySelector('[data-move-fields]');
+const servedMoveForm=moveFields && view.hasAttribute('data-accounts-move-endpoint');
+async function requestMove(action,fields){
+ const response=await fetch(location.pathname,{method:'POST',signal:pageRequestSignal(),
+  headers:{'Content-Type':'application/json'},body:JSON.stringify({action,...fields})});
+ const result=await response.json();
+ if(!response.ok) throw Object.assign(new Error(result.reason),{reason:result.reason,refused:result.state==='refused'});
+ return result;
+}
+const moveEndpoint=servedMoveForm ? {
+ members:[],accounts:[],profiles:[],ready:false,
+ preview_move:fields=>requestMove('preview',fields),
+ apply_move:fields=>requestMove('submit',fields),
+} : null;
+const moveAdapter=moveEndpoint ?? (moveFields ? window.accountsMoveAdapter : undefined);
+const moveMember=moveFields?.querySelector('[data-move-member]');
+const moveProfile=moveFields?.querySelector('[data-move-profile]');
+const moveRemove=moveFields?.querySelector('[data-move-remove]');
+const movePreview=moveForm.querySelector('[data-move-preview]');
+const movePreviewRows=movePreview?.querySelector('[data-move-preview-rows]');
+function updateMoveScrollCue(){
+ movePreview.querySelector('[data-move-scroll-cue]').hidden=movePreviewRows.scrollHeight<=movePreviewRows.clientHeight;
+}
+if(moveAdapter) new ResizeObserver(updateMoveScrollCue).observe(movePreviewRows);
+const moveRequests=new Map();
+const moveReceipts=new Map((moveAdapter?.receipts ?? []).map(receipt=>[receipt.operation_id,receipt]));
+let moveDraft=null, movePreviewRequest=0, moveAccountChosen=false, movePreviewTiming='';
+let moveDataRequest=0;
 // The open dialog's targets and the group's saved reset entry.
 let moveButton=null, moveSaving=false, moveTargets=[], moveSaved={target:'',reset:'',resetText:''};
 const pendingMoves=new Set();
@@ -2340,6 +2829,7 @@ let loginReading=false, loginReadError='';
 const quotaPanel=document.querySelector('#quota-panel'), quotaClear=quotaPanel.querySelector('[data-quota-clear]');
 let quotaButton=null, quotaSaving=false;
 const hold=()=>selected ? 'A color is being edited.' : moveButton ? 'An account move is being chosen.'
+ : view.querySelector('[data-context-editing]') ? 'Max context is being edited.'
  : pendingSaves.size ? 'Colors are being saved.' : pendingMoves.size ? 'An account move is being saved.'
  : pendingCreditChanges.size ? 'Credit use is being saved.'
  : loginReading ? 'Login dates are being read.'
@@ -2437,6 +2927,43 @@ document.addEventListener('click',event=>{
  const button=event.target instanceof Element ? event.target.closest('[data-show-move-members]') : null;
  if(button) button.setAttribute('aria-expanded',String(button.getAttribute('aria-expanded')!=='true'));
 });
+const closedMoves=new Set();
+const movesButton='[data-page-action="accounts-moves"]';
+function placeMoveProgress(){
+ const card=view.querySelector('.mv-card');
+ const entries=[...(card?.querySelectorAll('[data-move-batch]') ?? [])];
+ const batches=new Set(entries.map(entry=>entry.dataset.moveBatch));
+ for(const batch of closedMoves) if(!batches.has(batch)) closedMoves.delete(batch);
+ for(const entry of entries) entry.parentElement.hidden=closedMoves.has(entry.dataset.moveBatch);
+ if(card) card.hidden=entries.every(entry=>entry.parentElement.hidden);
+ const running=card?.querySelectorAll('[data-move-active]').length ?? 0;
+ const label=running ? 'Moves: '+running+' running' : 'Moves';
+ for(const button of document.querySelectorAll(movesButton)){
+  button.title=label;
+  button.setAttribute('aria-label',label);
+  button.toggleAttribute('data-moves-running',running>0);
+ }
+}
+placeMoveProgress();
+document.addEventListener('click',event=>{
+ const button=event.target instanceof Element ? event.target.closest('[data-close-move-progress],[data-show-move-progress]') : null;
+ if(!button) return;
+ if(button.hasAttribute('data-close-move-progress')){
+  for(const row of view.querySelectorAll('[data-move-batch]')) closedMoves.add(row.dataset.moveBatch);
+  placeMoveProgress();
+  document.querySelector(movesButton)?.focus({preventScroll:true});
+  return;
+ }
+ closedMoves.delete(button.dataset.showMoveProgress);
+ placeMoveProgress();
+ const dialog=button.closest('dialog');
+ dialog.addEventListener('close',()=>{
+  const card=view.querySelector('.mv-card');
+  card?.scrollIntoView({block:'nearest'});
+  card?.querySelector('[data-close-move-progress]')?.focus({preventScroll:true});
+ },{once:true});
+ dialog.close();
+});
 // The Moves and Active faults dialogs lie outside the refreshed view, so a refresh replaces their bodies apart.
 // A clear acts at once: the rows leave the dialog before the server answers.
 document.addEventListener('click',async event=>{
@@ -2450,7 +2977,11 @@ document.addEventListener('click',async event=>{
  for(const row of gone) row.remove();
  const earlier=history.querySelector('[data-earlier-moves]');
  if(!earlier.querySelector('[data-move-row]')){
-  earlier.innerHTML=history.querySelector('.mv-current') ? '' : '<p class="next-muted">No earlier moves.</p>';
+  if(earlier.querySelector('[data-show-move-progress]')){
+   earlier.querySelector('.mv-clear-all')?.remove();
+   earlier.querySelector('tbody[aria-label="Earlier moves"]')?.remove();
+  }
+  else earlier.innerHTML=history.querySelector('.mv-current') ? '' : '<p class="next-muted">No earlier moves.</p>';
  }
  try{
   const response=await fetch(location.pathname,{method:'POST',signal:pageRequestSignal(),
@@ -2513,7 +3044,7 @@ function showLoginReadError(){
 }
 async function refresh(supersede=false,current=()=>true,pauseForTyping=()=>{}) {
   const request = ++newestRequest;
-  const response = await fetch(location.pathname, {cache: 'no-store'});
+  const response = await fetch(servedMoveForm ? location.pathname+'?view=move-form' : location.pathname, {cache: 'no-store'});
   if (!response.ok) throw new Error('HTTP ' + response.status);
   const markup = await response.text();
   const pause = pauseForTyping();
@@ -2530,11 +3061,23 @@ async function refresh(supersede=false,current=()=>true,pauseForTyping=()=>{}) {
   const loginFocused = document.activeElement?.matches('[data-read-logins]');
   const restoreFocus = countCell(document.activeElement) ? restoreFocusAfterRefresh() : keepStepFocus() || keepMoveFocus();
   keepOpenSteps(fresh);
+  renderMoveReceipts(fresh);
   keepMoveDetails(fresh);
+  if(page.querySelector('[data-page-facts][data-read-error]')){
+   for(const cell of view.querySelectorAll('[data-context-cell]')){
+    const received=fresh.querySelector(`[data-context-cell="${cell.dataset.contextCell}"]`);
+    if(received && !received.querySelector('[data-context-value]')?.dataset.contextValue){
+     received.replaceWith(cell.cloneNode(true));
+    }
+   }
+  }
   const moving = movePeriod();
   view.replaceWith(fresh);view = fresh;
   if (movePeriod() !== moving) updates.restart();
   refreshMovesHistory(page);
+  placeMoveProgress();
+  renderMemberProfiles();
+  void readMoveReceipts();
   applySorts();
   scrollTo({top, behavior: 'instant'});
   hoveredCountCell=null;
@@ -2635,8 +3178,10 @@ addEventListener('resize',position);addEventListener('scroll',position,{passive:
 function closeMoveDialog(){
  if(!moveButton || moveSaving) return;
  const button=moveButton;
- moveButton=null;moveDialog.close();button.setAttribute('aria-expanded','false');
- button.focus({preventScroll:true});updates.changed();
+ moveButton=null;moveDraft=null;movePreviewRequest++;moveDialog.close();button.setAttribute('aria-expanded','false');
+ const focus=button.isConnected ? button : findProfileEntry({moveProfileEntry:'add',
+  moveGroup:button.dataset.moveGroup,moveSelectedMember:''});
+ focus?.focus({preventScroll:true});updates.changed();
 }
 function moveAccountName(label,color){
  const name=document.createElement('span');
@@ -2672,11 +3217,14 @@ function updateMoveWhen(){
  moveReset.dataset.reset=reset;moveReset.disabled=!reset;
  const reason=moveWhen.querySelector('[data-move-reset-reason]');
  reason.textContent=label+' has no known reset time.';reason.hidden=!label || Boolean(reset);
- if(moveReset.disabled && moveReset.checked) moveWhenChoice('percent').checked=true;
+ if(moveDialog.hasAttribute('data-shared-move')){
+  const timing=moveWhen.querySelector('input[name=when]:checked');
+  if(!label && timing) timing.checked=false;
+  if(label && (!timing || timing.disabled)) moveWhenChoice('percent').checked=true;
+ }else if(moveReset.disabled && moveReset.checked) moveWhenChoice('percent').checked=true;
  moveWhen.disabled=!label;
  updateMoveHint();
 }
-// The hint names only what Save does with the selected choices.
 function updateMoveHint(){
  const label=moveChoices.querySelector(':checked')?.value ?? '';
  if(!label){moveHint.replaceChildren('Save removes the next move.');return;}
@@ -2684,12 +3232,382 @@ function updateMoveHint(){
  const when=moveWhen.querySelector('input[name=when]:checked')?.value;
  const source=moveWhen.querySelector('[data-move-source]');
  const measure=moveForm.elements.namedItem('measure').value==='fable' ? 'Fable' : 'all models';
- moveHint.replaceChildren('Save moves the '+moveButton.dataset.moveGroup+' to ',name(label),
+ const action=when==='now' && moveDialog.hasAttribute('data-shared-move') ? 'Move' : 'Save moves';
+ moveHint.replaceChildren(action+' the '+moveButton.dataset.moveGroup+' to ',name(label),
   ...(when==='now' ? [' now.'] : when==='reset' ? [' when ',name(label),' resets.']
    : [' when ',moveAccountName(source.textContent,source.style.color),' has '+movePercent.value+'% left of '+measure+'.']));
 }
+function moveOption(text,value){
+ const option=document.createElement('option');
+ option.textContent=text;option.value=value;
+ return option;
+}
+function profileEntry(text,group,action,member=''){
+ const button=document.createElement('button');
+ button.type='button';button.textContent=text;
+ button.dataset.moveProfileEntry=action;button.dataset.moveGroup=group;button.dataset.moveSelectedMember=member;
+ button.setAttribute('aria-haspopup','dialog');button.setAttribute('aria-expanded','false');
+ return button;
+}
+function findProfileEntry({moveProfileEntry,moveGroup,moveProfileKey,moveSelectedMember}){
+ return [...view.querySelectorAll('[data-move-profile-entry]')].find(({dataset})=>
+  dataset.moveProfileEntry===moveProfileEntry && dataset.moveGroup===moveGroup &&
+  dataset.moveProfileKey===moveProfileKey && dataset.moveSelectedMember===moveSelectedMember);
+}
+function pendingRemoval(receipts){
+ return receipts?.some(receipt=>receipt.target?.remove_override && receiptState(receipt)==='pending');
+}
+function renderMemberProfiles(){
+ const section=view.querySelector('[data-member-profiles]');
+ if(!moveAdapter || !section || (moveEndpoint && !moveEndpoint.ready)) return;
+ const card=section.closest('.role-profiles');
+ const restore=card.contains(document.activeElement) ? keepMoveFocus() : null;
+ const history=moveHistoryByMember();
+ const states=new Map([...history].map(([id,receipts])=>[id,receiptState(receipts.at(-1))]));
+ card.hidden=false;
+ if(moveEndpoint){
+  for(const role of ['designer','reviewer']){
+   const defaultRow=view.querySelector(`[data-job-profile="${role}"]`);
+   defaultRow.parentElement.querySelectorAll(`[data-named-job-role="${role}"]`).forEach(row=>row.remove());
+   let previous=defaultRow;
+   for(const job of moveEndpoint.members.filter(member=>member.group===role && member.editable)){
+    const row=defaultRow.cloneNode(true);
+    row.dataset.namedJobRole=role;
+    row.dataset.jobProfile=job.profile_key;
+    row.querySelector('strong').textContent=job.name;
+    const button=row.querySelector('[data-move-profile-key]');
+    button.dataset.moveProfileKey=job.profile_key;
+    if(pendingRemoval(history.get(job.id))){
+     button.dataset.moveProfileEntry='remove';button.textContent='Retry removal';
+    }
+    previous.after(row);previous=row;
+   }
+  }
+ }
+ for(const row of view.querySelectorAll('[data-job-profile]')){
+  const job=moveAdapter.members.find(member=>member.profile_key===row.dataset.jobProfile);
+  row.querySelector('[data-move-profile-key]').hidden=Boolean(moveEndpoint && !job?.editable);
+  if(moveEndpoint && job){
+   const setting=row.querySelector('[data-job-setting]');
+   setting.textContent=job.profile;setting.title=job.source;
+  }
+  const state=states.get(job?.id);
+  row.querySelector('[data-move-member-mark]')?.remove();
+  if(state) row.append(memberMoveMark(job.id,state));
+ }
+ const members=moveAdapter.members.filter(member=>!member.profile_key);
+ section.hidden=!members.length;
+ const launcher=section.contains(moveButton) ? moveButton : null;
+ const groups=document.createElement('ul');
+ groups.dataset.moveProfileGroups='';
+ for(const group of new Set(members.map(member=>member.group))){
+  const row=document.createElement('li'), label=document.createElement('span'), counts=document.createElement('span');
+  label.textContent=group;
+  counts.dataset.moveMemberMark=group;
+  counts.textContent=moveStateSummary(members.filter(member=>member.group===group).map(member=>states.get(member.id)));
+  row.append(label,profileEntry('Add override',group,'add'),counts);
+  groups.append(row);
+ }
+ section.replaceChildren(groups);
+ for(const member of members){
+  const state=states.get(member.id);
+  if(!member.override && !state) continue;
+  const row=document.createElement('p');
+  row.append(member.name+' · '+member.group+' · '+member.profile);
+  const retry=pendingRemoval(history.get(member.id));
+  if(member.override) row.append(profileEntry('Change',member.group,'change',member.id));
+  if(member.override || retry) row.append(profileEntry(retry ? 'Retry removal' : 'Remove',member.group,'remove',member.id));
+  if(state) row.append(memberMoveMark(member.id,state));
+  section.append(row);
+ }
+ const replacement=launcher && findProfileEntry(launcher.dataset);
+ if(replacement){moveButton=replacement;replacement.setAttribute('aria-expanded','true');}
+ restore?.();
+}
+function memberMoveMark(id,state){
+ const mark=document.createElement('span');
+ mark.dataset.moveMemberMark=id;
+ mark.className=moveStateTone(state);
+ mark.textContent=state[0].toUpperCase()+state.slice(1);
+ return mark;
+}
+function moveMemberForSelection(){
+ const key=moveButton.dataset.moveProfileKey;
+ return moveAdapter.members.find(member=>key ? member.profile_key===key : member.id===moveMember.value);
+}
+function configureMoveFields(button,group){
+ moveSubmit.textContent='Save';
+ if(!moveAdapter) return;
+ const members=moveAdapter.members.filter(member=>member.group===group && !member.profile_key);
+ const {moveProfileEntry:entry,moveProfileKey:key,moveSelectedMember:member}=button.dataset;
+ const enabled=Boolean(entry || members.length);
+ moveDialog.toggleAttribute('data-shared-move',enabled);
+ moveAddOverride.hidden=!enabled || Boolean(entry);
+ moveFields.hidden=!entry;moveFields.disabled=!entry;
+ const roles={producers:'producer',showrunners:'showrunner',units:'unit director',workers:'worker'};
+ moveMember.replaceChildren(moveOption(entry==='add' ? 'Choose a member' : 'All '+group,''),
+  ...members.map(member=>moveOption(member.name+' · '+(roles[group] ?? group),member.id)));
+ moveMember.closest('label').hidden=Boolean(key);
+ moveMember.value=member ?? '';
+ moveProfile.replaceChildren(moveOption('Keep current profile',''),
+  ...(moveAdapter.profiles ?? []).map(profile=>moveOption(profile,profile)));
+ moveRemove.checked=entry==='remove';
+ movePreview.hidden=true;
+ moveDraft=null;movePreviewRequest++;moveAccountChosen=false;
+}
+function updateMoveAccounts(){
+ const {moveAccount,moveProfileEntry,moveProfileKey}=moveButton.dataset;
+ const member=moveMemberForSelection();
+ const memberMove=Boolean(moveProfileEntry || member || moveProfile.value);
+ const target=!memberMove || moveAccountChosen ? moveChoices.querySelector(':checked')?.value ?? '' : '';
+ const source=member?.account ?? moveAccount;
+ const currentFamily=moveAdapter.accounts.find(account=>account.label===source)?.family;
+ const family=moveProfile.value.split(':')[0] || member?.profile.split(':')[0] || currentFamily;
+ const retry=moveHistoryByMember().get(member?.id)?.some(receipt=>receiptState(receipt)==='pending' &&
+  receipt.target?.account===source && (!moveProfile.value || receipt.target.profile===moveProfile.value));
+ const eligible=moveAdapter.accounts.filter(account=>account.family===family && (account.label!==source || retry));
+ const choices=eligible.map(account=>moveTargets.find(([label])=>label===account.label)
+  ?? [account.label,'','','default','','default','','']);
+ if(target && !moveMember.value && !moveProfile.value && !moveProfileEntry &&
+    target===moveSaved.target && !choices.some(([label])=>label===target)){
+  const saved=moveTargets.find(([label])=>label===target);
+  if(saved) choices.push(saved);
+ }
+ const selected=choices.some(([label])=>label===target) ? target : '';
+ const empty=moveChoice(['','','','default'],selected);
+ if(memberMove) empty.lastChild.textContent='Keep current account';
+ moveChoices.replaceChildren(...choices.map(choice=>moveChoice(choice,selected)),empty);
+ moveChoices.closest('fieldset').hidden=Boolean(moveProfileKey || moveRemove.checked);
+}
+function moveSelection(){
+ if(!moveDialog.hasAttribute('data-shared-move')) return null;
+ const {moveGroup:group,moveProfileEntry,moveProfileKey}=moveButton.dataset;
+ const member=moveMember.value, profile=moveProfile.value, remove_override=moveRemove.checked;
+ const account=moveProfileKey ? '' : moveChoices.querySelector(':checked')?.value ?? '';
+ if(moveEndpoint && !moveProfileKey && !member && !moveProfileEntry && moveFields.hidden) return null;
+ const scope=moveProfileKey ? {profile_key:moveProfileKey} : member ? {group,member} : {group};
+ const shared=Boolean(moveProfileEntry || member || profile || remove_override || (account && moveTiming()==='now'));
+ if(!shared) return null;
+ const target={};
+ if(remove_override) target.remove_override=true;
+ else{
+  if(account) target.account=account;
+  if(profile) target.profile=profile;
+ }
+ const selected=moveProfileKey || member || (!moveEndpoint && !moveProfileEntry);
+ return {scope,target,key:JSON.stringify([scope,target]),ready:Boolean(selected) && Object.keys(target).length>0};
+}
+function moveTiming(){
+ return moveWhen.querySelector('input[name=when]:checked')?.value ?? '';
+}
+function moveProfileSource(source){
+ if(!source) return '';
+ if(source.endsWith('.model')) source=source.slice(0,-6);
+ const defaults={producer:'Producer default',producer_defaults:'Producer default',unit:'Unit director default',
+  showrunner:'Showrunner default',worker:'Worker default','worker.impl':'Implementer default',
+  'worker.test':'Tester default','worker.fix':'Repair worker default','worker.review':'Reviewer default',
+  designer:'Designer default',reviewer:'Reviewer default','worker.implement':'Implementer default',
+  'roles.designer':'Designer default','roles.reviewer':'Reviewer default',
+  'design_roles.codex.designer':'Designer default','design_roles.codex.reviewer':'Reviewer default'};
+ if(Object.hasOwn(defaults,source)) return defaults[source];
+ return /^(producer|showrunner|unit|worker)\./.test(source) ? 'Member override' : 'Role default';
+}
+function moveMemberRow(member,state=''){
+ const row=document.createElement('li'), title=document.createElement('strong');
+ row.dataset.moveMemberId=member.member_id;
+ if(state) row.dataset.moveState=state;
+ title.textContent=member.name;
+ const status=document.createElement('span');
+ status.className=moveStateTone(state);
+ status.textContent=' · '+(state || (member.eligible ? 'Eligible' : 'Ineligible'));
+ row.append(title,status);
+ const values=document.createElement('div');
+ values.className='move-row-values';
+ for(const [label,value] of [
+  ['Current', [member.actual_profile,member.actual_account].filter(Boolean).join(' · ')],
+  [member.next_job ? 'Next job' : 'Destination', [member.desired_profile,member.desired_account].filter(Boolean).join(' · ')],
+  ['Source',moveProfileSource(member.source)],['Reason',member.reason],
+ ]){
+  if(value===undefined || value===null || value==='') continue;
+  const detail=document.createElement('p');
+  detail.textContent=label+' · '+value;
+  values.append(detail);
+ }
+ row.append(values);
+ const metadata=[['Source key',member.source],['Revision',member.revision],['Operation',member.operation_id]]
+  .filter(([,value])=>value!==undefined && value!==null && value!=='');
+ if(metadata.length){
+  const details=document.createElement('details'), summary=document.createElement('summary');
+  summary.textContent='Move details';details.append(summary);
+  if(member.operation_id) details.dataset.moveDetails='operation:'+member.operation_id;
+  for(const [label,value] of metadata){
+   const detail=document.createElement('p');
+   detail.textContent=label+' · '+value;details.append(detail);
+  }
+  row.append(details);
+ }
+ return row;
+}
+async function previewMove(){
+ if(!moveButton || moveSaving) return;
+ const sequence=++movePreviewRequest;
+ movePreviewTiming=moveTiming();
+ moveDraft=null;movePreview.hidden=true;moveError.hidden=true;
+ const selection=moveSelection();
+ moveSubmit.textContent=selection ? 'Move' : 'Save';
+ if(!selection){
+  moveSubmit.disabled=!moveForm.querySelector('[data-move-unavailable]').hidden;
+  positionMoveDialog();return;
+ }
+ moveSubmit.disabled=true;
+ if(!selection.ready){positionMoveDialog();return;}
+ const {scope,target,key}=selection;
+ try{
+  let preview=moveRequests.get(key);
+  if(!preview){
+   const request_id=Array.from(crypto.getRandomValues(new Uint8Array(16)),
+    byte=>byte.toString(16).padStart(2,'0')).join('');
+   const result=await moveAdapter.preview_move({scope,target,request_id});
+   preview={key,scope,target,request_id,preview_id:result.preview_id,members:result.members};
+  }
+  if(sequence!==movePreviewRequest) return;
+  const {members}=preview;
+  const eligible=members.filter(member=>member.eligible).length;
+  moveDraft=preview;
+  movePreview.querySelector('[data-move-preview-count]').textContent=
+   eligible+' of '+members.length+' eligible';
+  movePreviewRows.replaceChildren(...members.map(member=>moveMemberRow(member)));
+  movePreview.hidden=false;
+  movePreviewRows.scrollTop=0;
+  moveDialog.scrollTop=0;
+  moveSubmit.disabled=!eligible;
+ }catch(error){
+  if(sequence!==movePreviewRequest) return;
+  moveError.textContent=error.message || 'The preview could not be read.';
+  moveError.hidden=false;
+ }
+ positionMoveDialog();
+ updateMoveScrollCue();
+}
+function refreshMoveSelection(){
+ if(!moveDialog.hasAttribute('data-shared-move')) return;
+ const member=moveMemberForSelection();
+ const canRemove=member?.override || pendingRemoval(moveHistoryByMember().get(member?.id));
+ moveFields.querySelector('[data-move-member-text]').textContent=moveMember.selectedOptions[0]?.textContent ?? '';
+ moveRemove.closest('[data-move-remove-row]').hidden=!canRemove;
+ if(!canRemove) moveRemove.checked=false;
+ moveProfile.disabled=moveRemove.checked;
+ moveFields.querySelector('[data-move-profile-label]').hidden=moveRemove.checked;
+ moveFields.querySelector('[data-move-inherited]').hidden=!moveRemove.checked;
+ updateMoveAccounts();
+ updateMoveWhen();
+ moveWhen.hidden=Boolean(moveButton.dataset.moveProfileEntry || moveMember.value || moveProfile.value || moveRemove.checked);
+ moveForm.querySelector('[data-move-instructions]').hidden=moveWhen.hidden;
+ void previewMove();
+}
+function receiptState(member){
+ if(member.state==='saved') return 'saved';
+ const proof=member.proof;
+ if(member.state==='proved' && proof && member.desired_profile && member.desired_account &&
+    member.revision!=null && proof.profile===member.desired_profile &&
+    proof.account===member.desired_account && proof.revision===member.revision) return 'proved';
+ return member.state==='failed' ? 'failed' : 'pending';
+}
+function outstandingReceipt(member){
+ const state=receiptState(member);
+ return state==='pending' || state==='failed';
+}
+function moveStateTone(state){
+ return state==='failed' ? 'error' : state==='pending' ? 'warning' : '';
+}
+function moveStateSummary(states){
+ return ['pending','failed','proved','saved'].filter(state=>states.includes(state))
+  .map(state=>states.filter(value=>value===state).length+' '+state).join(' · ');
+}
+function moveHistoryByMember(){
+ const history=new Map();
+ for(const receipt of moveReceipts.values()){
+  if(!history.has(receipt.member_id)) history.set(receipt.member_id,[]);
+  history.get(receipt.member_id).push(receipt);
+ }
+ return history;
+}
+function currentMoveRow(receipts,state){
+ const latest=receipts.at(-1), row=moveMemberRow(latest,state);
+ if(receipts.length===1) return row;
+ const history=document.createElement('details'), summary=document.createElement('summary');
+ const earlier=document.createElement('ul');
+ summary.textContent='Earlier moves for this member';
+ history.dataset.moveDetails='member-history:'+latest.member_id;
+ earlier.append(...receipts.slice(0,-1).reverse().map(receipt=>moveMemberRow(receipt,receiptState(receipt))));
+ history.append(summary,earlier);row.append(history);
+ return row;
+}
+function moveReceiptUpdate(published,reading){
+ if(published.member_id!==reading.member_id || !outstandingReceipt(published)) return published;
+ return {...published,state:reading.state,proof:reading.proof,reason:reading.reason};
+}
+function renderMoveReceipts(board=view){
+ const section=board.querySelector('[data-move-results]');
+ if(!section) return;
+ section.hidden=!moveReceipts.size;
+ const members=[...moveHistoryByMember().values()];
+ const states=members.map(receipts=>receiptState(receipts.at(-1)));
+ section.querySelector('[data-move-counts]').textContent=moveStateSummary(states);
+ const rows=section.querySelector('[data-move-result-rows]'), fresh=document.createDocumentFragment();
+ fresh.append(...members.map((receipts,index)=>currentMoveRow(receipts,states[index])));
+ const restore=rows.contains(document.activeElement) ? keepMoveFocus() : null;
+ keepMoveDetails(fresh,rows);
+ rows.replaceChildren(fresh);
+ restore?.();
+}
+async function readMoveReceipts(){
+ if(moveEndpoint){
+  const request=++moveDataRequest;
+  try{
+   const response=await fetch(location.pathname+'?view=move-data',{cache:'no-store',signal:pageRequestSignal()});
+   if(!response.ok) return;
+   const {members,accounts,profiles,receipts}=await response.json();
+   if(request!==moveDataRequest || moveButton || moveSaving) return;
+   Object.assign(moveEndpoint,{members,accounts,profiles,ready:true});
+   moveReceipts.clear();
+   for(const receipt of receipts){
+    moveReceipts.set(receipt.operation_id,receipt);
+    if(receipt.state==='pending' && receipt.scope && receipt.target){
+     const key=JSON.stringify([receipt.scope,receipt.target]);
+     moveRequests.set(key,{key,scope:receipt.scope,target:receipt.target,request_id:receipt.request_id,
+      preview_id:receipt.preview_id,members:[receipt],accepted:true});
+    }
+   }
+  }catch{
+   return;
+  }
+ }else if(moveAdapter?.read_move){
+  await Promise.all([...moveReceipts].map(async ([id,member])=>{
+   if(!outstandingReceipt(member)) return;
+   try{
+    const reading=await moveAdapter.read_move(id);
+    if(reading?.operation_id===id && reading.member_id===member.member_id && moveReceipts.get(id)===member){
+     moveReceipts.set(id,moveReceiptUpdate(member,reading));
+    }
+   }catch{
+    // Preserve the last result when a receipt is unavailable.
+   }
+  }));
+ }
+ for(const [key,draft] of moveRequests){
+  const receipts=[...moveReceipts.values()].filter(member=>member.request_id===draft.request_id);
+  if(draft.accepted && receipts.length && !receipts.some(outstandingReceipt)) moveRequests.delete(key);
+ }
+ renderMoveReceipts();
+ renderMemberProfiles();
+}
 function positionMoveDialog(){
- if(!moveButton) return;
+ if(!moveDialog.open) return;
+ if(movePreview?.hidden===false){
+  moveDialog.style.left='';moveDialog.style.top='';
+  return;
+ }
  const box=moveButton.getBoundingClientRect(), size=moveDialog.getBoundingClientRect();
  moveDialog.style.left=Math.max(8,Math.min(box.left,innerWidth-size.width-8))+'px';
  const below=box.bottom+4, above=box.top-size.height-4, bottomEdge=innerHeight-size.height-8;
@@ -2700,27 +3618,31 @@ function openMoveDialog(button){
  if(selected) close(true);
  closeQuota(false);
  const card=view.querySelector('[data-move-targets]');
- const {moveAccount:account,moveGroup:group,nextTarget:target}=button.dataset;
+ const {moveAccount:account,moveGroup:group,nextTarget:target,moveProfileEntry:entry,moveProfileKey:key}=button.dataset;
  const settings=JSON.parse(card.dataset.nextSettings), unavailable=settings===null;
  const targets=JSON.parse(card.dataset.moveTargets);
  const color=targets.find(([label])=>label===account)?.[2];
  const choices=targets.filter(([label])=>label!==account);
  if(target && !choices.some(([label])=>label===target)) choices.push([target,'','','default','','default','','']);
  moveButton=button;button.setAttribute('aria-expanded','true');
- moveDialog.querySelector('#move-title').textContent='Next move of '+group;
- moveForm.querySelector('[data-move-current]').replaceChildren('The '+group+' run on ',moveAccountName(account,color),' now.');
+ moveDialog.querySelector('#move-title').textContent=entry ? (key ? 'Next '+key+' job' : 'Move '+group)
+  : 'Next move of '+group;
+ const current=moveForm.querySelector('[data-move-current]');
+ current.hidden=Boolean(entry);
+ if(!entry) current.replaceChildren('The '+group+' run on ',moveAccountName(account,color),' now.');
  const source=moveForm.querySelector('[data-move-source]');
  source.textContent=account;source.style.color=color ?? '';
  moveChoices.replaceChildren();
  for(const field of moveForm.querySelectorAll('fieldset')){
-  field.hidden=unavailable;field.disabled=unavailable;
+  field.hidden=unavailable && !entry;field.disabled=field.hidden;
  }
- moveForm.querySelector('[data-move-instructions]').hidden=unavailable;
- moveForm.querySelector('[data-move-unavailable]').hidden=!unavailable;
- moveSubmit.disabled=unavailable;
- if(!unavailable){
-  moveChoices.append(...choices.map(choice=>moveChoice(choice,target)),moveChoice(['','','','default'],target));
-  const [percent,measure,reset,resetText]=settings[group] ?? [card.dataset.movePercent,'all-models','',''];
+ moveForm.querySelector('[data-move-instructions]').hidden=unavailable && !entry;
+ moveForm.querySelector('[data-move-unavailable]').hidden=!unavailable || Boolean(entry);
+ configureMoveFields(button,group);
+ moveSubmit.disabled=unavailable && !entry;
+ if(!unavailable || entry){
+  moveChoices.append(...choices.map(choice=>moveChoice(choice,target ?? '')),moveChoice(['','','','default'],target ?? ''));
+  const [percent,measure,reset,resetText]=settings?.[group] ?? [card.dataset.movePercent,'all-models','',''];
   movePercent.value=percent;
   moveForm.elements.namedItem('measure').value=measure;
   moveTargets=targets;moveSaved={target:target ?? '',reset,resetText};
@@ -2730,16 +3652,30 @@ function openMoveDialog(button){
  updateMoveWhen();
  if(moveSaved.reset && moveReset.dataset.reset===moveSaved.reset) moveReset.checked=true;
  updateMoveHint();
+ if(entry || !unavailable) refreshMoveSelection();
  moveDialog.showModal();positionMoveDialog();
- (moveChoices.querySelector(':checked') ?? moveCancel).focus({preventScroll:true});
+ const focus=entry ? (key || (moveMember.value && !moveRemove.checked) ? moveProfile : moveMember)
+  : moveChoices.querySelector(':checked') ?? moveCancel;
+ focus.focus({preventScroll:true});
+ if(moveDialog.hasAttribute('data-shared-move')) moveDialog.scrollTop=0;
  updates.abandon();
 }
 function keepMoveFocus(){
  const focused=document.activeElement;
+ if(focused?.matches('[data-move-profile-entry]')){
+  return ()=>findProfileEntry(focused.dataset)?.focus({preventScroll:true});
+ }
  if(focused?.matches('[data-next-button]')){
   const group=focused.dataset.moveGroup;
   return ()=>[...view.querySelectorAll('[data-next-button]')].find(button=>button.dataset.moveGroup===group)
    ?.focus({preventScroll:true});
+ }
+ if(focused?.matches('[data-close-move-progress]')){
+  return ()=>view.querySelector('[data-close-move-progress]')?.focus({preventScroll:true});
+ }
+ if(focused?.matches('[data-show-move-progress]')){
+  return ()=>[...document.querySelectorAll('[data-show-move-progress]')].find(button=>
+   button.dataset.showMoveProgress===focused.dataset.showMoveProgress)?.focus({preventScroll:true});
  }
  if(focused?.matches('[data-retry-move]')){
   const {retryMove,moveMember}=focused.dataset;
@@ -2847,7 +3783,7 @@ document.addEventListener('click',event=>{
  void saveMove({retry_move:button.dataset.retryMove,member:button.dataset.moveMember},button);
 });
 document.addEventListener('click',event=>{
- const button=event.target instanceof Element ? event.target.closest('[data-next-button]') : null;
+ const button=event.target instanceof Element ? event.target.closest('[data-next-button],[data-move-profile-entry]') : null;
  if(!button) return;
  if(!moveButton) openMoveDialog(button);
 });
@@ -2856,19 +3792,30 @@ document.addEventListener('keydown',event=>{
  if(!button || !['Enter',' '].includes(event.key)) return;
  event.preventDefault();button.click();
 });
-moveChoices.addEventListener('change',updateMoveWhen);
-for(const kind of ['input','change','click']) moveWhen.addEventListener(kind,updateMoveHint);
-// A typed percent, or a click on the percent or its measure, picks the percent choice.
+moveChoices.addEventListener('change',()=>{
+ moveAccountChosen=true;
+ updateMoveWhen();
+ if(moveDialog.hasAttribute('data-shared-move')) void previewMove();
+});
+moveAddOverride?.addEventListener('click',()=>{
+ moveAddOverride.hidden=true;moveFields.hidden=false;moveFields.disabled=false;
+ refreshMoveSelection();moveMember.focus({preventScroll:true});
+});
+moveFields?.addEventListener('change',refreshMoveSelection);
 for(const kind of ['input','change','click']){
- moveWhen.querySelector('[data-move-percent-body]').addEventListener(kind,()=>{moveWhenChoice('percent').checked=true;});
+ moveWhen.addEventListener(kind,event=>{
+  if(event.target.closest('[data-move-percent-body]')) moveWhenChoice('percent').checked=true;
+  updateMoveHint();
+  if(moveDialog.hasAttribute('data-shared-move') && moveTiming()!==movePreviewTiming) void previewMove();
+ });
 }
 moveCancel.addEventListener('click',closeMoveDialog);
 moveDialog.addEventListener('cancel',event=>{event.preventDefault();closeMoveDialog();});
 moveDialog.addEventListener('keydown',event=>{
  if(event.key==='Escape'){event.preventDefault();closeMoveDialog();return;}
  if(event.key!=='Tab') return;
- const stops=[...moveForm.querySelectorAll('input:not(:disabled),button:not(:disabled)')]
-  .filter(control=>control.type!=='radio' || control.checked);
+ const stops=[...moveForm.querySelectorAll('input:not(:disabled),button:not(:disabled),select:not(:disabled),summary,[tabindex="0"]')]
+  .filter(control=>!control.closest('[hidden]') && (control.type!=='radio' || control.checked));
  if(!stops.length){event.preventDefault();return;}
  const at=stops.indexOf(document.activeElement), step=event.shiftKey ? -1 : 1;
  if(at<0 || at+step<0 || at+step===stops.length){
@@ -2880,8 +3827,64 @@ function showMoveFailure(now,busy,focus,reason){
   : now ? 'The move did not start. Try again.' : reason || 'The settings were not saved. Try again.';
  moveError.hidden=false;positionMoveDialog();focus.focus({preventScroll:true});
 }
+async function submitSharedMove(){
+ const draft=moveDraft;
+ if(!draft) return;
+ const {key,scope,target,preview_id,request_id}=draft;
+ moveRequests.set(key,draft);
+ moveError.hidden=true;moveSaving=true;moveForm.setAttribute('aria-busy','true');
+ const controls=[...moveForm.querySelectorAll('fieldset:not(:disabled),button:not(:disabled)')];
+ for(const control of controls) control.disabled=true;
+ let accepted=false, reason='';
+ let refused=false;
+ try{
+  const result=await moveAdapter.apply_move({scope,target,preview_id,request_id});
+  const members=result.members ?? [];
+  const receipts=members.filter(member=>member.operation_id).map(member=>{
+   const previous=moveReceipts.get(member.operation_id);
+   const receipt=previous ? moveReceiptUpdate(previous,member)
+    : {...member,request_id,scope,target,profile_key:moveButton.dataset.moveProfileKey};
+   moveReceipts.set(member.operation_id,receipt);
+   return receipt;
+  });
+  renderMoveReceipts();
+  renderMemberProfiles();
+  const failed=members.find(member=>member.state==='failed');
+  if(failed || !receipts.length){
+   reason=failed?.reason || result.reason || '';
+   return;
+  }
+  draft.accepted=true;
+  if(!receipts.some(outstandingReceipt)) moveRequests.delete(key);
+  accepted=true;
+ }catch(error){
+  reason=error?.reason || (moveEndpoint ? 'The move result is unavailable. Try again.' : '');
+  if(error?.refused){
+   moveRequests.delete(key);moveDraft=null;movePreview.hidden=true;refused=true;
+  }
+ }finally{
+  for(const control of controls) control.disabled=false;
+  if(refused) moveSubmit.disabled=true;
+  moveSaving=false;moveForm.removeAttribute('aria-busy');
+  if(accepted){
+   closeMoveDialog();
+   if(!moveEndpoint) void readMoveReceipts();
+   void updates.refresh(true);
+  }
+  else{
+   moveError.textContent=reason;moveError.hidden=!reason;
+   positionMoveDialog();moveSubmit.focus({preventScroll:true});
+  }
+ }
+}
 async function submitMoveDialog(){
  if(!moveButton || moveSaving || moveSubmit.disabled) return;
+ const selection=moveSelection();
+ if(moveDialog.hasAttribute('data-shared-move') && (moveTiming()!==movePreviewTiming ||
+    (selection ? selection.key!==moveDraft?.key : !movePreview.hidden))){
+  void previewMove();return;
+ }
+ if(selection){await submitSharedMove();return;}
  const {moveGroup:group,nextTarget:savedTarget}=moveButton.dataset;
  const {target,when,percent,measure}=Object.fromEntries(new FormData(moveForm));
  const now=Boolean(target) && when==='now';
@@ -2972,10 +3975,12 @@ quotaClear.addEventListener('click',async()=>{
   if(!hold()) void updates.refresh(true);
  }
 });
+renderMemberProfiles();
+if(moveEndpoint || moveReceipts.size){renderMoveReceipts();void readMoveReceipts();}
 for(const name of ['resize','scroll']) addEventListener(name,()=>closeQuota(false),{passive:true});
 for(const name of ['resize','scroll']) addEventListener(name,positionMoveDialog,{passive:true});
 })();"""
-VERSION_PARTS = (POPUP, MOVE_DIALOG, QUOTA_PANEL, STYLE, SCRIPT)
+VERSION_PARTS = (POPUP, MOVE_DIALOG, MOVE_OVERRIDE_FIELDS, MOVE_PREVIEW, QUOTA_PANEL, STYLE, SCRIPT)
 SCRIPT_VERSION = page_version.script_version(*VERSION_PARTS)
 
 

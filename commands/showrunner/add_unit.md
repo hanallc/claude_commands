@@ -1,9 +1,9 @@
 ---
 description: Add and start a production unit.
-argument-hint: "<name> [--unit-type direct|merge|style]"
+argument-hint: "<name> [--unit-type direct|merge|style] [--profile FAMILY:MODEL:EFFORT] [--account ACCOUNT]"
 ---
 
-**Usage:** `/showrunner:add_unit <name> [--unit-type direct|merge|style]`
+**Usage:** `/showrunner:add_unit <name> [--unit-type direct|merge|style] [--profile FAMILY:MODEL:EFFORT] [--account ACCOUNT]`
 
 Run this command from the parent showrunner:
 
@@ -30,7 +30,25 @@ Admission writes the worktree to the staff row.
 Staff stores `unit_type` and selects `/unit:direct`, `/unit:merge`, or `/unit:style`.
 It writes the plan, port, and responsibilities to untracked `.unit.toml`.
 The director profile comes from `/default_models production.director`.
+Forward `--profile FAMILY:MODEL:EFFORT` for a new test unit under a test showrunner.
+Use `--account ACCOUNT` for the selected numbered workers account when the profile uses Codex.
+Retry the same command if profile publication is pending.
 Use `--resume` with `--cwd` to restore a stopped conversation.
 For a trust refusal, show its `Run:` command.
 The user runs that command on the launch account before a retry.
 Show the script's output and any refusal.
+
+### Test pilot results
+
+Use `add_unit.py --pilot-assignment` for a test parent, unit, and worker.
+Supply `--parent`, `--unit`, `--worker`, and `--receipt` with each operation.
+Supply `--parent-assignment-id` with each operation.
+Keep the receipt and forwarded result inside the test unit checkout.
+
+1. From the unit, run `reserve` before dispatch.
+2. Include the parent assignment ID in the task you dispatch with `assign.sh`.
+3. Request a JSON reply with `parent_assignment_id` and `result` before the worker's final `DONE` line.
+4. After worker acceptance, run `worker-result` with `--run` and the recorded reply as `--result-file`.
+5. Forward the JSON output, which includes the ordinary worker dispatch ID, to the parent.
+6. From the parent, run `acknowledge` with the forwarded JSON as `--result-file`.
+7. After an interruption, repeat `acknowledge` with the same result file.

@@ -1,6 +1,6 @@
 ---
 description: Show, pause, exit, resume, clone, retire, rename, move, reboot, restart, or stop sessions. Remove strays, transfer sessions, add producers, and set models.
-argument-hint: 'help | status [ACCOUNT] [--json] [--here] | pause NAME [--finish-step] [--keep-workers] --why TEXT | exit NAME [--finish-step] --why TEXT | pause --production SHOWRUNNER [--except UNIT ...] [--finish-step] [--keep-workers] --why TEXT | resume NAME [--why TEXT] [--to ACCOUNT] | resume PRODUCER --resend-opening-prompt | resume --production SHOWRUNNER | clone NAME NEW_NAME | retire NAME [--to PRODUCER] | rename OLD NEW [--to-doc PATH] [--to-branch NAME] | move SESSION_OR_GROUP ACCOUNT [--dry-run] [--why TEXT] | stop-move GROUP | reboot [--dry-run] | restart [ACCOUNT] [--all] [--dry-run] [--only ID[,ID...]] [--here] | stop SESSION [--dry-run] | stop --all [--dry-run] [--only ID[,ID...]] [--account ACCOUNT] | remove-stray NAME SESSION | transfer NAME [--model MODEL --effort EFFORT] | add-producer NAME [--model MODEL] [--effort EFFORT] [--job TEXT] | set-model ROLE MODEL [EFFORT]'
+argument-hint: 'help | status [ACCOUNT] [--json] [--here] | pause NAME [--finish-step] [--keep-workers] --why TEXT | exit NAME [--finish-step] --why TEXT | pause --production SHOWRUNNER [--except UNIT ...] [--finish-step] [--keep-workers] --why TEXT | resume NAME [--why TEXT] [--to ACCOUNT] | resume PRODUCER --resend-opening-prompt | resume --production SHOWRUNNER | clone NAME NEW_NAME | retire NAME [--to PRODUCER] | rename OLD NEW [--to-doc PATH] [--to-branch NAME] | move SESSION_OR_GROUP ACCOUNT [--dry-run] [--why TEXT] | stop-move GROUP | reboot [--dry-run] | restart [ACCOUNT] [--all] [--dry-run] [--only ID[,ID...]] [--here] | stop SESSION [--dry-run] | stop --all [--dry-run] [--only ID[,ID...]] [--account ACCOUNT] | remove-stray NAME SESSION | transfer NAME | add-producer NAME [--job TEXT] | set-model ROLE MODEL [EFFORT]'
 ---
 
 Use the `agents` program.
@@ -39,7 +39,7 @@ Use the `agents` program.
   A path that matches more than one staff row stops nothing.
 - `agents stop --all [--dry-run]`: save the live local staff rows, then stop them without a restart.
 - `agents remove-stray NAME SESSION`: remove a stray producer conversation on this machine.
-- `agents transfer NAME [--model MODEL --effort EFFORT]`: give the producer role NAME to the session that runs the command.
+- `agents transfer NAME`: give the producer role NAME to the session that runs the command.
 
 ## Clone a session
 
@@ -54,9 +54,10 @@ Send messages to the clone by its new name.
 
 ## Create a producer
 
-Use `agents add-producer NAME [--model MODEL] [--effort EFFORT] [--job TEXT]` to create a producer.
-The command uses `producer_defaults.model` in `config/models.conf`.
-It creates the README if needed and prints the staff id, account and tab.
+Use `agents add-producer NAME [--job TEXT]` to create a producer.
+Each producer starts with `producer_defaults.model` in `config/models.conf`. `agents set-model producers` writes it.
+
+The creation command creates the README if needed and prints the staff ID, account and tab.
 Repeat the command with the same options after an interruption.
 
 First admission adopts one proved live Claude session or Codex thread with the producer name.
@@ -70,7 +71,7 @@ Recovery adopts a different proved live session and removes the pending admissio
 Stop selects the producer row's `current_session` when several tabs have the same label.
 The Claude session registry proves a plain start without a session ID in its arguments.
 
-After you change a producer's family in `config/models.conf`, run `agents resume NAME`.
+After `producer_defaults.model` changes family, run `agents resume NAME` for each producer.
 The command stops the old conversation and closes its pane.
 It starts a fresh conversation in a new tab and binds it to the producer's row.
 Claude uses the producers account. Codex uses the workers account. `--to ACCOUNT` selects a different account.
@@ -94,6 +95,24 @@ A repeated command uses that record to complete failed steps.
 It deletes the cleanup record after every step completes.
 A repeated command prints `unchanged` when no cleanup record or selected resource remains.
 
+## Set a model
+
+`agents set-model units sol high` sets the group default. Add `--dry-run` to preview the change.
+Add `--member NAME` to select one member. Use a staff ID or `SHOWRUNNER/UNIT` to select a namesake unit.
+Use `agents set-model units --member STAFF_ID --remove-override` to remove the selected override.
+The command reports the inherited profile after removal.
+
+`astra-designer` and `astra-reviewer` save the role default and update live sessions for that role.
+The command reports each session that it cannot update.
+Use `--account` with `--dry-run` to check the selected numbered account in a group preview.
+`--request-id` identifies the request.
+Use the same request ID with `--preview-id` to submit or retry a model change.
+Use `agents move` for an account change.
+
+```sh
+agents set-model units sol high --account codex2 --request-id R --dry-run
+```
+
 ## Rename or retire a producer
 
 Use `agents rename OLD NEW` to rename a producer.
@@ -107,7 +126,7 @@ Repeat the command after the file exists.
 The command stops the conversation and closes its tab before it moves open List items.
 Open List items move to the selected producer, or to morty by default.
 Use `--to` only with a producer whose conversation is live.
-The command removes the producer key and staff record. It keeps the conversation files and document folder.
+The command removes the staff record. It keeps the conversation files and document folder.
 A producer clone needs no handoff.
 You cannot rename or retire morty.
 
@@ -136,6 +155,10 @@ Use a staff id, a staff path, or a unique name for rename.
 A bare name first selects the calling showrunner or unit and its direct children.
 A unit rename changes matching folder and branch suffixes.
 A unit or showrunner rename updates its worker agent names and pane labels to `<new>-<worker>`.
+For `i1716-` test roles, rename moves the named profile to the new encoded key.
+A test showrunner rename also moves qualified unit profiles in the same registry publication.
+The profile move requires test names for all affected members.
+A worker profile uses its staff ID, so rename keeps its key.
 Use `--to-branch NAME` for an explicit unit branch.
 Keep OLD and NEW equal to change that branch and migrate old qualified worker names.
 A showrunner document move requires both `--to-doc PATH` and `--to-branch NAME`.
@@ -156,7 +179,7 @@ A retirement refusal keeps both rows and prints the refusal text.
 The migration then continues with the next worker.
 An undecided prefix prints `/agents rename <id> <bare>`.
 A repeated run keeps completed changes and reports only unresolved rows.
-Repeat an interrupted rename to complete its saved move.
+Retry the same command to complete an interrupted rename.
 Show each anomaly and the final output.
 See `docs/as-built/production-rename.md` and `docs/as-built/unit-rename.md`.
 
@@ -174,7 +197,7 @@ See `docs/accounts.md` for account checks and refusals.
 Transfer runs in a session that has no staff row, on the producer's machine.
 It stops the old conversation and closes its tab. It keeps the row id, the document, and the message queue.
 It sets the row's session, account home, and launch folder, then restarts the caller as the producer.
-`--model` and `--effort` replace `[producers].NAME`; the caller supplies the family.
+The caller's family must match `producer_defaults.model`.
 A Claude caller must use the producers account, or the showrunners account while the producers group has no selection. The refusal gives the `agents move` command.
 After a failure, run the same command again.
 

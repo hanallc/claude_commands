@@ -25,7 +25,7 @@ from typing import cast, override
 from unittest.mock import MagicMock, patch
 
 from scripts.lib.py_floor_test_support import interpreter_cache_environment
-from scripts.lib import process_group
+from scripts.lib import process_group, process_start
 from scripts.lib.process_supervisor import launch
 from scripts.lib.helper_tree_test_support import verify_test_environment
 from scripts.lib.shell_test_support import refusing_bash_startup, shell_functions
@@ -305,9 +305,9 @@ class DescendantSignalTests(unittest.TestCase):
     def test_signals_a_grandchild_through_a_pidfd(self) -> None:
         if sys.platform != "linux":
             owner = os.getpid()
-            child = process_group.ProcessParentLink(owner, 100)
-            grandchild = process_group.ProcessParentLink(2, 101)
-            with (patch.object(process_group, "_read_process_parent", side_effect=(grandchild, child, child, grandchild)),
+            child = process_start.ProcessParentLink(owner, 100)
+            grandchild = process_start.ProcessParentLink(2, 101)
+            with (patch.object(process_start, "read_process_parent", side_effect=(grandchild, child, child, grandchild)),
                   patch.object(os, "pidfd_open", return_value=8, create=True),
                   patch.object(os, "close") as close,
                   patch.object(signal, "pidfd_send_signal", create=True) as send):
@@ -330,8 +330,8 @@ class DescendantSignalTests(unittest.TestCase):
 
     def test_refuses_the_callers_parent(self) -> None:
         parent = os.getppid()
-        link = process_group.ProcessParentLink(1, 100)
-        with (patch.object(process_group, "_read_process_parent", return_value=link),
+        link = process_start.ProcessParentLink(1, 100)
+        with (patch.object(process_start, "read_process_parent", return_value=link),
               patch.object(os, "pidfd_open", return_value=8, create=True),
               patch.object(os, "close") as close,
               patch.object(signal, "pidfd_send_signal", create=True) as send):
@@ -342,9 +342,9 @@ class DescendantSignalTests(unittest.TestCase):
                 close.assert_called_once_with(8)
 
     def test_refuses_a_reused_pid(self) -> None:
-        original = process_group.ProcessParentLink(os.getpid(), 100)
-        replacement = process_group.ProcessParentLink(os.getpid(), 101)
-        with (patch.object(process_group, "_read_process_parent", side_effect=(original, replacement)),
+        original = process_start.ProcessParentLink(os.getpid(), 100)
+        replacement = process_start.ProcessParentLink(os.getpid(), 101)
+        with (patch.object(process_start, "read_process_parent", side_effect=(original, replacement)),
               patch.object(os, "pidfd_open", return_value=8, create=True),
               patch.object(os, "close") as close,
               patch.object(signal, "pidfd_send_signal", create=True) as send):

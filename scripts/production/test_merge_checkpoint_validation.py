@@ -180,8 +180,9 @@ with (state / "validation-locks").open("a") as output:
         self.assertEqual(result.process.returncode, 1)
         self.assert_stopped_before_merge(result, "held", "checkpoint(alpha): grid fades: no Change-Review line")
         self.assertIn(sha[:change_review.SHORT], result.process.stdout)
-        self.assertIn("a plain commit, not a merge: a merge may carry only `Change-Review: none` lines", result.process.stdout)
-        self.assertIn(change_review.COVERS, result.process.stdout)
+        self.assertIn("change review: held — commits without a Change-Review line:", result.process.stdout)
+        self.assertIn("Make a plain commit with Change-Review lines that describe the change.", result.process.stdout)
+        self.assertIn(f"Add a `{change_review.COVERS}: <hash>` line for each listed commit.", result.process.stdout)
     def test_a_visible_checkpoint_without_an_image_is_held_before_merge(self) -> None:
         line = "Change-Review: The grid fades | Open Hana | The grid appears"
         with mock.patch.dict(self.env, {"GIT_COMMITTER_DATE": "2026-11-16T00:00:00-05:00",
@@ -227,18 +228,26 @@ with (state / "validation-locks").open("a") as output:
         self.assertNotIn("change review: drift", result.process.stdout)
         self.assertEqual(self.git("status", "--porcelain"), "")
     def test_a_production_without_a_list_writes_no_rows(self) -> None:
-        for message, count in (("checkpoint(alpha): grid fades\n\nChange-Review: none — the merge script", 1),
-                               ("Show waiting and starting session states", 0),
-                               ("Show waiting and starting session states\n\n"
-                                + "Change-Review: Sessions show waiting | Read the session list | The state reads waiting | image 012345abcdef", 1)):
+        for message in ("checkpoint(alpha): grid fades\n\nChange-Review: none — the merge script",
+                        "Show waiting and starting session states\n\n"
+                        + "Change-Review: Sessions show waiting | Read the session list | The state reads waiting | image 012345abcdef"):
             with self.subTest(message=message):
                 sha = self.dated_checkpoint(message)
                 result = self.run_checkpoint(sha)
                 self.assertEqual(result.process.returncode, 0, result.process.stderr + result.process.stdout)
                 self.assertIn("change review: ok — the production doc has no Change review line; no rows written",
                               result.process.stdout)
-                self.assertIn(f"change review: ok — {count} unit commit(s) carry their Change-Review lines",
+                self.assertIn("change review: ok — 1 unit commit(s) carry their Change-Review lines",
                               result.process.stdout)
+
+    def test_a_production_without_a_list_holds_code_without_a_change_review_line(self) -> None:
+        message = "Show waiting and starting session states"
+        sha = self.dated_checkpoint(message)
+        result = self.run_checkpoint(sha)
+        self.assertEqual(result.process.returncode, 1, result.process.stdout + result.process.stderr)
+        self.assert_stopped_before_merge(result, "held", f"{sha[:8]} {message}: no Change-Review line")
+        self.assertNotIn("change review: ok", result.process.stdout)
+
     def test_absent_optional_fields_default_to_validate_push_without_promotion(self) -> None:
         self.push = ""
         self.production_doc()

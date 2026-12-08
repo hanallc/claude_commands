@@ -8,6 +8,7 @@ except FileNotFoundError:
 import fcntl
 import hashlib
 import json
+import math
 import os
 import re
 import shlex
@@ -25,7 +26,7 @@ from time import time
 from typing import TYPE_CHECKING, NotRequired, TypedDict, cast
 from uuid import uuid4
 
-from scripts.lib import conf
+from scripts.lib import conf, file_lock, operation_deadline
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.user_zone import user_zone
 
@@ -34,6 +35,7 @@ if TYPE_CHECKING:
 
 
 URGENT_PREFIX = "URGENT:"
+DIRECTOR_BATCH_PREFIX = "director:"
 RELEASED_AT = "Released at "
 PAUSE_NOTICE = "Finish your current turn. Hold at the prompt. Do not start new work. Wait for agents resume."
 PAUSE_CONTINUATION = "Continue where you stopped."
@@ -59,6 +61,11 @@ class ReviewMessage:
     message_id: str = field(default_factory=lambda: str(uuid4()), compare=False)
 
 
+@dataclass(frozen=True, kw_only=True)
+class DirectorReviewMessage(ReviewMessage):
+    sender_staff_id: StaffId
+
+
 def message_state_directory() -> Path:
     return Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state") / "message"
 
@@ -66,6 +73,10 @@ def message_state_directory() -> Path:
 @contextmanager
 def lock_message_state(directory: Path) -> Generator[None]:
     directory.mkdir(parents=True, exist_ok=True)
+    if _try_director_release_locks.get():
+        with _file_lock(directory / ".lock", fcntl.LOCK_EX):
+            yield
+        return
     with (directory / ".lock").open("w", encoding="utf-8") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         yield
@@ -135,6 +146,10 @@ class BatchRecipientKey:
     def state_path(self) -> Path:
         return _batch_directory() / (self.value + ".json")
 
+    @classmethod
+    def director(cls, session: str) -> BatchRecipientKey:
+        return cls(DIRECTOR_BATCH_PREFIX + session)
+
 
 @dataclass(frozen=True)
 class ProducerReleaseTime:
@@ -185,6 +200,21 @@ class BatchWait(Enum):
     """When kept messages to one recipient go out."""
     GROUP = "group"  # A producer: every normal message waits for its group.
     WHILE_TYPING = "while_typing"  # A showrunner: messages wait only while nate types in its tab.
+    DIRECTOR = "director"
+
+
+@dataclass(frozen=True)
+class DirectorBatchGeneration:
+    pid: int
+    started: str
+
+
+class NoDirectorBatchGeneration(Enum):
+    UNPROVED = "the original process generation is unavailable"
+
+
+class NoDirectorBatchOwner(Enum):
+    UNSAVED = "the group has no saved staff ID"
 
 
 class NoBatchWait(Enum):
@@ -209,6 +239,8 @@ class RecipientBatchState:
     legacy_sources: tuple[str, ...] = ()
     release_legacy: bool = False
     wait: BatchWait = BatchWait.GROUP
+    generation: DirectorBatchGeneration | NoDirectorBatchGeneration = NoDirectorBatchGeneration.UNPROVED
+    director_owner: StaffId | NoDirectorBatchOwner = NoDirectorBatchOwner.UNSAVED
 
     @property
     def committed(self) -> tuple[ReviewMessage, ...]:
@@ -226,8 +258,20 @@ class AlreadyKeptForReview:
     """A saved message already owns this key."""
 
 
+class DirectorTimerUnavailable(RuntimeError):
+    """The message needs direct delivery."""
+
+
+class DirectorReleaseLockBusy(TimeoutError):
+    """A lock prevented the director group release."""
+
+
 def producer_batch_minutes() -> float:
     return conf.read("send").number("producer_batch_minutes")
+
+
+def director_batch_bytes() -> int:
+    return conf.read("send").whole("director_batch_bytes")
 
 
 def _review_root() -> Path:
@@ -246,9 +290,28 @@ def held_file(key: BatchRecipientKey) -> Path:
     return _legacy_hold_directory() / (key.value + ".held.md")
 
 
+_try_director_release_locks: ContextVar[bool] = ContextVar("try_director_release_locks", default=False)
+
+
+@contextmanager
+def try_director_release_locks() -> Generator[None]:
+    token = _try_director_release_locks.set(True)
+    try:
+        yield
+    finally:
+        _try_director_release_locks.reset(token)
+
+
 @contextmanager
 def _file_lock(path: Path, mode: int) -> Generator[None]:
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if mode == fcntl.LOCK_EX and _try_director_release_locks.get():
+        operation_deadline.check()
+        with file_lock.exclusive(path, wait=False) as acquired:
+            if acquired is file_lock.LockResult.BUSY:
+                raise DirectorReleaseLockBusy(f"the lock {path.name} is busy")
+            yield
+        return
     with path.open("a") as lock:
         fcntl.flock(lock, mode)
         yield
@@ -281,6 +344,9 @@ def _read_state(path: Path) -> RecipientBatchState:
 
 
 def _decode_state(path: Path, value: dict[str, object]) -> RecipientBatchState:
+    from scripts.production.staff import StaffId
+
+    owner = value.get("director_owner")
     typed = value.get("typed_at")
     typed_at: float | NoTypedPrompt = NoTypedPrompt.UNRECORDED
     if isinstance(typed, (int, float)):
@@ -291,20 +357,20 @@ def _decode_state(path: Path, value: dict[str, object]) -> RecipientBatchState:
             typed_at = float(prompt.read_text(encoding="utf-8"))
         except FileNotFoundError:
             pass
-    messages = _read_messages(cast(list[dict[str, str | float | bool]], value.get("messages", [])))
+    messages = read_review_messages(value.get("messages", []))
     releasing: ReservedMessageBatch | NoReservedMessageBatch = NoReservedMessageBatch.EMPTY
     release = cast(dict[str, object], value.get("releasing") or {})
     if release:
         releasing = ReservedMessageBatch(str(release["id"]),
-                                  _read_messages(cast(list[dict[str, str | float | bool]], release["messages"])),
+                                  read_review_messages(release["messages"]),
                                   str(release.get("urgent_id", "")))
-    legacy = _read_messages(cast(list[dict[str, str | float | bool]], value.get("reserved", [])))
+    legacy = read_review_messages(value.get("reserved", []))
     timer: ScheduledProducerTimer | NoScheduledProducerTimer = NoScheduledProducerTimer.UNSCHEDULED
     timer_record = cast(dict[str, object], value.get("timer") or {})
     if timer_record:
         timer = ScheduledProducerTimer(str(timer_record["unit"]), ProducerReleaseTime(cast(float, timer_record["epoch"])))
     paused = tuple(SavedBatchPauseTransfer(str(item["receipt"]), str(item["resume_key"]),
-                       _read_messages(cast(list[dict[str, str | float | bool]], item["messages"])),
+                       read_review_messages(item["messages"]),
                        str(item.get("urgent_id", "")))
                    for item in cast(list[dict[str, object]], value.get("paused", [])))
     saved = (*legacy, *messages)
@@ -312,22 +378,33 @@ def _decode_state(path: Path, value: dict[str, object]) -> RecipientBatchState:
         saved = tuple(item if item.message_id else replace(item, message_id=hashlib.sha256(
             f"{path.name}:{index}:{json.dumps(asdict(item), sort_keys=True)}".encode()).hexdigest())
             for index, item in enumerate(saved))
+    generation = cast(dict[str, object], value.get("generation") or {})
+    pid, started = generation.get("pid"), generation.get("started")
     return RecipientBatchState(typed_at, saved, releasing,
                               value.get("ready") is True or value.get("release_pending") is True, timer, paused,
                               tuple(cast(list[str], value.get("legacy_sources", []))),
                               value.get("release_legacy") is True,
-                              BatchWait.WHILE_TYPING if value.get("wait") == BatchWait.WHILE_TYPING.value
-                              else BatchWait.GROUP)
+                              next((wait for wait in BatchWait if wait.value == value.get("wait")), BatchWait.GROUP),
+                              DirectorBatchGeneration(pid, started)
+                              if isinstance(pid, int) and isinstance(started, str)
+                              else NoDirectorBatchGeneration.UNPROVED,
+                              StaffId(owner) if isinstance(owner, str) and owner else NoDirectorBatchOwner.UNSAVED)
 
 
-def _read_messages(messages: list[dict[str, str | float | bool]]) -> tuple[ReviewMessage, ...]:
-    return tuple(
-        ReviewMessage(str(item["sender"]), float(item["sent"]), str(item["text"]),
-                      str(item.get("native_id", "unavailable")), str(item.get("key", "")),
-                      str(item.get("key_recipient", "")),
-                      item.get("once_per_key", str(item.get("key", "")).startswith("agents-resume:")) is True,
-                      str(item.get("message_id", "")))
-        for item in messages)
+def read_review_messages(value: object) -> tuple[ReviewMessage, ...]:
+    from scripts.production.staff import StaffId
+
+    messages: list[ReviewMessage] = []
+    for item in cast(list[dict[str, str | float | bool]], value):
+        key = str(item.get("key", ""))
+        fields = (str(item["sender"]), float(item["sent"]), str(item["text"]),
+                  str(item.get("native_id", "unavailable")), key, str(item.get("key_recipient", "")),
+                  item.get("once_per_key", key.startswith("agents-resume:")) is True,
+                  str(item.get("message_id", "")))
+        sender = item.get("sender_staff_id")
+        messages.append(DirectorReviewMessage(*fields, sender_staff_id=StaffId(sender))
+                        if isinstance(sender, str) and sender else ReviewMessage(*fields))
+    return tuple(messages)
 
 
 def _write_state(path: Path, state: RecipientBatchState) -> None:
@@ -343,6 +420,10 @@ def _write_state(path: Path, state: RecipientBatchState) -> None:
               "legacy_sources": state.legacy_sources,
               "release_legacy": state.release_legacy,
               "wait": state.wait.value}
+    if isinstance(state.generation, DirectorBatchGeneration):
+        record["generation"] = asdict(state.generation)
+    if not isinstance(state.director_owner, NoDirectorBatchOwner):
+        record["director_owner"] = state.director_owner
     write_text_atomic(path, json.dumps(record), new_file_mode=0o600)
 
 
@@ -413,6 +494,8 @@ def sweep_legacy_reviews(read_staff: Callable[[], StaffSnapshot], *,
 def kept_once(key: str) -> bool:
     """Recover acceptance from a saved batch or pause file."""
     for path in (*_batch_directory().glob("*.json"), *_legacy_hold_directory().glob("*.json")):
+        if path.name.startswith(DIRECTOR_BATCH_PREFIX):
+            continue
         try:
             state = _read_state(path)
         except (OSError, ValueError, TypeError, KeyError):
@@ -442,7 +525,7 @@ _pause_locks: ContextVar[frozenset[tuple[int, int, Path]]] = ContextVar("pause_l
 
 
 @contextmanager
-def pause_lock(identity: StaffId) -> Generator[None]:
+def pause_lock(identity: StaffId, *, timeout: float = math.inf) -> Generator[None]:
     """Serialize deliveries and let a nested send reuse its thread's lock."""
     path = _pause_lock_path(identity)
     owner = (os.getpid(), get_ident(), path)
@@ -450,7 +533,15 @@ def pause_lock(identity: StaffId) -> Generator[None]:
     if owner in active:
         yield
         return
-    with _file_lock(path, fcntl.LOCK_EX):
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with ExitStack() as locks:
+        if timeout == math.inf:
+            _ = locks.enter_context(_file_lock(path, fcntl.LOCK_EX))
+        elif locks.enter_context(file_lock.exclusive_within(path, timeout)) is file_lock.LockResult.BUSY:
+            error = "deadline passed while waiting for the conversation lock"
+            if _try_director_release_locks.get():
+                raise DirectorReleaseLockBusy(error)
+            raise TimeoutError(error)
         token = _pause_locks.set(active | {owner})
         try:
             yield
@@ -493,39 +584,6 @@ def _pause_once_key(key: str) -> str:
 
 
 @dataclass(frozen=True)
-class LocalPauseHold:
-    """This machine holds the message."""
-
-
-@dataclass(frozen=True)
-class PeerPauseHold:
-    """The named peer holds the message."""
-
-    alias: str
-
-
-@dataclass(frozen=True)
-class UnknownPauseLocation:
-    """The saved answer does not name the machine."""
-
-
-type PauseLocation = LocalPauseHold | PeerPauseHold | UnknownPauseLocation
-
-
-@dataclass(frozen=True)
-class PauseReviewDelivery:
-    recipient: str
-    key: str
-
-    def marker(self) -> str:
-        return "pause-review-delivery:" + json.dumps([self.recipient, self.key])
-
-    def path(self) -> Path:
-        digest = hashlib.sha256(self.marker().encode()).hexdigest()
-        return _pause_root() / "review-delivery" / digest
-
-
-@dataclass(frozen=True)
 class PauseHeldMessage:
     message: ReviewMessage
     receipt: str
@@ -546,6 +604,17 @@ class PauseFiles:
     identity: StaffId
     continuation_key: str
 
+    @classmethod
+    def for_key(cls, key: str) -> PauseFiles | None:
+        from scripts.production.staff import StaffId
+
+        continuation = key.removeprefix("pause-followup:")
+        suffix = continuation.removeprefix("agents-resume:")
+        identity, _, stamp = suffix.partition(":")
+        if suffix != continuation and identity and stamp:
+            return cls(StaffId(identity), continuation)
+        return None
+
     @property
     def followup_key(self) -> str:
         return f"pause-followup:{self.continuation_key}"
@@ -559,6 +628,10 @@ class PauseFiles:
     def sealed_path(self) -> Path:
         digest = hashlib.sha256(self.continuation_key.encode()).hexdigest()
         return _pause_root() / f"{digest}.closed.md"
+
+    @property
+    def followup_path(self) -> Path:
+        return self.sealed_path.with_suffix("").with_suffix(".next.md")
 
     def restore_legacy(self) -> None:
         legacy = self.sealed_path.with_suffix("").with_suffix(".held.md")
@@ -594,7 +667,7 @@ class PauseFiles:
         late = self.late_messages()
         if not late:
             return NoPauseFollowup()
-        path = self.sealed_path.with_suffix("").with_suffix(".next.md")
+        path = self.followup_path
         write_text_atomic(path, late, new_file_mode=0o600)
         return PauseFollowup(path, self.followup_key)
 
@@ -611,15 +684,6 @@ class DirectorPauseHold(PauseFiles):
             self.restore_legacy()
             _ = _file_once(self.path, tuple(replace(item.message, key=item.receipt) for item in messages),
                            _release_header(at))
-
-    def keep_review_delivery(self, message: ReviewMessage, at: float) -> None:
-        delivery = PauseReviewDelivery(self.identity, message.key)
-        path = delivery.path()
-        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        write_text_atomic(path, self.continuation_key, new_file_mode=0o600)
-        held = (PauseHeldMessage.incoming(message) if message.once_per_key
-                else PauseHeldMessage(message, delivery.marker()))
-        self.keep((held,), at)
 
     def continuation_notice(self) -> str:
         if not self.sealed_path.exists():
@@ -661,154 +725,6 @@ def continuation_accepted(key: str, directory: Path) -> bool:
     return bool(state.get("once_accepted") or state.get("once_confirmed"))
 
 
-def released_pause_reviews(deliveries: set[PauseReviewDelivery], directory: Path) -> set[PauseReviewDelivery]:
-    """Confirm reviews that an accepted pause file contains."""
-    if not deliveries:
-        return set()
-    tracked: dict[PauseReviewDelivery, str] = {}
-    for delivery in deliveries:
-        try:
-            tracked[delivery] = delivery.path().read_text(encoding="utf-8")
-        except (OSError, UnicodeError):
-            continue
-    state = read_message_keys(directory)
-    keys = cast(dict[str, object], state) if isinstance(state, dict) else {}
-    contents: dict[Path, str] = {}
-    released: set[PauseReviewDelivery] = set()
-    for delivery, continuation in tracked.items():
-        digest = hashlib.sha256(continuation.encode()).hexdigest()
-        for key, suffix in ((continuation, ".closed.md"), ("pause-followup:" + continuation, ".next.md")):
-            entry = keys.get(key)
-            if not isinstance(entry, dict):
-                continue
-            receipt = cast(dict[str, object], entry)
-            if not (receipt.get("once_accepted") or receipt.get("once_confirmed")):
-                continue
-            path = _pause_root() / (digest + suffix)
-            if path not in contents:
-                try:
-                    contents[path] = path.read_text(encoding="utf-8")
-                except (OSError, UnicodeError):
-                    contents[path] = ""
-            if any(_key_marker(marker) in contents[path]
-                   for marker in (delivery.marker(), _pause_once_key(delivery.key))):
-                released.add(delivery)
-                break
-    released.update(_released_legacy_reviews(deliveries - tracked.keys(), directory, keys))
-    return released
-
-
-@dataclass(frozen=True)
-class LegacyPauseMessage:
-    file: str
-    sent: str
-    text: str
-    native_id: str
-
-
-def _released_legacy_reviews(deliveries: set[PauseReviewDelivery], directory: Path,
-                             keys: dict[str, object]) -> set[PauseReviewDelivery]:
-    """Match old holds to an accepted continuation with their send log entry."""
-    if not deliveries:
-        return set()
-    recipients = {delivery.recipient for delivery in deliveries}
-    files: dict[str, list[tuple[Path, datetime]]] = {}
-    for key, entry in keys.items():
-        if not isinstance(entry, dict):
-            continue
-        receipt = cast(dict[str, object], entry)
-        if not (receipt.get("once_accepted") or receipt.get("once_confirmed")):
-            continue
-        continuation = key.removeprefix("pause-followup:")
-        prefix, _, reference = continuation.partition(":")
-        recipient, _, since = reference.partition(":")
-        if prefix != "agents-resume" or recipient not in recipients:
-            continue
-        try:
-            paused_at = datetime.fromisoformat(since)
-            if paused_at.tzinfo is None:
-                continue
-        except ValueError:
-            continue
-        suffix = ".closed.md" if key == continuation else ".next.md"
-        digest = hashlib.sha256(continuation.encode()).hexdigest()
-        files.setdefault(recipient, []).append((_pause_root() / (digest + suffix), paused_at))
-    if not files:
-        return set()
-    messages: dict[str, set[LegacyPauseMessage]] = {
-        delivery.key: set() for delivery in deliveries if delivery.recipient in files
-    }
-    hold_names = {PauseFiles(cast("StaffId", recipient), "").path.name for recipient in files}
-    matching_keys: dict[LegacyPauseMessage, set[str]] = {}
-    try:
-        with (directory / "log.jsonl").open(encoding="utf-8", errors="replace") as stream:
-            for line in stream:
-                try:
-                    row = cast(object, json.loads(line))
-                except ValueError:
-                    continue
-                if not isinstance(row, dict):
-                    continue
-                fields = cast(dict[str, object], row)
-                key = fields.get("key")
-                if not isinstance(key, str) or not key.startswith("review:") or fields.get("outcome") != "kept":
-                    continue
-                message = _legacy_pause_message(fields)
-                if message is None or message.file not in hold_names:
-                    continue
-                matching_keys.setdefault(message, set()).add(key)
-                if key in messages:
-                    messages[key].add(message)
-    except OSError:
-        pass
-    released: set[PauseReviewDelivery] = set()
-    for delivery in deliveries:
-        if delivery.recipient not in files:
-            continue
-        hold = PauseFiles(cast("StaffId", delivery.recipient), "").path.name
-        for path, paused_at in files[delivery.recipient]:
-            try:
-                written_at = datetime.fromtimestamp(path.stat().st_mtime, timezone.utc)
-                contents = path.read_text(encoding="utf-8")
-            except (OSError, UnicodeError):
-                continue
-            if (_key_marker(_pause_once_key(delivery.key)) in contents
-                    or any(_legacy_message_in_pause(message, paused_at, written_at, contents)
-                           for message in messages[delivery.key]
-                           if message.file == hold and len(matching_keys[message]) == 1)):
-                released.add(delivery)
-                break
-    return released
-
-
-def _legacy_pause_message(row: dict[str, object]) -> LegacyPauseMessage | None:
-    detail, sent, text, native_id = (row.get(field) for field in ("detail", "time", "text", "sender_native_id"))
-    if not (isinstance(detail, str) and isinstance(sent, str) and isinstance(text, str)
-            and isinstance(native_id, str)):
-        return None
-    member, _, path = detail.partition("; held in ")
-    if member.endswith(" is paused") and path:
-        return LegacyPauseMessage(Path(path).name, sent, text, native_id)
-    return None
-
-
-def _legacy_message_in_pause(message: LegacyPauseMessage, paused_at: datetime,
-                             written_at: datetime, contents: str) -> bool:
-    try:
-        sent_at = datetime.fromisoformat(message.sent)
-    except ValueError:
-        return False
-    if sent_at.tzinfo is None or not paused_at <= sent_at <= written_at:
-        return False
-    header = "\n" + _release_header(sent_at.timestamp()) + " ("
-    preview = message.text if message.text.startswith(URGENT_PREFIX) else f"{URGENT_PREFIX} {message.text}"
-    body = "\n".join("   " + line for line in quote_sender_lines(preview).splitlines())
-    expected = f"\n   Sender native id: {message.native_id}\n{body}"
-    separator = "\n" + RELEASED_AT
-    return any((separator + section).startswith(header) and section.rstrip("\n").endswith(expected)
-               for section in ("\n" + contents).split(separator)[1:])
-
-
 def _zone_time(at: datetime, form: str, *, unreadable: str) -> str:
     """Give the time in the user zone; on an unreadable zone, print `unreadable` and the error."""
     try:
@@ -834,16 +750,30 @@ def quote_sender_lines(text: str) -> str:
     return re.sub(r"(?m)^([^\S\n]*Sender native id:)", r"> \1", normalized)
 
 
-def numbered_entries(messages: tuple[ReviewMessage, ...]) -> str:
+def numbered_entries(messages: tuple[ReviewMessage, ...], *, fallback_utc: bool = False) -> str:
     """Number the messages in sent order with sender, Sent line, reply address and text."""
     entries: list[str] = []
     for item in sorted(messages, key=lambda item: item.sent):
-        stamp = sent_line(datetime.fromtimestamp(item.sent, timezone.utc)).replace("\n", "\n   ")
+        at = datetime.fromtimestamp(item.sent, timezone.utc)
+        stamp = sent_line(at)
+        if not stamp and fallback_utc:
+            stamp = f"\nSent: {at:%H:%M} UTC"
+        stamp = stamp.replace("\n", "\n   ")
         sender = " ".join(item.sender.splitlines())
         body = "\n".join("   " + line for line in quote_sender_lines(item.text).splitlines())
         native_id = " ".join(item.native_id.splitlines())
         entries.append(f"{len(entries) + 1}. {sender}{stamp}\n   Sender native id: {native_id}\n{body}")
     return "\n\n".join(entries)
+
+
+def director_batch_text(messages: tuple[ReviewMessage, ...]) -> str:
+    return "Grouped messages\n\n" + numbered_entries(messages, fallback_utc=True)
+
+
+def director_batch_fits(key: BatchRecipientKey, message: ReviewMessage) -> bool:
+    with _locked(key.state_path):
+        state = _read_state(key.state_path)
+    return len(director_batch_text((*state.messages, message)).encode("utf-8")) <= director_batch_bytes()
 
 
 def held_notice(count: int, path: Path, header: str) -> str:
@@ -923,6 +853,8 @@ def _release_time(state: RecipientBatchState) -> ProducerReleaseTime | NoReserve
     if not state.messages:
         return NoReservedMessageBatch.EMPTY
     first = min(item.sent for item in state.messages)
+    if state.wait is BatchWait.DIRECTOR:
+        return ProducerReleaseTime(first + conf.read("send").number("session_batch_minutes") * 60)
     if state.wait is BatchWait.WHILE_TYPING:
         # Only nate's input moves the time: with no input on record the group is due at once.
         return ProducerReleaseTime(first if isinstance(state.typed_at, NoTypedPrompt)
@@ -951,7 +883,7 @@ def _timer_command(command: list[str]) -> list[str]:
 def _run_timer(command: list[str], *, report_failure: bool = True) -> bool:
     try:
         outcome = subprocess.run(_timer_command(command), stdin=subprocess.DEVNULL, capture_output=True,
-                                 text=True, timeout=2, check=False)
+                                 text=True, timeout=operation_deadline.remaining(2), check=False)
         if outcome.returncode == 0:
             return True
         if report_failure:
@@ -966,9 +898,8 @@ def _timer_active(unit: str) -> bool:
     return _run_timer(["systemctl", "--user", "is-active", "--quiet", f"{unit}.timer"], report_failure=False)
 
 
-def _stop_timer(unit: str) -> None:
-    if _timer_active(unit):
-        _ = _run_timer(["systemctl", "--user", "stop", f"{unit}.timer"])
+def _stop_timer(unit: str) -> bool:
+    return not _timer_active(unit) or _run_timer(["systemctl", "--user", "stop", f"{unit}.timer"])
 
 
 def _timer_prefix(key: BatchRecipientKey) -> str:
@@ -976,8 +907,12 @@ def _timer_prefix(key: BatchRecipientKey) -> str:
     return f"producer-batch-{digest}-"
 
 
+def batch_retry_seconds() -> int:
+    return conf.read("send").whole("director_batch_retry_seconds")
+
+
 def _schedule(key: BatchRecipientKey, state: RecipientBatchState, release: ProducerReleaseTime, *,
-              replace_active: bool = False) -> RecipientBatchState:
+              replace_active: bool = False, require_timer: bool = False) -> RecipientBatchState:
     timer = state.timer
     if (not replace_active and isinstance(timer, ScheduledProducerTimer)
             and (timer.release == release or timer.release.epoch <= time()
@@ -995,41 +930,78 @@ def _schedule(key: BatchRecipientKey, state: RecipientBatchState, release: Produ
         environment = [f"--setenv={name}={os.environ[name]}" for name in ("XDG_STATE_HOME", "CONF_DIR") if name in os.environ]
     delay = max(0.001, release.epoch - time())
     if not _run_timer(["systemd-run", "--user", "--collect", f"--unit={unit}",
-                       f"--on-active={delay:.6f}s", "--on-unit-inactive=30s",
+                       f"--on-active={delay:.6f}s", f"--on-unit-inactive={batch_retry_seconds()}s",
                        "--timer-property=AccuracySec=1ms", *environment, *command]):
+        if require_timer:
+            raise DirectorTimerUnavailable()
         return state
     scheduled = replace(state, timer=ScheduledProducerTimer(unit, release))
     try:
         _write_state(key.state_path, scheduled)
     except OSError as error:
         print(f"producer batch timer: {error}", file=sys.stderr)
+        if require_timer:
+            raise DirectorTimerUnavailable() from error
         return state
     if isinstance(timer, ScheduledProducerTimer):
-        _stop_timer(timer.unit)
+        _ = _stop_timer(timer.unit)
     return scheduled
+
+
+def _director_pause_transfer_is_saved(transfer: SavedBatchPauseTransfer) -> bool:
+    files = PauseFiles.for_key(transfer.resume_key)
+    if files is None:
+        raise ValueError("the director group has an invalid continuation key")
+    sealed = files.followup_path if transfer.resume_key == files.followup_key else files.sealed_path
+    markers = tuple(_key_marker(PauseHeldMessage.incoming(item).receipt) for item in transfer.messages)
+    for path in (files.path, sealed):
+        try:
+            contents = path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            continue
+        if all(marker in contents for marker in markers):
+            return True
+    return False
 
 
 def _pause_transfer_needs_recovery(key: BatchRecipientKey, state: RecipientBatchState) -> bool:
     from scripts.production import staff
 
+    if key.value.startswith(DIRECTOR_BATCH_PREFIX):
+        return any(not _director_pause_transfer_is_saved(transfer) for transfer in state.paused)
     return bool(state.paused) and not PauseFiles(staff.StaffId(key.value), state.paused[0].resume_key).path.exists()
 
 
-def _schedule_pending(key: BatchRecipientKey, state: RecipientBatchState, at: float) -> RecipientBatchState:
+def _stop_completed_timer(key: BatchRecipientKey, state: RecipientBatchState, *,
+                          unit: str | None = None) -> RecipientBatchState | None:
+    if state.messages or isinstance(state.releasing, ReservedMessageBatch) or _pause_transfer_needs_recovery(key, state):
+        return None
+    timer = state.timer
+    if unit is None and isinstance(timer, ScheduledProducerTimer):
+        unit = timer.unit
+    if unit is not None and _stop_timer(unit) and isinstance(timer, ScheduledProducerTimer) and timer.unit == unit:
+        state = replace(state, timer=NoScheduledProducerTimer.UNSCHEDULED)
+        _write_state(key.state_path, state)
+    return state
+
+
+def _schedule_pending(key: BatchRecipientKey, state: RecipientBatchState, at: float, *,
+                      schedule: bool = True) -> RecipientBatchState:
     if state.release_legacy:
         return state
+    completed = _stop_completed_timer(key, state)
+    if completed is not None:
+        return completed
+    if not schedule:
+        return state
     if isinstance(state.releasing, ReservedMessageBatch):
-        return _schedule(key, state, ProducerReleaseTime(at + 30))
+        return _schedule(key, state, ProducerReleaseTime(at + batch_retry_seconds()))
     if state.ready or _pause_transfer_needs_recovery(key, state):
         return _schedule(key, state, ProducerReleaseTime(at))
     release = _release_time(state)
     if isinstance(release, ProducerReleaseTime):
         replace_elapsed = isinstance(state.timer, ScheduledProducerTimer) and state.timer.release.epoch < release.epoch
         return _schedule(key, state, release, replace_active=replace_elapsed)
-    if isinstance(state.timer, ScheduledProducerTimer):
-        _stop_timer(state.timer.unit)
-        state = replace(state, timer=NoScheduledProducerTimer.UNSCHEDULED)
-        _write_state(key.state_path, state)
     return state
 
 
@@ -1039,6 +1011,11 @@ def _start_release(command: list[str]) -> None:
                              stderr=subprocess.DEVNULL, start_new_session=True)
     except OSError as error:
         print(f"producer batch release: {error}", file=sys.stderr)
+
+
+def start_director_batch_release(session: str) -> None:
+    send = Path(__file__).resolve().with_name("send.py")
+    _start_release([sys.executable, str(send), "release-director-batch", session])
 
 
 def start_legacy_review_release(session: str) -> None:
@@ -1073,27 +1050,31 @@ def deliver_at_session_start(key: BatchRecipientKey) -> None:
             _start_release(_release_command(key))
 
 
-def producer_timer_fired(key: BatchRecipientKey, unit: str) -> None:
-    """Keep the retry timer active until the batch has a receipt."""
+def producer_timer_fired(key: BatchRecipientKey, unit: str) -> bool:
+    """Check whether this timer still has a batch to release."""
     prefix = _timer_prefix(key)
     if re.fullmatch(re.escape(prefix) + r"[0-9a-f]{32}", unit) is None:
-        return
+        return False
     path = key.state_path
     with _locked(path):
         state = _read_state(path)
         timer = state.timer
         if isinstance(timer, ScheduledProducerTimer) and timer.unit != unit and _timer_active(timer.unit):
-            _stop_timer(unit)
-            return
-        release = _release_time(state)
+            _ = _stop_timer(unit)
+            return False
+        if _stop_completed_timer(key, state, unit=unit) is not None:
+            return False
         at = time()
-        recovering_pause = _pause_transfer_needs_recovery(key, state)
-        if not recovering_pause and not state.messages and isinstance(state.releasing, NoReservedMessageBatch):
-            _stop_timer(unit)
-        elif not recovering_pause and isinstance(release, ProducerReleaseTime) and release.epoch > at and not state.ready:
-            _ = _schedule(key, state, release, replace_active=True)
-        elif not isinstance(timer, ScheduledProducerTimer) or timer.unit != unit:
+        director = key.value.startswith(DIRECTOR_BATCH_PREFIX)
+        if ((not director or isinstance(state.releasing, NoReservedMessageBatch))
+                and not _pause_transfer_needs_recovery(key, state)):
+            release = _release_time(state)
+            if isinstance(release, ProducerReleaseTime) and release.epoch > at and not state.ready:
+                _ = _schedule(key, state, release, replace_active=True)
+                return not director
+        if not isinstance(timer, ScheduledProducerTimer) or timer.unit != unit:
             _write_state(path, replace(state, timer=ScheduledProducerTimer(unit, ProducerReleaseTime(at))))
+        return True
 
 
 def producer_key_is_saved(key: BatchRecipientKey, message_key: str) -> bool:
@@ -1129,10 +1110,17 @@ def producer_message_is_saved(key: BatchRecipientKey, message: ReviewMessage) ->
 
 def keep_producer_message(key: BatchRecipientKey, message: ReviewMessage, *,
                           urgent: bool, replace_reserved_key: bool = False,
-                          wait: BatchWait = BatchWait.GROUP) -> AlreadyKeptForReview | ProducerReleaseTime:
+                          wait: BatchWait = BatchWait.GROUP,
+                          generation: DirectorBatchGeneration | NoDirectorBatchGeneration = NoDirectorBatchGeneration.UNPROVED,
+                          director_owner: StaffId | NoDirectorBatchOwner = NoDirectorBatchOwner.UNSAVED,
+                          ) -> AlreadyKeptForReview | ProducerReleaseTime:
     path = key.state_path
     with _locked(path):
         state = _read_state(path)
+        if (wait is BatchWait.DIRECTOR and state.saved
+                and (state.generation != generation or (
+                    not isinstance(state.director_owner, NoDirectorBatchOwner) and state.director_owner != director_owner))):
+            raise DirectorTimerUnavailable()
         if message.key:
             if urgent and replace_reserved_key:
                 saved = tuple(item for transfer in state.paused for item in transfer.messages)
@@ -1141,18 +1129,17 @@ def keep_producer_message(key: BatchRecipientKey, message: ReviewMessage, *,
             if any(item.key == message.key for item in saved):
                 return AlreadyKeptForReview()
         pending = tuple(item for item in state.messages if not message.key or item.key != message.key)
-        updated = replace(state, messages=(*pending, message), ready=state.ready or urgent, wait=wait)
+        updated = replace(state, messages=(*pending, message), ready=state.ready or urgent, wait=wait,
+                          generation=generation, director_owner=director_owner)
         release = _release_time(updated)
         assert isinstance(release, ProducerReleaseTime)
-        if urgent:
-            retry = ProducerReleaseTime(message.sent + 30)
-        elif isinstance(state.releasing, ReservedMessageBatch):
-            retry = ProducerReleaseTime(message.sent + 30)
+        if urgent or isinstance(state.releasing, ReservedMessageBatch):
+            retry = ProducerReleaseTime(message.sent + batch_retry_seconds())
         elif updated.ready:
             retry = ProducerReleaseTime(message.sent)
         else:
             retry = release
-        scheduled = _schedule(key, state, retry)
+        scheduled = _schedule(key, state, retry, require_timer=wait is BatchWait.DIRECTOR)
         _write_state(path, replace(updated, timer=scheduled.timer))
         return release
 
@@ -1162,8 +1149,63 @@ def reserved_batch(key: BatchRecipientKey) -> ReservedMessageBatch | NoReservedM
         return _read_state(key.state_path).releasing
 
 
+def reserved_batch_path(group_id: str) -> Path | None:
+    """Read the reservation ID from the atomic batch records."""
+    read_error: Exception | None = None
+    for path in _batch_directory().iterdir():
+        if path.suffix != ".json":
+            continue
+        try:
+            release = _read_batch_record(path).get("releasing")
+        except (OSError, ValueError, RecursionError, AttributeError) as error:
+            read_error = error
+            continue
+        if isinstance(release, dict) and cast(dict[str, object], release).get("id") == group_id:
+            return path
+    if read_error is not None:
+        raise ValueError("A batch reservation is unreadable.") from read_error
+    return None
+
+
+def find_director_group_archive(name: str) -> Path | None:
+    """Find the exact archive when the reservation cannot identify its directory."""
+    for folder in _batch_directory().iterdir():
+        if not folder.name.startswith(DIRECTOR_BATCH_PREFIX) or folder.suffix != ".undeliverable":
+            continue
+        path = folder / name
+        try:
+            _ = path.stat()
+        except FileNotFoundError:
+            continue
+        return path
+    return None
+
+
+def director_batch_generation(key: BatchRecipientKey) -> DirectorBatchGeneration | NoDirectorBatchGeneration:
+    with _locked(key.state_path):
+        return _read_state(key.state_path).generation
+
+
+def director_batch_owner(key: BatchRecipientKey) -> StaffId | NoDirectorBatchOwner:
+    with _locked(key.state_path):
+        return _read_state(key.state_path).director_owner
+
+
+def saved_director_batch_owners() -> dict[str, StaffId]:
+    owners: dict[str, StaffId] = {}
+    for path in sorted(_batch_directory().glob(f"{DIRECTOR_BATCH_PREFIX}*.json")):
+        try:
+            state = _read_state(path)
+        except (OSError, ValueError, TypeError, KeyError, AttributeError):
+            continue
+        if not isinstance(state.director_owner, NoDirectorBatchOwner) and state.saved:
+            owners[path.stem.removeprefix(DIRECTOR_BATCH_PREFIX)] = state.director_owner
+    return owners
+
+
 def reserve_producer_batch(key: BatchRecipientKey, at: float, *,
-                           urgent_id: str = "") -> ReservedMessageBatch | NoReservedMessageBatch:
+                           urgent_id: str = "", force: bool = False, schedule: bool = True
+                           ) -> ReservedMessageBatch | NoReservedMessageBatch:
     """Reserve a batch while the caller holds the pause lock."""
     path = key.state_path
     if not path.exists():
@@ -1171,15 +1213,16 @@ def reserve_producer_batch(key: BatchRecipientKey, at: float, *,
     with _locked(path):
         state = _read_state(path)
         if isinstance(state.releasing, ReservedMessageBatch):
-            _ = _schedule_pending(key, state, at)
+            if schedule:
+                _ = _schedule_pending(key, state, at)
             return state.releasing
-        if not _ready(state, at):
-            _ = _schedule_pending(key, state, at)
+        if not state.messages or not (force or _ready(state, at)):
+            _ = _schedule_pending(key, state, at, schedule=schedule)
             return NoReservedMessageBatch.EMPTY
         urgent_id = urgent_id or next((item.message_id for item in reversed(state.messages)
                                        if item.text.startswith(URGENT_PREFIX)), "")
-        if not state.release_legacy:
-            state = _schedule(key, state, ProducerReleaseTime(at + 30))
+        if schedule and not state.release_legacy:
+            state = _schedule(key, state, ProducerReleaseTime(at + batch_retry_seconds()))
         batch = ReservedMessageBatch(uuid4().hex, state.messages, urgent_id)
         _write_state(path, replace(state, messages=(), releasing=batch, ready=False))
         return batch
@@ -1210,6 +1253,7 @@ class BatchSettlement(Enum):
     ACCEPTED = "the batch has an acceptance receipt"
     RETRY = "the batch remains reserved"
     UNCERTAIN = "the batch may have reached the recipient"
+    UNDELIVERABLE = "the batch is saved without a recipient"
 
 
 def uncertain_batch_log(path: Path) -> Path:
@@ -1223,12 +1267,12 @@ def _record_uncertain_batch(path: Path, batch: ReservedMessageBatch, at: float) 
 
 
 def settle_producer_batch(key: BatchRecipientKey, batch: ReservedMessageBatch, at: float,
-                          settlement: BatchSettlement) -> None:
+                          settlement: BatchSettlement, *, schedule: bool = True) -> None:
     path = key.state_path
     with _locked(path):
         state = _read_state(path)
         if any(transfer.receipt == batch.receipt for transfer in state.paused):
-            _ = _schedule_pending(key, state, at)
+            _ = _schedule_pending(key, state, at, schedule=schedule)
             return
         if state.releasing != batch:
             raise ValueError("the producer batch reservation changed")
@@ -1236,10 +1280,10 @@ def settle_producer_batch(key: BatchRecipientKey, batch: ReservedMessageBatch, a
             _record_uncertain_batch(path, batch, at)
             state = replace(state, releasing=NoReservedMessageBatch.EMPTY)
             _write_state(path, state)
-        elif settlement is BatchSettlement.ACCEPTED:
+        elif settlement in (BatchSettlement.ACCEPTED, BatchSettlement.UNDELIVERABLE):
             state = replace(state, releasing=NoReservedMessageBatch.EMPTY)
             _write_state(path, state)
-        _ = _schedule_pending(key, state, at)
+        _ = _schedule_pending(key, state, at, schedule=schedule)
 
 
 def transfer_batch_to_pause(key: BatchRecipientKey, batch: ReservedMessageBatch, hold: DirectorPauseHold, at: float) -> None:
@@ -1298,7 +1342,7 @@ def producer_batch_waits_for_resume(key: BatchRecipientKey, batch: ReservedMessa
         return any(transfer.receipt == batch.receipt for transfer in _read_state(key.state_path).paused)
 
 
-def record_resumed_producer_batches(key: BatchRecipientKey, at: float, directory: Path) -> None:
+def record_resumed_producer_batches(key: BatchRecipientKey, at: float, directory: Path, *, schedule: bool = True) -> None:
     path = key.state_path
     if not path.exists():
         return
@@ -1309,11 +1353,12 @@ def record_resumed_producer_batches(key: BatchRecipientKey, at: float, directory
         for transfer in state.paused:
             if isinstance(releasing, ReservedMessageBatch) and releasing.receipt == transfer.receipt:
                 releasing = NoReservedMessageBatch.EMPTY
-            if continuation_accepted(transfer.resume_key, directory):
+            if continuation_accepted(transfer.resume_key, directory) and (
+                    not key.value.startswith(DIRECTOR_BATCH_PREFIX) or _director_pause_transfer_is_saved(transfer)):
                 record_released_acceptances(transfer.messages, f"staff:{key.value}", at, directory=directory)
             else:
                 pending.append(transfer)
         if releasing != state.releasing or len(pending) != len(state.paused):
             state = replace(state, releasing=releasing, paused=tuple(pending))
             _write_state(path, state)
-            _ = _schedule_pending(key, state, at)
+            _ = _schedule_pending(key, state, at, schedule=schedule)

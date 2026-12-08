@@ -6,27 +6,110 @@ import argparse
 import io
 import json
 import os
+import tomllib
 import unittest
 from contextlib import redirect_stderr
+from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import cast, final, override
 from unittest.mock import patch
+from uuid import uuid4
+from subprocess import CompletedProcess
 
 from scripts.production import add_unit
-from scripts.lib import autocompact
-from scripts.lib.test_models_registry import write_registry
-from scripts.agents import inventory
-from scripts.accounts import accounts
+from scripts.lib import autocompact, models_registry
+from scripts.lib.test_models_registry import registry_text, write_registry
+from scripts.agents import inventory, member_launch, pane_record
+from scripts.accounts import accounts, role_map, worker_names
+from scripts.herdr import herdr, pane_launch
+from scripts.lint.memory_test_support import write_main_checkout_fixture
 from scripts.message import sessions
+from scripts.whoami import agent_accounts
+from scripts.whoami.account_test_support import write_codex_auth
 
 
 from scripts.production.add_unit_test_support import AddUnitTestCase, configure_test_zone
 from scripts.production import staff
-from scripts.production.staff_test_support import unit_membership
+from scripts.production.cli_fixture import ImmutableGitSeed, invoke_cli
+from scripts.production.production_doc import read_production
+from scripts.production.staff_test_support import fixture_runtime_id, unit_membership
 
 
 def setUpModule() -> None:
     configure_test_zone()
+
+
+PILOT_PROFILE = "codex:astra:xhigh"
+
+
+@dataclass(frozen=True)
+class PilotLaunchFixture:
+    name: str
+    parent: staff.StaffRow
+    registry: Path
+    remote: Path
+    account_home: Path
+    account_note: Path
+    workers: Path
+
+
+def prepare_pilot_launch(case: AddUnitTestCase) -> PilotLaunchFixture:
+    prefix = f"i1716-{uuid4().hex[:12]}-9"
+    parent_name = prefix + "-parent"
+    path = case.checkout / "docs/plans" / f"{parent_name}-production.md"
+    _ = path.write_bytes(case.doc.read_bytes())
+    _ = case.git("add", str(path))
+    _ = case.git("commit", "-m", "Add the test production")
+    _ = case.git("push", "origin", "HEAD")
+    parent = case.staff.record_production(parent_name, path, log=Path(f"docs/plans/{parent_name}-log.md"))
+    case.production_name = parent_name
+
+    registry = ImmutableGitSeed.create(case.root / "pilot-models", "main", "Pilot Test", "pilot@example.invalid", {
+        "config/models.conf": registry_text({"roles": {"unit.model": "claude:opus:high"}},
+                                            base_text=case.agent_config.read_text()),
+    })
+    model_file = registry.checkout / "config/models.conf"
+    case.env.update(MODELS_CONFIG_FILE=str(model_file), MODELS_CONFIG_PUBLISH="1", MODELS_CONFIG_TIER_ONLY="1")
+    _ = case.enterContext(patch.object(models_registry, "DEFAULT_PATH", model_file))
+    _ = case.enterContext(patch.object(role_map, "is_role_map_host", return_value=True))
+    codex, note, workers = write_pilot_account(case.env)
+    logins = {codex: "pilot@example.invalid", codex.with_name(".codex3"): "other@example.invalid"}
+
+    def pilot_login(home: Path | None = None) -> str | None:
+        return logins.get(home) if home is not None else None
+
+    _ = case.enterContext(patch.object(agent_accounts, "codex_email_on_disk", side_effect=pilot_login))
+    return PilotLaunchFixture(prefix + "-pilot", parent, model_file, registry.origin, codex, note, workers)
+
+
+def write_pilot_account(environment: dict[str, str]) -> tuple[Path, Path, Path]:
+    home = Path(environment["HOME"])
+    codex = home / ".codex2"
+    codex.mkdir()
+    catalog_home = home / ".codex"
+    catalog_home.mkdir(exist_ok=True)
+    (codex / "models_cache.json").symlink_to(catalog_home / "models_cache.json")
+    write_pilot_account_catalog(codex, "gpt-6-astra", "xhigh")
+    notes = Path(environment["AGENT_NOTES_DIR"])
+    note = notes / "codex2.md"
+    _ = note.write_text("---\nlogin: pilot@example.invalid\nsessions: 1\n---\n")
+    workers = worker_names.migrated_accounts_state(home).file
+    workers.parent.mkdir(parents=True, exist_ok=True)
+    _ = workers.write_text('{"workers":"codex2"}')
+    return codex, note, workers
+
+
+def write_pilot_account_catalog(home: Path, model: str, effort: str) -> None:
+    _ = (home / "models_cache.json").write_text(json.dumps({"models": [{
+        "slug": model, "visibility": "list", "supported_reasoning_levels": [{"effort": effort}],
+    }]}) + "\n")
+
+
+def pilot_cli(case: AddUnitTestCase, name: str, *options: str, profile: str = PILOT_PROFILE) -> CompletedProcess[str]:
+    case.prepare_herdr_launch(name, *options)
+    command = ["--production", case.production_name, name, *options, "--profile", profile]
+    return invoke_cli(add_unit, lambda: add_unit.main(command), command, case.env, case.checkout, production_state=True)
 
 
 @final
@@ -37,6 +120,7 @@ class AddUnitAccountsTests(AddUnitTestCase):
     def setUp(self) -> None:
         _ = cast(object, self.enterContext(patch.dict(os.environ, {"HERDR_PROC": "/proc"})))
         super().setUp()
+        write_main_checkout_fixture(Path(self.env["CONF_DIR"]), "origin", self.checkout)
 
     def test_account_fixture_refuses_an_unexpected_pid_probe(self) -> None:
         self.assertEqual(os.environ["HERDR_PROC"], str(self.root / "proc"))
@@ -169,7 +253,7 @@ class AddUnitAccountsTests(AddUnitTestCase):
 
     def test_new_named_unit_passes_selected_account_variables(self) -> None:
         self.write_agent_config()
-        _ = write_registry(self.agent_config, {"compact_windows": {"unit": "250k"}}, update=True)
+        _ = write_registry(self.agent_config, {"roles": {"unit.compact_window": "250k"}}, update=True)
         directory = self.prepare_unit_account("claude3")
         _ = self.successful("alpha", "--plan", "docs/plans/given.md")
         self.assertEqual(self.pane_environment()["CLAUDE_CONFIG_DIR"], str(directory))
@@ -178,12 +262,18 @@ class AddUnitAccountsTests(AddUnitTestCase):
         self.assertEqual(arguments[arguments.index("--autocompact") + 1], "250k")
 
     def test_explicit_unit_account_move_passes_prepared_account_variables(self) -> None:
+        _ = write_registry(self.agent_config, {
+            "production.claude": {"director": "sonnet:high"},
+            "roles": {"unit.alpha.model": "codex:gpt-test:medium"},
+        })
         directory = self.prepare_unit_account("claude3")
         prior = self.root / "prior-session"
         prior.mkdir()
-        _ = self.successful("alpha", "--plan", "docs/plans/given.md",
-            "--resume", "62ccbd64-f22e-5647-b20e-7899aa39d766", "--cwd", str(prior), "--account", "claude3")
+        with patch.object(add_unit, "unit_profile_snapshot", side_effect=AssertionError("live move read a test profile")):
+            _ = self.successful("alpha", "--plan", "docs/plans/given.md",
+                "--resume", "62ccbd64-f22e-5647-b20e-7899aa39d766", "--cwd", str(prior), "--account", "claude3")
         self.assertEqual(self.pane_environment()["CLAUDE_CONFIG_DIR"], str(directory))
+        self.assert_director_flags("sonnet", "high")
 
     def test_manual_unit_resume_uses_changed_director_configuration(self) -> None:
         self.write_agent_config(director="sonnet:high")
@@ -198,7 +288,7 @@ class AddUnitAccountsTests(AddUnitTestCase):
 
     def test_resume_autocompact_is_recorded_and_passed_to_claude(self) -> None:
         self.write_agent_config()
-        _ = write_registry(self.agent_config, {"compact_windows": {"unit": "250k"}}, update=True)
+        _ = write_registry(self.agent_config, {"roles": {"unit.compact_window": "250k"}}, update=True)
         prior = self.root / "prior-session"
         prior.mkdir()
         _ = self.successful("alpha", "--plan", "docs/plans/given.md", "--resume", "62ccbd64-f22e-5647-b20e-7899aa39d766",
@@ -366,9 +456,24 @@ class AddUnitAccountsTests(AddUnitTestCase):
 
     def test_unit_accepts_explicit_account_matching_configured_units(self) -> None:
         """F004: matching --account selects no alternative account."""
+        _ = write_registry(self.agent_config, {
+            "production.claude": {"director": "sonnet:high"},
+            "roles": {"unit.alpha.model": "codex:gpt-test:medium"},
+        })
         directory = self.prepare_unit_account("claude1")
-        _ = self.successful("alpha", "--plan", "docs/plans/given.md", "--account", "claude1")
+        flags = ["alpha", "--plan", "docs/plans/given.md", "--account", "claude1"]
+        arguments = ["--production", self.production_name, *flags, "--profile", "codex:gpt-test:medium"]
+        before = self.agent_config.read_bytes()
+        with patch.object(add_unit, "unit_profile_snapshot", side_effect=AssertionError("live launch read a test profile")):
+            refused = invoke_cli(add_unit, lambda: add_unit.main(arguments), arguments, self.env, self.checkout,
+                                 production_state=True)
+            self.assertEqual(refused.returncode, 2, refused.stderr)
+            self.assertIn("--profile requires a test unit name", refused.stderr)
+            self.assertEqual(self.herdr_calls(), [])
+            self.assertEqual(self.agent_config.read_bytes(), before)
+            _ = self.successful(*flags)
         self.assertEqual(self.pane_environment()["CLAUDE_CONFIG_DIR"], str(directory))
+        self.assert_director_flags("sonnet", "high")
 
     def test_units_and_showrunners_may_share_the_launch_account(self) -> None:
         """F004: sharing one account is valid configuration."""
@@ -402,6 +507,195 @@ class AddUnitAccountsTests(AddUnitTestCase):
         self.assertEqual(result.stderr.strip().splitlines(), [
             "add_unit: unit directors launch only on claude; production.director resolves to codex (gpt-test)"])
         self.assert_no_launch_change(document, head)
+
+    def test_pilot_refuses_three_unfit_accounts_before_writing_or_starting(self) -> None:
+        pilot = prepare_pilot_launch(self)
+        other = pilot.account_home.with_name(".codex3")
+        other.mkdir()
+        catalog = other / "models_cache.json"
+        other_note = pilot.account_note.with_name("codex3.md")
+        _ = other_note.write_text("---\nlogin: other@example.invalid\nsessions: 1\n---\n")
+        with patch.dict(os.environ, self.env):
+            production = read_production(pilot.parent.name)
+        intent_path = add_unit.unit_intent_path(production, pilot.name)
+        quota = self.root / "state/quota_alert.json"
+        quota.parent.mkdir(exist_ok=True)
+        account_files = (pilot.account_note, other_note, pilot.workers,
+                         pilot.account_home / "models_cache.json", catalog, quota)
+        unsupported = "does not support gpt-6-astra at xhigh"
+        for label, login, model, effort, full, other_support, problem in (
+            ("claude2", "pilot@example.invalid", "gpt-6-astra", "xhigh", False, False, "not a numbered codex account"),
+            ("codex3", "pilot@example.invalid", "gpt-6-astra", "xhigh", False, False, "selected codex account is codex2"),
+            ("codex2", "wrong@example.invalid", "gpt-6-astra", "xhigh", False, False, "logged in as pilot@example.invalid, not codex2"),
+            ("codex2", "pilot@example.invalid", "gpt-6-sol", "xhigh", False, False, unsupported),
+            ("codex2", "pilot@example.invalid", "gpt-6-astra", "high", False, False, unsupported),
+            ("codex2", "pilot@example.invalid", "gpt-6-astra", "xhigh", True, False, "pilot start deferred: no-worker mode"),
+            ("codex2", "pilot@example.invalid", "gpt-6-sol", "xhigh", False, True, unsupported),
+            ("codex2", "pilot@example.invalid", "gpt-6-astra", "high", False, True, unsupported),
+        ):
+            with self.subTest(label=label, model=model, effort=effort, full=full, other_support=other_support):
+                _ = pilot.account_note.write_text(f"---\nlogin: {login}\nsessions: 1\n---\n")
+                write_pilot_account_catalog(pilot.account_home, model, effort)
+                other_model, other_effort = ("gpt-6-astra", "xhigh") if other_support else (model, effort)
+                write_pilot_account_catalog(other, other_model, other_effort)
+                _ = quota.write_text(json.dumps({"no_worker_mode": full}))
+                before = {path: (path.read_bytes(), path.stat().st_mtime_ns) for path in account_files}
+                account_homes = [sorted(home.iterdir()) for home in (pilot.account_home, other)]
+                registry = pilot.registry.read_bytes(), pilot.registry.stat().st_mtime_ns
+                tip = self.git("--git-dir", str(pilot.remote), "rev-parse", "main")
+                repository = self.repository_state()
+                staff_before = self.staff.staff_file.read_bytes()
+                launches = self.herdr_calls()
+                refused = pilot_cli(self, pilot.name, "--standby", "--account", label)
+                self.assertNotEqual(refused.returncode, 0, refused.stdout)
+                self.assertIn(problem, refused.stderr)
+                self.assertEqual({path: (path.read_bytes(), path.stat().st_mtime_ns) for path in account_files}, before)
+                self.assertEqual([sorted(home.iterdir()) for home in (pilot.account_home, other)], account_homes)
+                self.assertEqual((pilot.registry.read_bytes(), pilot.registry.stat().st_mtime_ns), registry)
+                self.assertEqual(self.git("--git-dir", str(pilot.remote), "rev-parse", "main"), tip)
+                self.assertEqual((self.repository_state(), self.staff.staff_file.read_bytes()), (repository, staff_before))
+                self.assertEqual(self.herdr_calls(), launches)
+                self.assertFalse(intent_path.exists())
+                self.assertFalse(add_unit.opening_record(production, pilot.name).exists())
+                self.assertFalse(self.unit_tree(pilot.name).exists())
+                self.assertFalse(production.log.exists())
+
+        _ = self.successful("fixture-claude-control", "--standby")
+        self.assert_director_flags("opus", "high")
+        self.assertEqual(Path(self.pane_environment()["CLAUDE_CONFIG_DIR"]), pilot.account_home.with_name(".claude2"))
+
+    def test_named_codex_unit_reuses_its_pending_account_after_authority_returns(self) -> None:
+        name = "i1716-00e4a339-5-codex-director"
+        identity = fixture_runtime_id(name)
+        _ = write_registry(self.agent_config, {
+            "roles": {"unit.model": "claude:opus:high", f"unit.{name}.model": "codex:gpt-test:high"},
+        })
+        home = Path(self.env["HOME"])
+        codex = home / ".codex2"
+        codex.mkdir()
+        write_codex_auth(codex, "pilot@example.invalid")
+        _ = (Path(self.env["AGENT_NOTES_DIR"]) / "codex2.md").write_text(
+            "---\nlogin: pilot@example.invalid\nsessions: 1\n---\n")
+        workers = worker_names.migrated_accounts_state(home).file
+        workers.parent.mkdir(parents=True, exist_ok=True)
+        _ = workers.write_text('{"workers":"codex2"}')
+        attempts: list[list[str]] = []
+        prompts: list[bool] = []
+        native_arguments: list[str] = []
+        native_environment: dict[str, str] = {}
+        pane = "w1:p1"
+        running = False
+        process = herdr.NativeAgentProcess(herdr.EnvironmentThread(identity), "fixture-start", native_environment)
+
+        def start(host: str, destination: herdr.ExistingPane, prepared: herdr.PreparedAgentEnvironment,
+                  kind: str, agent_arguments: list[str], opening: object, timeout_ms: int, *,
+                  agent: str, client: herdr.Herdr, configured: member_launch.ConfiguredLaunch) -> herdr.AgentLaunched:
+            nonlocal running
+            del agent, client, timeout_ms
+            attempts.append(agent_arguments)
+            self.assertEqual(kind, "codex")
+            self.assertIsInstance(opening, herdr.NoOpeningPrompt)
+            self.assertNotIn("--remote-control", agent_arguments)
+            self.assertEqual(destination, herdr.ExistingPane(pane, "term-director"))
+            self.assertEqual(prepared.directory, self.unit_tree(name))
+            self.assertEqual(Path(prepared.env[member_launch.UNIT_LAUNCH_INTENT_ENV]), intent_file)
+            claim = cast(dict[str, str], json.loads(opening_file.read_text()))
+            self.assertEqual((claim["pane"], claim["terminal"]), (pane, "term-director"))
+            native_arguments[:] = ["codex", *configured.arguments()]
+            native_environment.update(accounts.configured_launch_environment(configured),
+                                      HERDR_SESSION=host, HERDR_PANE_ID=pane)
+            running = True
+            if len(attempts) == 1:
+                raise OSError("fixture launch interrupted after starting Codex")
+            return herdr.AgentLaunched(pane, herdr.PromptSubmissionNotRequired())
+
+        def submit(_pane: str, opening: herdr.OpeningPrompt, at: datetime, _timeout: int) -> herdr.PromptSubmitOutcome:
+            prompts.append(opening.may_type)
+            if len(prompts) == 1:
+                return herdr.PromptNotSubmitted("destination never became ready for input", state="not_sent")
+            return herdr.PromptSubmitted(at)
+
+        def foreground(_pane: str) -> pane_launch.CurrentLaunch:
+            entry = pane_launch.launch(pane, identity, str(self.unit_tree(name)), native_environment,
+                                       native_arguments, kind="codex")
+            entry.update(pid=199100, proc_start="fixture-start")
+            return entry
+
+        def activity(_pane: str) -> herdr.PaneRunning | herdr.PaneAtShell:
+            return herdr.PaneRunning(("codex",)) if running else herdr.PaneAtShell()
+
+        def reach(_session: str, _kind: str) -> herdr.LiveConversation | herdr.StoppedConversation:
+            return herdr.LiveConversation("codex", (199100,)) if running else herdr.StoppedConversation()
+
+        def arguments(_pid: int) -> list[str]:
+            return native_arguments
+
+        command = (name, "--standby")
+        with patch.dict(os.environ, self.env):
+            production = read_production(self.production_name)
+        intent_file = add_unit.unit_intent_path(production, name)
+        opening_file = add_unit.opening_record(production, name)
+        roster = self.staff.staff_file.read_bytes()
+        with (patch.object(role_map, "is_role_map_host", return_value=True),
+              patch.object(herdr, "start_server"),
+              patch.object(herdr, "launch_prepared_agent", side_effect=start),
+              patch.object(herdr.Herdr, "open_tab", return_value=pane) as opened,
+              patch.object(herdr.Herdr, "command_terminal", return_value="term-director"),
+              patch.object(herdr.Herdr, "pane_row", return_value={"terminal_id": "term-director"}),
+              patch.object(herdr.Herdr, "pane_activity", side_effect=activity),
+              patch.object(herdr, "read_conversation", side_effect=reach),
+              patch.object(herdr.Herdr, "codex_launch", side_effect=foreground),
+              patch.object(herdr, "native_process", return_value=process),
+              patch.object(pane_record, "process_arguments", side_effect=arguments),
+              patch.object(herdr.Herdr, "submit_opening_prompt", side_effect=submit)):
+            wrong_family = self.cli(*command, "--account", "claude2")
+            self.assertIn("not a numbered codex account", wrong_family.stderr)
+            self.assertEqual(attempts, [])
+            first = self.cli(*command)
+            self.assertIn("fixture launch interrupted", first.stderr)
+            self.assertEqual(len(attempts), 1)
+            saved = intent_file.read_bytes()
+            with (patch.object(role_map, "is_role_map_host", return_value=False),
+                  patch.object(role_map, "ssh_role_map", side_effect=OSError("fixture authority is offline"))):
+                self.assertIn("fixture authority is offline", self.cli(*command).stderr)
+            _ = workers.write_text('{"workers":"codex3"}')
+            changed = self.cli(*command)
+            self.assertNotEqual(changed.returncode, 0)
+            self.assertEqual(intent_file.read_bytes(), saved)
+            self.assertEqual(self.staff.staff_file.read_bytes(), roster)
+            self.assertEqual(len(attempts), 1)
+            _ = workers.write_text('{"workers":"codex2"}')
+            failure = self.cli(*command)
+            self.assertIn("destination never became ready", failure.stderr)
+            recovered = self.cli(*command)
+            self.assertEqual(recovered.returncode, 0, recovered.stderr)
+            self.assertEqual(len(attempts), 1)
+            opened.assert_called_once()
+            self.assertEqual(prompts, [True, True])
+            self.assertFalse(intent_file.exists())
+            first_owner = staff.authority_snapshot().by_current_session(identity)
+            assert first_owner is not None
+            running = False
+            resumed = self.cli(*command, "--resume", identity, "--cwd", str(self.unit_tree(name)))
+        self.assertEqual(resumed.returncode, 0, resumed.stderr)
+        self.assertEqual(len(attempts), 2)
+        self.assertEqual(attempts[-1][-2:], ["resume", identity])
+        for operation, launch_arguments in zip(("start", "resume"), attempts, strict=True):
+            with self.subTest(operation=operation):
+                folder = str(self.unit_tree(name).resolve())
+                self.assertEqual(launch_arguments[:3], ["-C", folder, "-c"])
+                self.assertEqual(cast(object, tomllib.loads(launch_arguments[3])), {
+                    "projects": {path: {"trust_level": "trusted"}
+                                 for path in (folder, str(self.checkout.resolve()))},
+                })
+        self.assertEqual(opened.call_count, 2)
+        self.assertEqual(native_environment["CODEX_HOME"], str(codex))
+        self.assertFalse(intent_file.exists())
+        owner = staff.authority_snapshot().by_current_session(identity)
+        assert owner is not None
+        self.assertEqual(owner.id, first_owner.id)
+        self.assertEqual((owner.name, owner.home), (name, staff.SessionHome(codex)))
+        self.assertEqual(owner.ownership, staff.RecordedOwnership(1, "codex", "natedev"))
 
     def test_missing_claude_director_set_returns_resolver_error_before_change(self) -> None:
         self.write_agent_config(claude_set=False)

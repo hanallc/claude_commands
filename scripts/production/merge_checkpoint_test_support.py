@@ -137,6 +137,14 @@ SIMPLE_MERGE_TESTS = "- **Merge tests:** `checkpoint-test`"
 REAL_MERGE_TESTS = ("- **Merge tests:** `python3 -m unittest discover -s scripts/buildlog -p 'test_*.py'` "
                     "and `basedpyright scripts/buildlog` (status zero and a clean summary), run in the showrunner checkout")
 DELIVERS = "Delivers checkpoint merge behavior."
+
+
+def fixture_review_message(message: str) -> str:
+    if "Change-Review:" in message:
+        return message
+    return message + "\n\nChange-Review: none — fixture"
+
+
 STUB = '''#!/usr/bin/env python3
 import json
 import os
@@ -463,7 +471,10 @@ class MergeCheckpointFixture(unittest.TestCase):
                 _ = fixture_member("unit", name=name, parent=owner.id,
                                    worktree=staff.PresentWorktree(remote.local_machine(), folder))
 
-    def git(self, *args: str, cwd: Path | None = None) -> str:
+    def git(self, *args: str, cwd: Path | None = None, fixture_trailer: bool = True) -> str:
+        if (fixture_trailer and cwd in (self.unit, self.other) and len(args) == 3
+                and args[:2] in (("commit", "-m"), ("commit", "-am"))):
+            args = (*args[:2], fixture_review_message(args[2]))
         result = subprocess.run(["git", *args], cwd=cwd or self.checkout,
                                 env=self.env, capture_output=True, text=True, check=False, timeout=TEST_HANG_GUARD_SECS)
         self.assertEqual(result.returncode, 0, (args, result.stdout, result.stderr))
@@ -471,7 +482,10 @@ class MergeCheckpointFixture(unittest.TestCase):
 
     @property
     def gate_checkout(self) -> Path:
-        return Path(self.env["MERGE_CHECKPOINT_GATE_ROOT"]) / "example"
+        owner = staff.snapshot().by_path("example")
+        merge_unit = staff.serving_merge_unit(owner.id) if owner is not None else None
+        name = merge_unit.name if merge_unit is not None else "example"
+        return Path(self.env["MERGE_CHECKPOINT_GATE_ROOT"]) / name
 
     def showrunner_state(self) -> ShowrunnerCheckoutState:
         untracked = self.git("-c", "core.quotePath=false", "ls-files", "--others", "--exclude-standard")
@@ -843,7 +857,7 @@ class MergeCheckpointFixture(unittest.TestCase):
                 self.assertTrue(phase["candidates"])
 
     def dated_checkpoint(self, message: str) -> str:
-        """A checkpoint(...) commit on the unit branch, dated after the Change-Review rule landed."""
+        """Write the exact message for a Change-Review rule test."""
         _ = registered_fixture_image(Path(self.env["REVIEW_LINKS_ROOT"]), "012345abcdef")
         self.write(self.unit, "src/alpha.txt", message)
         _ = self.git("add", "src/alpha.txt", cwd=self.unit)

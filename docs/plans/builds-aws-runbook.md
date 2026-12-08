@@ -1,8 +1,7 @@
 # AWS per-run gates and trials: runbook
 
 AWS runs temporary Spot boxes for merge gates, paired gate trials, and the GPU size trial.
-The configured build target order is `hana-aws,mac,natedev`.
-Eligible Hana check and clippy steps can run on the retained Hana Spot box.
+The pinned `hana-gpu` target runs Hana verify steps.
 The former permanent `aws-build` target is absent.
 Resource changes in this runbook belong to the user at a terminal.
 Local fake tests do not prove live quota, capacity, or deployment state.
@@ -69,13 +68,19 @@ Boxes receive signed URLs and no scaler credential file.
 
 ## Regions, prices, and quotas
 
-`regions` and `spot_candidate_regions` in `cloud_gate.conf` list the same 19 regions.
+`regions` and `spot_candidate_regions` in `cloud_gate.conf` list the same 11 US and EU regions.
 `us-east-2` is the home region for shared artifacts.
 Before deployment:
 
 1. Enable `eu-south-1` and `eu-south-2` on the AWS Account page.
 2. Confirm that each status is `ENABLED`.
-3. Allow all 19 regions in the `RegionFloor` statement of the Organizations policy `AdvancedModeRegionRestrictionSecurityControlPolicy`: `us-east-2`, `us-west-2`, `eu-north-1`, `eu-south-2`, `us-east-1`, `us-west-1`, `eu-south-1`, `ca-central-1`, `sa-east-1`, `eu-west-1`, `eu-west-2`, `eu-west-3`, `eu-central-1`, `ap-south-1`, `ap-northeast-1`, `ap-northeast-2`, `ap-northeast-3`, `ap-southeast-1` and `ap-southeast-2`.
+3. Allow the 11 regions in the `RegionFloor` statement of `AdvancedModeRegionRestrictionSecurityControlPolicy`.
+
+   | Area | Required regions |
+   | --- | --- |
+   | US | `us-east-2`, `us-west-2`, `us-east-1`, `us-west-1` |
+   | EU | `eu-north-1`, `eu-south-2`, `eu-south-1`, `eu-west-1`, `eu-west-2`, `eu-west-3`, `eu-central-1` |
+
 4. Make sure that no other statement in that policy denies EC2 in one of these regions.
 5. Preserve the current region permissions.
 
@@ -106,7 +111,7 @@ The existing enabled `buildlog.timer` runs `buildlog hourly` on natedev every ho
 The hourly job calls `aws_target.hourly` to refresh prices, quotas, and placement scores and check billed hours.
 A job failure does not stop the other jobs.
 No new timer, systemd change, or NixOS rebuild is required.
-`aws-target.service` runs `aws_target.py serve` for the separate Hana lifecycle and account refresh ticks.
+`aws-target.service` runs `aws_target.py serve` for account refresh ticks.
 The reader uses `credentials_profile` from `aws_target.conf` and `credential_file` from `cloud_gate.conf`.
 It uses no administrator passphrase.
 It reads every candidate region and all configured Standard and GPU types.
@@ -132,8 +137,8 @@ It does not use Cost Explorer or create resources.
 
 `prices` reads deployed-region configuration and candidate-region configuration without duplicates.
 It prints current Spot prices and applied Standard and G and VT quotas.
-The `prices` command includes the GPU types from `gpu_instance_types`.
-The hourly snapshot includes both `gpu_instance_types` and `hana_gpu_instance_types`.
+The `prices` command and the hourly snapshot include the enabled GPU types from `test_machines`.
+Add `off` after the vCPU count to disable a type for new launches.
 It prints no resource identities.
 
 `quota-request` requests Standard Spot quota in each configured gate region.
@@ -163,8 +168,8 @@ If a request has no creation time, the command uses its last update time.
 If a request has neither date, the command shows `age unknown`.
 The command keeps unknown status text and counts the request as open.
 A quota with no history prints `No requests.`
-The final summary lists regions whose applied GPU quota fits the trial and requests that remain open.
-The trial and report share the vCPU calculation over the types in `gpu_size_trial_spot_max_usd_per_hour`.
+The final summary lists the regions that fit every enabled GPU type and the requests that remain open.
+The report uses the largest vCPU count among the enabled GPU types in `test_machines`.
 An approved request does not prove that its value is applied.
 When every applied quota is too small, the summary says `no region has enough applied quota`.
 An unread applied GPU quota adds `unknown for <regions>` after the regions that fit.
@@ -251,6 +256,28 @@ An unreadable or invalid `regional-stack-digests.json` produces one warning and 
 CloudFormation deployment can take several minutes per changed region.
 For a home-only change, regional time goes to network and image preparation and stack status checks.
 
+### Retire the List 2209 gate regions
+
+1. Deploy the 11 retained regions with `deploy.py up --workload gates --approve-resources`.
+2. Run `deploy.py retire-gate-regions --approve-destroy` after the deploy and its probes pass.
+3. Refresh the plan identity with `deploy.py plan-identity --approve-resources`.
+4. Open AWS Organizations → **Policies** → **Service control policies** in the management account.
+5. Open `AdvancedModeRegionRestrictionSecurityControlPolicy` and choose **Edit policy**.
+6. Remove the retired regions from `RegionFloor` → `Condition.StringNotEquals["aws:RequestedRegion"]`.
+7. Choose **Save changes**.
+
+Keep `RegionFloor` in place until the retirement command passes and its storage reads are complete.
+The command reports account-owned snapshots, volumes, log groups, and general-purpose buckets.
+The regional stacks use public NixOS images. Leave those images in place.
+
+## Remove the old Hana snapshots
+
+1. Run `scripts/lib/py scripts/aws_target/deploy.py remove-hana-snapshots` in a terminal.
+2. Enter the admin passphrase to list the two Ohio snapshots and their image references.
+3. Run the same command with `--approve-destroy` when neither snapshot has an image reference.
+
+The approved command checks both snapshots again before it deletes either one.
+
 ## Foundation maintenance
 
 `prepare` validates the retained deployment inputs and records the foundation plan.
@@ -260,7 +287,7 @@ These commands do not create a permanent builder.
 Gate deployment requires the saved foundation ownership record.
 The removed `price`, `bootstrap`, and `setup-start` commands are unavailable.
 The removed builder service commands `start` and `stop` are unavailable.
-Use `aws_target.py tick` for Hana lifecycle recovery and account bill refresh.
+Use `aws_target.py tick` to refresh the account bill.
 `aws_target.py serve` runs each tick in a separate process with the `controller_tick_timeout_s` limit.
 It pauses for `tick_interval_s` after each tick attempt.
 Use `aws_target.py snapshot` for regional prices, quotas, placement scores, and the billed hours check.
@@ -419,16 +446,16 @@ The existing gate policy remains unchanged.
 The separate GPU policy permits quota and offering reads.
 
 The second command checks the private scaler credential file and starts a transient service.
-The service checks candidate regions in their configured order.
-It selects the first region whose applied G and VT Spot quota fits the largest type the trial launches (`gpu_size_trial_spot_max_usd_per_hour`).
+The service reads the applied G and VT Spot quota in each deployed candidate region.
+A failed quota read excludes that region from the comparison.
+For each type, the service takes the cheapest live Spot offer within `cap.trial` in a region with enough quota.
 An unknown type-size vCPU count stops selection before AWS reads.
 If no region fits, the refusal shows the required vCPUs and each region's applied value.
 `gpu_spot_quota_request_vcpus` still controls the separate quota request size.
 It reports `not offered` for missing types.
 It reports `price above max` when no offered zone fits the configured maximum.
-It never substitutes another type or region.
-
 The service uploads the archive, closure, manifest, and runtime files to the home-region bucket.
+A booking outside the home region includes the cost to transfer `hana-tests.tar.zst` and the other downloaded inputs.
 It removes its temporary upload payload after upload, including an upload failure.
 When the online run ends, it saves the result or error and removes the archive, closure export, source tar, and Cargo cache.
 Metadata, reports, samples, and logs remain for comparison.
@@ -463,107 +490,3 @@ The report retains both statuses, wall times, and largest-process peak RSS value
 Different statuses on one machine mean `flaky`.
 A flaky natedev test makes the comparison `inconclusive`.
 Missing measurements mean `incomplete`.
-
-## Prepare the separate Hana workload
-
-Only the user runs these commands.
-Hana setup does not change the merge-gates stack.
-The setup command needs no active target or slot capacity.
-`enabled=on` in `hana_aws.conf` enables placement.
-
-1. Build the reviewed image: `nix build /etc/nixos#nixosConfigurations.aws-hana.config.system.build.images.amazon --out-link RESULT`.
-2. Run `scripts/aws_target/deploy.py hana-image --image RESULT` to read the local image plan.
-3. Run `scripts/aws_target/deploy.py hana-image --image RESULT --approve-resources`.
-4. Run `scripts/aws_target/deploy.py prepare --workload hana`.
-5. Run `scripts/aws_target/deploy.py hana-setup` to read the local resource summary.
-6. Run `scripts/aws_target/deploy.py hana-setup --approve-resources` after resource approval.
-7. Confirm that the command reports a stopped box.
-
-After you confirm Hana is stopped, run `deploy.py hana-release-unknown-stop --approve-release` to record your approval. The command makes no AWS call.
-Hana refuses claims until the controller confirms the stop. If the controller finds Hana running, it stops Hana first.
-Run `deploy.py hana-release-unknown-stop` again to check for `already released`.
-
-`hana-image` converts the image to a raw disk and uploads it to one EBS snapshot with coldsnap.
-Coldsnap applies the cost tag with `--tag Key=...,Value=...` during the upload.
-`image_upload_tool` names the coldsnap package.
-`image_upload_timeout_s` bounds each long stage, including the snapshot wait.
-`image_wait_interval_s` sets the minimum interval between snapshot checks.
-The command uses `max(image_wait_interval_s, ceil(image_upload_timeout_s / 255))` as the interval.
-Coldsnap uses `image_upload_timeout_s // interval` attempts within that wait bound and its 255-attempt limit.
-The defaults use a 15-second interval and 240 attempts.
-The command saves the image name and snapshot ID as a pending registration before it waits for the snapshot.
-The command registers the snapshot as an x86_64 image that requires IMDSv2.
-The registration applies the cost tag only to the image.
-It selects the public subnet of the gate VPC in `availability_zone`.
-It saves the image, owner, VPC, and subnet in the local `hana/image.json` record.
-An empty `ami_id`, `ami_owner_id`, `vpc_id`, or `subnet_id` in `config/hana_aws.conf` uses only a complete registration record.
-A rerun with the same image build finds the registered image by name and does not upload again.
-If AWS has no image with that name, a rerun waits for the saved pending snapshot and registers it.
-Without a matching pending record, the command checks snapshots owned by the account with a description equal to the image name.
-It saves one completed or pending snapshot as the pending record, then waits for it and registers it.
-It refuses multiple matching snapshots or a snapshot in state `error` and reports the count and states.
-It uploads a new snapshot only when no snapshot matches.
-A wait failure or registration failure keeps the pending record for the next run.
-
-The local resource summary makes no AWS call.
-`hana-setup --plan` uses the read-only plan identity to check root replacement for an existing box.
-Approved setup uses the existing encrypted admin session and progress display.
-It reserves compute and storage costs before requesting resources.
-Setup permission does not enable command permission.
-The separate stack creates the launch template, security group, private control bucket, and scaler policy.
-Setup reads Spot prices and skips candidates with no price or a price above the ceiling.
-It tries the configured type in the registered subnet first when that price qualifies.
-It then tries eligible fallback types and subnets in order of price.
-If every launch fails, rerun approved setup to use the same stack.
-Setup creates the encrypted data volume in the zone of the successful launch.
-It saves the instance, Spot request, and data volume identities in `hana/setup.json`.
-The root disk keeps its data while the box is stopped. AWS deletes the root disk when the box is terminated.
-The Spot request is persistent and uses interruption behavior `stop`.
-Setup confirms the instance, request, and stopped state before registering the lifecycle controller.
-Repeat approved setup after a timeout to continue an eligible launch or confirm the instance stopped.
-An expired reservation cannot authorize a pending launch.
-Setup skips the Spot price check if it already has the instance ID.
-Setup can change the ceiling on the saved stack after AWS refuses all launch requests.
-Other resource changes require a separate replacement review.
-If setup finds a legacy instance in the stack, run `deploy.py down --workload hana --approve-destroy` first.
-Teardown checks for a pending launch or disk creation before it deletes anything.
-If AWS does not confirm a pending request within `intent_lookup_timeout_s`, run approved teardown again.
-Approved teardown cancels the Spot request, terminates the instance, then deletes the data volume and stack.
-
-Before a launch, setup checks current Spot prices for the eligible instance types and subnets.
-If all priced candidates exceed the ceiling, setup shows the cheapest candidate.
-Setup gives a `/tune` command when the effective ceiling key is editable.
-If the configuration rejects the command, setup reports the error and the suggested ceiling.
-
-If setup gives a `/tune` command:
-
-1. Run the displayed `/tune` command.
-2. Run `deploy.py prepare --workload hana`.
-3. Run `deploy.py hana-setup --approve-resources`.
-
-The image must include the independent Hana guard, watchdog, data mount, and root receiver.
-The NixOS build installs the guest files from `hana_render.py`.
-The image must start the guard and receiver on every boot.
-The receiver reads the current user data through IMDSv2 on every boot.
-Normal first-boot user-data execution does not provide this behavior.
-The image must block IMDS access from every non-root user.
-The root receiver uses runtime signed object URLs, rather than guest AWS credentials.
-The image must initialize the new data disk once and mount its retained filesystem before tool setup.
-It must identify the `/dev/sdf` attachment correctly on NVMe instances.
-The image must include Python, TLS trust, the unprivileged `hana-runner` user, and the reviewed systemd resource bounds.
-Do not install AWS credentials, repository credentials, SSH keys, or a broad instance role.
-No `/etc/nixos` file changes are part of this repository change.
-
-The scaler policy grants these actions:
-
-1. `ec2:StartInstances` and `ec2:StopInstances` for Hana-tagged instances in this deployment.
-2. `ec2:ModifyInstanceAttribute` for only their `userData` attribute.
-3. `ec2:DescribeInstances`, `ec2:DescribeSpotInstanceRequests`, and `ec2:DescribeInstanceAttribute` for lifecycle reads.
-4. `s3:GetObject` and `s3:PutObject` for only this deployment's control objects.
-
-EC2 describe actions need a wildcard resource.
-The [EC2 IAM reference](https://docs.aws.amazon.com/service-authorization/latest/reference/list_ec2.html) defines the action resources and attribute condition.
-The [Spot request status reference](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/spot-request-status.html) defines the interruption status codes.
-A stopped instance does not prove that a lost start request has settled.
-The provider retains that uncertain operation until it can confirm an outcome.
-It never repeats an uncertain start automatically.

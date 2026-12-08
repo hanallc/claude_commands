@@ -31,17 +31,6 @@ The detached run records this release before it waits for admission or starts th
 The rename keeps the run ID, the queue place, and the numbered copy paths.
 A remote Verify step finds the current checkout through the linked Git admin directory.
 It checks that directory against the identity saved with the snapshot.
-The AWS gate takes its assigned numbered copy under `~/build/hana/aws-hana`.
-
-The Hana AWS guest uses its main checkout at `~/rust/hana` for bundle fetches.
-The sender accepts the main checkout or a model worktree linked to it.
-The sender stages the capture index, Git bundle, and archive in the main checkout's Git directory.
-The guest downloads the archive inside the main checkout.
-The guest stages the runtime in a per-command mount at `~/rust/hana/.git/hana-payload`.
-The guest stages the verified bundle inside the main checkout's Git directory.
-The runner takes the assigned copy number under `~/build/hana/aws-hana`.
-The receiver probes that numbered copy's lock before it reports lease release.
-The shell cache lives at `~/build/hana/main/shells`.
 
 The caller holds the copy lease through preparation and execution.
 The lease records the source checkout, commit, Git directory identities, and holder.
@@ -156,7 +145,8 @@ Each existing ancestor must be a real folder.
 If a path fails a check, removal restores the source.
 A retry takes the source, stage and child locks before it scans for borrowers and checks missing alternates.
 If a borrower uses the source, the retry leaves the stage and removal record in place.
-Style lint keeps a linked checkout's Git registration until scratch deletes the checkout.
+Style lint holds the Git registration until it deletes the linked checkout.
+The stage keeps an incomplete checkout recoverable if Git registration cleanup fails.
 
 `copies.py list` reads numbered copy leases and remote mirror rows.
 It checks the numbered copy lock before it looks for a holder.
@@ -167,7 +157,10 @@ Each copy is checked under its claim lock with `build_copies.claim_unused_build_
 A held copy, a copy with a keep file, or a copy with a live borrower stays, and the command prints `kept <path>: <reason>`.
 A released copy loses its folder, its `.lease.json` and `.lock` files, and its `.git/worktrees` entry.
 The lease records the removal before the delete, so a later `remove` finishes an interrupted release.
-Each release prints `removed <path>` and writes one `sweep_trim` build log row with the `copy release` cause and the `whole` extent.
+The remover saves the registration stage and the identity of its `worktrees` directory before unlink.
+Recovery uses the held common Git directory to verify the stage and the absence of the original registration.
+Each release prints `removed <path>`.
+Each completed release writes a `sweep_trim` row with the `copy release` cause and the `whole` extent.
 
 `copies.py remove --copy <path>` removes one numbered copy of the caller's unit, or of a unit that the caller runs as showrunner.
 An active staff row keeps access to its former unit names after promotion.
@@ -177,8 +170,10 @@ A showrunner can also remove a copy whose unit name no active row holds as a cur
 This includes an empty unit name (List 969).
 When removed staff rows name that unit, only the showrunner that the unit reported to can remove the copy.
 It removes the copy and its Git worktree entry under the claim lock, and it refuses a busy, kept, borrowed or unverified copy.
-When a saved removal exists, it checks the Git worktree entry again before it clears the copy lease.
+It reads the Git link files through the held directories and removes only this copy's Git worktree entry.
+When a saved removal exists, it checks the Git worktree entry and its borrowers before it clears the copy lease.
 When the copy folder is gone without a saved removal, it removes the lock and lease pair under the free lock.
+Before each sidecar unlink, it checks that the requested path still names the held parent.
 The command also accepts a direct test run at `/build/<repo>/<unit>/<short>/test-runs/<name>` or its remaining lock and lease pair.
 It removes the direct test run only when the lease proves that the owner process has ended.
 The command accepts a named gate parent at `/build/test-runs/<repo>/<unit>/<name>` when the name identifies a worktree output.
@@ -189,28 +184,82 @@ After pruning, it removes the unit parent if it is empty.
 It also checks those parents after it removes an ended gate test run or its remaining lock and lease pair.
 The command accepts an empty build unit folder at `/build/<repo>/<unit>`.
 It holds the unit allocation lock during removal.
-The command removes finished worktree output at `/build/<repo>/<unit>/<short>` even in report mode.
-The command and the sweep share their output checks in `scripts/lib/finished_output.py`.
-The worktree must be absent and the output must pass the sweep's lease, process use, and removal guard checks.
-The guard treats `claude` as a build repository and checks its output against the configured path templates.
-It refuses legacy `claude/scratch` paths because it reserves the unit name `scratch`.
-The command checks again while it holds the worktree move lock, the output claim, and the output lease.
-The command records the output removal in the build log.
-For an absent build unit folder, only the retired unit's showrunner can remove its claim locks and allocation lock.
-Any showrunner can remove those locks if the staff record has no row for the unit.
+The shared remover resolves the root alias and opens the root.
+It opens each component below the root with `O_NOFOLLOW`.
+It checks the current ancestry of the held build root before staging.
+The remover protects against concurrent parent moves, renames, permanent replacements, and symbolic links that replace a parent.
+It checks owner evidence through the open lease record.
+It uses `AuthorizedRemovalParent` to stage, delete, and recover a checked tree.
+The remover checks mounts present when it opens the authority, including Bubblewrap bind mounts.
+The guest gate passes the root identity and guest mount ID to each module process.
+Each removal authority holds one mount snapshot.
+Startup and saved-intent recovery scope the snapshot to the staged target.
+Parent pruning checks mount IDs through the removal authority.
+Mac smoke upload cleanup uses the same authority and records the staged bundle for recovery.
+The worker resolves the configured upload root before it creates the episode directory.
+Recovery uses that authority to remove the original upload lock after the bundle is gone.
+The worker saves the smoke result with the status removal intent before it stages the status folder.
+The worker flushes the smoke result to stdout before it removes the saved result or its intent.
+On Linux, the scan probes directories, entries on another device, and entries below a target with a listed mount.
+A mount beside the target does not add probes to the scan.
+The remover probes each sidecar before use.
+On Linux, Git children use the inherited worktree and metadata directories through `/proc/self/fd`.
+On macOS, `F_GETPATH` gives the pathname of each held directory.
+The remover opens each path with `O_NOFOLLOW` and checks its device and inode before and after each Git or Cargo child.
+A mismatch keeps the source or its removal intent.
+
+Removal limits
+
+- Root identity protection starts when the root descriptor opens. Keep the root configuration stable during that step.
+- Keep mounts stable for the lifetime of the authority, including mounts moved into the target. On macOS, the exit check can detect a change after deletion.
+- On macOS, Git prune reopens the pathname from `F_GETPATH` after the first identity check. A replacement can redirect Git prune before the final check detects it.
+- Participating writers must honor the removal locks through deletion. A transient swap of the index, HEAD, or refs can change Git evidence.
+
+Native macOS verification must cover these operations.
+
+- Linked Git review and rescue
+- Cargo directory identity checks
+- Path lookup after a mirror moves
+- Mount table change detection
+- Permission repair and restoration through a directory descriptor
+- Staging with `renameatx_np`
+
+The command syncs a removal intent before it deletes a numbered copy or an ended test run.
+It also syncs a removal intent before it releases a remaining lock and lease pair.
+A prune intent reports zero freed bytes. If the prune fails, the command syncs a failure row.
+Cargo paths outside the checkout identify retained output for the removal report.
+
+The command removes finished worktree output at `/build/<repo>/<unit>/<short>` in either sweep mode.
+The command and the sweep share the checks in `scripts/lib/finished_output.py`.
+Removal checks that the worktree is absent and holds the move lock, output claim, and output lease.
+The output must pass the process use and removal guard checks.
+The guard recognizes `claude` as a build repository and checks its output against the configured path templates.
+The guard reserves the unit name `scratch` and refuses legacy `claude/scratch` paths.
+The command records finished output removal in the build log.
+In remove mode, the sweep also removes idle numbered copies that still meet the expiry cutoff under the claim.
+The numbered copy check and removal use the same held parent and checkout identity.
+The command releases the remaining lock and lease through the mount-checked walk.
+The second prune uses the unit identity from the first prune.
+
+The retired unit's showrunner can remove its claim locks and allocation lock once the build unit folder is absent.
+Any showrunner can remove the locks if the staff record has no row for the unit.
 An active unit's locks stay.
-Every existing lock must be free.
-The command holds the unit claim lock and allocation lock during cleanup. It creates either lock if it is absent.
-It removes locks that it creates without writing a record or a removal line for them.
-If the lock tree changes before removal starts, the command keeps the locks that it found.
-The command syncs the lock path and caller's staff name to the build log before it unlinks a pre-existing lock.
-It then checks that the file still has the locked inode.
-If the sync or inode check fails, the command keeps that lock and stops.
-The command removes the allocation lock last.
-The command refuses symbolic links in the lock tree.
+The command requires every existing lock to be free.
+It checks the lock tree for links and mounts before removal.
+It holds both coordination locks and all existing child locks during the check.
+It creates either coordination lock if it is absent.
+If the lock tree changes before removal, the command keeps the existing locks.
+The command syncs the existing lock path and caller's staff name to the build log before each unlink.
+If the sync or inode check fails, the command keeps the lock and stops.
+It removes the allocation lock last.
+The command removes temporary coordination locks without a build log row or removal line.
+
+A lint retry uses the saved registration identity and file list when `gitdir` is absent.
+A scratch retry keeps the intent if it cannot prove that the recorded Git registration was removed.
+
 Numbered copies, their lock files and their lease files leave only through this command, never by hand.
 `gates_root()` reads the configured build root without creating it.
-The two-day sweep lists idle numbered copies with expired use stamps for manual review.
+In report mode, the two-day sweep lists idle numbered copies with expired use stamps.
 See [Build folders](build-folders.md#numbered-copies-and-removal) for the lock and removal rules.
 
 `RemoteMirror` records the owner, repository, host, mirror path, and holder session.
