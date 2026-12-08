@@ -215,7 +215,7 @@ class ProducerBatchTests(unittest.TestCase):
             self.assertEqual(text.count(message.sender), 1)
             self.assertEqual(text.count(message.text), 1)
 
-    def test_a_changed_reservation_files_only_new_entries_and_keeps_urgent_text(self) -> None:
+    def test_a_changed_reservation_gets_a_section_of_its_saved_entries_and_keeps_urgent_text(self) -> None:
         first = review_hold.ReviewMessage("Lee · test", FIRST_AT, "First report.", "session:lee")
         second = review_hold.ReviewMessage("Pat · build", FIRST_AT + 1, review_hold.URGENT_PREFIX + "Fix now.", "codex:pat")
         third = review_hold.ReviewMessage("Kim · ops", FIRST_AT + 2, "Third report.", "session:kim")
@@ -225,13 +225,16 @@ class ProducerBatchTests(unittest.TestCase):
         after = review_hold.ReservedMessageBatch("b" * 32, (first, second, third), urgent_id=second.message_id)
         notice = review_hold.file_release(BATCH_KEY, after, FIRST_AT + 120)
         saved = review_hold.held_file(BATCH_KEY).read_text(encoding="utf-8")
-        for report in ("First report.", "Fix now.", "Third report."):
-            self.assertEqual(saved.count(report), 1)
+        header = notice.rsplit('under "', 1)[1].removesuffix('".')
+        section = saved.partition(header)[2]
+        self.assertEqual(section.count("First report."), 1)
+        self.assertEqual(section.count("Third report."), 1)
+        self.assertNotIn("Fix now.", section)
         self.assertEqual(saved.count("Released at"), 2)
-        self.assertIn("Fix now.", notice)
-        self.assertIn("1 held message in", notice)
-        self.assertEqual(notice.count("held message"), 2)
+        self.assertIn(review_hold.URGENT_PREFIX + "Fix now.", notice)
+        self.assertIn("2 held messages in", notice)
         self.assertEqual(review_hold.file_release(BATCH_KEY, after, FIRST_AT + 180), notice)
+        self.assertEqual(review_hold.held_file(BATCH_KEY).read_text(encoding="utf-8"), saved)
 
     def test_release_retry_keeps_one_section_and_preserves_sender_details(self) -> None:
         first = review_hold.ReviewMessage("Lee · test", FIRST_AT, "First report.\nMore detail.", "session:lee")

@@ -205,8 +205,8 @@ A producer release files the saved messages in `~/.local/state/adhoc_review/.hol
 The delivery notice names the file and the release section.
 Each section lists the messages in sent order with the sender, sent time, and native ID.
 The urgent text appears in the delivery.
-Each entry has its own marker in the file. A retry or a changed reservation files only the entries that are not in the file.
-The delivery notice names each section that holds an entry of the group.
+A delivery retry uses the same release section and receipt.
+A changed reservation gets a new section built from its saved entries.
 A normal send with a key already in the batch reports `SKIPPED`.
 The repeat window starts when the group reaches the producer.
 

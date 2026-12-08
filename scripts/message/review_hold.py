@@ -829,10 +829,6 @@ def _key_marker(key: str) -> str:
     return f"\n<!-- review key {hashlib.sha256(key.encode()).hexdigest()} -->\n"
 
 
-def _entry_marker(message: ReviewMessage) -> str:
-    return f"\n<!-- review entry {hashlib.sha256(message.message_id.encode()).hexdigest()} -->\n"
-
-
 def _group_marker(receipt: str) -> str:
     return f"\n<!-- review group {hashlib.sha256(receipt.encode()).hexdigest()} -->\n"
 
@@ -893,18 +889,16 @@ def file_release(key: BatchRecipientKey, batch: ReservedMessageBatch, at: float)
             existing = target.read_text(encoding="utf-8")
         except FileNotFoundError:
             existing = ""
-        # Each entry has its own marker. A retry or a changed reservation files only the entries that are not saved.
-        missing = tuple(item for item in held if _entry_marker(item) not in existing)
-        if missing:
-            markers = "".join(_entry_marker(item) for item in missing)
-            existing += ("\n" if existing else "") + f"{header}{markers}\n{numbered_entries(missing)}\n"
-            write_text_atomic(target, existing, new_file_mode=0o600)
-        sections: dict[str, int] = {}
-        for item in held:
-            before = existing[:existing.find(_entry_marker(item))].splitlines()
-            section = next(line for line in reversed(before) if line.startswith(RELEASED_AT))
-            sections[section] = sections.get(section, 0) + 1
-        filed = "\n".join(held_notice(count, target, section) for section, count in sections.items())
+        # The marker names the reservation and its held entries: a retry reuses the section,
+        # and a changed reservation gets a new section built from its saved entries.
+        marker = _key_marker(batch.receipt + "\n" + "\n".join(sorted(item.message_id for item in held)))
+        location = existing.find(marker)
+        if location == -1:
+            section = f"{header}{marker}\n{numbered_entries(held)}\n"
+            write_text_atomic(target, existing + ("\n" if existing else "") + section, new_file_mode=0o600)
+        else:
+            header = existing[:location].splitlines()[-1]
+        filed = held_notice(len(held), target, header)
         notice = f"{notice}\n\n{filed}" if notice else filed
     return notice
 
