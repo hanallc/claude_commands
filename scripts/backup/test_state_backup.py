@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import chdir, redirect_stderr, redirect_stdout
+from contextlib import chdir, nullcontext, redirect_stderr, redirect_stdout
 from dataclasses import asdict, replace
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
@@ -23,7 +23,7 @@ import unittest
 from unittest.mock import patch
 
 from scripts.accounts import accounts, moves, pane_moves, role_map, unit_watchdog
-from scripts.agents import catch_up, pane_record, stop_resume
+from scripts.agents import catch_up, pane_record, remote, restart, stop_resume
 from scripts.agents.stop_results import ClaudeUp, shutdown_state_root
 from scripts.backup import state_backup, state_backup_peer
 from scripts.backup.state_backup import ALERT_KEY, READ_BLOCK_SIZE, LastBackup, checksum_path
@@ -70,6 +70,38 @@ def submit_recovery_fixture(command: list[str], env: dict[str, str], *, capture:
     if check:
         completed.check_returncode()
     return completed
+
+
+class SwitchDestinationProofTests(unittest.TestCase):
+    def test_peer_publication_requires_saved_pane_proof(self) -> None:
+        directory = Path(self.enterContext(TemporaryDirectory()))
+        operation = uuid4().hex
+        member, native, destination = (staff.StaffId(str(uuid4())) for _ in range(3))
+        row = staff.StaffRow(member, "producer", "i1716-gomez-8-peer-proof", staff.STAFF_ROOT,
+                             current_session=native, ownership=staff.RecordedOwnership(1, "claude", "natedev", fenced=True))
+        proof = staff.NativeOwnerStart("codex", "natedev", datetime.now(UTC))
+        owner = state_backup_peer.ProvedRestoreOwner(row, destination, proof, staff.SessionHome(directory))
+        fence = state_backup_peer.PeerRecoveryFence(operation, {member: 1}, frozenset())
+        journal = stop_resume.ProfileSwitchJournal(row, proof.started_at, stop_resume.ProfileSwitchStep.DESTINATION_PROVED,
+            pane="w1:p1", destination=destination, herdr_session="fixture", terminal_id="saved")
+        path = directory / "profile-switches" / moves.native_row_key(operation) / moves.native_row_key(member)
+        with (patch.object(state_backup_peer, "shutdown_state_root", return_value=directory),
+              patch.object(state_backup_peer, "_lock_local_recovery_members", return_value=nullcontext()),
+              patch.object(state_backup_peer, "_recheck_recovery_claims"),
+              patch.object(remote, "local_machine", return_value="natedev"),
+              patch.object(herdr, "shared_session", return_value="fixture"),
+              patch.object(herdr.Herdr, "command_terminal", return_value="replacement") as terminal,
+              patch.object(herdr.Herdr, "foreground_launch") as foreground,
+              patch.object(staff, "publish_switch_owner") as publish):
+            replace(journal, version=0).save(path)
+            with self.assertRaisesRegex(state_backup.BackupRefused, "no proved destination pane"):
+                state_backup_peer._publish_recovery_owner(owner, fence)  # pyright: ignore[reportPrivateUsage]
+            terminal.assert_not_called()
+            journal.save(path)
+            with self.assertRaisesRegex(state_backup.BackupRefused, "terminal does not match"):
+                state_backup_peer._publish_recovery_owner(owner, fence)  # pyright: ignore[reportPrivateUsage]
+        foreground.assert_not_called()
+        publish.assert_not_called()
 
 
 @final
@@ -156,11 +188,11 @@ remote = shlex.split(sys.argv[-1])
 if remote == ["true"]:
     sys.exit(0)
 if remote[:2] == ["$HOME/.claude/scripts/lib/py", "-c"]:
-    pane, native, family = remote[-3:]
+    session, pane, terminal, native, family = remote[-5:]
     fixtures = json.loads(Path(os.environ["FIXTURE_PEER_PROCESSES"]).read_text())
     proof = fixtures.get(pane)
-    assert "foreground_launch" in remote[2]
-    if proof is None or proof[:2] != [native, family]:
+    assert "ProfileSwitchPane" in remote[2]
+    if session != "fixture" or terminal != "terminal-" + pane or proof is None or proof[:2] != [native, family]:
         sys.exit(1)
     print(json.dumps(proof[2]))
     sys.exit(0)
@@ -985,7 +1017,7 @@ with patch('scripts.agents.stop_resume.resume', side_effect=AssertionError('watc
                 fenced = staff.authority_snapshot().by_id(row.id)
                 assert fenced is not None
                 stop_resume.ProfileSwitchJournal(fenced, now, stop_resume.ProfileSwitchStep.DESTINATION_PROVED,
-                    pane=row.id, destination=destinations[row.id]).save(switch / moves.native_row_key(row.id))
+                    pane=row.id, destination=destinations[row.id], herdr_session="fixture", terminal_id=f"terminal-{row.id}").save(switch / moves.native_row_key(row.id))
 
             real_import = progress_history.restore_assignment
             real_publish = staff.publish_switch_owner
@@ -1115,7 +1147,7 @@ with patch('scripts.agents.stop_resume.resume', side_effect=AssertionError('watc
         assert row is not None
         path = shutdown_state_root() / "profile-switches" / moves.native_row_key(operation) / moves.native_row_key(member)
         stop_resume.ProfileSwitchJournal(row, started, stop_resume.ProfileSwitchStep.DESTINATION_PROVED,
-                                        pane=member, destination=destination).save(path)
+            pane=member, destination=destination, herdr_session="fixture", terminal_id=f"terminal-{member}").save(path)
         return path
 
     def stop_switch_fixture(self, operation: str, started: datetime, members: tuple[staff.StaffRow, ...]) -> None:
@@ -1374,7 +1406,8 @@ with patch('scripts.agents.stop_resume.resume', side_effect=AssertionError('watc
                     self.assertEqual((owner.native_session, owner.generation), (destination, 2))
                     if not crosses_hosts:
                         self.assertFalse(self.ssh_log.exists())
-                        foreground.assert_called_once_with(row.id, destination, proof.family)
+                        pane = restart.ProfileSwitchPane("fixture", row.id, f"terminal-{row.id}")
+                        foreground.assert_called_once_with(pane, destination, proof.family)
                     else:
                         self.assertTrue(self.ssh_log.is_file())
                         self.assertEqual(foreground.call_count, 1)
@@ -1963,10 +1996,11 @@ with patch('scripts.agents.stop_resume.resume', side_effect=AssertionError('watc
             unit_destination = staff.StaffId(str(uuid4()))
             switch = shutdown_state_root() / "profile-switches" / moves.native_row_key(operation)
             journal = stop_resume.ProfileSwitchJournal(current, now, stop_resume.ProfileSwitchStep.DESTINATION_PROVED,
-                                                       pane="review-pane", destination=destination)
+                pane="review-pane", destination=destination, herdr_session="fixture", terminal_id="terminal-review-pane")
             journal.save(switch / moves.native_row_key(reviewer.id))
             stop_resume.ProfileSwitchJournal(director, now, stop_resume.ProfileSwitchStep.DESTINATION_PROVED,
-                pane="director-pane", destination=unit_destination).save(switch / moves.native_row_key(unit.id))
+                pane="director-pane", destination=unit_destination,
+                herdr_session="fixture", terminal_id="terminal-director-pane").save(switch / moves.native_row_key(unit.id))
             shutil.rmtree(source)
             archive = self.peer_archive(2)
             revision = state_backup_peer.read_revision(archive)
@@ -2031,9 +2065,10 @@ with patch('scripts.agents.stop_resume.resume', side_effect=AssertionError('watc
 
             destination_observed = False
 
-            def observe_destination(pane: str, _destination: staff.StaffId, _family: staff.NativeFamily) -> str:
+            def observe_destination(pane: restart.ProfileSwitchPane, _destination: staff.StaffId,
+                                    _family: staff.NativeFamily) -> str:
                 nonlocal destination_observed
-                if pane == journal.pane:
+                if pane.pane == journal.pane:
                     destination_observed = True
                 return str(home)
 
@@ -2167,7 +2202,8 @@ with patch('scripts.agents.stop_resume.resume', side_effect=AssertionError('watc
                 fenced = membership.by_id(member.id)
                 assert fenced is not None
                 stop_resume.ProfileSwitchJournal(fenced, datetime.now(UTC), stop_resume.ProfileSwitchStep.DESTINATION_PROVED,
-                    pane=member.id, destination=staff.StaffId(str(uuid4()))).save(switch / moves.native_row_key(member.id))
+                    pane=member.id, destination=staff.StaffId(str(uuid4())),
+                    herdr_session="fixture", terminal_id=f"terminal-{member.id}").save(switch / moves.native_row_key(member.id))
             imported = self.command(*restore)
             self.assertEqual(imported.returncode, 0, imported.stderr)
             self.assertIn("prepared", imported.stdout)
