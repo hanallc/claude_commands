@@ -30,6 +30,7 @@ const PASTE_UPLOAD = {
  append: false,
  failureText: pasteFailureText,
  discardLabel: 'Delete image',
+ sizeRefusal: limit => `Paste an image of at most ${limit} bytes.`,
 };
 const parts = new WeakMap();
 const shown = new Set();
@@ -197,9 +198,9 @@ function readImage(file) {
   reader.readAsDataURL(file);
  });
 }
-function imageRefusal(file) {
+function imageRefusal(file, options) {
  if (!TYPES.includes(file.type)) return 'Paste PNG, JPEG, GIF or WebP images.';
- if (!file.size || file.size > LIMIT) return `Paste an image of at most ${LIMIT} bytes.`;
+ if (!file.size || file.size > LIMIT) return options.sizeRefusal(LIMIT);
  return '';
 }
 async function uploadImages(upload, files, options) {
@@ -210,7 +211,7 @@ async function uploadImages(upload, files, options) {
  showUploads(upload);
  try {
   for (const file of files) {
-   const reason = imageRefusal(file);
+   const reason = imageRefusal(file, options);
    if (reason) {
     upload.failed.push({file, reason, text: pasteFailureText(file, reason), canRetry: false, options});
     succeeded = false;

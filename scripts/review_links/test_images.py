@@ -3673,6 +3673,96 @@ field.parentElement.querySelector('.paste-image-error button').click();
             self.assertEqual(len(list((self.temporary / "review-attachments" / "pasted").glob("*.png"))), 1)
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for image cropping")
+    def test_magnifier_blocks_submit_and_close_until_a_failed_paste_is_resolved(self) -> None:
+        url = self.crop_fixture()
+        browser = shared_firefox()
+        with browser.single_origin_page(url, 1440, 1000):
+            browser.wait_for_load(url)
+            self.open_crop(browser)
+            with patch.object(review_submissions, "save_pasted_image", side_effect=OSError("Fixture write failed.")):
+                self.assertEqual(browser.command("WebDriver:ExecuteAsyncScript", {"args": [base64.b64encode(PNG).decode()],
+                    "script": """
+const [png,done]=arguments, field=document.getElementById('image-zoom-feedback');
+const data=new DataTransfer();
+data.items.add(new File([Uint8Array.from(atob(png),c=>c.charCodeAt(0))],'shot.png',{type:'image/png'}));
+document.addEventListener('paste-image-idle',()=>{
+ const original=document.querySelector('[data-images] textarea[name=feedback]');
+ done([document.hasUnresolvedImagePaste(field),document.hasUnresolvedImagePaste(original)]);
+},{once:true});
+const paste=new ClipboardEvent('paste',{bubbles:true,cancelable:true});
+Object.defineProperty(paste,'clipboardData',{value:data});
+field.dispatchEvent(paste);
+"""}), {"value": [True, False]})
+            self.assertEqual(browser.script("""
+const dialog=document.querySelector('[data-image-zoom-dialog]');
+const form=document.querySelector('[data-image-form]');
+form.addEventListener('submit',event=>{
+ form.dataset.submitted=event.submitter.value;
+ event.preventDefault();event.stopImmediatePropagation();
+},true);
+dialog.querySelector('button[value=feedback]').click();
+dialog.querySelector('[data-image-zoom-tool=close]').click();
+dialog.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));
+const retry=dialog.querySelector('.paste-image-error button');
+return [dialog.open,form.dataset.submitted ?? '',retry?.textContent ?? '',document.activeElement===retry];
+""", []), [True, "", "Retry", True])
+            _ = browser.command("WebDriver:SetWindowRect", {"width": 800})
+            self.assertEqual(browser.script("""
+const pane=document.querySelector('[data-image-zoom-feedback-pane]');
+return [innerWidth<882, !pane.hidden, pane.querySelector('.paste-image-error button').textContent];
+""", []), [True, True, "Retry"])
+            _ = browser.command("WebDriver:SetWindowRect", {"width": 1440})
+            self.assertEqual(browser.command("WebDriver:ExecuteAsyncScript", {"args": [], "script": r"""
+const done=arguments[0], dialog=document.querySelector('[data-image-zoom-dialog]');
+document.addEventListener('paste-image-idle',()=>{
+ const field=document.querySelector('[data-images] textarea[name=feedback]');
+ const attached=field.value.startsWith('Image: ');
+ dialog.querySelector('button[value=feedback]').click();
+ done([dialog.open,attached,field.form.dataset.submitted]);
+},{once:true});
+dialog.querySelector('.paste-image-error button').click();
+"""}), {"value": [False, True, "feedback"]})
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for image cropping")
+    def test_oversized_crop_shows_the_crop_size_limit(self) -> None:
+        limit = 100
+        _ = write_config_fixture(conf.path("review_links"), f"new_item.max_image_bytes={limit}\n")
+        url = self.crop_fixture()
+        browser = shared_firefox()
+        with browser.single_origin_page(url, 1440, 1000):
+            browser.wait_for_load(url)
+            self.open_crop(browser)
+            with patch.object(review_submissions, "save_pasted_image") as save:
+                self.assertEqual(browser.command("WebDriver:ExecuteAsyncScript", {"args": [], "script": """
+const done=arguments[0], form=document.querySelector('[data-image-form]');
+const use=document.querySelector('[data-image-zoom-tool=use-crop]');
+const observer=new MutationObserver(()=>{
+ if(use.disabled) return;
+ observer.disconnect();
+ const status=form.querySelector('.paste-image-status').textContent;
+ const labels=[...form.querySelectorAll('.paste-image-error button')].map(button=>button.textContent);
+ done([status,labels]);
+});
+observer.observe(use,{attributes:true,attributeFilter:['disabled']});
+use.click();
+"""}), {"value": [f"The crop is too large. The limit is {limit} bytes.", ["Discard crop"]]})
+                save.assert_not_called()
+            self.open_crop(browser)
+            self.assertEqual(browser.script("""
+const dialog=document.querySelector('[data-image-zoom-dialog]');
+const form=document.querySelector('[data-image-form]');
+let submitted=false;
+form.addEventListener('submit',event=>{
+ submitted=true;event.preventDefault();event.stopImmediatePropagation();
+},true);
+dialog.querySelector('button[value=feedback]').click();
+const stayedOpen=dialog.open;
+dialog.querySelector('[data-image-zoom-tool=close]').click();
+form.querySelector('.paste-image-error button').click();
+return [stayedOpen,submitted,dialog.open,document.hasUnresolvedImagePaste(form.elements.feedback)];
+""", []), [True, False, False, False])
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for image cropping")
     def test_magnifier_cancel_crop_leaves_feedback_unchanged(self) -> None:
         url = self.crop_fixture()
         browser = shared_firefox()

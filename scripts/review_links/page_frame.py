@@ -1227,7 +1227,8 @@ background:var(--card,#1a1a19);border:1px solid var(--line,#34332f);border-radiu
 box-sizing:border-box;padding:6px 12px;margin:0;border-radius:6px;background:var(--card,#1a1a19);
 font:13px/20px system-ui,sans-serif;pointer-events:none}
 [data-image-zoom-crop-status]:empty{display:none}
-[data-image-zoom-feedback-pane]{position:absolute;box-sizing:border-box;width:350px;overflow:auto;padding:16px;
+[data-image-zoom-feedback-pane]{position:absolute;box-sizing:border-box;width:350px;max-width:calc(100% - 32px);
+overflow:auto;padding:16px;
 background:var(--card,#1a1a19);color:var(--ink,#f0efec);border:1px solid var(--line,#34332f);
 border-radius:8px;box-shadow:0 8px 32px #0008}
 [data-image-zoom-feedback-pane] label{display:block;margin:2px 0 16px}
@@ -1309,6 +1310,13 @@ function currentFeedback(){
  const box=feedback?.isConnected ? feedback : feedback?.id ? document.getElementById(feedback.id) : null;
  return document.pastedImageAttachments?.accepts(box) ? box : null;
 }
+const hasUnresolvedFeedbackUpload=field=>field && document.hasUnresolvedImagePaste?.(field);
+function blockFeedbackClose(){
+ if(!hasUnresolvedFeedbackUpload(mirror)) return false;
+ layout();
+ feedbackPane.querySelector('.paste-image-error button')?.focus();
+ return true;
+}
 function closeFeedback(){
  mirror=null;feedbackPane.hidden=true;feedbackPane.replaceChildren();
 }
@@ -1330,9 +1338,10 @@ function showFeedback(box){
   [...copy.querySelectorAll('button')].forEach((button,index)=>{
    button.removeAttribute('id');
    button.addEventListener('click',()=>{
-    const form=currentFeedback()?.form, submitter=form?.querySelectorAll('.review-actions button')[index];
-    if(!submitter || submitter.disabled) return;
-    close();form.requestSubmit(submitter);
+    const target=currentFeedback(), form=target?.form;
+    const submitter=form?.querySelectorAll('.review-actions button')[index];
+    if(!submitter || submitter.disabled || hasUnresolvedFeedbackUpload(target) || !close()) return;
+    form.requestSubmit(submitter);
    });
   });
   feedbackPane.append(copy);
@@ -1351,7 +1360,7 @@ function layout(){
  const top=Math.max(16,parseFloat(getComputedStyle(dialog).getPropertyValue('--page-window-top')) || 0);
  const most=innerHeight-top-16;
  const side=mirror && dialog.clientWidth>=882;
- feedbackPane.hidden=!side;
+ feedbackPane.hidden=!side && !hasUnresolvedFeedbackUpload(mirror);
  const width=side ? Math.min(bounds.width,790,dialog.clientWidth-402) : bounds.width;
  const left=side ? (dialog.clientWidth-width-370)/2 : bounds.left;
  panel.style.left=left+'px';panel.style.width=width+'px';panel.style.maxHeight=most+'px';
@@ -1363,9 +1372,11 @@ function layout(){
  }
  const start=side ? bounds.top-tools.offsetHeight : bounds.top;
  panel.style.top=Math.max(top,Math.min(start,innerHeight-16-panel.offsetHeight))+'px';
- if(side){
-  feedbackPane.style.left=left+width+20+'px';feedbackPane.style.top=panel.style.top;
-  feedbackPane.style.maxHeight=innerHeight-16-panel.offsetTop+'px';
+ if(!feedbackPane.hidden){
+  const paneTop=side ? panel.offsetTop : top;
+  feedbackPane.style.left=(side ? left+width+20 : left)+'px';
+  feedbackPane.style.top=side ? panel.style.top : top+'px';
+  feedbackPane.style.maxHeight=innerHeight-16-paneTop+'px';
  }
  level.textContent=at ? LEVELS[at]+'×' : 'Fit';
  smaller.disabled=at===0;larger.disabled=at===LEVELS.length-1;
@@ -1430,6 +1441,7 @@ function leaveCrop(){
  cropStatus.textContent='';
 }
 function discardCrop(){
+ if(blockFeedbackClose()) return;
  leaveCrop();closeFeedback();feedback=null;
  layout();cropper.focus({preventScroll:true});
 }
@@ -1481,7 +1493,8 @@ async function attachCrop(){
   if(!box) throw new Error('The feedback box is unavailable.');
   const file=new File([png],'Crop.png',{type:png.type});
   const attached=await document.pastedImageAttachments.attach(box,[file],{
-   append:true, failureText:()=> 'The crop did not upload.', discardLabel:'Discard crop'
+   append:true, failureText:()=> 'The crop did not upload.', discardLabel:'Discard crop',
+   sizeRefusal:limit=>`The crop is too large. The limit is ${limit} bytes.`
   });
   if(!stillOpen()) return;
   const target=currentFeedback();
@@ -1519,17 +1532,19 @@ function show(link){
  syncSteps();layout();frame.scrollTo(0,0);
 }
 function move(step){
+ if(blockFeedbackClose()) return false;
  const {next}=neighbor(step);
  if(next) show(next);else syncSteps();
  return Boolean(next);
 }
 function close(){
- if(!dialog.open) return;
+ if(!dialog.open || blockFeedbackClose()) return false;
  leaveCrop();closeFeedback();feedback=shownLink=null;
  dialog.close();image.removeAttribute('src');
  syncZoomOpen();
  live(opener)?.focus({preventScroll:true});
  window.scrollTo(...position);opener=shown='';
+ return true;
 }
 image.addEventListener('load',()=>{if(dialog.open) layout();});
 addEventListener('resize',()=>{
@@ -1602,9 +1617,12 @@ document.addEventListener('click',event=>{
   event.preventDefault();
   const original=[...(currentFeedback()?.nextElementSibling?.querySelectorAll('a[data-image-zoom]') || [])]
    .find(item=>item.href===link.href);
-  close();original?.click();return;
+  if(close()) original?.click();
+  return;
  }
- event.preventDefault();position=[window.scrollX,window.scrollY];
+ event.preventDefault();
+ if(dialog.open && blockFeedbackClose()) return;
+ position=[window.scrollX,window.scrollY];
  opener=link.getAttribute('href');measure(link);
  dialog.showModal();syncZoomOpen();show(link);
  dialog.focus({preventScroll:true});
