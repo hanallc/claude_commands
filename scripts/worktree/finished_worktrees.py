@@ -202,6 +202,7 @@ class WorktreeKeepReason(Enum):
     AWAITING_MAIN = "the worktree has commits outside origin/main"
     ANCESTRY_UNAVAILABLE = "Git could not check whether the worktree is on origin/main"
     DIRTY = "the worktree has tracked or untracked changes"
+    IGNORED_FILES = "the worktree has ignored files that no build or tool makes again"
     STATUS_UNAVAILABLE = "Git could not check the worktree status"
     PROCESS_SCAN_UNAVAILABLE = "the process scan is unavailable"
     IN_USE = "a process works in the checkout"
@@ -258,6 +259,8 @@ def assess_unit_worktrees(source: Path, unit_folder: Path, unit: str, snapshot: 
             rows.append(KeptWorktree(path, WorktreeKeepReason.STATUS_UNAVAILABLE))
         elif status.stdout:
             rows.append(KeptWorktree(path, WorktreeKeepReason.DIRTY))
+        elif isinstance(worktrees.ignored_files_check(path), worktrees.Kept):
+            rows.append(KeptWorktree(path, WorktreeKeepReason.IGNORED_FILES))
         else:
             clean_landed.append(path)
     if not clean_landed:
@@ -279,7 +282,7 @@ def occupied(path: Path, directories: ProcessDirectoriesRead) -> bool:
 
 @dataclass(frozen=True)
 class UncommittedWork:
-    """The checkout holds uncommitted or untracked files, so nate decides what happens to them."""
+    """The checkout holds uncommitted, untracked or kept ignored files, so nate decides what happens to them."""
 
     path: Path
     reason: str
@@ -315,6 +318,8 @@ def check_finish(path: Path, record: worktree_records.WorktreeRecord,
     dirty = worktrees.dirty_check(path, all_untracked=True)
     if isinstance(dirty, worktrees.Kept):
         return UncommittedWork(path, dirty.reason)
+    if isinstance(ignored := worktrees.ignored_files_check(path), worktrees.Kept):
+        return UncommittedWork(path, ignored.reason)
     repo = Path(record.repo)
     snapshot = worktrees.staff_record()
     if kept := worktrees.check_landed_record(record, snapshot, worktree_records.worktree_branches(repo),

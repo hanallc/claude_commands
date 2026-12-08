@@ -789,6 +789,7 @@ class ReportTests(unittest.TestCase):
         lead = [line for line in lines[2:lines.index("### Waiting")] if line]
         self.assertEqual(lead, [
             "Now: Mac blocked by mac-holder for preview since 2026-10-12 08:00 PDT",
+            "nate's words: not recorded",
             "Mac when usable: 1 of 1 candidates finished there (100%).",
             "Longest wait: 10.0 min for Held target.",
             "Failed steps: 1; flaky tests: 2.", "Pass records saved: 2.0 min.",

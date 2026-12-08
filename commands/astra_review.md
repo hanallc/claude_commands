@@ -12,6 +12,9 @@ changes no file.
 
 **Usage:** `/astra_review [--run-directory <dir> --phase <id>] <document path> [focus text]`
 
+To read a completed review, use `/astra_review --read <reply path> --run-directory <run folder>`.
+`--read` only reads the saved result.
+
 ## Steps
 
 1. Consume `--run-directory <dir> --phase <id>` before reading the document;

@@ -590,6 +590,7 @@ class GateFolderGuardTests(unittest.TestCase):
         }
         legacy = "roots." + "gate"
         protection = Path(__file__).resolve().parents[1] / "disks/cleanup_old_folders.py"
+        target_root = Path(__file__).resolve().parents[1] / "lib/build_folders.py"
         setting = cast(Callable[[dict[str, conf.Setting], str, conf.HostOverride], conf.Setting], getattr(conf, "_setting"))
         evidence = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="gate-key-probe-"))) / "reads"
         readers: set[int] = set()
@@ -638,7 +639,9 @@ class GateFolderGuardTests(unittest.TestCase):
                 if not scope or any(frame.name == scope for frame in stack):
                     if legacy_read:
                         caller = next(frame for frame in reversed(stack) if frame.filename != conf.__file__)
-                        if (caller.filename, caller.name) != (str(protection), "gate_protection_root"):
+                        # A read of an exact build target key is not a legacy read.
+                        if (caller.filename, caller.name) not in {(str(protection), "gate_protection_root"),
+                                                                  (str(target_root), "configured_target_gate_root")}:
                             with evidence.open("a", encoding="utf-8") as report:
                                 _ = report.write(f"{key} at {caller.filename}:{caller.lineno}\n")
                     if pid not in readers:
@@ -2223,8 +2226,17 @@ gate.run_gate_suites = fail_suites
         checkpoint = self.checkpoint_commit("checkpoint(fixture): grid fades")
         result = self.run_gate(checkpoint=checkpoint)
         self.assert_refused_before_gate(result)
+        self.assertIn("commits without a Change-Review line:", result.stderr)
         self.assertIn("checkpoint(fixture): grid fades: no Change-Review line", result.stderr)
         self.assertIn(change_review.HELD_NEXT_STEP, result.stderr)
+
+    def test_a_test_only_tip_passes_without_a_change_review_line(self) -> None:
+        self.write(self.unit / "scripts" / "hooks" / "test_added.py", SUITE_MODULE)
+        checkpoint = self.commit(self.unit, "Add a test", fixture_trailer=False)
+        _ = self.git(self.unit, "push", "origin", "unit-phase")
+        result = self.run_gate(checkpoint=checkpoint)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(checkpoint, self.git(self.origin, "rev-list", "integration"))
 
     def test_a_visible_checkpoint_without_an_image_is_refused_before_the_merge(self) -> None:
         line = "Change-Review: The grid fades | Open Hana | The grid appears"

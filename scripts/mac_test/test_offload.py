@@ -4889,7 +4889,7 @@ class MirrorExcludeTests(unittest.TestCase):
 class BackoffReadTests(unittest.TestCase):
     @override
     def setUp(self) -> None:
-        _ = self.enterContext(mac_on_configuration())
+        _ = self.enterContext(mac_on_configuration("lanes.mac.hana=1\n"))
 
     def test_strict_read_names_an_unreadable_backoff_and_the_default_read_ignores_it(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

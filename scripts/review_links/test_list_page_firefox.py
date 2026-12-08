@@ -15,7 +15,7 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import BinaryIO, Literal, cast, override
+from typing import BinaryIO, cast, override
 from unittest.mock import patch
 from urllib.parse import urlencode, urlsplit
 from scripts.agents.remote import local_machine
@@ -1255,7 +1255,7 @@ return focused.hasAttribute('data-link-add-input') ? 'picker' : focused.dataset.
             self._chrome.close()
         for browser in WINDOW_BROWSERS:
             with self.subTest(browser=browser):
-                self.assertEqual(window_probe_results({studio_page.PAGE_PATH: page, review_page.PAGE_PATH: card},
+                self.assertEqual(window_probe_results({studio_page.PAGE_PATH: page, list_page.STUDIO_CARD_PATH: card},
                                                       studio_page.PAGE_PATH, browser), [[]])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
@@ -1329,7 +1329,7 @@ return focused.hasAttribute('data-link-add-input') ? 'picker' : focused.dataset.
         if self._chrome is not None:
             self._chrome.close()
         self.assertEqual(window_probe_results(
-            {studio_page.PAGE_PATH: page, review_page.PAGE_PATH: card}, studio_page.PAGE_PATH, "firefox"), [[]])
+            {studio_page.PAGE_PATH: page, list_page.STUDIO_CARD_PATH: card}, studio_page.PAGE_PATH, "firefox"), [[]])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
     def test_linked_response_stays_open_until_the_undo_toast_shows(self) -> None:
@@ -1375,7 +1375,7 @@ return focused.hasAttribute('data-link-add-input') ? 'picker' : focused.dataset.
 </script>'''
         page = page.replace(b"</body>", probe + b"</body>", 1)
         self.assertEqual(window_probe_results(
-            {list_page.PAGE_PATH: page, review_page.PAGE_PATH: card}, list_page.PAGE_PATH, "firefox"), [[]])
+            {list_page.PAGE_PATH: page, list_page.STUDIO_CARD_PATH: card}, list_page.PAGE_PATH, "firefox"), [[]])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
     def test_linked_response_closes_after_got_it_with_whitespace(self) -> None:
@@ -1405,7 +1405,7 @@ return focused.hasAttribute('data-link-add-input') ? 'picker' : focused.dataset.
 </script>'''
         page = page.replace(b"</body>", probe + b"</body>", 1)
         self.assertEqual(window_probe_results(
-            {list_page.PAGE_PATH: page, review_page.PAGE_PATH: card}, list_page.PAGE_PATH, "firefox"), [[]])
+            {list_page.PAGE_PATH: page, list_page.STUDIO_CARD_PATH: card}, list_page.PAGE_PATH, "firefox"), [[]])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
     def test_linked_response_keeps_words_edited_during_a_successful_send(self) -> None:
@@ -1465,7 +1465,7 @@ return focused.hasAttribute('data-link-add-input') ? 'picker' : focused.dataset.
 </script>'''
         page = page.replace(b"</body>", probe + b"</body>", 1)
         self.assertEqual(window_probe_results(
-            {list_page.PAGE_PATH: page, review_page.PAGE_PATH: card}, list_page.PAGE_PATH, "firefox"), [[]])
+            {list_page.PAGE_PATH: page, list_page.STUDIO_CARD_PATH: card}, list_page.PAGE_PATH, "firefox"), [[]])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
     @closes_idle_chrome
@@ -3031,7 +3031,7 @@ const change=async path=>{
   check(!hasDot() && !recordDetails(row()).querySelector('[data-question="Q1"]'),
    'the read question leaves the panel');
   check(log.querySelector('[data-log-index="Q1-answered"]').textContent.includes('Answer from morty') &&
-   log.querySelector('[data-log-index="Q1-asked"]').textContent.includes('Question Q1 — nate'),
+   log.querySelector('[data-log-index="Q1-asked"]').textContent.includes('Question — nate'),
    'the log shows both parts of the read question with their authors');
   await change('/update');
   await open('working','','1');
@@ -3334,6 +3334,9 @@ async function reloadAndRetry(number,expected){
  if(frame.contentDocument===previous) throw new Error('The browser did not reload.');
  openIfClosed(number);
  await until(()=>retries(number).length===expected.length,'Restore the pending retries.');
+ if([...frame.contentDocument.querySelectorAll('[role=status]')]
+  .some(status=>status.textContent.includes('The sender has not confirmed delivery.')))
+  throw new Error('The reload showed a delivery error.');
  draft(number,'New draft.');
  for(const [words,recipient,label,what=''] of expected){
   const matches=row=>retryText(row)===words && (retryWhat(row)?.textContent ?? '')===what;
@@ -3396,12 +3399,15 @@ const park=preset=>card=>{
         tries = conf.read("review_links").whole("delivery_tries")
         attempts: dict[tuple[staff.StaffId, str], int] = {}
 
-        def send(recipient: staff.StaffId, _sender: str, message: str, *, key: str, **_options: str) -> Literal["pending"] | None:
+        def send(recipient: staff.StaffId, _sender: str, message: str, *, key: str,
+                 **_options: str) -> change_page.DeliveryOutcome:
             delivery = recipient, key
             attempts[delivery] = attempts.get(delivery, 0) + 1
             pending_tries = tries if "Words for second Park." in message else int(
                 "Words for first Park." in message or recipient == OWNER.id)
-            return "pending" if attempts[delivery] <= pending_tries else None
+            if attempts[delivery] <= pending_tries:
+                return change_page.DeliveryUnconfirmed()
+            return change_page.DeliveryConfirmed()
 
         with (patch.object(serve, "ReviewLinksHandler", Probe),
               patch.object(review_page.ReviewSnapshotCache, "start"),

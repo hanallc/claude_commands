@@ -78,29 +78,6 @@ def create_saved_image(api: AwsCli, directory: Path, instance: str, *, name: str
     return record
 
 
-def image_leftovers(api: AwsCli, current: dict[str, object], owner_tag: str) -> tuple[list[str], list[str]]:
-    filters = json.dumps([{'Name': 'tag:' + owner_tag, 'Values': ['true']}])
-    images = api.call('describe-images', '--owners', 'self', '--filters', filters)
-    snapshots = api.call('describe-snapshots', '--owner-ids', 'self', '--filters', filters)
-    # An empty current image keeps no snapshot: every owned image and snapshot goes.
-    mappings: tuple[dict[str, object], ...] = ledger.rows(current, 'BlockDeviceMappings') if current else ()
-    kept = {ledger.mapping(row.get('Ebs')).get('SnapshotId') for row in mappings}
-    return ([ledger.text(image, 'ImageId') for image in ledger.rows(images, 'Images')
-             if image.get('ImageId') != current.get('ImageId')],
-            [ledger.text(snapshot, 'SnapshotId') for snapshot in ledger.rows(snapshots, 'Snapshots')
-             if snapshot.get('SnapshotId') not in kept])
-
-
-def cleanup_images(api: AwsCli, current: dict[str, object], owner_tag: str) -> bool:
-    """Delete older owned images before their snapshots; report whether anything was deleted."""
-    images, snapshots = image_leftovers(api, current, owner_tag)
-    for image in images:
-        _ = api.call('deregister-image', '--image-id', image)
-    for snapshot in snapshots:
-        _ = api.call('delete-snapshot', '--snapshot-id', snapshot)
-    return bool(images or snapshots)
-
-
 @dataclass(frozen=True)
 class PolicyReply:
     value: dict[str, object]

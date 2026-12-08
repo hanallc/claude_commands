@@ -820,7 +820,7 @@ class AnswerSourceTests(unittest.TestCase):
         _ = change_page.console_folder(self.review)
         snapshot = review_page.build_snapshot(self.review)
         self.assertEqual(snapshot.filed_item_url(self.review, key),
-                         review_page.report_url(investigation.ListDestination(KEEPER.id, 1)))
+                         review_page.report_url(investigation.ListDestination(KEEPER.id, 1)) + "&reveal=1")
 
     def test_filed_proposal_answer_keeps_the_pending_verdict(self) -> None:
         log = (ReviewLog(SECOND_ASK, "nate", "question: What changed?"),
@@ -4372,7 +4372,8 @@ class AnswerSourceTests(unittest.TestCase):
         cases = (((), ASKER.id), *(((ReviewLog(READ, "nate", words),), OWNER.id) for words in (
             "approve: Continue.", "decline: Stop.", "Superseded followup: Which route?",
             "User chose approve before the answer; superseded the previous wait.",
-            "Review C1: works superseded the question Q1 before the answer arrived.")))
+            "Review C1: works superseded the question Q1 before the answer arrived.",
+            "Change review #2290: works superseded the question before the answer arrived.")))
         for number, (events, author) in enumerate(cases, 1):
             with self.subTest(events=events, author=author):
                 name, request = f"tagged-initial-{number}", f"request-123456789{number}"

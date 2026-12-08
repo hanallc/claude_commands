@@ -57,6 +57,13 @@ Every action runs:
 
 On exit 1 report its one line.
 
+## Commit lines
+
+The merge gate requires a `Change-Review:` line on each incoming non-merge commit, regardless of its subject.
+A commit can omit the line if every changed file is Markdown or matches a test path.
+Use `Change-Review: none — <reason>` when the commit has no visible result.
+Every supplied line must follow the format.
+
 ## Find the list
 
 Every action finds the list from its production, written `[--production <name>]` below:
@@ -89,9 +96,8 @@ A row requires a change the user can check now, merged where they run it and liv
 Until then, add no row.
 `add --merged` refuses a hash that is not on `origin/main`.
 
-For a change the user should check that no checkpoint `Change-Review:` line
-carries: a showrunner's own change, a fix outside a run, or a change nobody
-sees in the app, such as a table's columns or a status line.
+Use this action for a ready change without a commit review line.
+This includes a change to a command's output, such as a table column or a status line.
 
 ```sh
 … add [--production <name>] --change "<what changed for you>" --check "<how to try it: where and what to type>" --see "<what you see>" [--merged <hash>] [--urgency <level>] [--due <ISO>] [--after C<n>] [--image <png> | --output <text file>]
@@ -176,7 +182,7 @@ Use `edit --row <id> --image <png>` to attach or replace an image on an existing
 Use `add --output <text file>` or `edit --row <id> --output <text file>` to attach rendered text.
 Pass one of `--image` and `--output`. Other actions refuse these options except `image`.
 An image replacement deletes the old image after the row is written.
-For a checkpoint, register the image first:
+Register the image before you write the commit line.
 
 ```sh
 … image --image <png>

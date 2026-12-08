@@ -24,6 +24,7 @@
     "max_runs.natedev.hana": 51
   },
   "build_folders": {
+    "removal.mode": 119,
     "roots.gate.mac-linux": 105
   },
   "build_targets": {
@@ -33,8 +34,8 @@
     "enabled.claude-aws": 110,
     "enabled.hana-gpu": 3,
     "enabled.mac": 113,
-    "enabled.mac-linux": 107,
-    "lanes.claude-aws.claude_commands": 49,
+    "enabled.mac-linux": 117,
+    "lanes.claude-aws.claude_commands": 115,
     "lanes.hana-gpu.hana": 75,
     "lanes.hana-gpu.hana.gpu_tests": 75,
     "lanes.mac.bevy_brp": 111,
@@ -99,6 +100,6 @@
     "membership": 68
   },
   "user_zone": {
-    "zone": 31
+    "zone": 118
   }
 }
