@@ -6179,6 +6179,31 @@ raise SystemExit(2)
         self.assert_ended(tree, branch)
         self.assertFalse(path.exists())
 
+    def test_end_landed_ends_an_absent_record_with_no_work_of_its_own(self) -> None:
+        # The keep for a tree with no commit of its own protects a tree in use. A gone tree has no user.
+        for reason in ("no-commit", "target-merge-only"):
+            with self.subTest(reason=reason):
+                if reason != "no-commit":
+                    self.setUp()
+                _ = write_config_fixture(Path(self.environment["CONF_DIR"]) / "build_folders.conf",
+                                         f"roots.workspace={self.trees}\n")
+                tree = self.trees / reason
+                self.make(tree, reason)
+                if reason == "target-merge-only":
+                    _ = self.commit(self.merge_tree, "target.txt", "new target work\n")
+                    self.publish(self.merge_tree, "integration")
+                    _ = self.git(self.merge_tree, "push", "origin", "integration:main")
+                    _ = self.git(tree, "fetch", "origin", "integration")
+                    _ = self.git(tree, "merge", "--no-ff", "origin/integration", "-m", "Merge the target")
+                    self.publish(tree, reason)
+                    self.land(reason)
+                    _ = self.git(self.merge_tree, "push", "origin", "integration:main")
+                _ = self.git(self.repository, "worktree", "remove", str(tree))
+
+                self.assertEqual(self.finish_landed(), [{"kind": "Ended", "path": str(tree), "detail": reason}])
+
+                self.assert_ended(tree, reason)
+
     def finish_worktree(self, tree: Path, *, directories: tuple[Path, ...] = ()) -> subprocess.CompletedProcess[str]:
         """Run worktrees.py finish with a fixed process scan."""
         scan = finished_worktrees.ProcessDirectoriesRead(directories)

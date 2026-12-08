@@ -1174,7 +1174,9 @@ def end_landed(repo: Path, merge_branch: str, *, present: bool | None = None) ->
                 if present is not False:
                     results.append(check_landed_record(record, snapshot, registered) or review_present_record(record, heads))
             elif present is not True:
-                results.append(finish_absent_record(PendingWorktreeEnd(record, path, revision), absent_heads))
+                # A gone tree has no user, so a branch with no work of its own ends too.
+                results.append(finish_absent_record(PendingWorktreeEnd(record, path, revision), absent_heads,
+                                                    keep_without_own_work=False))
         except (Refused, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as record_error:
             results.append(Kept(tree_path, " ".join(str(record_error).splitlines())))
     return results

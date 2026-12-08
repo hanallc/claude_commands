@@ -20,6 +20,8 @@ It refuses an unrecorded checkout or a detached HEAD.
 
 Landed cleanup reports the checkout and its assigned output for manual review.
 It keeps the worktree record until the checkout and its Git registration are absent.
+A present tree with no work of its own stays, because a unit can use it before its first commit.
+An absent tree has no user, so `end_landed` ends its record even with no work of its own.
 If worktree setup fails, the checkout stays for review.
 
 Worktree creation releases its source lease before it prepares the target link and calls `write_record()`.
