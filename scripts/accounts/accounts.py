@@ -2106,7 +2106,7 @@ class ProfileMoveController(Protocol):
                      request_id: str) -> moves.ModelPreview: ...
 
     def apply_move(self, preview_id: str, request_id: str, *, scope: moves.ProfileMoveScope,
-                   target: moves.ProfileMoveTarget) -> moves.ProfileMoveResult: ...
+                   target: moves.ProfileMoveTarget, form: bool = False, family: str = "") -> moves.ProfileMoveResult: ...
 
 
 def preview_move(scope: moves.ProfileMoveScope, target: moves.ProfileMoveTarget,
@@ -2117,10 +2117,10 @@ def preview_move(scope: moves.ProfileMoveScope, target: moves.ProfileMoveTarget,
 
 
 def apply_move(preview_id: str, request_id: str, *, scope: moves.ProfileMoveScope,
-               target: moves.ProfileMoveTarget) -> moves.ProfileMoveResult:
+               target: moves.ProfileMoveTarget, form: bool = False, family: str = "") -> moves.ProfileMoveResult:
     """Submit the same bound request as the operator interface."""
     controller = cast(ProfileMoveController, cast(object, import_module("scripts.agents.set_model")))
-    return controller.apply_move(preview_id, request_id, scope=scope, target=target)
+    return controller.apply_move(preview_id, request_id, scope=scope, target=target, form=form, family=family)
 
 
 def check_profile_switch_account(family: member_launch.Family, label: str) -> AccountSelection:
@@ -4688,11 +4688,15 @@ def _finish_group_startup(startup: moves.HandMoveWait) -> None:
         finish_group_batch(group, record, startup=startup)
 
 
+def _test_pin_cleanup_log(selection_id: str) -> Path:
+    return moves.store_file().parent / "test-pin-expiry" / f"{moves.native_row_key(selection_id)}.log"
+
+
 def _test_pin_cleanup_failure(selection_id: str, arguments: list[str], error: Exception) -> str:
     """Save a diagnostic only after test pin cleanup fails."""
     retry = shlex.join(["accounts", *arguments])
     message = f"Test pin cleanup pending: {error}. Retry with {retry}."
-    path = moves.store_file().parent / "test-pin-expiry" / f"{moves.native_row_key(selection_id)}.log"
+    path = _test_pin_cleanup_log(selection_id)
     try:
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         with path.open("a", encoding="utf-8") as output:
@@ -9902,6 +9906,7 @@ def main(argv: list[str], *, account_config: conf.ConfigRead | ReadCurrentAccoun
                     moves.expire_test_group_pins(group, selection_id,
                         tuple(staff.StaffId(member) for member in members if moves.development_move_member(member)),
                         mode=mode, before=before)
+                    _test_pin_cleanup_log(selection_id).unlink(missing_ok=True)
                 except (OSError, ValueError, RecursionError, subprocess.SubprocessError) as error:
                     message = (_test_pin_cleanup_failure(selection_id, [*argv[:3], *arguments], error) if record_failure
                                else f"Test pin cleanup pending: {error}")
