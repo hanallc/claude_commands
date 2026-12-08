@@ -32,8 +32,9 @@ from scripts.lint.memory_test_support import write_config_fixture
 from scripts.review_links.test_page_question import question_outcome
 from scripts.production import (change_review, delivery_state, investigation, list_exchange, record_store, repeat_rule,
                                 staff, the_list, update_registration)
+from scripts.review_links import list_question_delivery
 from scripts.review_links import console, list_page, serve, settings_page, staff_names, studio_cache, studio_page
-from scripts.review_links import (answer_sources, change_browser, change_page, new_item_dialog, page_question,
+from scripts.review_links import (answer_sources, change_browser, change_page, new_item_dialog, question_answers,
                                   question_record)
 from scripts.review_links import review_actions, review_items, review_page, review_submissions, send_hold
 from scripts.review_links.browser_test_support import Chrome, MarionetteFirefox, firefox_probe_results, shared_firefox
@@ -70,7 +71,7 @@ def without_scripts(markup: str) -> str:
 
 class FixtureCardFields(TypedDict):
     parked: bool
-    visibility: the_list.WaitingForAnswer | the_list.QuestionAttention
+    visibility: list_question_delivery.WaitingForAnswer | list_question_delivery.QuestionAttention
     replies: list_page.UnreadItemReplies
     schedule: list_page.DisplayedSchedule
     mark: list_page.TopPriorityMark
@@ -1884,7 +1885,7 @@ window.fixtureRefreshList=async()=>{
         moment = NOW - timedelta(minutes=minutes_ago)
         clock = Mock(wraps=datetime)
         clock.configure_mock(**{"now.return_value": moment})
-        with (patch.object(page_question, "datetime", clock), patch.object(the_list, "now", return_value=moment),
+        with (patch.object(question_answers, "datetime", clock), patch.object(the_list, "now", return_value=moment),
               patch.object(staff, "caller_identity", return_value=MORTY.current_session), redirect_stdout(io.StringIO())):
             self.assertEqual(the_list.main(["answer", item.id, "--question", question_id, "--text", words]), 0)
 

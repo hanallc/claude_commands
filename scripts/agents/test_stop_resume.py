@@ -4883,6 +4883,63 @@ class StopResumeTests(unittest.TestCase):
     def test_retry_exports_a_proved_switch_without_a_revision(self) -> None:
         self.check_retry_exports_saved_switch(stop_resume.ProfileSwitchStep.DESTINATION_PROVED)
 
+    def test_deferred_profile_switch_recovers_from_stopped_and_removes_the_old_journal(self) -> None:
+        name = "i1716-gomez-15-deferred-switch"
+        machine = remote.local_machine()
+        member = fixture_member("producer", name=name, worktree=staff.PresentWorktree(machine, self.root))
+        member = staff.set_home(member.id, staff.SessionHome(self.root / ".claude3"))
+        member = staff.publish_owner(member, member.current_session, "claude", machine,
+                                     started_at=datetime.now(timezone.utc))
+        original = models_registry.LaunchSettings("claude", "opus", "high", "")
+        target = models_registry.LaunchSettings("codex", "gpt-test", "high", "")
+        account = accounts.CodexWorkersAccount("codex1", self.root / ".codex1")
+        previous, operation = uuid4().hex, uuid4().hex
+        revision = "fixture revision"
+        root = shutdown_state_root() / "profile-switches"
+        key = moves.native_row_key(member.id)
+        old_path = root / moves.native_row_key(previous) / key
+        new_path = root / moves.native_row_key(operation) / key
+        peer = ProfileSwitchRevision(self)
+        with (peer.connected((member,)), patch.object(accounts, "check_profile_switch_account", return_value=account)):
+            stopped = stop_resume.stop_profile_switch(member, staff.authority_snapshot(), target, account.label,
+                previous, revision, original, publish_profile=lambda: None, verify_profile=lambda: None,
+                restore_profile=lambda: self.fail("The switch restored the source profile."),
+                pin_account=False, retain_claim=False)
+            assert isinstance(stopped, stop_resume.ProfileSwitchStopped), stopped
+            saved = stop_resume.ProfileSwitchJournal.read(old_path, member)
+            self.assertIs(saved.step, stop_resume.ProfileSwitchStep.STOPPED)
+            work = old_path.with_suffix(".work.json").read_text(encoding="utf-8")
+            admitted = moves.read_member_move_claims(member.id).admitted
+            assert isinstance(admitted, moves.MemberMoveClaim), admitted
+            self.assertEqual(admitted.request.operation, previous)
+
+            record = staff.authority_snapshot()
+            fenced = record.by_id(member.id)
+            assert fenced is not None
+            recovered = stop_resume.stop_profile_switch(fenced, record, target, account.label, operation, revision,
+                original, previous_operation=previous, pin_account=False, retain_claim=False,
+                publish_profile=lambda: self.fail("Retry published the profile."),
+                verify_profile=lambda: self.fail("Retry checked the source profile."),
+                restore_profile=lambda: self.fail("Retry restored the source profile."))
+            assert isinstance(recovered, stop_resume.ProfileSwitchStopped), recovered
+            self.assertTrue(recovered.needs_export)
+            self.assertEqual(stop_resume.ProfileSwitchJournal.read(new_path, member), saved)
+            self.assertEqual(new_path.with_suffix(".work.json").read_text(encoding="utf-8"), work)
+            self.assertEqual(moves.read_member_move_claims(member.id).admitted,
+                             replace(admitted, request=replace(admitted.request, operation=operation)))
+
+            stop_resume.export_profile_switch(operation, (member.id,))
+            result = recovered.start()
+            self.assertIsInstance(result, stop_resume.ProfileSwitchConfirmed)
+            _ = peer.assert_revision(operation, (member,))
+
+        self.assertEqual(peer.stopped, [member.current_session])
+        self.assertEqual(peer.preflight_attempts, [frozenset({member.id})])
+        self.assertEqual(peer.export_attempts, [(operation, frozenset({member.id}))])
+        self.assertIs(stop_resume.ProfileSwitchJournal.read(new_path, member).step,
+                      stop_resume.ProfileSwitchStep.WORK_CONFIRMED)
+        self.assertFalse(old_path.exists())
+
     def test_retry_preserves_the_successor_of_a_main_profile_switch(self) -> None:
         machine = remote.local_machine()
         name = "i1716-gomez-14-main-successor"
@@ -10210,6 +10267,57 @@ HOLDER_END_WAIT_SECONDS = 120
 
 
 @final
+class FreshJobStopTests(StaffTestCase):
+    def test_stop_interrupts_and_cleans_a_test_job_without_a_restart(self) -> None:
+        from scripts.astra import astra_work
+        from scripts.lib import process_start
+        from scripts.production import document_job
+        from scripts.usage import collect
+
+        parent = fixture_member("showrunner", name=f"i1716-{uuid4().hex[:8]}-parent")
+        brief = astra_work.DocumentBrief(parent.id, "fixture-stop-job", "designer", "", str(self.root), "Work.", (), ())
+        folder = astra_work.job_folder(astra_work.document_job_id(parent.id, brief.request_id))
+        profile = astra_work.JobProfile("claude", "opus", "high", "", "claude1")
+        job = astra_work.reserve_document_job(folder, brief, profile)
+        home = folder / "native"
+        home.mkdir()
+        native = staff.native_id(fixture_runtime_id(job.name))
+        started = datetime.now(timezone.utc)
+        launch = astra_work.JobLaunchProved("natedev", started.isoformat(), "fixture-herdr", str(home), native,
+                                           "w1:p1", "fixture-terminal", "", 123)
+        astra_work.write_document_job(folder, replace(job, launch=launch))
+        row = staff.publish_document_job(parent, native, job.name, staff.SessionHome(home),
+            staff.NativeOwnerStart("claude", "natedev", started), job.id, brief.role)
+        from scripts.agents.launch_names import LaunchNames
+
+        names = LaunchNames(staff.snapshot())
+        with patch.object(herdr, "launch_prepared_agent", side_effect=AssertionError("ordinary client started")):
+            resume_from_names = stop_resume._resume_from_names  # pyright: ignore[reportPrivateUsage]
+            resumed = resume_from_names(row.id, names, why="fixture", to=None, requester="",
+                                       keep_workers=False, client=herdr.LaunchClientSource.NEW)
+        self.assertEqual(resumed, stop_resume.ResumeFailed(row.id, "a fresh document job cannot resume as a continuing worker\n" +
+            "A continuing worker does not use the saved job brief and access rules."))
+        pane: herdr.PaneIdentity = {"pane_id": launch.pane, "terminal_id": launch.terminal, "workspace_id": "w1",
+                                   "session_id": native}
+        with (patch.dict(os.environ, {"USAGE_STATE_DIR": str(self.root / "usage")}),
+              patch.object(herdr, "herdr_binary", return_value="fixture-herdr"),
+              patch.object(herdr.Herdr, "pane_row", return_value=pane),
+              patch.object(herdr.Herdr, "pane_activity", return_value=herdr.PaneRunning(("fixture",))),
+              patch.object(herdr.Herdr, "quit_agent") as quit_agent,
+              patch.object(herdr.Herdr, "close_terminal_pane", return_value=True) as close_pane,
+              patch.object(process_start, "process_start", return_value=process_start.Gone()),
+              patch.object(document_job, "_deliver_document_job_notice", return_value=True),
+              patch.object(worker_panes, "start_or_resume", side_effect=AssertionError("the job restarted"))):
+            result = stop_resume.stop(row.id)
+            usage = collect.read_job_usage(job.id)
+        self.assertEqual(result, stop_results.Stopped(native, launch.pid))
+        quit_agent.assert_not_called()
+        close_pane.assert_called_once_with(launch.pane, launch.terminal)
+        self.assertTrue(home.exists())
+        self.assertIsNone(staff.snapshot().by_id(row.id))
+        self.assertEqual(usage.outcome, collect.JobUsageOutcome.INTERRUPTED)
+
+
 class MoveNowTests(unittest.TestCase):
     """A move stops and moves each session at once; a move by hand wins over an automatic move on the row."""
     moved: list[list[str]] = []

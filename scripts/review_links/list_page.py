@@ -28,6 +28,7 @@ from scripts.lib.user_zone import user_zone
 from scripts.production import investigation, list_exchange, new_item_answer, record_store
 from scripts.production import change_review, delivery_state, footer_counts, repeat_rule, staff, the_list
 from scripts.production.the_list import list_time
+from scripts.review_links import list_question_delivery
 from scripts.review_links import change_browser, change_page, console, console_theme, fuzzy_search, go_ledger
 from scripts.review_links import image_store, images, item_links, new_item_dialog, page_frame, page_version, pasted_image
 from scripts.review_links import question_path, record_table, review_actions, review_events, review_items, review_legacy, review_link, review_page
@@ -3066,7 +3067,7 @@ def unread_reply_block(entry: ListRecord, replies: UnreadItemReplies, cards: lis
 
 
 def details(entry: ListRecord, today: datetime, secret: str, reviews: ReviewDisplay,
-            names: staff_names.StaffNames, visibility: the_list.WaitingForAnswer | the_list.QuestionAttention,
+            names: staff_names.StaffNames, visibility: list_question_delivery.WaitingForAnswer | list_question_delivery.QuestionAttention,
             replies: UnreadItemReplies, *, parking_label: str, schedule: DisplayedSchedule, mark: TopPriorityMark,
             progress: ListProgress, routing: the_list.ListQuestionRouting,
             root: Path | ListPictureLinks = ListPictureLinks.ADDRESSES_ONLY, linked_items: str = "", changes_html: str = '',
@@ -3077,9 +3078,9 @@ def details(entry: ListRecord, today: datetime, secret: str, reviews: ReviewDisp
         return closed_detail(entry, today, secret, names, progress, replies, root=root, linked_items=linked_items,
                              reviews={} if reviews is LinkedReviewRead.AFTER_RENDER else reviews, links=links,
                              change_keys=change_keys)
-    waiting = isinstance(visibility, the_list.WaitingForAnswer) and not awaits_check(item)
+    waiting = isinstance(visibility, list_question_delivery.WaitingForAnswer) and not awaits_check(item)
     sections = review_links(item, reviews, today, change_keys=change_keys) + waiting_note(entry, names, hidden=not waiting)
-    failed = visibility.failed if isinstance(visibility, the_list.QuestionAttention) else NO_FAILED_QUESTIONS
+    failed = visibility.failed if isinstance(visibility, list_question_delivery.QuestionAttention) else NO_FAILED_QUESTIONS
     questions = (panel_questions(entry, today, replies.list_ids, names, failed, answer_links=AnswerLinks(entry.keeper, links),
                                  show_unread=False, show_pending=item.question_kind is not the_list.QuestionItemKind.TO_NATE)
                  if isinstance(schedule, the_list.NoSchedule) else '')
@@ -3136,9 +3137,9 @@ def render_item_detail(root: Path, entry: ListRecord, *, status: change_page.Del
         review_records = review_records.for_list_detail(review_detail_keys(item))
     reviews: ReviewRecords = (linked_reviews(root, names.members, review_records, (item,))
                               if review_detail_keys(item, change_keys=changes.keys) else {})
-    visibility = (the_list.question_visibility(entry.keeper, item, status)
+    visibility = (list_question_delivery.question_visibility(entry.keeper, item, status)
                   if item.state is not the_list.ItemState.CLOSED and the_list.has_open_question(item)
-                  else the_list.QuestionAttention())
+                  else list_question_delivery.QuestionAttention())
     schedule = schedule_display(item)
     parked = the_list.parking_active(item.parked_until, today)
     routing = list_routing(names.members, conf.read("review_links"))
@@ -3215,7 +3216,7 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
               reviews: ReviewDisplay, *, pictures: PictureLinkStore, owner_cell: str, owner_sort: str, search_text: SearchText, parked: bool,
               open_question: bool, open_followup: bool, open_ask: bool, asked_after_park: bool = False,
               agent_question: bool = False,
-              visibility: the_list.WaitingForAnswer | the_list.QuestionAttention,
+              visibility: list_question_delivery.WaitingForAnswer | list_question_delivery.QuestionAttention,
               replies: UnreadItemReplies, schedule: DisplayedSchedule, mark: TopPriorityMark,
               hidden: bool = False, links: ListLinks,
               change_keys: frozenset[str] = NO_CHANGE_KEYS,
@@ -3227,7 +3228,7 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
     producer = owner_name(names.members, item.producer)
     unread_at = item.unread_at
     unread = isinstance(unread_at, datetime)
-    waiting = isinstance(visibility, the_list.WaitingForAnswer)
+    waiting = isinstance(visibility, list_question_delivery.WaitingForAnswer)
     progress = item_progress(item, names, schedule)
     scheduled = not isinstance(schedule, the_list.NoSchedule)
     eta, _ = displayed_work(item, schedule)
@@ -3547,9 +3548,9 @@ def action_state(owner: staff.StaffId, item: the_list.ListItem, *,
     unread = item.unread_at
     reading = status if status is not None else change_page.DeliveryStatus(review_link.review_root())
     open_question = item.state != the_list.ItemState.CLOSED and the_list.has_open_question(item)
-    visibility = (the_list.question_visibility(owner, item, reading) if open_question
-                  else the_list.QuestionAttention())
-    waiting = isinstance(visibility, the_list.WaitingForAnswer)
+    visibility = (list_question_delivery.question_visibility(owner, item, reading) if open_question
+                  else list_question_delivery.QuestionAttention())
+    waiting = isinstance(visibility, list_question_delivery.WaitingForAnswer)
     members = staff.snapshot()
     entry = ListRecord(owner, item)
     changes = item_changes(entry, review_page.read_linked_changes(reading.root, set(item.reviews), members, zone=zone))
@@ -3688,7 +3689,7 @@ def _replay_ask(keeper: staff.StaffId, item: the_list.ListItem, receipt: the_lis
                      if question.question_id == receipt.question_id and question.answer is None), None)
     if question is None:
         return change_page.NoMessageDelivery()
-    target = the_list.list_question_target(keeper, item, question.recipient_id(keeper))
+    target = list_question_delivery.list_question_target(keeper, item, question.recipient_id(keeper))
     saved = target.saved(question)
     page = saved.page()
     path = status.path(page, saved.source.row)
@@ -3715,7 +3716,7 @@ def _submit_ask(keeper: staff.StaffId, identity: str, request: the_list.PageRequ
                         if the_list.is_page_source(entry.source) and isinstance(entry.what, the_list.QuestionRequestReceipt)
                         and entry.what.request.request == request.request), None)
         if receipt is None:
-            return the_list.ask_question(keeper, identity, request, status, shown=shown, seen=seen)
+            return list_question_delivery.ask_question(keeper, identity, request, status, shown=shown, seen=seen)
         if not receipt.request.matches(request):
             raise the_list.ListError("this request already has a different action or words")
         return _replay_ask(keeper, item, receipt, status)
@@ -4881,7 +4882,7 @@ def closed_row(entry: ListRecord, index: int, *, names: staff_names.StaffNames, 
         entry, names, today, CLOSED_ROW_ORDER + index, secret, {}, pictures=pictures, owner_cell=owner_cell, owner_sort=owner_sort,
         search_text=closed_search_text(entry, owner_display), parked=False,
         open_question=False, open_followup=False, open_ask=False,
-        visibility=the_list.QuestionAttention(), replies=UnreadItemReplies(), schedule=the_list.NoSchedule.UNSET,
+        visibility=list_question_delivery.QuestionAttention(), replies=UnreadItemReplies(), schedule=the_list.NoSchedule.UNSET,
         mark=TopPriorityMark.HIDDEN, hidden=True,
         links=links, reply=reply, unparked_reply=reply)
 
@@ -4998,8 +4999,8 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
         if mark is TopPriorityMark.TOP_ITEM:
             top_items.append(entry)
         open_question = entry.item.state != the_list.ItemState.CLOSED and the_list.has_open_question(entry.item)
-        visibility = (the_list.question_visibility(entry.keeper, entry.item, status) if open_question
-                      else the_list.QuestionAttention())
+        visibility = (list_question_delivery.question_visibility(entry.keeper, entry.item, status) if open_question
+                      else list_question_delivery.QuestionAttention())
         linked_changes = item_changes(entry, changes)
         replies = unread_item_replies(entry.item, linked_changes)
         change_keys = linked_changes.keys

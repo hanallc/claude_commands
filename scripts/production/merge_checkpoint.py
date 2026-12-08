@@ -529,7 +529,7 @@ def open_gate_checkout(production: Production, record: staff.StaffSnapshot | Non
                                        "the showrunner will inspect the failed checkout") from error
     git_dir = Path(good(git(checkout, "rev-parse", "--absolute-git-dir"), "gate checkout"))
     top = Path(good(git(checkout, "rev-parse", "--show-toplevel"), "gate checkout"))
-    owner = git_dir / "checkpoint-gate-owner"
+    owner = git_dir / worktrees.CHECKPOINT_GATE_OWNER
     registered = good(git(source, "worktree", "list", "--porcelain", "-z"), "gate checkout").split("\0")
     if (top != checkout or git_dir.parent != common / "worktrees" or f"worktree {checkout}" not in registered
             or owner.is_symlink()):

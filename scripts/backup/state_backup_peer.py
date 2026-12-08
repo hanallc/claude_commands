@@ -28,7 +28,7 @@ from typing import TYPE_CHECKING, cast
 
 from scripts.accounts import moves
 from scripts.agents import remote
-from scripts.agents.stop_resume import ProfileSwitchJournal, ProfileSwitchStep, saved_switch_pane
+from scripts.agents.profile_switch_journal import ProfileSwitchJournal, ProfileSwitchStep, saved_switch_pane
 from scripts.agents.stop_results import shutdown_state_root
 from scripts.agents.staff_record import valid_staff_id
 from scripts.backup.state_backup import (SHA256, BackupRefused, archive_checksum, checksum_path, extract_archive,

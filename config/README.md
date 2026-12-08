@@ -130,6 +130,10 @@ It refuses a branch that removes a key that the same source on main still reads.
 
 ## accounts.conf
 
+`codex_workers.move_to_claude` controls automatic fallback to Claude when the Codex worker pool is empty.
+The shipped value and the absent default are `off`. This keeps the saved family.
+Set it to `on` to restore the previous automatic fallback for live roles.
+
 `trust.folders` lists the folders to trust in Claude homes.
 `accounts.py` reads the list before a trust or setup operation.
 Separate paths with a colon. Use absolute paths or paths that start with `~`.
