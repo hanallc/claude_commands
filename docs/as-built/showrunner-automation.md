@@ -1075,6 +1075,7 @@ New answers mark the navigation entry until the user visits the page.
   A finding in one of those fields gives the original refusal without a rewrite.
   The check runs the code rules again. It sends the original draft and the entire rewrite to the model.
   The model must confirm that the rewrite preserves every fact, number, name, and choice in a valid verdict.
+  The rewrite and its check must preserve quoted words exactly.
   If the rewrite passes, the refusal shows it and asks the writer to send it again only if it is clear and accurate.
   The registration command prints the rewrite verbatim after its report line.
   The writer can also send their own corrected text.
@@ -1088,8 +1089,10 @@ New answers mark the navigation entry until the user visits the page.
   If a lock or write fails during cleanup, the check reports the error and accepts the approved draft.
   An edit to the rewrite follows the normal check.
   If the rewrite fails or its model is unavailable, the refusal shows the original findings.
-  An answer to a question of Nate saves on the first call. It uses the checked rewrite when one is available.
-  If the rewrite check times out or returns an invalid verdict, the original answer saves.
+  The command saves an answer to Nate's question on the first call.
+  If the review confirms that a rewrite keeps the original facts, the command saves the rewrite.
+  If the first review fails without rule findings, the command saves the original answer.
+  The command also saves the original answer if the rewrite check fails, times out, or returns an invalid verdict.
   If the initial model check is unavailable, filing records that result. A cached verdict for an unchanged part can still hold the draft.
   Mark read checks the words for a question under the List write lock. That check uses only the fast rules.
   A quote that differs from the draft keeps the draft on hold.

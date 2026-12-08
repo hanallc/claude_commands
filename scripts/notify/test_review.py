@@ -1313,6 +1313,24 @@ class LocalReviewTests(unittest.TestCase):
             console_text.require(rewritten, "reply", refusal=FilingRefused)
             self.assertEqual(len(runner.prompts), 2)
 
+    def test_console_rewrite_and_fact_check_prompts_keep_quoted_words(self) -> None:
+        from scripts.console_text import check as console_text
+
+        original = 'The panel at /tmp/panel says "Ready to install".'
+        rewritten = 'The panel says "Ready to install".'
+        draft = review.Draft("demo", "0", "", NoActionRequired(), rewritten, False)
+        runner = ConsoleEditingReviewer((
+            {"title": "", "text": rewritten},
+            verdict(draft) | {"preserves_original": True},
+        ))
+        with (mock.patch.object(review, "run_process", new=runner),
+              mock.patch.object(review, "structured_call", wraps=review.structured_call) as model):
+            outcome = console_text.check(original, "reply")
+        self.assertIsInstance(outcome, review.QuestionRewriteSuggested)
+        rewrite_call, fact_check_call = model.call_args_list
+        self.assertIn("Keep quoted words exactly.", cast(str, rewrite_call.kwargs["system_prompt"]))
+        self.assertIn("Keep quoted words exactly.", cast(str, fact_check_call.kwargs["system_prompt"]))
+
     def test_console_rewrite_rejects_changed_facts_and_choices(self) -> None:
         from scripts.console_text import check as console_text
 

@@ -1,5 +1,6 @@
 """Check the filing patterns and the shared model review."""
 from contextlib import redirect_stderr
+from dataclasses import replace
 from io import StringIO
 import os
 from pathlib import Path
@@ -12,6 +13,7 @@ from unittest.mock import patch
 from scripts.console_text import check
 from scripts.console_text.test_support import rewriting_reader, unavailable_console_rewrite
 from scripts.notify import review
+from scripts.notify.user_action import NoActionRequired
 
 
 class ConsoleTextCheckTests(unittest.TestCase):
@@ -69,16 +71,8 @@ class ConsoleTextCheckTests(unittest.TestCase):
                 self.assertEqual(check.saved_form("The check passed.", key), simple)
                 self.assertEqual(check.settle("Read /tmp/proof.", "reply", key=check.draft_key("test-reply", "2496")),
                                  check.Settled(simple))
-            failed = review.QuestionReviewFailed("x", ("Name the check.",))
-            with (patch.object(review, "review_question", return_value=failed),
-                  patch.object(review, "rewrite_question", return_value="Read the proof file.")):
-                # A rewrite that fails the same check saves the words as given.
-                words = "The check is done."
-                self.assertEqual(check.settle(words, "reply", key=check.draft_key("test-reply", "2499")),
-                                 check.Settled(words))
         refused = review.QuestionAwaitingFacts("x", ("Name the check.",))
-        with (patch.object(review, "review_question", return_value=refused),
-              patch.object(review, "rewrite_question", return_value="")):
+        with patch.object(review, "review_question", return_value=refused):
             words = "The check passed again."
             self.assertEqual(check.settle(words, "reply", key=check.draft_key("test-reply", "2497")),
                              check.Settled(words))
@@ -87,19 +81,17 @@ class ConsoleTextCheckTests(unittest.TestCase):
             self.assertEqual(check.settle("The run passed.", "reply", key=check.draft_key("test-reply", "2498")),
                              check.Settled("The run passed.", "timeout"))
 
-    def test_settle_keeps_the_answer_when_the_rewrite_has_no_valid_approval(self) -> None:
+    def test_settle_keeps_the_answer_when_the_first_review_gives_no_findings(self) -> None:
         original = "Keep the current display."
-        rewrite = "Replace the current display."
-        refused = review.QuestionReviewFailed(original, ("The reviewer returned invalid verdict fields.",))
-        for recheck in (review.QuestionReviewUnavailable(rewrite, "timeout"),
-                        review.QuestionReviewFailed(rewrite, ("The reviewer returned invalid verdict fields.",))):
-            with (self.subTest(recheck=recheck),
-                  patch.object(review, "review_question", side_effect=[refused, recheck]) as reader,
-                  patch.object(review, "rewrite_question", return_value=rewrite)):
-                key = check.draft_key("test-reply", type(recheck).__name__)
-                self.assertEqual(check.settle(original, "reply", key=key), check.Settled(original))
-                self.assertEqual(check.saved_form(original, key), original)
-                self.assertEqual(reader.call_count, 2)
+        draft = review.Draft("test-reply", "0", "", NoActionRequired(), original, False)
+        rewrite = replace(draft, body="Replace the current display.")
+        responses = [review.Failed(draft, ["The reviewer returned invalid verdict fields."]),
+                     review.Rewritten(rewrite, []), review.Approved(rewrite)]
+        key = check.draft_key("test-reply", "invalid-verdict")
+        with patch.object(review, "_review", side_effect=responses) as reader:
+            self.assertEqual(check.settle(original, "reply", key=key), check.Settled(original))
+            self.assertEqual(check.saved_form(original, key), original)
+            reader.assert_called_once()
 
     def test_reviewer_outage_leaves_the_one_refusal_available(self) -> None:
         key = check.draft_key("test-reply", "8")

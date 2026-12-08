@@ -52,8 +52,9 @@ def _unavailable(argv: list[str], *, timeout: float, env: dict[str, str]) -> sub
 @contextmanager
 def unavailable_console_rewrite() -> Generator[None]:
     """Make the rewrite runner unavailable in a filing test."""
+    # The Investigation test still patches the former rewrite helper.
     with (patch.object(review, "run_process", new=_unavailable),
-          patch.object(review, "rewrite_question", return_value="")):
+          patch.object(review, "rewrite_question", create=True, return_value="")):
         yield
 
 
@@ -73,8 +74,9 @@ def rewriting_reader(simple: str) -> Generator[list[str]]:
 
     def read(_key: review.QuestionKey, words: str, *_args: object, **_options: object) -> review.QuestionOutcome:
         seen.append(words)
-        return (review.QuestionAccepted(words) if words == simple
-                else review.QuestionReviewFailed(words, ("Write it simply.",)))
+        if words == simple:
+            return review.QuestionAccepted(words)
+        return review.QuestionReviewFailed(words, (), (review.RuleFailure("console-standard-4", words),))
 
     def check_rewrite(_context: review.QuestionReview, words: str, *, original: review.ConsoleDraft) -> bool:
         seen.append(words)
@@ -82,8 +84,7 @@ def rewriting_reader(simple: str) -> Generator[list[str]]:
 
     with (patch.object(review, "review_question", new=read),
           patch.object(review, "rewrite_console_text", return_value=review.ConsoleDraft(simple)),
-          patch.object(review, "console_rewrite_passes", new=check_rewrite),
-          patch.object(review, "rewrite_question", return_value=simple)):
+          patch.object(review, "console_rewrite_passes", new=check_rewrite)):
         yield seen
 
 

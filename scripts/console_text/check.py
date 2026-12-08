@@ -392,8 +392,8 @@ def settle(text: str, kind: Kind, *, key: review.QuestionKey,
            prepare_rewrite: RewritePreparation = "as written") -> Settled:
     """Return the words to save at the first call. Never refuse them (List 2495).
 
-    A failed draft saves the reader's rewrite when the rewrite passes the same check.
-    With no such rewrite, the words save as given.
+    Save a rewrite when the review confirms that it preserves the original facts.
+    Otherwise, save the original words.
     """
     earlier = saved_form(text, key)
     if earlier != text:
@@ -401,14 +401,9 @@ def settle(text: str, kind: Kind, *, key: review.QuestionKey,
     result = check(text, kind, key=key, prepare_rewrite=prepare_rewrite)
     if isinstance(result, review.QuestionReviewUnavailable):
         return Settled(text, result.reason)
-    if kind in _FAST_ONLY or not isinstance(result, (review.QuestionAwaitingFacts, review.QuestionReviewFailed)):
+    if not isinstance(result, review.QuestionRewriteSuggested):
         return Settled(text)
-    if isinstance(result, review.QuestionRewriteSuggested):
-        rewrite = result.checked_rewrite.text.replace("\r\n", "\n").strip()
-    elif isinstance(result, review.QuestionReviewFailed) and not result.failures and not result.model_unavailable:
-        rewrite = simple_form(text, kind, key, refusal_reason(result, kind), prepare_rewrite=prepare_rewrite)
-    else:
-        return Settled(text)
+    rewrite = result.checked_rewrite.text.replace("\r\n", "\n").strip()
     if not rewrite:
         return Settled(text)
     try:
@@ -418,23 +413,6 @@ def settle(text: str, kind: Kind, *, key: review.QuestionKey,
     except OSError as error:
         print(f"Could not save the rewritten answer form. {error}", file=sys.stderr)
     return Settled(rewrite)
-
-
-def simple_form(text: str, kind: Kind, key: review.QuestionKey, reason: str, *,
-                prepare_rewrite: RewritePreparation) -> str:
-    """Return the reader's rewrite of a failed draft when it passes the check once, else ""."""
-    try:
-        rewrite = review.rewrite_question(review.QuestionKey(key.name + "/simple-form", key.text), text, kind,
-                                          failures=reason).strip()
-        if rewrite and prepare_rewrite != "as written":
-            rewrite = prepare_rewrite(review.ConsoleDraft(rewrite)).text
-    except (OSError, ValueError):
-        return ""
-    if not rewrite or rewrite == text.strip():
-        return ""
-    draft = review.ConsoleDraft(rewrite)
-    context = review.QuestionReview(review.QuestionKey(kind, ""), kind)
-    return rewrite if isinstance(_check_draft(draft, kind, context, None), review.QuestionAccepted) else ""
 
 
 def refusal_reason(result: review.QuestionOutcome, kind: Kind) -> str:
