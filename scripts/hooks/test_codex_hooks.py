@@ -537,7 +537,7 @@ class CodexHookInstallerTests(unittest.TestCase):
 
     @process_boundary
     def test_private_installer_refuses_live_account_homes(self) -> None:
-        _ = self.environment.pop("HELD_DESIGN_TEST_ROOT", None)
+        _ = self.environment.pop("HELD_DESIGN_FIXTURE_STATE_ROOT", None)
         selected_claude = self.root / "custom-claude"
         login_home = self.root / "login"
         login_home.mkdir()

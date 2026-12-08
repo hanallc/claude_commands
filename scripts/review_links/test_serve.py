@@ -67,7 +67,9 @@ from scripts.review_links.test_for_you import comparison_cache_details
 from scripts.review_links.test_page_question import question_outcome
 from scripts.review_links.browser_test_support import Chrome, Firefox, MarionetteFirefox, browser_stall_text, shared_chrome
 from scripts.review_links.server_test_support import started_review_server
-from scripts.review_links.setting_controls_test_support import copy_console_config_fixture, write_model_config_fixture
+from scripts.review_links.setting_controls_test_support import (
+    MODEL_CONFIG_FIXTURE, copy_console_config_fixture, write_model_config_fixture,
+)
 from scripts.production import (
     list_exchange,
     change_review, change_routing, delivery_state, investigation, issues, log_backup, next_item, proposal_issue,
@@ -19045,6 +19047,785 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
                 status, content = self.post(accounts_page.PAGE_PATH, "group=producers&clear=first")
             self.assertEqual((status, json.loads(content)), (400, {"reason": "The group has no next move."}))
 
+    def accounts_move_post(self, fields: Mapping[str, object], *, port: int | None = None) -> tuple[int, dict[str, object]]:
+        port = self.port if port is None else port
+        with contextlib.closing(HTTPConnection("127.0.0.1", port, timeout=TEST_HANG_GUARD_SECS)) as connection:
+            connection.request("POST", accounts_page.PAGE_PATH, json.dumps(dict(fields)),
+                               {"Origin": f"http://127.0.0.1:{port}", "Content-Type": "application/json"})
+            response = connection.getresponse()
+            return response.status, cast(dict[str, object], json.loads(response.read()))
+
+    def accounts_move_data(self, port: int) -> dict[str, object]:
+        path = f"{accounts_page.PAGE_PATH}?view=move-data"
+        with contextlib.closing(HTTPConnection("127.0.0.1", port, timeout=TEST_HANG_GUARD_SECS)) as connection:
+            connection.request("GET", path)
+            response = connection.getresponse()
+            self.assertEqual(response.status, 200)
+            return cast(dict[str, object], json.loads(response.read()))
+
+    def accounts_move_preview(self, scope: dict[str, str], target: Mapping[str, object], *,
+                              port: int | None = None) -> dict[str, object]:
+        fields: dict[str, object] = {"action": "preview", "scope": scope, "target": dict(target), "request_id": uuid4().hex}
+        status, preview = self.accounts_move_post(fields, port=port)
+        self.assertEqual(status, 200, preview)
+        self.assertEqual(preview["request_id"], fields["request_id"])
+        self.assertTrue(preview["preview_id"], preview)
+        return {**fields, "action": "submit", "preview_id": preview["preview_id"]}
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the Accounts browser test.")
+    def test_served_accounts_form_submits_a_named_profile(self) -> None:
+        from scripts.accounts import accounts
+        from scripts.lib.conf_fixture import APPROVED_MODEL_PROFILES
+        from scripts.lib.test_models_registry import write_registry
+        from scripts.review_links.test_accounts_page import sort_reading
+
+        name = f"i1716-{uuid4().hex[:12]}-5-review"
+        key = f"reviewer.{name}"
+        config = copy_console_config_fixture(Path(__file__).resolve().parents[2] / "config", self.root / "config")
+        registry = config / "models.conf"
+        _ = write_registry(registry, {"roles": {f"{key}.model": "codex:astra:xhigh"}},
+                           base_text=registry.read_text() + APPROVED_MODEL_PROFILES)
+        browser = shared_chrome(self)
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.object(accounts, "read_status", return_value=sort_reading()),
+              patch.dict(os.environ, {"HOME": str(self.root), "CLAUDE_CONFIG_DIR": str(self.root / ".claude"),
+                  "CONF_DIR": str(config), "MODELS_CONFIG_FILE": str(registry), "MODELS_CONFIG_PUBLISH": "0",
+                  "MODELS_CONFIG_TIER_ONLY": "1", "MODELS_LAUNCH_CONFIGURATION": ""})):
+            browser.navigate(f"http://127.0.0.1:{self.port}{accounts_page.PAGE_PATH}?view=move-form")
+            result = browser.command("Runtime.evaluate", {"awaitPromise": True, "expression": r"""
+(async()=>{
+ const until=async(test,message)=>{
+  const deadline=performance.now()+7500;
+  while(!test() && performance.now()<deadline) await new Promise(resolve=>requestAnimationFrame(resolve));
+  if(!test()) throw new Error(message);
+ };
+ const key=PROFILE_KEY;
+ const open=()=>document.querySelector('[data-move-profile-key="'+key+'"]:not([hidden])');
+ await until(open,'The endpoint did not load the named profile.');
+ open().click();
+ const profile=document.querySelector('[data-move-profile]');
+ profile.value='codex:astra:medium';
+ profile.dispatchEvent(new Event('change',{bubbles:true}));
+ const submit=document.querySelector('[data-move-submit]');
+ await until(()=>!submit.disabled,'The endpoint did not return a preview.');
+ submit.click();
+ await until(()=>document.querySelector('[data-move-result-rows] [data-move-state="saved"]'),
+  'The endpoint did not save the move.');
+ await until(()=>document.querySelector('[data-job-profile="'+key+'"] [data-job-setting]')?.textContent==='codex:astra:medium',
+  'The page did not reload the new profile.');
+})();
+""".replace("PROFILE_KEY", json.dumps(key))}, browser.session)
+            self.assertNotIn("exceptionDetails", result, result)
+        self.assertEqual(models_registry.parse_registry(registry.read_text())["roles"][f"{key}.model"],
+                         "codex:astra:medium")
+
+    def test_accounts_http_recovers_the_published_profile_on_a_second_listener(self) -> None:
+        from scripts.accounts import accounts, role_map
+        from scripts.agents import restart, set_model
+        from scripts.herdr import herdr
+        from scripts.herdr.test_worker_panes import PaneWorld
+        from scripts.lib.conf_fixture import APPROVED_MODEL_PROFILES
+        from scripts.lib.fixture_test_support import set_up_fixture
+        from scripts.lib.rerun_test_support import ScriptRepositoryTestCase
+        from scripts.lib.test_models_registry import write_registry
+        from scripts.message import codex_daemon
+        from scripts.production import session_staff, unit_lookup
+        from scripts.review_links.test_accounts_page import status_row
+
+        publication = set_up_fixture(self.addCleanup, ScriptRepositoryTestCase())
+        source = Path(__file__).resolve().parents[2] / "config"
+        registry = publication.repo / "config/models.conf"
+        name = f"i1716-{uuid4().hex[:12]}-5-peer"
+        old, new = "claude:opus:high", "claude:opus:medium"
+        config = copy_console_config_fixture(source, self.root / "publisher-config")
+        _ = write_registry(registry, {"roles": {f"unit.{name}.model": old}},
+                           base_text=MODEL_CONFIG_FIXTURE + APPROVED_MODEL_PROFILES)
+        _ = shutil.copyfile(config / "cli.conf", registry.with_name("cli.conf"))
+        publication.seed()
+        reader_root = self.root.parent / "peer-console"
+        reader_root.mkdir()
+        checkout = reader_root / "checkout"
+        _ = publication.git("clone", "--quiet", "--branch", "main", str(publication.remote), str(checkout))
+        peer_registry = checkout / "config/models.conf"
+        peer_staff = reader_root / "staff.json"
+        peer_moves = reader_root / "moves.jsonl"
+        peer_config = copy_console_config_fixture(source, reader_root / "config")
+        pane = "w1:p1"
+        world = PaneWorld()
+        self.addCleanup(world.process_directory.cleanup)
+        effort = "high"
+        source_account = publication.home / ".claude1"
+        reading = accounts.StatusReading((status_row("claude1"),), (), (), timezone.utc, datetime.now(timezone.utc))
+        routes = role_map.RoleMap(role_map.StoredGroupSelections(units="claude1"), "codex2")
+
+        def profile(data: dict[str, object]) -> object:
+            return next(row["profile"] for row in cast(list[dict[str, object]], data["members"]) if row["id"] == director.id)
+
+        def footer(*args: object, **kwargs: object) -> tuple[str, ...]:
+            del args, kwargs
+            return (f"Opus 4.8 {effort}",)
+
+        def peer(arguments: list[str], *, limit: remote.RemoteCallLimit) -> tuple[int, str]:
+            del limit
+            self.assertEqual(arguments[0], set_model.LOCAL_COMMAND)
+            with (patch.object(unit_lookup, "observed_session_labels", return_value=observations),
+                  redirect_stdout(StringIO()) as output):
+                code = set_model.on_remote(arguments[1:])
+            return code, output.getvalue()
+
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.object(accounts, "read_status", return_value=reading),
+              patch.object(accounts, "read_authoritative_role_map", return_value=routes),
+              patch.object(accounts, "claude_config_label", return_value="claude1"),
+              patch.object(herdr, "Herdr", return_value=world),
+              patch.object(herdr, "native_process", side_effect=world.native_process),
+              patch.object(codex_daemon, "read_daemons", return_value=[]),
+              patch.object(unit_lookup, "observed_session_labels", return_value=session_staff.SessionLabelObservations(())),
+              patch.object(remote, "run_remote", side_effect=peer),
+              patch.object(set_model, "claude_account_model", return_value="opus-4-8"),
+              patch.object(restart, "claude_account_model", return_value="opus-4-8"),
+              patch.object(set_model, "update_pane", return_value="") as update,
+              patch.object(world, "command_footer", side_effect=footer),
+              patch.dict(os.environ, {**publication.environment, "CLAUDE_CONFIG_DIR": str(publication.home / ".claude"),
+                  "MODELS_CONFIG_TIER_ONLY": "1", "MODELS_LAUNCH_CONFIGURATION": ""})):
+            with (patch.object(models_registry, "DEFAULT_PATH", registry),
+                  patch.dict(os.environ, {"CONF_DIR": str(config), "MODELS_CONFIG_FILE": str(registry),
+                                         "MODELS_CONFIG_PUBLISH": "1"})):
+                parent = fixture_member("showrunner", name=name + "-parent")
+                director = fixture_member("unit", name=name, parent=parent.id)
+                _ = staff.set_home(director.id, staff.SessionHome(source_account))
+                _ = peer_staff.write_text(staff.local_snapshot().encode(), encoding="utf-8")
+                world.add(director, pane)
+                pid = world.foreground[pane][0]
+                native = world.processes[pid]
+                native.environment["CLAUDE_CONFIG_DIR"] = str(source_account)
+                live = session_staff.LiveClaude(director.name, native.current_identity, "", pid)
+                label = session_staff.LabeledSession(director.name, live, herdr.HerdrPlace(world.session, pane),
+                    session_staff.ObservedProcess(pid, "claude"), session_staff.LiveSession(native.current_identity),
+                    generation=session_staff.ProvedProcessGeneration(pid, native.started))
+                observations = session_staff.SessionLabelObservations((label,))
+                scope, target = {"group": "units", "member": director.id}, {"profile": new}
+                self.assertEqual(profile(self.accounts_move_data(self.port)), old)
+                stale = self.accounts_move_preview(scope, target)
+                submission = self.accounts_move_preview(scope, target)
+                status, pending = self.accounts_move_post(submission)
+                self.assertEqual((status, pending["state"]), (200, "pending"), pending)
+                self.assertIn("the live profile does not match", str(pending["reason"]))
+                state = self.accounts_move_data(self.port)
+                self.assertEqual(profile(state), new)
+                published_tip = publication.git("--git-dir", str(publication.remote), "rev-parse", "main").stdout
+
+            self.server.shutdown()
+            with (patch.object(moves, "store_file", return_value=peer_moves),
+                  patch.object(models_registry, "DEFAULT_PATH", peer_registry),
+                  patch.dict(os.environ, {"HOME": str(reader_root), "CLAUDE_CONFIG_DIR": str(reader_root / ".claude"),
+                      "STAFF_FILE": str(peer_staff), "CONF_DIR": str(peer_config), "XDG_STATE_HOME": str(reader_root / "state"),
+                      "MODELS_CONFIG_FILE": str(peer_registry), "MODELS_CONFIG_PUBLISH": "1"}),
+                  patch.object(change_page, "recover_pending"), patch.object(list_page, "recover_pending"),
+                  started_review_server(("127.0.0.1", 0), reader_root) as reader):
+                thread = threading.Thread(target=reader.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+                thread.start()
+                try:
+                    port = reader.server_port
+                    self.assertNotEqual(self.port, port)
+                    self.assertEqual(profile(self.accounts_move_data(port)), old)
+                    _ = publication.git("-C", str(checkout), "pull", "--ff-only", "--quiet")
+                    recovered = self.accounts_move_data(port)
+                    self.assertEqual((profile(recovered), recovered["revision"]), (new, state["revision"]))
+                    self.assertEqual(recovered["receipts"], [])
+
+                    status, refused = self.accounts_move_post(stale, port=port)
+                    self.assertEqual((status, refused["state"]), (409, "refused"), refused)
+                    self.assertEqual(self.accounts_move_data(port)["receipts"], [])
+                    status, unconfirmed = self.accounts_move_post(submission, port=port)
+                    self.assertEqual((status, unconfirmed["state"], unconfirmed["operation_id"]),
+                                     (200, "pending", pending["operation_id"]), unconfirmed)
+                    self.assertIn("the live profile does not match", str(unconfirmed["reason"]))
+                    [receipt] = cast(list[dict[str, object]], self.accounts_move_data(port)["receipts"])
+                    self.assertEqual((receipt["actual_profile"], receipt["state"]), (old, "pending"))
+                    self.assertEqual((receipt["request_id"], receipt["preview_id"]),
+                                     (submission["request_id"], submission["preview_id"]))
+                    self.assertNotIn("proof", receipt)
+                    inputs = set_model.profile_submission_inputs(
+                        moves.ProfileMoveScope("unit", director.id), moves.ProfileMoveTarget("opus", "medium"))
+                    stored = moves.read_profile_submission(str(submission["request_id"]), inputs, str(submission["preview_id"]))
+                    self.assertIsNotNone(stored)
+                    assert stored is not None
+                    self.assertEqual(stored.operation_id, pending["operation_id"])
+                    effort = "medium"
+                    status, saved = self.accounts_move_post(submission, port=port)
+                    self.assertEqual((status, saved["state"], saved["operation_id"]),
+                                     (200, "saved", unconfirmed["operation_id"]), saved)
+                    [proved] = cast(list[dict[str, object]], self.accounts_move_data(port)["receipts"])
+                    self.assertEqual((proved["state"], proved["proof"]), ("proved", {
+                        "profile": new, "account": "claude1", "revision": recovered["revision"]}))
+                    self.assertEqual(self.accounts_move_post(submission, port=port), (200, saved))
+                    update.assert_called_once()
+                    self.assertEqual(publication.git("--git-dir", str(publication.remote), "rev-parse", "main").stdout,
+                                     published_tip)
+                finally:
+                    reader.shutdown()
+                    thread.join(TEST_HANG_GUARD_SECS)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the Accounts browser test.")
+    def test_served_accounts_form_retries_named_removal_after_failed_receipt_write(self) -> None:
+        from scripts.accounts import accounts
+        from scripts.lib.conf_fixture import APPROVED_MODEL_PROFILES
+        from scripts.lib.test_models_registry import write_registry
+        from scripts.review_links.test_accounts_page import sort_reading
+
+        key = f"reviewer.i1716-{uuid4().hex[:12]}-5-remove"
+        config = copy_console_config_fixture(Path(__file__).resolve().parents[2] / "config", self.root / "config")
+        registry = config / "models.conf"
+        _ = write_registry(registry, {"roles": {"reviewer.model": "codex:astra:medium", f"{key}.model": "codex:astra:xhigh"}},
+                           base_text=registry.read_text() + APPROVED_MODEL_PROFILES)
+        browser = shared_chrome(self)
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.object(accounts, "read_status", return_value=sort_reading()),
+              patch.dict(os.environ, {"HOME": str(self.root), "CLAUDE_CONFIG_DIR": str(self.root / ".claude"),
+                  "CONF_DIR": str(config), "MODELS_CONFIG_FILE": str(registry), "MODELS_CONFIG_PUBLISH": "0",
+                  "MODELS_CONFIG_TIER_ONLY": "1", "MODELS_LAUNCH_CONFIGURATION": ""})):
+            url = f"http://127.0.0.1:{self.port}{accounts_page.PAGE_PATH}?view=move-form"
+            browser.navigate(url)
+            request = self.accounts_move_preview({"profile_key": key}, {"remove_override": True})
+            with patch.object(moves, "finish_profile_submission", side_effect=OSError("The receipt write failed.")):
+                status, pending = self.accounts_move_post(request)
+            self.assertEqual((status, pending["state"]), (200, "pending"), pending)
+            self.assertNotIn(f"{key}.model", models_registry.parse_registry(registry.read_text())["roles"])
+            browser.navigate(url)
+            with patch.object(accounts, "preview_move", side_effect=AssertionError("The retry requested another preview.")):
+                result = browser.command("Runtime.evaluate", {"awaitPromise": True, "expression": r"""
+(async()=>{
+ const until=async(test,message)=>{
+  const deadline=performance.now()+7500;
+  while(!test() && performance.now()<deadline) await new Promise(resolve=>requestAnimationFrame(resolve));
+  if(!test()) throw new Error(message);
+ };
+ const row=()=>document.querySelector('[data-job-profile="'+PROFILE_KEY+'"]');
+ const retry=()=>row()?.querySelector('[data-move-profile-entry="remove"]');
+ await until(()=>retry()?.textContent==='Retry removal','The named removal has no retry control.');
+ if(row().querySelector('[data-job-setting]').textContent!=='codex:astra:medium')
+  throw new Error('The row did not show the inherited profile.');
+ retry().click();
+ const submit=document.querySelector('[data-move-submit]');
+ await until(()=>!submit.disabled,'The saved request did not load.');
+ submit.click();
+ await until(()=>document.querySelector('[data-move-result-rows] [data-move-state="saved"]') && !row(),
+  'The retry did not save the removal.');
+})();
+""".replace("PROFILE_KEY", json.dumps(key))}, browser.session)
+                self.assertNotIn("exceptionDetails", result, result)
+            [saved] = cast(list[dict[str, object]], self.accounts_move_data(self.port)["receipts"])
+            self.assertEqual((saved["state"], saved["operation_id"]), ("saved", pending["operation_id"]))
+            self.assertEqual((saved["request_id"], saved["preview_id"]), (request["request_id"], request["preview_id"]))
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the Accounts browser test.")
+    def test_served_accounts_form_retries_pending_removal_after_reload(self) -> None:
+        from scripts.accounts import accounts, role_map
+        from scripts.agents import set_model
+        from scripts.lib.conf_fixture import APPROVED_MODEL_PROFILES
+        from scripts.lib.test_models_registry import write_registry
+        from scripts.review_links.test_accounts_page import status_row
+
+        config = copy_console_config_fixture(Path(__file__).resolve().parents[2] / "config", self.root / "config")
+        registry = config / "models.conf"
+        name = f"i1716-{uuid4().hex[:12]}-5-remove"
+        key = f"unit.{name}.model"
+        _ = write_registry(registry, {"roles": {"unit.model": "claude:opus:medium", key: "claude:opus:high"}},
+                           base_text=registry.read_text() + APPROVED_MODEL_PROFILES)
+        browser = shared_chrome(self)
+        reading = accounts.StatusReading((status_row("claude1"),), (), (), timezone.utc, datetime.now(timezone.utc))
+        routes = role_map.RoleMap(role_map.StoredGroupSelections(units="claude1"), "codex2")
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.object(accounts, "read_status", return_value=reading),
+              patch.object(accounts, "read_authoritative_role_map", return_value=routes),
+              patch.object(moves, "member_pin", return_value=moves.FollowMemberGroup()),
+              patch.dict(os.environ, {"HOME": str(self.root), "CLAUDE_CONFIG_DIR": str(self.root / ".claude"),
+                  "CONF_DIR": str(config), "MODELS_CONFIG_FILE": str(registry), "MODELS_CONFIG_PUBLISH": "0",
+                  "MODELS_CONFIG_TIER_ONLY": "1", "MODELS_LAUNCH_CONFIGURATION": ""})):
+            parent = fixture_member("showrunner", name=name + "-parent")
+            director = fixture_member("unit", name=name, parent=parent.id)
+            _ = staff.set_home(director.id, staff.SessionHome(self.root / ".claude1"))
+            confirmed = set_model.SessionResult(set_model.SessionState.CONFIRMED, account="claude1")
+            delayed = set_model.SessionResult(set_model.SessionState.FAILED, "The fixture pane has not confirmed the profile.")
+            with (patch.object(set_model, "_update_sessions", return_value={director.id: confirmed}),
+                  patch.object(set_model, "_profile_account_proof", side_effect=[delayed, confirmed])):
+                request = self.accounts_move_preview({"group": "units", "member": director.id}, {"remove_override": True})
+                status, pending = self.accounts_move_post(request)
+                self.assertEqual((status, pending["state"]), (200, "pending"), pending)
+                self.assertNotIn(key, models_registry.parse_registry(registry.read_text())["roles"])
+                [receipt] = cast(list[dict[str, object]], self.accounts_move_data(self.port)["receipts"])
+                self.assertEqual((receipt["request_id"], receipt["preview_id"]),
+                                 (request["request_id"], request["preview_id"]))
+                with (patch.object(accounts, "preview_move", side_effect=AssertionError("The retry requested another preview.")),
+                      patch.object(accounts, "apply_move", wraps=accounts.apply_move) as apply):
+                    browser.navigate(f"http://127.0.0.1:{self.port}{accounts_page.PAGE_PATH}?view=move-form")
+                    result = browser.command("Runtime.evaluate", {"awaitPromise": True, "expression": r"""
+(async()=>{
+ const until=async(test,message)=>{
+  const deadline=performance.now()+7500;
+  while(!test() && performance.now()<deadline) await new Promise(resolve=>requestAnimationFrame(resolve));
+  if(!test()) throw new Error(message);
+ };
+ const retry=()=>document.querySelector('[data-move-profile-entry="remove"][data-move-selected-member="'+MEMBER+'"]');
+ await until(()=>retry()?.textContent==='Retry removal','The pending removal has no retry control.');
+ retry().click();
+ const submit=document.querySelector('[data-move-submit]');
+ await until(()=>!submit.disabled,'The saved request did not load.');
+ submit.click();
+ await until(()=>document.querySelector('[data-move-result-rows] [data-move-state="proved"]') && !retry(),
+  'The retry did not prove the removal.');
+})();
+""".replace("MEMBER", json.dumps(director.id))}, browser.session)
+                    self.assertNotIn("exceptionDetails", result, result)
+                    apply.assert_called_once_with(request["preview_id"], request["request_id"],
+                                                  scope=moves.ProfileMoveScope("unit", director.id),
+                                                  target=moves.ProfileMoveTarget(remove_override=True))
+                [proved] = cast(list[dict[str, object]], self.accounts_move_data(self.port)["receipts"])
+                self.assertEqual((proved["state"], proved["operation_id"]), ("proved", pending["operation_id"]))
+
+    def test_accounts_http_profile_actions_use_current_registry_after_reload(self) -> None:
+        from collections import Counter
+        from scripts.accounts import accounts, next_moves, role_map
+        from scripts.agents import member_launch, shutdown
+        from scripts.lib.conf_fixture import APPROVED_MODEL_PROFILES
+        from scripts.lib.test_models_registry import write_registry
+        from scripts.review_links.test_accounts_page import status_row
+
+        self.enterContext(patch.dict(os.environ, {"HOME": str(self.root),
+            "CLAUDE_CONFIG_DIR": str(self.root / ".claude")}))
+        prefix = f"i1716-{uuid4().hex[:12]}-5"
+        parent = fixture_member("showrunner", name=prefix + "-parent")
+        director = fixture_member("unit", name=prefix + "-director", parent=parent.id)
+        control = fixture_member("unit", name="accounts-control", parent=parent.id)
+        worker = fixture_member("worker", name=prefix + "-worker", parent=director.id)
+        self.assertTrue((self.root / ".claude/projects/fixture" / f"{worker.current_session}.jsonl").is_file())
+        _ = staff.set_worker_role(worker.id, staff.KnownWorkerRole("review"))
+        _ = staff.set_hold(director.id, staff.Paused(datetime.now(timezone.utc).isoformat(), "", "Fixture pause."))
+        _ = staff.set_home(director.id, staff.SessionHome(self.root / ".claude1"))
+        director_key, worker_key = f"unit.{director.name}.model", f"worker.{worker.id}.model"
+        job_name = prefix + "-idle"
+        job_key = f"reviewer.{job_name}"
+        job_model_key = f"{job_key}.model"
+        registry = self.root / "models.conf"
+        source_config = Path(__file__).resolve().parents[2] / "config"
+        _ = write_registry(registry, {"roles": {worker_key: "codex:sol:medium", job_model_key: "claude:opus:medium"}},
+                           base_text=MODEL_CONFIG_FIXTURE + APPROVED_MODEL_PROFILES)
+        reading = accounts.StatusReading((status_row("claude1"), status_row("claude2"),
+            replace(status_row("codex2"), tool="codex")), (), (), timezone.utc, datetime.now(timezone.utc))
+        schedule = next_moves.ClaudeGroupMove(prefix, "units", 10, 0, "claude2", reading.checked_at)
+        routes = role_map.RoleMap(role_map.StoredGroupSelections(units="claude1", showrunners="claude1"), "codex2")
+        member_scope = {"group": "units", "member": director.id}
+
+        def member(data: dict[str, object], identity: str) -> dict[str, object]:
+            return next(row for row in cast(list[dict[str, object]], data["members"]) if row["id"] == identity)
+
+        def roles() -> dict[str, str]:
+            return models_registry.parse_registry(registry.read_text())["roles"]
+
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.object(accounts, "read_status", return_value=reading),
+              patch.object(accounts, "read_authoritative_role_map", return_value=routes),
+              patch.object(next_moves, "next_moves_file", return_value=self.root / "next-moves.json"),
+              patch.dict(os.environ, {"HOME": str(self.root), "MODELS_CONFIG_FILE": str(registry),
+                  "MODELS_CONFIG_PUBLISH": "0", "MODELS_CONFIG_TIER_ONLY": "1", "MODELS_LAUNCH_CONFIGURATION": ""})):
+            next_moves.write_next_moves((schedule,))
+            initial = self.accounts_move_data(self.port)
+            self.assertEqual(member(initial, job_key)["profile"], "claude:opus:medium")
+            self.assertEqual(member(initial, worker.id)["profile"], "codex:sol:medium")
+            self.assertNotIn(control.id, {row["id"] for row in cast(list[dict[str, object]], initial["members"])})
+
+            profile = {"profile": "claude:fable:medium"}
+            stale = self.accounts_move_preview(member_scope, profile)
+            _ = write_registry(registry, {"roles": {"unit.model": "claude:opus:high"}}, update=True)
+            before = registry.read_bytes(), Path(os.environ["STAFF_FILE"]).read_bytes()
+            for fields, reason in (
+                (stale, "preview is stale"),
+                ({**stale, "preview_id": ""}, "fields"),
+                ({**stale, "request_id": ""}, "fields"),
+                ({**stale, "scope": {"group": "units"}}, "member"),
+                ({**stale, "scope": {"group": "units", "member": control.id}}, "test member"),
+                ({**stale, "target": {"remove_override": True, "account": "claude2"}}, "no account or profile"),
+                ({**stale, "target": {"remove_override": True, **profile}}, "no account or profile"),
+                ({**stale, "scope": {"profile_key": "reviewer"}}, "exact named"),
+            ):
+                with self.subTest(reason=reason):
+                    status, refused = self.accounts_move_post(fields)
+                    self.assertIn(status, (400, 409), refused)
+                    self.assertIn(reason, str(refused["reason"]).casefold())
+                    self.assertEqual((registry.read_bytes(), Path(os.environ["STAFF_FILE"]).read_bytes()), before)
+                    self.assertEqual(self.accounts_move_data(self.port)["receipts"], [])
+
+            for target in (profile, {"profile": "claude:sonnet:high", "account": "claude1"}):
+                with self.subTest(target=target):
+                    status, saved = self.accounts_move_post(self.accounts_move_preview(member_scope, target))
+                    self.assertEqual((status, saved["state"]), (200, "saved"), saved)
+                    [receipt] = cast(list[dict[str, object]], saved["members"])
+                    self.assertEqual((receipt["member_id"], receipt["desired_profile"]), (director.id, target["profile"]))
+                    self.assertEqual(receipt["actual_account"], "claude1")
+                    self.assertEqual(roles()[director_key], target["profile"])
+
+            next_job = self.accounts_move_preview({"profile_key": job_key}, {"profile": "claude:fable:high"})
+            status, saved_job = self.accounts_move_post(next_job)
+            self.assertEqual((status, saved_job["state"]), (200, "saved"), saved_job)
+            [job_receipt] = cast(list[dict[str, object]], saved_job["members"])
+            self.assertEqual((job_receipt["member_id"], job_receipt["actual_profile"], job_receipt["desired_profile"]),
+                             (job_key, "claude:opus:medium", "claude:fable:high"))
+            self.assertTrue(job_receipt["operation_id"])
+            self.assertEqual(roles()[job_model_key], "claude:fable:high")
+            status, rejected = self.accounts_move_post({**next_job, "target": {"profile": "claude:opus:medium"}})
+            self.assertEqual((status, rejected["state"]), (409, "refused"), rejected)
+            self.assertEqual(self.accounts_move_post(next_job), (200, saved_job))
+            self.assertEqual(Path(os.environ["STAFF_FILE"]).read_bytes(), before[1])
+            with redirect_stdout(StringIO()) as output:
+                code = shutdown.main(["set-model", "astra-reviewer", "fable", "high", "--member", job_name, "--dry-run"])
+            self.assertEqual(code, 0)
+            cli = cast(moves.ModelPreview, json.loads(output.getvalue()))
+            self.assertEqual((cli["key"], cli["actual_profile"]),
+                             (job_model_key, {"family": "claude", "model": "fable", "effort": "high"}))
+
+            reviewer = fixture_member("worker", name=job_name, parent=director.id)
+            _ = staff.set_worker_role(reviewer.id, staff.KnownWorkerRole("astra-reviewer"))
+            running_model = accounts.ObservedSessionModel("claude-fable-fixture", "high")
+            source_account = replace(reading.rows[0], folder=str(self.root / ".claude1"), roles=("workers",),
+                role_counts=(accounts.RoleSessionCounts(1, 0, 0, 0),),
+                sessions=(accounts.AccountSessionDocument(session=reviewer.current_session, state="busy"),),
+                model_names_by_role={"workers": {running_model: accounts.ModelSessionNames([reviewer.name])}},
+                models_by_role={"workers": Counter({running_model: 1})})
+            observed = replace(reading, rows=(source_account, *reading.rows[1:]))
+            _ = write_registry(registry, {"roles": {job_model_key: "claude:sonnet:medium"}}, update=True)
+            self.assertEqual(self.accounts_move_post(next_job), (200, saved_job))
+            config = copy_console_config_fixture(source_config, self.root / "page-config")
+            with (patch.object(accounts, "read_status", return_value=observed),
+                  patch.dict(os.environ, {"CONF_DIR": str(config)})):
+                running = self.request(f"{accounts_page.PAGE_PATH}?view=move-form")
+            self.assertEqual(running.status, 200)
+            running_cell = (f'id="model-count-{running_model.model}-{running_model.effort}-reviewer" tabindex="0"'
+                            + f' aria-label="1: {reviewer.name}"')
+            self.assertIn(running_cell.encode(), running.body)
+
+            remove = self.accounts_move_preview(member_scope, {"remove_override": True})
+            status, saved_remove = self.accounts_move_post(remove)
+            self.assertEqual((status, saved_remove["state"]), (200, "saved"), saved_remove)
+            [removed] = cast(list[dict[str, object]], saved_remove["members"])
+            self.assertEqual((removed["source"], removed["desired_profile"]), ("unit.model", "claude:opus:high"))
+            self.assertNotIn(director_key, roles())
+            _ = write_registry(registry, {"roles": {"unit.model": "claude:opus:medium"}}, update=True)
+            self.assertEqual(self.accounts_move_post(remove), (200, saved_remove))
+
+            peer_root = self.root.parent / "peer-console"
+            peer_root.mkdir()
+            with (patch.object(change_page, "recover_pending"), patch.object(list_page, "recover_pending"),
+                  started_review_server(("127.0.0.1", 0), peer_root) as peer):
+                reader = threading.Thread(target=peer.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+                reader.start()
+                try:
+                    reloaded = self.accounts_move_data(peer.server_port)
+                finally:
+                    peer.shutdown()
+                    reader.join(TEST_HANG_GUARD_SECS)
+            self.assertNotEqual(reloaded["revision"], saved_job["revision"])
+            self.assertNotEqual(reloaded["revision"], saved_remove["revision"])
+            self.assertEqual(member(reloaded, director.id)["profile"], "claude:opus:medium")
+            self.assertFalse(member(reloaded, director.id)["override"])
+            with (patch.object(role_map, "read_role_map", return_value=routes),
+                  patch.object(moves, "member_pin", return_value=moves.FollowMemberGroup())):
+                launch = member_launch.configured_launch(director.id)
+            self.assertEqual(launch.arguments(), ["--model", "opus", "--effort", "medium"])
+            self.assertEqual(member(reloaded, job_key)["profile"], "claude:sonnet:medium")
+            self.assertEqual(member(reloaded, worker.id)["profile"], "codex:sol:medium")
+            self.assertEqual(next_moves.read_next_moves(), (schedule,))
+
+    def test_accounts_http_retries_one_account_move_and_reloads_native_proof(self) -> None:
+        from scripts.accounts import accounts, role_map
+        from scripts.accounts.test_accounts import PaneWorkerMoveTests
+        from scripts.accounts.test_moves import ProfileWorkerGroupTests, WorkerGroupAdmissionTests
+        from scripts.agents import restart
+        from scripts.lib.fixture_test_support import set_up_fixture
+        from scripts.review_links.test_accounts_page import status_row
+
+        fixture = set_up_fixture(self.addCleanup, PaneWorkerMoveTests())
+        _ = self.enterContext(fixture.world.process_starts())
+        prefix = f"i1716-{uuid4().hex[:12]}-5"
+        worker = fixture.worker(prefix + "-worker")
+        fixture.dispatch(worker)
+        registry = ProfileWorkerGroupTests.profile_registry(fixture, "claude")
+        _ = cast(object, self.enterContext(patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry)})))
+        WorkerGroupAdmissionTests.record_pane_receipts(fixture, worker, "claude2")
+        source = fixture.account_home("claude1")
+        _ = staff.set_home(worker.id, staff.SessionHome(source))
+        _ = staff.set_home(fixture.owner.id, staff.SessionHome(source))
+        source_pid = fixture.world.foreground["w1:p1"][0]
+        fixture.world.processes[source_pid].environment["CLAUDE_CONFIG_DIR"] = str(source)
+        now = datetime.now(timezone.utc)
+        role_map.write_role_map(role_map.RoleMapChange("showrunners", "claude1", "Fixture group.", now.isoformat()))
+        peer = WorkerGroupAdmissionTests().use_pane_peer(fixture)
+        finishes: list[tuple[str, ...]] = []
+
+        def send(arguments: tuple[str, ...]) -> str:
+            if arguments[:2] == ("member-move-claim", "finish"):
+                finishes.append(arguments)
+                if len(finishes) == 1:
+                    raise OSError("The fixture peer did not confirm the move.")
+            return peer(arguments)
+
+        def receipt(operation: object) -> dict[str, object]:
+            rows = cast(list[dict[str, object]], self.accounts_move_data(self.port)["receipts"])
+            return next(row for row in rows if row["operation_id"] == operation and row["member_id"] == worker.id)
+
+        reading = accounts.StatusReading((status_row("claude1"), status_row("claude2")), (), (), timezone.utc, now)
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.object(accounts, "read_status", return_value=reading),
+              patch.object(role_map, "is_role_map_host", return_value=False),
+              patch.object(role_map, "ssh_role_map", side_effect=send),
+              patch.object(restart, "session_launch", return_value=("claude", {"CLAUDE_CONFIG_DIR": str(source)},
+                             ["--model", "opus-4-8", "--effort", "high"])),
+              patch.object(fixture.world, "command_footer", return_value=("Opus 4.8 high",)),
+              patch.object(accounts, "move_profile_account", wraps=accounts.move_profile_account) as executor):
+            submit = self.accounts_move_preview({"group": "workers", "member": worker.id}, {"account": "claude2"})
+            configuration = registry.read_bytes()
+            status, pending = self.accounts_move_post(submit)
+            self.assertEqual((status, pending["state"]), (200, "pending"), pending)
+            operation = pending["operation_id"]
+            self.assertTrue(operation)
+            pending_row = receipt(operation)
+            self.assertEqual((pending_row["state"], pending_row["actual_account"], pending_row["desired_account"]),
+                             ("pending", "claude1", "claude2"))
+            self.assertNotIn("proof", pending_row)
+            status, saved = self.accounts_move_post(submit)
+            self.assertEqual((status, saved["state"], saved["operation_id"]), (200, "saved", operation), saved)
+            self.assertEqual(self.accounts_move_post(submit), (200, saved))
+            proved = receipt(operation)
+            proof = {"account": proved["desired_account"], "profile": proved["desired_profile"], "revision": proved["revision"]}
+            self.assertEqual((proved["state"], proved["proof"]), ("proved", proof))
+            self.assertEqual(proved["desired_account"], "claude2")
+            executor.assert_called_once()
+            self.assertEqual(registry.read_bytes(), configuration)
+            self.assertEqual(len(fixture.world.launches), 1)
+            self.assertEqual(fixture.world.stops, [worker.current_session])
+            self.assertEqual(len(finishes), 2)
+            self.assertEqual(finishes[0], finishes[1])
+
+            requests = moves.store_file().parent / "profile-move-requests"
+            [path] = sorted(requests.glob("*.json"))
+            recorded = cast(dict[str, object], json.loads(path.read_text()))
+            terminal = cast(moves.ModelPreview, json.loads(str(recorded["result"])))
+            [native] = terminal.get("members", [])
+            responses: list[tuple[str, moves.ProfileMemberResult, str]] = [
+                ("wrong account", {**native, "observed_account": "claude3"}, "pending"),
+                ("wrong profile", {**native, "observed_profile": {**native["profile"], "effort": "medium"}}, "pending"),
+                ("wrong revision", {**native, "revision": hashlib.sha256(b"another registry").hexdigest()}, "pending"),
+                ("failed restart", {**native, "status": "rolled back", "reason": "The fixture restart failed."}, "failed"),
+                ("matching proof", native, "proved"),
+            ]
+            for case, observed, expected in responses:
+                with self.subTest(case=case):
+                    report = {**terminal, "members": [observed], "status": observed["status"]}
+                    _ = path.write_text(json.dumps({**recorded, "result": json.dumps(report)}))
+                    restored = receipt(operation)
+                    self.assertEqual((restored["state"], restored["desired_account"]), (expected, "claude2"))
+                    self.assertEqual((restored["desired_profile"], restored["revision"]), (proof["profile"], proof["revision"]))
+                    if expected == "proved":
+                        self.assertEqual(restored["proof"], proof)
+                    else:
+                        self.assertNotIn("proof", restored)
+                    if expected == "failed":
+                        self.assertIn("The fixture restart failed.", str(restored["reason"]))
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the Accounts browser test.")
+    def test_accounts_http_waits_for_combined_worker_move_authority(self) -> None:
+        from scripts.accounts import accounts, role_map
+        from scripts.accounts.test_accounts import PaneWorkerMoveTests
+        from scripts.accounts.test_moves import ProfileWorkerGroupTests, WorkerGroupAdmissionTests
+        from scripts.agents import restart, set_model
+        from scripts.herdr import herdr
+        from scripts.lib.fixture_test_support import set_up_fixture
+        from scripts.message import codex_daemon
+        from scripts.production import session_staff, unit_lookup
+        from scripts.review_links.test_accounts_page import status_row
+
+        fixture = set_up_fixture(self.addCleanup, PaneWorkerMoveTests())
+        _ = self.enterContext(fixture.world.process_starts())
+        prefix = f"i1716-{uuid4().hex[:12]}-5"
+        worker = fixture.worker(prefix + "-worker")
+        fixture.dispatch(worker)
+        _ = write_config_fixture(fixture.root / "conf/set_model.conf")
+        _ = write_config_fixture(fixture.root / "conf/review_links.conf")
+        registry = ProfileWorkerGroupTests.profile_registry(fixture, "claude")
+        _ = cast(object, self.enterContext(patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry)})))
+        WorkerGroupAdmissionTests.record_pane_receipts(fixture, worker, "claude2")
+        source = fixture.account_home("claude1")
+        _ = staff.set_home(worker.id, staff.SessionHome(source))
+        _ = staff.set_home(fixture.owner.id, staff.SessionHome(source))
+        pane = "w1:p1"
+        pid = fixture.world.foreground[pane][0]
+        fixture.world.processes[pid].environment["CLAUDE_CONFIG_DIR"] = str(source)
+        now = datetime.now(timezone.utc)
+        routes = role_map.RoleMap(role_map.StoredGroupSelections(showrunners="claude2"), "codex2")
+        role_map.write_role_map(role_map.RoleMapChange("showrunners", "claude2", "Fixture group.", now.isoformat()))
+        reading = accounts.StatusReading((status_row("claude1"), status_row("claude2")), (), (), timezone.utc, now)
+        effort = "high"
+        peer = WorkerGroupAdmissionTests().use_pane_peer(fixture)
+        finishes: list[tuple[str, ...]] = []
+        browser = shared_chrome(self)
+
+        def send(arguments: tuple[str, ...]) -> str:
+            if arguments[:2] == ("member-move-claim", "finish"):
+                finishes.append(arguments)
+                if len(finishes) <= 2:
+                    raise OSError("The fixture peer did not confirm the move.")
+            return peer(arguments)
+
+        def observe(*, probe_address: bool) -> session_staff.SessionLabelObservations:
+            self.assertFalse(probe_address)
+            native_pid = fixture.world.foreground[pane][0]
+            native = fixture.world.processes[native_pid]
+            live = session_staff.LiveClaude(worker.name, native.current_identity, "", native_pid)
+            label = session_staff.LabeledSession(worker.name, live, herdr.HerdrPlace(fixture.world.session, pane),
+                session_staff.ObservedProcess(native_pid, "claude"), session_staff.LiveSession(native.current_identity),
+                generation=session_staff.ProvedProcessGeneration(native_pid, native.started))
+            return session_staff.SessionLabelObservations((label,))
+
+        def update(place: herdr.HerdrPlace, identity: str, settings: models_registry.LaunchSettings,
+                   checks: set_model.ScreenChecks) -> str:
+            del place, checks
+            self.assertEqual(identity, worker.current_session)
+            nonlocal effort
+            effort = settings.effort
+            return ""
+
+        def footer(*args: object, **kwargs: object) -> tuple[str, ...]:
+            del args, kwargs
+            return (f"Opus 4.8 {effort}",)
+
+        def launch(identity: str, name: str) -> tuple[str, dict[str, str], list[str]]:
+            del identity, name
+            return "claude", {"CLAUDE_CONFIG_DIR": str(source)}, ["--model", "opus-4-8", "--effort", effort]
+
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.object(review_link, "review_root", return_value=self.root),
+              patch.object(accounts, "read_status", return_value=reading),
+              patch.object(accounts, "read_authoritative_role_map", return_value=routes),
+              patch.object(role_map, "is_role_map_host", return_value=False),
+              patch.object(role_map, "ssh_role_map", side_effect=send),
+              patch.object(unit_lookup, "observed_session_labels", side_effect=observe),
+              patch.object(codex_daemon, "read_daemons", return_value=[]),
+              patch.object(remote, "run_remote", return_value=(0, json.dumps({worker.id: ["absent", ""]}))),
+              patch.object(restart, "claude_account_model", return_value="opus-4-8"),
+              patch.object(set_model, "claude_account_model", return_value="opus-4-8"),
+              patch.object(set_model, "update_pane", side_effect=update),
+              patch.object(fixture.world, "command_footer", side_effect=footer),
+              patch.object(restart, "session_launch", side_effect=launch),
+              patch.object(accounts, "move_profile_account", wraps=accounts.move_profile_account) as executor):
+            for target, account in (({"profile": "claude:opus:medium"}, "claude1"),
+                                    ({"profile": "claude:opus:high", "account": "claude2"}, "claude2")):
+                with self.subTest(target=target):
+                    submission = self.accounts_move_preview({"group": "workers", "member": worker.id}, target)
+                    if account == "claude2":
+                        url = f"http://127.0.0.1:{self.port}{accounts_page.PAGE_PATH}?view=move-form"
+                        browser.navigate(url)
+                        for _ in range(2):
+                            status, pending = self.accounts_move_post(submission)
+                            self.assertEqual((status, pending["state"]), (200, "pending"), pending)
+                            receipts = cast(list[dict[str, object]], self.accounts_move_data(self.port)["receipts"])
+                            self.assertEqual(receipts[-1]["operation_id"], pending["operation_id"])
+                            self.assertNotIn("proof", receipts[-1])
+                            claim = moves.read_member_move_claims(worker.id).admitted
+                            self.assertIsInstance(claim, moves.MemberMoveClaim)
+                        [current] = [row for row in cast(list[dict[str, object]], self.accounts_move_data(self.port)["members"])
+                                     if row["id"] == worker.id]
+                        self.assertEqual(current["account"], "claude2")
+                        with redirect_stderr(StringIO()) as errors:
+                            page = self.request(f"{accounts_page.PAGE_PATH}?view=move-form")
+                        self.assertEqual(page.status, 200, errors.getvalue())
+                        browser.navigate(url)
+                        with patch.object(accounts, "apply_move", wraps=accounts.apply_move) as apply:
+                            result = browser.command("Runtime.evaluate", {"awaitPromise": True, "expression": r"""
+(async()=>{
+ const until=async(test,message)=>{
+  const deadline=performance.now()+7500;
+  while(!test() && performance.now()<deadline) await new Promise(resolve=>requestAnimationFrame(resolve));
+  if(!test()) throw new Error(message);
+ };
+ const current=state=>document.querySelector('[data-move-result-rows] > [data-move-member-id="'+MEMBER+'"][data-move-state="'+state+'"]');
+ await until(()=>current('pending'),'The worker move is missing after reload.');
+ document.querySelector('[data-move-profile-entry="change"][data-move-selected-member="'+MEMBER+'"]').click();
+ const account=document.querySelector('[data-move-choices] [value="claude2"]');
+ if(!account) throw new Error('The pending destination is missing.');
+ account.click();
+ const profile=document.querySelector('[data-move-profile]');
+ profile.value='claude:opus:high';
+ profile.dispatchEvent(new Event('change',{bubbles:true}));
+ const submit=document.querySelector('[data-move-submit]');
+ await until(()=>!submit.disabled,'The saved request did not load.');
+ submit.click();
+ await until(()=>current('proved'),'The retry did not prove the worker move.');
+})();
+""".replace("MEMBER", json.dumps(worker.id))}, browser.session)
+                            self.assertNotIn("exceptionDetails", result, result)
+                            apply.assert_called_once_with(submission["preview_id"], submission["request_id"],
+                                                          scope=moves.ProfileMoveScope("worker", worker.id),
+                                                          target=moves.ProfileMoveTarget("opus", "high", "claude2"))
+                    status, saved = self.accounts_move_post(submission)
+                    self.assertEqual((status, saved["state"]), (200, "saved"), saved)
+                    [result] = cast(list[dict[str, object]], saved["members"])
+                    self.assertEqual((result["actual_account"], result["state"]), ("claude1", "proved"))
+                    self.assertEqual(result["proof"], {"account": account, "profile": target["profile"],
+                                                        "revision": result["revision"]})
+                    self.assertEqual(self.accounts_move_post(submission), (200, saved))
+                    receipts = cast(list[dict[str, object]], self.accounts_move_data(self.port)["receipts"])
+                    self.assertEqual(receipts[-1]["proof"], result["proof"])
+            executor.assert_called_once()
+            self.assertEqual(len(finishes), 3)
+            self.assertEqual(finishes, [finishes[0]] * 3)
+            self.assertIs(moves.read_member_move_claims(worker.id).admitted, moves.NoAdmittedMemberMove.NONE)
+            self.assertEqual(fixture.world.stops, [worker.current_session])
+
+    def test_accounts_http_shows_the_test_pin_cleanup_failure(self) -> None:
+        from scripts.accounts import accounts
+        from scripts.review_links.test_accounts_page import sort_reading
+
+        source = Path(__file__).resolve().parents[2] / "config"
+        configuration = copy_console_config_fixture(source, self.root / "config")
+        registry = configuration / "models.conf"
+        operation = f"i1716-{uuid4().hex[:12]}-5-expiry"
+        failure = "fixture test pin owner is busy"
+        with (patch.object(moves, "expire_test_group_pins", side_effect=OSError(failure)), redirect_stderr(StringIO()) as errors):
+            result = accounts.main(["expire-test-group-pins", "units", operation, "--record-failure", "--stale"])
+        self.assertEqual(result, 1, errors.getvalue())
+
+        def render() -> accounts_page.AccountsRender:
+            return accounts_page.AccountsRender(accounts_page.page(), .1, time.time())
+
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.object(accounts, "read_status", return_value=sort_reading()),
+              patch.object(accounts_page, "render_with_facts", side_effect=render),
+              patch.dict(os.environ, {"HOME": str(self.root), "CONF_DIR": str(configuration),
+                  "MODELS_CONFIG_FILE": str(registry), "MODELS_CONFIG_TIER_ONLY": "1"})):
+            reply = self.request(accounts_page.PAGE_PATH)
+            self.assertEqual(reply.status, 200)
+            page = html.unescape(reply.body.decode())
+            self.assertIn(f"Test pin cleanup pending: {failure}.", page)
+            self.assertIn(f"expire-test-group-pins units {operation} --stale", page)
+            notes = cast(list[str], self.accounts_move_data(self.port)["notes"])
+            self.assertTrue(any(failure in note and operation in note for note in notes), notes)
+
+            def has_controls(content: bytes) -> bool:
+                markup = re.sub(rb"<script\b[^>]*>.*?</script>", b"", content, flags=re.S)
+                return b"data-move-fields" in markup
+
+            self.assertFalse(has_controls(reply.body))
+            controls = self.request(f"{accounts_page.PAGE_PATH}?view=move-form")
+            self.assertEqual(controls.status, 200)
+            self.assertTrue(has_controls(controls.body))
+            self.assertIn(b"data-accounts-move-endpoint", controls.body)
+
+            with redirect_stdout(StringIO()) as output:
+                result = accounts.main(["expire-test-group-pins", "units", operation, "--stale"])
+            self.assertEqual(result, 0, output.getvalue())
+            self.assertNotIn(failure.encode(), self.request(accounts_page.PAGE_PATH).body)
+            self.assertFalse(any(operation in note for note in cast(list[str], self.accounts_move_data(self.port)["notes"])))
+
     def test_accounts_post_launches_the_standard_hand_move_for_a_failed_member(self) -> None:
         from scripts.agents import member_account, pane_record, stop_resume
         from scripts.agents.stop_results import ClaudeStartState
@@ -21378,7 +22159,7 @@ class ServerStartupTests(unittest.TestCase):
         staff_file = store / "staff.json"
         _ = staff_file.write_text(json.dumps({"schema": 2, "rows": [producer.to_json()]}))
         configuration = temporary / "config"
-        copy_console_config_fixture(checkout / "config", configuration)
+        _ = copy_console_config_fixture(checkout / "config", configuration)
         _ = shutil.copyfile(checkout / "config" / "console.conf", configuration / "console.conf")
         _ = write_config_fixture(configuration / "console.conf", f"page.list.owner={keeper}\n")
         _ = write_config_fixture(configuration / "review_links.conf", "undo_seconds=60\n")
