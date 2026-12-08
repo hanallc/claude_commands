@@ -272,7 +272,8 @@ def counted_gate_running_interval(reservation: ledger.GateReservation) -> tuple[
         start = reservation.guest_boot_at
     if start is None:
         return None
-    if end - start < 3600 and reservation.termination_reason_code in ledger.SPOT_INTERRUPTION_CODES:
+    interrupted = reservation.spot_interruption_observed_at
+    if interrupted is not None and start <= interrupted < start + 3600:
         return None
     return start, end
 

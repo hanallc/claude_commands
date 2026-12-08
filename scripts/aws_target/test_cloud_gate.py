@@ -3535,6 +3535,49 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                                 'not-found': last_seen_at}[attempt]
                 self.assertEqual(run_cost.counted_gate_running_interval(booking), (started_at, expected_end))
 
+    def test_restart_keeps_the_first_spot_stop_observation(self) -> None:
+        override_fixture_settings(self.root / 'cloud_gate.conf', 'termination_timeout_s=10\nresult_poll_s=2')
+        attempt, instance, region = 'spot-stop', 'i-spot-stop', 'fixture-region'
+        self.record_running_gate(attempt, 'm7a.8xlarge', region)
+        owner = ledger.GateWorkerOwner(os.getpid(), 'fixture-start', str(self.folder))
+        self.book.gate_owner(attempt, owner)
+        started_at = int(self.now)
+        self.book.record_gate_runtime(attempt, instance, ledger.GateRuntimeObservation(started_at, 'running'))
+        self.advance(3599)
+        interrupted_at = int(self.now)
+        confirmed_at = started_at + 3660
+        code = 'Server.SpotInstanceTermination'
+
+        def transport(arguments: Sequence[str], **_options: object) -> subprocess.CompletedProcess[str]:
+            if 'describe-instances' in arguments:
+                state = 'shutting-down' if self.now < confirmed_at else 'terminated'
+                reply = {'Reservations': [{'Instances': [
+                    {'InstanceId': instance, 'State': {'Name': state}, 'StateReason': {'Code': code}}]}]}
+                return subprocess.CompletedProcess(arguments, 0, json.dumps(reply), '')
+            self.assertIn('terminate-instances', arguments)
+            return subprocess.CompletedProcess(arguments, 0, '{}', '')
+
+        api = AwsCli('fixture', region, 1, execute=transport)
+        worker = cloud_gate.GateWorker(api, self.book, self.settings, self.folder / 'sidecar',
+                                       clock=lambda: self.now, pause=self.advance)
+        with redirect_stderr(StringIO()), self.assertRaises(cloud_gate.GateTerminationUnconfirmed):
+            worker.terminate(attempt, instance, owner)
+
+        self.advance(confirmed_at - self.now)
+        book = ledger.CostLedger(self.state)
+        pending, = book.gate_claim_reservations(attempt)
+        self.assertIsInstance(pending.cleanup, ledger.GateCleanupPending)
+        self.assertEqual(pending.spot_interruption_observed_at, interrupted_at)
+        self.assertIsNone(pending.termination_observed_at)
+        recovered = cloud_gate.GateWorker(api, book, self.settings, self.folder / 'sidecar',
+                                          clock=lambda: self.now, pause=self.advance)
+        recovered.reconcile()
+        booking, = ledger.CostLedger(self.state).gate_claim_reservations(attempt)
+        self.assertEqual(booking.state, ledger.GateTerminated(confirmed_at, instance))
+        self.assertEqual(booking.termination_observed_at, confirmed_at)
+        self.assertEqual(booking.spot_interruption_observed_at, interrupted_at)
+        self.assertIsNone(run_cost.counted_gate_running_interval(booking))
+
     def test_reconcile_resolves_a_lost_termination_reply(self) -> None:
         received_at = int(self.now)
         # Let the reconciler prove the end after the worker uses its cleanup deadline.

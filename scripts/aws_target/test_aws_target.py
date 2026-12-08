@@ -265,8 +265,8 @@ class HoursGapPolicyTests(CostFixture):
                     evidence.gate_reservations.append(ledger.GateReservation(
                         'fixture', stopped - elapsed, stopped, Decimal(1), Decimal(0),
                         ledger.GateTerminated(stopped, 'i-fixture'), instance_type=size, region=region,
-                        running_started_at=stopped - running, termination_observed_at=stopped,
-                        termination_reason_code=reason))
+                        running_started_at=stopped - running).with_runtime_observation(
+                            ledger.GateRuntimeObservation(stopped, 'terminated', reason)))
                 start = instant(day + 'T00:00:00Z')
                 end = start + 86400
                 code = ledger.REGION_USAGE_PREFIXES[region][-1]

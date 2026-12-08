@@ -108,7 +108,8 @@ class SettledSpotHoursTests(ledger_test_support.CostFixture):
                 end = start + seconds
                 reservation = ledger.GateReservation(
                     'gate', start - 60, end, Decimal(1), Decimal(0), ledger.GateTerminated(end, 'i-fixture'),
-                    running_started_at=start, termination_observed_at=end, termination_reason_code=reason)
+                    running_started_at=start).with_runtime_observation(
+                        ledger.GateRuntimeObservation(end, 'terminated', reason))
                 self.assertEqual(run_cost.counted_gate_running_interval(reservation), (start, end) if billable else None)
 
 
