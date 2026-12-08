@@ -2,13 +2,16 @@
 from __future__ import annotations
 
 import os
+from datetime import datetime
 from pathlib import Path
+from typing import Literal
 
 from scripts.accounts import accounts
 from scripts.agents import member_account, pane_record, remote, restart, shutdown_record, stop_resume
 from scripts.herdr import herdr, pane_launch
 from scripts.lib import models_registry
 from scripts.production import staff
+from scripts.production.development_roles import is_test_role
 
 
 def _producer(record: staff.StaffSnapshot, name: str) -> staff.StaffRow:
@@ -46,6 +49,11 @@ def _take(name: str, caller: str, client: herdr.Herdr, expected: staff.StaffRow,
     settings = models_registry.producer_launch_settings()
     if settings.kind != kind:
         raise ValueError(f"producers use {settings.kind}; this conversation uses {kind}")
+    expected_owner = None
+    producer_start: staff.NativeOwnerStart | Literal["probe"] = "probe"
+    if is_test_role(row.name) and isinstance(row.ownership, staff.RecordedOwnership):
+        expected_owner = row
+        producer_start = staff.NativeOwnerStart(kind, folder.machine, datetime.fromisoformat(entry["written_at"]))
     if row.current_session != caller:
         old_panes = [old for _row, old in restart.row_panes([row], client)]
         if not restart.stop_row(row, client):
@@ -55,7 +63,8 @@ def _take(name: str, caller: str, client: herdr.Herdr, expected: staff.StaffRow,
         for old in old_panes:
             if not client.close_retained_pane(old):
                 raise ValueError(f"{name}: the old pane {old} did not close")
-    row = staff.transfer_producer(row.id, native, home, folder)
+    row = staff.transfer_producer(row.id, native, home, folder,
+                                  producer_start=producer_start, expected_owner=expected_owner)
     entry["name"] = name
     # The pane record is a producer publication after the staff write: the row names this conversation.
     with pane_launch.producer_launch_request(pane_launch.ProducerLaunchRequest(row.id, native, kind, folder.path, home.path)):

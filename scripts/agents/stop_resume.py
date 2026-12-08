@@ -124,6 +124,14 @@ def _director_opening_path(row: StaffRow) -> Path:
     return shutdown_state_root() / "code-mode-openings" / f"{row.id}.json"
 
 
+@dataclass(frozen=True)
+class RecordedDirectorOpening(code_mode.PendingDirectorOpening):
+    """A takeover that retains its source owner and destination host."""
+
+    source_owner: StaffRow = field(kw_only=True)
+    destination_host: str = field(kw_only=True)
+
+
 def pending_director_opening(row: StaffRow) -> code_mode.PendingDirectorOpening | code_mode.DirectorOpeningDelivery:
     if not isinstance(row.code_mode, staff.CodeMode):
         return code_mode.DirectorOpeningDelivery.COMPLETE
@@ -142,9 +150,14 @@ def pending_director_opening(row: StaffRow) -> code_mode.PendingDirectorOpening 
         source_pane = code_mode.TakeoverSourcePane(
             herdr.json_text(pane.get("server"), str(path)), herdr.json_text(pane.get("pane"), str(path)),
             herdr.json_text(pane.get("terminal"), str(path)), herdr.json_text(pane.get("written_at"), str(path)))
-    return code_mode.PendingDirectorOpening(
-        path, session, Path(herdr.json_text(fields.get("home"), str(path))), herdr.json_text(fields.get("text"), str(path)),
-        datetime.fromisoformat(herdr.json_text(fields.get("since"), str(path))), source, source_pane)
+    home = Path(herdr.json_text(fields.get("home"), str(path)))
+    text = herdr.json_text(fields.get("text"), str(path))
+    since = datetime.fromisoformat(herdr.json_text(fields.get("since"), str(path)))
+    if "source_owner" in fields:
+        return RecordedDirectorOpening(path, session, home, text, since, source, source_pane,
+            source_owner=staff.StaffRow.from_json(fields["source_owner"]),
+            destination_host=herdr.json_text(fields.get("destination_host"), str(path)))
+    return code_mode.PendingDirectorOpening(path, session, home, text, since, source, source_pane)
 
 
 def takeover_source_pane(publication: pane_launch.LaunchPublication | None
@@ -193,17 +206,29 @@ def code_mode_opening(row: StaffRow, record: StaffSnapshot, folder: Path, home: 
     path = _director_opening_path(row)
 
     def publish(transcript: herdr.SessionTranscript) -> None:
+        from scripts.production.development_roles import is_test_role
+
         identity = staff.native_id(transcript.session_id)
         if identity == row.current_session:
             raise ValueError("Claude returned the old conversation ID")
         fields: dict[str, object] = {"session": identity, "source": row.current_session,
                                      "home": str(transcript.config_dir), "text": text, "since": since.isoformat()}
+        destination = (staff.NativeOwnerStart("claude", remote.local_machine(), since)
+                       if isinstance(row.ownership, staff.RecordedOwnership) and is_test_role(row.name)
+                       else staff.UNPROVED_NATIVE_START)
+        if isinstance(destination, staff.NativeOwnerStart):
+            fields["source_owner"] = row.to_json()
+            fields["destination_host"] = destination.host
         if isinstance(source_pane, code_mode.TakeoverSourcePane):
             fields["source_pane"] = asdict(source_pane)
         path.parent.mkdir(parents=True, exist_ok=True)
         write_text_atomic(path, json.dumps(fields) + "\n", new_file_mode=0o600)
-        admitted = staff.update_current_session(row.current_session, identity,
-                                                home=staff.SessionHome(transcript.config_dir.absolute()))
+        destination_home = staff.SessionHome(transcript.config_dir.absolute())
+        if isinstance(destination, staff.NativeOwnerStart):
+            admitted = staff.update_current_session(row.current_session, identity, home=destination_home,
+                expected_owner=row, owner_start=destination)
+        else:
+            admitted = staff.update_current_session(row.current_session, identity, home=destination_home)
         _ = pane_launch.staff_admitted(admitted)
 
     return herdr.OpeningPrompt(text, herdr.SessionTranscript(home, ""), publish)
@@ -218,14 +243,30 @@ class DirectorTakeoverCursor(herdr.TranscriptCursor):
 def confirm_director_opening(row: StaffRow, pending: code_mode.PendingDirectorOpening, live: herdr.LiveConversation,
                              client: herdr.Herdr) -> str:
     """Prove takeover delivery in the new session's pane."""
+    from scripts.production.development_roles import is_test_role
+
     for pid in live.pids:
         place = herdr.herdr_place_of(pid)
         if not isinstance(place, herdr.HerdrPlace) or place.session != client.session:
             continue
-        if row.current_session != pending.session:
-            admitted = staff.update_current_session(row.current_session, pending.session,
-                                                    home=staff.SessionHome(pending.home.absolute()))
-            _ = pane_launch.staff_admitted(admitted)
+        test_role = is_test_role(row.name)
+        if test_role and isinstance(pending, RecordedDirectorOpening):
+            if (pending.source_owner.id != row.id
+                    or staff.worktree_host(pending.destination_host) != staff.worktree_host(remote.local_machine())):
+                raise staff.StaffRefused(f"{row.id}: owner changed")
+            admitted = staff.update_current_session(pending.source, pending.session,
+                home=staff.SessionHome(pending.home.absolute()), expected_owner=pending.source_owner,
+                owner_start=staff.NativeOwnerStart("claude", pending.destination_host, pending.since),
+                recover_committed=True)
+            if row.current_session != pending.session:
+                _ = pane_launch.staff_admitted(admitted)
+        else:
+            if test_role and not isinstance(staff.resolve_owner(staff.StaffSnapshot((row,)), row.id), staff.LegacyOwner):
+                raise staff.StaffRefused(f"{row.id}: owner observation was not supplied")
+            if row.current_session != pending.session:
+                admitted = staff.update_current_session(row.current_session, pending.session,
+                    home=staff.SessionHome(pending.home.absolute()))
+                _ = pane_launch.staff_admitted(admitted)
         transcript = herdr.SessionTranscript(pending.home, pending.session)
         cursor = DirectorTakeoverCursor(transcript, pending.since)
         text = script_prompt(pending.text)
@@ -275,17 +316,22 @@ class PendingProducerAdmission:
     kind: Literal["claude", "codex"]
     home: Path
     opening: ConfirmedProducerOpening | ProducerOpeningUnconfirmed = field(default_factory=ProducerOpeningUnconfirmed)
+    source_owner: StaffRow | None = field(default=None, kw_only=True)
 
 
 @dataclass(frozen=True)
 class ProducerFamilyChange(ProducerFirstStart):
     """The old conversation and its pane before a fresh producer start."""
 
-    session: StaffId
+    source_owner: StaffRow
     kind: Literal["claude", "codex"]
     client: herdr.Herdr
     pane: herdr.PaneIdentity | herdr.NoPane
     configuration: models_registry.LaunchModelConfiguration
+
+    @property
+    def session(self) -> StaffId:
+        return self.source_owner.current_session
 
 
 def _producer_admission_path(name: str) -> Path:
@@ -341,6 +387,7 @@ def _write_producer_reservation(request: ProducerFirstStart, pending: PendingPro
     write_text_atomic(_producer_admission_path(request.name), json.dumps({
         "pane": pending.pane, "terminal": pending.terminal, "kind": pending.kind,
         "home": str(pending.home), "folder": str(request.folder),
+        **({"source_owner": pending.source_owner.to_json()} if pending.source_owner is not None else {}),
         **({"opening_confirmed": pending.opening.identity} if isinstance(pending.opening, ConfirmedProducerOpening) else {})}))
 
 
@@ -480,7 +527,8 @@ def producer_adoption_launch(identity: str, pane: str, client: herdr.Herdr) -> p
     raise ValueError("producer has no proved live native conversation")
 
 
-def adopt_named_producer(request: ProducerFirstStart, identity: str, pane: str, client: herdr.Herdr) -> ClaudeUp:
+def adopt_named_producer(request: ProducerFirstStart, identity: str, pane: str, client: herdr.Herdr, *,
+                         source_owner: StaffRow | None = None, recover_committed: bool = False) -> ClaudeUp:
     """Admit one proved live conversation without a launch."""
     try:
         entry = producer_adoption_launch(identity, pane, client)
@@ -496,7 +544,8 @@ def adopt_named_producer(request: ProducerFirstStart, identity: str, pane: str, 
                 pane_record.write(client.session, entry)
             row = staff.ensure("producer", name=request.name, runtime_id=native,
                 worktree=staff.PresentWorktree(remote.local_machine(), folder),
-                doc=staff.LiveDoc(remote.local_machine(), request.folder))
+                doc=staff.LiveDoc(remote.local_machine(), request.folder),
+                expected_owner=source_owner, recover_committed=recover_committed)
             if entry["pane_id"]:
                 expectation = pane_launch.ProducerLaunchRequest(row.id, native, kind, folder, home.path)
                 with pane_launch.producer_launch_request(expectation):
@@ -661,6 +710,8 @@ def _first_producer_resume(request: ProducerFirstStart, *, opening: PendingProdu
                            client: herdr.Herdr | herdr.LaunchClientSource = herdr.LaunchClientSource.NEW,
                            member: StaffRow | SessionWithoutStaffRow = SESSION_WITHOUT_STAFF_ROW) -> ResumeResult:
     """Retain the pane before launch and admit only its proved native identity."""
+    from scripts.production.development_roles import is_test_role
+
     began = monotonic()
     admission = ExitStack()
     try:
@@ -683,6 +734,9 @@ def _first_producer_resume(request: ProducerFirstStart, *, opening: PendingProdu
         path = _producer_admission_path(request.name)
         recovering_admission = path.exists()
         changing_family = isinstance(request, ProducerFamilyChange)
+        observed_owner = request.source_owner if changing_family else member
+        source_owner = observed_owner if (is_test_role(request.name) and isinstance(observed_owner, staff.StaffRow)
+                                          and isinstance(observed_owner.ownership, staff.RecordedOwnership)) else None
         conflicts = [] if changing_family else producer_conflicts(request.name, client)
         checkouts = [request.folder]
         if isinstance(member, staff.StaffRow) and isinstance(member.worktree, staff.PresentWorktree):
@@ -698,7 +752,7 @@ def _first_producer_resume(request: ProducerFirstStart, *, opening: PendingProdu
             if (current is None or current.kind != member.kind or current.name != member.name
                     or current.worktree != member.worktree or current.current_session != member.current_session):
                 raise ValueError("the producer changed before admission")
-        if isinstance(request, ProducerFamilyChange) and not recovering_admission:
+        if changing_family and not recovering_admission:
             _stop_producer_for_family_change(request)
         if changing_family:
             conflicts = producer_conflicts(request.name, client)
@@ -713,7 +767,8 @@ def _first_producer_resume(request: ProducerFirstStart, *, opening: PendingProdu
             pending = PendingProducerAdmission(herdr.json_text(saved.get("pane"), "producer pane"),
                 herdr.json_text(saved.get("terminal"), "producer terminal"), kind,
                 Path(herdr.json_text(saved.get("home"), "producer account")),
-                ConfirmedProducerOpening(confirmed) if isinstance(confirmed, str) else ProducerOpeningUnconfirmed())
+                ConfirmedProducerOpening(confirmed) if isinstance(confirmed, str) else ProducerOpeningUnconfirmed(),
+                source_owner=staff.StaffRow.from_json(saved["source_owner"]) if "source_owner" in saved else None)
             _check_producer_admission_account(pending, to)
             if conflicts:
                 retained = pane_record.read_strict(client.session).get(pending.pane)
@@ -721,13 +776,14 @@ def _first_producer_resume(request: ProducerFirstStart, *, opening: PendingProdu
                     if conflicts[0][1] != pending.pane:
                         raise ValueError("the live producer is outside its reserved pane")
                 elif retained is None or pane_record.resume_launch(retained)["session_id"] != conflicts[0][0]:
-                    return adopt_named_producer(request, *conflicts[0], client)
+                    return adopt_named_producer(request, *conflicts[0], client, source_owner=pending.source_owner,
+                                                recover_committed=True)
         elif conflicts:
             identity, pane = conflicts[0]
             if isinstance(request, ProducerFamilyChange):
                 raise ValueError(f"another live producer session remains: {identity}, pane {pane}")
             if isinstance(opening, herdr.NoOpeningPrompt):
-                return adopt_named_producer(request, identity, pane, client)
+                return adopt_named_producer(request, identity, pane, client, source_owner=source_owner)
             if not isinstance(member, staff.StaffRow) or identity != member.current_session:
                 raise ValueError(f"another live producer session remains: {identity}, pane {pane}")
             entry = producer_adoption_launch(identity, pane, client)
@@ -736,11 +792,11 @@ def _first_producer_resume(request: ProducerFirstStart, *, opening: PendingProdu
             if not isinstance(home, staff.SessionHome) or isinstance(pane_row, herdr.NoPane):
                 raise ValueError("cannot find the admitted producer's pane and account")
             pending = PendingProducerAdmission(pane, herdr.json_text(pane_row.get("terminal_id"), "producer terminal"),
-                                              kind, home.path)
+                                              kind, home.path, source_owner=source_owner)
             _check_producer_admission_account(pending, to)
             _write_producer_reservation(request, pending)
         else:
-            pending = _reserve_producer_pane(request, kind, configured_home, client)
+            pending = replace(_reserve_producer_pane(request, kind, configured_home, client), source_owner=source_owner)
             _save_producer_reservation(request, pending, client)
         pane_row = client.pane_row(pending.pane)
         if isinstance(pane_row, herdr.NoPane) or pane_row.get("terminal_id") != pending.terminal:
@@ -751,7 +807,7 @@ def _first_producer_resume(request: ProducerFirstStart, *, opening: PendingProdu
             if retained is not None and not isinstance(herdr.read_conversation(pane_record.resume_launch(retained)["session_id"], kind), herdr.StoppedConversation):
                 raise ValueError("retained producer conversation is not proved stopped; retain its admission record")
             pending = _reserve_producer_pane(request, kind, lost.home, client)
-            pending = replace(pending, opening=lost.opening)
+            pending = replace(pending, opening=lost.opening, source_owner=lost.source_owner)
             if retained is not None:
                 replacement = retained.copy()
                 replacement["pane_id"] = pending.pane
@@ -844,7 +900,8 @@ def _first_producer_resume(request: ProducerFirstStart, *, opening: PendingProdu
                 folder = member.worktree
             if not isinstance(member.doc, staff.DocUnfilled):
                 document = member.doc
-        row = staff.ensure("producer", name=request.name, runtime_id=identity, worktree=folder, doc=document)
+        row = staff.ensure("producer", name=request.name, runtime_id=identity, worktree=folder, doc=document,
+                           expected_owner=pending.source_owner, recover_committed=recovering_admission)
         expectation = pane_launch.ProducerLaunchRequest(row.id, identity, kind, request.folder, pending.home)
         with (pane_launch.producer_launch_request(expectation),
               pane_launch.producer_publication_configuration(configuration)):
@@ -2534,7 +2591,7 @@ def _resume_once(session: str, *, why: str, to: str | None = None, requester: st
                     old_pane = client.pane_row(tab.pane_id)
                 elif isinstance(source_pane, pane_launch.ResumeSourcePane):
                     old_pane = source_client.pane_row(source_pane.pane)
-                change = ProducerFamilyChange(request.name, request.folder, row.current_session, current_kind,
+                change = ProducerFamilyChange(request.name, request.folder, row, current_kind,
                                               source_client, old_pane, configuration)
                 return _locked_first_producer_resume(change, to=to or "", why=why, requester=requester, client=client)
             if entry is not None:

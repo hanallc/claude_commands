@@ -20,7 +20,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import cast, override
 from unittest.mock import call, patch
-from uuid import UUID
+from uuid import UUID, uuid4
 
 
 from scripts.accounts import accounts
@@ -211,8 +211,13 @@ class AddShowrunnerTests(AddShowrunnerFixture):
         self.assertEqual(ensured, child)
         self.assertEqual((self.staff.staff_file.read_bytes(), path.read_bytes()), before)
 
-    def assert_dead_launch_recovers(self, *, transcript_exists: bool, home_write_fails: bool = False) -> None:
-        self.starts("cfc4564d-fed3-5803-9a4c-e3119733bb53", registers="kid")
+    def assert_dead_launch_recovers(self, *, transcript_exists: bool, home_write_fails: bool = False,
+                                    recorded_owner: bool = False) -> None:
+        name = f"i1716-{uuid4().hex[:8]}-1-showrunner" if recorded_owner else "kid"
+        native = fixture_runtime_id(f"{name}-starting") if recorded_owner else "cfc4564d-fed3-5803-9a4c-e3119733bb53"
+        document = self.doc(name)
+        host = "natedev"
+        self.starts(native, registers=name)
         class NativeCallbackInterrupted(BaseException):
             """The backend was observed before this launcher process ended."""
 
@@ -226,8 +231,10 @@ class AddShowrunnerTests(AddShowrunnerFixture):
                         if home_write_fails else patch.object(add_showrunner, "ensure_staff_showrunner", side_effect=interrupted))
         with interruption:
             with self.assertRaisesRegex(NativeCallbackInterrupted, "stopped after saving launch"):
-                _ = self.run_command("kid")
-        receipt = completion_receipt.read_launch_receipt(self.root / "showrunner/cfc4564d-fed3-5803-9a4c-e3119733bb53/add_showrunner.json", staff.initial_snapshot())
+                first = self.run_command(name)
+                self.fail(first.stdout + first.stderr)
+        receipt = completion_receipt.read_launch_receipt(
+            self.root / "showrunner" / native / "add_showrunner.json", staff.initial_snapshot())
         identity: add_showrunner.ShowrunnerLaunch | herdr.SessionTranscript
         if home_write_fails:
             assert isinstance(receipt, completion_receipt.OwnedReceipt)
@@ -239,7 +246,7 @@ class AddShowrunnerTests(AddShowrunnerFixture):
             self.assertEqual(receipt.identity, identity.session_id)
             self.assertEqual(self.staff.staff_file.read_bytes(), before)
         self.assertNotIn("session_id", receipt.fields)
-        self.assertEqual(receipt.fields["doc"], str(self.doc("kid")))
+        self.assertEqual(receipt.fields["doc"], str(document))
         self.assertEqual(receipt.fields["config_dir"], str(identity.config_dir))
         self.assertEqual(sum(fixture_claude_pane_launch(row) for row in self.herdr_calls()), 1)
         self.assertFalse(any(row[2:4] == ["agent", "prompt"] for row in self.herdr_calls()))
@@ -247,16 +254,22 @@ class AddShowrunnerTests(AddShowrunnerFixture):
         old_process = next(process for process in self.processes if process.pid == old_pid)
         old_process.terminate()
         _ = old_process.wait(timeout=TEST_HANG_GUARD_SECS)
-        returned_native = identity.session_id if transcript_exists else fixture_runtime_id("fresh-after-dead-showrunner")
-        self.starts(returned_native, registers="kid")
+        returned_native = identity.session_id if transcript_exists else fixture_runtime_id(f"{name}-after-dead-launch")
+        if recorded_owner:
+            assert isinstance(receipt, completion_receipt.OwnedReceipt)
+            _ = staff.publish_owner(receipt.owner, receipt.owner.current_session, "codex", host,
+                                    started_at=datetime.now(timezone.utc))
+        self.starts(returned_native, registers=name)
+        if recorded_owner:
+            write_text_atomic(self.timer_conf(name), "")
         if transcript_exists:
             transcript = identity.config_dir / "projects/fixture" / f"{identity.session_id}.jsonl"
             transcript.parent.mkdir(parents=True, exist_ok=True)
             write_text_atomic(transcript, '{}\n')
-        recovered = self.run_command("kid")
+        recovered = self.run_command(name)
         self.assertEqual(recovered.returncode, 0, recovered.stdout + recovered.stderr)
         starts = self.claude_arguments()
-        self.assertEqual(len(starts), 2)
+        self.assertEqual(len(starts), 2, recovered.stdout + recovered.stderr)
         if transcript_exists:
             self.assertEqual(starts[-1][starts[-1].index("--resume") + 1], identity.session_id)
         else:
@@ -270,12 +283,14 @@ class AddShowrunnerTests(AddShowrunnerFixture):
             self.assertEqual(starts[-1][0], "--session-id")
             self.assertEqual(UUID(starts[-1][1]).version, 4)
             self.assertEqual(starts[-1].count("--session-id"), 1)
-        prompt = f"/showrunner:produce {self.doc('kid')}" + (" resume" if transcript_exists else "")
+        prompt = f"/showrunner:produce {document}" + (" resume" if transcript_exists else "")
         self.assertEqual([row[-1] for row in self.herdr_calls() if row[2:4] == ["agent", "prompt"]], [prompt])
-        self.assertEqual(self.parent_of("kid"), "top")
-        child = staff.by_path("kid")
+        self.assertEqual(self.parent_of(name), "top")
+        child = staff.by_path(name)
         assert child is not None
-        self.assertEqual((child.id, child.current_session), (returned_native, returned_native))
+        self.assertEqual((child.id, child.current_session), (native if recorded_owner else returned_native, returned_native))
+        if recorded_owner:
+            self.assertEqual(child.ownership, staff.RecordedOwnership(2, "claude", host))
         recovered_receipt = completion_receipt.read_launch_receipt(
             self.root / "showrunner" / child.id / "add_showrunner.json", staff.snapshot())
         assert isinstance(recovered_receipt, completion_receipt.OwnedReceipt)
@@ -292,6 +307,10 @@ class AddShowrunnerTests(AddShowrunnerFixture):
 
     def test_dead_admitted_launch_recovers_after_the_home_write_stops(self) -> None:
         self.assert_dead_launch_recovers(transcript_exists=True, home_write_fails=True)
+        with self.subTest(owner="recorded launch with a new native ID"):
+            self.doCleanups()
+            self.setUp()
+            self.assert_dead_launch_recovers(transcript_exists=False, home_write_fails=True, recorded_owner=True)
 
     def test_dead_owned_launch_recovers_staff_session_home_and_document_after_rename(self) -> None:
         native = fixture_runtime_id("owned-launch-before-rename")

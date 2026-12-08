@@ -9,10 +9,12 @@ from collections.abc import Callable, Generator
 from contextlib import ExitStack, contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from contextvars import Context
 from dataclasses import replace
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Literal, cast
 from unittest.mock import Mock, patch
+from uuid import uuid4
 
 from scripts.accounts import accounts
 from scripts.agents import pane_record, producer_transfer, remote, restart, shutdown
@@ -281,6 +283,35 @@ class ProducerTransferTests(unittest.TestCase):
                 self.assertEqual(fixture.steps, steps)
                 self.assertEqual(fixture.state(), before)
                 self.assertNotIn(world.pane, pane_record.read("agents"))
+
+        with self.subTest(case="owner moved"), transfer_fixture("claude", "claude:opus:high") as fixture:
+            prefix = f"i1716-{uuid4().hex[:8]}-1"
+            name = f"{prefix}-producer"
+            world = fixture.world
+            machine = remote.local_machine()
+            row = fixture_member("producer", name=name, runtime_id=fixture_runtime_id(f"{prefix}-original"),
+                                 doc=staff.LiveDoc(machine, world.folder / "current.md"))
+            started = datetime(2026, 12, 6, tzinfo=timezone.utc)
+            original = staff.publish_owner(row, row.current_session, "claude", machine, started_at=started)
+            successor = staff.native_id(fixture_runtime_id(f"{prefix}-successor"))
+            published: list[staff.StaffRow] = []
+
+            def stop_during_owner_change(stopping: staff.StaffRow, client: herdr.Herdr) -> bool:
+                published.append(staff.publish_owner(original, successor, "claude", machine,
+                                                     started_at=started + timedelta(minutes=1)))
+                return fixture.stop_row(stopping, client)
+
+            with (patch.object(restart, "stop_row", side_effect=stop_during_owner_change),
+                  patch.object(restart, "restart", return_value=0) as restart_call,
+                  patch.object(staff, "caller_identity", return_value=world.identity),
+                  redirect_stdout(io.StringIO()),
+                  self.assertRaisesRegex(staff.StaffRefused, "owner changed")):
+                _ = producer_transfer.transfer(name)
+            restart_call.assert_not_called()
+            (competing_owner,) = published
+            self.assertEqual(staff.by_id(row.id), competing_owner)
+            self.assertEqual(fixture.steps, ["panes", f"stop {original.current_session}", f"close {OLD_PANE}"])
+            self.assertNotIn(world.pane, pane_record.read("agents"))
 
     def test_transfer_refuses_the_reserved_suffix_before_stopping_the_producer(self) -> None:
         with transfer_fixture("claude", "claude:opus:high") as fixture:

@@ -256,7 +256,12 @@ def _latest_turn_notice(run: Path, parent: staff.StaffRow, identity: staff.Staff
 
 
 def _native_sender(row: staff.StaffRow) -> str:
-    prefix = "session:" if isinstance(staff.backend(row), staff.ClaudeBackend) else "codex:"
+    from scripts.production.development_roles import is_test_role
+
+    family = row.ownership
+    claude = (family.family == "claude" if isinstance(family, staff.RecordedOwnership) and is_test_role(row.name)
+              else isinstance(staff.backend(row), staff.ClaudeBackend))
+    prefix = "session:" if claude else "codex:"
     return prefix + str(row.current_session)
 
 

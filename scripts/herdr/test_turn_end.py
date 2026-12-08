@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from scripts.direct import pass_record as pass_recorder
-from scripts.lint.memory_test_support import copy_config_file_fixture
+from scripts.lint.memory_test_support import copy_config_file_fixture, write_config_fixture
 from scripts.lib.process_supervisor import ManagedProcess, launch
 from scripts.lib.checkout_test_support import python_tool_source
 
@@ -15,6 +15,7 @@ import shutil
 import subprocess
 import sys
 import unittest
+from uuid import uuid4
 from concurrent.futures import Future, ThreadPoolExecutor
 from collections.abc import Callable, Generator
 from contextlib import ExitStack, contextmanager, nullcontext, redirect_stderr, redirect_stdout
@@ -36,12 +37,15 @@ from scripts.direct import assign, progress_history
 from scripts.herdr import herdr, pass_notices, side_pane, turn_end, worker_panes
 from scripts.herdr.test_worker_panes import live_detached_run, prepare_recorder_history
 from scripts.lib import atomic_file, copy_record, process_start, scratch, unit_runs
-from scripts.message import send
+from scripts.message import codex_daemon, roster, send
 from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
 from scripts.lib.test_models_registry import write_registry
 from scripts.production import staff, test_worker, worker, worker_admission
 from scripts.production.staff_test_support import fixture_runtime_id, fixture_session, fixture_worker
 from scripts.whoami import agent_accounts, note_file, quota_alert
+
+
+REAL_SEND_ROUTE = send._send  # pyright: ignore[reportPrivateUsage]
 
 
 class NativeHookEntryTests(unittest.TestCase):
@@ -195,6 +199,70 @@ class TurnEndTests(unittest.TestCase):
         self.case = test_worker.WorkerCommandTests("runTest")
         self.case.setUp()
         self.addCleanup(self.case.doCleanups)
+
+    def codex_caller(self, row: staff.StaffRow, host: str) -> roster.Roster:
+        entry = roster.RosterEntry(
+            machine=host, kind="codex", role="unit director", name=row.name, status="idle",
+            reach=roster.Messageable(f"codex:{row.current_session}"), cwd=str(self.case.fixture.root),
+            showrunner=roster.NoShowrunner(), director=roster.DirectsUnit(row.name), assignment=roster.NotAWorker(),
+            thread=roster.CodexThread(row.current_session),
+            daemon=codex_daemon.CodexDaemon(self.case.fixture.root, self.case.fixture.root / "codex.sock"),
+        )
+        return roster.Roster([entry], [])
+
+    def test_a_late_worker_result_follows_its_director_once_after_a_move(self) -> None:
+        _ = copy_config_file_fixture(Path(__file__).resolve().parents[2] / "config/machines.conf",
+                                     Path(os.environ["CONF_DIR"]) / "machines.conf")
+        _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "staff.conf",
+                                 "# range: 1..\ndelivery_receipt_days=7\n")
+        prefix = f"i1716-{uuid4().hex[:8]}-1"
+        name = f"{prefix}-worker"
+        run = self.case.run_dir
+        self.assertIs(self.case.dispatch(name), worker.DispatchSubmission.SUBMITTED)
+        pane = self.case.agent.submitted[-1][0]
+        row = self.case.agent.row(pane)
+        passed = worker_panes.worker_pass(row, run)
+        instance = str(passed["instance_id"])
+        self.case.agent.complete(pane)
+        parent = staff.rename(self.case.fixture.parent.id, f"{prefix}-director")
+        started = datetime.now(timezone.utc)
+        parent = staff.publish_owner(parent, parent.current_session, "codex", "natedev", started_at=started)
+        owner = staff.resolve_owner(staff.snapshot(), parent.id)
+        assert isinstance(owner, staff.StaffOwner)
+        successor = staff.native_id(fixture_runtime_id(f"{prefix}-successor"))
+        selected: list[str] = []
+        accepted: list[tuple[str, str]] = []
+
+        def queue(_daemon: codex_daemon.CodexDaemon, thread: str, text: str, *,
+                  before_request: Callable[[], None], **_options: object) -> codex_daemon.Queued:
+            before_request()
+            accepted.append((thread, text))
+            return codex_daemon.Queued()
+
+        def route_notice(options: send.Options, *, membership: staff.StaffSnapshot) -> send.Result:
+            if selected:
+                return REAL_SEND_ROUTE(options, membership=membership)
+            selected.append(options.to)
+            assert isinstance(parent.ownership, staff.RecordedOwnership)
+            fenced = replace(parent, ownership=replace(parent.ownership, fenced=True))
+            atomic_file.write_text_atomic(staff.record_path(), replace(
+                membership, rows=tuple(fenced if member.id == parent.id else member for member in membership.rows)).encode())
+            moved = staff.publish_owner(fenced, successor, "codex", "mac", started_at=started)
+            with patch.object(roster, "roster", return_value=self.codex_caller(moved, "mac")):
+                return REAL_SEND_ROUTE(options, membership=staff.snapshot())
+
+        with (patch.object(send, "_send", side_effect=route_notice),
+              patch.object(send, "machine", return_value="mac"),
+              patch.object(codex_daemon, "queue", side_effect=queue)):
+            self.assertIs(self.case.finish(name), turn_end.TurnOutcome.DONE)
+            _ = self.case.finish(name)
+        (thread, text), = accepted
+        (original_address,) = selected
+        self.assertEqual(original_address.partition(":")[2], owner.native_session)
+        self.assertEqual(thread, successor)
+        self.assertIn(f"pass {instance}", text)
+        self.assertTrue(pass_notices.is_settled(run, instance, "done"))
+        self.assertTrue(staff.delivery_recorded(owner.staff_id, f"worker-completion:{instance}:done"))
 
     def parked_worker_with_run(self) -> tuple[staff.StaffRow, Path, detached_runs.RunRecord]:
         self.case.agent.finish_after = 1
