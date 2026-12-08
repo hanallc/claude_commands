@@ -337,6 +337,8 @@ def diagnostics(lines: list[str]) -> tuple[int, int]:
     """Distinct warnings and errors: a diagnostic cargo repeats for each target counts once."""
     seen: set[tuple[str, str, str]] = set()
     for index, line in enumerate(lines):
+        # The gate adds two spaces to each line of module output.
+        line = line.removeprefix("  ")
         match = DIAGNOSTIC.match(line)
         if not match or NOT_DIAGNOSTIC.search(line):
             continue

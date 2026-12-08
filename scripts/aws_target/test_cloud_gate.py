@@ -3852,6 +3852,14 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                + 'fixture/test_has space.py exit=0 seconds=1.00\n')
         self.assertEqual(cloud_gate.log_progress(log), progress_profile.ProgressCounter('modules', 1, 1))
 
+    def test_module_progress_ignores_indented_results(self) -> None:
+        log = ('Runner: 2 modules, whole machine, 16 CPUs\n'
+               + '--- fixture/test_one.py exit=1 ---\n'
+               + '  nested/test_other.py exit=0 seconds=1.00\n'
+               + '--- end module failure ---\n'
+               + 'fixture/test_one.py exit=1 seconds=2.00\n')
+        self.assertEqual(cloud_gate.log_progress(log), progress_profile.ProgressCounter('modules', 1, 2))
+
     def test_module_progress_excludes_the_type_check(self) -> None:
         log = ('Runner: 2 modules, whole machine, 16 CPUs\n'
                + 'fixture/test_one.py exit=0 seconds=1.00\n'

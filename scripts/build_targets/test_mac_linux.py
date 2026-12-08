@@ -240,7 +240,7 @@ if report_fault:
     for line in guest.stdout:
         if drop_report:
             continue
-        if line.startswith(b'mac-linux report "fixture second failure'):
+        if line.startswith(b'mac-linux report "  fixture second failure'):
             if report_fault == 'missing-frame':
                 continue
             if report_fault == 'discarded-frame':
@@ -5367,7 +5367,7 @@ with (patch.object(conf, 'read', read_config),
         self.assertIn(result.time_limit_report, output.getvalue().splitlines())
         self.assertIn(result.time_limit_report, errors.getvalue().splitlines())
         for job in result.jobs:
-            self.assertIn(f'--- {job.suite}/{job.module} exit=124 ---\n{job.output}', errors.getvalue())
+            self.assertIn(f'--- {job.suite}/{job.module} exit=124 ---\n  {result.time_limit_report}', errors.getvalue())
         self.assert_guest_clean('probe', 'arm', 'run', 'cleanup')
 
     @contextmanager
@@ -6898,7 +6898,7 @@ with (patch.object(conf, 'read', read_config),
         self.assertEqual(attempts[0].output.strip(), 'fixture first failure')
         label = '--- fixture/test_first.py passed on rerun alone; first run exit=1 ---'
         self.assertEqual(output.getvalue().splitlines().count(label), 2)
-        self.assertIn('fixture first failure', output.getvalue())
+        self.assertEqual(output.getvalue().count(f'{label}\n  fixture first failure\n'), 2)
         self.assertIn('Mac Linux guest gate passed: 2 modules', output.getvalue())
         self.assert_guest_clean('probe', 'arm', 'run', 'cleanup')
 
@@ -6952,8 +6952,8 @@ with (patch.object(conf, 'read', read_config),
                     self.assertIn('Mac Linux guest gate passed: 2 modules', streamed)
                 else:
                     self.assertIn('Mac Linux guest gate failed', errors.getvalue())
-                    self.assertIn(f'{lines[0]}\nfixture first failure', errors.getvalue())
-                    self.assertIn('--- fixture/test_first.py exit=2 ---\nfixture second failure', errors.getvalue())
+                    self.assertIn(f'{lines[0]}\n  fixture first failure', errors.getvalue())
+                    self.assertIn('--- fixture/test_first.py exit=2 ---\n  fixture second failure', errors.getvalue())
 
     def use_real_gate_report(self) -> None:
         _ = write_config_fixture(self.repo / 'config/build_targets.conf')
@@ -6968,7 +6968,7 @@ with (patch.object(conf, 'read', read_config),
               redirect_stdout(io.StringIO()) as output,
               self.assertRaisesRegex(GateResultUnknown, 'fixture SSH dropped after the first failure')):
             _ = self.route('rerun-red')
-        self.assertIn('--- fixture/test_first.py exit=1 ---\nfixture first failure', output.getvalue())
+        self.assertIn('--- fixture/test_first.py exit=1 ---\n  fixture first failure', output.getvalue())
         self.assertNotIn('Gate tests:', output.getvalue())
         self.assert_guest_clean('probe', 'arm', 'run', 'cleanup')
 
@@ -6983,7 +6983,7 @@ with (patch.object(conf, 'read', read_config),
                                           target=gate.MacLinuxAssignment(self.placed))
                 self.assertFalse(run.passed)
                 self.assertIn('Runner: 2 modules', output.getvalue())
-                self.assertIn('--- fixture/test_first.py exit=2 ---\nfixture second failure', errors.getvalue())
+                self.assertIn('--- fixture/test_first.py exit=2 ---\n  fixture second failure', errors.getvalue())
                 self.assertNotIn('fixture second failure', output.getvalue())
 
     def test_guest_refuses_when_the_type_check_tool_is_missing(self) -> None:

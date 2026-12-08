@@ -180,6 +180,21 @@ class FixtureTests(unittest.TestCase):
         self.assertIsNone(result["finished_s"])
         self.assertIsNone(result["tests"])
         self.assertIsNone(result["mend_fixes"])
+
+    def test_gate_counts_indented_diagnostics(self) -> None:
+        text = (
+            "--- fixture/test_module.py exit=1 ---\n"
+            "  error[E0308]: mismatched types\n"
+            "    --> src/lib.rs:4:8\n"
+            "  warning: unused variable\n"
+            "    --> src/lib.rs:6:5\n"
+            "--- end module failure ---\n"
+            "warning: unused variable\n"
+            "  --> src/lib.rs:6:5\n"
+        )
+        result = parse.log_facts("gate.py", text)
+        self.assertEqual(result["errors"], 1)
+        self.assertEqual(result["warnings"], 1)
         self.assertIsNone(result["sweep_freed_bytes"])
 
     def test_doc(self) -> None:
