@@ -1929,19 +1929,19 @@ class OwnerTests(TmpSweepCase):
     def test_session_rows_name_tier_b_and_clone_only_after_7_days(self) -> None:
         live = self.project / LIVE_SESSION
         large = live / "scratchpad" / "merge"
+        _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "lint.conf", "tmp_sweep.session_entry_min_mib=1\n")
         for name in ("a", "b", "c"):
-            _ = write(large / name)
+            _ = write(large / name, "x" * (350 << 10))
         clone = live / "scratchpad" / "clone"
         for name in ("a", "b", "c"):
-            _ = write(clone / "data" / name)
+            _ = write(clone / "data" / name, "x" * (350 << 10))
         _ = subprocess.run(["git", "init", "-q", str(clone / "repo")], check=True, capture_output=True)
         for path in (clone, *clone.rglob("*")):
             os.utime(path, (time.time(), time.time()), follow_symlinks=False)
-        with mock.patch.object(tmp_sweep, "SESSION_ENTRY_MIN_BYTES", 3 * 4096):
-            reasons = {entry["path"]: entry["reason"] for entry in self.sweep().deleted}
-            self.assertEqual(reasons[str(large)], "idle and unused")
-            self.now = time.time() + 8 * DAY
-            reasons = {entry["path"]: entry["reason"] for entry in self.sweep().deleted}
+        reasons = {entry["path"]: entry["reason"] for entry in self.sweep().deleted}
+        self.assertEqual(reasons[str(large)], "idle and unused")
+        self.now = time.time() + 8 * DAY
+        reasons = {entry["path"]: entry["reason"] for entry in self.sweep().deleted}
         self.assertEqual(reasons[str(large)], f"idle and unused for 7 days; tier B; session {LIVE_SESSION}")
         self.assertEqual(reasons[str(clone)], f"idle and unused for 7 days; tier clone; session {LIVE_SESSION}")
         self.assert_reviewed(clone)
