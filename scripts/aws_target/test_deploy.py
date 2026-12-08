@@ -126,7 +126,7 @@ class LaunchStopLambdaTests(unittest.TestCase):
 
                 modules = {'boto3': SimpleNamespace(client=client,
                                session=SimpleNamespace(Session=lambda: SimpleNamespace(client=client))),
-                           'botocore.config': SimpleNamespace(Config=config)}
+                           'botocore.config': None if regional else SimpleNamespace(Config=config)}
                 environment = {'DEPLOYMENT': deployment}
                 if not regional:
                     environment.update(LAUNCH_STOP_LIMIT='17', LAUNCH_STOP_REGIONS=f'{home},{west}',
