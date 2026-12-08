@@ -15,7 +15,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
-from typing import Literal, cast
+from typing import cast
 from unittest.mock import patch
 from urllib.parse import urlencode
 from uuid import uuid4
@@ -146,7 +146,7 @@ class ListPageDeliveryTests(ListPageFixture):
             self.check_studio_linked_changes(r"""
  await openRow(row(1));
  await openChange(1);
- const words=button(1,'not works').form.elements.feedback;
+ const words=recordDetails(row(1)).querySelector('[data-feedback-form]').elements.words;
  words.value='The window closes too soon.';
  words.dispatchEvent(new Event('input',{bubbles:true}));
  thumb(1,'not works').click();
@@ -161,7 +161,7 @@ class ListPageDeliveryTests(ListPageFixture):
     def test_browser_mark_read_receipt_clears_the_unknown_save_line(self) -> None:
         self.file_answered_studio_question()
         with (self.studio_review_server() as origin,
-              patch.object(change_page, "send_to_staff", return_value="sent")):
+              patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed())):
             self.open_studio_review_fixture(origin)
             self.studio_review_check(r"""
  const item=row(1),toggle=item.querySelector('.list-toggle');
@@ -203,7 +203,7 @@ class ListPageDeliveryTests(ListPageFixture):
         source = self.add("Read the linked question", number=2)
         _ = the_list.update(MORTY.id, source.id, {"related_to": (1,)}, source="morty")
         with (self.studio_review_server() as origin,
-              patch.object(change_page, "send_to_staff", return_value="sent")):
+              patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed())):
             self.open_studio_review_fixture(origin)
             self.studio_review_check(r"""
  const detail=await openRow(row(2));
@@ -344,11 +344,11 @@ class ListPageDeliveryTests(ListPageFixture):
         tries = conf.read("review_links").whole("delivery_tries")
         keys: list[str] = []
 
-        def send_pending(_recipient: staff.StaffId, _sender: str, _message: str, *, key: str, **_options: str) -> str:
+        def send_pending(_recipient: staff.StaffId, _sender: str, _message: str, *, key: str, **_options: str) -> change_page.DeliveryOutcome:
             keys.append(key)
             if len(keys) == tries:
                 pending.set()
-            return "pending"
+            return change_page.DeliveryUnconfirmed()
 
         with (patch.object(change_page, "send_to_staff", side_effect=send_pending),
               patch.object(change_page, "review_alert_showrunners", return_value=()),
@@ -364,8 +364,8 @@ class ListPageDeliveryTests(ListPageFixture):
  answer.querySelector('[value="answer"]').click();
  const undo=()=>document.querySelector('[data-send-undo] button');
  await until(undo);
- check(undo().textContent==='Undo' && undo().previousElementSibling.textContent==='Saved.',
-  'Answer shows the usual saved message and Undo.');
+ check(undo().textContent==='Undo' && undo().previousElementSibling.textContent==='Saving.',
+  'A held answer shows Saving and Undo.');
  await until(()=>!recordIsOpen(item));
  const status=document.querySelector('[data-hidden-action-status]');
  check(status.hidden,'The closed row shows no pending delivery line.');
@@ -377,7 +377,7 @@ class ListPageDeliveryTests(ListPageFixture):
         self.assertEqual(exchange.answer.text, "Use the wide layout.")
         self.assertEqual(len(set(keys)), 1)
         status = change_page.DeliveryStatus(self.root / "reviews")
-        with patch.object(change_page, "send_to_staff", return_value="skipped") as recover:
+        with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed(True)) as recover:
             change_page.recover_question_answers(status)
             change_page.recover_question_answers(status)
         recover.assert_called_once()
@@ -458,7 +458,7 @@ class ListPageDeliveryTests(ListPageFixture):
             for event in ("mousePressed", "mouseReleased"):
                 _ = browser.command("Input.dispatchMouseEvent", {**fields, "type": event}, session)
 
-        with (patch.object(change_page, "send_to_staff", return_value="sent") as send,
+        with (patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as send,
               self.studio_review_server() as origin):
             for number, review in enumerate(reviews, 1):
                 reload_during_undo = number == 2
@@ -566,7 +566,7 @@ class ListPageDeliveryTests(ListPageFixture):
                     send.assert_called_once()
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
-    def test_waiting_item_shows_the_park_actions_and_unread_delivery_uses_delivered(self) -> None:
+    def test_waiting_item_shows_park_actions_and_uses_answering_after_delivery(self) -> None:
         root = self.root / "reviews"
         status = change_page.DeliveryStatus(root)
         item = self.add("Wait for an answer during delivery", number=1)
@@ -591,7 +591,7 @@ class ListPageDeliveryTests(ListPageFixture):
             self.assertIn('data-list-review-card="" aria-haspopup="dialog">C1</a>', pending)
             _ = the_list.update(MORTY.id, item.id, {"state": the_list.ItemState.DELIVERED}, source="morty")
             after = self.render_card_fixture(root, include_counts=False, status=status).decode()
-            self.assertRegex(after, r'data-filter-value="delivered"[^>]*data-filter-count="1"')
+            self.assertRegex(after, r'data-filter-value="answering"[^>]*data-filter-count="1"')
         setup = "<script>window.fetch=()=>Promise.reject(new Error('Fixture does not send requests'));</script>"
         self.browser_actions(before, setup, r"""<script>
 const failures=[];
@@ -607,14 +607,14 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
         self.browser_actions(after, setup, r"""<script>
 const failures=[];
 const row=document.querySelector('[data-number="1"]');
-document.getElementById('filter-show-delivered').click();
-if(row.hidden || row.dataset.unread!=='true') failures.push('Delivered shows the unread delivery');
+document.getElementById('filter-show-answering').click();
+if(row.hidden || row.dataset.unread!=='true') failures.push('Answering shows the unread delivery');
 row.querySelector('.list-toggle').click();
 if(!recordDetails(row).querySelector('[value="read"]') || !recordDetails(row).querySelector('[data-list-review-card]'))
  failures.push('The waiting row shows Mark read and its change link');
 const suggested=[...recordDetails(row).querySelectorAll('[data-feedback-form] [data-suggested]')];
 if(suggested.length!==1 || suggested[0].value!=='read')
- failures.push('The ordinary unread Delivered item suggests Mark read.');
+ failures.push('The unread delivery suggests Mark read.');
 document.getElementById('filter-show-working').click();
 if(!row.hidden) failures.push('Working excludes the unread delivery');
 const result=document.createElement('p');result.id='probe-results';
@@ -740,7 +740,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                 panel = list_page.saved_action_state(MORTY.id, item.id, include_detail=True)
                 self.assertEqual(panel.get("next_step_html"), "<p>Nothing is open.</p>")
                 detail = panel.get("detail_html", "")
-                self.assertIn('<div class="list-panel list-panel-column"><div><section class="list-done" data-list-done>'
+                self.assertIn('<section class="list-done" data-list-done>'
                               + '<p class="list-done-mark"><span>✓ Done</span></p>'
                               + f'<p><span>How</span><span>{instructions}</span></p>', detail)
                 self.assertIn(f'<p><span>Proof</span><span>nate pressed Works on {pressed}.</span></p>', detail)
@@ -770,17 +770,17 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                 recover = False
 
                 def send(recipient: staff.StaffId, _sender: str, message: str, *,
-                         key: str, **_options: bool) -> Literal["pending", "skipped"] | None:
+                         key: str, **_options: bool) -> change_page.DeliveryOutcome:
                     self.assertTrue(message.endswith(words))
                     if not recover:
                         if recipient == OWNER.id and scenario.startswith("owner failed"):
                             raise OSError("The owner is unavailable.")
                         if recipient == OWNER.id or scenario == "both pending":
-                            return "pending"
+                            return change_page.DeliveryUnconfirmed()
                     if (recipient, key) in accepted:
-                        return "skipped"
+                        return change_page.DeliveryConfirmed(True)
                     accepted.append((recipient, key))
-                    return None
+                    return change_page.DeliveryConfirmed()
 
                 alerted = scenario == "owner failed and alerted"
                 with (patch.object(change_page, "send_to_staff", side_effect=send),
@@ -829,6 +829,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
             delivered = the_list.load(MORTY.id, item.id)
             list_page.deliver(list_page.submit(root, urlencode(fields)))
             self.assertEqual(the_list.load(MORTY.id, item.id), delivered)
+            delivered = the_list.mark_read(MORTY.id, item.id, source="nate")
             fields = self.fields(delivered, "unpark")
             list_page.deliver(list_page.submit(root, urlencode(fields)))
             saved = the_list.load(MORTY.id, item.id)
@@ -870,7 +871,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
         delivery = review_actions.StudioNoticeDelivery(MORTY.id, item.id, request, status)
         _ = write_config_fixture(conf.path("review_links"), "delivery_tries=1\ndelivery_pause_seconds=0\n")
         with (patch.object(change_page, "studio_alert_targets", return_value=(OWNER.id,)),
-              patch.object(change_page, "send_to_staff", side_effect=[RuntimeError("Offline"), None, "pending"]) as send):
+              patch.object(change_page, "send_to_staff", side_effect=[RuntimeError("Offline"), None, change_page.DeliveryUnconfirmed()]) as send):
             self.assertIsInstance(list_page.deliver_with_outcome(delivery), change_page.FailedDelivery)
             first = the_list.feedback_requests(the_list.load(MORTY.id, item.id))[request]
             self.assertEqual(first.state, "alerted")
@@ -1496,7 +1497,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
             list_page.deliver(list_page.submit(root, urlencode(self.fields(item, "question", words="Does the menu fit?"))))
             self.answer_studio_question(item)
             with self.studio_review_server() as origin:
-                self.open_studio_review_fixture(origin, "?show=needs-me")
+                self.open_studio_review_fixture(origin, "?show=answered")
                 self.assertIs(self.studio_evaluate(f'!{row}.hidden'), True)
                 self.studio_click(f'{row}.querySelector(".list-toggle")')
                 self.studio_wait(form)
@@ -2436,7 +2437,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
         _ = write_config_fixture(conf.path("review_links"), "delivery_tries=1\n")
         # Reload the detail while the card retains its notice.
         script = (list_page.SCRIPT.removesuffix("})();")
-                  + "\nwindow.reloadLinkedListDetail=()=>loadListDetail(activeListCard.item,activeListCard.view);\n})();")
+                  + "\nwindow.reloadLinkedListDetail=()=>loadListDetail(activeListCard().item,activeListCard().view);\n})();")
         for linked in (False, True):
             with self.subTest(linked=linked):
                 item = self.add("Fix the menu", item_type=the_list.ItemType.BUG)
@@ -2465,7 +2466,10 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                     if source is not None:
                         self.open_studio_review_fixture(origin)
                         source_row = f"""document.querySelector('[data-number="{source.number}"]')"""
-                        self.studio_click(f'{source_row}.querySelector(".list-toggle")')
+                        # The Closed rows can arrive between the press and the release and redraw the table,
+                        # so a pointer click can open nothing. The element click opens the row at once.
+                        self.studio_wait(f'Boolean({source_row}?.querySelector(".list-toggle"))')
+                        _ = self.studio_evaluate(f'{source_row}.querySelector(".list-toggle").click()')
                         link = f"""recordDetails({source_row})?.querySelector('[data-list-linked-card]')"""
                         self.studio_wait(link)
                         self.studio_click(link)
@@ -2491,7 +2495,10 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                         ), True)
                         self.studio_wait(failure)
                         send.reset_mock(side_effect=True)
-                    self.studio_click(retry)
+                    # The detail can redraw between the press and the release, so a pointer click can send nothing.
+                    # The element click sends from the enabled button at once.
+                    self.studio_wait(f"{retry}?.matches(':enabled')")
+                    _ = self.studio_evaluate(f"{retry}.click()")
                     self.studio_wait(f'!({retry})')
                     if linked:
                         self.studio_wait(f"{status}?.textContent==='Sent the saved words.' && {visible}")
@@ -2508,7 +2515,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
         delivery = list_page.action_words_request(root, {key: [value] for key, value in fields.items()})
         assert isinstance(delivery, list_page.ListFeedbackDelivery)
         self.assertEqual(delivery.request, fields["request"])
-        with (patch.object(change_page, "send_to_staff", return_value="pending") as pending,
+        with (patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryUnconfirmed()) as pending,
               patch.object(change_page, "alert_delivery_failures") as alert):
             self.assertIsInstance(list_page.deliver_with_outcome(submission), change_page.DeliveryUnconfirmed)
             self.assertIsInstance(list_page.words_delivery_status(delivery), change_page.DeliveryUnconfirmed)

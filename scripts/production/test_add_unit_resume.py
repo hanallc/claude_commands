@@ -14,6 +14,7 @@ from unittest.mock import Mock, patch
 
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.transcript_test_support import compressed_copy
+from scripts.lint.memory_test_support import write_main_checkout_fixture
 from scripts.production import add_unit
 from scripts.production import staff, unit_config
 from scripts.production import unit_lookup
@@ -34,7 +35,13 @@ def setUpModule() -> None:
 
 @final
 class AddUnitResumeTests(AddUnitTestCase):
+    @override
+    def setUp(self) -> None:
+        super().setUp()
+        write_main_checkout_fixture(Path(self.env["CONF_DIR"]), "origin", self.checkout)
+
     def test_resume_preserves_existing_config_settings_and_launches_with_the_same_staff_id(self) -> None:
+        self.write_agent_config(director="sonnet:high")
         worktree = self.unit_tree("alpha")
         _ = self.git("worktree", "add", str(worktree), "-b", "alpha-worktree")
         row = unit_membership("build-followups", "alpha")
@@ -48,7 +55,7 @@ class AddUnitResumeTests(AddUnitTestCase):
         before = path.read_bytes(), path.stat().st_mtime_ns
         source = Path(self.env["HOME"]) / ".claude5/projects/prior" / f"{row.current_session}.jsonl"
         write_text_atomic(source, json.dumps({"type": "assistant", "message": {"model": "opus"}}) + "\n")
-        _ = self.successful("alpha", "--resume", row.current_session, "--cwd", str(worktree), "--model", "sonnet")
+        _ = self.successful("alpha", "--resume", row.current_session, "--cwd", str(worktree), "--model", "opus")
         self.assertEqual((path.read_bytes(), path.stat().st_mtime_ns), before)
         self.assertEqual(unit_config.read(worktree), saved)
         self.assertEqual(staff.by_id(fixed_id), row)
@@ -429,10 +436,10 @@ class AddUnitResumeTests(AddUnitTestCase):
         self.assertEqual(self.opened()[7], str(prior))
         self.assertEqual(self.pane_environment()["CLAUDE_CONFIG_DIR"], str(Path(self.env["HOME"]) / ".claude2"))
         self.assertEqual(self.agent_arguments(), [
-            "--model", "opus", "--effort", "xhigh", "--resume", "62ccbd64-f22e-5647-b20e-7899aa39d766",
+            "--model", "sonnet", "--effort", "high", "--resume", "62ccbd64-f22e-5647-b20e-7899aa39d766",
             "--remote-control", "alpha", "-n", "alpha", "--settings", '{"disableAgentView": true}',
         ])
-        self.assert_director_flags("opus", "xhigh")
+        self.assert_director_flags("sonnet", "high")
         command = self.opening_prompt()
         self.assertIn("You are now alpha in production build-followups", command)
         promoted_plan = self.unit_tree("alpha") / "docs/plans/given.md"

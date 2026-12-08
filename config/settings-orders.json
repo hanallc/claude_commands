@@ -1,8 +1,10 @@
 {
   "accounts": {
-    "claude_credit_accounts": 45,
+    "claude_credit_accounts": 90,
     "codex_credit_accounts": 63,
-    "login_sitting_interval_days": 25
+    "github_unlock_days": 106,
+    "login_sitting_interval_days": 25,
+    "next_move_percent": 82
   },
   "agent_notes": {
     "job.timeout_seconds": 61,
@@ -12,27 +14,55 @@
   "aws_target": {
     "accounting_zone": 8,
     "daily_limit_usd": 70,
-    "limit_reserve_usd": 56
+    "limit_reserve_usd": 56,
+    "refresh_interval_s": 108
   },
   "build_admission": {
-    "cloud_gate_slots": 49,
+    "agent_swap_share_percent": 74,
     "head_stall_alert_minutes": 9,
     "max_runs.natedev.claude_commands": 52,
     "max_runs.natedev.hana": 51
   },
   "build_folders": {
-    "roots.gate.mac-linux": 67
+    "removal.mode": 120,
+    "roots.gate.mac-linux": 105
   },
   "build_targets": {
-    "enabled.mac-linux": 72,
-    "notices.mac": 32
+    "cap.claude-aws.claude_commands": 49,
+    "cap.hana-gpu.hana": 75,
+    "cap.hana-gpu.hana.gpu_tests": 75,
+    "enabled.claude-aws": 110,
+    "enabled.hana-gpu": 3,
+    "enabled.mac": 113,
+    "enabled.mac-linux": 117,
+    "lanes.claude-aws.claude_commands": 115,
+    "lanes.hana-gpu.hana": 75,
+    "lanes.hana-gpu.hana.gpu_tests": 75,
+    "lanes.mac.bevy_brp": 111,
+    "lanes.natedev.claude_commands": 101,
+    "lanes.natedev.hana": 51,
+    "lanes.natedev.hana.gpu_tests": 75,
+    "needs.claude-aws.claude_commands": 49,
+    "needs.hana-gpu.hana": 75,
+    "needs.hana-gpu.hana.gpu_tests": 75
   },
   "cloud_gate": {
-    "enabled": 53,
+    "cap.trial": 80,
+    "gpu_instance_types": 79,
     "gpu_size_trial_box_extra_usd": 73,
+    "gpu_size_trial_gp3_usd_per_gib_month_by_region": 97,
+    "gpu_size_trial_spot_max_usd_per_hour": 80,
+    "hana_gpu_instance_types": 93,
     "hana_gpu_route_enabled": 3,
+    "hana_gpu_spot_max_usd_per_hour": 94,
     "instance_types.default": 62,
-    "max_gate_minutes": 37
+    "machines": 62,
+    "max_gate_minutes": 37,
+    "region_transfer_usd": 98,
+    "regions": 95,
+    "spot_candidate_regions": 96,
+    "test_machines": 78,
+    "unmeasured_region_extra_seconds": 99
   },
   "console": {
     "page.accounts.owner": 7,
@@ -40,10 +70,6 @@
   },
   "gate": {
     "gate_time_limit_factor": 5
-  },
-  "hana_aws": {
-    "enabled": 34,
-    "source_allowed_ignored": 1
   },
   "lint": {
     "sweep": 11,
@@ -54,6 +80,12 @@
     "offload": 65,
     "probe_timeout_s": 26
   },
+  "producer_map": {
+    "fc7c1ea3-c806-4e97-80bc-babd3768e047": 102
+  },
+  "review_links": {
+    "unrouted_alert_recipient": 103
+  },
   "send": {
     "producer_batch_minutes": 23
   },
@@ -61,12 +93,13 @@
     "account.claude2": 15,
     "account.claude6": 24,
     "account.claude7": 46,
+    "role.producer": 81,
     "role.worker": 12
   },
   "style_reader": {
     "membership": 68
   },
   "user_zone": {
-    "zone": 31
+    "zone": 118
   }
 }
