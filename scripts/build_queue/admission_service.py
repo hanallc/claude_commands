@@ -2292,8 +2292,11 @@ class HostEvidenceWorker:
         with self.lock:
             if self.subscriptions.get(key) is not subscription:
                 return True
-            repeated = not guest and not dispatches_read and repeated_refusal(self.observations.get(key), evidence)
-            if not guest:
+            current = self.observations.get(key)
+            # A reading published after this probe started is newer, so this probe does not replace it.
+            superseded = current is not None and current.observed_at > observed_at
+            repeated = not guest and not dispatches_read and repeated_refusal(current, evidence)
+            if not guest and not superseded:
                 self._publish_evidence(evidence, observed_monotonic)
             for attempt, probe, observed in dispatches_read:
                 if (self.dispatch_probes.get(attempt) is probe
