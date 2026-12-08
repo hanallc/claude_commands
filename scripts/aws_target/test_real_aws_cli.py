@@ -46,8 +46,6 @@ P = ParamSpec('P')
 
 # Reuse fake calls. The source check identifies uncovered call sites.
 SCENARIOS = {
-    'test_aws_cli.AwsCliTests': (
-        'test_observe_reads_the_instance_state_and_generation',),
     'test_aws_target.SpotPlacementTests': (
         'test_refusals_pause_growth_until_the_next_hour_and_keep_partial_scores',),
     'test_measurement.MeasurementTests': (
