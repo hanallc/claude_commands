@@ -52,7 +52,7 @@ from scripts.production.staff_test_support import StaffTestCase, unit_membership
 from scripts.production.production_lifecycle_test_support import LifecycleFixture
 from scripts.production.merge_checkpoint_test_support import fixture_review_message, save_promotion_verdict
 from scripts.production.cli_fixture import invoke_cli, production_paths
-from scripts.lib import build_folders, conf, finished_output, land_main, origin_deletion
+from scripts.lib import build_folders, conf, land_main, origin_deletion, output_sweep_request
 from scripts.lib.atomic_file import prepared_replacement
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lib.socket_test_support import short_socket_directory
@@ -755,7 +755,7 @@ class LifecycleTests(LifecycleFixture):
             self.assertEqual(source, self.checkout)
             submitted.append(self.git("rev-parse", "refs/heads/main", cwd=self.origin))
 
-        with mock.patch.object(finished_output, "submit_unused_folder_sweep", side_effect=record_submission):
+        with mock.patch.object(output_sweep_request, "submit_unused_folder_sweep", side_effect=record_submission):
             with self.subTest(action="open"):
                 self.write(self.doc, self.doc.read_text().replace("`production`", "`main`"))
                 _ = self.git("commit", "-am", "Use main for the fixture production")
