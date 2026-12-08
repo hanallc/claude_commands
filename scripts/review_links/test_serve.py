@@ -12501,7 +12501,6 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertTrue(snapshot.records[key].unread_answer)
         self.assertIn(words.encode(), snapshot.body(key))
         self.assertEqual(snapshot.filed_item_url(case.root, key), "")
-        target = review_page.report_url(destination)
         page = list_page.render(case.root, include_counts=False, query="show=needs-me")
         self.assertRegex(page, rb'<tbody data-list-item[^>]*data-unread-answer="true"[^>]*><tr')
         self.assertIn(b'<small data-new-answer>New answer</small>', page)
@@ -12519,7 +12518,7 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertEqual(the_list.confirmed_exchanges(exchange.source_key, destination, (exchange,)), {exchange})
         snapshot, _ = cache.publish_record(cache.get(), key)
         self.assertNotIn(key, {row["key"] for row in snapshot.entries})
-        self.assertEqual(snapshot.filed_item_url(case.root, key), target)
+        self.assertEqual(snapshot.filed_item_url(case.root, key), review_page.report_url(destination) + "&reveal=1")
 
         read = the_list.mark_read(keeper.id, item.id, source=the_list.PAGE_SOURCE)
         self.assertFalse(change_page.answer_item(reply, words, origin.reply_token, case.status))

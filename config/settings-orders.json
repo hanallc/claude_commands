@@ -34,7 +34,7 @@
     "enabled.hana-gpu": 3,
     "enabled.mac": 113,
     "enabled.mac-linux": 107,
-    "lanes.claude-aws.claude_commands": 49,
+    "lanes.claude-aws.claude_commands": 115,
     "lanes.hana-gpu.hana": 75,
     "lanes.hana-gpu.hana.gpu_tests": 75,
     "lanes.mac.bevy_brp": 111,

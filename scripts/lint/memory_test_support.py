@@ -106,13 +106,13 @@ def write_config_fixture(path: Path, overrides: str = "", *, template: str | Non
 
 
 @contextmanager
-def mac_on_configuration() -> Generator[Path]:
-    """Use a private copy of the configuration folder with the Mac target on."""
+def mac_on_configuration(overrides: str = "") -> Generator[Path]:
+    """Use a private copy of the configuration folder with the Mac target on and the given settings."""
     # The live switch changes when the Mac is away, so a test that needs the Mac sets its own switch.
     with tempfile.TemporaryDirectory() as directory:
         folder = Path(directory)
         _ = shutil.copytree(conf.directory(), folder, dirs_exist_ok=True)
-        _ = write_config_fixture(folder / "build_targets.conf", "enabled.mac=on\n")
+        _ = write_config_fixture(folder / "build_targets.conf", "enabled.mac=on\n" + overrides)
         with mock.patch.dict(os.environ, {"CONF_DIR": str(folder)}):
             yield folder
 

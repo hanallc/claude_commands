@@ -441,6 +441,9 @@ def question_text(item: update_registration.OutstandingItem) -> tuple[str, str]:
             return title.strip(), context.strip()
         first = SENTENCE_END.split(title, maxsplit=1)
         return first[0], "\n\n".join(part for part in (*first[1:], context.strip()) if part)
+    if "permission_refusals" in item:
+        lead, _, context = text.partition("\n")
+        return lead.strip(), context.strip("\r\n")
     question = SENTENCE_END.split(text[:text.index("?") + 1])[-1] if "?" in text else ""
     if question:
         before, _, after = text.partition(question)
@@ -513,13 +516,25 @@ def text_sections(text: str, *, reviewed: bool = False) -> tuple[str, str]:
     return body, choice_list(choices)
 
 
+def _refusal_command(context: str) -> tuple[str, str]:
+    """Render the indented command before splitting the remaining text into sections."""
+    context = context.replace("\r\n", "\n").replace("\r", "\n")
+    command, _, rest = context.partition("\n\n")
+    lines = command.splitlines()
+    if lines and all(line.startswith("    ") for line in lines):
+        return page_frame.copy_code_block("\n".join(line[4:] for line in lines)), rest
+    return "", context
+
+
 def question_parts(item: update_registration.OutstandingItem, *,
                    targets: Mapping[int, item_links.ItemLinkTarget] = item_links.NO_ITEM_TARGETS,
                    location: item_links.ItemLinkLocation = item_links.ItemLinkLocation.STUDIO_PAGE) -> tuple[str, str]:
     """Return the question body and its choice buttons; a question stored as one text shows in sections."""
     if "parts" not in item:
         _, context = question_text(item)
+        command, context = _refusal_command(context) if "permission_refusals" in item else ("", context)
         body, choices = text_sections(context, reviewed="reviewed" in item)
+        body = command + body
     else:
         parts = item["parts"]
         same = parts["ask"].strip().rstrip("?.").casefold() == item["text"].strip().rstrip("?.").casefold()

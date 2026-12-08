@@ -38,7 +38,9 @@ _REFERENCE = re.compile(
     | (?<![\w#&])(?:
         item[ \t]+[0-9]+[ \t]+of[ \t]+(?:the[ \t]+)?[0-9]+(?!\w)
         | list[ \t]+[0-9]+[ \t]+times\b
-        | (?:color|pr|attempt)[ \t]+\#[0-9]+(?!\w)
+        | (?:color|pr|attempt|issues?|tickets?|pull[ \t]+requests?)[ \t]+\#[0-9]+(?!\w)
+        | (?:background|color|border(?:-[\w-]+)?|outline|fill|stroke|column-rule
+            | box-shadow|text-(?:shadow|decoration|emphasis)|[\w-]+-color|--[\w-]+)[ \t]*:[ \t]*\#[0-9]+(?!\w)
         | (?<![.-])[\w-]+(?:\.[\w-]+)+[ \t]+l[0-9]+(?!\w)
         | l[0-9]+[ \t]+cache\b
         | items[ \t]+(?P<sequence>[0-9]+(?!\w)
@@ -59,6 +61,7 @@ a.list-number-reference:is(:hover,:focus-visible){text-decoration:underline}
 
 class ItemLinkLocation(Enum):
     STUDIO_DIALOG = "open a card in Studio"
+    REVIEW_DIALOG = "open a Studio card from Review or For you"
     STUDIO_PAGE = "go to the item in Studio"
 
 
@@ -72,6 +75,13 @@ class ItemLinkTarget:
     def fragment(self, *, only_item: bool = False) -> str:
         fragment = page_frame.list_item_fragment(self.keeper, self.number, only_item=only_item)
         return fragment + "&reveal=1" if self.closed else fragment
+
+    def studio_url(self, *, only_item: bool = False) -> str:
+        return page_frame.STUDIO_PAGE_PATH + self.fragment(only_item=only_item)
+
+    def review_dialog(self, label: str, *, style: str = "", only_item: bool = True) -> str:
+        href = self.studio_url(only_item=only_item)
+        return studio_dialog_link(href, label, title=self.title, style=style, review_overlay=True)
 
 
 type ItemLinkLookup = Callable[[int], ItemLinkTarget | None]
@@ -241,6 +251,8 @@ def link_html(markup: str, lookup: ItemLinkLookup, location: ItemLinkLocation) -
         parts.append(markup[end:reference.start])
         if location is ItemLinkLocation.STUDIO_DIALOG:
             parts.append(studio_dialog_link(href, label, title=target.title, style=' class="list-number-reference"'))
+        elif location is ItemLinkLocation.REVIEW_DIALOG:
+            parts.append(target.review_dialog(label, style=' class="list-number-reference"'))
         else:
             href = "/console/?" + urlencode({"page": "studio", "at.studio": page_frame.STUDIO_PAGE_PATH + href})
             parts.append(f'<a class="list-number-reference" target="_top" href="{html.escape(href, quote=True)}"'
