@@ -11414,7 +11414,9 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertEqual(cache.get().version, retained.version)
             response = self.request(path)
         self.assertEqual(response.status, 200, response.body[-1000:])
-        self.assertEqual(response.body.count(b'value="answer"'), 1)
+        self.assertEqual(len(re.findall(rb'<form\b[^>]*\sdata-review-form(?=[\s>])', response.body)), 1)
+        answers = re.findall(rb'<button\b[^>]*\svalue="answer"[^>]*\sdata-refusal-answer="([^"]+)"', response.body)
+        self.assertEqual(answers, [b"Move it", b"Keep it"])
         self.assertNotEqual(cache.get().version, retained.version)
         self.assertEqual(response.headers["x-review-version"], cache.get().version)
 
