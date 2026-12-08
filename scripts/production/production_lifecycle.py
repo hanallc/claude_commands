@@ -281,7 +281,8 @@ def locked_move(owner: staff.StaffRow) -> Generator[Path]:
 
 def require_approval_terminal(action: str = "approve-move") -> None:
     if staff.caller_identity() or os.environ.get("CLAUDECODE") or not approval_terminal.is_user_terminal():
-        raise Refusal(f"{action} requires a regular interactive terminal outside an agent session")
+        raise Refusal(f"{action}: Run it in a Ghostty window that you open, or in your ssh login to natedev. "
+                      + "A herdr or tmux pane is refused.")
 
 
 def move_member(reference: str, record: staff.StaffSnapshot) -> staff.StaffRow:

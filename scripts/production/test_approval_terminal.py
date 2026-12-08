@@ -21,6 +21,7 @@ _GHOSTTY = f"{_APP}/app-com.mitchellh.ghostty.service"
 _SURFACE = f"{_APP}/app-ghostty-surface-transient-30.scope"
 _LOGIN = f"{_USER}/session-188.scope"
 _TTY = os.makedev(136, 31)
+_REFUSAL = r"Run it in a Ghostty window that you open, or in your ssh login to natedev\. A herdr or tmux pane is refused\."
 
 
 @final
@@ -103,15 +104,15 @@ class ApprovalTerminalTests(unittest.TestCase):
                 self._process(35, 30, 30, _SURFACE, name)
                 with mock.patch.dict(os.environ, {"HERDR_PROC": str(other), "SSH_TTY": "/dev/pts/31",
                                                  "TERM_PROGRAM": "ghostty"}, clear=True):
-                    with self.assertRaisesRegex(Refusal, "outside an agent session"):
+                    with self.assertRaisesRegex(Refusal, rf"^approve-move: {_REFUSAL}$"):
                         production_lifecycle.require_approval_terminal()
 
     def test_staff_environment_still_refuses_a_verified_terminal(self) -> None:
         for variable in ("CODEX_THREAD_ID", "CLAUDE_CODE_SESSION_ID", "CLAUDECODE"):
             with (self.subTest(variable=variable), mock.patch.dict(os.environ, {variable: "fixture"}, clear=True),
                   mock.patch.object(approval_terminal, "is_user_terminal", return_value=True) as verify):
-                with self.assertRaisesRegex(Refusal, "outside an agent session"):
-                    production_lifecycle.require_approval_terminal()
+                with self.assertRaisesRegex(Refusal, rf"^capture-admission-inventory: {_REFUSAL}$"):
+                    production_lifecycle.require_approval_terminal("capture-admission-inventory")
                 verify.assert_not_called()
 
     def test_refuses_reparenting_to_init_or_a_subreaper(self) -> None:

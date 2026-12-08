@@ -160,7 +160,8 @@ class LifecycleTests(LifecycleFixture):
         self.env["CLAUDE_CODE_SESSION_ID"] = executor.current_session
         from_agent = self.run_lifecycle("approve-move", *approval_args)
         self.assertNotEqual(from_agent.returncode, 0, from_agent.stdout)
-        self.assertIn("outside an agent session", from_agent.stdout + from_agent.stderr)
+        self.assertIn("approve-move: Run it in a Ghostty window that you open, or in your ssh login to natedev. "
+                      + "A herdr or tmux pane is refused.", from_agent.stdout + from_agent.stderr)
         self.assertEqual(approval_path.read_bytes(), original_approval)
         for caller, changes, diagnostic in (
             (target, {}, "approval must name this production and executor"),
