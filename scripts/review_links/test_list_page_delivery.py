@@ -2495,7 +2495,10 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                         ), True)
                         self.studio_wait(failure)
                         send.reset_mock(side_effect=True)
-                    self.studio_click(retry)
+                    # The detail can redraw between the press and the release, so a pointer click can send nothing.
+                    # The element click sends from the enabled button at once.
+                    self.studio_wait(f"{retry}?.matches(':enabled')")
+                    _ = self.studio_evaluate(f"{retry}.click()")
                     self.studio_wait(f'!({retry})')
                     if linked:
                         self.studio_wait(f"{status}?.textContent==='Sent the saved words.' && {visible}")
