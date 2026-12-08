@@ -369,38 +369,54 @@ familyplan 00:00 EST Dec 8, brain review of 164c5c13a5: "NOT go alone". Built on
 - `scripts/agents/set_model.py`, `scripts/agents/stop_resume.py` — the code.
 - `scripts/agents/test_set_model.py`, `scripts/agents/test_stop_resume.py`, `scripts/agents/test_shutdown_cli.py` — tests.
 
-**Binds later work:** deferred minor: a worker paused between its stop and the saved export gets a new operation ID on Retry.
+**Binds later work:** none. Phase 14 closed the paused-worker minor.
 
 ### Phase 14 — Complete the test-role switch before the pilot  · status: done
 
-**Depends on:** Phase 13 (bddea0c034); pugsley 3g for Spec 1.
+familyplan 00:04 PST Dec 8, showrunner order after brain's go for bddea0c034. Built on pugsley 3g d9d709ffe8 (merged in 8e3d437e5b). Checkpoint 530ceb9c7e.
 
-familyplan 00:04 PST Dec 8, showrunner order after brain's go for bddea0c034: required before the pilot.
+#### As-built
 
-#### Work Order
-
-**Goal:** A test-role switch that cannot complete stops no member, a pending member holds no other member down, and Retry recovers every saved state with no repair by hand.
-
-**Spec:**
-
-1. Before the fence and the first stop, call pugsley's `state_backup_peer.preflight_for_switch(members=...)` for a test-role switch (single and each group partition). On `BackupRefused`, refuse the switch with its reason and stop no member. (Waits on the pugsley 3g contract.)
-2. `set_model.py` near 1411: a pending member does not hold the other members of its group down. Each member that is stopped and exported starts its destination; only the pending member waits.
-3. `set_model.py` near 1340: a worker paused between its stop and the saved export keeps the claim, the fence and a journal at `STOPPED`, and each later switch refuses "the member has an admitted move". Retry of the same submission completes that worker, and a new switch for it is admitted after the old one ends. No repair by hand.
-4. `set_model.py` near 1231: read the 0f87c0ce99 progress form (the `rollback_rows` dict that live group submissions write on main) on Retry. A pending live submission does not fail.
-5. Make `stop_resume.admit_profile_switch` private; it has no consumer outside its module.
-6. Plan: the Phase 13 as-built says that only the three real peer tests run with no replaced recovery helpers. (Done by the director.)
+- A test-role switch calls `state_backup_peer.preflight_for_switch(members=...)` before the fence and the first stop: a single member before admission, a group once per partition. A `BackupRefused` refuses the switch with its reason. It stops no member and writes no claim or fence. Retry at `STOPPED` or later skips the preflight.
+- A pending member does not hold its group down. Ready workers export and start; only the pending member waits.
+- Retry of the same submission completes a worker paused between its stop and its export. A later switch for it is admitted. A completed worker stays complete if it pauses later.
+- Retry reads main's `rollback_rows` progress and main's journals (no `exported` field). A switch that main started finishes by main's rules: no preflight, no export, no fence of a published successor.
+- `stop_resume._admit_profile_switch` is private.
+- `state_backup_peer._local_switch_recovery` notes that an operation has one revision. A test shows export and restore give the same host answer for a same-host and a cross-host switch.
 
 **Files:**
 
-- `scripts/agents/set_model.py`, `scripts/agents/stop_resume.py` — impl.
-- `scripts/agents/test_set_model.py`, `scripts/agents/test_stop_resume.py`, `scripts/agents/test_shutdown_cli.py` — test.
+- `scripts/agents/set_model.py`, `scripts/agents/stop_resume.py` — the code.
+- `scripts/agents/test_set_model.py`, `scripts/agents/test_stop_resume.py`, `scripts/agents/test_shutdown_cli.py`, `scripts/backup/test_state_backup.py` — tests.
+
+**Binds later work:** deferred minor: a worker that pauses after staging and before the group export can still start, because the pause write does not share the export lock.
+
+### Phase 15 — Clean up after the phase 14 review  · status: done
+
+**Depends on:** Phase 14 (530ceb9c7e).
+
+familyplan 01:21 PST Dec 8, brain notes on 530ceb9c7e ("reviewed, go"); no new tip before the pilot.
+
+#### Work Order
+
+**Goal:** A deferred switch member leaves no old journal, and stop_resume uses no private moves function.
+
+**Spec:**
+
+1. N3: when a deferred member moves to its new journal, remove the old journal file.
+2. N4: `stop_resume.py` near 1564 calls the private `moves._write_member_move_claims`. Add one small public function in `moves.py` that replaces the admitted claim's request under the claim lock, and call it.
+3. N5: a test for a deferred recovery from `STOPPED`.
+
+**Files:**
+
+- `scripts/accounts/moves.py`, `scripts/agents/stop_resume.py` — impl.
+- `scripts/agents/test_stop_resume.py`, `scripts/accounts/test_moves.py` — test.
 
 **Workers:** 2 writers
 
-- `impl` — hub: `scripts/agents/set_model.py`. Own the files marked impl.
+- `impl` — hub: `scripts/agents/stop_resume.py`. Own the files marked impl.
 - `test` — opens as impl. Own the files marked test.
 
 **Constraints from prior phases:** live roles keep the 0f87c0ce99 behavior. Add no new check or refusal for live roles. An account move never waits.
 
-**Acceptance gate:** tests for Spec 1 to 4 pass; the affected gate passes.
-
+**Acceptance gate:** tests for Spec 1 to 3 pass; the affected gate passes.

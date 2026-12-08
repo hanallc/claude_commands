@@ -4765,6 +4765,63 @@ class StopResumeTests(unittest.TestCase):
     def test_retry_exports_a_proved_switch_without_a_revision(self) -> None:
         self.check_retry_exports_saved_switch(stop_resume.ProfileSwitchStep.DESTINATION_PROVED)
 
+    def test_deferred_profile_switch_recovers_from_stopped_and_removes_the_old_journal(self) -> None:
+        name = "i1716-gomez-15-deferred-switch"
+        machine = remote.local_machine()
+        member = fixture_member("producer", name=name, worktree=staff.PresentWorktree(machine, self.root))
+        member = staff.set_home(member.id, staff.SessionHome(self.root / ".claude3"))
+        member = staff.publish_owner(member, member.current_session, "claude", machine,
+                                     started_at=datetime.now(timezone.utc))
+        original = models_registry.LaunchSettings("claude", "opus", "high", "")
+        target = models_registry.LaunchSettings("codex", "gpt-test", "high", "")
+        account = accounts.CodexWorkersAccount("codex1", self.root / ".codex1")
+        previous, operation = uuid4().hex, uuid4().hex
+        revision = "fixture revision"
+        root = shutdown_state_root() / "profile-switches"
+        key = moves.native_row_key(member.id)
+        old_path = root / moves.native_row_key(previous) / key
+        new_path = root / moves.native_row_key(operation) / key
+        peer = ProfileSwitchRevision(self)
+        with (peer.connected((member,)), patch.object(accounts, "check_profile_switch_account", return_value=account)):
+            stopped = stop_resume.stop_profile_switch(member, staff.authority_snapshot(), target, account.label,
+                previous, revision, original, publish_profile=lambda: None, verify_profile=lambda: None,
+                restore_profile=lambda: self.fail("The switch restored the source profile."),
+                pin_account=False, retain_claim=False)
+            assert isinstance(stopped, stop_resume.ProfileSwitchStopped), stopped
+            saved = stop_resume.ProfileSwitchJournal.read(old_path, member)
+            self.assertIs(saved.step, stop_resume.ProfileSwitchStep.STOPPED)
+            work = old_path.with_suffix(".work.json").read_text(encoding="utf-8")
+            admitted = moves.read_member_move_claims(member.id).admitted
+            assert isinstance(admitted, moves.MemberMoveClaim), admitted
+            self.assertEqual(admitted.request.operation, previous)
+
+            record = staff.authority_snapshot()
+            fenced = record.by_id(member.id)
+            assert fenced is not None
+            recovered = stop_resume.stop_profile_switch(fenced, record, target, account.label, operation, revision,
+                original, previous_operation=previous, pin_account=False, retain_claim=False,
+                publish_profile=lambda: self.fail("Retry published the profile."),
+                verify_profile=lambda: self.fail("Retry checked the source profile."),
+                restore_profile=lambda: self.fail("Retry restored the source profile."))
+            assert isinstance(recovered, stop_resume.ProfileSwitchStopped), recovered
+            self.assertTrue(recovered.needs_export)
+            self.assertEqual(stop_resume.ProfileSwitchJournal.read(new_path, member), saved)
+            self.assertEqual(new_path.with_suffix(".work.json").read_text(encoding="utf-8"), work)
+            self.assertEqual(moves.read_member_move_claims(member.id).admitted,
+                             replace(admitted, request=replace(admitted.request, operation=operation)))
+
+            stop_resume.export_profile_switch(operation, (member.id,))
+            result = recovered.start()
+            self.assertIsInstance(result, stop_resume.ProfileSwitchConfirmed)
+            _ = peer.assert_revision(operation, (member,))
+
+        self.assertEqual(peer.stopped, [member.current_session])
+        self.assertEqual(peer.preflight_attempts, [frozenset({member.id})])
+        self.assertEqual(peer.export_attempts, [(operation, frozenset({member.id}))])
+        self.assertIs(stop_resume.ProfileSwitchJournal.read(new_path, member).step,
+                      stop_resume.ProfileSwitchStep.WORK_CONFIRMED)
+        self.assertFalse(old_path.exists())
+
     def test_retry_preserves_the_successor_of_a_main_profile_switch(self) -> None:
         machine = remote.local_machine()
         name = "i1716-gomez-14-main-successor"

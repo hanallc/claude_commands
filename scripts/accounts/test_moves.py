@@ -591,6 +591,27 @@ class GroupMoveLockTests(unittest.TestCase):
         moves.finish_profile_switch_group(expected)
         self.assertEqual(moves.read_member_move_claims(members[0]).admitted, newer)
 
+    def test_replace_admitted_member_move_request_checks_the_claim_generation(self) -> None:
+        member = staff.StaffId(fixture_runtime_id("i1716-gomez-15-deferred-claim"))
+        request = moves.MemberMoveRequest("switch group", "fixture revision", "codex2", moves.ProfileFamilyMove.SWITCH)
+        deferred = replace(request, operation="deferred switch")
+        pending = moves.MemberMoveRequest("later account move", "later revision", "codex1")
+        _ = moves.queue_member_move(member, request)
+        original = moves.admit_member_move(member, request, request.revision, source_account="claude2")
+        assert isinstance(original, moves.MemberMoveClaim), original
+        _ = moves.queue_member_move(member, pending)
+        current = moves.admit_member_move(member, request, request.revision, previous=original)
+        assert isinstance(current, moves.MemberMoveClaim), current
+        self.assertGreater(current.generation, original.generation)
+        before = moves.read_member_move_claims(member)
+
+        with self.assertRaisesRegex(ValueError, "deferred profile switch claim changed"):
+            moves.replace_admitted_member_move_request(member, original, deferred)
+        self.assertEqual(moves.read_member_move_claims(member), before)
+
+        moves.replace_admitted_member_move_request(member, current, deferred)
+        self.assertEqual(moves.read_member_move_claims(member), replace(before, admitted=replace(current, request=deferred)))
+
     def test_group_edit_supersedes_pending_and_recovery_keeps_one_admitted_account(self) -> None:
         member = staff.StaffId(fixture_runtime_id("i1716-gomez-4-claim-director"))
         with patch.object(role_map, "is_role_map_host", return_value=True):
