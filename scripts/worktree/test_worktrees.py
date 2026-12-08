@@ -2580,6 +2580,9 @@ for path in paths:
             self.assertIn("editable repository destination is occupied", occupied.stderr)
             # Both moved trees stay in use, so the idle-worktree refusal of make does not apply.
             in_use = finished_worktrees.ProcessDirectoriesRead(tuple(destinations / name for name in names))
+            snapshot = staff.StaffSnapshot.decode(Path(self.environment["STAFF_FILE"]).read_text())
+            self.environment["CODEX_THREAD_ID"] = next(row.current_session for row in snapshot.rows
+                                                        if row.name == "fixture-unit")
             with patch.object(finished_worktrees, "process_directories", lambda: in_use):
                 made = self.command(new, [*make, "another"])
             self.assertEqual(made.returncode, 0, made.stdout + made.stderr)
@@ -4975,6 +4978,12 @@ for path in paths:
                       migration.stdout)
         self.assertNotIn(f"main output {sibling} ->", migration.stdout)
 
+    def hold_in_use(self, path: Path) -> None:
+        """Keep a process in the checkout so the idle-worktree refusal of make does not apply."""
+        holder = subprocess.Popen(["sleep", "600"], cwd=path)
+        self.addCleanup(holder.wait)
+        self.addCleanup(holder.kill)
+
     def test_make_checks_the_callers_current_staff_name(self) -> None:
         self.layout_fixture()
         source = self.migration_main()
@@ -4995,6 +5004,7 @@ for path in paths:
                     if typed == "fixture-unit":
                         self.assertEqual(result.returncode, 0, result.stderr)
                         self.assertEqual(Path(result.stdout.strip()), destination)
+                        self.hold_in_use(destination)
                     else:
                         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
                         self.assertEqual(result.stderr.splitlines(), [
@@ -5029,6 +5039,7 @@ for path in paths:
                 target = self.trees / "origin" / owner.name / entry
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(result.stdout.strip(), str(target))
+                self.hold_in_use(target)
                 record = self.record(target)
                 self.assertEqual(record["owner"], owner.name)
                 self.assertEqual(record["merge_branch"], "integration")
@@ -5145,7 +5156,7 @@ for path in paths:
         _ = self.git(self.root, "clone", str(foreign_origin), str(self.root / "elsewhere/foreign"))
         for repo, unit, short, reason in (
                 ("foreign", "fixture-unit", "probe", "repo name is not approved: foreign"),
-                ("origin", "unknown", "probe", "unit name is not approved: unknown"),
+                ("origin", "unknown", "probe", "make: unit 'unknown' differs from the caller's current name 'fixture-unit'"),
                 ("origin", "fixture-unit", "+probe", "path does not match a configured form")):
             with self.subTest(repo=repo, unit=unit, short=short):
                 refused = self.command(self.repository, ["bash", str(MAKE_WORKTREE), repo, unit, short])
