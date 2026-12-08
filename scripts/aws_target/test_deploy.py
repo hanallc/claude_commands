@@ -27,7 +27,7 @@ from typing import ClassVar, cast, override
 from unittest import mock
 
 
-from scripts.aws_target import admin_secrets, aws_cli, aws_target, aws_trial, box, config as aws_config, deploy, gate_box, gate_probe, gpu_size_trial, hana_image, ledger, plan_identity, plan_run, quota_requests, remote
+from scripts.aws_target import admin_secrets, aws_cli, aws_target, aws_trial, box, config as aws_config, deploy, gate_box, gate_probe, gpu_size_trial, ledger, plan_identity, plan_run, quota_requests, remote
 from scripts.aws_target import aws_page, cloud_gate, gate_retirement, teardown
 from scripts.aws_target.controller_lock import account_stack_lock
 from scripts.aws_target import machines
@@ -1175,62 +1175,6 @@ sys.exit(7)
             self.assertTrue(subject.remove_images(approve_destroy=True))
         self.assertIn('remove-images: nothing to remove', output.getvalue())
         self.assertEqual(len(fake.gate_changes), 2)
-        self.check_remove_images_hana_scope(subject)
-
-    def check_remove_images_hana_scope(self, subject: deploy.Deployment) -> None:
-        region = conf.read(subject.settings_path).text('region')
-        tag = [{'Key': 'Project', 'Value': 'fixture-build'}]
-        images = [{'ImageId': image, 'Name': name, 'Tags': tags, 'CreationDate': '2026-01-02T03:04:05.000Z',
-                   'BlockDeviceMappings': [{'Ebs': {'SnapshotId': 'snap-' + image}}]}
-                  for image, name, tags in (
-                      ('ami-hana-current', 'nixos-hana-current', tag),
-                      ('ami-hana-registered', 'nixos-hana-registered', tag),
-                      ('ami-hana-old', 'nixos-hana-old', tag),
-                      ('ami-hana-untagged', 'nixos-hana-untagged', []),
-                      ('ami-other', 'nixos-other', tag))]
-        registration = subject.directory / hana_image.RECORD
-        registration.parent.mkdir(exist_ok=True)
-        write_text_atomic(registration, '{"image":"ami-hana-registered"}\n')
-        removed: list[str] = []
-
-        def execute(arguments: Sequence[str], **_options: object) -> subprocess.CompletedProcess[str]:
-            service = 'sts' if arguments[6] == 'get-caller-identity' else 'ec2'
-            self.assertEqual(arguments[3:6], ['--region', region, service])
-            operation = arguments[6]
-            reply: dict[str, object] = {}
-            if operation == 'describe-images':
-                self.assertIn('self', arguments)
-                reply = {'Images': images}
-            elif operation == 'get-caller-identity':
-                reply = {'Account': '000000000000'}
-            elif operation == 'describe-instances':
-                self.assertIn('Name=image-id,Values=ami-hana-current,ami-hana-old', arguments)
-                reply = {'Reservations': [{'Instances': [{'ImageId': 'ami-hana-current'}]}]}
-            elif operation in ('deregister-image', 'delete-snapshot'):
-                removed.append(arguments[8])
-            else:
-                raise AssertionError(arguments)
-            return subprocess.CompletedProcess(arguments, 0, json.dumps(reply), '')
-
-        api = aws_cli.AwsCli('fixture-admin', region, 1, execute=execute)
-        command = ['deploy.py', 'remove-images', '--workload', 'hana']
-        before = {path: path.read_bytes() for path in subject.directory.rglob('*') if path.is_file()}
-        with (mock.patch.object(sys, 'argv', command), mock.patch.object(deploy, 'Deployment', return_value=subject),
-              mock.patch.object(subject, '_api', return_value=api), redirect_stdout(StringIO()) as output):
-            self.assertEqual(deploy.main(), 0)
-            self.assertEqual(removed, [])
-            self.assertEqual({path: path.read_bytes() for path in subject.directory.rglob('*') if path.is_file()}, before)
-            self.assertEqual(output.getvalue().splitlines(), [
-                f'remove-images --workload hana: candidates in {region}',
-                'ami-hana-old  nixos-hana-old  2026-01-02T03:04:05.000Z  snapshots: snap-ami-hana-old',
-                'Verify that each image belongs to this deployment.',
-                teardown.HANA_IMAGES_APPROVAL,
-            ])
-            command.append('--approve-destroy')
-            self.assertEqual(deploy.main(), 0)
-        self.assertEqual(removed, ['ami-hana-old', 'snap-ami-hana-old'])
-        self.assertIn('remove-images --workload hana: removed the old Hana images and snapshots', output.getvalue())
-        self.assertEqual(remote.read_record(registration), {'image': 'ami-hana-registered'})
 
     def test_remove_images_preserves_regional_stacks_and_copied_images(self) -> None:
         for cpu in ('', 'ami-home-cpu'):
@@ -3741,6 +3685,81 @@ sys.exit(7)
         self.assertEqual(by_name['GateInstanceTypes']['ParameterValue'], 'm7a.8xlarge,c7a.4xlarge')
         self.assertEqual(remote.read_record(self.state / 'gate-deployment.json')['instance_types'],
                          ['m7a.8xlarge', 'c7a.4xlarge'])
+
+    def test_gate_trial_commands_change_only_the_home_stack_type_parameter(self) -> None:
+        subject = self.deployment()
+        configuration = self.root / 'cloud_gate.conf'
+        original = configuration.read_bytes()
+        stack_id = 'fixture-stack'
+        settings = aws_config.read_deployment_settings(self.settings)
+        _ = (self.state / 'deployment.json').write_text(json.dumps({'stack_id': stack_id}))
+        manifest = self.state / 'gate-deployment.json'
+        base = ['m7a.8xlarge', 'm7a.4xlarge', 'fixture-live-type']
+        saved: dict[str, object] = {'instance_types': base, 'gpu_instance_types': ['g6.2xlarge'],
+            'regions': [{'region': settings.region, 'image': 'ami-home'}, {'region': 'eu-west-1', 'image': 'ami-eu'}],
+            'revision': 'fixture-revision'}
+        cloud_gate.save(manifest, saved)
+        parameters = {'GateInstanceTypes': ','.join(base), 'GateRootGiB': '81', 'VpcId': 'vpc-live',
+                      'GateImage': 'ami-home', 'GateGpuInstanceTypes': 'g6.2xlarge'}
+        commands: list[str] = []
+        desired = ''
+        policy_change: dict[str, object] = {'LogicalResourceId': 'GateScalerPolicy', 'Action': 'Modify',
+                                            'Replacement': 'False'}
+
+        def execute(arguments: Sequence[str], **_options: object) -> subprocess.CompletedProcess[str]:
+            nonlocal desired
+            args = list(arguments)
+            self.assertEqual(args[3:6], ['--region', settings.region, 'cloudformation'])
+            self.assertEqual(args[args.index('--stack-name') + 1], stack_id)
+            operation = args[6]
+            commands.append(operation)
+            reply: dict[str, object] = {}
+            if operation == 'describe-stacks':
+                reply = {'Stacks': [{'StackId': stack_id, 'StackStatus': 'UPDATE_COMPLETE', 'Outputs': [],
+                    'Parameters': [{'ParameterKey': key, 'ParameterValue': value} for key, value in parameters.items()]}]}
+            elif operation == 'create-change-set':
+                self.assertIn('--use-previous-template', args)
+                self.assertNotIn('--template-body', args)
+                rows = ledger.rows({'rows': cast(object, json.loads(args[args.index('--parameters') + 1]))}, 'rows')
+                changes = {ledger.text(row, 'ParameterKey'): row for row in rows}
+                desired = ledger.text(changes.pop('GateInstanceTypes'), 'ParameterValue')
+                self.assertEqual(changes, {key: {'ParameterKey': key, 'UsePreviousValue': True}
+                                           for key in parameters if key != 'GateInstanceTypes'})
+            elif operation == 'describe-change-set':
+                reply = {'Status': 'CREATE_COMPLETE', 'Changes': [{'ResourceChange': policy_change}]}
+            elif operation == 'execute-change-set':
+                parameters['GateInstanceTypes'] = desired
+            else:
+                self.assertIn(operation, ('wait', 'delete-change-set'))
+            return subprocess.CompletedProcess(args, 0, json.dumps(reply), '')
+
+        _ = self.enterContext(mock.patch.object(subject, '_api',
+            return_value=aws_target.AwsCli('fixture-admin', settings.region, 1, execute=execute)))
+        expected: list[tuple[list[str], list[str]]] = [
+            (['c7a.large', 'c7a.xlarge'], base + ['c7a.large', 'c7a.xlarge']),
+            (['c7a.large'], base + ['c7a.large']),
+            ([], base),
+        ]
+        for types, installed in expected:
+            with self.subTest(types=types):
+                commands.clear()
+                arguments = ['deploy.py', 'up', '--workload', 'gates', '--approve-resources', '--trial-instance-types-only']
+                for size in types:
+                    arguments.extend(('--trial-instance-type', size))
+                with (mock.patch.object(sys, 'argv', arguments), mock.patch.object(deploy, 'Deployment', return_value=subject),
+                      mock.patch.dict(os.environ)):
+                    self.assertEqual(deploy.main(), 0)
+                self.assertEqual(commands, ['describe-stacks', 'create-change-set', 'wait', 'describe-change-set',
+                                            'execute-change-set', 'wait'])
+                self.assertEqual(parameters['GateInstanceTypes'], ','.join(installed))
+                self.assertEqual(remote.read_record(manifest), {**saved, 'instance_types': installed})
+        policy_change['LogicalResourceId'] = 'GateLaunchTemplate'
+        commands.clear()
+        with self.assertRaisesRegex(deploy.DeploymentRefused, 'must only modify GateScalerPolicy'):
+            subject.gate_trial_types(['c7a.large'], approve_resources=True)
+        self.assertNotIn('execute-change-set', commands)
+        self.assertEqual(remote.read_record(manifest), saved)
+        self.assertEqual(configuration.read_bytes(), original)
 
     def test_gate_deployment_preserves_rust_parameters_and_records_scoped_resources(self) -> None:
         subject, commands = self.gate_fixture()

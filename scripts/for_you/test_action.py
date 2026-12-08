@@ -416,6 +416,20 @@ class ActionTests(unittest.TestCase):
         with self.assertRaisesRegex(action.ActionStoreError, "filename"):
             _ = self.store.list()
 
+    def test_display_read_accepts_only_the_damaged_creation_field(self) -> None:
+        first = self.add()
+        path = self.folder / (action.action_id(first.key) + ".json")
+        damaged = {**first.record_fields(), "created_at": "bad time"}
+        _ = path.write_text(json.dumps(damaged), encoding="utf-8")
+        read, = self.store.list(allow_invalid_created_at=True)
+        self.assertEqual((read.key, read.created_at, read.updated_at), (first.key, "", first.updated_at))
+        with self.assertRaises(action.ActionStoreError):
+            _ = self.store.mark_done(first.key, evidence="Confirmed.")
+        self.assertEqual(json.loads(path.read_text(encoding="utf-8")), damaged)
+        _ = path.write_text(json.dumps({**damaged, "updated_at": "bad time"}), encoding="utf-8")
+        with self.assertRaises(action.ActionStoreError):
+            _ = self.store.list(allow_invalid_created_at=True)
+
     def test_empty_evidence_reason_and_path_traversal_are_refused(self) -> None:
         first = self.add()
         with self.assertRaises(action.ActionStoreError):
