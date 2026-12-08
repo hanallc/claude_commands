@@ -23,10 +23,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple, cast
 
 
-from scripts.production import session_staff, staff, unit_config
-from scripts.agents import pane_record
+from scripts.production import approval_terminal, session_staff, staff, unit_config
 from scripts.lib import build_folders, conf, git_files, git_merge_tree, land_main, main_publish, main_push_lock, main_sync, merged_branch, origin_deletion
-from scripts.herdr import herdr
 from scripts.agents.remote import local_machine
 from scripts.lib.git_exclude import ExcludeRefused, ensure_excluded, require_untracked_ignored
 from scripts.lib.showrunner_state import state_root
@@ -282,21 +280,8 @@ def locked_move(owner: staff.StaffRow) -> Generator[Path]:
 
 
 def require_approval_terminal(action: str = "approve-move") -> None:
-    if (staff.caller_identity() or os.environ.get("CLAUDECODE")
-            or not all(stream.isatty() for stream in (sys.stdin, sys.stdout, sys.stderr))):
+    if staff.caller_identity() or os.environ.get("CLAUDECODE") or not approval_terminal.is_user_terminal():
         raise Refusal(f"{action} requires a regular interactive terminal outside an agent session")
-    pid = os.getpid()
-    try:
-        while pid > 1:
-            arguments = pane_record.process_arguments(pid)
-            if herdr.is_claude_process(arguments) or herdr.is_codex_process(arguments):
-                raise Refusal(f"{action} cannot run from an agent process")
-            parent = pane_record.process_parent(pid)
-            if parent < 0 or parent == pid:
-                raise ValueError("invalid process parent")
-            pid = parent
-    except (OSError, ValueError, IndexError, subprocess.SubprocessError) as error:
-        raise Refusal(f"{action} cannot verify process ancestry: {error}") from error
 
 
 def move_member(reference: str, record: staff.StaffSnapshot) -> staff.StaffRow:
