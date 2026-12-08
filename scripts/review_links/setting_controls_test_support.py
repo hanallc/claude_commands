@@ -1,10 +1,38 @@
-"""Check the shared switch markup in console tests."""
+"""Supply common fixtures and check the shared switch markup in console tests."""
 
 from html.parser import HTMLParser
+from pathlib import Path
+import shutil
 from typing import override
 from unittest import TestCase
 
+from scripts.lint.memory_test_support import copy_config_file_fixture
 from scripts.review_links import setting_controls
+
+
+def write_model_config_fixture(folder: Path) -> None:
+    """Supply the model catalog and CLI family for console tests."""
+    _ = (folder / "models.conf").write_text(
+        "[roles]\nproducer.model=claude:fable:medium\nshowrunner.model=claude:opus:high\n"
+        + "unit.model=claude:opus:medium\nunit.compact_window=283800\n"
+        + "[claude.agents]\nfable=medium\nopus=medium,high\n"
+        + "[claude.families]\nfable=fable\nopus=opus\n"
+        + "[codex.agents]\ngpt-6.2-astra=medium,xhigh\ngpt-6.2-sol=medium,high\n"
+        + "[codex.families]\nastra=gpt-6.2-astra\nsol=gpt-6.2-sol\n", encoding="utf-8")
+    _ = (folder / "cli.conf").write_text("family=codex\n", encoding="utf-8")
+
+
+def copy_console_config_fixture(source: Path, folder: Path) -> None:
+    """Copy the other settings and supply private model and CLI settings."""
+    def copy_file(original: str, target: str) -> str:
+        path = Path(original)
+        if path.suffix == ".conf":
+            return str(copy_config_file_fixture(path, Path(target)))
+        return shutil.copy2(original, target)
+
+    _ = shutil.copytree(source, folder, copy_function=copy_file,
+                        ignore=shutil.ignore_patterns("models.conf", "cli.conf"))
+    write_model_config_fixture(folder)
 
 
 class SwitchMarkup(HTMLParser):
