@@ -1131,7 +1131,7 @@ class AwsGatePlacementTests(unittest.TestCase):
                     self.assertIn("claude-aws: the target is off", reasons)
                     self.assertNotIn(reason, reasons)
                 _ = write_config_fixture(registry, "enabled.claude-aws=on\n")
-                _ = write_config_fixture(registry, "lanes.natedev.claude_commands=unlimited\n")
+                _ = write_config_fixture(registry, "lanes.natedev.claude_commands=1\n")
                 reply, = fixture.server.handle_request(request)
                 assert isinstance(reply, wire.LocalPlacementGranted), reply
                 self.assertEqual(reply.assignment.destination, local_candidate(fixture).destination)
