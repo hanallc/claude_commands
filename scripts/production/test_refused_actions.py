@@ -297,6 +297,29 @@ class RefusedActionTests(RefusedActionFixture):
         exchange, = item.filed_exchanges
         self.assertEqual(exchange.question, body)
 
+    def test_file_reports_an_unreadable_archived_refusal_to_the_showrunner(self) -> None:
+        self.call("move", "mv old new", NOW - MINUTE)
+        self.scan()
+        self.assertEqual(len(self.alerts), 2)
+        self.alerts.clear()
+        folder = record_store.default_question_folder(OWNER.id)
+        archive = folder / "archive"
+        archive.mkdir(parents=True)
+        legacy = archive / f"question-{UNIT.id}-refusal-{'a' * 64}.md"
+        _ = legacy.write_bytes(b"\xff")
+        with (staff.supplied_snapshot(self.members), patch.object(time, "time", return_value=NOW),
+              redirect_stderr(io.StringIO()) as errors):
+            self.assertEqual(refused_actions.main(self.file_words("move")), 1)
+        self.assertIn("An older question could not be read", errors.getvalue())
+        self.assertEqual(list(folder.rglob("question-*.md")), [legacy])
+        self.assertEqual(len(self.alerts), 1)
+        command, = self.alerts
+        self.assertEqual(command[command.index("--to") + 1], f"staff:{OWNER.id}")
+        self.assertIn("--once-per-key", command)
+        message = command[command.index("--text") + 1]
+        self.assertIn("An older question could not be read", message)
+        self.assertIn(str(legacy), message)
+
     def test_file_reports_a_list_read_failure(self) -> None:
         self.call("move", "mv old new", NOW - MINUTE)
         with (staff.supplied_snapshot(self.members), patch.object(time, "time", return_value=NOW),
@@ -430,6 +453,9 @@ class RefusedActionTests(RefusedActionFixture):
         self.assertEqual(list(archive.iterdir()), [archived])
         self.assertEqual(archived.readlink(), missing)
         file.assert_not_called()
+        command, = self.alerts
+        self.assertEqual(command[command.index("--to") + 1], f"staff:{OWNER.id}")
+        self.assertIn(str(archived), command[command.index("--text") + 1])
 
     def test_file_waits_for_an_unreadable_refusal_with_a_legacy_name(self) -> None:
         self.call("old", "mv old archive", NOW - MINUTE)

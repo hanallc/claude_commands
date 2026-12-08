@@ -374,6 +374,17 @@ def _collect_notices(state: UnitRefusals, member: staff.StaffRow, members: staff
                 notices.append(RefusalNotice(member, identity, refusal, recipient))
 
 
+def _send_notice_text(job: RefusalScan, recipient_id: staff.StaffId, key: str, words: str, budget: float) -> None:
+    recipient = f"staff:{recipient_id}"
+    command = session_send.send_argv(
+        "--to", recipient, "--recipient-key", recipient, "--from", "refused-actions",
+        "--once-per-key", "--key", key, "--text", words, send_script=job.send)
+    result = subprocess.run(command, capture_output=True, check=False, timeout=budget)
+    if result.returncode and not (result.returncode == 1 and (result.stdout or b"").startswith(b"QUEUED:")):
+        reason = (result.stderr or b"").decode(errors="replace").strip()
+        raise OSError(f"The refusal notice failed (exit {result.returncode}). {reason}")
+
+
 def _send_notice(job: RefusalScan, notice: RefusalNotice, deadline: float) -> None:
     member = notice.member
     with file_lock.exclusive(job.folder / f"{member.id}.notice.lock", wait=False) as lock:
@@ -399,17 +410,28 @@ def _send_notice(job: RefusalScan, notice: RefusalNotice, deadline: float) -> No
             f'{_COMMAND} file {identity} --action "<action>" --why "<why>" '
             '--answer "<answer>: <effect>" --answer "<answer>: <effect>"'
         )
-        recipient = f"staff:{notice.recipient}"
-        command = session_send.send_argv(
-            "--to", recipient, "--recipient-key", recipient, "--from", "refused-actions",
-            "--once-per-key", "--key", notice.identity, "--text", words, send_script=job.send)
-        result = subprocess.run(command, capture_output=True, check=False, timeout=budget)
-        if result.returncode and not (result.returncode == 1 and (result.stdout or b"").startswith(b"QUEUED:")):
-            reason = (result.stderr or b"").decode(errors="replace").strip()
-            raise OSError(f"The refusal notice failed (exit {result.returncode}). {reason}")
+        _send_notice_text(job, notice.recipient, notice.identity, words, budget)
         with _locked_state(job.folder, member.id, job.now) as state:
             if (refusal := state["refusals"].get(notice.identity)) is not None:
                 refusal.setdefault("notified", []).append(notice.recipient)
+
+
+@contextmanager
+def _report_filing_fault(job: RefusalScan, member: staff.StaffRow, members: staff.StaffSnapshot) -> Generator[None]:
+    """Notify the showrunner after the refusal state lock releases."""
+    try:
+        yield
+    except update_registration.UnreadableRefusalQuestion as error:
+        try:
+            owner = update_registration.refusal_review_owner(member, members)
+            key = "unreadable-refusal:" + hashlib.sha256(os.fsencode(error.path)).hexdigest()
+            words = (f"{member.name} could not file a refusal question.\n\n"
+                     f"{error}\nQuestion file: {error.path}\n"
+                     "Repair the file, then ask the requester to retry filing.")
+            _send_notice_text(job, owner.id, key, words, rca.send_seconds())
+        except (OSError, ValueError, subprocess.SubprocessError) as send_error:
+            _log_member_error(member, send_error)
+        raise
 
 
 def _send_notices(job: RefusalScan, notices: list[RefusalNotice]) -> None:
@@ -751,7 +773,7 @@ def main(argv: list[str] | None = None) -> int:
         member = members.by_current_session(staff.caller_identity())
         if member is None or member.kind not in ("unit", "showrunner", "producer"):
             raise ValueError("Run this command in the staff session that owns the refusal.")
-        with _locked_state(job.folder, member.id, job.now) as state:
+        with _report_filing_fault(job, member, members), _locked_state(job.folder, member.id, job.now) as state:
             if command == "resumed" and options.all:
                 _ = update_registration.close_refusal_questions(member, datetime.fromtimestamp(job.now, user_zone()))
                 _set_refusal_cutoff(state, max(job.now, state["resumed_through"]))

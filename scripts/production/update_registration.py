@@ -1628,9 +1628,17 @@ def _refusal_filename(asker: staff.StaffId, identity: str) -> str:
     return f"question-{asker}-refusal-{digest[:12]}8{digest[12:31]}.md"
 
 
+class UnreadableRefusalQuestion(OSError):
+    """An unreadable question stops refusal filing."""
+
+    def __init__(self, path: Path, message: str) -> None:
+        super().__init__(message)
+        self.path: Path = path
+
+
 def _saved_refusal_question(asker: staff.StaffId, identity: str) -> QuestionRecord | None:
     filename = _refusal_filename(asker, identity)
-    unreadable_candidate = False
+    unreadable_candidate: Path | None = None
     for owner, paths in _refusal_paths_by_owner(asker):
         for path in paths:
             try:
@@ -1638,18 +1646,20 @@ def _saved_refusal_question(asker: staff.StaffId, identity: str) -> QuestionReco
             except (OSError, ValueError, RegistrationFailure) as error:
                 print(f"refused-actions: cannot read a refusal question at {path}: {error}", file=sys.stderr)
                 if path.name == filename:
-                    raise OSError("The saved question for this refusal could not be read.") from None
+                    raise UnreadableRefusalQuestion(path, "The saved question for this refusal could not be read.") from None
                 if is_refusal_question_file(path.name):
                     # A legacy 64-digit hash can also have an 8 at offset 12.
                     suffix = path.stem.rsplit("-refusal-", 1)[-1]
-                    unreadable_candidate |= re.fullmatch(r"[a-f0-9]{12}8[a-f0-9]{19}", suffix) is None
+                    if re.fullmatch(r"[a-f0-9]{12}8[a-f0-9]{19}", suffix) is None:
+                        unreadable_candidate = unreadable_candidate or path
                 continue
             if _covers_refusal(record, asker, identity):
                 return record
             if path.name == filename:
                 raise OSError("The saved question has a different refusal ID.")
-    if unreadable_candidate:
-        raise OSError("An older question could not be read. It may already cover this refusal.")
+    if unreadable_candidate is not None:
+        raise UnreadableRefusalQuestion(unreadable_candidate,
+                                       "An older question could not be read. It may already cover this refusal.")
     return None
 
 
