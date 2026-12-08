@@ -15578,46 +15578,139 @@ addEventListener('DOMContentLoaded', async () => {
                 self.assertNotIn("send_failure", cast(dict[str, object], json.loads(current.body)))
                 self.assertEqual(self.held_http("GET", endpoint)[2]["send_failure"], f"Delivery failed: {reason}")
 
-    def test_list_not_fixed_with_empty_or_blank_words_sends_only_the_notice(self) -> None:
+    def test_list_works_closes_bugs_and_sends_words_to_the_owner(self) -> None:
         keeper = self.configure_list_keeper()
         producer = fixture_member("producer", name="dwight")
         owner = fixture_member("showrunner", name="sdlc")
-        for words in ("", "\x85\x1c\t\u2028\u3000"):
-            with self.subTest(words=words):
-                native = investigation.file(owner.id, "Fix the menu", "The menu omits a choice.",
-                                            waiting_why="sdlc checks the menu.")
-                report = the_list.ListReport(the_list.ReportKind.BUG, review_items.investigation_record_key(native),
-                                             native.question)
-                destination = the_list.file_report(keeper.id, report, native.title, owner=owner.id, producer=producer.id,
-                                              unit="", source="nate", state=the_list.ItemState.WORKING)
-                number = destination.number
-                repaired = the_list.update(keeper.id, f"L{number}", {
-                    "state": the_list.ItemState.DELIVERED, "next_step": "Open the menu."
-                }, source="dwight")
+        members = staff.StaffSnapshot((keeper, producer, owner))
+        words = "The menu shows the choice again."
+        states = the_list.ItemState
+        for state, assigned_owner, recipient in (
+            (states.WORKING, owner.id, owner.id),
+            (states.DELIVERED, owner.id, owner.id),
+            (states.WORKING, the_list.UnassignedOwner.NOT_RECORDED, producer.id),
+        ):
+            with (self.subTest(state=state, owner=assigned_owner),
+                  patch.object(staff, "snapshot", return_value=members),
+                  patch.object(staff, "authority_snapshot", return_value=members),
+                  patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+                  capture_sender("send_to_staff") as send):
+                item = the_list.add(keeper.id, f"Fix the {state} menu", owner=assigned_owner, source="nate",
+                                    changes={"item_type": the_list.ItemType.BUG, "state": state,
+                                             "producer": producer.id})
                 request, token = list_page.signed_item_request(
-                    list_page.ListRecord(keeper.id, repaired), list_page.form_secret(self.root))
-                fields = urlencode({"keeper": keeper.id, "id": repaired.id, "request": request, "token": token,
+                    list_page.ListRecord(keeper.id, item), list_page.form_secret(self.root))
+                fields = urlencode({"keeper": keeper.id, "id": item.id, "request": request, "token": token,
+                                    "action": "works", "words": words, "until": ""})
+                code, reply = self.post(list_page.PAGE_PATH, fields, headers={send_hold.REPLAY_HEADER: "1"})
+                self.assertEqual(code, 200, reply)
+                self.assertIs(the_list.load(keeper.id, item.id).state, the_list.ItemState.CLOSED)
+                send.wait_until_called(timeout=5)
+                self.assertTrue(any(call.args[0] == recipient and words in call.args[2]
+                                    for call in send.call_args_list), send.call_args_list)
+                if isinstance(assigned_owner, the_list.UnassignedOwner):
+                    send.assert_called_once()
+
+    def test_list_refuses_both_verdicts_on_a_closed_bug(self) -> None:
+        keeper = self.configure_list_keeper()
+        owner = fixture_member("showrunner", name="sdlc")
+        item = the_list.add(keeper.id, "Fix the closed menu", owner=owner.id, source="nate",
+                            changes={"item_type": the_list.ItemType.BUG, "state": the_list.ItemState.DELIVERED})
+        closed = the_list.close(keeper.id, item.id, "The menu works.", source="nate")
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.object(change_page, "send_to_staff") as send):
+            for signed in (item, closed):
+                for action in ("works", "not works"):
+                    with self.subTest(action=action, signed_state=signed.state):
+                        request, token = list_page.signed_item_request(
+                            list_page.ListRecord(keeper.id, signed), list_page.form_secret(self.root))
+                        fields = urlencode({"keeper": keeper.id, "id": item.id, "request": request, "token": token,
+                                            "action": action, "words": "Check this choice.", "until": ""})
+                        code, reply = self.post(list_page.PAGE_PATH, fields, headers={send_hold.REPLAY_HEADER: "1"})
+                        self.assertEqual(code, 400, reply)
+                        self.assertEqual(the_list.load(keeper.id, item.id), closed)
+                        send.assert_not_called()
+
+    def test_list_not_fixed_sends_words_or_the_notice(self) -> None:
+        keeper = self.configure_list_keeper()
+        producer = fixture_member("producer", name="dwight")
+        owner = fixture_member("showrunner", name="sdlc")
+        states = the_list.ItemState
+        members = staff.StaffSnapshot((keeper, producer, owner))
+        words_about_menu = "The choice is still missing."
+        for state, assigned_owner, words, expected_words in (
+            (states.DELIVERED, owner.id, "", ""),
+            (states.DELIVERED, owner.id, "\x85\x1c\t\u2028\u3000", ""),
+            (states.WORKING, owner.id, words_about_menu, words_about_menu),
+            (states.WORKING, the_list.UnassignedOwner.NOT_RECORDED,
+             words_about_menu, words_about_menu),
+            (states.QUEUED, owner.id, words_about_menu, words_about_menu),
+        ):
+            with (self.subTest(state=state, owner=assigned_owner, words=words),
+                  patch.object(staff, "snapshot", return_value=members),
+                  patch.object(staff, "authority_snapshot", return_value=members),
+                  patch.object(serve, "tailscale_ip", return_value="127.0.0.1")):
+                expected_queue: list[tuple[str, int]] = []
+                if state is states.DELIVERED:
+                    native = investigation.file(owner.id, "Fix the menu", "The menu omits a choice.",
+                                                waiting_why="sdlc checks the menu.")
+                    report = the_list.ListReport(the_list.ReportKind.BUG, review_items.investigation_record_key(native),
+                                                 native.question)
+                    destination = the_list.file_report(
+                        keeper.id, report, native.title, owner=owner.id, producer=producer.id,
+                        unit="", source="nate", state=states.WORKING)
+                    item = the_list.update(keeper.id, f"L{destination.number}", {
+                        "state": states.DELIVERED, "next_step": "Open the menu."
+                    }, source="dwight")
+                else:
+                    item = the_list.add(keeper.id, "Fix the menu", owner=assigned_owner, source="nate",
+                                        changes={"item_type": the_list.ItemType.BUG, "state": states.WORKING,
+                                                 "producer": producer.id})
+                    if state is states.QUEUED:
+                        first = the_list.add(keeper.id, "Check the toolbar", owner=owner.id,
+                                             source="nate", changes={})
+                        item = the_list.queue_item(keeper.id, item.id, top=False, source="nate")
+                        _ = the_list.queue_item(keeper.id, first.id, top=True, source="nate")
+                        expected_queue = [(first.id, 1), (item.id, 2)]
+                if isinstance(assigned_owner, the_list.UnassignedOwner):
+                    detail = self.studio_detail(keeper.id, item)
+                    self.assertRegex(detail.body, rb'<button[^>]*data-send-receiver="dwight"[^>]*>Not fixed</button>')
+                request, token = list_page.signed_item_request(
+                    list_page.ListRecord(keeper.id, item), list_page.form_secret(self.root))
+                fields = urlencode({"keeper": keeper.id, "id": item.id, "request": request, "token": token,
                                     "action": "not works", "words": words, "until": ""})
-                with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
-                      patch.object(change_page, "send_to_staff", return_value=None) as send):
+                with patch.object(change_page, "send_to_staff", return_value=None) as send:
                     code, body = self.post(studio_page.PAGE_PATH, fields)
-                    self.assertEqual(code, 200)
+                    self.assertEqual(code, 200, body)
                     result = cast(dict[str, object], json.loads(body))
                     receipt = {"request": request, "state": "delivered"}
                     self.assertEqual(result.get("not_fixed_receipt"), receipt)
                     self.assertFalse(result["delivery_pending"])
-                    self.assertIn("<p>Not fixed</p>", cast(str, result.get("detail_html", "")))
+                    self.assertIn(f"<p>{expected_words or 'Not fixed'}</p>", cast(str, result.get("detail_html", "")))
                     code, repeated = self.post(studio_page.PAGE_PATH, fields)
                     self.assertEqual(code, 200)
                     self.assertEqual(json.loads(repeated)["not_fixed_receipt"], receipt)
-                    notice = f"Studio: Not fixed for item {number}"
-                    self.assertCountEqual([(sent.args[0], sent.args[2]) for sent in send.call_args_list],
-                                          [(producer.id, notice), (owner.id, notice)])
+                    recipients = [producer.id]
+                    if not isinstance(assigned_owner, the_list.UnassignedOwner):
+                        recipients.append(assigned_owner)
+                    self.assertCountEqual([sent.args[0] for sent in send.call_args_list], recipients)
+                    for sent in send.call_args_list:
+                        message = cast(str, sent.args[2])
+                        if expected_words:
+                            self.assertIn(expected_words, message)
+                        else:
+                            self.assertEqual(message, f"Studio: Not fixed for item {item.number}")
 
-                saved = the_list.load(keeper.id, repaired.id)
-                self.assertEqual((saved.state, saved.next_step), (the_list.ItemState.WORKING, ""))
+                saved = the_list.load(keeper.id, item.id)
+                self.assertIs(saved.state, states.WORKING if state is states.DELIVERED else state)
+                if expected_queue:
+                    rows = the_list.owner_queue(owner.id, the_list.records(keeper.id), members)
+                    self.assertEqual([(row.item.id, row.place) for row in rows if row.part is states.QUEUED],
+                                     expected_queue)
+                if state is states.DELIVERED:
+                    self.assertEqual(saved.next_step, "")
                 feedback = the_list.feedback_requests(saved)[request]
-                self.assertEqual((feedback.words, feedback.state), ("", "sent"))
+                self.assertEqual((feedback.words, feedback.state), (expected_words, "sent"))
 
     def test_list_not_fixed_accepts_blank_words(self) -> None:
         keeper = self.configure_list_keeper()
