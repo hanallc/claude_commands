@@ -666,6 +666,53 @@ def image_snapshots(images: tuple[dict[str, object], ...]) -> tuple[str, ...]:
                  for mapping in ledger.rows(image, 'BlockDeviceMappings') if mapping.get('Ebs'))
 
 
+OLD_HANA_SNAPSHOTS = ('snap-02a33369a07a2130d', 'snap-0e3efd319db73cd38')
+
+
+def remove_old_hana_snapshots(api: AwsCli, *, approve_destroy: bool) -> None:
+    """List or delete the two snapshots from the former Hana build disks."""
+    target = api.in_region('us-east-2')
+    ids = ','.join(OLD_HANA_SNAPSHOTS)
+    reply = target.call('describe-snapshots', '--owner-ids', 'self', '--filters', 'Name=snapshot-id,Values=' + ids)
+    snapshots: dict[str, tuple[int, str]] = {}
+    for row in ledger.rows(reply, 'Snapshots'):
+        snapshot = ledger.text(row, 'SnapshotId')
+        if snapshot not in OLD_HANA_SNAPSHOTS or snapshot in snapshots:
+            raise AwsUnavailable('AWS returned an unexpected snapshot record')
+        snapshots[snapshot] = (ledger.nonnegative_integer(row, 'VolumeSize'), ledger.text(row, 'StartTime'))
+
+    reply = target.call('describe-images', '--include-deprecated', '--include-disabled', '--filters',
+                        'Name=block-device-mapping.snapshot-id,Values=' + ids)
+    images: dict[str, set[str]] = {snapshot: set() for snapshot in OLD_HANA_SNAPSHOTS}
+    for row in ledger.rows(reply, 'Images'):
+        used = images.keys() & set(image_snapshots((row,)))
+        if not used:
+            raise AwsUnavailable('AWS returned an image without a matching snapshot')
+        image = ledger.text(row, 'ImageId')
+        for snapshot in used:
+            images[snapshot].add(image)
+
+    print(f'Old Hana snapshots in {target.region}')
+    for snapshot in OLD_HANA_SNAPSHOTS:
+        details = 'absent'
+        if snapshot in snapshots:
+            size, started = snapshots[snapshot]
+            details = f'{size} GiB  {started}'
+        print(f"{snapshot}  {details}  Images {', '.join(sorted(images[snapshot])) or 'none'}")
+
+    in_use = any(images.values())
+    if not approve_destroy:
+        if snapshots and not in_use:
+            print('Run deploy.py remove-hana-snapshots --approve-destroy to delete these snapshots.')
+        return
+    if in_use:
+        raise AwsUnavailable('An image uses an old Hana snapshot. Keep both snapshots.')
+    for snapshot in OLD_HANA_SNAPSHOTS:
+        if snapshot in snapshots:
+            delete_saved_snapshot(target, snapshot)
+            print(f'{snapshot}  deletion complete')
+
+
 HANA_IMAGE_CREATIONS = Path('hana/image-creations')
 CREATED_HANA_IMAGE_REMOVALS = 'created-hana-images'
 APPROVED_HANA_IMAGE_REMOVALS = 'approved-hana-images'

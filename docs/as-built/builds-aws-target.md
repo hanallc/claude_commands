@@ -1410,6 +1410,13 @@ It refuses if the gate manifest still lists a region to retire.
 It deletes by StackId and checks CloudFormation for `DELETE_COMPLETE`.
 It prints storage counts before and after deletion and removes verified entries from both regional stack records.
 
+### Remove the old Hana snapshots
+
+`deploy.py remove-hana-snapshots` uses the admin passphrase to list the two old Hana snapshots in Ohio.
+It shows each snapshot's size, start time, and image references.
+With `--approve-destroy`, the command holds the account stack lock during the check and deletion.
+If either snapshot has an image reference, the command refuses both deletions.
+
 ## GPU size trial
 
 `gpu_size_trial.py` provides local preparation, a transient scaler service, cleanup, and local comparison.
