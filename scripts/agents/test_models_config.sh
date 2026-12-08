@@ -1306,6 +1306,21 @@ EOF
     output="$(agents_list_function production)"
     [[ "$output" == *'task=production.director family=claude agent=opus effort=high'* ]] \
         || fail "canonical unit default did not appear in function status"
+
+    write_test_registry "$CONF_DIR/models.conf" --update --replace-section production.claude
+    cp "$CONF_DIR/models.conf" "$CONF_DIR/before-production-refusal.conf"
+    while read -r task model; do
+        if output="$(admin "$task" "$model" 2>&1)"; then
+            fail "a migrated production edit selected Codex: $task"
+        fi
+        [[ "$output" == 'ERROR: units and showrunners start only on Claude until the pilot ends' ]] \
+            || fail "the migrated production edit gave the wrong error: $output"
+    done <<'EOF'
+production gpt-test
+production.director gpt-test:medium
+EOF
+    cmp "$CONF_DIR/before-production-refusal.conf" "$CONF_DIR/models.conf" \
+        || fail "the migrated production edit changed the registry"
 )
 test_canonical_profiles
 

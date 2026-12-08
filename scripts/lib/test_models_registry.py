@@ -221,9 +221,9 @@ merge_branch.claude.model=opus:high
         from scripts.whoami import quota_alert
 
         checkout = Path(__file__).resolve().parents[2]
-        registry, cli = (self.write(self.repo / relative, subprocess.check_output(
-            ["git", "show", f"93d06844f6^:{relative}"], cwd=checkout, text=True, timeout=TEST_HANG_GUARD_SECS))
-            for relative in ("config/models.conf", "config/cli.conf"))
+        legacy = Path(__file__).with_name("fixtures") / "role_migration" / "legacy"
+        registry, cli = (self.write(self.repo / path, (legacy / f"{path.name}.fixture").read_text(encoding="utf-8"))
+                         for path in (Path(models_registry.REGISTRY_PATH), Path(models_registry.CLI_PATH)))
         installed = registry_rows.parse_registry(registry.read_text())
         cache = self.write(self.root / "models_cache.json", json.dumps({"models": [
             {"slug": slug, "visibility": "list"} for slug in installed["codex.agents"]]}))

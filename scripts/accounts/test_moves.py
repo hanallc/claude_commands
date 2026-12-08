@@ -27,6 +27,7 @@ from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import TYPE_CHECKING, Literal, TextIO, cast, override
 from unittest.mock import Mock, patch
+from uuid import uuid4
 
 from scripts.accounts.home_test_support import scratch_account_home
 from scripts.accounts.move_test_support import write_claude_move_credentials
@@ -530,6 +531,86 @@ class GroupMoveLockTests(unittest.TestCase):
         self.assertTrue(moves.finish_member_move(staff.StaffId(identity), next_claim))
         moves.remove_latest_request(identity, batch)
         self.assertEqual(moves.read_latest_request(identity), pending)
+
+    def test_profile_group_releases_claims_under_one_lock_and_preserves_pending_moves(self) -> None:
+        members = [staff.StaffId(fixture_runtime_id(f"i1716-gomez-10-claim-{number}")) for number in range(4)]
+        request = moves.MemberMoveRequest("switch group", "fixture revision", "codex2", moves.ProfileFamilyMove.SWITCH)
+        later = moves.MemberMoveRequest("later account move", "later revision", "codex1")
+        ordinary = replace(later, operation="ordinary account move")
+        for member in members[:-1]:
+            _ = moves.queue_member_move(member, request)
+            self.assertIsInstance(moves.admit_member_move(member, request, request.revision), moves.MemberMoveClaim)
+            _ = moves.queue_member_move(member, later)
+        _ = moves.queue_member_move(members[-1], ordinary)
+        ordinary_claim = moves.admit_member_move(members[-1], ordinary, ordinary.revision)
+        assert isinstance(ordinary_claim, moves.MemberMoveClaim)
+        _ = moves.queue_member_move(members[-1], later)
+        expected = dict.fromkeys(members[:3], request)
+        changed = {**expected, members[2]: replace(request, revision="another revision")}
+        before = [moves.read_member_move_claims(member) for member in members]
+        claim_lock = moves.claim_lock
+        activity: list[str] = []
+        locked = False
+
+        @contextmanager
+        def record_lock() -> Generator[None]:
+            nonlocal locked
+            self.assertFalse(locked)
+            with claim_lock():
+                locked = True
+                activity.append("lock")
+                try:
+                    yield
+                finally:
+                    locked = False
+                    activity.append("unlock")
+
+        def record_write(path: Path, value: str, *, new_file_mode: int) -> None:
+            self.assertTrue(locked)
+            activity.append(path.name)
+            write_text_atomic(path, value, new_file_mode=new_file_mode)
+
+        with (patch.object(moves, "claim_lock", side_effect=record_lock),
+              patch.object(moves, "write_text_atomic", side_effect=record_write)):
+            with self.assertRaisesRegex(ValueError, "group profile switch claim changed"):
+                moves.finish_profile_switch_group(changed)
+            self.assertEqual(activity, ["lock", "unlock"])
+            self.assertEqual([moves.read_member_move_claims(member) for member in members], before)
+            activity.clear()
+            moves.finish_profile_switch_group(expected)
+            self.assertEqual(activity, ["lock", *(moves.native_row_key(member) for member in members[:3]), "unlock"])
+
+        for member, saved in zip(members[:3], before):
+            self.assertEqual(moves.read_member_move_claims(member), replace(saved, admitted=moves.NoAdmittedMemberMove.NONE))
+        self.assertEqual(moves.read_member_move_claims(members[-1]), before[-1])
+        self.assertTrue(moves.finish_member_move(members[-1], ordinary_claim))
+        self.assertEqual(moves.read_member_move_claims(members[-1]),
+                         replace(before[-1], admitted=moves.NoAdmittedMemberMove.NONE))
+        newer = moves.admit_member_move(members[0], later, later.revision)
+        assert isinstance(newer, moves.MemberMoveClaim), newer
+        moves.finish_profile_switch_group(expected)
+        self.assertEqual(moves.read_member_move_claims(members[0]).admitted, newer)
+
+    def test_replace_admitted_member_move_request_checks_the_claim_generation(self) -> None:
+        member = staff.StaffId(fixture_runtime_id("i1716-gomez-15-deferred-claim"))
+        request = moves.MemberMoveRequest("switch group", "fixture revision", "codex2", moves.ProfileFamilyMove.SWITCH)
+        deferred = replace(request, operation="deferred switch")
+        pending = moves.MemberMoveRequest("later account move", "later revision", "codex1")
+        _ = moves.queue_member_move(member, request)
+        original = moves.admit_member_move(member, request, request.revision, source_account="claude2")
+        assert isinstance(original, moves.MemberMoveClaim), original
+        _ = moves.queue_member_move(member, pending)
+        current = moves.admit_member_move(member, request, request.revision, previous=original)
+        assert isinstance(current, moves.MemberMoveClaim), current
+        self.assertGreater(current.generation, original.generation)
+        before = moves.read_member_move_claims(member)
+
+        with self.assertRaisesRegex(ValueError, "deferred profile switch claim changed"):
+            moves.replace_admitted_member_move_request(member, original, deferred)
+        self.assertEqual(moves.read_member_move_claims(member), before)
+
+        moves.replace_admitted_member_move_request(member, current, deferred)
+        self.assertEqual(moves.read_member_move_claims(member), replace(before, admitted=replace(current, request=deferred)))
 
     def test_group_edit_supersedes_pending_and_recovery_keeps_one_admitted_account(self) -> None:
         member = staff.StaffId(fixture_runtime_id("i1716-gomez-4-claim-director"))
@@ -1634,6 +1715,60 @@ class MoveJournalTests(unittest.TestCase):
         self.assertEqual(roles.stat().st_mtime_ns, unchanged)
 
 
+class DocumentJobMoveTests(StaffTestCase):
+    def test_account_move_requests_a_stop_without_waiting_for_the_test_job(self) -> None:
+        from scripts.astra import astra_work
+        from scripts.lib import process_start
+        from scripts.production import document_job
+
+        parent = fixture_member("showrunner", name=f"i1716-{uuid4().hex[:8]}-parent")
+        brief = astra_work.DocumentBrief(parent.id, "account-move", "designer", "", str(self.root.resolve()), "Design.", (), ())
+        folder = astra_work.job_folder(astra_work.document_job_id(parent.id, brief.request_id))
+        profile = astra_work.JobProfile("claude", "opus", "high", "", "claude1")
+        job = astra_work.reserve_document_job(folder, brief, profile)
+        home = folder / "native"
+        home.mkdir()
+        native = staff.native_id(fixture_runtime_id(job.name))
+        at = datetime.now(timezone.utc)
+        launch = astra_work.JobLaunchProved("natedev", at.isoformat(), "fixture-herdr", str(home),
+                                           native, "w1:p1", "fixture-terminal", str(home / "store"), 123)
+        astra_work.write_document_job(folder, replace(job, launch=launch))
+        row = staff.publish_document_job(parent, native, job.name, staff.SessionHome(home),
+                                         staff.NativeOwnerStart("claude", "natedev", at), job.id, brief.role)
+        pending = folder.parent / "pending" / job.id
+        pending.parent.mkdir()
+        _ = pending.write_text(str(folder) + "\n")
+        record = staff.snapshot()
+        live = replace(row, name="live-move-worker")
+        ordinary = accounts.SessionMoveRefused(live.id, "fixture ordinary move", 0)
+        with (file_lock.exclusive(folder / "document-job.lock"),
+              patch.object(document_job, "recover_document_job", side_effect=AssertionError("the move waited for cleanup")),
+              patch.object(pane_moves, "_worker_move", return_value=ordinary) as move):
+            result = pane_moves.move_worker(row, record, "claude2", "account change", self.root)
+            self.assertEqual(result, accounts.SessionMoveRefused(row.id, "the document job stop is scheduled", 0))
+            move.assert_not_called()
+            self.assertEqual(pane_moves.move_worker(live, record, "claude2", "account change", self.root), ordinary)
+            move.assert_called_once_with(live, record, "claude2", "account change", self.root)
+        self.assertIsInstance(astra_work.read_document_job(folder).outcome, astra_work.JobStillRunning)
+        pane: herdr.PaneIdentity = {"pane_id": launch.pane, "workspace_id": "w1", "terminal_id": launch.terminal,
+                                    "session_id": native}
+        with (patch.dict(os.environ, {"USAGE_STATE_DIR": str(self.root / "usage")}),
+              patch.object(herdr, "herdr_binary", return_value="fixture-herdr"),
+              patch.object(herdr.Herdr, "pane_row", return_value=pane),
+              patch.object(herdr.Herdr, "pane_activity", return_value=herdr.PaneRunning(("fixture",))),
+              patch.object(herdr.Herdr, "quit_agent") as quit_agent,
+              patch.object(herdr.Herdr, "close_terminal_pane", return_value=True),
+              patch.object(process_start, "process_start", return_value=process_start.Gone()),
+              patch.object(document_job, "_deliver_document_job_notice", return_value=True)):
+            document_job.retry_document_jobs()
+        quit_agent.assert_not_called()
+        saved = astra_work.read_document_job(folder).outcome
+        assert isinstance(saved, astra_work.DocumentJobOutcome)
+        self.assertEqual(saved.status, "interrupted")
+        self.assertTrue(saved.cleaned)
+        self.assertFalse(astra_work.document_job_stop_path(job.id).exists())
+
+
 class WorkerGroupPendingTests(StaffTestCase):
     def __init__(self, methodName: str = "runTest") -> None:
         super().__init__(methodName)
@@ -2474,6 +2609,7 @@ class ProfileWorkerGroupTests(unittest.TestCase):
     def exercise_profile_group(self, fixture: PaneWorkerMoveTests, family: staff.NativeFamily, *,
                                condition: str) -> None:
         from scripts.agents import catch_up, member_launch, set_model, shutdown_record
+        from scripts.agents.test_stop_resume import ProfileSwitchPeer
         from scripts.lib import session_folder
         from scripts.lint.memory_test_support import copy_config_file_fixture
         from scripts.production import worker_admission
@@ -2577,7 +2713,8 @@ class ProfileWorkerGroupTests(unittest.TestCase):
         account_unproved = family == "claude"
         visible_codex_profile = "gpt-test high"
         proved_publications: list[staff.StaffId] = []
-        publish_worker = worker_admission.publish_switch_worker
+        peer = ProfileSwitchPeer(fixture.root)
+        publish_owner = staff.publish_switch_owner
         actual_start = restart.start_profile_destination
         save_journal = stop_resume.ProfileSwitchJournal.save
         interrupted: list[stop_resume.ProfileSwitchStep] = []
@@ -2598,13 +2735,12 @@ class ProfileWorkerGroupTests(unittest.TestCase):
                 raise catch_up.NoSavedTranscript(reference)
             return transcript
 
-        def publish_worker_owner(allowed: worker_admission.WorkerStartAllowed, fenced: staff.StaffRow,
-                                 destination: staff.StaffId, proof: staff.NativeOwnerStart, *,
-                                 launch_home: staff.SessionHome) -> worker_admission.PublishedWorker:
+        def publish_destination(fenced: staff.StaffRow, destination: staff.StaffId, proof: staff.NativeOwnerStart, *,
+                                home: staff.SessionHome) -> staff.StaffRow:
             proved_publications.append(destination)
             if condition == "publish-unavailable" and len(proved_publications) == 1:
                 raise OSError("Fixture publication failed after destination proof.")
-            return publish_worker(allowed, fenced, destination, proof, launch_home=launch_home)
+            return publish_owner(fenced, destination, proof, home=home)
 
         def save_then_exit(journal: stop_resume.ProfileSwitchJournal, path: Path) -> None:
             save_journal(journal, path)
@@ -2645,7 +2781,9 @@ class ProfileWorkerGroupTests(unittest.TestCase):
                 saved = moves.read_member_move_claims(job.id)
                 self.assertIs(saved.pending, moves.NoPendingMemberMove.NONE)
                 self.assertIs(saved.admitted, moves.NoAdmittedMemberMove.NONE)
-            return actual_start(launch, selected, client, started_at=started_at)
+            proved = actual_start(launch, selected, client, started_at=started_at)
+            peer.prove(old.id, proved, launch.home)
+            return proved
 
         def pane_activity(selected: str) -> herdr.PaneAtShell | herdr.PaneRunning:
             return herdr.PaneRunning((target_family,)) if selected in fixture.world.foreground else herdr.PaneAtShell()
@@ -2724,24 +2862,29 @@ class ProfileWorkerGroupTests(unittest.TestCase):
             with path.open("a", encoding="utf-8") as stream:
                 _ = stream.write(json.dumps(entry) + "\n")
 
-        with (patch.dict(os.environ, {"USER_ZONE": "UTC", session_folder.ROOT_ENV: str(destination_root)}),
-              patch.object(shutdown_record, "record_path", return_value=restart_record),
-              patch.object(models_registry, "claude_model", return_value="claude-opus-4-8"),
-              patch.object(catch_up, "find_transcript", side_effect=find_history) as history_read,
-              patch.object(stop_resume, "stop", side_effect=stop_source),
-              patch.object(restart, "profile_switch_pane", side_effect=reserve),
-              patch.object(restart, "start_profile_destination", side_effect=start),
-              patch.object(herdr, "launch_prepared_agent", side_effect=launch_fixture),
-              patch.object(fixture.world, "pane_activity", side_effect=pane_activity),
-              patch.object(fixture.world, "foreground_launch", side_effect=foreground),
-              patch.object(fixture.world, "native_pane_process", side_effect=live_process),
-              patch.object(fixture.world, "command_footer", side_effect=footer),
-              patch.object(fixture.world, "submit_opening_prompt", side_effect=accept),
-              patch.object(fixture.world, "prompt", side_effect=send_codex),
-              patch.object(moves, "queue_member_move", wraps=moves.queue_member_move) as queue_move,
-              patch.object(models_registry, "apply_profile_edit", wraps=models_registry.apply_profile_edit) as edit_profile,
-              patch.object(stop_resume.ProfileSwitchJournal, "save", new=save_then_exit),
-              patch.object(worker_admission, "publish_switch_worker", side_effect=publish_worker_owner)):
+        with (ExitStack() as stack,
+              patch.dict(os.environ, {"USER_ZONE": "UTC", session_folder.ROOT_ENV: str(destination_root)})):
+            _ = stack.enter_context(peer.connected())
+            _ = stack.enter_context(patch.object(shutdown_record, "record_path", return_value=restart_record))
+            history_read = stack.enter_context(patch.object(catch_up, "find_transcript", side_effect=find_history))
+            queue_move = stack.enter_context(patch.object(moves, "queue_member_move", wraps=moves.queue_member_move))
+            edit_profile = stack.enter_context(patch.object(models_registry, "apply_profile_edit", wraps=models_registry.apply_profile_edit))
+            for module, method, callback in (
+                (stop_resume, "stop", stop_source),
+                (restart, "profile_switch_pane", reserve),
+                (restart, "start_profile_destination", start),
+                (herdr, "launch_prepared_agent", launch_fixture),
+                (fixture.world, "pane_activity", pane_activity),
+                (fixture.world, "foreground_launch", foreground),
+                (fixture.world, "native_pane_process", live_process),
+                (fixture.world, "command_footer", footer),
+                (fixture.world, "submit_opening_prompt", accept),
+                (fixture.world, "prompt", send_codex),
+                (staff, "publish_switch_owner", publish_destination),
+            ):
+                _ = stack.enter_context(patch.object(module, method, side_effect=callback))
+            _ = stack.enter_context(patch.object(models_registry, "claude_model", return_value="claude-opus-4-8"))
+            _ = cast(object, stack.enter_context(patch.object(stop_resume.ProfileSwitchJournal, "save", new=save_then_exit)))
             preview = accounts.preview_move(profile_scope, desired, request)
             self.assertTrue(preview["eligible"], preview)
             candidate, = preview.get("members", [])
@@ -2817,6 +2960,7 @@ class ProfileWorkerGroupTests(unittest.TestCase):
         self.assertEqual((moved["owner"], moved["account"], moved["status"]), (old.id, target, "confirmed"))
         self.assertTrue(moved["operation_id"])
         self.assertEqual(set(admitted_operations), {moved["operation_id"]})
+        self.assertEqual(set(peer.imports), {(moved["operation_id"], old.id)})
         self.assertEqual(moved.get("observed_profile"), moved["profile"])
         queue_move.assert_called_once()
         edit_profile.assert_called_once()

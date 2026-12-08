@@ -1449,7 +1449,71 @@ def _run(action: str, private_home: Path | None = None, *, check_workspace: bool
         return result
 
 
+def document_job_hooks(folder: Path, account: Path, checkout: Path, family: Literal["claude", "codex"]) -> Path:
+    """Prepare Claude settings or check the selected Codex account's shared hooks."""
+    from scripts.agents import member_launch
+    from scripts.lib.atomic_file import write_text_atomic
+
+    if family == "codex":
+        selected = tuple(hook for hook in HOOKS if hook.name in ("berth", "turn-end"))
+        binary = _command_binary(prepared_path=True)
+        command = member_launch.codex_command(program=binary, trust_folder=checkout)
+        with _hook_server(binary, str(account), arguments=command.arguments) as server:
+            result = server.call("hooks/list", {"cwds": [str(checkout)]})
+        workspaces = result.get("data")
+        if isinstance(workspaces, list) and len(cast(list[object], workspaces)) == 1:
+            workspace = _object(cast(list[object], workspaces)[0], "document job hook workspace")
+            hooks = workspace.get("hooks")
+            if not workspace.get("errors") and isinstance(hooks, list):
+                listed = [_object(entry, "document job hook") for entry in cast(list[object], hooks)]
+                registered = _select_hooks(listed, selected)
+                if all(_active_hook(entry) for entry in registered.values()):
+                    return account / "hooks.json"
+        raise HookError("The Codex account does not prove the document job hooks.")
+
+    scripts = Path(__file__).resolve().parents[1]
+    launcher = str(scripts / "lib/py")
+    guard = CodexHook("document-job-tool",
+        shlex.join([launcher, str(Path(__file__).resolve()), "job-tool", family]),
+        "PreToolUse", matcher="*")
+    stop = CodexHook("document-job-stop", shlex.join([launcher, str(scripts / "herdr/turn_end.py")]),
+        "Stop", matcher="*")
+    path = folder / "job-settings.json"
+    managed = (Path("/Library/Application Support/ClaudeCode") if sys.platform == "darwin"
+               else Path("/etc/claude-code")) / "managed-settings.json"
+    try:
+        config = _object(cast(object, json.loads(managed.read_text(encoding="utf-8"))), str(managed))
+    except FileNotFoundError:
+        pass
+    else:
+        if config.get("disableAllHooks") or config.get("allowManagedHooksOnly") or config.get("env"):
+            raise HookError("Managed settings can change the document job's native policy.")
+    groups = {guard.event: [{"matcher": "*", "hooks": [guard.handler()]}],
+              stop.event: [{"matcher": "", "hooks": [{**stop.handler(), "async": True}]}]}
+    write_text_atomic(path, json.dumps({"hooks": groups}), new_file_mode=0o600)
+    return path
+
+
+def document_job_tool(family: Literal["claude", "codex"]) -> int:
+    from scripts.astra import astra_work
+    from scripts.hooks.hook_dispatch import deny_tool
+
+    try:
+        folder = astra_work.job_from_environment()
+        if folder is None:
+            deny_tool("The native document job has no receipt.")
+        fields = _object(cast(object, json.load(sys.stdin)), "document job tool")
+        reason = astra_work.document_job_tool_denial(folder, fields, family)
+    except Exception as error:
+        deny_tool(f"The native document job tool check failed. {type(error).__name__}.")
+    if reason:
+        deny_tool(reason)
+    return 0
+
+
 def main() -> int:
+    if len(sys.argv) == 3 and sys.argv[1] == "job-tool" and sys.argv[2] in ("claude", "codex"):
+        return document_job_tool(sys.argv[2])
     if len(sys.argv) == 3 and sys.argv[1] == "role-tool":
         family = sys.argv[2]
         if family in ("claude", "codex"):

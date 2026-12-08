@@ -2886,10 +2886,10 @@ def save_registry(registry: Path, before: str, after: str, description: str, *,
         changed = registry_rows.values(latest) != registry_rows.values(result)
         if additive_catalog:
             formatted = _role_window_comments(result)
+            if changes or formatted != result:
+                replay = _catalog_replay(latest, formatted, changes)
             changed = changed or formatted != result
             result = formatted
-            if changed:
-                replay = _catalog_replay(latest, result, changes)
         if changed:
             if latest == before and not additive_catalog:
                 result = registry_rows.space_groups(after)

@@ -2081,6 +2081,8 @@ def remove_listed_output(row: removal_guard.ListedEntry, guard: removal_guard.Re
                          ) -> removal_guard.Removed | removal_guard.Kept:
     on_failure = SWEEP_NOTICES.get().record_failure
     try:
+        # The guard checks the path template before the removal opens any folder.
+        _ = guard.checked_location(row.path)
         with build_folders.authorized_removal_parent(row.path, root=guard.root) as parent:
             return finished_output.remove_listed_output(
                 row, guard, parent=parent, check_use=form_folder_use, on_failure=on_failure,
@@ -6045,6 +6047,13 @@ def _sweep_mac_unused_folders() -> None:
         subprocess.CompletedProcess(argv, process.returncode, stdout, stderr).check_returncode()
 
 
+def _mac_switched_off() -> bool:
+    """A Mac that is off by its switch is not a sweep failure."""
+    from scripts.mac_test import mac_test
+
+    return mac_test.machine_switched_off("mac")
+
+
 def sweep_unused_folders_all_machines() -> int:
     """Sweep unused build folders on natedev and the Mac."""
     status = 0
@@ -6053,6 +6062,8 @@ def sweep_unused_folders_all_machines() -> int:
             if machine == "natedev":
                 if main(["--unused-folders"]):
                     raise RuntimeError("the build folder sweep failed")
+            elif _mac_switched_off():
+                print("Nightly build folder sweep on Mac skipped: the Mac is off by its switch (enabled.mac=off).")
             else:
                 _sweep_mac_unused_folders()
         except (Exception, KeyboardInterrupt) as error:

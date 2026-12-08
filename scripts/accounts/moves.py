@@ -668,6 +668,15 @@ def _admit_member_move(member: staff.StaffId, claims: MemberMoveClaims, request:
     return claim
 
 
+def replace_admitted_member_move_request(member: staff.StaffId, claim: MemberMoveClaim, request: MemberMoveRequest) -> None:
+    """Replace the request on the expected admitted claim."""
+    with claim_lock():
+        claims = read_member_move_claims(member)
+        if claims.admitted != claim:
+            raise ValueError("the deferred profile switch claim changed")
+        _write_member_move_claims(member, replace(claims, admitted=replace(claim, request=request)))
+
+
 def record_member_move_continuation(member: staff.StaffId, claim: MemberMoveClaim, prompt: str) -> MemberMoveClaim:
     """Save the exact prompt that recovery must check before sending."""
     with claim_lock():
@@ -712,6 +721,22 @@ def finish_member_move(member: staff.StaffId, claim: MemberMoveClaim) -> bool:
             return False
         _write_member_move_claims(member, replace(claims, admitted=NoAdmittedMemberMove.NONE))
         return True
+
+
+def finish_profile_switch_group(requests: dict[staff.StaffId, MemberMoveRequest]) -> None:
+    """Release the completed switches in one claim lock."""
+    with claim_lock():
+        finished: dict[staff.StaffId, MemberMoveClaims] = {}
+        for member, request in requests.items():
+            claims = read_member_move_claims(member)
+            claim = claims.admitted
+            if not isinstance(claim, MemberMoveClaim) or claim.request.operation != request.operation:
+                continue  # The completed submission can replay after another move starts.
+            if claim.request != request:
+                raise ValueError("the group profile switch claim changed before completion")
+            finished[member] = replace(claims, admitted=NoAdmittedMemberMove.NONE)
+        for member, claims in finished.items():
+            _write_member_move_claims(member, claims)
 
 
 def discard_pending_member_move(member: staff.StaffId, operation: str) -> None:

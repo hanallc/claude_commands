@@ -519,7 +519,7 @@ _agents_pinned_family_from_table() {
 _agents_pinned_error() {
     local function="$1" family="$2"
     if _agents_migrated_production "$function"; then
-        echo "ERROR: '$function' runs only on $family." >&2
+        echo "ERROR: units and showrunners start only on Claude until the pilot ends" >&2
     else
         echo "ERROR: '$function' runs only on $family: [$function.$family] is its only set." >&2
     fi
