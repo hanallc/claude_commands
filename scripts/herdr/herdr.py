@@ -2952,10 +2952,12 @@ class Herdr:
                     opening: OpeningPrompt | NoOpeningPrompt, timeout_ms: int, *,
                     publication: LaunchPublicationTiming = LaunchPublicationTiming.ON_START,
                     claude_pane: ClaudePaneLaunch | ClaudePaneData = ClaudePaneData.LOOK_UP_MEMBER,
+                    codex_switch_terminal: str = "",
                     ) -> PromptSubmitOutcome | PromptSubmissionNotRequired:
         """Start once, then prove the opening prompt arrived as this session's user turn."""
         with reboot_lock():
-            return self._start_agent(name, pane, kind, agent_arguments, opening, timeout_ms, publication, claude_pane)
+            return self._start_agent(name, pane, kind, agent_arguments, opening, timeout_ms, publication, claude_pane,
+                                     codex_switch_terminal=codex_switch_terminal)
 
     def _claude_pane_member(self, name: str, arguments: list[str]) -> session_folder.Member | session_folder.FolderOwner:
         flags = claude_flags.parse_claude_flags(arguments[:arguments.index("--")] if "--" in arguments else arguments)
@@ -3025,7 +3027,7 @@ class Herdr:
 
     def _start_agent(self, name: str, pane: str, kind: str, agent_arguments: list[str],
                      opening: OpeningPrompt | NoOpeningPrompt, timeout_ms: int, publication: LaunchPublicationTiming,
-                     claude_pane: ClaudePaneLaunch | ClaudePaneData,
+                     claude_pane: ClaudePaneLaunch | ClaudePaneData, *, codex_switch_terminal: str = "",
                      ) -> PromptSubmitOutcome | PromptSubmissionNotRequired:
         forget_pane_evidence(self.session, pane)
         _check_agent_arguments(kind, agent_arguments)
@@ -3050,6 +3052,10 @@ class Herdr:
                     command = member_launch.codex_command(agent_arguments)
                     kind, agent_arguments = command.program, command.arguments
                 while True:
+                    if codex_switch_terminal:
+                        forget_pane_evidence(self.session, pane)
+                        if self.command_terminal(pane) != codex_switch_terminal:
+                            raise HerdrFailure(f"{pane}: the switch terminal changed", "wrong_target")
                     result = self.start_command(
                         self.argv("agent", "start", _agent_name(name), "--kind", kind, "--pane", pane,
                                   "--timeout", str(attempt_timeout_ms), "--", *agent_arguments),
@@ -3066,6 +3072,8 @@ class Herdr:
                         continue
                     break
         except HerdrFailure as error:
+            if codex_switch_terminal and error.code == "wrong_target":
+                raise
             screen = ""
             if error.code == "agent_not_ready":
                 try:
@@ -7227,6 +7235,11 @@ class ExistingPane:
     terminal: str
 
 
+@dataclass(frozen=True)
+class ProfileSwitchPaneLaunch(ExistingPane):
+    """Keep the saved pane and terminal through startup."""
+
+
 class ConfiguredAccountEnvironment(Protocol):
     @property
     def ACCOUNT_LAUNCH_VARIABLES(self) -> frozenset[str]: ...
@@ -7473,6 +7486,8 @@ def _launch_prepared_agent(name: str, destination: NewTab | ForkTab | SplitPane 
             options.extend(["--env", f"{key}={value}"])
         result = client.result(*options)
         pane = json_text(json_object(result.get("pane"), "herdr split pane").get("pane_id"), "herdr split pane id")
+    elif isinstance(destination, ProfileSwitchPaneLaunch):
+        pane, terminal = destination.pane, destination.terminal
     else:
         panes = client.panes()
         moved = next((row for row in panes if destination.terminal
@@ -7509,6 +7524,9 @@ def _launch_prepared_agent(name: str, destination: NewTab | ForkTab | SplitPane 
                     raise HerdrFailure(f"{pane}: the fork terminal changed", "wrong_target")
                 outcome = client.start_agent(server_name, pane, kind, agent_arguments, opening, timeout_ms,
                                              publication=LaunchPublicationTiming.AFTER_FORK_CHECKS, **launch_options)
+            elif isinstance(destination, ProfileSwitchPaneLaunch) and kind == "codex":
+                outcome = client.start_agent(server_name, pane, kind, agent_arguments, opening, timeout_ms,
+                                             codex_switch_terminal=terminal)
             else:
                 outcome = start_agent(name, pane, kind, agent_arguments, opening, timeout_ms,
                                       agent=server_name, **launch_options)

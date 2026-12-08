@@ -172,7 +172,7 @@ wednesday phase 1 supplies the encoded row writer and public CLI. pugsley phase 
 
 **Ruled out:** A fourth design repair round; the seven open form defects belong to the endpoint work.
 
-### Phase 5 — Connect the Accounts move endpoint  · status: todo
+### Phase 5 — Connect the Accounts move endpoint  · status: done
 
 **Depends on:** Phase 4
 **Waits for:** gomez phase 2 on `familyplan-worktree`.
@@ -194,9 +194,6 @@ gomez phase 2 supplies the shared controller. Phase 4 supplies the form, its req
 3. Use native proof to clear a continuing member’s pending move. A saved ad hoc profile applies to the next fresh job. Test a stale preview, delayed proof and retry through HTTP.
    Give the form three submit outcomes: a stale preview that the server did not admit (refuse and clear the preview; `accounts_page.py:3441` now keeps the draft), an admitted request whose reply was lost (retry with the same preview ID and request ID), and a saved result. After a reload, restore pending and earlier results from the authoritative record; `accounts_page.py:2813` seeds receipts once now. Test the two-host integration in isolated deployments. Use a private copy of the published schema for the HTTP proof.
 4. Remove an override through HTTP. Restart the reader and verify the row is absent. Change the role default and verify the next launch inherits it. Confirm an account schedule and another member’s override survive.
-5. Before any build, show Nate a mockup of the changed Accounts page and wait for his approval; this phase changes the live page. The form has one way to add an override and one way to remove one, and one submit label (Move, never Save and Move). Use simple words in place of Eligible, Ineligible, Source key, Revision and Operation. New buttons and selects use the existing page classes. Give `DocumentJobSessions`, `DocumentJobDisplay`, `NextJobProfileRevision`, `_document_role_row` and `_split_document_models` a caller through the Accounts GET, or remove them.
-6. Fix the seven form defects moved from Phase 4 before other form work: Add override label 7 px (9 px floor); the mobile Change and Remove group 6 px right of its row; "The peer is stale" names no unit and no reason; "MOVE TO" in all caps; "Override for" without its colon; the Cancel outline at 1.38:1 (3:1 floor); a proved receipt calls the original account "Current" (use "Before move"; keep "Current" in the preview). First write one table row per control and state (Change, the open member picker and the combined move included). Check each row against every design rule at 1400 × 900 and 390 × 844 and record the measurement or exact words. Remove the process history that Phase 4 left: the adapter comment at `accounts_page.py:2799` and the finding-id prefixes in the `test_accounts_page.py` check messages.
-
 7. Before Phase 6 starts, rename the private design fixture variable `HELD_DESIGN_TEST_ROOT` (`design_roles.py:48`, `codex_hooks.py:1369`) to a name that states its role, and update its tests.
 8. Test that the Accounts page shows the anomaly when a test pin cleanup fails. gomez phase 2 owns the CLI and controller tests.
 
@@ -323,6 +320,7 @@ wednesday phase 5 supplies both installed publication receipts. Phase 7 finishes
 6. Remove completed profile operation receipts from the `staff.json-profiles` folder and the demotion journals they link. Keep open receipts. Test that recovery still finds an open receipt after the cleanup.
 7. Reject a `set_model` write on the Mac whose base revision is earlier than a rename publication. Test a rename and a Mac `set_model` edit on the same row, and require one row.
 8. Deploy only the reader, callers and generated instructions. Compare the live hashes immediately before and after deployment on each machine. Preserve the current profiles and any later valid publication. Use only test staff for live probes. If a probe fails, restore the compatible executable against the migrated configuration. Verify pugsley phase 5’s two cutover receipts before deployment. Preserve its completed job evidence. Repeat the edit and completion hook checks in private fixtures.
+9. Refuse to start while the role configuration publication lists any host in `pending_hosts`. Today the 6b publication lists the Mac. Test the refusal with a pending host and the start with none.
 
 **Files:**
 
@@ -452,6 +450,27 @@ wednesday phase 5 supplies both installed publication receipts. Phase 7 finishes
 ### Phase 9 — Write the pilot launch code  · status: done
 
 The code of wednesday Phase 7, specs 2, 3, 4, 5, 8, 9 and 11 (part F, showrunner ruling Dec 7 10:09). The Work Order is in `docs/plans/item1716-plan-wednesday.md` Phase 7. It runs on branch `morticia-pf` from wednesday's Phase 5 join `c6b6802660`. wednesday keeps the live pilot.
+
+### Phase 10 — Build the Accounts move form  · status: todo
+
+**Depends on:** Phase 5
+**Waits for:** nate's approval of the move form mockup (sent to brain).
+
+Phase 5 connects the endpoint and its recovery. This phase changes the live page form. The mockup is `mockup/mockup_5c.png` in the phase 5 run folder.
+
+#### Work Order
+
+**Goal:** Build the approved move form on the Accounts page.
+
+**Spec:**
+
+1. Before any build, show Nate a mockup of the changed Accounts page and wait for his approval; this phase changes the live page. The form has one way to add an override and one way to remove one, and one submit label (Move, never Save and Move). Use simple words in place of Eligible, Ineligible, Source key, Revision and Operation. New buttons and selects use the existing page classes. Give `DocumentJobSessions`, `DocumentJobDisplay`, `NextJobProfileRevision`, `_document_role_row` and `_split_document_models` a caller through the Accounts GET, or remove them.
+2. Fix the seven form defects moved from Phase 4 before other form work: Add override label 7 px (9 px floor); the mobile Change and Remove group 6 px right of its row; "The peer is stale" names no unit and no reason; "MOVE TO" in all caps; "Override for" without its colon; the Cancel outline at 1.38:1 (3:1 floor); a proved receipt calls the original account "Current" (use "Before move"; keep "Current" in the preview). First write one table row per control and state (Change, the open member picker and the combined move included). Check each row against every design rule at 1400 × 900 and 390 × 844 and record the measurement or exact words. Remove the process history that Phase 4 left: the adapter comment at `accounts_page.py:2799` and the finding-id prefixes in the `test_accounts_page.py` check messages.
+3. Publish the request record on the family-switch path, as on the same-family path (`set_model.py:1420`, `stop_resume.py:1545`). A second listener replays an original Claude-to-Codex move and waits for native proof. Add a family switch case to `test_accounts_http_recovers_the_published_profile_on_a_second_listener`.
+
+**Files:** `scripts/review_links/accounts_page.py`, `scripts/review_links/test_accounts_page.py`, `scripts/review_links/test_serve.py`, `scripts/agents/set_model.py`, `scripts/agents/stop_resume.py`, `docs/as-built/accounts.md`.
+
+**Acceptance gate:** Run `./scripts/lib/py -m unittest scripts.review_links.test_serve scripts.review_links.test_accounts_page` and the affected gate. Recheck the full control table at 1400 × 900 against the approved mockup.
 
 ## Sequencing
 

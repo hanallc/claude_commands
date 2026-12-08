@@ -54,11 +54,15 @@ from scripts.lib.boot_identity import boot_identity
 from scripts.lib.conf import HostOverride, Unusable, UseConfiguredValue
 from scripts.lib.gate_state_paths import DEFAULT_GATE_STATE_DIR
 from scripts.lib.path_within import path_within
+from scripts.lib.testing_marker import (
+    TEST_RUN_FOLDER_ENV as TEST_RUN_FOLDER_ENV,
+    active_test_run_folder as active_test_run_folder,
+    mark_test_run_folder as mark_test_run_folder,
+)
 
 if TYPE_CHECKING:
     from scripts.lib.conf import ConfigRead
 
-TEST_RUN_FOLDER_ENV = "DEVTOOLS_TEST_RUN_FOLDER"
 TEST_LIVE_BUILD_ROOT_ENV = "DEVTOOLS_TEST_LIVE_BUILD_ROOT"
 # The runner consumes the lease before the module starts. The temporary folder stays in the environment.
 GATE_MODULE_FOLDER_ENV = "MERGE_GATE_MODULE_DIR"
@@ -656,8 +660,6 @@ def _parse_number(name: str) -> int:
 
 _selected_build_root: ContextVar[Path | UseConfiguredValue] = ContextVar(
     "selected_build_root", default=UseConfiguredValue.CURRENT)
-# The private folder of the test run in this process. A test can clear the environment, so the process keeps it too.
-_test_run_folder: Path | None = None
 # Gate fixtures can replace the environment after the module starts.
 _publication_inherited_run = os.environ.get(GATE_MODULE_TEMP_DIR) or os.environ.get(TEST_RUN_FOLDER_ENV)
 
@@ -684,26 +686,6 @@ def live_build_root() -> Path:
     if configured == "~" or configured.startswith("~/"):
         configured = pwd.getpwuid(os.getuid()).pw_dir + configured[1:]
     return Path(configured).expanduser().resolve()
-
-
-@contextmanager
-def mark_test_run_folder(folder: Path) -> Generator[None]:
-    """Name the private folder of the test run in this process."""
-    global _test_run_folder
-    previous = _test_run_folder
-    _test_run_folder = folder.resolve()
-    try:
-        yield
-    finally:
-        _test_run_folder = previous
-
-
-def active_test_run_folder() -> Path | None:
-    """The private folder of the test run in this process or its parent; None outside a test run."""
-    if _test_run_folder is not None:
-        return _test_run_folder
-    inherited = os.environ.get(TEST_RUN_FOLDER_ENV)
-    return Path(inherited) if inherited else None
 
 
 def started_test_run_folder() -> Path | None:

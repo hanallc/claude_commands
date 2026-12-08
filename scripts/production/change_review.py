@@ -72,7 +72,9 @@ from scripts.production.production_doc import (
     EnrolledPaths, LegacyProduction, ProductionDocument, ProductionPathsError, Refusal, production_field,
     resolve_production_paths,
 )
-from scripts.review_links import image_store, question_path, review_events, review_later
+from scripts.review_links import image_store, question_path, review_events, review_keys, review_later
+from scripts.review_links.review_keys import CHANGE_ROW as _NUMBER
+from scripts.review_links.review_keys import split_row_key as split_row_key
 from scripts.agents import remote
 
 if TYPE_CHECKING:
@@ -120,7 +122,6 @@ _WORK_ITEM_LINE = re.compile(rf"^{WORK_ITEM_TRAILER}:[ \t]*(.*)$", re.MULTILINE)
 _FAST_TRACK_SUBJECT = re.compile(r"^fast-track\(([^)]+)\): ([^\n]*)")
 _COVERS = re.compile(rf"^{COVERS}:\s*(?P<sha>[0-9a-f]{{7,40}})\s*$", re.MULTILINE)
 _BODY_TRAILER = re.compile(r"(?m)^[\w.-]+[ \t]*:[^\n]*(?:\n[ \t]+[^\n]*)*")
-_NUMBER = re.compile(r"^\| C(\d+) \|", re.MULTILINE)
 _ROW = re.compile(r"^[A-Z]\d+$")
 _LANDS = re.compile(r"^\s*(?:(?:okay|ok)\s+)?(?:c\d+\s+)?(?:works|fine)\b", re.IGNORECASE)
 # A cell boundary is a `|` that _cell did not escape.
@@ -149,7 +150,7 @@ TRY_FOLDER_NOT_CHECKED = "try folder not checked:"
 # A verdict intent stays for a retry while a line starts with one of these.
 RETRY_PREFIXES = (SCRATCH_NOT_REMOVED, TRY_FOLDER_NOT_CHECKED)
 lists_directory = change_routing.lists_directory
-PREFIX = "change-review - "
+PREFIX = review_keys.CHANGE_LIST_PREFIX
 FENCE = "---"
 PRODUCTIONS = "productions"
 JOINED_ROWS = "joined_rows"
@@ -3897,14 +3898,6 @@ def _backfill_locks(paths: Sequence[Path], review_folder: Path) -> Generator[Non
             _ = locks.enter_context(_list_directory_lock(folder))
         _ = locks.enter_context(_list_items_api().lock_change_backfill())
         yield
-
-
-def split_row_key(key: str) -> tuple[str, str] | None:
-    """Read the owner and row from a change review key."""
-    owner, separator, row = key.rpartition("/")
-    if not separator or not owner or "/" in owner or not _NUMBER.fullmatch(f"| {row} |"):
-        return None
-    return owner, row
 
 
 _held_review_locks: ContextVar[frozenset[Path]] = ContextVar("held_review_locks", default=frozenset())

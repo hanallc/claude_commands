@@ -382,7 +382,7 @@ else:
         self.assertEqual([line.split(" · ")[-1] for line in lines], ["paused (workers kept: impl)", "paused (workers kept)"])
 
     def test_status_starts_the_peer_before_finishing_the_local_report(self) -> None:
-        authority = staff.PeerStatusAuthority(staff.snapshot(), role_map.RoleMap({"units": "claude2"}, "codex1"))
+        authority = status_entry.PeerStatusAuthority(staff.snapshot(), role_map.RoleMap({"units": "claude2"}, "codex1"))
         self.allow_leaf(ShutdownSendLeaf.RUN_REMOTE)
         run_remote = remote.run_remote
         popen = subprocess.Popen[str]
@@ -409,7 +409,7 @@ else:
                     cancellation: remote.RemoteCallCancellation | None = None,
                 ) -> tuple[int, str]:
                     self.assertEqual(arguments, ["status", LOGIN, "--json", "--here"])
-                    self.assertEqual(staff.decode_peer_status_authority(stdin), authority)
+                    self.assertEqual(status_entry.decode_peer_status_authority(stdin), authority)
                     peer_threads.append(current_thread())
                     with patch.object(subprocess, "Popen", new=start_child):
                         result = run_remote(arguments, stdin=stdin, cancellation=cancellation)
@@ -429,7 +429,7 @@ else:
                     report["login"] = login
                     return report
 
-                with (patch.object(staff, "peer_status_authority", side_effect=lambda: authority),
+                with (patch.object(status_entry, "peer_status_authority", side_effect=lambda: authority),
                       patch.object(status_entry, "inventory", side_effect=local),
                       patch.object(remote, "run_remote", side_effect=peer),
                       patch.object(remote, "other_machine", return_value="Mac"),
