@@ -373,7 +373,7 @@ class AffectedModulesTests(unittest.TestCase):
         self.write(".git/test-config/gate.conf", f"# text:\nlanding_branches={branches}\n"
                    + f"# text:\nscan_roots={scan_roots}\n"
                    + f"# whole: 1..\naffected_tests.extract.processes={processes}\n"
-                   + "# whole: 1..\naffected.record_max_age_hours=48\n")
+                   + "# whole: 1..\naffected_tests.record_max_age_hours=48\n")
 
     def add_test(self, path: str, text: str) -> None:
         self.write(f"scripts/{path}", text)
