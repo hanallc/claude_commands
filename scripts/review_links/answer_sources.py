@@ -1729,9 +1729,7 @@ def _picture_links(record: image_store.ImageRecord, keepers: dict[int, list[staf
 
 def _picture_exchanges(root: Path, keepers: dict[int, list[staff.StaffId]], zone: ZoneInfo,
                        records: Iterable[image_store.ImageRecord]) -> Iterator[Exchange]:
-    from scripts.review_links import images
-
-    directory = images.images_root(root)
+    directory = image_store.images_root(root)
     for record in records:
         answers = [stored for stored in record.get("questions", []) if stored["answer"] is not None]
         if not answers:
@@ -1771,10 +1769,8 @@ def _reload_list(keeper: staff.StaffId, identity: str, members: staff.StaffSnaps
 
 
 def _reload_picture(root: Path, identity: str, zone: ZoneInfo) -> Iterator[Exchange]:
-    from scripts.review_links import images
-
     try:
-        current = image_store.read_record(images.images_root(root) / identity)
+        current = image_store.read_record(image_store.images_root(root) / identity)
     except FileNotFoundError:
         return
     keepers: dict[int, list[staff.StaffId]] = defaultdict(list)
@@ -1793,8 +1789,6 @@ def read_exchanges(root: Path, *, members: staff.StaffSnapshot) -> ExchangeInven
 
 def _read_exchanges(root: Path, members: staff.StaffSnapshot, zone: ZoneInfo,
                     reviews: Iterable[review_items.ReviewItem]) -> ExchangeInventory:
-    from scripts.review_links import images
-
     entries, links = _migration_list_records()
     list_items: set[investigation.ListDestination] = set()
     keepers: dict[int, list[staff.StaffId]] = defaultdict(list)
@@ -1838,7 +1832,7 @@ def _read_exchanges(root: Path, members: staff.StaffSnapshot, zone: ZoneInfo,
         if candidates:
             reload[candidates[0].source_key] = partial(_reload_list, entry.keeper, entry.item.id, members, zone)
             exchanges.extend(candidates)
-    for record in images.records(root):
+    for record in image_store.records(root):
         candidates = tuple(_picture_exchanges(root, keepers, zone, (record,)))
         if candidates:
             reload[candidates[0].source_key] = partial(_reload_picture, root, record["id"], zone)
