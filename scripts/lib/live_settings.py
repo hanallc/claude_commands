@@ -438,7 +438,7 @@ def _edit_cli_family(family: str, reason: str, *, apply: bool, sweep: bool) -> b
             checkout = main_publish.checkout_of(path)
             pending = stack.enter_context(locked_journal(journal_path()))
             pending.restore(checkout, "HEAD")
-        settings = conf.settings(path.read_text(encoding="utf-8"))
+        settings = conf.settings(live_text(path) or "")
         keys = [key for key in settings
                 if key == "family" or (sweep and re.fullmatch(r"[a-z][a-z0-9_]*\.family", key))]
         if not keys:
