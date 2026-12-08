@@ -4606,6 +4606,29 @@ class WorkerPaneTests(StaffTestCase):
             self.assertIsInstance(self.observation(row), worker_panes.OpenWorker)
         self.assertEqual(errors.getvalue(), "")
 
+    def test_changing_foreground_keeps_worker_absence_unproved_without_a_warning(self) -> None:
+        absent = self.worker("absent")
+        pane = "w1:p9"
+        self.world.add(self.parent, pane, live=False, label="changing")
+        self.world.activate(self.parent.current_session, pane, "claude")
+        pid = self.world.foreground[pane][0]
+        self.world.foreground[pane] = (pid, "claude", [])
+        read = self.world.result
+
+        def result(*arguments: str, deadline: float = math.inf) -> dict[str, object]:
+            reply = read(*arguments, deadline=deadline)
+            if arguments == ("pane", "process-info", "--pane", pane):
+                _ = self.world.foreground.pop(pane, None)
+            return reply
+
+        with (patch.object(self.world, "result", side_effect=result), redirect_stderr(io.StringIO()) as errors):
+            observed = self.observation(absent)
+        self.assertIsInstance(observed, worker_panes.UncertainWorker)
+        assert isinstance(observed, worker_panes.UncertainWorker)
+        self.assertIn("absence is unproved", observed.reason)
+        self.assertEqual(self.world.process_reads.count(pane), 2)
+        self.assertEqual(errors.getvalue(), "")
+
     def test_unreadable_parent_pane_leaves_an_absent_worker_uncertain(self) -> None:
         absent = self.worker("absent")
         self.world.record(self.parent, "w1:p0")

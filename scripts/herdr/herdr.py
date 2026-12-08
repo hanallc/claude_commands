@@ -1065,6 +1065,7 @@ class UnknownPane:
     tab: str
     reason: str
     starting: bool = False
+    changing: bool = False
 
 
 @dataclass(frozen=True)
@@ -2512,17 +2513,20 @@ class Herdr:
                 or all(process.get("pid") != missing.pid for process in _foreground_processes(fresh))):
             return PaneSessionsChanging()
         after = _foreground_start(missing.pid, shell, foreground)
-        if before is None or after is None:
+        if isinstance(before, _ForegroundStartUnavailable) or isinstance(after, _ForegroundStartUnavailable):
             raise missing
-        started, age = after
-        if started != before[0]:
+        if after.generation != before.generation:
             return PaneSessionsChanging()
         try:
             observed = _pane_session(fresh, pane)
+        except CodexPaneStarting as error:
+            if error.state.pid != missing.pid:
+                return PaneSessionsChanging()
+            raise
         except _PaneArgvUnavailable as error:
             if error.pid != missing.pid:
                 return PaneSessionsChanging()
-            if 0 <= age < conf.read("shutdown").number("start_seconds"):
+            if error.agent_named and 0 <= after.age_seconds < _pane_agent_start_limit(error.pid):
                 return PaneSessionsStarting.AGENT_ARGUMENTS
             raise
         if isinstance(observed, NoForegroundAgent) or observed.pid != missing.pid:
@@ -2590,7 +2594,8 @@ class Herdr:
             if isinstance(sessions, (PaneSessionsStarting, PaneSessionsChanging, PaneSessionsUnknown)):
                 reason = "starting" if isinstance(sessions, PaneSessionsStarting) else sessions.reason
                 unread = UnknownPane(str(pane.get("pane_id", "")), str(pane.get("tab_id", "")), reason,
-                                     starting=isinstance(sessions, PaneSessionsStarting))
+                                     starting=isinstance(sessions, PaneSessionsStarting),
+                                     changing=isinstance(sessions, PaneSessionsChanging))
                 unknown.append(unread)
                 if not isinstance(sessions, PaneSessionsUnknown):
                     continue
@@ -3881,6 +3886,7 @@ class UnprovedForegroundOwner:
 @dataclass(frozen=True)
 class ForegroundWithoutArgv(UnprovedForegroundOwner):
     pid: int
+    agent_named: bool = True
 
 
 @dataclass(frozen=True)
@@ -4129,10 +4135,9 @@ def _prove_foreground_owner(info: dict[str, object], *, for_input: bool, message
         reason = f"agent argv is unavailable. Foreground programs are {programs}"
         process = codex_without_argv[0]
         pid = process.get("pid")
-        if (len(codex_without_argv) == 1 and _foreground_program(process) == "codex"
-                and isinstance(pid, int) and not isinstance(pid, bool) and pid > 0
+        if (len(codex_without_argv) == 1 and isinstance(pid, int) and not isinstance(pid, bool) and pid > 0
                 and sum(item.get("pid") == pid for item in foreground) == 1):
-            return ForegroundWithoutArgv("codex", reason, pid)
+            return ForegroundWithoutArgv("codex", reason, pid, agent_named=_foreground_program(process) == "codex")
         return UnprovedForegroundOwner("codex", reason)
     if codex:
         try:
@@ -4317,33 +4322,54 @@ class CodexPaneSession:
 
 
 class _PaneArgvUnavailable(HerdrFailure):
-    """Herdr reports one foreground agent process without arguments."""
+    """Herdr reports one possible foreground agent without arguments."""
 
     def __init__(self, owner: ForegroundWithoutArgv) -> None:
         super().__init__(owner.reason)
         self.pid: int = owner.pid
+        self.agent_named: bool = owner.agent_named
 
 
-def _foreground_start(pid: int, shell: int, foreground: int) -> tuple[int, float] | None:
+@dataclass(frozen=True)
+class _ForegroundStart:
+    generation: int
+    age_seconds: float
+
+
+class _ForegroundStartUnavailable(Enum):
+    CURRENT = "foreground process start is unavailable"
+
+
+def _foreground_start(pid: int, shell: int, foreground: int) -> _ForegroundStart | _ForegroundStartUnavailable:
     """Read the start time and age of a live process in the foreground group."""
     if pid == shell or foreground == shell:
-        return None
+        return _ForegroundStartUnavailable.CURRENT
     try:
         if _platform() == "darwin":
             info = _darwin_process_bsd_info(pid)
             if info.pbi_pgid != foreground or not info.pbi_start_tvsec:
-                return None
+                return _ForegroundStartUnavailable.CURRENT
             started = info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec
-            return started, time.time() - started / 1_000_000
+            return _ForegroundStart(started, time.time() - started / 1_000_000)
         else:
             fields = _linux_process_stat(pid)
             started = int(fields[19])
             if fields[0] in {"Z", "X", "x"} or int(fields[2]) != foreground or started <= 0:
-                return None
+                return _ForegroundStartUnavailable.CURRENT
             uptime = float((proc_root() / "uptime").read_text().split(maxsplit=1)[0])
-            return started, uptime - started / os.sysconf("SC_CLK_TCK")
+            return _ForegroundStart(started, uptime - started / os.sysconf("SC_CLK_TCK"))
     except (HerdrFailure, OSError, ValueError, IndexError):
-        return None
+        return _ForegroundStartUnavailable.CURRENT
+
+
+def _pane_agent_start_limit(pid: int) -> float:
+    try:
+        environment = process_environment(pid)
+    except (HerdrFailure, OSError, ValueError, subprocess.SubprocessError):
+        environment = {}
+    if environment.get("HERDR_AGENT_PANE") == "1" and environment.get("UNIT_TEAM_ROLE"):
+        return conf.read("direct").number("pane_agent_start_seconds")
+    return conf.read("shutdown").number("start_seconds")
 
 
 @dataclass(frozen=True)
@@ -5782,7 +5808,6 @@ def codex_conversations(*, wanted: str = "") -> CodexConversations:
             observations = _pane_observations.get()
             if (isinstance(error, CodexPaneStarting) and observations is not None
                     and isinstance(observations.process_places.get(pid), HerdrPlace)):
-                print(f"herdr pid {pid}: pane is starting", file=sys.stderr)
                 continue
             if environment is not None:
                 if "--no-daemon" not in arguments:

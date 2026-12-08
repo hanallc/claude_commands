@@ -963,8 +963,7 @@ class NativePaneSessionTests(StaffTestCase):
                         conversations = herdr.codex_conversations()
                     self.assertEqual(conversations.live, {})
                     self.assertEqual(conversations.unknown, ())
-                    self.assertIn("starting", conversations_notes.getvalue())
-                    self.assertNotIn("anomaly", conversations_notes.getvalue())
+                    self.assertEqual(conversations_notes.getvalue(), "")
                 else:
                     self.assertIn("unknown", notes.getvalue())
                     self.assertNotIn("starting", notes.getvalue())
@@ -5168,7 +5167,8 @@ class HerdrTests(unittest.TestCase):
                     _ = (registry / "992001.json").write_text("{}")
                 scan = client.scan_row_panes(staff.StaffSnapshot((owner,)), [pane])
             reason = unavailable if notice else "starting or exiting"
-            self.assertEqual(scan, herdr.RowPaneScan({}, [herdr.UnknownPane("w1:p1", "w1:t1", reason)]))
+            self.assertEqual(scan, herdr.RowPaneScan({}, [
+                herdr.UnknownPane("w1:p1", "w1:t1", reason, changing=not notice)]))
             self.assertEqual(errors.getvalue(), notice)
 
     def test_process_birth_names_an_exited_process_as_changing(self) -> None:
@@ -8869,7 +8869,8 @@ class RowTabTests(StaffTestCase):
                             after_close = self.client.scan_row_panes(staff.initial_snapshot(), [dict(pane)])
                         finally:
                             self.client.tabs.insert(0, pane)
-                        self.assertEqual(after_close.unknown, [herdr.UnknownPane("p0", "t0", "pane closed during scan")])
+                        self.assertEqual(after_close.unknown, [
+                            herdr.UnknownPane("p0", "t0", "pane closed during scan", changing=True)])
 
     def test_layout_scan_refreshes_once_after_several_panes_close(self) -> None:
         queries: list[tuple[str, ...]] = []
@@ -8987,6 +8988,62 @@ class RowTabTests(StaffTestCase):
                         herdr.UnknownPane("p0", "t0", "agent argv is unavailable")])
                     self.assertEqual(errors.getvalue(),
                         "herdr fixture:p0 tab t0: pane evidence is unknown: agent argv is unavailable; row placement retained\n")
+
+    def test_worker_launch_and_restart_use_their_own_start_limits(self) -> None:
+        configuration = self.root / "configuration"
+        _ = write_config_fixture(configuration / "shutdown.conf", "start_seconds=20\n")
+        _ = write_config_fixture(configuration / "direct.conf", "pane_agent_start_seconds=90\n")
+        proc = self.root / "proc"
+        ticks = os.sysconf("SC_CLK_TCK")
+        pane: dict[str, object] = dict(self.client.tabs[2])
+        self.client.missing_argv = {"p2"}
+        for worker, age, starting in ((True, 30, True), (False, 30, False), (True, 90, False)):
+            with (self.subTest(worker=worker, age=age),
+                  patch.dict(os.environ, config_environment(configuration)),
+                  redirect_stderr(io.StringIO()) as errors):
+                environment = {"HERDR_AGENT_PANE": "1"}
+                if worker:
+                    environment["UNIT_TEAM_ROLE"] = "impl"
+                fake_unit_host.process(os.environ, 991002, 990002, ["claude"], environment, started=str(100 * ticks))
+                _ = (proc / "uptime").write_text(f"{100 + age}.0 0.0\n")
+                scan = self.client.scan_row_panes(staff.snapshot(), [pane])
+                self.assertEqual(scan.found, {})
+                self.assertEqual(len(scan.unknown), 1)
+                self.assertEqual(scan.unknown[0].starting, starting)
+                if starting:
+                    self.assertEqual(errors.getvalue(), "")
+                else:
+                    self.assertIn("agent argv is unavailable", errors.getvalue())
+
+    def test_node_pane_rereads_the_foreground_before_deciding_if_it_is_an_agent(self) -> None:
+        pane: dict[str, object] = dict(self.client.tabs[2])
+        pid = 991002
+        ticks = os.sysconf("SC_CLK_TCK")
+        fake_unit_host.process(os.environ, pid, 990002, [], {}, started=str(100 * ticks))
+        _ = (self.root / "proc" / "uptime").write_text("101.0 0.0\n")
+        current = self.rows["worker"].current_session
+        native = herdr.NativeAgentProcess(herdr.PaneSessionReport(current), "fixture-start", {})
+        for program, script in (("node", "/opt/@openai/codex/bin/codex.js"), ("nodejs", "")):
+            with self.subTest(program=program):
+                first: dict[str, object] = {"pid": pid, "name": program}
+                second = {**first, "argv": [program, script]} if script else first
+                replies = [{"process_info": {"shell_pid": 990002, "foreground_process_group_id": pid,
+                            "foreground_processes": [process]}} for process in (first, second)]
+                with (patch.object(self.client, "result", side_effect=replies) as reads,
+                      patch.object(herdr, "native_process", return_value=native) as read_native,
+                      redirect_stderr(io.StringIO()) as errors):
+                    scan = self.client.scan_row_panes(staff.snapshot(), [pane])
+                self.assertEqual(reads.call_args_list, [call("pane", "process-info", "--pane", "p2")] * 2)
+                if script:
+                    self.assertEqual(scan, herdr.RowPaneScan({self.rows["worker"].id: [pane]}, []))
+                    self.assertEqual(errors.getvalue(), "")
+                    read_native.assert_called_once_with(pid, "codex", current)
+                else:
+                    self.assertEqual(scan.found, {})
+                    self.assertEqual(len(scan.unknown), 1)
+                    self.assertFalse(scan.unknown[0].starting)
+                    self.assertIn("agent argv is unavailable", errors.getvalue())
+                    read_native.assert_not_called()
 
     def test_transfer_continues_for_a_proved_tab_and_keeps_an_unknown_tab(self) -> None:
         unknown = dict(self.client.tabs[2])
