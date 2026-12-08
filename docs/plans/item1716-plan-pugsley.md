@@ -185,9 +185,9 @@ gomez's switch review found three blockers in `restore_for_switch`. Fix them in 
 
 **As built:** on branch `pugsley-w3g` (`d9d709ffe8`) from Phase 3f (`c415cc214f`). A switch on one host stages the revision and restores from the local staged revision, checked by its SHA-256 and predecessor link. The peer copy is a later backup and never fails the switch. A cross-host switch keeps the peer route. If the launch host is unknown at export, the export stages locally and restore uses the proved destination host. `preflight_for_switch(*, members)` checks the permanent export refusals before the first stop, takes no claim and writes nothing; only a cross-host switch checks the peer.
 
-### Phase 3h — In-place restore keeps the director's run files  · status: todo
+### Phase 3h — In-place restore keeps the director's run files  · status: done
 
-On branch `pugsley-w3h` from Phase 3g (`d9d709ffe8`). An in-place restore (same run, same host) skips the run artifact write and compare, so a director write between export and Retry does not refuse each Retry. A relocated restore keeps the compare. Only `state_backup_peer.py` and `test_state_backup.py` change.
+**As built:** on branch `pugsley-w3h` (`1e573b9ed2`), one commit on Phase 3g (`d9d709ffe8`). An in-place restore (same run, same host) skips the run artifact write and compare, so a Retry after a director write keeps the director's bytes. A relocated restore keeps the compare. Matching recorded host names skip the alias lookup.
 
 ### Phase 4 — Resolve console owners and attribute usage  · status: done
 
@@ -383,9 +383,9 @@ Start jobs from producer, showrunner and unit callers on both families. Include 
 
 Run the four added suites for the direct command, showrunner guard, side pane and kill action. Run `scripts.direct.test_verify_python_starts` and `scripts.direct.test_verify_wait_holder`. Check both registered showrunner hooks and the native read-only launch arguments. Check the board guide’s `designer` and `verification` mappings. Run `scripts.agents.test_restart` with an ordinary `review` dispatch as the successful Codex control. Keep the separate invalid `impl` profile and its refusal. Check the accepted review worker restarts exactly once. Run the Astra work, Astra review, worker admission, Berth hook and behavior review suites. Run the affected gate. Require the owner’s live guide receipt, both host cutover receipts and zero active callers of retired entries across tracked files, installed skills and the package manifest.
 
-### Phase 5r — Document job repairs  · status: todo
+### Phase 5r — Document job repairs  · status: done
 
-On `pugsley-w5`. brain's review of `9282a075e1` (F1–F10): a caller with no staff row stays on the legacy review route until Phase 5b; the live `/astra_review` text stays as on main; the job uses the account home with no credential copy; `staff.runtime_id` and `_profile_edit` keep main's live cost and errors; a job has an end and keeps its reply; retry and cleanup fixes; the job code moves to its own module; names say "document job". Phase 5a has no go until this phase passes.
+**As built:** on `pugsley-w5` (`60f4c3a592`), with 3g and gomez phase 14 (`530ceb9c7e`) merged. A caller with no staff row keeps the legacy review route; `/astra_review` text is as on main; a job runs in the selected account home with no credential copy; `staff.runtime_id` and `_profile_edit` behave as on main. A job gets one reminder after a turn end without `DONE`, then a time limit that records an interruption and keeps the transcript. Retries refuse changed input content; one open designer job for each plan path. The job code is in `scripts/production/document_job.py`; names use `DOCUMENT_JOB` and `document-jobs`.
 
 ### Phase 5s — Document job repairs, round 2  · status: todo
 
