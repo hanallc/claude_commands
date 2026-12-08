@@ -299,7 +299,7 @@ nate, 18:43 EST Dec 7 (brain tab): "implement the showrunner setting and make th
 
 **Binds later work:** the 6b publication runs the migration on the live file. Phase 5 item 9 holds the three Phase 9 minors.
 
-### Phase 10 — Restore evidence before a test-role switch publishes its owner  · status: todo
+### Phase 10 — Restore evidence before a test-role switch publishes its owner  · status: done
 
 **Depends on:** Phase 9; pugsley phase 3b (`scripts/backup/state_backup_peer.py`, tip from pugsley)
 

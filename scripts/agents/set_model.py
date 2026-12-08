@@ -1268,7 +1268,7 @@ def _restore_profile_row(change: ProfileRowRollback) -> None:
 
 def _apply_profile_member(member: PreparedProfileMember, expected: ProfileMemberResult, prepared: PreparedProfileMove,
                           target: ProfileMoveTarget, operation: str,
-                          rollback_rows: dict[str, ProfileRowRollback]) -> ProfileMemberResult:
+                          rollback_rows: dict[str, ProfileRowRollback], *, retain_claim: bool) -> ProfileMemberResult:
     from scripts.agents import stop_resume
 
     result = expected.copy()
@@ -1292,7 +1292,7 @@ def _apply_profile_member(member: PreparedProfileMember, expected: ProfileMember
             expected["revision"], before, publish_profile=lambda: _publish_named_edit(member.edit, member.profile_role),
             verify_profile=lambda: _verify_switch_profile(member, expected, source, remove_override=target.remove_override),
             restore_profile=lambda: _restore_profile_row(rollback_rows[row.id]),
-            pin_account=bool(target.account))
+            pin_account=bool(target.account), retain_claim=retain_claim)
         if isinstance(switched, stop_resume.ProfileSwitchPending):
             result["status"], result["reason"] = "pending", switched.reason
             return result
@@ -1315,6 +1315,25 @@ def _apply_profile_member(member: PreparedProfileMember, expected: ProfileMember
     return result
 
 
+def _profile_family_changes(member: ProfileMemberResult) -> bool:
+    return member["actual_profile"]["family"] != member["profile"]["family"]
+
+
+def _switch_request(member: ProfileMemberResult, operation: str) -> moves.MemberMoveRequest:
+    return moves.MemberMoveRequest(operation, member["revision"], member["account"], moves.ProfileFamilyMove.SWITCH)
+
+
+def _finish_group_profile_switch(scope: ProfileMoveScope, result: ModelPreview, operation: str) -> None:
+    """Release group claims after the submission saves a terminal result."""
+    if scope.member:
+        return
+    requests = {staff.StaffId(member["owner"]): _switch_request(member, operation)
+                for member in result.get("members", [])
+                if member["status"] in ("confirmed", "rolled back") and _profile_family_changes(member)}
+    if requests:
+        moves.finish_profile_switch_group(requests)
+
+
 def apply_move(preview_id: str, request_id: str, *, scope: ProfileMoveScope, target: ProfileMoveTarget) -> ProfileMoveResult:
     """Apply the bound submission or return its saved terminal result."""
     if not preview_id or not request_id:
@@ -1325,6 +1344,7 @@ def apply_move(preview_id: str, request_id: str, *, scope: ProfileMoveScope, tar
     saved = moves.read_profile_submission(request_id, inputs, preview_id)
     if saved is not None and saved.result:
         result = cast(ModelPreview, json.loads(saved.result))
+        _finish_group_profile_switch(scope, result, saved.operation_id)
         return ProfileMoveResult(result, result.get("exit_code", 0))
     if saved is not None and not target.effort and not target.remove_override:
         saved_preview = cast(ModelPreview, json.loads(saved.preview))
@@ -1374,19 +1394,29 @@ def apply_move(preview_id: str, request_id: str, *, scope: ProfileMoveScope, tar
     with moves.claim_profile_submission(request_id, inputs, preview_id, json.dumps(preview, sort_keys=True)) as submission:
         if submission.result:
             result = cast(ModelPreview, json.loads(submission.result))
+            _finish_group_profile_switch(scope, result, submission.operation_id)
             return ProfileMoveResult(result, result.get("exit_code", 0))
         report = preview.copy()
         report["operation_id"] = submission.operation_id
         terminal = True
         if prepared.members:
+            from scripts.agents import stop_resume
+
+            retain_claim = not scope.member
             rollback_rows = cast(dict[str, ProfileRowRollback], json.loads(submission.progress)) if submission.progress else {
                 str(member.row.id): _profile_row_rollback(member.edit, expected_members[member.row.id], resumed=saved is not None)
                 for member in prepared.members
-                if expected_members[member.row.id]["actual_profile"]["family"] != expected_members[member.row.id]["profile"]["family"]}
+                if _profile_family_changes(expected_members[member.row.id])}
             if rollback_rows and not submission.progress:
                 submission = moves.record_profile_submission_progress(submission, json.dumps(rollback_rows, sort_keys=True))
+            if retain_claim:
+                for member in prepared.members:
+                    expected = expected_members[member.row.id]
+                    if _profile_family_changes(expected) and not isinstance(member.row.paused, staff.Paused):
+                        _ = stop_resume.admit_profile_switch(member.row, _switch_request(expected, submission.operation_id))
             outcomes = [_apply_profile_member(member, expected_members[member.row.id], prepared,
-                                              target, submission.operation_id, rollback_rows) for member in prepared.members]
+                                              target, submission.operation_id, rollback_rows, retain_claim=retain_claim)
+                        for member in prepared.members]
             report["members"] = outcomes
             terminal = all(item["status"] != "pending" for item in outcomes)
             code = int(any(item["status"] in ("pending", "rolled back") for item in outcomes))
@@ -1404,6 +1434,7 @@ def apply_move(preview_id: str, request_id: str, *, scope: ProfileMoveScope, tar
         report["exit_code"] = code
         if terminal:
             moves.finish_profile_submission(submission, json.dumps(report, sort_keys=True))
+            _finish_group_profile_switch(scope, report, submission.operation_id)
         return ProfileMoveResult(report, code)
 
 
