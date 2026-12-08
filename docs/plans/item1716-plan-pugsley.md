@@ -195,7 +195,15 @@ gomez's switch review found three blockers in `restore_for_switch`. Fix them in 
   5. One silent local staff read for each unnamed Mac caller of `/new_item`.
   6. One staff read for each scheduled notice.
 
-### Phase 5a — Replace persistent design sessions with ad hoc jobs (specs 1–9)  · status: todo
+### Phase 5a — Replace persistent design sessions with ad hoc jobs (specs 1–9)  · status: done
+
+**As built:** on branch `pugsley-w5` (`9282a075e1`), with wednesday-p6b `086436677f` and `9a9cb6f9ec` merged. Every new route is for test roles; live roles keep main's routes.
+- `scripts/production/worker.py`, `worker_admission.py`, `scripts/direct/assign.py`: a document job (designer, reviewer, behavior review) starts a fresh native worker from a saved brief. The job keeps its own launcher and receipt. A transcript `DONE` proves completion after resume; a proved no-start permits a retry; a lost pane records an interruption and cleans up. Retry identity is the saved request fields. Large documents go in a private file. Codex shell tools are off for both job roles.
+- `scripts/message/send.py`, `scripts/production/broadcast.py`, `staff.py`: once-per-key receipts carry acceptance and settlement times through peer export and import. Broadcast replay uses the saved recipients.
+- `scripts/agents/stop_resume.py`, `set_model.py`, `scripts/herdr/pane_moves.py`: active jobs go through job cleanup and keep their saved profiles. A job move does not wait.
+- Native proof on private fixtures: resume, permitted edit and fixture cutover pass for Claude and Codex. The two-host cutover receipts, the owner's live guide receipt and the zero-caller check belong to Phase 5b.
+
+The Work Order below stays for Phase 5b (specs 10–15).
 
 **Split:** Phase 5a builds specs 1–9, the private test-role job path, on `pugsley-w5` (Phase 3b merged with Phase 4). Phase 5b builds specs 10–15. The Work Order below covers both. In Phase 5a, `scripts/lib/models_registry.py`, `scripts/herdr/worker_panes.py`, `scripts/agents/stop_resume.py` and `scripts/agents/set_model.py` stay with their owners.
 
