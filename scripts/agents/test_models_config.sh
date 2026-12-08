@@ -987,6 +987,124 @@ admin() {
         bash "$SCRIPT_DIR/default_models.sh" "$@"
 }
 
+test_installed_default_models_output() (
+    local baseline="$TEST_DIR/origin-main" current="$TEST_DIR/installed-current" baseline_revision
+    local failure_bin="$TEST_DIR/failed-mktemp" scenario command_path config_file
+    local expected_status command_args baseline_status current_status
+    local -a args=()
+    CONF_DIR="$TEST_DIR/installed-format"
+    unset MODELS_LAUNCH_CONFIGURATION MODELS_REGISTRY_EDIT_BASE
+    unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR
+    mkdir -p "$baseline" "$current" "$CONF_DIR" "$failure_bin"
+    git -C "$CONF_DIR" init -q --template=
+    baseline_revision="$(git -C "$SCRIPT_DIR/../.." rev-parse --verify refs/remotes/origin/main)" \
+        || fail "could not resolve origin/main for the installed-format comparison"
+    git -C "$SCRIPT_DIR/../.." archive "$baseline_revision" scripts config | tar -x -C "$baseline" \
+        || fail "could not extract the scripts and config from origin/main"
+    cp "$TEST_DIR/production.conf" "$baseline/models.conf"
+    write_test_registry "$baseline/models.conf" --update \
+        --replace-section direct.codex --replace-section direct.claude \
+        assignments/direct=codex assignments/cli=codex \
+        direct.codex/test=gpt-old:high direct.claude/test=opus:high
+    cat > "$baseline/cli.conf" <<'EOF'
+# agent: codex
+merge_branch.codex.model=gpt-old:high
+
+# agent: claude
+merge_branch.claude.model=opus:high
+EOF
+    cat > "$failure_bin/mktemp" <<'EOF'
+#!/usr/bin/env bash
+echo 'mktemp: fixture refused temporary file creation' >&2
+exit 1
+EOF
+    chmod +x "$failure_bin/mktemp"
+    cp "$baseline/models.conf" "$baseline/cli.conf" "$current/"
+
+    while IFS='|' read -r expected_status command_args scenario; do
+        read -r -a args <<< "$command_args"
+        command_path="$PATH"
+        case "$scenario" in
+            mktemp-failure) command_path="$failure_bin:$PATH" ;;
+            unrelated-tier)
+                for config_file in "$baseline/models.conf" "$current/models.conf"; do
+                    write_test_registry "$config_file" --update --replace-section role_service_tiers \
+                        role_service_tiers/designer=flex
+                done
+                ;;
+            invalid-cli-family)
+                for config_file in "$baseline/cli.conf" "$current/cli.conf"; do
+                    printf '\nfamily=codex\nmerge_branch.family=invalid\n' >> "$config_file"
+                done
+                ;;
+        esac
+        cp "$baseline/models.conf" "$baseline/cli.conf" "$CONF_DIR/"
+        baseline_status=0
+        PATH="$command_path" MODELS_CONFIG_TIER_ONLY=1 XDG_STATE_HOME="$baseline/state" \
+            bash "$baseline/scripts/agents/default_models.sh" \
+            ${args[@]+"${args[@]}"} > "$baseline/stdout" 2> "$baseline/stderr" || baseline_status=$?
+        cp "$CONF_DIR/models.conf" "$CONF_DIR/cli.conf" "$baseline/"
+
+        cp "$current/models.conf" "$current/cli.conf" "$CONF_DIR/"
+        current_status=0
+        PATH="$command_path" MODELS_CONFIG_TIER_ONLY=1 XDG_STATE_HOME="$current/state" admin ${args[@]+"${args[@]}"} \
+            > "$current/stdout" 2> "$current/stderr" || current_status=$?
+        cp "$CONF_DIR/models.conf" "$CONF_DIR/cli.conf" "$current/"
+
+        [[ "$baseline_status" == "$expected_status" && "$current_status" == "$expected_status" ]] \
+            || fail "default_models.sh $command_args exit status: origin/main=$baseline_status current=$current_status expected=$expected_status"
+        for config_file in stdout stderr models.conf cli.conf; do
+            cmp "$baseline/$config_file" "$current/$config_file" \
+                || fail "default_models.sh $command_args changed installed $config_file"
+        done
+        case "$scenario" in
+            mktemp-failure)
+                [[ ! -s "$current/stdout" && "$(< "$current/stderr")" == 'mktemp: fixture refused temporary file creation' ]] \
+                    || fail "the tier edit continued after mktemp failed"
+                ;;
+            invalid-cli-family)
+                grep -Fq 'ERROR: cli.merge_branch: no valid CLI family' "$current/stderr" \
+                    || fail "CLI status omitted the invalid family error"
+                grep -Eq '^task=cli\.merge_branch family=claude .* active=no tier=-' "$current/stdout" \
+                    || fail "CLI status omitted the dormant Claude row"
+                grep -Fxq '# current family: codex' "$current/stdout" || fail "CLI status omitted the default family"
+                grep -q '^Usage: default_models.sh ' "$current/stdout" || fail "CLI status omitted usage"
+                ;;
+        esac
+    done <<'EOF'
+0|
+0|skills
+0|production
+1|production codex
+0|codex
+0|gpt-test
+0|ordinary claude
+0|ordinary gpt-test
+0|ordinary.work opus:xhigh
+0|ordinary.work fast
+0|ordinary.work inherit
+0|ordinary flex
+0|ordinary inherit
+0|fast
+0|inherit
+0|direct.test gpt-test:medium
+0|cli.merge_branch sonnet:medium
+1|ordinary.work fast|mktemp-failure
+0|direct.test fast|unrelated-tier
+0|cli|invalid-cli-family
+EOF
+    grep -Fxq '[direct.codex] test=gpt-test:medium' < <(registry_records < "$current/models.conf") \
+        || fail "installed worker edit missed its legacy pair"
+    grep -Fxq 'merge_branch.claude.model=sonnet:medium' "$current/cli.conf" \
+        || fail "installed CLI edit missed cli.conf"
+    grep -Fxq '[direct.options] codex_service_tier.test=fast' < <(registry_records < "$current/models.conf") \
+        || fail "an unrelated designer tier redirected the installed worker tier edit"
+    if grep -q '^\[role_service_tiers\] worker\.test=' < <(registry_records < "$current/models.conf"); then
+        fail "the installed worker tier edit also wrote a role tier"
+    fi
+    printf 'models_config installed output matches origin/main (%s)\n' "$baseline_revision"
+)
+
 assert_production_refusal() {
     local output
     models_registry_text > "$TEST_DIR/production-before.conf"
@@ -1043,6 +1161,7 @@ agents_resolve production.director
 test_registry_edit_refreshes_readers
 test_changed_registry_file_refreshes_readers
 test_resolve_reads_registry_once
+test_installed_default_models_output
 test_inherited_editor_writes_without_catalog_sync
 test_spaced_keys_and_shell_quoting
 test_editor_uses_matching_text_and_values_after_a_concurrent_edit
@@ -1104,7 +1223,7 @@ EOF
 test_canonical_profiles
 
 test_default_models_role_writes() (
-    local fixture_dir="$1" profiles_before output task expected
+    local fixture_dir="$1" profiles_before output task expected stale_tier_base
     mkdir -p "$fixture_dir"
     unset MODELS_LAUNCH_CONFIGURATION MODELS_REGISTRY_EDIT_BASE
     write_test_registry "$fixture_dir/models.conf" --replace-provided-sections \
@@ -1150,6 +1269,12 @@ test_default_models_role_writes() (
     cp "$fixture_dir/before-quota.conf" "$fixture_dir/models.conf"
 
     check_write '# current family: codex' direct.impl codex:gpt-test:medium flex direct codex
+    check_write 'task=production.director family=codex agent=gpt-old effort=medium active=yes' \
+        production.director codex:gpt-old:medium '' production codex
+    [[ "$(_models_registry_get roles unit)" == codex:gpt-old:medium \
+        && "$(_models_registry_get assignments production)" == claude ]] \
+        || fail "the scoped family switch must update the unit role and keep the production assignment"
+    check_write '# current family: claude' production.director claude:opus:high '' production claude
     check_write $'# switched every function to codex\n# kept legacy production assignments on claude: its only set' \
         production.director codex:gpt-old:medium '' codex
     check_write '# switched every function to claude' production.director claude:opus:high '' claude
@@ -1185,23 +1310,46 @@ EOF
     [[ "$AGENT_FAMILY:$AGENT_MODEL:$AGENT_EFFORT" == claude:sonnet:high ]] || fail "a sweep changed the named unit"
 
     write_test_registry "$fixture_dir/models.conf" --update --replace-section production.codex
-    cp "$fixture_dir/models.conf" "$TEST_DIR/before-role-refusal.conf"
-    if output="$(admin production codex 2>&1)"; then
-        fail "a family switch without a target model succeeded"
+    cp "$fixture_dir/models.conf" "$fixture_dir/before-kept-role.conf"
+    check_write '# kept [roles] unit on claude: no codex pair for production.director' \
+        production.director claude:sonnet:max '' production codex
+    cmp "$fixture_dir/before-kept-role.conf" "$fixture_dir/models.conf" \
+        || fail "the scoped switch changed the registry when it kept the unit"
+    if output="$(admin direct.impl i1716-missing-model:high 2>&1)"; then
+        fail "a role pair with an unknown model succeeded"
     fi
-    [[ "$output" == *'[roles] unit'*'default_models.sh production.director'* ]] || fail "wrong refusal: $output"
-    cmp "$TEST_DIR/before-role-refusal.conf" "$fixture_dir/models.conf" || fail "the refusal changed the registry"
+    [[ "$output" == 'ERROR: unknown or ambiguous model i1716-missing-model.' ]] \
+        || fail "the unknown model must give one error: $output"
     if output="$(admin direct.impl sonnet:xhigh 2>&1)"; then
         fail "a cross-family pair with an unsupported effort succeeded"
     fi
     [[ "$output" == *"effort 'xhigh' is not allowed for agent 'sonnet'"* \
         && "$output" == *'[roles] worker.implement'*'default_models.sh direct.impl AGENT[:EFFORT]'* ]] \
         || fail "the rejected pair omitted the catalog error or deciding row: $output"
-    cmp "$TEST_DIR/before-role-refusal.conf" "$fixture_dir/models.conf" || fail "the rejected pair changed the registry"
+    cmp "$fixture_dir/before-kept-role.conf" "$fixture_dir/models.conf" || fail "the rejected pair changed the registry"
+    check_write '# current family: claude' ordinary.work claude:opus:medium '' ordinary claude
+    check_write '# kept [roles] unit on claude: no codex pair for production.director' \
+        production.director claude:sonnet:max '' codex
+    [[ "$(_models_registry_get roles unit)" == claude:sonnet:max ]] || fail "the family sweep changed the kept unit role"
+    agents_resolve ordinary.work
+    [[ "$AGENT_FAMILY" == codex ]] || fail "the kept unit role stopped the family sweep"
     check_write '# updated roles.unit' production.director codex:gpt-test:medium '' production.director gpt-test:medium
     output="$(admin production)"
     [[ "$output" == *'active family, even for a pinned function.'*'function refuses a pair from another family.'* ]] \
         || fail "pinned pair help did not cover both formats"
+
+    write_test_registry "$fixture_dir/models.conf" --update \
+        roles/unit=claude:sonnet:max roles/showrunner=claude:opus:high production.codex/director=gpt-old:medium
+    cp "$fixture_dir/models.conf" "$fixture_dir/before-production-switch.conf"
+    check_write '# kept [roles] showrunner on claude: no codex pair for production.showrunner' \
+        production.director codex:gpt-old:medium '' production codex
+    [[ "$(_models_registry_get roles showrunner)" == claude:opus:high ]] \
+        || fail "the scoped switch changed the kept showrunner"
+    cp "$fixture_dir/before-production-switch.conf" "$fixture_dir/models.conf"
+    check_write '# kept [roles] showrunner on claude: no codex pair for production.showrunner' \
+        production.director codex:gpt-old:medium '' codex
+    [[ "$(_models_registry_get roles showrunner)" == claude:opus:high ]] \
+        || fail "the full sweep changed the kept showrunner"
 
     write_test_registry "$fixture_dir/models.conf" --update --replace-section direct.claude \
         assignments/direct.impl=codex roles/worker.implement=claude:sonnet:medium \
@@ -1219,12 +1367,66 @@ EOF
     check_write '# set [role_service_tiers] worker.test=fast' direct.test codex:gpt-old:medium fast direct.test fast
     check_write '# cleared [role_service_tiers] worker.test' direct.test codex:gpt-old:medium flex direct.test inherit
     write_test_registry "$fixture_dir/models.conf" --update --replace-section roles
-    check_write '# set [direct.options] codex_service_tier.test=fast — live' \
-        direct.test codex:gpt-old:medium flex direct.test fast
-    [[ "$(_models_registry_get direct.options codex_service_tier.test)" == fast \
-        && -z "$(_models_registry_get role_service_tiers worker.test)" ]] || fail "legacy tier edit chose the wrong row"
+    check_write '# set [role_service_tiers] worker.test=fast' direct.test codex:gpt-old:medium fast direct.test fast
+    [[ "$(_models_registry_get role_service_tiers worker.test)" == fast \
+        && -z "$(_models_registry_get direct.options codex_service_tier.test)" ]] \
+        || fail "the tier edit without a role profile chose the wrong row"
+    output="$(PS4='+ ' bash -x "$SCRIPT_DIR/default_models.sh" direct.test inherit \
+        2> "$fixture_dir/tier-edits.trace")" || fail "the tier clear without a role profile failed"
+    [[ "$output" == *'# cleared [role_service_tiers] worker.test'* ]] || fail "wrong tier clear receipt: $output"
+    [[ "$(awk '/^[+]+ _agents_role_tier_edits / { count++ } END { print count + 0 }' "$fixture_dir/tier-edits.trace")" == 1 ]] \
+        || fail "the command must compute the role tier edits once"
+    agents_resolve direct.test
+    [[ "$AGENT_SERVICE_TIER" == flex && -z "$(_models_registry_get role_service_tiers worker.test)" ]] \
+        || fail "the tier clear without a role profile must restore the worker tier"
+
+    write_test_registry "$fixture_dir/models.conf" --update role_service_tiers/worker=fast role_service_tiers/worker.test=fast
+    stale_tier_base="$("$SCRIPT_DIR/../lib/py" - "$fixture_dir/models.conf" <<'PYTHON'
+from pathlib import Path
+import sys
+
+from scripts.lib.models_registry import RegistryEditBase
+
+path = Path(sys.argv[1])
+base = RegistryEditBase(path, path.read_text(), ())
+print(base.environment({})["MODELS_REGISTRY_EDIT_BASE"])
+PYTHON
+    )"
+    write_test_registry "$fixture_dir/models.conf" --update role_service_tiers/worker=flex role_service_tiers/worker.test=flex
+    output="$(MODELS_REGISTRY_EDIT_BASE="$stale_tier_base" admin direct.test fast)" \
+        || fail "the retry from a stale tier snapshot failed"
+    [[ "${output%%$'\n'*}" == '# kept [role_service_tiers] worker.test=flex' \
+        && "$output" == *'task=direct.test family=codex agent=gpt-old effort=medium active=yes tier=flex'* \
+        && "$(_models_registry_get role_service_tiers worker.test)" == flex ]] \
+        || fail "the tier retry reported a value other than the saved tier: $output"
+    output="$(MODELS_REGISTRY_EDIT_BASE="$stale_tier_base" admin direct fast)" \
+        || fail "the function-wide retry from a stale tier snapshot failed"
+    [[ "${output%%$'\n'*}" == '# kept [role_service_tiers] worker=flex' \
+        && "$output" != *'# set codex_service_tier=fast for direct'* \
+        && "$output" == *'task=direct.test family=codex agent=gpt-old effort=medium active=yes tier=flex'* \
+        && "$(_models_registry_get role_service_tiers worker)" == flex \
+        && -z "$(_models_registry_get role_service_tiers worker.test)" ]] \
+        || fail "the function-wide retry reported a value other than the saved tier: $output"
     check_write '# updated [direct.claude] direct.test — dormant' direct.test codex:gpt-old:medium flex direct.test sonnet:high
     [[ "$(_models_registry_get direct.claude test)" == sonnet:high ]] || fail "pair edit missed the dormant family row"
+
+    write_test_registry "$fixture_dir/models.conf" --update --replace-section assignments \
+        roles/worker.test=codex:gpt-old:medium
+    output="$(admin direct)" || fail "could not display the role-only function"
+    [[ "$output" == $'task=direct.test family=codex agent=gpt-old effort=medium active=yes tier=flex\n# current family: codex\n'* ]] \
+        || fail "the role-only function omitted its active row or current family: $output"
+    [[ "$(admin skills)" == direct ]] || fail "the skills list omitted the role-only function"
+
+    write_test_registry "$fixture_dir/models.conf" --update \
+        assignments/direct.impl=claude direct.claude/impl=opus:medium
+    agents_resolve direct.impl
+    [[ "$AGENT_FAMILY:$AGENT_MODEL:$AGENT_EFFORT" == claude:opus:medium ]] \
+        || fail "the launch resolver missed the exact legacy assignment"
+    output="$(admin direct)" || fail "could not display mixed role and assigned tasks"
+    [[ "$output" == *'task=direct.impl family=claude agent=opus effort=medium active=yes'* \
+        && "$output" == *'task=direct.test family=codex agent=gpt-old effort=medium active=yes'* \
+        && "$output" == *'# current family: mixed (overrides: impl=claude)'* ]] \
+        || fail "function status missed an active task or the mixed family: $output"
 )
 role_fixture_dir="$TEST_DIR/i1716-00e4a339-9-role-writes"
 CONF_DIR="$role_fixture_dir" test_default_models_role_writes "$role_fixture_dir"
