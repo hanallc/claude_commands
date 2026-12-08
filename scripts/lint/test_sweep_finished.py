@@ -16,7 +16,7 @@ from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager, ExitStack, nullcontext, redirect_stderr, redirect_stdout
 from pathlib import Path
-from typing import cast, override
+from typing import ClassVar, cast, override
 from unittest import mock
 from uuid import uuid4
 
@@ -32,7 +32,7 @@ from scripts.lint.test_removal_bwrap import CANARY
 from scripts.mac_test import floor_claims
 from scripts.production import staff
 from scripts.production.staff_test_support import fixture_member, isolated_staff_file
-from scripts.worktree import finished_worktrees
+from scripts.worktree import finished_worktrees, worktrees
 
 # This exceeds the highest assignable PID on Linux and macOS.
 FIRST_FIXTURE_PID = 2**22
@@ -722,6 +722,34 @@ class FinishedWorktreeTests(unittest.TestCase):
         records = "".join(path.read_text() for path in (self.base / "buildlog").rglob("*.jsonl"))
         self.assertIn('"finished worktree"', records)
 
+    def ignore(self, *patterns: str) -> Path:
+        exclude = self.source / ".git/info/exclude"
+        exclude.parent.mkdir(exist_ok=True)
+        with exclude.open("a", encoding="utf-8") as output:
+            _ = output.write("".join(f"{pattern}\n" for pattern in patterns))
+        return self.workspace / "proof/unit/landed"
+
+    def test_remove_mode_keeps_a_worktree_with_an_ignored_file_that_no_tool_makes_again(self) -> None:
+        landed = self.ignore("handoff.md")
+        _ = (landed / "handoff.md").write_text(CANARY)
+        printed = self.sweep("remove")
+        self.assertNotIn(f"removed worktree {str(landed)!r}", printed)
+        self.assertNotIn(f"{landed} (sweep, finished worktree)", printed)
+        self.assertEqual((landed / "handoff.md").read_text(), CANARY)
+        self.assertEqual(worktrees.ignored_files_check(landed),
+                         worktrees.Kept(landed, "ignored files that only the worktree holds: handoff.md"))
+
+    def test_remove_mode_removes_a_worktree_with_only_regenerated_ignored_files(self) -> None:
+        landed = self.ignore("__pycache__/", ".pytest_cache/", ".direnv/", "/target")
+        for folder in ("scripts/__pycache__", ".pytest_cache", ".direnv"):
+            (landed / folder).mkdir(parents=True)
+            _ = (landed / folder / "cache").write_text("cache")
+        (landed / "target").symlink_to(self.base / "output")
+        self.assertIsInstance(worktrees.ignored_files_check(landed), worktrees.Clean)
+        printed = self.sweep("remove")
+        self.assertIn(f"removed worktree {str(landed)!r}", printed)
+        self.assertFalse(landed.exists())
+
     def test_remove_mode_keeps_a_worktree_that_became_a_unit_home_after_the_list(self) -> None:
         units = self.workspace / "proof/unit"
         listed = sweep.finished_worktree_rows
@@ -787,6 +815,8 @@ class FinishedWorktreeTests(unittest.TestCase):
 
 
 class FinishedNumberedCopyTests(unittest.TestCase):
+    # The bubblewrap test clears this flag, so its inner run uses the real process check.
+    fixed_process_check: ClassVar[bool] = True
     root: Path = Path()
     source: Path = Path()
     settings: Path = Path()
@@ -806,8 +836,9 @@ class FinishedNumberedCopyTests(unittest.TestCase):
         staff_file = self.root / "staff.json"
         _ = staff_file.write_text(staff.StaffSnapshot(()).encode())
         _ = self.enterContext(isolated_staff_file(staff_file, {}))
-        _ = self.enterContext(mock.patch.object(
-            tmp_sweep, "removal_process_paths", return_value=tmp_sweep.ProcessUsesKnown([])))
+        if self.fixed_process_check:
+            _ = self.enterContext(mock.patch.object(
+                tmp_sweep, "removal_process_paths", return_value=tmp_sweep.ProcessUsesKnown([])))
         _ = self.enterContext(private_mac_process_reads())
         self.source = self.root / "proof"
         self.source.mkdir()
@@ -1160,6 +1191,9 @@ import unittest
 
 sys.path.insert(0, sys.argv.pop(1))
 os.environ["PATH"] = sys.argv.pop(1) + os.pathsep + os.environ["PATH"]
+from scripts.lint.test_sweep_finished import FinishedNumberedCopyTests
+
+FinishedNumberedCopyTests.fixed_process_check = False
 unittest.main(module=None)
 """,
             str(LINUX_CHECKOUT), str(Path(git).resolve().parent),

@@ -5791,6 +5791,8 @@ def authorized_removal_parent(path: Path, *, root: Path | UseConfiguredValue = U
     if ".." in path.parts:
         raise RemovalTreeChanged(f"{path}: a removal path cannot contain '..'")
     alias, real, build = _removal_roots(path, root)
+    if not path.is_relative_to(alias):
+        raise RemovalTreeChanged(f"{path}: the removal path is outside {alias}")
     canonical = real / path.relative_to(alias)
     in_lock_tree = any(canonical.is_relative_to(build / name) for name in (_UNIT_LOCKS, _CLAIM_LOCKS))
     if (canonical in (real, build, Path("/build")) or not canonical.name
