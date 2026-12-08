@@ -83,7 +83,11 @@ The weekly balance used for the forecast must come from the current weekly windo
 An in-use Claude account qualifies when its remaining weekly quota is at or below the threshold and the forecast falls before its weekly reset.
 The quota check sends at most one expiry push per account per weekly period.
 Both pushes stay silent when each Claude group on the account has a queued move to a target with capacity.
-The expiry push still sends if a target reset will start the move after the forecast run-out time.
+The expiry push still sends if the move cannot start before the forecast run-out time.
+A Fable trigger covers an all-models forecast only when the saved Fable reading already meets the trigger.
+For an all-models trigger, the forecast gives the time when the source reaches the threshold.
+The check includes any remaining hold time after the trigger.
+An unstarted half-point hold does not have a confirmed end time.
 The check includes producers, showrunners, and units.
 Role history removes consumed entries from coverage.
 The pushes still send if the move queue or role history is unavailable.

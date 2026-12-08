@@ -1112,19 +1112,23 @@ def _claude_reminder_target_problem(
         destination = accounts.NamedAccount(label, accounts.claude_account_dir(label))
     except accounts.AccountsError:
         return "the account note is missing or has no readable login"
-    identity = accounts.move_target_sign_in(destination, now)
-    if isinstance(identity, accounts.MoveRefused):
-        if identity.reason.endswith("Login end date is unknown."):
-            return "the login end date is unknown"
-        return identity.reason.partition("; sign in first")[0].removeprefix("accounts: ").removeprefix(label + " ")
-    if not families or refusals.UNKNOWN_FAMILY in families:
-        return "the role model is unknown"
-    usage = saved.get(usage_store.key("Claude", identity.login), {})
+    login = accounts.read_move_target_login(destination)
+    if isinstance(login, accounts.MoveRefused):
+        return login.reason.partition("; sign in first")[0].removeprefix("accounts: ").removeprefix(label + " ")
+    if isinstance(login.end, agent_accounts.LoginEndUnknown):
+        return "the login end date is unknown"
+    if isinstance(login.end, agent_accounts.LoginEndKnown) and login.end.at <= now:
+        return "the login expired"
+    usage = saved.get(usage_store.key("Claude", login.identity.login), {})
     outcome = usage_store.latest_read_outcome(usage)
     if outcome is agent_accounts.UsageReadOutcome.STALE_TOKEN:
         return "the last quota read found an expired login"
     if outcome is agent_accounts.UsageReadOutcome.NO_LOGIN_TOKEN:
         return "the last quota read found no login token"
+    if isinstance(login.end, accounts.MoveTargetTokensMissing):
+        return "has no sign-in on this machine"
+    if not families or refusals.UNKNOWN_FAMILY in families:
+        return "the role model is unknown"
     reading = refusals.usage_reading_with_age("claude", usage, now, stale_after)
     if isinstance(reading, refusals.NoReading):
         return "weekly quota is unavailable"
@@ -1145,7 +1149,7 @@ def _claude_reminder_target_problem(
     if needs_fable and fable == 0:
         return "no Fable weekly quota left"
     family = next(iter(families)) if len(families) == 1 else refusals.UNKNOWN_FAMILY
-    if refusals.blocking(held, "claude", identity.login, family, reading, now) is not None:
+    if refusals.blocking(held, "claude", login.identity.login, family, reading, now) is not None:
         return "an unresolved quota refusal"
     five_hour = reading.five_hour
     if isinstance(five_hour, refusals.ReadingWindow):
@@ -1172,8 +1176,59 @@ def _claude_reminder_history() -> role_map.RecordedAutoMoves | role_map.Unreadab
     return role_map.UnreadableAutoMoveHistory()
 
 
-def _claude_reminder_roles(account: str, roles: tuple[str, ...], now: datetime, *,
-                           empty_at: datetime | None = None) -> str | None:
+def _claude_reminder_timing_problem(
+    head: next_moves.ClaudeGroupMove, now: datetime, forecast: WeeklyForecast,
+    source_fable: refusals.ReadingWindow | refusals.NoWindow,
+    started: next_moves.StartedHold | next_moves.HoldNotStarted,
+) -> str | None:
+    """Check the earliest start that saved readings and the hold support."""
+    empty_at = forecast.empty_at
+    assert empty_at is not None
+    if isinstance(head.at_reset, next_moves.TargetReset):
+        if head.at_reset.at < empty_at:
+            return None
+        when = "at" if head.at_reset.at == empty_at else "after"
+        return f"the target resets {when} the forecast run-out time"
+
+    seconds_to_empty = (empty_at - now).total_seconds()
+    if head.measure is next_moves.QuotaMeasure.FABLE:
+        if isinstance(source_fable, refusals.NoWindow):
+            return "the source Fable quota is unavailable"
+        if source_fable.left > head.at_percent:
+            return "the source Fable quota is above the move threshold"
+        trigger_due = True
+    else:
+        trigger_due = forecast.remaining_percent <= head.at_percent
+    seconds_after_trigger = (seconds_to_empty if trigger_due
+                             else 3600 * head.at_percent / forecast.used_per_hour)
+
+    if isinstance(started, next_moves.StartedHold) and trigger_due:
+        hold_seconds = max(0, started.duration.minutes * 60 - (now - started.at).total_seconds())
+    elif isinstance(head.hold_mode, next_moves.FixedHold):
+        hold_seconds = head.hold_mode.minutes * 60
+    else:
+        return "the half-point hold has no confirmed end time"
+    if hold_seconds >= seconds_after_trigger:
+        return ("the hold ends at or after the forecast run-out time" if hold_seconds > 0
+                else "the move reaches its threshold at the forecast run-out time")
+    return None
+
+
+def _claude_reminder_started_holds(
+    heads: tuple[next_moves.NextMove, ...],
+) -> dict[str, next_moves.StartedHold]:
+    """Read hold state without starting a hold or repairing a move."""
+    from scripts.accounts import accounts, refusal_watch
+
+    try:
+        holds = refusal_watch.started_next_move_holds(heads)
+    except (accounts.AccountsError, OSError):
+        return {}
+    return {} if isinstance(holds, next_moves.WatchStateUnreadable) else holds
+
+
+def _claude_reminder_roles(note: AgentNote, roles: tuple[str, ...], now: datetime, *,
+                           forecast: WeeklyForecast | None = None) -> str | None:
     """Return the roles and move problems for a push, or None if all roles have capacity."""
     from scripts.accounts import accounts
 
@@ -1196,18 +1251,31 @@ def _claude_reminder_roles(account: str, roles: tuple[str, ...], now: datetime, 
         return roles_text
     saved = usage_store.load()
     stale_after = timedelta(minutes=accounts.read_account_settings().whole("usage_stale_minutes"))
+    source_fable: refusals.ReadingWindow | refusals.NoWindow = refusals.NoWindow()
+    started: dict[str, next_moves.StartedHold] = {}
+    if forecast is not None:
+        if any(head.measure is next_moves.QuotaMeasure.FABLE for head in heads.values()):
+            source = saved.get(usage_store.key("Claude", note.get("login") or ""), {})
+            reading = refusals.usage_reading_with_age("claude", source, now, stale_after)
+            source_fable = accounts.fable_weekly_reading(reading, now, stale_after)
+        held_heads = tuple(head for head in heads.values() if head.hold_mode != next_moves.FixedHold(0))
+        if held_heads:
+            started = _claude_reminder_started_holds(held_heads)
     try:
         held = refusals.load()
     except refusals.RefusalsError:
         return ", ".join(f"{group} → {head.to}: quota refusals are unavailable" for group, head in heads.items())
     problems: dict[str, str] = {}
     for group, head in heads.items():
-        if isinstance(head.at_reset, next_moves.TargetReset) and empty_at is not None and empty_at < head.at_reset.at:
-            problems[group] = f"{group} → {head.to}: the target resets after the forecast run-out time"
-            continue
+        if forecast is not None:
+            timing = _claude_reminder_timing_problem(head, now, forecast, source_fable,
+                                                    started.get(head.id, next_moves.HOLD_NOT_STARTED))
+            if timing is not None:
+                problems[group] = f"{group} → {head.to}: {timing}"
+                continue
         families = accounts.group_model_families(group)
         for label in (head.to, *head.fallback_targets):
-            if label == account:
+            if label == note.label:
                 problems[group] = f"{group} → {label}: already the current account"
                 break
             problem = _claude_reminder_target_problem(label, head, families, now, stale_after, saved, held)
@@ -1233,7 +1301,7 @@ def claude_next_move_push(note: AgentNote, selection: ClaudeAccountsInUse, now: 
     roles = claude_roles(note, selection)
     if not _claude_move_groups(roles):
         return QuotaStatusNote(note.label, "no Claude group uses this account")
-    description = _claude_reminder_roles(note.label, roles, now)
+    description = _claude_reminder_roles(note, roles, now)
     if description is None:
         return QuotaStatusNote(note.label, "what happens next is set up")
     return UserPush(note.label, render("quota.claude_next_move", account=note.label,
@@ -3150,6 +3218,7 @@ class WeeklyForecast:
     used_per_hour: float
     empty_at: datetime | None
     lasts_to_deadline: bool
+    remaining_percent: float
 
 
 def weekly_forecast(readings: list[run_out.Reading], now: datetime,
@@ -3166,12 +3235,13 @@ def weekly_forecast(readings: list[run_out.Reading], now: datetime,
     rate = run_out.hourly_usage_rate(readings, now)
     if isinstance(rate, run_out.NoUsageRate):
         return None
-    hours = (100 - current.used_percent) / rate.points_per_hour
+    remaining_percent = 100 - current.used_percent
+    hours = remaining_percent / rate.points_per_hour
     empty_at = None
     lasts_to_deadline = reset is not None and hours >= (reset - now).total_seconds() / 3600
     if reset is not None and not lasts_to_deadline:
         empty_at = now + timedelta(hours=hours)
-    return WeeklyForecast(rate.points_per_hour, empty_at, lasts_to_deadline)
+    return WeeklyForecast(rate.points_per_hour, empty_at, lasts_to_deadline, remaining_percent)
 
 
 def _expiry_current_reading(note: AgentNote, readings: list[run_out.Reading],
@@ -3207,7 +3277,7 @@ def _send_claude_expiry(note: AgentNote, readings: list[run_out.Reading],
         return []
     label = note.label
     roles = note.get_list("role")
-    description = _claude_reminder_roles(label, roles, now, empty_at=forecast.empty_at)
+    description = _claude_reminder_roles(note, roles, now, forecast=forecast)
     if description is None or silence.active() or not alert_allowed("quota.claude_expiry"):
         return []
     zone = user_zone()
