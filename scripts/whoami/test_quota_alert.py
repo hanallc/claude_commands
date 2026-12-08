@@ -5,6 +5,7 @@ from __future__ import annotations
 import fcntl
 import json
 import os
+import shlex
 import socket
 import subprocess
 import shutil
@@ -21,7 +22,7 @@ from pathlib import Path
 from typing import Literal, cast
 from unittest import mock
 
-from scripts.lib import conf, models_registry, registry_rows
+from scripts.lib import conf, models_registry, registry_rows, waiting_rows
 from scripts.lib.test_models_registry import write_registry
 from scripts.whoami import quota_alert_test_support as support
 from scripts.whoami import quota_alert, quota_state
@@ -1069,6 +1070,8 @@ class QuotaAlertRerunTests(support.CodexRerunFixture):
         git("init", "-q")
         legacy = historical("93d06844f6^")
         historical_migration = historical("93d06844f6")
+        journal = waiting_rows.journal_path()
+        self.assertTrue(journal.is_relative_to(self.root))
         catalog = registry_rows.parse_registry(legacy.models)["codex.agents"]
         _ = cache.write_text(json.dumps({"models": [{"slug": slug, "visibility": "list"} for slug in catalog]}))
         (self.root / "synced").touch()
@@ -1078,9 +1081,13 @@ class QuotaAlertRerunTests(support.CodexRerunFixture):
         all_codex = ("direct.impl", "direct.test", "direct.fix", "direct.review")
         except_test = ("direct.impl", "direct.fix", "direct.review")
         all_claude_overrides = "\n".join(("direct=codex", *(f"{task}=claude" for task in all_codex)))
+        claude_group = all_claude_overrides.replace("direct=codex", "direct=claude")
+        codex_cli_tasks = "cli.interactive=codex\ncli.merge_branch=codex"
+        missing_cli = "Missing Claude merge model"
+        no_worker_switch = "Claude group with all passes on Claude"
         cases = (
             ("inherited worker defaults", "direct=codex", "cli=codex", all_codex, (),
-             ("named producer", "historical", "migrated", "migrate after switch")),
+             ("named producer", "historical", "migrated", "migrate after switch", "migrated CLI save failure")),
             ("Claude override", "direct=codex\ndirect.test=claude", "cli=claude\ncli.merge_branch=codex", except_test, (),
              ("partial roles", "migrated", "migrate after switch", "legacy pending", "migrate with pending switch")),
             ("CLI task assignments", "direct=codex\ndirect.test=claude", "cli.interactive=codex\ncli.merge_branch=claude",
@@ -1092,7 +1099,9 @@ class QuotaAlertRerunTests(support.CodexRerunFixture):
             ("CLI default with all passes on Claude", all_claude_overrides, "cli=codex", (), (),
              ("partial roles", "migrated")),
             ("CLI task assignments with all passes on Claude", all_claude_overrides,
-             "cli.interactive=codex\ncli.merge_branch=codex", (), (), ("partial roles", "migrated")),
+             codex_cli_tasks, (), (), ("partial roles", "migrated")),
+            (no_worker_switch, claude_group, codex_cli_tasks, (), (), ("partial roles", "migrated")),
+            (missing_cli, all_claude_overrides, codex_cli_tasks, (), (), ("partial roles", "migrated")),
         )
         at = self.now
         with (mock.patch.dict(os.environ, {"MODELS_CONFIG_PUBLISH": "0", "CODEX_MODELS_CACHE_FILE": str(cache)}),
@@ -1109,10 +1118,16 @@ class QuotaAlertRerunTests(support.CodexRerunFixture):
                         mock.patch.object(quota_alert, "STATE", Path(folder) / "quota.json")
                     ):
                         at += timedelta(days=4)
-                        pair = models_registry.ConfigurationPair(legacy_models, legacy.cli)
+                        journal.unlink(missing_ok=True)
+                        cli_text = legacy.cli
+                        if label == missing_cli:
+                            cli_text = "".join(line for line in cli_text.splitlines(keepends=True)
+                                               if not line.startswith("merge_branch.claude.model="))
+                        pair = models_registry.ConfigurationPair(legacy_models, cli_text)
+                        cli_failed = variant == "migrated CLI save failure"
                         if variant == "historical":
                             pair = historical_migration
-                        elif variant == "migrated":
+                        elif variant == "migrated" or cli_failed:
                             pair = migrate(pair)
                         elif variant == "partial roles":
                             rows = registry_rows.parse_registry(pair.models)
@@ -1125,8 +1140,38 @@ class QuotaAlertRerunTests(support.CodexRerunFixture):
                         git("add", str(registry), str(cli_path))
                         git("commit", "--allow-empty", "-qm", "Seed the quota registry")
                         before = selections()
+                        if label in (no_worker_switch, missing_cli):
+                            with quota_alert.state_file() as state:
+                                switch = quota_alert.switch_to_claude(state, self.note(1), at.isoformat(), owner)
+                                if label == missing_cli:
+                                    assert isinstance(switch, quota_alert.CodexWorkSwitchFailed)
+                                    self.assertIn("[cli.claude] has no row 'merge_branch'", switch.cause)
+                                else:
+                                    self.assertIsInstance(switch, quota_alert.NoWorkOnCodex)
+                                later = at + timedelta(days=3)
+                                self.assertIsInstance(quota_alert.switch_back(state, later, self.readings(later, left=100)),
+                                                      quota_alert.NoCodexFallbackRestoration)
+                            self.assertEqual(selections(), before)
+                            self.assertEqual((registry.read_text(), cli_path.read_text()), tuple(pair[:2]))
+                            continue
                         pending = variant in ("legacy pending", "migrate with pending switch")
-                        if pending:
+                        if cli_failed:
+                            shim = Path(folder) / "fail-cli-save.sh"
+                            _ = shim.write_text(f"""source {shlex.quote(str(quota_alert.AGENTS))}
+_models_cli_edit() {{
+    if [[ "$1" == cli-save ]]; then
+        echo 'fixture cannot save cli.conf' >&2
+        return 1
+    fi
+}}
+""")
+                            with (mock.patch.object(quota_alert, "AGENTS", shim), quota_alert.state_file() as state):
+                                switch = quota_alert.switch_to_claude(state, self.note(1), at.isoformat(), owner)
+                                assert isinstance(switch, quota_alert.CodexWorkSwitchFailed)
+                                self.assertIn("fixture cannot save cli.conf", switch.cause)
+                                self.assertIn("pending_switch", state)
+                                self.assertIsInstance(state["fallback"], quota_alert.NoCodexQuotaFallback)
+                        elif pending:
                             with (mock.patch.object(quota_alert, "_record_claude_switch", side_effect=InterruptedSwitch),
                                   self.assertRaises(InterruptedSwitch)):
                                 _ = quota_alert.blocked([self.note(1)], owner, at, selection=self.readings(at),
@@ -1138,7 +1183,8 @@ class QuotaAlertRerunTests(support.CodexRerunFixture):
                             self.assertTrue(any(line.startswith("switched to claude for ") for line in refused.lines),
                                             refused.lines)
                         switched = selections()
-                        self.assertEqual(switched, after_switch)
+                        if not cli_failed:
+                            self.assertEqual(switched, after_switch)
                         if label == "Claude override" and variant == "partial roles":
                             repeat = at + timedelta(minutes=1)
                             refused = quota_alert.blocked([self.note(1)], owner, repeat, selection=self.readings(repeat),
@@ -1148,11 +1194,19 @@ class QuotaAlertRerunTests(support.CodexRerunFixture):
                             self.assertFalse(any(line.startswith("switched to claude for ") for line in refused.lines),
                                              refused.lines)
                         if variant in ("migrate after switch", "migrate with pending switch"):
+                            if label == "Claude override" and not pending:
+                                saved = cast(dict[str, object], json.loads(quota_alert.STATE.read_text()))
+                                switch_record = saved["switch"]
+                                assert isinstance(switch_record, dict)
+                                fields = cast(dict[str, object], switch_record)
+                                self.assertEqual(fields["moved"], ["direct"])
+                                _ = fields.pop("legacy_worker_keys", None)
+                                _ = quota_alert.STATE.write_text(json.dumps(saved))
                             install(migrate(models_registry.ConfigurationPair(registry.read_text(), cli_path.read_text())))
                             self.assertEqual(selections(), switched)
                         later = at + timedelta(days=3)
                         with quota_alert.state_file() as state:
-                            self.assertEqual("pending_switch" in state, pending)
+                            self.assertEqual("pending_switch" in state, pending or cli_failed)
                             outcome = quota_alert.switch_back(state, later, self.readings(later, left=100))
                             assert isinstance(outcome, quota_alert.SwitchBack)
                             self.assertNotIn("pending_switch", state)
@@ -1167,9 +1221,16 @@ class QuotaAlertRerunTests(support.CodexRerunFixture):
                                 self.assertIsInstance(fallback, quota_alert.NoCodexQuotaFallback)
                         recovered = selections()
                         self.assertEqual(recovered, after_switch | dict.fromkeys(restored, "codex"))
+                        if not owed:
+                            recovery = registry_rows.parse_registry(registry.read_text()).get(
+                                models_registry.LEGACY_QUOTA_OVERRIDES, {})
+                            self.assertFalse(recovery.keys() & all_codex)
                         result = before, switched, recovered
                         if variant == "legacy":
                             baseline = result
+                        elif cli_failed:
+                            assert baseline is not None
+                            self.assertEqual((before, recovered), (baseline[0], baseline[2]))
                         else:
                             self.assertEqual(result, baseline)
                         if label == "inherited worker defaults" and variant in ("legacy", "historical"):
@@ -1177,29 +1238,6 @@ class QuotaAlertRerunTests(support.CodexRerunFixture):
                             expected_cli = pair.cli.replace("\nfamily=codex\n", "\nfamily=claude\n")
                             self.assertEqual(registry.read_text(), expected_models)
                             self.assertEqual(cli_path.read_text(), expected_cli)
-
-    def test_cli_save_failure_reports_failure_and_keeps_the_worker_restore(self) -> None:
-        registry = self.root / "config" / "models.conf"
-        before = "[roles]\nworker.implement.model=codex:sol:high\n[direct.claude]\nimpl=opus:high\n"
-        _ = registry.write_text(before)
-        owner = self.readings(self.now).selected_account
-        assert isinstance(owner, agent_accounts.KnownCodexAccount)
-
-        def save_worker_then_fail(editor: str, *arguments: str) -> str:
-            self.assertEqual((editor, *arguments), ("agents_set_assignment", "worker", "claude", "--quota-worker",
-                                                   "worker.implement"))
-            _ = registry.write_text(before.replace("codex:sol:high", "claude:opus:high"))
-            return "cannot save cli.conf"
-
-        with (mock.patch.object(quota_alert, "registry_assignments", new=registry_assignments),
-              mock.patch.object(quota_alert, "edit_registry", side_effect=save_worker_then_fail),
-              quota_alert.state_file() as state):
-            outcome = quota_alert.switch_to_claude(state, self.note(1), self.now.isoformat(), owner)
-            self.assertEqual(outcome, quota_alert.CodexWorkSwitchFailed(owner.label, "cannot save cli.conf"))
-            fallback = state["fallback"]
-            assert isinstance(fallback, quota_alert.AccountCodexQuotaFallback)
-            self.assertEqual(fallback.moved, ("worker.implement",))
-            self.assertNotIn("pending_switch", state)
 
     def partially_restore(self) -> None:
         owner = self.readings(self.now).selected_account

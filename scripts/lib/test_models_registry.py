@@ -1171,6 +1171,26 @@ mac.hosts=mac-fixture.local
                 self.assertEqual(models_registry.parse_registry(path.read_text())["roles"], {key: value})
                 self.assertEqual(self.git("rev-parse", "origin/main").stdout, initial_tip)
 
+    def test_role_store_clears_quota_recovery_for_the_edited_worker_pass(self) -> None:
+        path = write_registry(self.repo / "config/models.conf", {
+            "roles": {"worker.test.model": "claude:opus:high"},
+            models_registry.LEGACY_QUOTA_OVERRIDES: {
+                "direct": "codex", "direct.test": "worker.test", "direct.review": "worker.review",
+            },
+        })
+        self.seed()
+        environment = {**self.environment, "CONF_DIR": str(path.parent), "MODELS_CONFIG_PUBLISH": "0",
+                       "MODELS_CONFIG_TIER_ONLY": "1"}
+        with patch.object(models_registry, "DEFAULT_PATH", path):
+            result = invoke_cli(models_registry, models_registry.main,
+                                ["role-store", "--task", "worker.test.model", "--value", "codex:gpt-test:high"],
+                                environment, self.repo)
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        sections = models_registry.parse_registry(path.read_text())
+        self.assertEqual(sections["roles"]["worker.test.model"], "codex:gpt-test:high")
+        self.assertEqual(sections[models_registry.LEGACY_QUOTA_OVERRIDES],
+                         {"direct": "codex", "direct.review": "worker.review"})
+
     def test_profile_edit_preserves_a_changed_remote_fallback(self) -> None:
         path = write_registry(self.repo / "config/models.conf", {
             "roles": {"designer.model": "codex:gpt-test:high"},

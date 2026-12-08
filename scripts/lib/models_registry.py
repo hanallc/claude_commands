@@ -1225,16 +1225,17 @@ def cli_family(key: str, configuration: LaunchModelConfiguration | RegistryEditB
     return family
 
 
-def switchable_cli_families(configuration: LaunchModelConfiguration, tasks: tuple[str, ...]) -> dict[str, str]:
-    """Read the family of each CLI task with a model on both families."""
+def quota_cli_families(configuration: LaunchModelConfiguration, tasks: tuple[str, ...]) -> dict[str, str]:
+    """Read the family of each CLI task when the CLI can switch families."""
     keys = _cli_config(configuration).keys()
+    if not all(any(f"{task}.{family}.model" in keys for task in tasks) for family in ("claude", "codex")):
+        return {}
     families: dict[str, str] = {}
     for task in tasks:
-        if f"{task}.claude.model" in keys and f"{task}.codex.model" in keys:
-            try:
-                families[task] = cli_family(task, configuration)
-            except ValueError:
-                continue
+        try:
+            families[task] = cli_family(task, configuration)
+        except ValueError:
+            continue
     return families
 
 
@@ -2094,6 +2095,9 @@ def _role_migration_candidate(before: ConfigurationPair) -> ConfigurationPair:
 
 """ + remainder
     replacements: list[registry_rows.RowChange] = []
+    if direct_family := rows.get(("assignments", "direct")):
+        replacements.append(registry_rows.RowChange(LEGACY_QUOTA_OVERRIDES, "direct",
+            f"# The legacy worker group family controls a CLI-only quota switch.\ndirect={direct_family}"))
     for key, task in ROLE_LAUNCH_TASKS.items():
         if task.startswith("direct.") and ("assignments", task) in rows:
             replacements.append(registry_rows.RowChange(LEGACY_QUOTA_OVERRIDES, task,
@@ -2780,9 +2784,10 @@ class SavedRegistry(NamedTuple):
 
 
 def store_registry(registry: Path, before: str, after: str, description: str, *,
-                   additive_catalog: bool = False) -> str:
+                   additive_catalog: bool = False, keep_quota_overrides: bool = False) -> str:
     """Save the registry and report a publication failure to existing callers."""
-    saved = save_registry(registry, before, after, description, additive_catalog=additive_catalog)
+    saved = save_registry(registry, before, after, description, additive_catalog=additive_catalog,
+                          keep_quota_overrides=keep_quota_overrides)
     if saved.publication == RegistryPublication.UNCONFIRMED:
         raise OSError(f"the rows are live; main does not have them yet: {saved.detail}; the notes timer tries again")
     return saved.text
@@ -2812,7 +2817,8 @@ def _check_migration_editor(before: str, latest: str, changes: Sequence[registry
 def save_registry(registry: Path, before: str, after: str, description: str, *,
                   additive_catalog: bool = False, edit_latest: Callable[[str], str] | None = None,
                   read_after_failed_publish: bool = False, publish_conditionally: bool = False,
-                  profile_operation: str = "", confirm_revision: Callable[[str], None] | None = None) -> SavedRegistry:
+                  profile_operation: str = "", confirm_revision: Callable[[str], None] | None = None,
+                  keep_quota_overrides: bool = False) -> SavedRegistry:
     """Return the local save and the outcome of publication."""
     path = registry.resolve()
     if not additive_catalog:
@@ -2820,6 +2826,21 @@ def save_registry(registry: Path, before: str, after: str, description: str, *,
                       if change.section == "roles" and change.key.rpartition(".")[2] in registry_rows.ROLE_SETTINGS]
         if role_edits:
             after = registry_rows.replay_role_edits(after, role_edits)
+        if role_edits and not keep_quota_overrides and roles_configured(before):
+            overrides = registry_rows.values(before)
+            removed = [registry_rows.RowChange(LEGACY_QUOTA_OVERRIDES, task, "")
+                       for change in role_edits if change.replacement
+                       and (task := ROLE_LAUNCH_TASKS.get(change.key, "")).startswith("direct.")
+                       and (LEGACY_QUOTA_OVERRIDES, task) in overrides]
+            if removed:
+                after = registry_rows.replay(after, removed, False)
+                if edit_latest is not None:
+                    edit_profile = edit_latest
+
+                    def clear_overrides(latest: str) -> str:
+                        return registry_rows.replay(edit_profile(latest), removed, False)
+
+                    edit_latest = clear_overrides
     changes = [row for row in registry_rows.changes(before, after)
                if not additive_catalog or row.section in ("codex.agents", "codex.families")]
     profile_keys = tuple(role._replace(setting="model").encoded() for row in changes
@@ -2956,6 +2977,7 @@ class Arguments(argparse.Namespace):
     after: Path = Path()
     description: str = "update registry"
     additive_catalog: bool = False
+    keep_quota_overrides: bool = False
     launch: bool = False
     launch_configuration_stdin: bool = False
     edit: bool = False
@@ -2994,6 +3016,7 @@ def main() -> int:
     _ = parser.add_argument("--after", type=Path, default=Path())
     _ = parser.add_argument("--description", default="update registry")
     _ = parser.add_argument("--additive-catalog", action="store_true")
+    _ = parser.add_argument("--keep-quota-overrides", action="store_true")
     _ = parser.add_argument("--family", choices=("codex", "claude"))
     _ = parser.add_argument("--task", default="")
     _ = parser.add_argument("--role-key", default="")
@@ -3054,6 +3077,9 @@ def main() -> int:
                 print(_cli_tier(arguments.task, configuration))
                 return 0
             if arguments.command == "cli-family":
+                if arguments.keys_only:
+                    config = _cli_config(configuration)
+                    return int(_cli_setting_key(config, f"{arguments.task}.family", None) not in config.keys())
                 print(cli_family(arguments.task, configuration))
                 return 0
             if arguments.command == "cli-value":
@@ -3128,7 +3154,8 @@ def main() -> int:
             print(registry_rows.catalog_text(before, after), end="")
         else:
             text = store_registry(arguments.registry, before, after, arguments.description,
-                                  additive_catalog=arguments.additive_catalog)
+                                  additive_catalog=arguments.additive_catalog,
+                                  keep_quota_overrides=arguments.keep_quota_overrides)
             print(configuration_shell(RegistryEditBase(arguments.registry, text, registry_rows.configuration_rows(text))),
                   end="")
     except (OSError, ValueError, subprocess.TimeoutExpired) as error:

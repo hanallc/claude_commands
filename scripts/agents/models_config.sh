@@ -85,7 +85,10 @@ _models_registry_scope() {
 models_registry_store() {
     local registry="$1" description="${2:-update registry}" result=0 assignments
     local extra=()
-    [[ "${3:-}" != additive-catalog ]] || extra+=(--additive-catalog)
+    case "${3:-}" in
+        additive-catalog) extra+=(--additive-catalog) ;;
+        --keep-quota-overrides) extra+=(--keep-quota-overrides) ;;
+    esac
     assignments="$("$MODELS_CONFIG_DIR/../lib/py" "$MODELS_CONFIG_DIR/../lib/models_registry.py" store \
         --registry "$MODELS_REGISTRY_PATH" --after "$registry" \
         --before <(printf '%s' "$MODELS_REGISTRY_BASE") --description "$description" \
@@ -113,9 +116,14 @@ _models_cli_edit() {
 
 _models_registry_store_with_cli() {
     local candidate="$1" reason="$2" action="$3" saved_rows
+    local -a store_options=()
     shift 3
+    if [[ "${1:-}" == --keep-quota-overrides ]]; then
+        store_options+=("$1")
+        shift
+    fi
     if [[ $# -eq 0 ]]; then
-        models_registry_store "$candidate" "$reason"
+        models_registry_store "$candidate" "$reason" "${store_options[@]}"
         return $?
     fi
     if ! _models_cli_edit cli-check "$action" "$reason" "$@"; then
@@ -125,7 +133,7 @@ _models_registry_store_with_cli() {
     saved_rows="$("$MODELS_CONFIG_DIR/../lib/py" "$MODELS_CONFIG_DIR/../lib/models_registry.py" changed-rows \
         --before <(models_registry_text) --after "$candidate")" || { rm -f "$candidate"; return 1; }
     if [[ -n "$saved_rows" ]]; then
-        models_registry_store "$candidate" "$reason" || return $?
+        models_registry_store "$candidate" "$reason" "${store_options[@]}" || return $?
     else
         rm -f "$candidate"
     fi
@@ -206,7 +214,7 @@ _models_cli_value() {
 
 _models_cli_family() {
     MODELS_LAUNCH_CONFIGURATION="${MODELS_LAUNCH_CONFIGURATION:-}" \
-        "$MODELS_CONFIG_DIR/../lib/py" "$MODELS_CONFIG_DIR/../lib/models_registry.py" cli-family --task "$1"
+        "$MODELS_CONFIG_DIR/../lib/py" "$MODELS_CONFIG_DIR/../lib/models_registry.py" cli-family --task "$1" "${@:2}"
 }
 
 _agents_cli_function_family() {
@@ -1247,6 +1255,13 @@ _agents_set_worker_assignments() {
     done
     # Legacy recovery leaves the CLI family on Claude.
     if [[ "$family" == claude && -z "$(_agents_pinned_family cli)" ]]; then
+        for task in interactive merge_branch; do
+            if { _models_registry_has_key assignments "cli.$task" || _models_cli_family "$task" --keys-only; } \
+                && ! _models_registry_has_key cli.claude "$task"; then
+                echo "ERROR: cannot assign 'cli.$task' to 'claude': [cli.claude] has no row '$task'." >&2
+                return 1
+            fi
+        done
         while IFS= read -r row; do
             assignment="${row%%=*}"
             [[ "$assignment" == cli || "$assignment" == cli.* ]] || continue
@@ -1262,7 +1277,27 @@ _agents_set_worker_assignments() {
     _models_apply_role_edits "$tmp_file" "$edits" || return $?
     _models_apply_role_edits "$tmp_file" "$saved_codex" direct.codex || return $?
     _models_apply_role_edits "$tmp_file" "$cli_edits" assignments || return $?
-    _models_registry_store_with_cli "$tmp_file" "set worker assignments to $family" set "${cli_changes[@]}"
+    _models_registry_store_with_cli "$tmp_file" "set worker assignments to $family" set \
+        --keep-quota-overrides "${cli_changes[@]}"
+}
+
+agents_finish_quota_recovery() { models_registry_edit _agents_finish_quota_recovery "$@"; }
+
+_agents_finish_quota_recovery() {
+    local group="$1" task edits="" candidate
+    shift
+    _models_config_roles_configured || return 0
+    if [[ "$group" == direct ]] && _models_registry_has_key quota_recovery direct; then
+        edits+=$'direct=codex\n'
+    fi
+    for task in "$@"; do
+        _models_registry_has_key quota_recovery "$task" && edits+="$task"$'\n'
+    done
+    [[ -n "$edits" ]] || return 0
+    candidate="$(mktemp "${MODELS_REGISTRY_PATH}.XXXXXX")"
+    models_registry_text > "$candidate"
+    _models_apply_role_edits "$candidate" "$edits" quota_recovery || return $?
+    models_registry_store "$candidate" "finish quota recovery"
 }
 
 _agents_set_assignment() {
