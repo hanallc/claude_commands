@@ -6968,10 +6968,8 @@ class Ledger:
         return tuple(contradictions)
 
     def proposal_findings(self, proposal: Path) -> tuple[HeldFinding, ...]:
-        rows = cast(list[tuple[str]], self._connection.execute(
-            "SELECT finding_id FROM held_findings WHERE proposal=? ORDER BY created_at,finding_id", (str(proposal),),
-        ).fetchall())
-        return tuple(self._held(row[0]) for row in rows)
+        rows = self._held_rows("WHERE h.proposal=?", (str(proposal),))
+        return tuple(self._held_from(row) for row in rows)
 
     def proposal_paths(self) -> tuple[Path, ...]:
         """Every issue that holds a finding, in any state."""
