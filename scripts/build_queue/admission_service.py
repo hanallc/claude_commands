@@ -4772,6 +4772,16 @@ class AdmissionServer:
             return self.system_reader.latest.lifetimes.get(record.episode, gate.LiveOwnerProcess())
         return self.proc.lifetime(reservation_row(record), self._live(record.owner))
 
+    def _keep_charge_use(self, episode: str, record: ReservationRecord, phase: records.TestPhaseStarted,
+                         now: float) -> None:
+        """Keep the test-phase charge this pass uses, so the history row shows it."""
+        charge = gate.test_phase_charge(phase)
+        if isinstance(record.charge_use, dict) and record.charge_use["bytes"] == charge:
+            return
+        self.reservations[episode] = replace(record, charge_use={"bytes": charge, "selected_at": now,
+            "reservation_id": record.reservation_id, "need": gate.test_phase_need_record(phase.need)})
+        self.persist()
+
     def _inputs(self, config: records.MemoryConfig, profile_rank: int, profile_share: int,
                 sweep_seconds: float) -> AdmissionPassInputs:
         now = self.clock.now()
@@ -4808,6 +4818,8 @@ class AdmissionServer:
                 with retry_cleanup(Path(record.path)):
                     self._end(episode, record.ending if not isinstance(record.ending, NotEnding) else OwnerExited())
                 continue
+            if isinstance(memory, records.MeasuredMemory) and isinstance(memory.peak_history, records.TestPhaseStarted):
+                self._keep_charge_use(episode, record, memory.peak_history, now)
             resolve_reservation_repository(row, record)
             lifetime = evidence.lifetimes.get(episode, gate.LiveOwnerProcess())
             unscoped_direct = (not record.sidecar and episode not in self.placement_requests
