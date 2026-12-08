@@ -1517,27 +1517,28 @@ class BroadcastTests(unittest.TestCase):
         self.assertIn(f"{broadcast.NOT_REACHED_SUMMARY}{label} ({reason})", output.splitlines())
         self.assertTrue(output.endswith("Sent to 1 sessions.\n"), output)
 
-    def test_production_attributes_older_peer_staff_failure_to_the_peer(self) -> None:
+    def test_production_attributes_all_staff_failure_formats_to_the_peer(self) -> None:
         self.peer_rows = [replace(self.rows[2], machine="mac", name="fps", director=roster.DirectsUnit("fps"),
                                   session=roster.ClaudeSession("peer-fps"),
                                   reach=roster.Messageable("session:peer-fps"))]
         label = "mac: show · fps · unit director [session:peer-fps]"
         reason = "staff membership: natedev not reached"
-        for flags in ((), ("--announcement",)):
-            with self.subTest(flags=flags):
-                result, output, errors = self.run_main(
-                    *flags, "--production", "hana", "--units", "rule", here=False,
-                    SSH_LEGACY_STAFF_FAILURE=f"fixture: NOT sent: {reason}",
-                )
-                self.assertEqual((result, errors), (1, ""), output)
-                if flags:
-                    self.assertIn(f"  {label} - not reached: {reason}", output.splitlines())
-                    self.assertIn(f"{broadcast.NOT_REACHED_SUMMARY}{label} ({reason})", output.splitlines())
-                    self.assertTrue(output.endswith("Sent to 1 sessions.\n"), output)
-                else:
-                    self.assertIn(f"{label} - NOT sent: {reason}", output.splitlines())
-                self.assertNotIn("mac: fixture: NOT sent", output)
-        self.assertEqual([command[1] for command in self.sends()], ["session:id-trunk"] * 2)
+        for prefix in ("", "fixture: ", "mac: "):
+            for flags in ((), ("--announcement",)):
+                with self.subTest(prefix=prefix, flags=flags):
+                    result, output, errors = self.run_main(
+                        *flags, "--production", "hana", "--units", "rule", here=False,
+                        SSH_LEGACY_STAFF_FAILURE=f"{prefix}NOT sent: {reason}",
+                    )
+                    self.assertEqual((result, errors), (1, ""), output)
+                    if flags:
+                        self.assertIn(f"  {label} - not reached: {reason}", output.splitlines())
+                        self.assertIn(f"{broadcast.NOT_REACHED_SUMMARY}{label} ({reason})", output.splitlines())
+                        self.assertTrue(output.endswith("Sent to 1 sessions.\n"), output)
+                    else:
+                        self.assertIn(f"{label} - NOT sent: {reason}", output.splitlines())
+                    self.assertNotIn("mac: fixture: NOT sent", output)
+        self.assertEqual([command[1] for command in self.sends()], ["session:id-trunk"] * 6)
         self.assertEqual(self.peer_sends(), [])
 
     def test_production_uses_staff_to_name_units_missing_from_the_peer_roster(self) -> None:
