@@ -352,7 +352,7 @@ Only one unused-folder sweep runs at a time. Each run except `--dry-run` holds `
 The nightly sweep uses both hosts and all managed repositories. When the Mac is off by its switch (`enabled.mac=off`), the sweep prints one line and skips it. That is not a failure, so no alert goes out.
 With `removal.mode=report`, the sweep publishes the list and keeps every folder.
 The sweep sends bob one keyed notice per folder that needs a person. It sends notices in report mode too.
-A finished worktree with changes needs a person.
+A finished worktree or an expired numbered copy with uncommitted work needs a person.
 A guard refusal or an incomplete removal needs a person when the next sweep finds the same failure for the folder.
 Report mode runs the claim checks for expired numbered copies and records guard refusals such as protected mounts.
 In remove mode, the sweep also records guard refusals that occur during removal. A held lock is a normal wait.
@@ -385,7 +385,12 @@ Its numbered copy test in bubblewrap uses the real process check.
 `removal_guard.remove_list` checks the path template of a build row before it opens a folder. `scripts/lint/test_removal_bwrap.py` proves the refusal of a hash-valid row in `/build` and under `~/rust`.
 
 In `remove` mode, the sweep also removes expired numbered copies and resumes saved copy removals.
-It checks expiry again under the copy claim and records each removal with the cause `copy release`.
+Numbered copies use the same Git and process checks as finished worktrees before listing and under the removal claim.
+The sweep keeps a copy if HEAD is outside `origin/main`, the checkout has changes, or a process works in it.
+The sweep also keeps a copy if it cannot complete the Git or process check.
+The ignored `target/` folder and use stamp are generated files in a numbered copy.
+The sweep checks a saved checkout at its staging path if the checkout still exists there.
+The sweep checks expiry again under the claim and records each removal with the cause `copy release`.
 
 The same sweep lists finished worktrees. It applies the rule of `make_worktree.sh`,
 `finished_worktrees.finished_unit_worktrees`, to each staff unit folder `~/worktrees/<repo>/<unit>`.

@@ -915,6 +915,7 @@ class BuildCopiesTests(unittest.TestCase):
         self.assertTrue(path.is_dir())
 
     def test_sweep_notices_distinguish_copy_guard_refusals_from_a_held_lease(self) -> None:
+        _ = self.git(self.source, "update-ref", "refs/remotes/origin/main", self.base)
         cases = (
             ("protected mount", "may_remove_folder_tree", "the folder or a mount is protected"),
             ("guarded removal", "_remove_build_folder", "the guarded removal kept the copy"),
