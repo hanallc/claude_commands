@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import unittest
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from collections.abc import Sequence
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -70,12 +72,36 @@ class TimerFixture:
                 for timer in self.timers if f"{timer}.timer" in command
             )
         elif command[0] == "journalctl":
-            since = int(command[command.index("--since") + 1].removeprefix("@")) * 1_000_000
-            ordered = sorted(self.journal, key=lambda row: int(row["__REALTIME_TIMESTAMP"]))
-            output = "\n".join(json.dumps(row) for row in ordered if int(row["__REALTIME_TIMESTAMP"]) >= since)
+            matches: dict[str, set[str]] = {}
+            for argument in command:
+                if argument.startswith(("USER_UNIT=", "USER_INVOCATION_ID=", "MESSAGE_ID=",
+                                        "_SYSTEMD_USER_UNIT=", "_SYSTEMD_INVOCATION_ID=")):
+                    field, _, value = argument.partition("=")
+                    matches.setdefault(field, set()).add(value)
+            since = self.boundary(command, "--since", 0)
+            until = self.boundary(command, "--until", 10**18)
+            rows = [row for row in self.journal if since <= int(row["__REALTIME_TIMESTAMP"]) <= until
+                    and all(row.get(field) in values for field, values in matches.items())]
+            if "--grep" in command:
+                pattern = command[command.index("--grep") + 1]
+                rows = [row for row in rows if re.search(pattern, row.get("MESSAGE", ""))]
+            rows.sort(key=lambda row: int(row["__REALTIME_TIMESTAMP"]))
+            for argument in command:
+                if argument.startswith("--lines="):
+                    rows = rows[-int(argument.removeprefix("--lines=")):]
+            if "--reverse" in command:
+                rows.reverse()
+            output = "\n".join(json.dumps(row) for row in rows)
         else:
             raise AssertionError(f"Unexpected timer command {command}")
         return subprocess.CompletedProcess(command, 0, output, "")
+
+    @staticmethod
+    def boundary(command: Sequence[str], name: str, default: int) -> int:
+        if name not in command:
+            return default
+        return int(Decimal(command[command.index(name) + 1].removeprefix("@")) * 1_000_000)
+
 
 
 class ScheduledRunsTests(unittest.TestCase):
@@ -108,7 +134,7 @@ class ScheduledRunsTests(unittest.TestCase):
             timers.journal.extend(journal_run(service, invocation, READ_AT - age, failed=failed))
         timers.journal.extend(journal_run(NIGHTLY, 9, READ_AT - timedelta(minutes=1))[:-1])
         with mock.patch.object(subprocess, "run", side_effect=timers.run):
-            report = scheduled_runs.ScheduledRuns().refresh(self.output, READ_AT)
+            report = scheduled_runs.ScheduledRuns().refresh(READ_AT)
 
         self.assertEqual(report["read_at"], READ_AT.timestamp())
         self.assertEqual(report["zone"], "America/New_York")
@@ -116,11 +142,9 @@ class ScheduledRunsTests(unittest.TestCase):
         jobs = {job["timer"]: job for job in report["jobs"]}
         self.assertEqual(set(jobs), {f"{NIGHTLY}.timer", f"{SYNC}.timer"})
         nightly = jobs[f"{NIGHTLY}.timer"]
-        self.assertEqual([(run["start"], run["status"]) for run in nightly["runs"]], [
-            ((READ_AT - timedelta(hours=3)).timestamp(), "failed"),
-            ((READ_AT - timedelta(days=2)).timestamp(), "passed"),
-        ])
-        self.assertEqual([run["status"] for run in jobs[f"{SYNC}.timer"]["runs"]], ["passed"])
+        self.assertEqual((nightly["day"]["count"], nightly["day"]["failed"]), (1, 1))
+        self.assertEqual((nightly["week"]["count"], nightly["week"]["failed"]), (2, 1))
+        self.assertEqual(jobs[f"{SYNC}.timer"]["week"]["count"], 1)
         self.assertEqual(nightly["next_run"], timers.next_run.timestamp())
         for text in ("03:00", "natedev"):
             self.assertIn(text, nightly["schedule"])
@@ -137,16 +161,16 @@ class ScheduledRunsTests(unittest.TestCase):
         reader = scheduled_runs.ScheduledRuns()
         later = READ_AT + timedelta(minutes=5)
         with mock.patch.object(subprocess, "run", side_effect=timers.run):
-            before = reader.refresh(self.output, READ_AT)
+            before = reader.refresh(READ_AT)
             timers.journal.append(entries[-1])
-            after = reader.refresh(self.output, later)
+            after = reader.refresh(later)
 
         job_before, = before["jobs"]
         job_after, = after["jobs"]
-        self.assertEqual(job_before["runs"], [])
-        mark, = job_after["runs"]
-        self.assertEqual((mark["start"], mark["end"], mark["status"]),
-                         (start.timestamp(), (start + timedelta(minutes=5)).timestamp(), "passed"))
+        self.assertEqual(job_before["week"]["count"], 0)
+        self.assertEqual(job_after["week"]["count"], 1)
+        self.assertEqual(reader.invocations[f"{13:032x}"], scheduled_runs.CompletedInvocation(
+            f"{SYNC}.service", start.timestamp(), (start + timedelta(minutes=5)).timestamp(), "passed"))
         history_reads = [command for command in timers.commands if command[0] == "journalctl"]
         self.assertEqual(len(history_reads), 2)
         first, second = (int(command[command.index("--since") + 1].removeprefix("@"))
@@ -155,24 +179,50 @@ class ScheduledRunsTests(unittest.TestCase):
         self.assertLessEqual(READ_AT.timestamp() - 5, second)
         self.assertLessEqual(second, READ_AT.timestamp())
 
-    def test_report_metadata_does_not_contain_the_journal_output(self) -> None:
-        timers = TimerFixture((NIGHTLY,))
-        lines = journal_run(NIGHTLY, 7, READ_AT - timedelta(hours=1), failed=True)
-        private = "Private service output"
-        timers.journal.extend([*lines, {**lines[1], "MESSAGE": private}])
-        public = "--- production/test_fixture_7.py exit=1 ---"
+    def test_refresh_keeps_a_small_timeline_and_does_not_read_or_write_excerpts(self) -> None:
+        timers = TimerFixture((SYNC,))
+        for invocation in range(1, 1801):
+            timers.journal.extend(journal_run(SYNC, invocation, READ_AT - timedelta(seconds=400 + invocation)))
         with mock.patch.object(subprocess, "run", side_effect=timers.run):
-            report = scheduled_runs.ScheduledRuns().refresh(self.output, READ_AT)
-
-        self.assertNotIn(public, json.dumps(report))
+            report = scheduled_runs.ScheduledRuns().refresh(READ_AT)
+        history, = [command for command in timers.commands if command[0] == "journalctl"]
+        self.assertIn("--output-fields=USER_UNIT,USER_INVOCATION_ID,MESSAGE_ID", history)
+        self.assertEqual(list(self.output.iterdir()), [])
+        payload = json.dumps(report)
+        self.assertNotIn("production/", payload)
+        self.assertLess(len(payload), 1500)
         job, = report["jobs"]
-        run, = job["runs"]
-        path = self.output / "scheduled-runs" / f'{run["id"]}.json'
-        log = cast(dict[str, object], json.loads(path.read_text(encoding="utf-8")))
-        self.assertIn(public, json.dumps(log["lines"]))
-        self.assertNotIn(private, json.dumps(log["lines"]))
-        self.assertIsNone(log["assigned_at"])
-        self.assertIsNone(log["fixed_at"])
+        self.assertEqual(job["week"]["count"], 1800)
+
+    def test_selected_routine_log_contains_only_its_own_output(self) -> None:
+        timers = TimerFixture((SYNC,))
+        recent = journal_run(SYNC, 7, READ_AT - timedelta(hours=1))
+        older = journal_run(SYNC, 8, READ_AT - timedelta(hours=2))
+        wrong_unit = {**recent[1], "_SYSTEMD_USER_UNIT": "other.service", "MESSAGE": "Wrong service output"}
+        timers.journal.extend([*recent, *older, wrong_unit])
+        at = int(READ_AT.timestamp() * 1_000_000)
+        query = f"timer={SYNC}.timer&at={at}&before={at}&limit=1"
+        with mock.patch.object(subprocess, "run", side_effect=timers.run):
+            first = scheduled_runs.log_page(query, READ_AT)
+            before = first["before"]
+            self.assertIsInstance(before, int)
+            second = scheduled_runs.log_page(f"timer={SYNC}.timer&at={at}&before={before}&limit=1", READ_AT)
+        new, = first["runs"]
+        old, = second["runs"]
+        self.assertIn("production/test_fixture_7.py", "\n".join(new["lines"]))
+        self.assertNotIn("test_fixture_8.py", "\n".join(new["lines"]))
+        self.assertNotIn("Wrong service output", "\n".join(new["lines"]))
+        self.assertIn("production/test_fixture_8.py", "\n".join(old["lines"]))
+        self.assertIsNone(new["assigned_at"])
+
+    def test_a_running_invocation_has_no_result_until_completion(self) -> None:
+        timers = TimerFixture((SYNC,))
+        start = READ_AT - timedelta(minutes=1)
+        timers.journal.extend(journal_run(SYNC, 31, start)[:-1])
+        reader = scheduled_runs.ScheduledRuns()
+        with mock.patch.object(subprocess, "run", side_effect=timers.run):
+            _ = reader.refresh(READ_AT)
+        self.assertEqual(reader.invocations[f"{31:032x}"], scheduled_runs.RunningInvocation(f"{SYNC}.service", start.timestamp()))
 
     def test_failed_nightly_uses_the_assignment_and_the_exact_list_result_close_time(self) -> None:
         timers = TimerFixture((NIGHTLY,))
@@ -210,18 +260,14 @@ class ScheduledRunsTests(unittest.TestCase):
         with mock.patch.object(the_list, "now", return_value=fixed + timedelta(minutes=1)):
             _ = the_list.close(keeper.id, similar.id, "Fixed a different error.", source="fixture")
 
+        at = int(READ_AT.timestamp() * 1_000_000)
         with mock.patch.object(subprocess, "run", side_effect=timers.run):
-            report = scheduled_runs.ScheduledRuns().refresh(self.output, READ_AT)
-
-        job, = report["jobs"]
-        new, old = job["runs"]
-        logs = [
-            cast(dict[str, object], json.loads(
-                (self.output / "scheduled-runs" / f'{run["id"]}.json').read_text(encoding="utf-8")))
-            for run in (new, old)
-        ]
+            page = scheduled_runs.log_page(f"timer={NIGHTLY}.timer&at={at}&before={at}&limit=2", READ_AT)
+        logs = page["runs"]
         self.assertEqual((logs[0]["assigned_unit"], logs[0]["assigned_at"], logs[0]["fixed_at"]),
                          ("builds/verify", assigned.timestamp(), fixed.timestamp()))
+        self.assertIn("test_fixture_11.py", "\n".join(logs[0]["lines"]))
+        self.assertIn("test_fixture_12.py", "\n".join(logs[1]["lines"]))
         self.assertIsNone(logs[1]["assigned_at"])
         self.assertIsNone(logs[1]["fixed_at"])
 
@@ -230,4 +276,12 @@ class ScheduledRunsTests(unittest.TestCase):
         timers = TimerFixture((unknown,))
         with (mock.patch.object(subprocess, "run", side_effect=timers.run),
               self.assertRaisesRegex(ValueError, rf"{unknown}\.timer")):
-            _ = scheduled_runs.ScheduledRuns().refresh(self.output, READ_AT)
+            _ = scheduled_runs.read_timers()
+
+    def test_a_missing_description_keeps_the_known_jobs_visible(self) -> None:
+        timers = TimerFixture((SYNC, "unknown-fixture-job"))
+        with mock.patch.object(subprocess, "run", side_effect=timers.run):
+            report = scheduled_runs.ScheduledRuns().refresh(READ_AT)
+        self.assertIn("unknown-fixture-job.timer", report.get("error", ""))
+        job, = report["jobs"]
+        self.assertEqual(job["timer"], f"{SYNC}.timer")

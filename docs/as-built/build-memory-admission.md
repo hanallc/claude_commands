@@ -3725,19 +3725,22 @@ The confirmation uses the table numbers, including the places of waits without h
 The Builds page shows one timeline row for each natedev user timer except `producer-batch-*`.
 It shows the last 24 hours by default. The second window shows the last seven days.
 Each green mark shows a passed invocation. Each red mark shows a failed invocation.
+The report combines overlapping marks at the display resolution and keeps exact run counts.
+An invocation gets a result when systemd records its end.
 The tooltip shows the job description, the systemd schedule, and the next run in the user’s time zone.
 `scheduled_run_texts.py` holds the job names and descriptions.
+If a timer has no description, the page names that timer and shows the other jobs.
 
 The existing report refresh publishes the timeline in `report.json`.
 It uses two systemctl calls for all timers and one journal read for invocation boundaries.
-When the nightly timer exists, a second journal read gets its test failure and exit lines.
 The first refresh reads seven days. Each later refresh reads from the previous refresh with a two-second overlap.
-The feed reads the timeline in a background thread. The live memory refresh does not wait for it.
+The background task updates the marks for both time windows. The live memory refresh does not wait for it.
 
-The feed writes one static excerpt per completed invocation beside `report.json`.
-Each excerpt contains systemd start and result messages. Nightly excerpts also contain known test failure and exit lines.
-A row selection requests the two newest excerpts. Each Load 10 more click requests up to ten older excerpts.
-The browser requests no excerpt before a row selection.
-The feed joins a failed nightly invocation to the main red result that finished during it.
-It reads the fixed time from a List item that records the exact nightly result ID.
+A row selection requests the two newest excerpts from `/console/builds/scheduled-runs`.
+Each Load 10 more click requests up to ten older excerpts.
+The browser requests updated excerpts for the visible logs when the timeline refreshes.
+The log reader reads service output for each selected invocation.
+For a nightly invocation, the reader shows the test failure and result lines when available.
+It joins a failed nightly invocation to the main red result that finished during it.
+The reader gets the fixed time from a List item that records the exact nightly result ID.
 Time to fix starts at the failed invocation’s end. Missing assignment or closure data shows as `not recorded`.

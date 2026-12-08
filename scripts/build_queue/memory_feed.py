@@ -358,6 +358,7 @@ def page_document(interval_seconds: float) -> str:
             .replace("__BUILDS_PAGE_ACTIONS__", actions).replace("__BUILDS_PAGE_DIALOGS__", dialogs)
             .replace("__BUILD_LIMIT_ICONS__", json.dumps(build_limit_icons()))
             .replace("__RUNNING_TABLE_RULE__", json.dumps(RUNNING_TABLE_RULE))
+            .replace("__SCHEDULED_RUN_LOG_PATH__", json.dumps(scheduled_runs.LOG_PATH))
             .replace("__MEMORY_FEED_INTERVAL_SECONDS__", json.dumps(interval_seconds)))
     # The Kill send uses the console held send, so the page needs heldFetch even with no New item dialog.
     held_send = f'<script>{page_frame.HELD_SEND_SCRIPT}</script>'
@@ -5656,9 +5657,9 @@ def main(argv: Sequence[str]) -> int:
             report_sections = report_reading(configuration.history_days)
             report_costs = aws_costs.read_saved_costs(int(time.time()))
             if args.once:
-                timeline = scheduled_runs.report_timeline(schedule, configuration.output_folder, datetime.now(UTC))
+                timeline = scheduled_runs.report_timeline(schedule, datetime.now(UTC))
             elif timeline_refresh is None:
-                timeline_refresh = scheduled_runs.start_refresh(schedule, configuration.output_folder, datetime.now(UTC))
+                timeline_refresh = scheduled_runs.start_refresh(schedule, datetime.now(UTC))
             last_refresh_request = requested
             next_report_at = now + configuration.report_refresh_seconds
         if timeline_refresh is not None and timeline_refresh.done():

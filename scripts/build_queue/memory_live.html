@@ -3757,6 +3757,7 @@ $("aws-costs").addEventListener("click", event => {
   renderAwsHistory();
 });
 const scheduledDay = 24 * 60 * 60;
+const scheduledLogPath = __SCHEDULED_RUN_LOG_PATH__;
 let scheduledDays = 1;
 let scheduledTimeline;
 let scheduledSelection;
@@ -3789,11 +3790,11 @@ function renderScheduledRows() {
   $("scheduled-window").textContent = `${scheduledStamp(since)} to ${scheduledStamp(until, true)}`;
   $("scheduled-axis").innerHTML = ticks.map(time => `<span style="left:${100 * (time - since) / span}%">${
     esc(scheduledDays === 1 ? scheduledTime(time) : scheduledDate(time, { weekday: "short", day: "numeric" }))}</span>`).join("");
-  const jobs = scheduledTimeline.jobs.map(job => [job, job.runs.filter(run => run.start >= since && run.start <= until)]);
-  $("scheduled-rows").innerHTML = jobs.map(([job, runs]) => {
-    const failed = runs.filter(run => run.status === "failed").length;
+  const jobs = scheduledTimeline.jobs.map(job => [job, scheduledDays === 1 ? job.day : job.week]);
+  $("scheduled-rows").innerHTML = jobs.map(([job, window]) => {
+    const {count, failed} = window;
     return `<button type="button" class="scheduled-row" data-scheduled-timer="${esc(job.timer)}" aria-controls="scheduled-logs" aria-expanded="${scheduledSelection?.timer === job.timer}">
-      <span class="scheduled-row-label">${esc(job.name)}<span class="scheduled-count">${runs.length} ${runs.length === 1 ? "run" : "runs"}${
+      <span class="scheduled-row-label">${esc(job.name)}<span class="scheduled-count">${count} ${count === 1 ? "run" : "runs"}${
         failed ? ` · <strong class="scheduled-failed">${failed} failed</strong>` : ""}</span></span>
       <canvas class="scheduled-track" width="1500" height="22" aria-hidden="true"></canvas></button>`;
   }).join("") || "No user timers found.";
@@ -3807,14 +3808,12 @@ function renderScheduledRows() {
     const width = canvas.width;
     context.fillStyle = gridColor;
     for (const tick of ticks) context.fillRect((tick - since) / span * width, 1, 1, 20);
-    for (const status of ["passed", "failed"]) {
-      const failed = status === "failed";
-      context.fillStyle = failed ? failedColor : passedColor;
-      for (const run of jobs[index][1]) {
-        if (run.status !== status) continue;
-        const length = Math.min(30, Math.max(failed ? 5 : 2, (run.end - run.start) / span * width));
-        const left = Math.min(width - length, (run.start - since) / span * width);
-        context.fillRect(left, failed ? 1 : 4, length, failed ? 20 : 14);
+    const marks = atob(jobs[index][1].marks);
+    for (const [bit, color, y, height] of [[1, passedColor, 4, 14], [2, failedColor, 1, 20]]) {
+      context.fillStyle = color;
+      for (let column = 0; column < width && column < marks.length * 4; column++) {
+        const flags = marks.charCodeAt(column >> 2) >> ((column & 3) * 2);
+        if (flags & bit) context.fillRect(column, y, 1, height);
       }
     }
   });
@@ -3826,52 +3825,76 @@ function renderScheduledRuns(timeline) {
   $("scheduled-error").textContent = timeline?.error || "";
   $("scheduled-timeline").hidden = !Array.isArray(timeline?.jobs);
   if (!Array.isArray(timeline?.jobs)) return;
+  const changed = scheduledTimeline?.read_at !== timeline.read_at;
   scheduledTimeline = timeline;
   hideScheduledTip();
-  if (scheduledSelection && !timeline.jobs.some(job => job.timer === scheduledSelection.timer)) {
-    scheduledSelection = undefined;
-    $("scheduled-logs").hidden = true;
+  const selection = scheduledSelection;
+  if (selection) {
+    const job = timeline.jobs.find(job => job.timer === selection.timer);
+    if (!job) {
+      selection.request?.abort();
+      scheduledSelection = undefined;
+      $("scheduled-logs").hidden = true;
+    } else if (changed) {
+      selection.total = job.week.count;
+      void loadScheduledLogs(selection, Math.max(2, selection.runs.length, selection.target), true);
+    }
   }
   renderScheduledRows();
 }
 
-function scheduledLogEntry(selection, run, log) {
+function scheduledLogEntry(selection, run) {
   const failed = run.status === "failed";
   const missing = '<span class="scheduled-missing">not recorded</span>';
-  const assigned = (log?.assigned_unit ? `<span class="scheduled-assignee">${esc(log.assigned_unit)}</span>` : missing)
-    + (log?.assigned_at == null ? "" : ` at ${esc(scheduledStamp(log.assigned_at))}`);
-  const fixed = log?.fixed_at == null ? missing : esc(scheduledStamp(log.fixed_at));
-  const timeToFix = log?.fixed_at == null ? "—" : scheduledDuration(log.fixed_at - run.end);
+  const assigned = (run.assigned_unit ? `<span class="scheduled-assignee">${esc(run.assigned_unit)}</span>` : missing)
+    + (run.assigned_at == null ? "" : ` at ${esc(scheduledStamp(run.assigned_at))}`);
+  const fixed = run.fixed_at == null ? missing : esc(scheduledStamp(run.fixed_at));
+  const timeToFix = run.fixed_at == null ? "—" : scheduledDuration(run.fixed_at - run.end);
   const fix = failed && selection.timer === "claude-nightly.timer"
     ? `<span>Assigned to ${assigned}</span><span>Fixed: ${fixed}</span><span>Time to fix: ${esc(timeToFix)}</span>` : "";
   return `<article class="scheduled-run-log"><header class="scheduled-run-head"><strong>${esc(scheduledStamp(run.start))}</strong>
     <span class="scheduled-${failed ? "failed" : "passed"}">● ${failed ? "Failed" : "Passed"}</span>
     <span>${esc(scheduledDuration(run.end - run.start))}</span>${fix}</header>
-    <pre>${esc(Array.isArray(log?.lines) && log.lines.length ? log.lines.join("\n") : "Log unavailable.")}</pre></article>`;
+    <pre>${esc(run.lines.length ? run.lines.join("\n") : "Log unavailable.")}</pre></article>`;
 }
 
-async function loadScheduledLogs(selection, count) {
-  if (selection.loading) return;
-  const start = selection.shown;
-  const page = selection.runs.slice(start, start + count);
-  if (!page.length) return;
-  selection.loading = true;
+async function loadScheduledLogs(selection, count, replace = false) {
+  if (selection.request && !replace) return;
+  selection.request?.abort();
+  const request = new AbortController();
+  selection.request = request;
+  const at = replace ? Math.round(scheduledTimeline.read_at * 1e6) : selection.at;
+  const runs = replace ? [] : [...selection.runs];
+  let before = replace ? at : selection.before;
+  const target = Math.min(selection.total, runs.length + count);
+  selection.target = target;
   $("scheduled-load-more").disabled = true;
   $("scheduled-log-count").textContent = "Loading logs…";
-  const logs = await Promise.all(page.map(async run => {
-    if (!/^[0-9a-f]{32}$/.test(run.id)) return null;
-    try {
-      const response = await fetch(`scheduled-runs/${run.id}.json`);
-      return response.ok ? await response.json() : null;
-    } catch (error) { return null; }
-  }));
-  if (selection !== scheduledSelection) return;
-  selection.shown += page.length;
-  selection.loading = false;
-  $("scheduled-log-entries").insertAdjacentHTML("beforeend", page.map((run, index) => scheduledLogEntry(selection, run, logs[index])).join(""));
-  $("scheduled-load-more").disabled = false;
-  $("scheduled-load-more").hidden = selection.shown >= selection.runs.length;
-  $("scheduled-log-count").textContent = `Showing ${selection.shown} of ${selection.runs.length} runs.`;
+  try {
+    while (before !== null && runs.length < target) {
+      const query = new URLSearchParams({timer: selection.timer, at, before, limit: Math.min(10, target - runs.length)});
+      const response = await fetch(`${scheduledLogPath}?${query}`, {signal: request.signal});
+      if (!response.ok) throw new Error("Log request failed.");
+      const page = await response.json();
+      runs.push(...page.runs);
+      before = page.before;
+      if (request.signal.aborted) return;
+    }
+    if (request.signal.aborted) return;
+    Object.assign(selection, {at, before, runs});
+    $("scheduled-log-entries").innerHTML = runs.map(run => scheduledLogEntry(selection, run)).join("");
+    $("scheduled-load-more").hidden = before === null || runs.length >= selection.total;
+    $("scheduled-log-count").textContent = selection.total ? `Showing ${runs.length} of ${selection.total} runs.`
+      : "No completed runs in the last 7 days.";
+  } catch (error) {
+    if (request.signal.aborted) return;
+    $("scheduled-log-count").textContent = "Scheduled run logs are unavailable.";
+  } finally {
+    if (!request.signal.aborted) {
+      selection.request = null;
+      $("scheduled-load-more").disabled = false;
+    }
+  }
 }
 
 $("scheduled-runs").addEventListener("click", event => {
@@ -3887,14 +3910,14 @@ $("scheduled-runs").addEventListener("click", event => {
   if (!button) return;
   const job = scheduledTimeline.jobs.find(candidate => candidate.timer === button.dataset.scheduledTimer);
   if (!job) return;
-  scheduledSelection = { timer: job.timer, runs: job.runs, shown: 0, loading: false };
+  scheduledSelection?.request?.abort();
+  scheduledSelection = { timer: job.timer, total: job.week.count, runs: [], target: 0, request: null };
   for (const row of $("scheduled-rows").querySelectorAll("[data-scheduled-timer]")) row.setAttribute("aria-expanded", String(row === button));
   $("scheduled-logs").hidden = false;
   $("scheduled-logs-title").textContent = `${job.name} · newest first`;
   $("scheduled-log-entries").textContent = "";
-  $("scheduled-log-count").textContent = job.runs.length ? "" : "No completed runs in the last 7 days.";
   $("scheduled-load-more").hidden = true;
-  void loadScheduledLogs(scheduledSelection, 2);
+  void loadScheduledLogs(scheduledSelection, 2, true);
 });
 $("scheduled-load-more").addEventListener("click", () => void loadScheduledLogs(scheduledSelection, 10));
 

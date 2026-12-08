@@ -1296,10 +1296,10 @@ class MemoryFeedTests(unittest.TestCase):
                                                side_effect=self.finished_schedule_refresh))
 
     @staticmethod
-    def finished_schedule_refresh(reader: scheduled_runs.ScheduledRuns, output_folder: Path,
+    def finished_schedule_refresh(reader: scheduled_runs.ScheduledRuns,
                                   now: datetime) -> Future[scheduled_runs.Timeline | scheduled_runs.TimelineUnavailable]:
         future: Future[scheduled_runs.Timeline | scheduled_runs.TimelineUnavailable] = Future()
-        future.set_result(scheduled_runs.report_timeline(reader, output_folder, now))
+        future.set_result(scheduled_runs.report_timeline(reader, now))
         return future
 
     def test_unplaced_mac_runs_appear_on_the_page_and_send_one_message(self) -> None:
@@ -4890,7 +4890,8 @@ const refresh = createPageRefresh(tick);
         scheduled_calls_per_cycle: list[int] = []
         timeline: scheduled_runs.Timeline = {"read_at": READ_AT.timestamp(), "zone": "UTC", "jobs": [{
             "timer": f"{SYNC}.timer", "name": "Claude sync", "description": "Sync Claude.",
-            "schedule": "Every 15 minutes on natedev", "next_run": 0, "runs": [],
+            "schedule": "Every 15 minutes on natedev", "next_run": 0,
+            "day": {"count": 0, "failed": 0, "marks": ""}, "week": {"count": 0, "failed": 0, "marks": ""},
         }]}
 
         def request() -> None:
