@@ -150,6 +150,8 @@ class CommandLine(argparse.Namespace):
     producer: str = ""
     model: str = ""
     effort: str = ""
+    member: str = ""
+    remove_override: bool = False
     request_id: str = ""
     preview_id: str = ""
     job: str = ""
@@ -839,10 +841,13 @@ def _parse_command(arguments: list[str]) -> CommandLine:
     _ = command.add_argument("--job", default="")
     example = SET_MODEL_EXAMPLE.format(command=set_model.COMMAND)
     model_command = commands.add_parser(
-        set_model.COMMAND, usage="%(prog)s [-h] ROLE MODEL [EFFORT]", description=f"Example: {example}")
+        set_model.COMMAND, usage="%(prog)s [-h] ROLE [MODEL [EFFORT]] [--member MEMBER] [OPTIONS]",
+        description=f"Example: {example}")
     _ = model_command.add_argument("role", metavar="ROLE")
-    _ = model_command.add_argument("model", metavar="MODEL")
+    _ = model_command.add_argument("model", metavar="MODEL", nargs="?", default="")
     _ = model_command.add_argument("effort", metavar="EFFORT", nargs="?", default="")
+    _ = model_command.add_argument("--member", default="", help="Select a test role or a named test profile for design or review.")
+    _ = model_command.add_argument("--remove-override", action="store_true", help="Remove the selected named override.")
     _ = model_command.add_argument("--account", help="Check the selected numbered account with --dry-run.")
     _ = model_command.add_argument("--request-id", default="", help="Identify the request.")
     _ = model_command.add_argument("--preview-id", default="", help="Submit or retry with the same preview ID and request ID.")
@@ -903,8 +908,13 @@ def _parse_command(arguments: list[str]) -> CommandLine:
     _ = command.add_argument("--who", required=True)
     _ = command.add_argument("--session", dest="account", required=True)
     options = parser.parse_args(arguments, namespace=CommandLine())
-    if options.command == set_model.COMMAND and options.account is not None and not options.dry_run:
-        model_command.error("--account requires --dry-run")
+    if options.command == set_model.COMMAND:
+        if not options.model and not options.remove_override:
+            model_command.error("the following arguments are required: MODEL")
+        if options.account is not None and not options.dry_run:
+            model_command.error("--account requires --dry-run")
+        if options.remove_override and (not options.member or options.model or options.effort or options.account):
+            model_command.error("--remove-override needs --member and accepts no model, effort or account")
     return options
 
 
@@ -1072,8 +1082,10 @@ def main(argv: list[str] | None = None) -> int:
     options = _parse_command(arguments)
     if options.command == set_model.COMMAND:
         try:
-            return set_model.run(options.role, options.model, options.effort, account=options.account or "",
-                                 request_id=options.request_id, preview_id=options.preview_id, dry_run=options.dry_run)
+            return set_model.run(options.role, options.model, options.effort, member=options.member,
+                                 account=options.account or "", request_id=options.request_id,
+                                 preview_id=options.preview_id, dry_run=options.dry_run,
+                                 remove_override=options.remove_override)
         except (OSError, ValueError, conf.Unusable, staff.StaffRefused) as error:
             return set_model.report_error(error)
     locks = ExitStack()
