@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from scripts.build_hold.build_hold_test_support import fixture_hold_words
 from scripts.lib.berth_test_support import write_unconfigured_berth
 from scripts.lib.py_floor_test_support import seed_interpreter_cache
 
@@ -447,6 +448,11 @@ fi
 if [ "$#" = 3 ] && [ "$1:$2:$3" = '+nightly:fmt:--version' ]; then
     printf 'cargo fixture 1.0\n'
     exit 0
+fi
+if [ "${TEST_CARGO_LINT_PROOF:-}" = 1 ]; then
+    case "${1:-}" in
+        mend|clippy) python_reply "$@" ;;
+    esac
 fi
 if [ "${1:-}:${2:-}" = nextest:run ] && [ "${TEST_CARGO_HOLD:-}" = 1 ]; then
     python_reply "$@"
@@ -929,6 +935,16 @@ os.execv("/bin/sh", ["sh", os.environ["TEST_ROUTING_SLEEP_SCRIPT"], *sys.argv[1:
 '''
 
 
+MAC_GIVE_BACK_STUB = f'''
+import sys
+
+if sys.argv[1:2] == ["give-back"]:
+    import runpy
+
+    runpy.run_path({str(VERIFY.parent.parent / "mac_test/mac_test.py")!r}, run_name="__main__")
+'''
+
+
 # mac_test.py free-now as verify.sh asks it: busy while the runner stub's
 # TEST_RUNNER_BUSY_UNTIL file is missing, so both answer alike. With
 # TEST_FREE_NOW_ONCE, it answers free once, when that file exists, and busy
@@ -936,10 +952,9 @@ os.execv("/bin/sh", ["sh", os.environ["TEST_ROUTING_SLEEP_SCRIPT"], *sys.argv[1:
 # TEST_FREE_NOW_FREE=1 answers free always, so each routing pass tries a claim
 # that may still decline. Each call's words after the settings path go to
 # free-now-roots.
-FREE_NOW_STUB = r'''
+FREE_NOW_STUB = MAC_GIVE_BACK_STUB + r'''
 import os
 from pathlib import Path
-import sys
 
 root = Path(os.environ["TEST_RUNNER_STATE"])
 with (root / "free-now-roots").open("a") as output:
@@ -1151,7 +1166,7 @@ class VerifyMacOffloadFixture(unittest.TestCase):
                 settings = self.root / configured.get("settings." + destination.target, "mac_test.conf")
                 values = dict(line.split("=", 1) for line in settings.read_text().splitlines()
                               if "=" in line and not line.lstrip().startswith("#"))
-                if values.get("offload") == "off":
+                if configured.get("enabled." + destination.target) == "off":
                     eligibility = placement.TemporaryExclusion("off")
                 elif ((backoff := provider_directory / "unreachable_until").exists()
                       and float(backoff.read_text()) > time.time()):
@@ -1296,10 +1311,12 @@ class VerifyMacOffloadFixture(unittest.TestCase):
         _ = write_config_fixture(self.root / "lint.conf")
         _ = write_config_fixture(self.root / "mac_test.conf")
         settings = self.root / "mac settings.conf"
-        _ = write_config_fixture(settings, f"offload=on\nlinux_only.{self.root.name}=\n", template="mac_test")
+        _ = write_config_fixture(settings, f"linux_only.{self.root.name}=\n", template="mac_test")
         config = self.root / "build_targets.conf"
-        _ = config.write_text("targets=mac,natedev\nkind.mac=ssh\nplatform.mac=macos\n"
-                              + f"settings.mac={settings.name}\nkind.natedev=local\nplatform.natedev=linux\n" + UNREACHABLE_WAIT_FIXTURE)
+        _ = write_config_fixture(config, "targets=mac,natedev\nkind.mac=ssh\nplatform.mac=macos\n"
+            + f"settings.mac={settings.name}\nkind.natedev=local\nplatform.natedev=linux\n"
+            + f"lanes.mac.{self.root.name.lower()}=1\nlanes.natedev.{self.root.name.lower()}=99\n"
+            + UNREACHABLE_WAIT_FIXTURE)
         metadata: CargoMetadata = {
             "workspace_root": str(self.root),
             "workspace_members": ["sample-id"],
@@ -1636,7 +1653,7 @@ trap 'finish_tree_watch; finish_hold_wait; release_token' EXIT
                                  "TEST_REAL_TARGETS": str(VERIFY.parent.parent / "build_targets" / "build_targets.py")})
         with self.hold_environment():
             holders = Path(self.environment["BUILD_HOLD_DIR"])
-            _ = build_hold.start_hold(holders, build_hold.HolderIdentity("hana", "hana"), "render checks", build_hold.NoReleaseEta(), datetime.now().astimezone())
+            _ = build_hold.start_hold(holders, build_hold.HolderIdentity("hana", "hana"), "render checks", build_hold.NoReleaseEta(), datetime.now().astimezone(), words=fixture_hold_words())
             cycle = build_hold.read_cycle()
             assert not isinstance(cycle, build_hold.NoCycle)
             return self.root / "release" / cycle["id"] / "cycle.json"
@@ -1721,14 +1738,15 @@ trap 'finish_tree_watch; finish_hold_wait; release_token' EXIT
             self.fail(f"processes outlived the test:\n{commands}")
 
     def start_routing(self, reason: str = "busy", *, pause_retry: bool = False,
-                      step_sleep: bool = False, once: Path | None = None) -> ManagedProcess[str]:
+                      step_sleep: bool = False, once: Path | None = None,
+                      arguments: tuple[str, ...] = (), holder: str = "other tests") -> ManagedProcess[str]:
         real_sleep = shutil.which("sleep")
         assert real_sleep is not None
-        process = self.start_verify("test", "sample", "--filter", "alpha", "--no-cache", extra={
+        process = self.start_verify("test", "sample", "--filter", "alpha", "--no-cache", *arguments, extra={
             **({"TEST_FREE_NOW_ONCE": str(once)} if once else {}),
             "TEST_PROVIDER_ROUTE_POLL_GATES": "1", "TEST_REAL_SLEEP": real_sleep,
             "TEST_RUNNER_BUSY_UNTIL": str(self.runner_state / "mac-free"),
-            "TEST_RUNNER_BUSY_REASON": reason, "TEST_PAUSE_ROUTING_SLEEP": "1",
+            "TEST_RUNNER_BUSY_REASON": reason, "TEST_RUNNER_HOLDER": holder, "TEST_PAUSE_ROUTING_SLEEP": "1",
             "TEST_PROVIDER_ALLOW_RUNNER_REFUSALS": "1", "TEST_ROUTE_SLEEP_AFTER_RUNNER": "1",
             "TEST_RUNNER_PAUSE_RETRY": "1" if pause_retry else "0",
             "TEST_STEP_ROUTING_SLEEP": "1" if step_sleep else "0",
@@ -1944,7 +1962,7 @@ trap 'finish_tree_watch; finish_hold_wait; release_token' EXIT
             with self.hold_environment():
                 _ = build_hold.start_hold(Path(self.environment["BUILD_HOLD_DIR"]),
                     build_hold.HolderIdentity("hana", "hana"), "render checks",
-                    build_hold.NoReleaseEta(), datetime.now().astimezone())
+                    build_hold.NoReleaseEta(), datetime.now().astimezone(), words=fixture_hold_words())
             _ = meminfo.write_text("MemAvailable: 67108864 kB\n")
         episode = self.runner_episode()
         if wait_kind in ("hold", "first_hold"):

@@ -57,9 +57,8 @@ def repository_claim(repo: Path, target: str, what: str,
     if not isinstance(repository, claim_state.MacRepositoryIdentity):
         raise MacRunRefused(f"{repo} has no history key for the Mac claim")
     scope = claim_state.RepositoryScope(repository.mirror_name, repository.key)
-    # The holder releases its own claim; the prefix keeps the Mac activity watch from releasing it.
-    identity = claim_state.ClaimIdentity(mac_test.MAC_LINUX_CLAIM_ID_PREFIX + uuid4().hex,
-                                         uuid4().hex, uuid4().hex)
+    prefix = mac_test.MAC_LINUX_CLAIM_ID_PREFIX if kind is mac_test.MacClaimKind.GUEST else ""
+    identity = claim_state.ClaimIdentity(prefix + uuid4().hex, uuid4().hex, uuid4().hex)
     session = claim_state.submitting_session(claim_state.CALLING_SESSION)
     args = mac_test.CliArguments()
     args.pid, args.target, args.worktree = os.getpid(), target, worktree

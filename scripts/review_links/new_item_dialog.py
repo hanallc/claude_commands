@@ -7,6 +7,7 @@ import gzip
 import hashlib
 import json
 import re
+import sys
 import zlib
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field, replace
@@ -14,17 +15,18 @@ from datetime import datetime
 from enum import Enum, StrEnum
 from io import BytesIO
 from typing import Literal, cast
+from urllib.parse import urlencode
 from uuid import UUID, uuid4
 
 from scripts.lib import conf
 from scripts.production import staff
 from scripts.production.record_store import SubmissionConflict, SubmissionError
-from scripts.review_links import page_frame, pasted_image, reply_proofs, reply_tokens
-from scripts.review_links.pasted_image import IMAGE_FORMATS as IMAGE_FORMATS
+from scripts.review_links import page_frame, reply_proofs, reply_tokens
 
 
 MAX_REQUEST_ID_LENGTH = 210
 BUILD_EVIDENCE_LIMITS = {"title": 300, "label": 200, "text": 4_000, "tipEntries": 64}
+IMAGE_FORMATS = {"image/png": "png", "image/jpeg": "jpeg", "image/gif": "gif", "image/webp": "webp"}
 
 
 @dataclass(frozen=True)
@@ -418,6 +420,12 @@ def is_list_submission_page(page: object) -> bool:
     return page in ("studio", "list")
 
 
+def log_page_send(page: str, request_id: str) -> None:
+    """Log the page when a Send files an item."""
+    if page:
+        print(f"review-links New item Send {request_id} from {page}", file=sys.stderr)
+
+
 class DefaultSubmissionNotice(StrEnum):
     FILED_KIND_FROM_REVIEW = "filed-kind-from-review"
 
@@ -476,7 +484,6 @@ class ReviewSubmission:
     request_digest: str
     evidence: Evidence
     images: tuple[ImageReference, ...]
-    page: str = ""
     page_state: BugPageState | NoBugPageState = NoBugPageState()
     page_state_data: PageDataEvidence | None = None
     capture_intent: SubmissionCaptureIntent = NoDeferredCapture.ABSENT
@@ -960,9 +967,6 @@ def read_submission(value: object) -> ReviewSubmission:
         if identity not in image_ids or not isinstance(digest, str) or re.fullmatch(r"[0-9a-f]{64}", digest) is None:
             raise SubmissionError("Invalid saved image digest.")
         image_digests.append((identity, digest))
-    page = _text(row.get("page", ""), "Console page", 32, allow_empty=True)
-    if page and page not in page_frame.OWNER_PAGES:
-        raise SubmissionError("Invalid page in Review submission.")
     data = read_evidence(row["page_state_data"]) if row.get("page_state_data") is not None else None
     if data is not None and not isinstance(data, PageDataEvidence):
         raise SubmissionError("Invalid page data in Review submission.")
@@ -981,7 +985,7 @@ def read_submission(value: object) -> ReviewSubmission:
         page_state = read_bug_page_state(row["page_state"], url_chars) or NoBugPageState()
     return ReviewSubmission(
         read_request_id(row.get("request_id")), _text(row.get("request_digest"), "Request digest", 64),
-        read_evidence(row.get("evidence")), images, page, page_state, data,
+        read_evidence(row.get("evidence")), images, page_state, data,
         capture_intent=_read_capture_intent(row["capture_intent"]) if "capture_intent" in row else NoDeferredCapture.ABSENT,
         reply_wait_revision=reply_proofs.ReplyWaitRevision(revision),
         image_digests=tuple(image_digests),
@@ -1023,6 +1027,12 @@ def read_words(value: object, label: str, maximum: int | None = None, *,
         maximum = conf.read("review_links").whole_upper_bound("new_item.max_words_chars")
     words = _text(value, label, maximum)
     return f"Enhancement: {words.lstrip()}" if kind == "enhancement" else words
+
+
+def submitted_title(words: str, kind: object) -> str:
+    """Read the title line before Review shortens it."""
+    title = next((line.strip() for line in words.splitlines() if line.strip()), "")
+    return f"Enhancement: {title}" if title and kind == "enhancement" else title
 
 
 MOCKUP_FIRST = ("Mockup first: register one dark desktop picture for this item on the Mockups page. "
@@ -1117,7 +1127,33 @@ KINDS = ((SubmissionKind.BUG, "Bug", "bug"),
          (SCHEDULED_KIND, "Scheduled", "clock-alert"))
 
 
+NEW_ITEM_PATH = '/console/review/new-item'
+STUDIO_NEW_ITEM_PATH = '/console/studio/new-item'
+STUDIO_CARD_PATH = '/console/studio/card'
+CONSOLE_PLACE_PREFIX = 'at.'
+
+
+def console_place_query(identity: str, place: str) -> str:
+    return "?" + urlencode({"page": identity, CONSOLE_PLACE_PREFIX + identity: place})
+
+
+def console_place_url(identity: str, place: str) -> str:
+    return "/console/" + console_place_query(identity, place)
+
+
 def render() -> str:
+    return render_dialog(NEW_ITEM_PATH)
+
+
+def render_studio() -> str:
+    return render_dialog(STUDIO_NEW_ITEM_PATH)
+
+
+def render_unavailable_page() -> str:
+    return render_dialog(NEW_ITEM_PATH, studio_endpoint=STUDIO_NEW_ITEM_PATH)
+
+
+def render_dialog(endpoint: str, *, studio_endpoint: str = "") -> str:
     """Render the dialog for the page owner and Builds row buttons."""
     settings = read_new_item_limits()
     chips = "".join(
@@ -1216,8 +1252,11 @@ def render() -> str:
 '''
     dialog = page_frame.console_dialog('review-new-item', 'new-item-title', 'New item', body,
                                        footer=footer, form=True, body_class='new-item-body')
-    return (f'<style>{STYLE}{pasted_image.PREVIEW_STYLE}{PAGE_STATE_STYLE}</style>{dialog}'
-            f'<script>{page_frame.HELD_SEND_SCRIPT}{SCRIPT.replace("__LIMITS__", limits)}</script>')
+    script = (SCRIPT.replace("__LIMITS__", limits).replace("__NEW_ITEM_ENDPOINT__", json.dumps(endpoint))
+              .replace("__STUDIO_ENDPOINT__", json.dumps(studio_endpoint or endpoint))
+              .replace("__STUDIO_PLACE__", json.dumps(console_place_url("studio", ""))))
+    return (f'<style>{STYLE}{PASTE_IMAGE_PREVIEW_STYLE}{PAGE_STATE_STYLE}</style>{dialog}'
+            f'<script>{page_frame.HELD_SEND_SCRIPT}{script}</script>')
 
 
 _ROUTE_ARROW = ('<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" '
@@ -1240,6 +1279,16 @@ PAGE_STATE_STYLE = '''
 .page-state-box figcaption { margin-top: 4px; font-size: 12px; color: var(--ink-3); }
 '''
 
+
+PASTE_IMAGE_PREVIEW_STYLE = '''
+.paste-image-preview{display:grid;grid-template-columns:auto auto;align-items:start;gap:5px}
+.paste-image-preview .paste-image-remove{display:grid;place-items:center;box-sizing:border-box;
+ width:28px;height:28px;min-width:28px;min-height:28px;margin:0;padding:0;
+ border:1px solid light-dark(#303030,#747474);border-radius:50%;font:18px/1 system-ui,sans-serif;
+ color:#fff;background:light-dark(#505050,#393939);cursor:pointer}
+.paste-image-preview .paste-image-remove:is(:hover,:focus-visible){background:light-dark(#303030,#555)}
+.paste-image-preview .paste-image-remove:focus-visible{outline:2px solid var(--accent,#5287d1);outline-offset:1px}
+'''
 
 STYLE = '''
 /* Keep the page at the same scroll position when a save adds a row. */
@@ -1454,10 +1503,10 @@ STYLE = '''
           for kind, (_, color) in page_frame.ITEM_TYPE_STYLES.items() if kind != "task")
 
 
-SCRIPT = pasted_image.CLIENT_SCRIPT + page_frame.ACTION_STATUS_SCRIPT + r'''(() => {
- const endpoint = '/console/review/new-item';
+SCRIPT = page_frame.ACTION_STATUS_SCRIPT + r'''(() => {
+ const endpoint = __NEW_ITEM_ENDPOINT__;
+ const studioEndpoint = __STUDIO_ENDPOINT__;
  const limits = __LIMITS__;
- const pastedImages = window.consolePastedImages;
  const original = document.querySelector('#review-new-item');
  const template = original.cloneNode(true);
  const drafts = [];
@@ -1571,6 +1620,7 @@ function bindDraft(dialog, fresh = false) {
  let launcher, opening, token, recipients, images = [], sending = false;
  let draftId, keepDraft = false, ownerPage = '', launcherPage = '', rowRecipientPage = '';
  const isListPage = (page = ownerPage) => page === 'studio' || page === 'list';
+ const newItemEndpoint = (page = ownerPage) => isListPage(page) ? studioEndpoint : endpoint;
  // Null means the user must choose again. An empty string means the page has no default.
  let selectedRecipient = '';
  let pageOwner = '';
@@ -1865,13 +1915,17 @@ function bindDraft(dialog, fresh = false) {
   editDraft();
  }
 
- pastedImages.listen(words, () => sending || isScheduled() || isRecovering() ? null : words, files => {
+ words.addEventListener('paste', event => {
+  if (sending || isScheduled() || isRecovering()) return;
+  const files = [...(event.clipboardData?.files || [])].filter(file => file.type.startsWith('image/'));
+  if (!files.length) return;
+  event.preventDefault();
   const total = [...images.map(image => image.file), ...files].reduce((sum, file) => sum + file.size, 0);
-  if (!pastedImages.acceptsTypes(files, limits.types)) {
+  if (files.some(file => !limits.types.includes(file.type))) {
    showActionFailure(error, 'Paste PNG, JPEG, GIF or WebP images.'); return;
   }
   if (images.length + files.length > limits.images || total > limits.totalImageBytes ||
-      !pastedImages.acceptsSizes(files, limits.imageBytes)) {
+      files.some(file => !file.size || file.size > limits.imageBytes)) {
    setError(`Paste up to ${limits.images} images, at most ${limits.imageBytes} bytes each and ${limits.totalImageBytes} bytes total.`);
    return;
   }
@@ -1881,14 +1935,38 @@ function bindDraft(dialog, fresh = false) {
 
  function addImagePreviews(files) {
   for (const file of files) {
+   const row = node('div', '', 'new-item-preview paste-image-preview'), photo = node('img');
    const url = URL.createObjectURL(file);
-   const row = pastedImages.preview(url, {remove: () => removeImage(image), removeLabel: 'Remove pasted image'});
-   row.classList.add('new-item-preview');
+   photo.src = url;
+   photo.alt = 'Pasted image';
+   const remove = node('button', '×', 'paste-image-remove');
+   remove.type = 'button';
+   remove.setAttribute('aria-label', 'Remove pasted image');
    const image = {file, row, url};
+   remove.addEventListener('click', () => removeImage(image));
+   row.append(photo, remove);
    images.push(image);
    previews.append(row);
   }
   previews.hidden = !images.length;
+ }
+
+ function pastedData(file, signal) {
+  return new Promise((resolve, reject) => {
+   signal?.throwIfAborted();
+   const reader = new FileReader();
+   const abort = () => {
+    reader.abort();
+    reject(signal.reason);
+   };
+   signal?.addEventListener('abort', abort, {once: true});
+   reader.addEventListener('loadend', () => signal?.removeEventListener('abort', abort), {once: true});
+   reader.addEventListener('load', () => resolve({
+    media_type: file.type, base64_data: reader.result.split(',', 2)[1]
+   }));
+   reader.addEventListener('error', () => reject(new Error('Could not read a pasted image.')));
+   reader.readAsDataURL(file);
+  });
  }
 
  function listFilingSkipped(data) {
@@ -1914,7 +1992,8 @@ function bindDraft(dialog, fresh = false) {
  }
 
  async function loadOptions(signal, page = rowRecipientPage || ownerPage) {
-  const path = page ? endpoint + '?' + new URLSearchParams({page}) : endpoint;
+  const route = newItemEndpoint();
+  const path = page ? route + '?' + new URLSearchParams({page}) : route;
   const response = await fetch(path, {cache: 'no-store', signal, headers: {'X-New-Item-Route': 'producer'}});
   const data = await responseData(response, 'Could not load recipients.');
   if (!Array.isArray(data.recipients) || typeof data.token !== 'string' || (!data.token && !data.send_disabled)) {
@@ -1926,7 +2005,7 @@ function bindDraft(dialog, fresh = false) {
  async function draftIsFiled(id, signal) {
   if (!id) return false;
   try {
-   const path = endpoint + '?' + new URLSearchParams({request_id: id});
+   const path = newItemEndpoint() + '?' + new URLSearchParams({request_id: id});
    const deadline = AbortSignal.timeout(limits.requestTimeoutSeconds * 1000);
    const response = await fetch(path, {cache: 'no-store', signal: AbortSignal.any([signal, deadline]),
                                        headers: {'X-New-Item-Route': 'producer'}});
@@ -1963,19 +2042,47 @@ function bindDraft(dialog, fresh = false) {
   updateSend();
  }
 
- function listFilingReceipt({list_number: number, list_owner: owner, list_producer: producer}) {
+ function studioReceiptUrl(item) {
+  return typeof item?.list_url === 'string' &&
+   item.list_url.startsWith(''' + json.dumps(page_frame.STUDIO_PAGE_PATH + "#") + r''')
+   ? __STUDIO_PLACE__ + encodeURIComponent(item.list_url) : '';
+ }
+
+ function listFilingReceipt(item) {
+  const {list_number: number, list_owner: owner, list_producer: producer} = item;
   if (!Number.isInteger(number) || number < 1) return '';
-  const item = 'List item ' + number + '.';
-  return typeof owner === 'string' && typeof producer === 'string'
-   ? item + ' Owner ' + owner + '. Producer ' + producer + '.' : item;
+  const label = 'List item ' + number + '.';
+  const url = studioReceiptUrl(item);
+  const message = typeof owner === 'string' && typeof producer === 'string'
+   ? label + ' Owner ' + owner + '. Producer ' + producer + '.' : label;
+  if (url) {
+   let host = document;
+   try { host = window.top.document; } catch (_) {}
+   const earlier = new Set(host.querySelectorAll('[data-report-receipt]'));
+   // The send handler writes the toast before the microtask runs.
+   queueMicrotask(() => {
+    const toast = [...host.querySelectorAll('[data-report-receipt]')].find(entry =>
+     !earlier.has(entry) && entry.querySelector('span')?.textContent.endsWith(message));
+    const text = toast?.querySelector('span');
+    const start = text?.textContent.indexOf(message) ?? -1;
+    if (start < 0) return;
+    const link = host.createElement('a');
+    link.href = url;
+    link.target = '_top';
+    link.textContent = label;
+    text.replaceChildren(text.textContent.slice(0, start), link, text.textContent.slice(start + label.length));
+   });
+  }
+  return message;
  }
 
  async function post(payload, {keepalive = false, hold = false, receiver, signal, holdRequestId} = {}) {
   const options = {method: 'POST', headers: {'Content-Type': 'application/json'},
                    body: JSON.stringify(payload), keepalive, signal};
-  const response = await (hold ? heldFetch(endpoint, {...options, holdRequestId, filedReceipt: listFilingReceipt,
+  const route = newItemEndpoint();
+  const response = await (hold ? heldFetch(route, {...options, holdRequestId, filedReceipt: listFilingReceipt,
                                            requestTimeoutSeconds: limits.requestTimeoutSeconds}, receiver)
-                               : fetch(endpoint, options));
+                               : fetch(route, options));
   return responseData(response, 'Could not send this item.');
  }
 
@@ -2159,7 +2266,7 @@ function bindDraft(dialog, fresh = false) {
    const stream = documentBytes.stream().pipeThrough(new CompressionStream('gzip'), {signal});
    const compressed = await new Response(stream).blob();
    if (compressed.size > limits.captureBytes) return;
-   const {base64_data} = await pastedImages.fileData(compressed, signal);
+   const {base64_data} = await pastedData(compressed, signal);
    if (!signal.aborted) pageCapture = {status: 'prepared', request, document_gzip: base64_data};
   } catch (_) {
    // Use the page data if the browser cannot prepare a screenshot.
@@ -2306,7 +2413,7 @@ function bindDraft(dialog, fresh = false) {
   const signal = session.controller.signal;
   void captureKey.then(async key => {
    if (!key) return null;
-   const path = endpoint + '?' + new URLSearchParams({capture_key: key});
+   const path = newItemEndpoint(session.page) + '?' + new URLSearchParams({capture_key: key});
    const getPreview = () => fetch(path, {cache: 'no-store',
     headers: {'X-Review-Token': session.token}, signal});
    let refreshToken = true;
@@ -2622,6 +2729,15 @@ function bindDraft(dialog, fresh = false) {
       ...(item.readback || []), item.notice_warning].filter(Boolean).join('\n')
    : missingListRow ? 'Saved ' + item.id + ' in Review. No List row was filed.'
    : saved ? ['Saved ' + item.id + '.', item.attachment_warning].filter(Boolean).join('\n') : '';
+  const url = studioReceiptUrl(item);
+  if (url) {
+   const text = confirmation.textContent;
+   const end = text.indexOf('.');
+   const link = node('a', text.slice(0, end + 1));
+   link.href = url;
+   link.target = '_top';
+   confirmation.replaceChildren(link, text.slice(end + 1));
+  }
   confirmation.hidden = savedControls.hidden = !saved;
   body.hidden = saved && !scheduled;
   sendControls.hidden = saved;
@@ -2887,7 +3003,7 @@ function bindDraft(dialog, fresh = false) {
   const data = evidence.kind !== 'none' ? evidence
    : pageContext && (bug || deferredCaptureKey || fallbackData) ? pageContext.data : {kind: 'none'};
   const state = bug && pageContext?.state;
-  const files = await Promise.all(images.map(image => pastedImages.fileData(image.file)));
+  const files = await Promise.all(images.map(image => pastedData(image.file)));
   if (deferredCaptureKey && captureSession?.requestKey === deferredCaptureKey) captureSession.sent = true;
   const item = {...payload, evidence: data, images: files,
                 ...(deferredCaptureKey && {capture_key: deferredCaptureKey, defer_capture: pageCapture.request}),
@@ -2911,7 +3027,7 @@ function bindDraft(dialog, fresh = false) {
     const draft = {payload: item, mode: 'live', recipientName, pageContext, selectedKind: form.elements.kind.value,
                    includeScreenshot: includePage.checked, holdRequestId: heldFetch.newId()};
     if (separateFromNativeDraft && nativeListEdit) {
-     const files = await Promise.all(nativeListEdit.files.map(file => pastedImages.fileData(file)));
+     const files = await Promise.all(nativeListEdit.files.map(file => pastedData(file)));
      draft.nativeListEdit = {...nativeListEdit, files};
     }
     await storeSubmittedDraft(draft);
@@ -2970,6 +3086,7 @@ function bindDraft(dialog, fresh = false) {
     discardCapture(!onList);
     showSentDetails();
    } else if (failure?.definiteRefusal) {
+    if (!hadEarlierSend && !failure.filedId && captureSession) captureSession.sent = false;
     if (!failure.staleToken || !hadEarlierSend) {
      const recovering = isRecovering();
      clearSubmittedDraft();

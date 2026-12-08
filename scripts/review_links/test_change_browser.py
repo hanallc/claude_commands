@@ -4,7 +4,7 @@ import json
 import shutil
 import unittest
 
-from scripts.review_links import change_browser, change_page, list_page, page_frame, review_page
+from scripts.review_links import change_browser, change_page, page_frame
 from scripts.review_links.browser_test_support import firefox_probe_results
 
 
@@ -40,34 +40,11 @@ class QuestionCodeTests(unittest.TestCase):
             (change_page.review_html(adjacent), 0),
             (change_browser.question_paragraphs(adjacent), 0),
         )
-        image_name = "a" * 20 + ".png"
-        image_path = "/srv/attachments/pasted/" + image_name
-        link = "https://example.test/layout"
-        words = newline.join((f"See {link}", "", adjacent, "", f"Image: {image_path}"))
-        pasted = (
-            ("Review question", review_page.section("Question", words)),
-            ("Review answer", review_page.answer_section(words)),
-            ("Studio log", list_page.item_text_html(words, paragraphs=True)),
-        )
-        for page, body in pasted:
-            with self.subTest(page=page):
-                self.assertNotIn(image_path, body)
-                self.assertIn(f'href="/console/pasted-image?name={image_name}"', body)
-                self.assertIn(f'href="{link}"', body)
-        cases += tuple((body, 0) for _, body in pasted)
-        code_path = "/srv/attachments/pasted/" + "b" * 20 + ".png"
-        fenced_line = f"Image: {code_path}"
-        mixed = newline.join((f"Image: {image_path}", "```text", fenced_line, "```"))
         sections = "".join(f'<section data-items="{items}">{body}</section>' for body, items in cases)
-        sections += ('<section data-items="0" data-fenced-image>'
-                     + change_browser.question_paragraphs(mixed) + "</section>")
-        prose_line = "Example: " + fenced_line
-        prose = newline.join((prose_line, f"Image: {image_path}"))
-        sections += ('<section data-items="0" data-prose-image>' + change_browser.question_paragraphs(prose) + "</section>")
         probe = r'''
 const failures=[],copied=[];
 Object.defineProperty(navigator,'clipboard',{value:{writeText:async text=>{copied.push(text);}}});
-for(const [index,section] of [...document.querySelectorAll('section[data-items]')].entries()){
+for(const [index,section] of [...document.querySelectorAll('section')].entries()){
  const items=section.querySelectorAll('ol > li');
  if(items.length!==Number(section.dataset.items)) failures.push('Unexpected item count for case '+index);
  const buttons=section.querySelectorAll('[data-copy-code]');
@@ -75,23 +52,10 @@ for(const [index,section] of [...document.querySelectorAll('section[data-items]'
   failures.push('Copy button outside the command item for case '+index);
  const start=copied.length;
  for(const button of buttons) button.click();
- const expected=section.hasAttribute('data-fenced-image') ? [FENCED_LINE] :
-  section.hasAttribute('data-prose-image') ? [] : EXPECTED_CODES;
- if(JSON.stringify(copied.slice(start))!==JSON.stringify(expected))
+ if(JSON.stringify(copied.slice(start))!==JSON.stringify(EXPECTED_CODES))
   failures.push('Unexpected clipboard text for case '+index+': '+JSON.stringify(copied.slice(start)));
- if(section.hasAttribute('data-fenced-image')){
-  const previews=[...section.querySelectorAll('.paste-image-preview img')].map(image=>image.getAttribute('src'));
-  if(JSON.stringify(previews)!==JSON.stringify([ATTACHMENT_URL])) failures.push('The code line became a preview.');
- }
- if(section.hasAttribute('data-prose-image')){
-  const previews=[...section.querySelectorAll('.paste-image-preview img')].map(image=>image.getAttribute('src'));
-  if(!section.textContent.includes(PROSE_LINE) || JSON.stringify(previews)!==JSON.stringify([ATTACHMENT_URL]))
-   failures.push('The literal example became an image preview: '+JSON.stringify(previews));
- }
 }
 void fetch('/results',{method:'POST',body:JSON.stringify(failures)});
-'''.replace("EXPECTED_CODES", json.dumps([first, second])).replace("FENCED_LINE", json.dumps(fenced_line)).replace(
-            "PROSE_LINE", json.dumps(prose_line)).replace(
-            "ATTACHMENT_URL", json.dumps(f"/console/pasted-image?name={image_name}"))
+'''.replace("EXPECTED_CODES", json.dumps([first, second]))
         page = f"<!doctype html><meta charset=utf-8>{sections}<script>{page_frame.COPY_SCRIPT}\n{probe}</script>"
         self.assertEqual(firefox_probe_results(page.encode()), [[]])

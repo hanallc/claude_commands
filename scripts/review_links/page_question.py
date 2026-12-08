@@ -3,22 +3,13 @@ from __future__ import annotations
 
 import html
 import secrets
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Protocol
 
 from scripts.production.delivery_state import QuestionAttempt, QuestionSendState
-from scripts.review_links import change_page, pasted_image, question_record
-
-
-@dataclass(frozen=True)
-class Answered:
-    question: question_record.Question
-
-
-@dataclass(frozen=True)
-class AnswerRefused:
-    reason: str
+from scripts.review_links import change_page, question_record
+from scripts.review_links.question_answers import Answered as Answered, AnswerRefused as AnswerRefused, answer as answer
 
 
 class QuestionStore(Protocol):
@@ -91,35 +82,18 @@ def ask(store: QuestionStore, target: change_page.QuestionDeliveryTarget,
         return change_page.ready_and_claim_question(status, path, record, saved)
 
 
-def answer(store: QuestionStore, item: str, question_id: str, text: str) -> Answered | AnswerRefused:
-    """Write one answer; the store checks the id again under its record lock."""
-    if not text.strip():
-        return AnswerRefused('Enter an answer first.')
-    question = next((question for question in store.questions(item) if question.question_id == question_id), None)
-    if question is None:
-        return AnswerRefused('Unknown question id.')
-    if question.answer is not None:
-        return AnswerRefused('This question already has an answer.')
-    response = question_record.Answer(text.strip(), datetime.now(UTC).isoformat())
-    try:
-        store.set_answer(item, question_id, response)
-    except question_record.AnswerRefused as error:
-        return AnswerRefused(str(error))
-    return Answered(replace(question, answer=response))
-
-
 def open_question_html(question: question_record.Question, *, asked_time_html: str = "", failed: bool = False) -> str:
     waiting = "" if failed else " — waiting for an answer"
     return (f'<section class="page-question" data-question="{html.escape(question.question_id, quote=True)}">'
-            + f'<h3>Question {html.escape(question.question_id)}{waiting}</h3>'
-            + asked_time_html + pasted_image.words_html(question.words)
+            + f'<h3>Question{waiting}</h3>'
+            + asked_time_html + f'<p>{html.escape(question.words)}</p>'
             + change_page.question_failure_html(failed) + '</section>')
 
 
 def answered_question_html(question: question_record.Question, answer: question_record.Answer, *,
                            asked_time_html: str = "", answer_time_html: str = "", answer_mark_html: str = "") -> str:
     return (f'<section class="page-question" data-question="{html.escape(question.question_id, quote=True)}">'
-            + f'<h3>Question {html.escape(question.question_id)}</h3>'
-            + asked_time_html + pasted_image.words_html(question.words)
+            + '<h3>Question</h3>'
+            + asked_time_html + f'<p>{html.escape(question.words)}</p>'
             + '<h3>Answer' + answer_mark_html + '</h3>'
-            + answer_time_html + pasted_image.words_html(answer.text) + '</section>')
+            + answer_time_html + f'<p>{html.escape(answer.text)}</p></section>')

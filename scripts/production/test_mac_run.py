@@ -428,8 +428,11 @@ class MacRunTests(unittest.TestCase):
         return call_main(mac_test.main, [MAC_TEST, *arguments], env=self.environment, cwd=self.root)
 
     def started_state_command(self, *arguments: str) -> subprocess.CompletedProcess[str]:
+        from scripts.build_hold.build_hold_test_support import FIXTURE_HOLD_CLI, hold_cli_arguments
+
         return subprocess.run(
-            [str(SCRIPT.parents[1] / "lib/py"), str(MAC_TEST), *arguments],
+            [str(SCRIPT.parents[1] / "lib/py"), "-c", FIXTURE_HOLD_CLI, str(MAC_TEST),
+             *hold_cli_arguments(list(arguments))],
             cwd=self.root,
             env=self.environment,
             capture_output=True,
@@ -723,6 +726,8 @@ class MacRunTests(unittest.TestCase):
         self.assert_claim_released()
 
     def test_claim_file_keyed_by_repository_lets_another_repository_run_beside_it(self) -> None:
+        _ = write_config_fixture(self.config_path.with_name("build_targets.conf"),
+                                 "lanes.mac.repo=1\nlanes.mac.other=1\n")
         (self.repository / ".git").mkdir()
         other = self.root / "other"
         (other / ".git").mkdir(parents=True)

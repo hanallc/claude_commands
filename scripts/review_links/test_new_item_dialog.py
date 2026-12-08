@@ -184,13 +184,6 @@ async function sendSaved() {
    paste();
    paste();
    check(dialog.querySelectorAll('[data-previews] img').length === 2, 'Pasting adds image previews.');
-   check(textarea.value === 'Check <index>\nAgain', 'New item keeps both images out of the words.');
-   const pastedPreview = dialog.querySelector('[data-previews] a[data-image-zoom]');
-   pastedPreview?.click();
-   const zoom = document.querySelector('[data-image-zoom-dialog]');
-   check(zoom?.open && zoom.querySelector('img').src === pastedPreview?.href,
-         'The pasted image opens in the shared zoom.');
-   if (zoom?.open) zoom.dispatchEvent(new KeyboardEvent('keydown', {key:'Escape', bubbles:true, cancelable:true}));
    dialog.querySelector('[data-previews] button').click();
    check(dialog.querySelectorAll('[data-previews] img').length === 1, 'Remove deletes one preview.');
    await fetch('/restart', {method:'POST'});
@@ -1031,7 +1024,7 @@ def fixture_page(width: int, *, photo: bool, script: str = PROBE) -> bytes:
     rendered = page_frame.with_owner(page, "builds", owner, staff.StaffSnapshot((owner,)), new_item_dialog.render)
     if script == PROBE:
         rendered = rendered.replace(b" return draft;", SNAPSHOT_READY_HOOK, 1)
-    return page_frame.with_zoom(rendered.replace(b"</body>", b"<script>" + probe.encode() + b"</script></body>"))
+    return rendered.replace(b"</body>", b"<script>" + probe.encode() + b"</script></body>")
 
 
 ROW_EVIDENCE_PROBE = r"""
@@ -1664,17 +1657,12 @@ const open = async () => {
   const focusVisible = field('#who').matches(':focus-visible') ? 'visible' : 'hidden';
   field('#drawing').getContext('2d').fillRect(0, 0, 8, 10);
   const pixels = field('#drawing').toDataURL();
-  main.insertAdjacentHTML('afterbegin',
-   '<p data-page-status data-state="Late">Late · 51 s ago · The feed has stopped.</p>');
   scrollTo({top:240,behavior:'instant'});
   await open();
-  field('[data-page-status]').textContent = 'Live · 0 s ago';
   check(wire.length === 1, 'Opening New item sends one live snapshot.');
   const snapshot = new DOMParser().parseFromString(await captureText(wire[0].page_capture), 'text/html');
   const copy = selector => snapshot.querySelector(selector);
   check(!copy('script,#review-new-item,[data-new-item-draft]'), 'The snapshot omits scripts and New item.');
-  check(copy('[data-page-status]').textContent === 'Late · 51 s ago · The feed has stopped.',
-        'The snapshot keeps the status text from when New item opened.');
   check(copy('#question[open]') && copy('#question-body').textContent.includes('Loaded question body'),
         'The snapshot keeps the loaded question open.');
   check(copy('#answer').value === 'An unsent answer.' && copy('#who').value === 'Typed name',
@@ -1719,7 +1707,9 @@ const saved = linked ? {id:'Q1',key:'question/owner/Q1'} : {id:'I1',key:'bug/own
 const report = outcome.startsWith('report-');
 const builds = report || outcome === 'skipped-list';
 if (report) saved.list_number = 17;
-if (outcome === 'report-receipt') Object.assign(saved, {list_owner:'builds', list_producer:'sdlc'});
+if (outcome === 'report-receipt') Object.assign(saved, {
+ list_owner:'builds', list_producer:'sdlc', list_url:'/console/studio.html#item=keeper%2FL17'
+});
 const filing = Promise.withResolvers(), confirmFiling = Promise.withResolvers();
 let realSends = 0;
 window.fetch = async (path, options = {}) => {
@@ -1856,6 +1846,12 @@ const type = text => {
    const receipt = outcome === 'report-receipt' ? 'List item 17. Owner builds. Producer sdlc.' : 'List item 17.';
    check(toastVisible() && !undoToast.querySelector('button') && undoToast.querySelector('span').textContent === receipt,
          'The same toast shows the List receipt at full opacity.');
+   const link = undoToast.querySelector('a');
+   const destination = link && new URL(link.href);
+   check(saved.list_url ? destination?.pathname === '/console/' &&
+          destination.searchParams.get('page') === 'studio' &&
+          destination.searchParams.get('at.studio') === saved.list_url && link.target === '_top' &&
+          link.textContent === 'List item 17.' : !link, 'The verified receipt links to its Studio item.');
    const [fade] = undoToast.getAnimations();
    check(fade.effect.getTiming().duration === 3000, 'The List receipt starts a new three-second fade.');
    fade.finish();
@@ -3451,6 +3447,10 @@ window.fetch = (path, options) => {
     def test_a_retry_does_not_capture_another_page(self) -> None:
         self._check_capture_lifecycle("retry-other-page")
 
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for live page capture.")
+    def test_cancel_after_a_refused_send_releases_the_capture(self) -> None:
+        self._check_capture_lifecycle("refused-cancel")
+
     def _check_capture_lifecycle(self, *outcomes: str) -> None:
         probe = r"""
 const failures = [], fetchHTTP = window.fetch;
@@ -3554,6 +3554,9 @@ window.fetch = async (path, options = {}) => {
  }
  sends.push({payload, signal:options.signal, holdId:new Headers(options.headers).get('X-Undo-Request')});
  if (sends.length === 1) {
+  if (outcome === 'refused-cancel') {
+   return Response.json({reason:'The title is too long.'},{status:400});
+  }
   if (outcome.startsWith('undo-')) {
    return Response.json({hold,seconds:30},{status:202,headers:{'X-Send-Hold':'held'}});
   }
@@ -3703,6 +3706,14 @@ async function checkOtherPage() {
    check(first.defer_capture?.document_gzip === upload.payload.page_capture.document_gzip &&
          sends[0].signal && sends[0].signal !== upload.signal,
          'A pending capture is sent with the held request.');
+  }
+  if (outcome === 'refused-cancel') {
+   check(dialog.open && notice.textContent.includes('The title is too long.') && !words.readOnly,
+         'A fresh refusal restores the editable draft.');
+   close.click();
+   check(upload.aborted && discarded.includes(key), 'Cancel after a refusal discards the capture.');
+   checkReleased();
+   return;
   }
   if (['lost','error-close'].includes(outcome)) {
    check(dialog.open && !notice.hidden && words.readOnly && !upload.signal?.aborted,
@@ -4010,7 +4021,8 @@ window.fetch = (path, options = {}) => {
         legacy_hash = hashlib.sha256(json.dumps(["bug", f"{DISPLAY_WORDS}\n\n{new_item_dialog.MOCKUP_FIRST}", evidence, []], sort_keys=True).encode()).hexdigest()
         with (patch.dict(os.environ, fixture.environment()), patch.object(Path, "home", return_value=fixture.root),
               patch.object(staff, "snapshot", return_value=members)):
-            with patch.object(review_submissions, "_submission_fingerprint", return_value=legacy_hash):
+            with patch.object(review_submissions, "_submission_fingerprints",
+                              return_value=review_submissions.SubmissionFingerprints(current=legacy_hash)):
                 saved = review_submissions.submit(request, members=members)
             receipt_path = review_submissions.image_folder(saved).parent / "receipt.json"
             receipt = receipt_path.read_bytes()

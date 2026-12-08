@@ -167,7 +167,7 @@ class ReviewLinksConfTest(unittest.TestCase):
         # Each scan branch loses at least one of these keys when it stops working.
         for key in ("server_port", "accounts_page_seconds", "tailscale_timeout_seconds", "card_fade_in_ms",
                     "later_morning", "later_week_time", "page_delivery_window_seconds", "operator_login",
-                    "kill.request_bytes"):
+                    "kill.request_bytes", "undo_seconds.remove"):
             self.assertIn(key, found)
         missing = {key: sorted(places) for key, places in found.items() if key not in rows}
         self.assertEqual(missing, {}, f"{REPOSITORY_FILE} has no row for these keys")

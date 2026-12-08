@@ -105,6 +105,7 @@ it:
 | <BerthDecisions/> | `docs/direct/berth_decisions.md` | — |
 | <CodexDispatchWait/> | `docs/direct/codex_dispatch_wait.md` | — |
 | <ProductionUnit/> | `docs/production_format.md` | — |
+| <TurnTraffic/> | `commands/message.md` | `/message` |
 | <FastTrack/> | `commands/unit/fast_track.md` | `/unit:fast_track` |
 
 Paths are under `~/.claude/`.
@@ -171,8 +172,7 @@ Other prompts carry the Three Gods and Type Design Contract under <WritePromptCo
 <CoreContract>
 - Never modify unrelated files. The unit director creates a separate worktree with `worktrees.py make <repo word> <unit> <short-name>`.
   The unit's staff row keeps its home worktree. The run record keeps the worker's checkout.
-  When the work ends, run `~/.claude/scripts/lib/py ~/.claude/scripts/worktree/worktrees.py remove <path>`.
-  Send the reported paths to the showrunner as a removal list.
+  When the merge notice says the work is on main, run `~/.claude/scripts/lib/py ~/.claude/scripts/worktree/worktrees.py finish <path>` (<PhaseEnd/> step 5).
   In the home worktree, create only the branch that <PushCheckpoint/> pushes.
   Never switch to an existing branch.
 - The unit director does not write implementation code unless the user explicitly asks.
@@ -211,6 +211,7 @@ Read `~/.claude/docs/direct/no_worker_mode.md` in full when this mode turns on.
 <ProductionUnit>
 Your staff row identifies your unit and its parent showrunner.
 The parent row's `name` is your production name. Its `doc.path` gives the document.
+Apply <TurnTraffic/> before each message you send.
 Read `~/.claude/docs/production_format.md` → <ProductionUnit/> at <PrepareSession/> and after every compaction.
 Apply it throughout the run when your staff row has a parent showrunner. It changes six things in this command:
 - it adds one commit kind to <CoreContract/>: merging the production's merge
@@ -254,12 +255,17 @@ The closed list:
   question being asked.
 - **blocked** — Stop for a structural checkpoint block, a refused action or
   a launch failure after <WorkerLaunchFailure/>'s retry.
+  Use `~/.claude/scripts/lib/py -m scripts.production.refused_actions pending` to list refusal IDs.
+  Run `~/.claude/scripts/lib/py -m scripts.production.refused_actions resumed <refusal-id>` when work continues.
+  Use `resumed --all` when all work continues.
+  File a For you question when a refusal stops work and you need Nate.
+  Run `~/.claude/scripts/lib/py -m scripts.production.refused_actions file <refusal-id> --action "<action>" --why "<why>" --answer "<answer>: <effect>" --answer "<answer>: <effect>"`.
   For form-only refusals (`a && b`, pipes, subshells), run plain, separate steps
   that each pass the safety check (nate, 2026-12-03).
   With no showrunner, report the action if auto mode refused it.
   Use `send.py --to user --text-id auto_mode.refused` and its `--value`s.
   Read the send rule in `send.py --help`.
-  If you have no showrunner, have the item's producer open the Go ask with
+  If a List item needs a Go and you have no showrunner, have its producer open the Go ask with
   `the_list.py ask LN --kind go --target "<staff id>" --what "<change>" --why "<reason>"`.
   Then send `send.py --to user --text-id session.needs_go
   --value "session=<session>" --value "item=N"`.

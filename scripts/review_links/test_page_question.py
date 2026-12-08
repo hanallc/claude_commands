@@ -452,24 +452,6 @@ class PageQuestionTests(unittest.TestCase):
         self.assertNotIn('waiting for an answer', rendered)
         self.assertEqual(question_record.read(question_record.stored(result.question)), result.question)
 
-        with self.subTest(words="pasted images"):
-            question_name = "a" * 20 + ".png"
-            answer_name = "b" * 20 + ".webp"
-            question_path = "/srv/attachments/pasted/" + question_name
-            answer_path = "/srv/attachments/pasted/" + answer_name
-            with_image = replace(question, words=f"Image: {question_path}\nUse <wide> & tall?")
-            reply = replace(answer, text=f"<Yes> & checked\nImage: {answer_path}")
-            opened = page_question.open_question_html(with_image)
-            rendered = page_question.answered_question_html(with_image, reply)
-            for body in (opened, rendered):
-                self.assertNotIn(question_path, body)
-                self.assertIn('Use &lt;wide&gt; &amp; tall?', body)
-                self.assertIn(f'href="/console/pasted-image?name={question_name}"', body)
-                self.assertIn('data-image-zoom', body)
-            self.assertNotIn(answer_path, rendered)
-            self.assertIn('&lt;Yes&gt; &amp; checked', rendered)
-            self.assertIn(f'href="/console/pasted-image?name={answer_name}"', rendered)
-
     def test_invalid_stored_question_data_is_refused(self) -> None:
         for value in ({}, {'question_id': 'Q0', 'asked_at': 'today', 'words': 'Ask', 'answer': None},
                       {'question_id': 'Q1', 'asked_at': '2026-11-17T12:00:00+00:00', 'words': 'Ask', 'answer': 5}):

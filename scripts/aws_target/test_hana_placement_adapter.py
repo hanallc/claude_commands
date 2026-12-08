@@ -1,19 +1,25 @@
 """Check the evidence for an assigned Hana GPU result."""
 
+from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
 from datetime import UTC, datetime
+from io import StringIO
 import json
+from pathlib import Path
 import unittest
 from unittest import mock
 
 from scripts.aws_target import gpu_size_trial, hana_placement_adapter as adapter, ledger, test_hana_placement
 from scripts.aws_target.controller_lock import control_lock
 from scripts.aws_target.gate_pin import Pinned, gate_pin
-from scripts.build_queue import admission_protocol as wire, admission_records as records, execution_identity, placement
+from scripts.build_queue import admission_client, admission_protocol as wire, admission_records as records, execution_identity, placement
 from scripts.build_queue.placement_test_support import PlacementFixture, coordinator_holder, placement_request
 from scripts.build_targets import target_config
 from scripts.build_targets.execution_transport import HanaGpuNextestTransport
+from scripts.buildlog import treekey
+from scripts.copies import copies
 from scripts.lib import process_start
+from scripts.lint.memory_test_support import write_config_fixture
 from scripts.mac_test import claim_state
 
 
@@ -22,7 +28,7 @@ class HanaPlacementAdapterTests(unittest.TestCase):
         fixture = test_hana_placement.HanaGpuPlacementTests()
         self.addCleanup(fixture.doCleanups)
         fixture.setUp()
-        _ = (fixture.root / 'build_admission.conf').write_text('# whole: 1..\ngpu_test_slots=2\n')
+        _ = write_config_fixture(fixture.root / 'build_targets.conf', 'lanes.hana-gpu.hana=2\n')
         with fixture.gpu_settings.open('a') as config:
             _ = config.write(f'# whole: 1..\nhana_gpu_runs_per_region={runs_per_region}\n')
         return fixture
@@ -87,6 +93,44 @@ class HanaPlacementAdapterTests(unittest.TestCase):
                 self.assertEqual(report.outcome, placement.AttemptCompleted(100))
                 assert isinstance(report.evidence, execution_identity.ExecutionEvidenceUnavailable)
                 self.assertEqual(report.evidence.reason, message)
+
+    def test_gpu_controller_receives_the_authorized_sidecar(self) -> None:
+        fixture = self.fixture()
+        sidecar = fixture.root / 'assigned step.json'
+        received: list[tuple[Path, tuple[str, ...], Path | gpu_size_trial.NoGpuProgressSidecar]] = []
+
+        def run(repo: Path, commit: str, request: gpu_size_trial.HanaGpuRequest, *,
+                launch: gpu_size_trial.AssignedHanaGpuLaunch) -> gpu_size_trial.HanaGpuNextestResult:
+            launch.before_service()
+            received.append((repo, request.arguments, launch.sidecar))
+            return gpu_size_trial.HanaGpuNextestResult('cloud-attempt', commit, 'tree', 0, '', '')
+
+        def report(request: wire.ExecutionReport) -> wire.DispatchStatus:
+            return wire.DispatchStatus(request.assignment, placement.ClosedAssignment('completed'),
+                                       placement.PermissionConsumed(0))
+
+        for label, wire_sidecar, expected in (
+            ('path', str(sidecar), sidecar),
+            ('absent', '', gpu_size_trial.NO_GPU_PROGRESS_SIDECAR),
+        ):
+            with self.subTest(sidecar=label):
+                assignment = replace(fixture.assignment, attempt=label)
+                received.clear()
+
+                def authorize(request: wire.ConsumePermission) -> wire.FirstAuthorization:
+                    return wire.FirstAuthorization(request.assignment, request.claim, wire_sidecar)
+
+                with (mock.patch.object(treekey, 'tree_key', return_value='source'),
+                      mock.patch.object(copies, 'capture_source', return_value='captured'),
+                      mock.patch.object(admission_client, 'consume_permission', new=authorize),
+                      mock.patch.object(admission_client, 'report_execution', new=report),
+                      mock.patch.object(gpu_size_trial, 'run_nextest', new=run),
+                      redirect_stdout(StringIO()), redirect_stderr(StringIO()) as stderr):
+                    status = adapter.run_gpu_assignment(assignment, fixture.root, fixture.package, fixture.command,
+                                                        fixture.root / 'gpu-result')
+
+                self.assertEqual(status, 0, stderr.getvalue())
+                self.assertEqual(received, [(fixture.root, fixture.command[3:], expected)])
 
     def test_claims_in_two_regions_keep_their_own_release(self) -> None:
         fixture = self.fixture()

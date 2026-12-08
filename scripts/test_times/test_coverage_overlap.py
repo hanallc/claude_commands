@@ -250,7 +250,14 @@ class CoverageOverlapTests(unittest.TestCase):
                 hooks.mkdir()
                 # Load the host's proxy and time zone settings before simulating macOS.
                 _ = (hooks / "sitecustomize.py").write_text(
-                    "import urllib.request\nimport zoneinfo\nimport sys\nsys.platform = 'darwin'\n")
+                    """import urllib.request
+import zoneinfo
+import sys
+from types import SimpleNamespace
+from scripts.lib import build_folders, removal_guard
+build_folders.sys = removal_guard.sys = SimpleNamespace(**vars(sys))
+sys.platform = 'darwin'
+""")
                 result = subprocess.run(
                     command, cwd=root, env={**env, "TMPDIR": str(root),
                                             "PYTHONPATH": str(hooks), "ADMISSION_SOCKET": str(root / "no-queue"),
@@ -258,7 +265,10 @@ class CoverageOverlapTests(unittest.TestCase):
                     capture_output=True, text=True, check=False, timeout=TEST_HANG_GUARD_SECS)
                 yield result, output
                 return
-            with AdmissionFixture(root=root / "admission") as admission, admission.serving():
+            admission_root = root / "admission"
+            _ = write_config_fixture(admission_root / "build_targets.conf",
+                                     f"lanes.natedev.{root.name.lower()}=99\n")
+            with AdmissionFixture(root=admission_root) as admission, admission.serving():
                 admitted_env = {**env, **{key: value for key, value in os.environ.items()
                                         if not key.startswith(("GIT_", "NATEST_COVERAGE_"))},
                                 **config_environment(root / "config"), "COVERAGE_OUT": str(output),

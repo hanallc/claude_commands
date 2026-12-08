@@ -646,6 +646,17 @@ class SplitDestinationTests(unittest.TestCase):
 
 
 class FileRenameTests(unittest.TestCase):
+    def test_anchor_rename_preserves_the_cluster_and_updates_references(self) -> None:
+        path = "crates/cargo-port/src/http/auth.rs"
+        before = "http/auth.rs contains GithubAuth and the construction, queries or helpers that serve that primary type."
+        after = ("Rename auth.rs to github_auth.rs in the same directory (the parent already carries any dropped domain prefix); "
+                 "keep the GithubAuth cluster together and update mod declarations, use/pub use paths, tests, and "
+                 "documentation references crate-wide. Preserve any separately proposed extraction before selecting final imports.")
+        self.assertEqual(approved_renames.classify_rename(path, before, after),
+                         approved_renames.FileRenamePlan(FileRename(path, "crates/cargo-port/src/http/github_auth.rs")))
+        self.assertIsInstance(approved_renames.classify_rename(path, before, after + " Move the tests into helper.rs."),
+                              approved_renames.UnparsedFileRenames)
+
     def test_a_binding_with_division_is_an_item_rename(self) -> None:
         rename = approved_renames.classify_rename("src/lib.rs", "let old = total / count;", "let new = total / count;")
         self.assertEqual(rename, approved_renames.ItemRename(BindingRename(0, "", "old", "new")))

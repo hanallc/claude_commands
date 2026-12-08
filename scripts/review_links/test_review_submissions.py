@@ -39,7 +39,7 @@ from scripts.production import change_review, investigation, next_item, producti
 from scripts.production.issues import Issue, frontmatter
 from scripts.production.production_doc import read_production
 from scripts.production.staff_test_support import fixture_runtime_id
-from scripts.review_links import change_browser, change_page, image_store, new_item_dialog, question_record, reply_proofs, reply_tokens, review_actions, review_events, review_items, review_later, review_page, review_submissions as submissions
+from scripts.review_links import change_browser, change_page, image_store, new_item_dialog, page_frame, question_record, reply_proofs, reply_tokens, review_actions, review_events, review_items, review_later, review_page, review_submissions as submissions
 
 OWNER = staff.StaffId("builds-staff")
 PRODUCER = staff.StaffId("producer-staff")
@@ -411,11 +411,84 @@ class ReviewSubmissionTests(unittest.TestCase):
 
         # Remove the index to exercise receipts saved before it existed.
         index = submissions.image_folder(saved).parent.with_name(f"r4-{saved.payload_hash}")
-        for marker in (".indexed", f"recipient-{PRODUCER}", "page-review"):
+        self.assertEqual(list(index.glob("page-*")), [])
+        for marker in (".indexed", f"recipient-{PRODUCER}", "binding-send"):
             (index / marker).unlink()
         self.assertEqual(submissions.submit(page).key, saved.key)
         self.assertEqual([record.id for record in investigation.records(PRODUCER)], [saved.id])
         self.assertEqual(investigation.records(OWNER), [])
+
+        def save_former_request(item: submissions.SavedSubmission, request_id: str) -> str:
+            assert isinstance(item.record, investigation.Investigation)
+            details = replace(item.details, request_id=request_id)
+            investigation.write_review_submission(item.path, item.record, details)
+            folder = submissions.image_folder(item).parent
+            _ = folder.rename(folder.with_name(request_id))
+            return replace(item, request_id=request_id).key
+
+        _ = write_config_fixture(conf.path("console"), f"page.builds.owner={PRODUCER}\n")
+        formerly_review = replace(page, request_id="r2-" + "e" * 32)
+        filed = submissions.submit(formerly_review)
+        folder = submissions.image_folder(filed).parent
+        index = folder.with_name(f"r4-{filed.payload_hash}")
+        # Use the request ID saved by the former Review writer.
+        legacy_id = "r5-41376d3bac7a559d06f72b25a540463474593b17db0d54ad77023690e4252718-bug-producer-staff"
+        review_key = save_former_request(filed, legacy_id)
+        binding, = index.glob("binding-*")
+        recipient = index / f"recipient-{PRODUCER}"
+        old_markers = {
+            "page-review": "builds",
+            "binding-3e5321e638966a39dcf5f789f4bb1130e8e82c08033b729c3350975abb0b21de": "builds",
+            recipient.name: "builds",
+            "": "review",
+        }
+        for marker, retry_page in old_markers.items():
+            with self.subTest(marker=marker):
+                for path in (binding, index / ".indexed", recipient):
+                    path.unlink(missing_ok=True)
+                if marker:
+                    _ = (index / marker).write_text(legacy_id + "\n")
+                pages = page_frame.OWNER_PAGES - {"review"} if retry_page == "builds" else page_frame.OWNER_PAGES
+                with patch.object(page_frame, "OWNER_PAGES", pages):
+                    replay = submissions.submit(replace(formerly_review, page=retry_page))
+                    self.assertEqual((replay.request_id, replay.id), (legacy_id, filed.id))
+                if marker:
+                    (index / marker).unlink(missing_ok=True)
+                self.assertEqual([record.id for record in investigation.records(PRODUCER)], [saved.id, filed.id])
+
+        binding.unlink()
+        recipient.unlink(missing_ok=True)
+        builds = submissions.submit(replace(formerly_review, page=""))
+        builds_id = "r5-86bc9422c74204b6b770a349ac79fbb0f622ccf40ac75b7001c2cdac8278d81c-bug-producer-staff"
+        builds_key = save_former_request(builds, builds_id)
+        recipient.unlink()
+        _ = (index / "page-review").write_text(legacy_id + "\n")
+        for marker in ("page-builds", "binding-bbcc52a0cb7e3f83f09893115ca27d8d08dc3f06bdbf74144f436e810bdd4f40", ""):
+            with self.subTest(builds_marker=marker):
+                binding.unlink(missing_ok=True)
+                if marker:
+                    _ = (index / marker).write_text(builds_id + "\n")
+                for retry_page, key in (("review", review_key), ("builds", builds_key), ("review", review_key)):
+                    with self.subTest(retry_page=retry_page):
+                        self.assertEqual(submissions.submit(replace(formerly_review, page=retry_page)).key, key)
+                        self.assertEqual(binding.read_text(), legacy_id + "\n")
+                if marker:
+                    (index / marker).unlink()
+                self.assertEqual([record.id for record in investigation.records(PRODUCER)],
+                                 [saved.id, filed.id, builds.id])
+
+        with self.subTest(page="list", markers="absent"):
+            list_draft = replace(page, request_id="r2-" + "f" * 32, page="list")
+            list_item = submissions.submit(list_draft)
+            list_folder = submissions.image_folder(list_item).parent
+            list_index = list_folder.with_name(f"r4-{list_item.payload_hash}")
+            list_id = "r5-7e25ce2b2f5c6649c32ce42a4643e6a342f6f0535dd6ba10a97126ec9537b2ab-bug-producer-staff"
+            list_key = save_former_request(list_item, list_id)
+            for marker in (".indexed", f"recipient-{PRODUCER}", f"binding-owner-{PRODUCER}"):
+                (list_index / marker).unlink()
+            before = [record.id for record in investigation.records(PRODUCER)]
+            self.assertEqual(submissions.submit(list_draft).key, list_key)
+            self.assertEqual([record.id for record in investigation.records(PRODUCER)], before)
 
     def test_f022_page_retry_keeps_reused_standard_item_after_owner_retires(self) -> None:
         _ = cast(object, self.enterContext(patch.dict(os.environ, {"CONF_DIR": str(self.root / "config")})))
@@ -425,6 +498,13 @@ class ReviewSubmissionTests(unittest.TestCase):
         page = replace(standard, page="review")
         self.assertEqual(submissions.submit(page).key, saved.key)
 
+        with self.subTest(change="reassigned"):
+            _ = write_config_fixture(conf.path("console"), f"page.review.owner={PRODUCER}\n")
+            self.assertEqual(submissions.submit(replace(page, recipient_id=PRODUCER)).key, saved.key)
+            self.assertEqual([record.id for record in investigation.records(OWNER)], [saved.id])
+            self.assertEqual(investigation.records(PRODUCER), [])
+
+        _ = write_config_fixture(conf.path("console"), f"page.review.owner={OWNER}\n")
         _ = self.wrap_fixture()
         retry = replace(page, recipient_id=PRODUCER)
         self.assertEqual(submissions.submit(retry).key, saved.key)
