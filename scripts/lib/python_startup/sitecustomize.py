@@ -19,6 +19,26 @@ from importlib.machinery import ModuleSpec, PathFinder
 from importlib.util import module_from_spec
 from types import CodeType, ModuleType
 
+# A standalone hook must leave the scripts package for the selected checkout.
+_proof_package = __package__
+_proof_bytecode = sys.dont_write_bytecode
+if not _proof_package:
+    _startup_files = ModuleType(f"_devtools_startup_files_{id(globals())}")
+    _startup_files.__path__ = [os.path.dirname(os.path.realpath(__file__))]
+    sys.modules[_startup_files.__name__] = _startup_files
+    __package__ = _startup_files.__name__
+    sys.dont_write_bytecode = True
+try:
+    from . import runtime_test_proof
+finally:
+    __package__ = _proof_package
+    sys.dont_write_bytecode = _proof_bytecode
+
+checkout_root = runtime_test_proof.checkout_root
+gate_parent = runtime_test_proof.gate_parent
+UnverifiedGateParent = runtime_test_proof.UnverifiedGateParent
+GATE_PARENT_SOURCE_FD = runtime_test_proof.GATE_PARENT_SOURCE_FD
+
 # Keep typing out of interpreter startup.
 TYPE_CHECKING = False
 if TYPE_CHECKING:
@@ -38,10 +58,11 @@ if TYPE_CHECKING:
         def setdefault(self, key: Literal["startup_hooks"], default: list[ModuleType], /) -> list[ModuleType]: ...
 
 
-STARTUP_FILES = ("scripts/lib/py", "scripts/lib/package_root.py", "scripts/lib/python_startup/sitecustomize.py")
+STARTUP_FILES = ("scripts/lib/py", "scripts/lib/package_root.py",
+                 "scripts/lib/python_startup/sitecustomize.py", "scripts/lib/python_startup/runtime_test_proof.py")
 TEST_RUNNER_FILES = (*STARTUP_FILES, "scripts/test_times/module_run.py", "scripts/lib/descendants.py",
                      "scripts/lib/conf_reads.py", "scripts/lib/conf_fixture.py", "scripts/lib/build_folders.py",
-                     "scripts/lib/testing_marker.py",
+                     "scripts/lib/testing_marker.py", "scripts/lib/folder_publication.py",
                      "scripts/lib/copy_record.py", "scripts/lib/path_within.py", "scripts/lib/build_folder_lock.py",
                      "scripts/lib/cargo_target_config.py", "scripts/lib/gate_state_paths.py",
                      "scripts/lib/removal_guard.py", "scripts/lib/atomic_file.py", "scripts/agents/staff_record.py",
@@ -53,12 +74,7 @@ TEST_RUNNER_FILES = (*STARTUP_FILES, "scripts/test_times/module_run.py", "script
                      "scripts/lib/session_folder.py", "scripts/lib/showrunner_state.py", "scripts/lib/ssh_text.py",
                      "scripts/lib/unit_runs.py",
                      "config/build_folders.conf", "config/test_times.conf")
-_DIRECT_TEST_UNIT_PREFIX = "claude-direct-test-"
-_GATE_ANCESTOR_LIMIT = 32
-_GATE_ENVIRONMENT_LIMIT = 64 * 1024
 _SESSION_STARTUP = "session_python_startup"
-_SYSTEMD_SERVICE = "org.freedesktop.systemd1"
-_SYSTEMD_INFINITE_RUNTIME = (1 << 64) - 1
 _CGROUP_ROOT = "/sys/fs/cgroup"
 # Each cgroup memory file and the scope property that keeps its limit.
 _MEMORY_LIMITS = (("memory.max", "MemoryMax"), ("memory.high", "MemoryHigh"), ("memory.swap.max", "MemorySwapMax"))
@@ -66,26 +82,12 @@ _DIRECT_TEST_LIMIT_KEY = "direct_test.time_limit_seconds"
 _DIRECT_TEST_MAX_CASES = 1
 _TEST_RUN_FOLDER_ENV = "DEVTOOLS_TEST_RUN_FOLDER"
 _WATCHDOG_READY = b"ready\n"
-GATE_PARENT_SOURCE_FD = "DEVTOOLS_GATE_PARENT_SOURCE_FD"
 DATACLASS_CODE_FILENAME = "<string>"
 # dataclasses.py has no __future__ import, so its exec compiles with no flags.
 DATACLASS_CODE_FLAGS = 0
 # A read refreshes an entry's time once a day, so the prune age counts in days.
 DATACLASS_CODE_TOUCH_SECONDS = 86400
 _dataclass_code_folder: list[str] = []
-
-
-def checkout_root(start: str) -> str:
-    """Find the checkout that contains a script or working directory."""
-    folder = os.path.realpath(start)
-    while folder:
-        if os.path.isfile(os.path.join(folder, "scripts/lib/py")):
-            return folder
-        parent = os.path.dirname(folder)
-        if parent == folder:
-            break
-        folder = parent
-    return ""
 
 
 def inherited_paths(value: str) -> list[str]:
@@ -293,133 +295,6 @@ def start_process(arguments: list[str]) -> str:
     return selected
 
 
-class UnverifiedGateParent:
-    """The process has no verified or trusted gate parent."""
-
-
-class TrustedGateParent:
-    """The platform trusts the gate parent from the environment."""
-
-    def __init__(self, pid: str) -> None:
-        self.pid: str = pid
-
-
-class VerifiedGateParentWithoutDescriptor:
-    """The process verified the gate parent and holds no source descriptor."""
-
-    def __init__(self, pid: str) -> None:
-        self.pid: str = pid
-
-
-class VerifiedGateParentWithDescriptor:
-    """The process verified the gate parent and holds its source descriptor."""
-
-    def __init__(self, pid: str, descriptor: int) -> None:
-        self.pid: str = pid
-        self.descriptor: int = descriptor
-
-
-if TYPE_CHECKING:
-    GateParent = (UnverifiedGateParent | TrustedGateParent
-                  | VerifiedGateParentWithoutDescriptor | VerifiedGateParentWithDescriptor)
-
-
-def _gate_source_descriptor(raw: str) -> int:
-    return int(raw) if raw.isascii() and raw.isdecimal() and len(raw) <= 10 else -1
-
-
-def _gate_source_stat(parent: str, descriptor: int) -> os.stat_result:
-    path = f"/proc/{parent}/fd/{descriptor}"
-    target = os.readlink(path)
-    if not target.endswith("/scripts/production/gate.py") or not checkout_root(os.path.dirname(target)):
-        raise ValueError("the descriptor does not name a gate source file")
-    return os.stat(path)
-
-
-def _gate_source_identity(parent: str) -> VerifiedGateParentWithDescriptor | UnverifiedGateParent:
-    """Check that the gate passed an open descriptor for its source file."""
-    descriptor = _gate_source_descriptor(os.environ.get(GATE_PARENT_SOURCE_FD, ""))
-    if descriptor < 3:
-        return UnverifiedGateParent()
-    try:
-        opened = os.fstat(descriptor)
-        if stat.S_ISREG(opened.st_mode) and os.path.samestat(_gate_source_stat(parent, descriptor), opened):
-            return VerifiedGateParentWithDescriptor(parent, descriptor)
-    except (OSError, ValueError):
-        pass
-    return UnverifiedGateParent()
-
-
-def _gate_command(pid: str) -> bool:
-    """Recognize an installed gate that starts a module from a newer checkout."""
-    import re
-    from pathlib import Path
-    from pwd import getpwuid
-
-    proc = Path("/proc", pid)
-    try:
-        if re.fullmatch(r"python(?:[0-9]+(?:\.[0-9]+)?)?", (proc / "exe").readlink().name) is None:
-            return False
-        command = (proc / "cmdline").read_bytes().rstrip(b"\0").split(b"\0")
-        arguments = iter(os.fsdecode(item) for item in command[1:])
-        cwd = (proc / "cwd").resolve(strict=True)
-        for item in arguments:
-            if item in ("-P", "-B", "-u"):
-                continue
-            if item == "-m":
-                item = next(arguments, "").replace(".", "/") + ".py"
-            elif item.startswith("-"):
-                return False
-            entry = (cwd / item).resolve(strict=True)
-            installed = Path(getpwuid(os.getuid()).pw_dir, ".claude").resolve()
-            roots = (Path(__file__).resolve().parents[3], installed)
-            return (entry.name in {"gate.py", "merge_checkpoint.py"}
-                    and any(entry.parent == root / "scripts/production" for root in roots))
-    except (KeyError, OSError, ValueError):
-        pass
-    return False
-
-
-def _gate_identity() -> GateParent:
-    parent = os.environ.get("GATE_PARENT_PID", "")
-    if not parent:
-        return UnverifiedGateParent()
-    if sys.platform != "linux":
-        return TrustedGateParent(parent)
-    if parent != str(os.getppid()):
-        return UnverifiedGateParent()
-    identity = _gate_source_identity(parent)
-    if isinstance(identity, UnverifiedGateParent) and _gate_command(parent):
-        return VerifiedGateParentWithoutDescriptor(parent)
-    return identity
-
-
-def _remember_gate(parent: str) -> bool:
-    state = sys.modules.setdefault("_devtools_checkout", ModuleType("_devtools_checkout"))
-    if "test_gate_pidfd" not in state.__dict__:
-        try:
-            state.__dict__["test_gate_pidfd"] = os.pidfd_open(int(parent))
-        except ProcessLookupError:
-            return False
-    return True
-
-
-def gate_parent(consume: bool = False) -> GateParent:
-    """Identify the gate parent and manage the source descriptor."""
-    identity = _gate_identity()
-    accepted = (isinstance(identity, TrustedGateParent)
-                or (not isinstance(identity, UnverifiedGateParent) and _remember_gate(identity.pid)))
-    if consume or not accepted:
-        _ = os.environ.pop("GATE_PARENT_PID", None)
-        _ = os.environ.pop(GATE_PARENT_SOURCE_FD, None)
-        if isinstance(identity, VerifiedGateParentWithDescriptor):
-            os.close(identity.descriptor)
-            identity = VerifiedGateParentWithoutDescriptor(identity.pid)
-    elif isinstance(identity, VerifiedGateParentWithDescriptor):
-        os.set_inheritable(identity.descriptor, False)
-    return identity if accepted else UnverifiedGateParent()
-
-
 def _has_multiple_gate_tests(test: TestCase | BaseTestSuite) -> bool:
     from pathlib import Path
     from unittest import FunctionTestCase, TestCase
@@ -484,7 +359,7 @@ def _unittest_boundary(module: ModuleType) -> None:
             with lock:
                 if not started:
                     _prepare_test_process()
-                    has_runtime_limit = within_test_limit()
+                    has_runtime_limit = runtime_test_proof.within_test_limit()
                     enforce_case_count = not has_runtime_limit and not _has_inherited_test_folder()
                     if not has_runtime_limit:
                         direct_folder = _begin_direct_test()
@@ -579,73 +454,6 @@ def _install_unittest_boundary() -> None:
         sys.meta_path.insert(0, UnittestBoundary())
 
 
-def _verified_gate() -> bool:
-    """Check for a trusted parent or a parent proof that can pass through a fork."""
-    import select
-
-    state = sys.modules.get("_devtools_checkout")
-    running_gate: object = state.__dict__.get("test_gate_pidfd") if state is not None else None
-    if isinstance(running_gate, int):
-        readable, _, _ = select.select([running_gate], [], [], 0)
-        if readable:
-            return False
-        if "GATE_PARENT_PID" in os.environ:
-            _ = gate_parent()
-        return True
-    return not isinstance(gate_parent(), UnverifiedGateParent)
-
-
-def _launching_gate(parent: str, descriptor: int) -> bool:
-    if descriptor >= 3:
-        try:
-            if stat.S_ISREG(_gate_source_stat(parent, descriptor).st_mode):
-                return True
-        except (OSError, ValueError):
-            pass
-    return _gate_command(parent)
-
-
-def _descends_from_gate_module() -> bool:
-    """Use the module's exec environment when a descendant replaces its environment."""
-    pid = os.getppid()
-    for _ in range(_GATE_ANCESTOR_LIMIT):
-        if pid <= 1:
-            break
-        try:
-            with open(f"/proc/{pid}/stat", "rb") as source:
-                fields = source.read().rpartition(b") ")[2].split()
-            parent = int(fields[1])
-            session = int(fields[3])
-        except (OSError, IndexError, ValueError):
-            return False
-        # The gate starts each module in a new session.
-        if pid == session:
-            try:
-                with open(f"/proc/{pid}/environ", "rb") as source:
-                    contents = source.read(_GATE_ENVIRONMENT_LIMIT)
-                environment = dict(item.split(b"=", 1) for item in contents.split(b"\0")[:-1] if b"=" in item)
-                parent_text = str(parent)
-                expected = environment.get(b"GATE_PARENT_PID", b"")
-                if expected == parent_text.encode():
-                    raw = environment.get(os.fsencode(GATE_PARENT_SOURCE_FD), b"")
-                    if _launching_gate(parent_text, _gate_source_descriptor(os.fsdecode(raw))):
-                        return True
-            except OSError:
-                pass
-        pid = parent
-    return False
-
-
-def _has_linux_test_scope() -> bool:
-    if _descends_from_gate_module():
-        return True
-    try:
-        unit = _direct_test_unit(_cgroup(os.getpid()))
-        return bool(unit) and _direct_test_scope_enforces_deadline(unit)
-    except OSError:
-        return False
-
-
 def _has_inherited_test_folder() -> bool:
     """Check the lease of the test folder that the caller gave this process."""
     folder = os.environ.get(_TEST_RUN_FOLDER_ENV)
@@ -664,11 +472,6 @@ def _has_inherited_test_folder() -> bool:
             path, path.parent, lambda: build_folder_lock.ProbeTiming(0.0, 0.0)) == "held"
     except (ImportError, OSError, ValueError):
         return False
-
-
-def within_test_limit() -> bool:
-    """Identify a gate or a direct test scope that enforces a deadline."""
-    return _verified_gate() or (sys.platform == "linux" and _has_linux_test_scope())
 
 
 def _prepare_test_process() -> None:
@@ -733,18 +536,6 @@ def _begin_direct_test() -> str | None:
     return None
 
 
-def _cgroup(pid: int) -> str:
-    with open(f"/proc/{pid}/cgroup", encoding="utf-8") as rows:
-        return next((row[3:].strip() for row in rows if row.startswith("0::")), "")
-
-
-def _direct_test_unit(cgroup: str) -> str:
-    import re
-
-    unit = os.path.basename(cgroup)
-    return unit if re.fullmatch(_DIRECT_TEST_UNIT_PREFIX + r"[0-9a-f]{32}\.scope", unit) else ""
-
-
 def _user_test_manager_available() -> bool:
     """Check for a user systemd manager without starting one.
 
@@ -771,7 +562,7 @@ def _user_test_manager_available() -> bool:
             return False
     result = subprocess.run(
         ["busctl", "--user", "--timeout=5s", "call", "org.freedesktop.DBus", "/org/freedesktop/DBus",
-         "org.freedesktop.DBus", "NameHasOwner", "s", _SYSTEMD_SERVICE],
+         "org.freedesktop.DBus", "NameHasOwner", "s", runtime_test_proof.SYSTEMD_SERVICE],
         capture_output=True, text=True, check=False)
     answer = result.stdout.strip()
     if result.returncode or answer not in ("b true", "b false"):
@@ -828,26 +619,11 @@ def _watch_direct_test(seconds: int) -> None:
         print(_direct_test_limit_line(seconds), file=sys.stderr, flush=True)
 
 
-def _direct_test_scope_enforces_deadline(unit: str) -> bool:
-    """Read the scope deadline and its termination signal from systemd."""
-    import re
-    import signal
-    import subprocess
-
-    path = "/org/freedesktop/systemd1/unit/" + unit.replace("-", "_2d").replace(".", "_2e")
-    result = subprocess.run(["busctl", "--user", "--timeout=5s", "get-property", _SYSTEMD_SERVICE, path,
-                             _SYSTEMD_SERVICE + ".Scope", "RuntimeMaxUSec", "KillSignal"],
-                            capture_output=True, text=True, check=False)
-    limits = re.fullmatch(r"t ([0-9]+)\ni ([0-9]+)\n", result.stdout)
-    return (result.returncode == 0 and limits is not None
-            and 0 < int(limits[1]) < _SYSTEMD_INFINITE_RUNTIME and int(limits[2]) == signal.SIGKILL.value)
-
-
 def _start_transient_unit(unit: str, properties: Sequence[Sequence[str]], descriptors: tuple[int, ...]) -> None:
     import subprocess
 
-    command = ["busctl", "--user", "--", "call", _SYSTEMD_SERVICE, "/org/freedesktop/systemd1",
-               _SYSTEMD_SERVICE + ".Manager",
+    command = ["busctl", "--user", "--", "call", runtime_test_proof.SYSTEMD_SERVICE, "/org/freedesktop/systemd1",
+               runtime_test_proof.SYSTEMD_SERVICE + ".Manager",
                "StartTransientUnit", "ssa(sv)a(sa(sv))", unit, "fail", str(len(properties)),
                *(field for property_fields in properties for field in property_fields), "0"]
     result = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
@@ -867,7 +643,7 @@ def _adopt_direct_test_scope(seconds: int) -> None:
 
     pid = os.getpid()
     arguments = [sys.executable, "-IS", os.path.realpath(__file__), str(pid), str(seconds)]
-    unit = f"{_DIRECT_TEST_UNIT_PREFIX}{token_hex(16)}"
+    unit = f"{runtime_test_proof.DIRECT_TEST_UNIT_PREFIX}{token_hex(16)}"
     reader, writer = os.pipe()
     with os.fdopen(reader, encoding="utf-8") as ready, ExitStack() as close:
         _ = close.callback(os.close, writer)
@@ -885,7 +661,7 @@ def _adopt_direct_test_scope(seconds: int) -> None:
         ), (descriptor, writer, errors))
         close.close()
         scope = ready.readline().strip()
-    if not scope or scope != _direct_test_unit(_cgroup(pid)):
+    if not scope or scope != runtime_test_proof.direct_test_unit(runtime_test_proof.process_cgroup(pid)):
         raise ValueError("systemd did not place the process in a direct test scope")
 
 
@@ -933,8 +709,8 @@ def _observe_direct_test(pid: int, seconds: int) -> None:
     import subprocess
     from secrets import token_hex
 
-    unit = f"{_DIRECT_TEST_UNIT_PREFIX}{token_hex(16)}.scope"
-    cgroup = _cgroup(pid)
+    unit = f"{runtime_test_proof.DIRECT_TEST_UNIT_PREFIX}{token_hex(16)}.scope"
+    cgroup = runtime_test_proof.process_cgroup(pid)
     slice_name = next((part for part in reversed(cgroup.split("/")) if part.endswith(".slice")), "app.slice")
     # The manager passes the main process pidfd as the observer's standard input.
     descriptor = os.dup(0)
