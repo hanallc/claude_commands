@@ -6243,9 +6243,9 @@ class CodeModeTakeoverTests(RestartTestCase):
 
     def interrupt_opening(self, row: staff.StaffRow, *, before_bind: bool,
                           source_pane: code_mode.TakeoverSourcePane | code_mode.NoTakeoverSourcePane =
-                          code_mode.NoTakeoverSourcePane.CURRENT) -> code_mode.PendingDirectorOpening:
+                          code_mode.NoTakeoverSourcePane.CURRENT, extra_prompt: str = "") -> code_mode.PendingDirectorOpening:
         opening = stop_resume.code_mode_opening(row, staff.initial_snapshot(), self.folder, self.account,
-            code_mode.CodeModeSwitch(self.transcript(row.current_session)), source_pane=source_pane)
+            code_mode.CodeModeSwitch(self.transcript(row.current_session)), source_pane=source_pane, extra_prompt=extra_prompt)
         transcript = herdr.SessionTranscript(self.account, self.takeover_session)
         if before_bind:
             with (patch.object(staff, "update_current_session", side_effect=InterruptedError("launcher stopped")),
@@ -6331,31 +6331,43 @@ class CodeModeTakeoverTests(RestartTestCase):
         self.assertEqual(staff.by_id(row.id), replace(paused, current_session=self.takeover_session))
         self.assertFalse(pending.path.exists())
 
-    def test_retry_starts_a_replacement_when_the_unbound_takeover_session_stopped(self) -> None:
+    def test_resume_command_replays_the_saved_opening_for_a_stopped_unbound_takeover(self) -> None:
         row = self.director("unit")
-        pending = self.interrupt_opening(row, before_bind=True)
-        fresh = staff.native_id(fixture_runtime_id("replacement-code-mode-takeover"))
-        transport = self.prompt_transport(fresh)
+        extra_prompt = "Review the fixture log.\n\nReport the result."
+        pending = self.interrupt_opening(row, before_bind=True, extra_prompt=extra_prompt)
+        self.assertTrue(pending.text.endswith("\n\n" + extra_prompt))
+        transport = self.prompt_transport(pending.session)
+        transcript = self.transcript(pending.session)
+        transcript.unlink()
+        launched = False
+
+        def read(identity: str, *_args: object, **_kwargs: object
+                 ) -> herdr.StoppedConversation | herdr.LiveConversation:
+            return self.read_live_pending(identity) if launched else herdr.StoppedConversation()
 
         def launch(_server: str, _pane: herdr.NewTab, prepared: herdr.PreparedAgentEnvironment,
-                   kind: str, arguments: list[str], opening: herdr.OpeningPrompt,
-                   timeout: int, **_options: object) -> herdr.AgentLaunched:
+                   kind: str, arguments: list[str], opening: herdr.NoOpeningPrompt,
+                   _timeout: int, **_options: object) -> herdr.AgentLaunched:
+            nonlocal launched
             self.assertEqual(kind, "claude")
             self.assertEqual(prepared.env[code_mode.CODE_MODE_ENV], "1")
             self.assertNotIn("--resume", arguments)
-            self.assertNotIn("--session-id", arguments)
-            self.assertFalse(pending.path.exists())
-            transcript = herdr.SessionTranscript(self.account, fresh)
-            _ = opening.before_prompt(transcript)
-            proof = self.client.submit_opening_prompt("w1:p9", herdr.OpeningPrompt(opening.text, transcript),
-                                                     datetime.now(timezone.utc), timeout)
-            return herdr.AgentLaunched("w1:p9", proof)
+            self.assertEqual(arguments[arguments.index("--session-id") + 1], pending.session)
+            self.assertIsInstance(opening, herdr.NoOpeningPrompt)
+            self.assertEqual(stop_resume.pending_director_opening(row), pending)
+            transcript.touch()
+            launched = True
+            return herdr.AgentLaunched("w1:p9", herdr.PromptSubmissionNotRequired())
 
-        with patch.object(herdr, "launch_prepared_agent", side_effect=launch) as started:
-            self.assertEqual(restart.start_row(row, staff.initial_snapshot(), self.client), "w1:p9")
+        with (patch.object(herdr, "read_conversation", side_effect=read),
+              patch.object(herdr, "Herdr", return_value=self.client),
+              patch.object(stop_resume, "running_on_account",
+                           return_value=stop_resume.ClaudeUp(pending.session, "w1:p9", "claude2")),
+              patch.object(herdr, "launch_prepared_agent", side_effect=launch) as started):
+            self.assertEqual(shutdown.main(["resume", row.id]), 0)
         started.assert_called_once()
         transport.assert_called_once_with("w1:p9", script_prompt(pending.text))
-        self.assertEqual(staff.by_id(row.id), replace(row, current_session=fresh))
+        self.assertEqual(staff.by_id(row.id), replace(row, current_session=pending.session))
         self.assertFalse(pending.path.exists())
 
     def test_retry_restarts_the_bound_takeover_session_and_sends_the_prompt_once(self) -> None:

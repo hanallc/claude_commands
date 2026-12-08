@@ -2486,6 +2486,45 @@ class StaffTests(StaffCommandTestCase):
                 self.assert_refused(lambda: staff.change_director(retained.id, destination))
                 self.assertEqual((self.staff_file.read_bytes(), self.staff_file.stat().st_mtime_ns), unchanged)
 
+    def test_director_conversion_uses_the_destination_code_mode_setting(self) -> None:
+        from scripts.agents import code_mode
+        from scripts.lib import models_registry
+        from scripts.lib.test_models_registry import write_registry
+
+        parent = fixture_member("showrunner", name="i1716-profile-2-parent")
+        name = "i1716-profile-2-director"
+        machine = local_machine()
+        worktree = self.root / "director"
+        worktree.mkdir()
+        doc = self.root / "production.md"
+        _ = doc.write_text("# Fixture production\n")
+        unit = fixture_member("unit", name=name, parent=parent.id, worktree=staff.PresentWorktree(machine, worktree))
+        unit_key = f"unit.{parent.name}/{name}.code_mode"
+        showrunner_key = f"showrunner.{name}.code_mode"
+        registry = write_registry(self.root / "models.conf", {"roles": {
+            unit_key: "true", "showrunner.code_mode": "false",
+        }})
+        options = (unit.id, "--name", name, "--parent", parent.id, "--machine", machine, "--path")
+        with mock.patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry)}):
+            before = registry.read_bytes()
+            _ = self.cli("promote-unit", *options, str(doc))
+            record = staff.authority_snapshot()
+            promoted = record.by_id(unit.id)
+            assert promoted is not None
+            self.assertEqual(promoted.kind, "showrunner")
+            self.assertEqual(code_mode.member_mode(promoted, record, models_registry.launch_snapshot()), staff.NoCodeMode())
+            self.assertEqual(registry.read_bytes(), before)
+
+            _ = write_registry(registry, {"roles": {showrunner_key: "false"}}, update=True)
+            before = registry.read_bytes()
+            _ = self.cli("demote-showrunner", *options, str(worktree))
+            record = staff.authority_snapshot()
+            demoted = record.by_id(unit.id)
+            assert demoted is not None
+            self.assertEqual(demoted.kind, "unit")
+            self.assertEqual(code_mode.member_mode(demoted, record, models_registry.launch_snapshot()), staff.CodeMode())
+            self.assertEqual(registry.read_bytes(), before)
+
     def test_schema_one_rewrites_as_three_without_inventing_worktrees_or_docs(self) -> None:
         runner, unit, worker = self.tree()
         _ = self.write_document({"schema": 1, "rows": [row.to_json() for row in (runner, unit, worker)]})

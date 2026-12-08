@@ -1843,7 +1843,7 @@ def exec_account(label: str, arguments: list[str], *, probe: bool = False, accou
         from scripts.production import staff
 
         reference = claude_flags.parse_claude_flags(arguments).value(claude_flags.RESUME_FLAGS)
-        if reference or isinstance(member, staff.StaffRow):
+        if (reference or isinstance(member, staff.StaffRow)) and not code_mode.print_command(arguments):
             commands = code_mode.director_commands()
             try:
                 try:

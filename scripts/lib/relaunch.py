@@ -21,7 +21,7 @@ from typing import NotRequired, TypedDict, cast
 
 from scripts.herdr import herdr_types
 from scripts.production import staff
-from scripts.agents import code_mode, pane_record
+from scripts.agents import code_mode, member_launch, pane_record, remote
 from scripts.agents.launch_names import LaunchNames
 from scripts.lib.agent_program import resolve_program
 from scripts.lib.models_registry import agent_environment, claude_arguments
@@ -195,16 +195,20 @@ def run(argv: list[str]) -> int:
     family = os.environ.get("RELAUNCH_AGENT_TOOL", Path(argv[0]).name if argv else "")
     environment = dict(os.environ)
     selected_mode: staff.CodeMode | staff.NoCodeMode | None = None
-    if (argv and family == "claude" and environment.get("RELAUNCH_PROMPT_DELIVERY") != "pane"
-            and (identity := pane_record.parse_claude_arguments(argv).value(pane_record.RESUME_FLAGS))):
+    arguments = argv[1:]
+    identity = pane_record.parse_claude_arguments(argv).value(pane_record.RESUME_FLAGS) if family == "claude" else ""
+    if (family == "claude" and environment.get("RELAUNCH_PROMPT_DELIVERY") != "pane"
+            and not code_mode.print_command(arguments) and (identity or code_mode.continue_command(arguments))):
         try:
             record = staff.local_snapshot()
         except staff.StaffAbsent:
             record = staff.StaffSnapshot(())
         commands = code_mode.director_commands()
-        row = commands.resume_owner(identity, record)
-        if row is not None and row.kind in ("unit", "showrunner"):
-            prepared = commands.director_command(row, record, argv[1:], environment, Path.cwd())
+        folder = Path.cwd()
+        row = (commands.resume_owner(identity, record) if identity else
+               member_launch.launch_member("claude", arguments, environment, folder, remote.local_machine()))
+        if isinstance(row, staff.StaffRow) and row.kind in ("unit", "showrunner"):
+            prepared = commands.director_command(row, record, arguments, environment, folder)
             if isinstance(prepared, code_mode.DirectorTakeoverStarted):
                 print(f"{row.name}: resumed in Herdr pane {prepared.pane}")
                 return 0

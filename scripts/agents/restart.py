@@ -1678,8 +1678,9 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
                     pending.session == row.current_session or isinstance(live, herdr.StoppedConversation)):
                 pane = stop_resume.confirm_director_opening(row, pending, pending_live, client)
                 return finish_takeover(pane, pending)
-            if (takeover_mode is not PendingTakeoverMode.LIVE_REPLACEMENT_ONLY
+            if (takeover_mode is PendingTakeoverMode.ACCOUNT_MOVE
                     and pending.session != row.current_session and isinstance(live, herdr.StoppedConversation)):
+                # An account move starts a replacement on the destination account.
                 pending.confirm()
                 pending = code_mode.DirectorOpeningDelivery.COMPLETE
         if takeover_mode is PendingTakeoverMode.LIVE_REPLACEMENT_ONLY:
@@ -1759,12 +1760,19 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
             configured = member_launch.configured_launch(row.id, configuration=configuration)
         else:
             configured = member_launch.configured_launch(row.id)
+        if (isinstance(pending, code_mode.PendingDirectorOpening) and takeover_mode is PendingTakeoverMode.STANDARD
+                and isinstance(configured, member_launch.ConfiguredLaunch)):
+            if configured.account.tool != "claude":
+                raise ValueError(f"{row.name}: the saved takeover requires Claude")
+            configured = replace(configured, bound_home=pending.home)
         if isinstance(configured, member_launch.ConfiguredLaunch):
             selected = accounts.configured_launch_account(configured)
         else:
             selected = member_account.resume_account(kind, row, to=target_account)
         implicit = (member_account.implicit_claude_resume(row, projected, target_account)
-                    if projected is not None else pane_launch.SelectedClaudeAccount.USE_SELECTION)
+                    if projected is not None and not (isinstance(pending, code_mode.PendingDirectorOpening)
+                                                      and takeover_mode is PendingTakeoverMode.STANDARD)
+                    else pane_launch.SelectedClaudeAccount.USE_SELECTION)
         configuration_environment = {key: environment[key] for key in models_registry.OPERATION_ENVIRONMENT[:1]
                                      if key in environment}
         if isinstance(implicit, pane_launch.ImplicitClaudeHome):
@@ -1798,7 +1806,13 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
         else:
             destination = client.saved_row_tab(str(row.id), row.name, workspace)
         selected_home = selected.dir if isinstance(selected, accounts.NamedAccount) else selected.home
-        if isinstance(switch, code_mode.CodeModeSwitch):
+        if isinstance(pending, code_mode.PendingDirectorOpening):
+            saved_transcript = transcript_paths(pending.home / "projects", f"*/{pending.session}.jsonl")
+            selector = "--resume" if saved_transcript else "--session-id"
+            arguments = [selector, pending.session, *code_mode.fresh_arguments(arguments),
+                         *code_mode.launch_form(mode, row.name, remote_control=False)]
+            opening = NO_RESTART_MESSAGE
+        elif isinstance(switch, code_mode.CodeModeSwitch):
             if kind != "claude":
                 raise ValueError(f"{row.name}: the Code Mode takeover requires Claude")
             arguments = [*code_mode.fresh_arguments(arguments), *code_mode.launch_form(mode, row.name, remote_control=False)]
@@ -1808,12 +1822,6 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
                             else "")
             opening = stop_resume.code_mode_opening(row, record, Path(folder), selected_home, switch,
                                                      source_pane=source_pane_proof, pause_notice=pause_notice)
-        elif isinstance(pending, code_mode.PendingDirectorOpening):
-            saved_transcript = transcript_paths(pending.home / "projects", f"*/{pending.session}.jsonl")
-            selector = "--resume" if saved_transcript else "--session-id"
-            arguments = [selector, pending.session, *code_mode.fresh_arguments(arguments),
-                         *code_mode.launch_form(mode, row.name, remote_control=False)]
-            opening = NO_RESTART_MESSAGE
         elif isinstance(opening, PausedRestartNotice):
             opening = opening.for_backend(kind)
         expectation = None

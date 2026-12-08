@@ -3524,6 +3524,17 @@ class AccountsTests(unittest.TestCase):
                 launch.assert_called_once()
 
     def test_exec_resumes_an_ordinary_director_with_a_code_mode_takeover(self) -> None:
+        self.check_exec_code_mode_takeover()
+
+    def test_exec_takeover_preserves_launch_option_values(self) -> None:
+        self.check_exec_code_mode_takeover(launch_options=("--disallowedTools", "Edit", "Write", "--tools=Read"),
+                                          prompt="Read the fixture log.")
+
+    def test_exec_continue_checks_the_directors_transcript(self) -> None:
+        self.check_exec_code_mode_takeover(continue_session=True)
+
+    def check_exec_code_mode_takeover(self, *, continue_session: bool = False,
+                                      launch_options: tuple[str, ...] = (), prompt: str = "") -> None:
         from scripts.agents import code_mode, member_launch
         from scripts.production.staff_test_support import fixture_runtime_id
 
@@ -3547,16 +3558,25 @@ class AccountsTests(unittest.TestCase):
             self.assertEqual((kind, destination.title, prepared.env["CLAUDE_CONFIG_DIR"]), ("claude", row.name, str(home)))
             self.assertEqual(prepared.env[code_mode.CODE_MODE_ENV], "1")
             self.assertNotIn("--resume", arguments)
+            self.assertNotIn("--continue", arguments)
             self.assertNotIn("--remote-control", arguments)
             self.assertIn(f"/showrunner:produce {document} resume", opening.text)
             self.assertIn(str(transcript), opening.text)
+            if launch_options:
+                self.assertEqual(arguments[:len(launch_options)], list(launch_options))
+            if prompt:
+                self.assertEqual(opening.text.split("\n\n")[-1], prompt)
             _ = opening.before_prompt(herdr.SessionTranscript(home, replacement))
             current = staff.by_id(row.id)
             assert current is not None
             self.assertEqual(current.current_session, replacement)
             return herdr.AgentLaunched("w1:p1", herdr.PromptSubmitted(datetime.now(timezone.utc)))
 
-        with (patch.dict(os.environ, {"SHUTDOWN_STATE_DIR": str(self.root / "shutdown")}),
+        selection = ("--continue",) if continue_session else ("--resume", row.current_session)
+        environment = {"SHUTDOWN_STATE_DIR": str(self.root / "shutdown")}
+        if continue_session:
+            environment["STAFF_ID"] = row.id
+        with (patch.dict(os.environ, environment),
               patch.object(member_launch, "configured_launch", return_value=configured),
               patch.object(herdr, "restore_server"),
               patch.object(herdr, "prepare_session_environment",
@@ -3564,11 +3584,41 @@ class AccountsTests(unittest.TestCase):
               patch.object(herdr, "read_conversation", return_value=herdr.StoppedConversation()),
               patch.object(herdr, "launch_prepared_agent", side_effect=start) as launched,
               patch.object(os, "execvpe") as executed):
-            code, output, errors = self.run_cli("exec", "claude3", "--resume", row.current_session, "--remote-control", "old")
+            code, output, errors = self.run_cli("exec", "claude3", *selection, "--remote-control", "old",
+                                                *launch_options, *(("--", prompt) if prompt else ()))
         self.assertEqual((code, errors), (0, ""))
         self.assertIn("resumed in Herdr pane w1:p1", output)
         launched.assert_called_once()
         executed.assert_not_called()
+
+    def test_exec_print_resume_keeps_the_native_launch(self) -> None:
+        from scripts.agents import code_mode, member_launch
+
+        self.login_directory("claude3", "director@example.invalid")
+        home = accounts.account_dir("claude3")
+        row = fixture_member("showrunner", name="runner")
+        row = staff.set_home(row.id, staff.SessionHome(home))
+        transcript = home / "projects" / "fixture" / f"{row.current_session}.jsonl"
+        transcript.parent.mkdir(parents=True)
+        atomic_file.write_text_atomic(transcript, '{"type":"repl-mode","replMode":false}\n')
+        _ = write_registry(Path(os.environ["CONF_DIR"]) / "models.conf",
+                           {"roles": {"showrunner.runner.code_mode": "true"}}, update=True)
+        configured = member_launch.ConfiguredLaunch(accounts.numbered_account_label("claude3", "claude"),
+            member_launch.ModelId("opus"), member_launch.Effort("high"), home)
+        with (patch.dict(os.environ, {"SHUTDOWN_STATE_DIR": str(self.root / "shutdown")}),
+              patch.object(member_launch, "configured_launch", return_value=configured),
+              patch.object(sys.stdin, "isatty", return_value=False),
+              patch.object(herdr, "restore_server") as takeover,
+              patch.object(os, "execvpe") as executed):
+            for flag in ("--print", "-p"):
+                with self.subTest(flag=flag):
+                    arguments = ["--resume", row.current_session, flag, "Show the result."]
+                    self.assertEqual(self.run_cli("exec", "claude3", *arguments), (0, "", ""))
+                    _program, argv, environment = cast(tuple[str, list[str], dict[str, str]], executed.call_args.args)
+                    self.assertEqual(argv[-len(arguments):], arguments)
+                    self.assertNotIn(code_mode.CODE_MODE_ENV, environment)
+        takeover.assert_not_called()
+        self.assertEqual(staff.by_id(row.id), row)
 
     def test_exec_reports_an_unavailable_claude_executable_with_exit_two(self) -> None:
         self.login_directory("claude2", "main@example.invalid", default=True)

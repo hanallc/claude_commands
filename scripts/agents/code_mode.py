@@ -251,6 +251,18 @@ def launch_form(mode: staff.CodeMode | staff.NoCodeMode, name: str, *, remote_co
     return arguments
 
 
+def print_command(arguments: Sequence[str]) -> bool:
+    """Check whether Claude must print its reply and exit."""
+    end = arguments.index("--") if "--" in arguments else len(arguments)
+    return any(argument in ("--print", "-p") for argument in arguments[:end])
+
+
+def continue_command(arguments: Sequence[str]) -> bool:
+    """Check whether Claude must resume the last conversation."""
+    end = arguments.index("--") if "--" in arguments else len(arguments)
+    return any(argument in ("--continue", "-c") for argument in arguments[:end])
+
+
 def director_arguments(arguments: Sequence[str], name: str, *, resume: str = "") -> list[str]:
     """Use the staff name and remove Claude's Remote Control option."""
     from scripts.lib import claude_flags
@@ -273,7 +285,7 @@ def director_arguments(arguments: Sequence[str], name: str, *, resume: str = "")
             if option not in options:
                 kept.extend(arguments[index - 1:end])
             index = end
-        else:
+        elif not resume or option not in {"--continue", "-c"}:
             kept.append(argument)
     return kept
 

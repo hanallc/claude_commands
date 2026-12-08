@@ -55,6 +55,12 @@ class FinishedChild:
 
 class UnitResumeCommandTests(StaffTestCase):
     def test_terminal_relaunch_preserves_or_replaces_the_director_conversation(self) -> None:
+        self.check_terminal_director_relaunch()
+
+    def test_terminal_continue_uses_the_directors_current_conversation(self) -> None:
+        self.check_terminal_director_relaunch(continue_session=True)
+
+    def check_terminal_director_relaunch(self, *, continue_session: bool = False) -> None:
         from datetime import datetime, timezone
 
         from scripts.agents import code_mode, member_launch
@@ -87,13 +93,15 @@ class UnitResumeCommandTests(StaffTestCase):
                     self.assertEqual(prepared.env[code_mode.CODE_MODE_ENV], "1")
                     self.assertEqual(prepared.env["CLAUDE_CONFIG_DIR"], str(home))
                     self.assertNotIn("--resume", arguments)
+                    self.assertNotIn("-c", arguments)
                     self.assertNotIn("--remote-control", arguments)
                     self.assertIn(f"Take over session {row.current_session}.", opening.text)
                     self.assertTrue(opening.text.endswith("\n\nReview the staging log."))
                     _ = opening.before_prompt(herdr.SessionTranscript(home, replacement))
                     return herdr.AgentLaunched("w1:p1", herdr.PromptSubmitted(datetime.now(timezone.utc)))
 
-                with (patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry),
+                selection = ["-c"] if continue_session else ["--resume", row.current_session]
+                with (patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry), "STAFF_ID": row.id,
                         "SHUTDOWN_STATE_DIR": str(self.root / "shutdown"), "CLAUDE_CONFIG_DIR": str(home),
                         "RELAUNCH_AGENT_TOOL": "claude", "RELAUNCH_PROMPT_DELIVERY": ""}),
                       patch.object(relaunch, "resolve_program", return_value="/fixture/claude"),
@@ -104,7 +112,7 @@ class UnitResumeCommandTests(StaffTestCase):
                       patch.object(herdr, "read_conversation", return_value=herdr.StoppedConversation()),
                       patch.object(herdr, "launch_prepared_agent", side_effect=start) as takeover,
                       patch.object(subprocess, "Popen", return_value=FinishedChild()) as child):
-                    status = relaunch.main(["run", "--", "claude", "--resume", row.current_session,
+                    status = relaunch.main(["run", "--", "claude", *selection,
                                             "--remote-control", "old", "--", "Review the staging log."])
                 if pinned:
                     self.assertEqual(status, 23)
@@ -112,6 +120,7 @@ class UnitResumeCommandTests(StaffTestCase):
                     child.assert_called_once()
                     arguments = cast(list[str], child.call_args.args[0])
                     self.assertEqual(arguments[arguments.index("--resume") + 1], row.current_session)
+                    self.assertNotIn("-c", arguments)
                     self.assertEqual(arguments[arguments.index("-n") + 1], row.name)
                     self.assertNotIn("--remote-control", arguments)
                     self.assertEqual(child.call_args.kwargs["env"][code_mode.CODE_MODE_ENV], "1")

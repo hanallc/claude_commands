@@ -12,7 +12,7 @@ from collections.abc import Callable, Generator
 from contextlib import AbstractContextManager, contextmanager, redirect_stderr, redirect_stdout
 from dataclasses import replace
 from functools import cached_property
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import cast, final, override
 from unittest import mock
@@ -1066,6 +1066,46 @@ class ProfileDemotionTests(unittest.TestCase):
             yield case
         finally:
             case.doCleanups()
+
+    def test_demotion_retry_locks_the_bound_replacement_owner(self) -> None:
+        from scripts.agents import code_mode
+        from scripts.direct import phase_reservation
+        from scripts.production.staff_test_support import fixture_runtime_id
+
+        with self.fixture() as case, mock.patch.dict(os.environ, {"SHUTDOWN_STATE_DIR": str(case.root / "shutdown")}):
+            case.start.side_effect = None
+            case.start.return_value = 2
+            code, output, errors = case.run_command()
+            self.assertEqual(code, 1, output + errors)
+            current = staff.by_id(case.child.id)
+            assert current is not None
+            self.assertEqual(current.kind, "unit")
+            current = staff.set_run(current.id, staff.OpenRun(case.root / "retained-run"))
+            current = staff.publish_owner(current, current.current_session, "claude", remote.local_machine(),
+                                          started_at=datetime.now(UTC))
+            replacement = fixture_runtime_id("demotion-bound-replacement")
+            home = case.root / "units-account"
+            opening = stop_resume.code_mode_opening(current, staff.snapshot(), case.child_tree, home,
+                code_mode.CodeModeSwitch(home / "source.jsonl"))
+            _ = opening.before_prompt(herdr.SessionTranscript(home, replacement))
+
+            def resume(arguments: list[str]) -> int:
+                self.assertEqual(arguments[arguments.index("--resume") + 1], replacement)
+                row = staff.by_id(current.id)
+                assert row is not None
+                pending = stop_resume.pending_director_opening(row)
+                assert isinstance(pending, code_mode.PendingDirectorOpening)
+                self.assertEqual((pending.source, pending.session, pending.text),
+                                 (case.child.current_session, replacement, opening.text))
+                pending.confirm()
+                return 0
+
+            case.start.side_effect = resume
+            with mock.patch.object(phase_reservation, "retained_phase_home", return_value=case.child_tree):
+                code, output, errors = case.run_command()
+            self.assertEqual(code, 0, output + errors)
+            case.stop.assert_called_once()
+            self.assertFalse(case.journal().exists())
 
     def test_group_profile_changes_recover_as_one_operation(self) -> None:
         for direction, stop_at in (("demote", "registry"), ("demote", "staff"), ("restore", "registry"),

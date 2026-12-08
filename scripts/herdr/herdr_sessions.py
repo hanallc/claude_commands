@@ -154,8 +154,15 @@ def resume_owner(reference: str, record: staff.StaffSnapshot) -> staff.StaffRow 
 
 def _takeover_arguments(arguments: Sequence[str]) -> tuple[list[str], str]:
     """Separate the launch options from the caller's opening text."""
-    from scripts.lib import claude_flags
-
+    list_flags = {
+        "--tools", "--allowedTools", "--allowed-tools", "--disallowedTools", "--disallowed-tools",
+        "--mcp-config", "--add-dir",
+    }
+    value_flags = claude_flags.CLAUDE_VALUE_FLAGS | list_flags | {
+        "--system-prompt", "--append-system-prompt", "--system-prompt-snapshot",
+        "--system-prompt-file", "--append-system-prompt-file", "--agent", "--agents", "--fallback-model",
+        "--setting-sources", "--debug-file", "--teammate-mode", "--worktree", "-w",
+    }
     options: list[str] = []
     prompt: list[str] = []
     index = 0
@@ -168,10 +175,14 @@ def _takeover_arguments(arguments: Sequence[str]) -> tuple[list[str], str]:
         option, equals, _ = argument.partition("=")
         if argument.startswith("-"):
             options.append(argument)
-            if (option in claude_flags.CLAUDE_VALUE_FLAGS and not equals
+            if (option in value_flags and not equals
                     and index < len(arguments) and not arguments[index].startswith("-")):
                 options.append(arguments[index])
                 index += 1
+                if option in list_flags:
+                    while index < len(arguments) and not arguments[index].startswith("-"):
+                        options.append(arguments[index])
+                        index += 1
         else:
             prompt.append(argument)
     return code_mode.fresh_arguments(options), " ".join(prompt)
@@ -186,8 +197,11 @@ def director_command(row: staff.StaffRow, record: staff.StaffSnapshot, arguments
     parsed = claude_flags.parse_claude_flags(arguments)
     reference = parsed.value(claude_flags.RESUME_FLAGS)
     end = arguments.index("--") if "--" in arguments else len(arguments)
-    if row.kind not in ("unit", "showrunner") or "--fork-session" in arguments[:end]:
+    options = arguments[:end]
+    if row.kind not in ("unit", "showrunner") or "--fork-session" in options or code_mode.print_command(arguments):
         return arguments, environment
+    if not reference and code_mode.continue_command(options):
+        reference = row.current_session
     if reference and reference != row.current_session and resume_owner(reference, record) != row:
         return arguments, environment
     configuration = models_registry.optional_launch_snapshot(environment)
@@ -352,11 +366,9 @@ def _launch(verb: str, arguments: list[str]) -> int:
         try:
             return herdr.OpeningPrompt(Path(options.prompt_file).read_text(),
                                        herdr.SessionTranscript(config_dir, options.session_id))
-        except FileNotFoundError as error:
+        except (OSError, UnicodeError) as error:
             if pending:
                 return herdr.NoOpeningPrompt()
-            raise OSError(f"{options.name}: prompt file is unreadable: {error}") from error
-        except (OSError, UnicodeError) as error:
             raise OSError(f"{options.name}: prompt file is unreadable: {error}") from error
     shared = herdr.shared_session()
     _ = herdr.restore_server(shared, SERVER_RESTORE_TIMEOUT_MS, session_kind=session_kind)

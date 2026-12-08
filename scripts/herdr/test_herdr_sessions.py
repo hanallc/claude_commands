@@ -1151,7 +1151,11 @@ class StandaloneLaunchTests(unittest.TestCase):
     def test_resume_retries_a_saved_opening_after_the_prompt_file_disappears(self) -> None:
         self.check_code_mode_takeover("Review the staging log.\n", retry=True, remove_file=True)
 
-    def check_code_mode_takeover(self, extra_prompt: str = "", *, retry: bool = False, remove_file: bool = False) -> None:
+    def test_resume_uses_the_saved_opening_when_the_prompt_file_has_invalid_utf8(self) -> None:
+        self.check_code_mode_takeover("Review the staging log.\n", retry=True, corrupt_file=True)
+
+    def check_code_mode_takeover(self, extra_prompt: str = "", *, retry: bool = False,
+                                 remove_file: bool = False, corrupt_file: bool = False) -> None:
         from scripts.agents import code_mode, stop_resume
 
         account = self.numbered_account()
@@ -1229,6 +1233,8 @@ class StandaloneLaunchTests(unittest.TestCase):
                 self.assertIn("fixture opening interrupted", result[1])
                 if remove_file:
                     prompt_file.unlink()
+                if corrupt_file:
+                    _ = prompt_file.write_bytes(b"\xff")
                 self.assertEqual(self.call(*arguments), (0, ""))
                 resumed.assert_called_once()
             else:

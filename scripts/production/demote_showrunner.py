@@ -371,9 +371,13 @@ def finish_demotion(child: Production, parent: Production, plan: Path) -> None:
 
 def apply(request: Demotion, path: Path, fields: dict[str, object], record: staff.StaffSnapshot) -> int:
     current = record.by_id(request.child.owner.id)
+    native = request.native.session_id
+    if (saved_step(fields) >= Step.CONVERTED and current is not None and current.kind == "unit"
+            and current.name == request.child.name and current.parent == staff.ReportsTo(request.parent.owner.id)):
+        native = current.current_session
     with (build_folders.hold_checkout_publication(request.worktree),
           promote_showrunner.retained_director_operation(current, request.parent.owner,
-                                                         request.child.name, request.native.session_id)):
+                                                         request.child.name, native)):
         return _apply_demotion(request, path, fields, record)
 
 
