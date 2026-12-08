@@ -1948,6 +1948,37 @@ document.getElementById("result").textContent =
                 self.assertIn(f'data-machine="hana-gpu"{badge} role="img"', cell)
                 self.assertIn('<use href="#machine-cloud">', cell)
 
+    def test_failed_run_replacement_shows_the_full_wait_and_its_parts(self) -> None:
+        base = queued_reading(reservation_reading(), ())
+        now = base.explanation.now
+        first, second = base.view.waiting[:2]
+        retry = replace(first, since=now - 32 * 60, took_place="failed")
+        ordinary = replace(second, since=retry.since)
+        earlier = now - 77 * 60
+        ordered: list[tuple[Path, admission_records.RankedWaiter]] = [
+            (Path(f"/fixture/wait-{step.pid}"), {"pid": step.pid, "start_time": str(step.pid), "need": step.need,
+                "since": step.since, "order_since": earlier, "order": admission_records.NormalOrder()})
+            for step in (retry, ordinary)
+        ]
+        reading = replace(base, view=replace(base.view, waiting=(retry, ordinary)), ordered=ordered)
+        with mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(reading)):
+            page = memory_feed.reading()
+        retry_row, ordinary_row = page["waiters"]
+        self.assertEqual(retry_row.get("failed_run_since"), earlier)
+        self.assertNotIn("failed_run_since", ordinary_row)
+        payload = cast(dict[str, object], json.loads(memory_feed.page_json(page)))
+        tips, table = self.render_assignment_table(payload)
+        for row, duration in ((retry_row, "1h 17m"), (ordinary_row, "32m")):
+            key = memory_feed.step_key(row)
+            cells = table.split(f'data-tip="wait:{key}" tabindex="0"', 1)[1].split("</tr>", 1)[0]
+            self.assertIn(f'<td class="duration">{duration}</td>', cells)
+        retry_tip, ordinary_tip = tips["waiters"]
+        self.assertTrue(retry_tip[0].endswith("waiting 1h 17m"), retry_tip)
+        self.assertIn("Failed run wait  45m\nNew run wait  32m", retry_tip[1])
+        self.assertTrue(ordinary_tip[0].endswith("waiting 32m"), ordinary_tip)
+        self.assertNotIn("Failed run wait", ordinary_tip[1])
+        self.assertNotIn("New run wait", ordinary_tip[1])
+
     def test_kept_place_feed_names_the_verify_and_step_of_its_run(self) -> None:
         # List 834: a kept place fills the Verify and Step cells as a run row does.
         names = read_step_names()

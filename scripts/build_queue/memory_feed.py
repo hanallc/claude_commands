@@ -1907,6 +1907,7 @@ class MemoryWaitRow(WaitRow):
 
     place: int
     order_since: float
+    failed_run_since: NotRequired[float]
     candidate_reasons: NotRequired[str]
     move: NotRequired[admission_records.QueueMoveMember]
     order_note: NotRequired[str]
@@ -5263,6 +5264,8 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
             waiters[place]["order_note"] = "Newest eligible copy starts first"
         elif waiter.took_place:
             waiters[place]["order_note"] = f"Took the place of its {waiter.took_place} run."
+        if waiter.took_place == "failed" and order_since < waiter.since:
+            waiters[place]["failed_run_since"] = order_since
         if isinstance(waiter.ci_job_start, admission_records.JobStart):
             waiters[place]["job_start"] = job_start_text(waiter.ci_job_start, explanation.now, zone)
         if member is not None:
