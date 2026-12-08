@@ -257,48 +257,18 @@
       "time": "2026-10-27T11:40:34.667654-04:00"
     }
   },
-  "nightly.assigned": {
-    "tests_failed": {
-      "objections": [
-        {
-          "quote": "Fix assigned to: staff.",
-          "rule": "push-only-what-the-user-must-do"
-        },
-        {
-          "quote": "staff",
-          "rule": "reader-starts-cold"
-        },
-        {
-          "quote": "Fix assigned to: staff.",
-          "rule": "what-happened-why-what-you-do"
-        },
-        {
-          "quote": "Nightly check failed",
-          "rule": "title-names-the-stake"
-        }
-      ],
-      "reviewer": "user-spec: nate: Approved on the Images page (item 221 before/after pair), 10:33 PST Nov 24; reviewer: claude-opus-5-5",
-      "sha256": "50d9148731f23d31ac68e5ad573b89fcd34667ecd3705251041d782e8bba11ff",
-      "time": "2026-11-24T13:37:59.539005-05:00"
+  "nightly.incomplete": {
+    "runner_failed": {
+      "objections": [],
+      "reviewer": "user-spec: Nate approved the List 2508 push image on 2026-12-07 at 17:29 EST.",
+      "sha256": "9c5e07de21ae4fd13435e17323e372f37e1a2a821a25e1982bc7fa98005060b3",
+      "time": "2026-12-07T17:29:00-05:00"
     },
-    "types_failed": {
-      "objections": [
-        {
-          "quote": "Fix assigned to: types.",
-          "rule": "push-only-what-the-user-must-do"
-        },
-        {
-          "quote": "types",
-          "rule": "reader-starts-cold"
-        },
-        {
-          "quote": "Fix assigned to: types.",
-          "rule": "what-happened-why-what-you-do"
-        }
-      ],
-      "reviewer": "user-spec: nate: Approved on the Images page (item 221 before/after pair), 10:33 PST Nov 24; reviewer: claude-opus-5-5",
-      "sha256": "50d9148731f23d31ac68e5ad573b89fcd34667ecd3705251041d782e8bba11ff",
-      "time": "2026-11-24T13:38:04.770218-05:00"
+    "tests_stopped": {
+      "objections": [],
+      "reviewer": "user-spec: Nate approved the List 2508 push image on 2026-12-07 at 17:29 EST.",
+      "sha256": "9c5e07de21ae4fd13435e17323e372f37e1a2a821a25e1982bc7fa98005060b3",
+      "time": "2026-12-07T17:29:00-05:00"
     }
   },
   "nightly.not_run": {
@@ -341,105 +311,18 @@
       "time": "2026-11-24T14:33:28.403495-05:00"
     }
   },
-  "nightly.result": {
-    "did_not_finish": {
-      "objections": [
-        {
-          "quote": "Nightly check failed",
-          "rule": "what-happened-why-what-you-do"
-        },
-        {
-          "quote": "Nightly check failed",
-          "rule": "reader-starts-cold"
-        },
-        {
-          "quote": "Nightly check failed",
-          "rule": "push-only-what-the-user-must-do"
-        },
-        {
-          "quote": "Nightly check failed",
-          "rule": "title-names-the-stake"
-        }
-      ],
-      "reviewer": "user-spec: nate: Approved on the Images page (item 221 before/after pair), 17:54 PST Nov 23; reviewer: claude-opus-5-5",
-      "sha256": "f7ca900e258832987a40780bc45cae2620376813bbfd520e96ef176d11a0bc38",
-      "time": "2026-11-23T20:58:29.698356-05:00"
-    },
-    "many_failed": {
-      "objections": [
-        {
-          "quote": "Nightly check failed",
-          "rule": "push-only-what-the-user-must-do"
-        },
-        {
-          "quote": "Nightly check failed",
-          "rule": "what-happened-why-what-you-do"
-        },
-        {
-          "quote": "Nightly check failed",
-          "rule": "title-names-the-stake"
-        }
-      ],
-      "reviewer": "user-spec: nate: Approved on the Images page (item 221 before/after pair), 17:54 PST Nov 23; reviewer: claude-opus-5-5",
-      "sha256": "f7ca900e258832987a40780bc45cae2620376813bbfd520e96ef176d11a0bc38",
-      "time": "2026-11-23T20:58:22.631958-05:00"
-    },
-    "passed": {
-      "objections": [
-        {
-          "quote": "Nightly check passed",
-          "rule": "push-only-what-the-user-must-do"
-        }
-      ],
-      "reviewer": "user-spec: nate: Approved on the Images page (item 221 before/after pair), 17:54 PST Nov 23; reviewer: claude-opus-5-5",
-      "sha256": "f7ca900e258832987a40780bc45cae2620376813bbfd520e96ef176d11a0bc38",
-      "time": "2026-11-23T20:57:58.859381-05:00"
-    },
+  "nightly.unassigned": {
     "tests_failed": {
-      "objections": [
-        {
-          "quote": "Nightly check failed",
-          "rule": "reader-starts-cold"
-        },
-        {
-          "quote": "Nightly check failed",
-          "rule": "title-names-the-stake"
-        },
-        {
-          "quote": "Nightly check failed",
-          "rule": "what-happened-why-what-you-do"
-        },
-        {
-          "quote": "Nightly check failed",
-          "rule": "push-only-what-the-user-must-do"
-        }
-      ],
-      "reviewer": "user-spec: nate: Approved on the Images page (item 221 before/after pair), 17:54 PST Nov 23; reviewer: claude-opus-5-5",
-      "sha256": "f7ca900e258832987a40780bc45cae2620376813bbfd520e96ef176d11a0bc38",
-      "time": "2026-11-23T20:58:08.287839-05:00"
+      "objections": [],
+      "reviewer": "user-spec: Nate approved the List 2508 push image on 2026-12-07 at 17:29 EST.",
+      "sha256": "0ec6efa84e728e378782cbc3362dc24c5e09274eaf4527a7342c046226eccf89",
+      "time": "2026-12-07T17:29:00-05:00"
     },
     "types_failed": {
-      "objections": [
-        {
-          "quote": "Nightly check failed",
-          "rule": "push-only-what-the-user-must-do"
-        },
-        {
-          "quote": "Nightly check failed",
-          "rule": "reader-starts-cold"
-        },
-        {
-          "quote": "Nightly check failed",
-          "rule": "what-happened-why-what-you-do"
-        },
-        {
-          "quote": "Nightly check failed",
-          "rule": "title-names-the-stake"
-        }
-      ],
-      "reviewer": "user-spec: nate: Approved on the Images page (item 221 before/after pair), 17:54 PST Nov 23; reviewer: claude-opus-5-5",
-      "sha256": "f7ca900e258832987a40780bc45cae2620376813bbfd520e96ef176d11a0bc38",
-      "time": "2026-11-23T20:58:14.952403-05:00"
+      "objections": [],
+      "reviewer": "user-spec: Nate approved the List 2508 push image on 2026-12-07 at 17:29 EST.",
+      "sha256": "0ec6efa84e728e378782cbc3362dc24c5e09274eaf4527a7342c046226eccf89",
+      "time": "2026-12-07T17:29:00-05:00"
     }
   },
   "nixos.disk_low": {
@@ -1349,7 +1232,7 @@
     "one_long_name": {
       "objections": [
         {
-          "quote": "account-migration\u2026 did not start on claude3",
+          "quote": "account-migration… did not start on claude3",
           "rule": "what-happened-why-what-you-do"
         },
         {
@@ -1357,7 +1240,7 @@
           "rule": "reader-starts-cold"
         },
         {
-          "quote": "account-migration\u2026 did not start on claude3",
+          "quote": "account-migration… did not start on claude3",
           "rule": "title-names-the-stake"
         },
         {

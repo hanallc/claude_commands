@@ -222,8 +222,8 @@ TYPE_CHECK_BRANCH = "main"
 
 
 def type_check_command(branch: str, production: str) -> tuple[str, ...]:
-    """The copy's own gate command that `copies.py basedpyright` runs, so the queue can place it on AWS."""
-    return ("./scripts/lib/py", "scripts/production/gate.py", "--types-only",
+    """Build the gate command for the scheduled type check."""
+    return ("./scripts/lib/py", "scripts/production/gate.py", "--types-only", "--nightly-report",
             "--merge-branch", branch, "--production", production, "--repo", "{tree}")
 
 

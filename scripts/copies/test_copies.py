@@ -1082,12 +1082,12 @@ class TypeCheckVerbTests(unittest.TestCase):
         with redirect_stderr(io.StringIO()):
             return copies.main(["basedpyright", "--repo", str(self.source), "--production", "sdlc", *extra])
 
-    def test_fetches_the_branch_and_type_checks_it_in_a_copy(self) -> None:
+    def test_scheduled_type_check_fetches_the_branch_and_enables_nightly_reporting(self) -> None:
         with mock.patch.object(copies, "run_copy", return_value=0) as run:
             self.assertEqual(self.type_check(), 0)
         args, command, source, merge = cast(
             tuple[copies.CopyArguments, list[str], copies.CommittedSource, copies.NoMerge], run.call_args.args)
-        self.assertEqual(command, ["./scripts/lib/py", "scripts/production/gate.py", "--types-only",
+        self.assertEqual(command, ["./scripts/lib/py", "scripts/production/gate.py", "--types-only", "--nightly-report",
                                    "--merge-branch", "main", "--production", "sdlc", "--repo", "{tree}"])
         self.assertEqual(source, copies.CommittedSource(self.commit))
         self.assertIs(merge, copies.NO_MERGE)

@@ -865,8 +865,6 @@ class GateDefaultPlacementTests(unittest.TestCase):
                                     return_value=nullcontext(inherited_admission(assignment))) as admit,
                   mock.patch.object(gate, "current_gate_placement",
                                     side_effect=[gate.NO_GATE_ASSIGNMENT, assignment]) as placed_gate,
-                  mock.patch.object(gate, "nightly_owner", return_value="fixture"),
-                  mock.patch.object(gate, "push_nightly_result"),
                   mock.patch.object(cloud_gate, "working_tree", return_value=("tree", set())),
                   mock.patch.object(cloud_gate, "route", return_value=gate.GateRun((
                       gate.GateJobResult("types", "basedpyright", 0, 0, "",
@@ -1167,13 +1165,13 @@ class GateDefaultPlacementTests(unittest.TestCase):
                                                      kind=gate.GateJobKind.TYPE_CHECK),), 0, 0)
             assignment = gate.placement_target(placed("claude-aws"))
             with (mock.patch.object(cloud_gate, "working_tree", return_value=("tree", set())),
-                  mock.patch.object(gate, "checked_git", return_value="commit"),
-                  mock.patch.object(gate, "nightly_owner", return_value="fixture"),
-                  mock.patch.object(gate, "push_nightly_result") as push,
+                  mock.patch.object(gate, "report_nightly_red") as report,
+                  mock.patch.object(nightly_run, "send_push") as push,
                   mock.patch.object(cloud_gate, "route", return_value=result) as aws):
                 self.assertEqual(gate.type_check(args, repo, lambda: assignment), 0)
             self.assertEqual(aws.call_args.kwargs["pin"], gate_pin("c7a.8xlarge", "us-east-2"))
-            push.assert_called_once()
+            report.assert_not_called()
+            push.assert_not_called()
 
     def test_interrupt_during_nightly_type_placement_reports_the_completed_test_failure(self) -> None:
         with TemporaryDirectory() as directory:
@@ -1359,7 +1357,7 @@ class GateDefaultPlacementTests(unittest.TestCase):
                       mock.patch.object(gate, 'nightly_owner', return_value='fixture'),
                       mock.patch.object(gate, '_sweep_nightly_build_folders'),
                       mock.patch.object(gate, 'gate_state_dir', return_value=repo),
-                      mock.patch.object(gate, 'push_nightly_result') as publish,
+                      mock.patch.object(nightly_run, 'send_push') as publish,
                       mock.patch.object(first_step, 'gate_targets',
                                         return_value=targets),
                       mock.patch.object(first_step, 'admitted_run', return_value=nullcontext(admitted)) as admit,
@@ -1374,7 +1372,7 @@ class GateDefaultPlacementTests(unittest.TestCase):
                         "natedev": "natedev",
                     }
                     self.assertEqual(run.call_args.kwargs['target'], expected[target])
-                    publish.assert_called_once()
+                    publish.assert_not_called()
 
     def test_nightly_keeps_placement_status_through_cleanup(self) -> None:
         with TemporaryDirectory() as directory:
@@ -1442,6 +1440,7 @@ class GateDefaultPlacementTests(unittest.TestCase):
                 from unittest import mock
 
                 from scripts.build_queue import first_step
+                from scripts.production import nightly_run
                 from scripts.production.test_gate_default_placement import placed
 
                 args = gate.parse_gate_arguments(sys.argv[1:], argparse.ArgumentParser(), repo_default=".")
@@ -1455,12 +1454,13 @@ class GateDefaultPlacementTests(unittest.TestCase):
                       mock.patch.object(gate, "nightly_owner", return_value="fixture"),
                       mock.patch.object(gate, "_sweep_nightly_build_folders"),
                       mock.patch.object(gate, "gate_state_dir", return_value=entry.parents[2]),
-                      mock.patch.object(gate, "record_main_red"),
-                      mock.patch.object(gate, "push_nightly_result",
+                      mock.patch.object(nightly_run, "send_push") as push,
+                      mock.patch.object(gate, "record_main_red",
                                         side_effect=lambda *_: result_path.write_text("green")),
                       mock.patch.object(gate, "run_gate_suites",
                                         return_value=gate.GateRun((), 0, 0, tests_reused=True)) as run):
                     assert gate.main() == 0
+                push.assert_not_called()
                 assert run.call_args.args[0] == entry.parents[2]
                 assert run.call_args.kwargs["target"] == gate.AwsGateAssignment(assignment.assignment)
                 assert not run.call_args.kwargs.get("pin", gate.NO_PIN).pinned

@@ -541,7 +541,7 @@ Unit directors' messages and user input start turns. Use the table to handle eac
 | Arrival | Action |
 | --- | --- |
 | a checkpoint notice | <MergeCheckpoint/> |
-| a nightly red notice or unassigned alert | Assign the fix to the owning unit director of any production. Then run `gate.py nightly-assigned --result ID --unit UNIT`. The user notification waits for this command. |
+| a nightly red notice or unassigned alert | Assign the fix to the unit director who owns it. Run `gate.py nightly-assigned --result ID --unit UNIT`. For `main`, the gate sends an incomplete result immediately and an unassigned red result at its deadline. |
 | the user's words for a unit director | relay them (<Throughout/>) |
 | a unit waiting on another unit | <Dependencies/> |
 | a unit blocked on the showrunner | <LandingCall/> or answer it |
