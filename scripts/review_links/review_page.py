@@ -56,7 +56,7 @@ TYPES = tuple(ReviewType)
 WIRE_TYPES = tuple(kind for kind in TYPES if kind != ReviewType.RESPONSE)
 TYPE_CHIPS = (ReviewType.FOR_YOU,
               *(kind for kind in TYPES
-                if kind not in (*review_items.QUESTION_TYPES, ReviewType.FOR_YOU, ReviewType.BUG)))
+                if kind not in (*review_items.QUESTION_TYPES, ReviewType.FOR_YOU, ReviewType.BUG, ReviewType.CHANGE)))
 ICONS = {ReviewType.QUESTION: 'circle-help', ReviewType.CHANGE: 'diff', ReviewType.INVESTIGATION: 'microscope',
          ReviewType.PROPOSAL: 'lamp', ReviewType.EFFICIENCY: 'zap', ReviewType.BUG: 'bug', ReviewType.RESPONSE: 'inbox',
          ReviewType.FOR_YOU: 'inbox'}
@@ -179,12 +179,16 @@ def _matches_feedback_retry(item: ReviewItem, assets: Mapping[str, str], revisio
     return record_revision(replace(item, source=replace(source, row=row)), assets, members) == revision
 
 
+def listed_in_review(item: ReviewItem) -> bool:
+    return item.type != ReviewType.CHANGE and not review_items.on_list(item)
+
+
 def filter_index(records: list[ReviewItem], members: staff.StaffSnapshot) -> list[ReviewIndexEntry]:
     """Build the index for the filters and columns."""
     names = staff_names.StaffNames(members)
     zone = user_zone()
     return [card_entry(item, members, names, zone) for item in records
-            if item.state != ReviewState.DONE]
+            if item.state != ReviewState.DONE and listed_in_review(item)]
 
 
 def index_json(entries: list[ReviewIndexEntry]) -> str:
@@ -917,7 +921,7 @@ def build_snapshot(root: Path) -> ReviewSnapshot:
                 origin = review_items.submission_origin(item)
                 if isinstance(origin, new_item_dialog.ReviewSubmission):
                     submission_keys[origin.request_id] = item.key
-            if not review_items.on_list(item):
+            if listed_in_review(item):
                 entries.append(summary)
             records[item.key] = item
     browser = change_page.ReviewBrowser(token, initial)
@@ -1010,7 +1014,7 @@ def refresh_list_handoffs(snapshot: ReviewSnapshot, moved: Mapping[Path, FileSta
                 else pack_complete_snapshot(replace(fresh, read_at=read_at), started))
     entries = {entry['key']: entry for entry in snapshot.entries}
     for key, item in updated.items():
-        if review_items.on_list(item):
+        if not listed_in_review(item):
             _ = entries.pop(key, None)
         elif key not in snapshot.unavailable_cards:
             entries[key] = card_entry(item, snapshot.members, snapshot.names, snapshot.zone)
@@ -1438,7 +1442,7 @@ class ReviewSnapshotCache:
             if isinstance(origin, new_item_dialog.ReviewSubmission):
                 submission_keys[origin.request_id] = key
             validate_body_inputs(item, record_assets)
-            if not review_items.on_list(item):
+            if listed_in_review(item):
                 updated_entry = card_entry(item, members, names, current.zone)
                 entries = [updated_entry if entry['key'] == previous_key else entry for entry in current.entries
                            if entry['key'] != key or key == previous_key]
@@ -1555,7 +1559,7 @@ def waiting_items(request: console.NewsRequest, *, snapshot: ReviewSnapshot | No
         now = datetime.now(snapshot.zone)
         records = (item for item in snapshot.records.values() if item.for_you(now))
     return frozenset(item.key+'/'+item.times.updated.isoformat() for item in records
-                     if item.type != ReviewType.FOR_YOU and not review_items.on_list(item))
+                     if item.type != ReviewType.FOR_YOU and listed_in_review(item))
 
 
 def legacy_url(path: str, query: str) -> str:
@@ -1564,10 +1568,11 @@ def legacy_url(path: str, query: str) -> str:
                        'question' if path.endswith('questions.html') or filters.get('type') == 'questions' else 'change')
     if filters['type'] == 'investigation':
         filters['legacy'] = 'investigation'
-    elif filters['type'] == 'change' and any(filters.get(name) for name in ('item', 'row', 'jump')):
-        # An older Change link that names an item keeps its kind for the card read.
-        filters['legacy'] = 'change'
-    return PAGE_PATH + '?' + urlencode(filters)
+    elif filters['type'] == 'change':
+        del filters['type']
+        if any(filters.get(name) for name in ('item', 'row', 'jump')):
+            filters['legacy'] = 'change'
+    return PAGE_PATH + ('?' + urlencode(filters) if filters else '')
 
 
 def legacy_completed_item(root: Path, path: str, query: str, members: staff.StaffSnapshot) -> str:
@@ -4867,14 +4872,14 @@ function followItemLink(options){
  const linked = recordPlaceParams(reviewPlaceOptions);
  legacyReviewPlace(linked);
  const linkedItem = linked.get('jump') || linked.get('item');
- if(linkedItem && !index.has(recordItemLink(linked,reviewRecordLinks).key)){
-  const current=location.href;
+ const linkedKey=recordItemLink(linked,reviewRecordLinks).key;
+ if(linkedItem && !index.has(linkedKey)){
   const query=new URLSearchParams({filed:linkedItem});
   if(recordItemKind(linked,reviewRecordLinks)==='id') query.set('item-kind','id');
   void fetch(location.pathname+'?'+query,{cache:'no-store',signal:reviewRequestSignal()})
     .then(response=>response.ok ? response.json() : null)
     .then(filed=>{
-      if(filed?.url && location.href===current) location.replace(filed.url);
+      if(filed?.url && view.itemLinkKey()===linkedKey && !index.has(linkedKey)) location.replace(filed.url);
     }).catch(()=>{});
  }
  const applyLink=unappliedOnly=>view.followItemLink({...options,unappliedOnly,beforeJump:key=>{
