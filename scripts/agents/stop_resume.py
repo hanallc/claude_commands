@@ -51,6 +51,11 @@ from scripts.lib.transcripts import open_transcript, transcript_paths
 from scripts.message import session_records, session_send
 from scripts.agents import code_mode, member_account, member_launch, pane_record, producer_creation, remote, shutdown_record, worker_lifecycle
 from scripts.agents.launch_names import LaunchNames, LaunchNamesNotRead
+from scripts.agents.profile_switch_journal import (
+    NoProfileRollbackFence as NoProfileRollbackFence,
+    ProfileSwitchJournal as ProfileSwitchJournal,
+    ProfileSwitchStep as ProfileSwitchStep,
+)
 from scripts.herdr import pane_launch
 from scripts.production import development_roles, staff
 from scripts.production.development_roles import is_test_role
@@ -1427,79 +1432,6 @@ class ProfileSwitchStopped:
     start: Callable[[], ProfileSwitchResult]
 
 
-class ProfileSwitchStep(Enum):
-    ADMITTED = "admitted"
-    FENCED = "fenced"
-    STOPPED = "stopped"
-    EXPORTED = "exported"
-    PANE_RESERVED = "pane reserved"
-    DESTINATION_PROVED = "destination proved"
-    WORK_CONFIRMED = "work confirmed"
-    ROLLBACK_RESERVED = "rollback reserved"
-    ROLLED_BACK = "rolled back"
-
-
-class NoProfileRollbackFence(Enum):
-    UNFENCED = "unfenced"
-
-
-@dataclass(frozen=True)
-class ProfileSwitchJournal:
-    source: StaffRow
-    started: datetime
-    step: ProfileSwitchStep = ProfileSwitchStep.ADMITTED
-    pane: str = ""
-    destination: str = ""
-    reason: str = ""
-    account_applied: bool = False
-    rollback_owner: StaffRow | NoProfileRollbackFence = NoProfileRollbackFence.UNFENCED
-    exported: bool | None = False
-
-    @property
-    def terminal(self) -> bool:
-        return self.step in (ProfileSwitchStep.WORK_CONFIRMED, ProfileSwitchStep.ROLLED_BACK)
-
-    @property
-    def needs_preflight(self) -> bool:
-        return (self.exported is not None and is_test_role(self.source.name)
-                and self.step in (ProfileSwitchStep.ADMITTED, ProfileSwitchStep.FENCED))
-
-    @property
-    def needs_export(self) -> bool:
-        return (self.exported is False and is_test_role(self.source.name)
-                and self.step in (ProfileSwitchStep.STOPPED, ProfileSwitchStep.PANE_RESERVED, ProfileSwitchStep.DESTINATION_PROVED))
-
-    @classmethod
-    def read(cls, path: Path, source: StaffRow) -> ProfileSwitchJournal:
-        try:
-            fields = herdr.json_object(cast(object, json.loads(path.read_text(encoding="utf-8"))), "profile switch")
-        except FileNotFoundError:
-            return cls(source, datetime.now(timezone.utc))
-        raw = herdr.json_object(fields.get("source"), "profile switch source")
-        saved = staff.StaffRow.from_json(raw)
-        if saved.id != source.id or saved.name != source.name or not is_test_role(saved.name):
-            raise ValueError("the profile switch source changed")
-        rollback_owner = (staff.StaffRow.from_json(fields["rollback_owner"]) if "rollback_owner" in fields
-                          else NoProfileRollbackFence.UNFENCED)
-        # Main journals omit the export field.
-        exported = fields["exported"] is True if "exported" in fields else None
-        return cls(saved, datetime.fromisoformat(herdr.json_text(fields.get("started"), "profile switch start")),
-                   ProfileSwitchStep(fields.get("step")), herdr.json_text(fields.get("pane"), "profile switch pane"),
-                   herdr.json_text(fields.get("destination"), "profile switch destination"),
-                   herdr.json_text(fields.get("reason", ""), "profile switch reason"), fields.get("account_applied") is True,
-                   rollback_owner, exported)
-
-    def save(self, path: Path) -> None:
-        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        record: dict[str, object] = {"source": self.source.to_json(), "started": self.started.isoformat(), "step": self.step.value,
-                  "pane": self.pane, "destination": self.destination, "reason": self.reason, "account_applied": self.account_applied}
-        if isinstance(self.rollback_owner, staff.StaffRow):
-            record["rollback_owner"] = self.rollback_owner.to_json()
-        if self.exported is not None:
-            record["exported"] = self.exported
-        write_text_atomic(path, json.dumps(record, sort_keys=True), new_file_mode=0o600)
-
-
 def _profile_switch_path(operation: str, member: str) -> Path:
     return shutdown_state_root() / "profile-switches" / moves.native_row_key(operation) / moves.native_row_key(member)
 
@@ -1539,29 +1471,29 @@ def _admit_profile_switch(row: StaffRow, request: moves.MemberMoveRequest) -> mo
 def _recover_deferred_profile_switch(row: StaffRow, previous_operation: str, request: moves.MemberMoveRequest,
                                      path: Path) -> None:
     claim = moves.read_member_move_claims(row.id).admitted
-    if not isinstance(claim, moves.MemberMoveClaim) or claim.request != replace(request, operation=previous_operation):
+    if not isinstance(claim, moves.MemberMoveClaim):
         return
     previous_path = _profile_switch_path(previous_operation, row.id)
-    if not previous_path.is_file():
-        raise ValueError("the admitted profile switch has no journal")
-    journal = ProfileSwitchJournal.read(previous_path, row)
-    if journal.exported or journal.step not in (ProfileSwitchStep.ADMITTED, ProfileSwitchStep.FENCED, ProfileSwitchStep.STOPPED):
-        raise ValueError("the deferred profile switch passed the export boundary")
-    journal.save(path)
-    try:
-        work = previous_path.with_suffix(".work.json").read_text(encoding="utf-8")
-    except FileNotFoundError:
-        if journal.step is not ProfileSwitchStep.ADMITTED:
-            raise
-    else:
-        write_text_atomic(path.with_suffix(".work.json"), work, new_file_mode=0o600)
-    # The new journal must exist before the claim refers to it.
-    with moves.claim_lock():
-        claims = moves.read_member_move_claims(row.id)
-        if claims.admitted != claim:
-            raise ValueError("the deferred profile switch claim changed")
-        updated = replace(claims, admitted=replace(claim, request=request))
-        moves._write_member_move_claims(row.id, updated)  # pyright: ignore[reportPrivateUsage]
+    previous_work = previous_path.with_suffix(".work.json")
+    if claim.request != request:
+        if claim.request != replace(request, operation=previous_operation):
+            return
+        if not previous_path.is_file():
+            raise ValueError("the admitted profile switch has no journal")
+        journal = ProfileSwitchJournal.read(previous_path, row)
+        if journal.exported or journal.step not in (ProfileSwitchStep.ADMITTED, ProfileSwitchStep.FENCED, ProfileSwitchStep.STOPPED):
+            raise ValueError("the deferred profile switch passed the export boundary")
+        journal.save(path)
+        try:
+            work = previous_work.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            if journal.step is not ProfileSwitchStep.ADMITTED:
+                raise
+        else:
+            write_text_atomic(path.with_suffix(".work.json"), work, new_file_mode=0o600)
+        moves.replace_admitted_member_move_request(row.id, claim, request)
+    previous_work.unlink(missing_ok=True)
+    previous_path.unlink(missing_ok=True)
 
 
 def switch_profile(row: StaffRow, record: StaffSnapshot, settings: models_registry.LaunchSettings, account: str,

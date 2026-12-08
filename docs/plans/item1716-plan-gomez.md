@@ -390,3 +390,33 @@ familyplan 00:04 PST Dec 8, showrunner order after brain's go for bddea0c034. Bu
 - `scripts/agents/test_set_model.py`, `scripts/agents/test_stop_resume.py`, `scripts/agents/test_shutdown_cli.py`, `scripts/backup/test_state_backup.py` — tests.
 
 **Binds later work:** deferred minor: a worker that pauses after staging and before the group export can still start, because the pause write does not share the export lock.
+
+### Phase 15 — Clean up after the phase 14 review  · status: done
+
+**Depends on:** Phase 14 (530ceb9c7e).
+
+familyplan 01:21 PST Dec 8, brain notes on 530ceb9c7e ("reviewed, go"); no new tip before the pilot.
+
+#### Work Order
+
+**Goal:** A deferred switch member leaves no old journal, and stop_resume uses no private moves function.
+
+**Spec:**
+
+1. N3: when a deferred member moves to its new journal, remove the old journal file.
+2. N4: `stop_resume.py` near 1564 calls the private `moves._write_member_move_claims`. Add one small public function in `moves.py` that replaces the admitted claim's request under the claim lock, and call it.
+3. N5: a test for a deferred recovery from `STOPPED`.
+
+**Files:**
+
+- `scripts/accounts/moves.py`, `scripts/agents/stop_resume.py` — impl.
+- `scripts/agents/test_stop_resume.py`, `scripts/accounts/test_moves.py` — test.
+
+**Workers:** 2 writers
+
+- `impl` — hub: `scripts/agents/stop_resume.py`. Own the files marked impl.
+- `test` — opens as impl. Own the files marked test.
+
+**Constraints from prior phases:** live roles keep the 0f87c0ce99 behavior. Add no new check or refusal for live roles. An account move never waits.
+
+**Acceptance gate:** tests for Spec 1 to 3 pass; the affected gate passes.
