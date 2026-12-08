@@ -24,7 +24,7 @@ from scripts.agents import remote
 from scripts.copies import copies
 from scripts.direct import progress_history
 from scripts.lib import build_folders
-from scripts.lib.build_steps import GATE_RESULT_UNKNOWN_STATUS, MAC_LINUX_PRELAUNCH_REFUSED_STATUS
+from scripts.lib.build_steps import GATE_RESULT_UNKNOWN_STATUS, MAC_LINUX_PRELAUNCH_REFUSED_STATUS, TYPE_CHECK_BRANCH
 from scripts.production import change_review, gate, nightly_run, nightly_schedule, staff, showrunners
 from scripts.production.staff_test_support import isolated_staff_file, fixture_member
 from scripts.production.gate_modules import GateRefused
@@ -43,8 +43,8 @@ class MergeGateTypesTests(GateSuitesFixture):
         super().setUp()
         _ = cast(object, self.enterContext(mock.patch.object(nightly_run, "send_push")))
 
-    def run_nightly(self, *, production: str = "") -> subprocess.CompletedProcess[str]:
-        arguments = ["--nightly", "--repo", str(self.checkout), "--merge-branch", "integration"]
+    def run_nightly(self, *, production: str = "", branch: str = "integration") -> subprocess.CompletedProcess[str]:
+        arguments = ["--nightly", "--repo", str(self.checkout), "--merge-branch", branch]
         if production:
             arguments.extend(["--production", production])
         else:
@@ -120,23 +120,26 @@ class MergeGateTypesTests(GateSuitesFixture):
         checkpoint = self.commit(self.unit, "Checkpoint change")
         _ = self.git(self.checkout, "merge", "--no-ff", "-m", "Merge receipt fixture", checkpoint)
         receipt_merge = self.git(self.checkout, "rev-parse", "HEAD")
-        _ = self.git(self.checkout, "push", "origin", "HEAD:integration")
+        _ = self.git(self.checkout, "push", "origin", f"HEAD:{TYPE_CHECK_BRANCH}")
         self.write(self.unit / ".unit.toml", f'plan = "{plan}"\nresponsibilities = []\n')
+        production_doc = self.main / "fixture-production.md"
+        self.write(production_doc, "# Fixture production\n")
 
         self.environment["UNIT_HISTORY_DIR"] = str(history)
         with (mock.patch.dict(os.environ, self.environment),
-              isolated_staff_file(self.root / "nightly-staff.json", self.environment)):
+              isolated_staff_file(self.root / "nightly-staff.json", self.environment),
+              mock.patch.object(showrunners, "timer_docs", return_value={"fixture-showrunner": production_doc})):
             owner = fixture_member("showrunner", name="fixture-showrunner",
-                                   doc=staff.LiveDoc(remote.local_machine(), self.quiet_production))
+                                   doc=staff.LiveDoc(remote.local_machine(), production_doc))
             receipt_author = fixture_member("unit", name="receipt", parent=owner.id,
                                             worktree=staff.PresentWorktree(remote.local_machine(), self.unit))
             fast_author = fixture_member("unit", name="fast", parent=owner.id)
             recorded_author = fixture_member("unit", name="original", parent=owner.id)
             _ = progress_history.write_merge_receipt(project="origin", phase_id="2", merge_commit=main_merge,
-                                                     source_checkpoint=main_change, target_branch="integration",
+                                                     source_checkpoint=main_change, target_branch=TYPE_CHECK_BRANCH,
                                                      merged_at=1, issue=plan)
             _ = progress_history.write_merge_receipt(project="origin", phase_id="2", merge_commit=receipt_merge,
-                                                     source_checkpoint=checkpoint, target_branch="integration",
+                                                     source_checkpoint=checkpoint, target_branch=TYPE_CHECK_BRANCH,
                                                      merged_at=2, issue=plan)
             self.assertIsInstance(change_review.merge_producer(receipt_merge), change_review.UnknownProducer)
             with (history / "merge_receipts.jsonl").open("a", encoding="utf-8") as receipts:
@@ -180,13 +183,15 @@ class MergeGateTypesTests(GateSuitesFixture):
                           mock.patch.object(showrunners, "send_to_address", return_value=showrunners.NoticeDelivery()) as deliver,
                           mock.patch.object(showrunners, "tell", return_value=notice_result) as notice,
                           mock.patch.object(nightly_run, "send_push") as push):
-                        result = self.run_nightly(production=owner.name)
+                        result = self.run_nightly(production=owner.name, branch=TYPE_CHECK_BRANCH)
                     self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
                     first, second = deliver.call_args_list
                     self.assertEqual(first.args[0], f"session:{expected_author.current_session}")
                     self.assertEqual(second.args[0], f"session:{fast_author.current_session}")
                     first_text = cast(str, first.args[2])
                     second_text = cast(str, second.args[2])
+                    notice.assert_called_once()
+                    self.assertEqual(notice.call_args.args[0], owner.name)
                     notice_text = cast(str, notice.call_args.args[2])
                     if case == "unusable display limit":
                         for text in (first_text, second_text, notice_text):
@@ -222,7 +227,6 @@ class MergeGateTypesTests(GateSuitesFixture):
                     self.assertEqual(second_text.splitlines()[1:], [
                         fast_line, "Run `basedpyright scripts/fast.py` to see every diagnostic in these files."])
                     self.assertIn("Fix it in your next phase.", first_text)
-                    notice.assert_called_once()
                     heading = f"Sent to {expected_author.name}:"
                     self.assertIn(heading + "\n" + "\n".join(receipt_lines), notice_text)
                     if case == "long report":
@@ -1104,9 +1108,66 @@ class NightlyPushTests(unittest.TestCase):
             self.assertNotIn("\n", values["reason"])
             self.assertIn("word word", values["reason"])
 
-    def type_check(self, target: Callable[[], gate.GateTarget] = lambda: "natedev") -> int:
-        args = gate.GateArguments(repo=str(self.root), merge_branch="main", production="sdlc", types_only=True)
+    def type_check(self, target: Callable[[], gate.GateTarget] = lambda: "natedev", *,
+                   branch: str = TYPE_CHECK_BRANCH) -> int:
+        args = gate.GateArguments(repo=str(self.root), merge_branch=branch, production="sdlc", types_only=True)
         return gate.type_check(args, self.root, target)
+
+    def test_only_main_type_check_saves_red_and_both_branches_notify_the_author(self) -> None:
+        path = self.root / "fixture.py"
+        _ = path.write_text("VALUE = 1\n")
+        _ = commit_repository(self.root, "fast-track(fixes): change the value", path.name,
+                              env=fixture_git_environment(self.root))
+        diagnostic = f"{path.name}:1:1 - error: fixture diagnostic"
+        types = gate.GateJobResult("types", "basedpyright", 1, 0, diagnostic, kind=gate.GateJobKind.TYPE_CHECK)
+        run = gate.GateRun((types,), 0, 0)
+        directory = self.root / "state/nightly-red"
+        for branch in ("unit-board-fixture", TYPE_CHECK_BRANCH):
+            with (self.subTest(branch=branch), self.execution(run) as sent,
+                  mock.patch.object(showrunners, "send_to_address", return_value=showrunners.NoticeDelivery()) as author,
+                  redirect_stdout(io.StringIO()) as output):
+                self.assertEqual(self.type_check(branch=branch), 1)
+                author.assert_called_once()
+                address, _, notice = cast(tuple[str, str, str], author.call_args.args)
+                self.assertEqual(address, f"session:{self.fixer.current_session}")
+                self.assertIn(diagnostic, notice)
+                sent.assert_not_called()
+                if branch != TYPE_CHECK_BRANCH:
+                    owner = cast(mock.MagicMock, showrunners.tell)
+                    owner.assert_called_once()
+                    self.assertNotIn("nightly-assigned", cast(str, owner.call_args.args[2]))
+                    self.assertNotIn("nightly-assigned", output.getvalue())
+                    self.assertEqual(list(directory.glob("*.json")), [])
+                    continue
+                saved = [gate.read_nightly_red(row) for row in directory.glob("*.json")]
+                self.assertEqual([row.branch for row in saved], [TYPE_CHECK_BRANCH])
+                self.assertIn(diagnostic, saved[0].failures)
+                self.assertIsInstance(saved[0].assignment, gate.NightlyFixAssigned)
+
+    def test_assignment_and_alert_remove_saved_queue_tip_results(self) -> None:
+        now = datetime(2026, 11, 11, 8, 0, tzinfo=UTC)
+        main = gate.NightlyRedResult("main-red", TYPE_CHECK_BRANCH, self.tree, now.isoformat(),
+                                    ("types/basedpyright",), "failed", "not part of this check")
+        other = gate.NightlyRedResult("queue-tip-red", "aws-unit-fixture", self.tree,
+                                     (now - timedelta(hours=1)).isoformat(), main.failures, main.types, main.tests)
+        for command in (["nightly-assigned", "--unit", str(self.fixer.id)], ["nightly-check"]):
+            with (self.subTest(command=command[0]), self.execution(gate.GateRun((), 0, 0)) as sent,
+                  mock.patch.object(gate, "datetime", NightlyClock),
+                  redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors):
+                NightlyClock.current = now
+                with gate.nightly_red_lock() as directory:
+                    gate.save_nightly_red(directory, main)
+                    gate.save_nightly_red(directory, other)
+                self.assertEqual(gate.main(command), 0, errors.getvalue())
+                self.assertEqual(output.getvalue().count(f"{other.id}.json"), 1)
+                self.assertFalse((directory / f"{other.id}.json").exists())
+                saved = gate.read_nightly_red(directory / f"{main.id}.json")
+                if command[0] == "nightly-assigned":
+                    self.assertEqual(saved.assignment, gate.NightlyFixAssigned(str(self.fixer.id), now.isoformat()))
+                else:
+                    self.assertEqual(saved, main)
+                cast(mock.MagicMock, showrunners.tell).assert_not_called()
+                sent.assert_not_called()
 
     def test_types_only_green_sends_no_push(self) -> None:
         types = gate.GateJobResult("types", "basedpyright", 0, 0, "", kind=gate.GateJobKind.TYPE_CHECK)
