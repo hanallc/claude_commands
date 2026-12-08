@@ -17,7 +17,7 @@ import sys
 import time
 from typing import Literal, TypedDict, cast
 
-from scripts.accounts import account_faults, accounts, login_sittings, moves, next_moves, role_activity, session_state
+from scripts.accounts import account_faults, accounts, login_sittings, moves, next_moves, refusals, role_activity, session_state
 from scripts.hooks import context_usage
 from scripts.lib import atomic_file, autocompact, conf, file_lock, live_settings, models_registry, registry_rows, waiting_rows
 from scripts.production import staff
@@ -441,9 +441,12 @@ def _next_cell(row: accounts.BoardRow, move: NextMove,
     target = move.label if isinstance(move, accounts.BoardNextMoveTarget) else ""
     content = _next_text(move, labels, zone)
     if editable:
+        group = editable["group"]
+        default_measure = (' data-move-default-measure="fable"'
+                           if move == "none" and refusals.FABLE_FAMILY in accounts.group_model_families(group) else "")
         content += (f'<button type="button" class="next-button" data-next-button data-next-target="{html.escape(target, quote=True)}" '
-                    + f'data-move-account="{html.escape(editable["account"], quote=True)}" data-move-group="{editable["group"]}" '
-                    + f'aria-label="Choose the next account for {editable["group"]}" aria-haspopup="dialog" aria-expanded="false">'
+                    + f'data-move-account="{html.escape(editable["account"], quote=True)}" data-move-group="{group}"'
+                    + default_measure + f' aria-label="Choose the next account for {group}" aria-haspopup="dialog" aria-expanded="false">'
                     + page_frame.icon_svg("chevron-down") + '</button>')
     return content
 
@@ -2181,10 +2184,12 @@ def page(*, document_jobs: DocumentJobSessions | DocumentJobDisplay = DocumentJo
     profiles = _role_profiles(snapshot.text, profile_revision) if private_move else ""
     move_dialog = MOVE_DIALOG.format(override_fields=MOVE_OVERRIDE_FIELDS if private_move else "",
                                      preview=MOVE_PREVIEW if private_move else "")
+    with snapshot.share():
+        board = _board(reading, alerts, accounts.read_role_arrivals(history, reading.checked_at), context)
     body = (moves_board(history, reading.checked_at, reading.zone, retryable=retryable)
             + logins_board(reading)
             + github_unlock_board(reading, notice_days=accounts.github_unlock_notice_days())
-            + _board(reading, alerts, accounts.read_role_arrivals(history, reading.checked_at), context)
+            + board
             + profiles + models_board(reading) + tokens_board(reading))
     settings = conf.read("review_links")
     refresh_seconds = settings.number("page_refresh_seconds")
@@ -3642,7 +3647,8 @@ function openMoveDialog(button){
  moveSubmit.disabled=unavailable && !entry;
  if(!unavailable || entry){
   moveChoices.append(...choices.map(choice=>moveChoice(choice,target ?? '')),moveChoice(['','','','default'],target ?? ''));
-  const [percent,measure,reset,resetText]=settings?.[group] ?? [card.dataset.movePercent,'all-models','',''];
+  const [percent,measure,reset,resetText]=settings?.[group] ??
+   [card.dataset.movePercent,button.dataset.moveDefaultMeasure ?? 'all-models','',''];
   movePercent.value=percent;
   moveForm.elements.namedItem('measure').value=measure;
   moveTargets=targets;moveSaved={target:target ?? '',reset,resetText};
