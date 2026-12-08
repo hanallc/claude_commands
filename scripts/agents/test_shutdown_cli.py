@@ -223,7 +223,7 @@ class AgentsUsageTests(unittest.TestCase):
         self.assertEqual(status, 0)
         self.assertEqual(errors, "")
         self.assertEqual([line.split()[1] for line in output.splitlines()[1:]],
-                         ["help", "status", "pause", "exit", "pause", "resume", "resume", "resume", "clone", "retire", "rename", "move",
+                         ["help", "status", "pause", "exit", "pause", "resume", "resume", "resume", "clone", "retire", "duty", "duty", "rename", "move",
                           "reboot", "restart", "stop", "remove-stray", "transfer", "add-producer", "set-model"])
         self.assertIn("resume NAME", output)
         self.assertIn("pause NAME [--finish-step] [--keep-workers] --why TEXT", output)
@@ -233,7 +233,8 @@ class AgentsUsageTests(unittest.TestCase):
         self.assertIn("transfer NAME\n", output)
         self.assertIn("add-producer NAME [--job TEXT]", output)
         self.assertIn("set-model ROLE [MODEL [EFFORT]]", output)
-        self.assertIn("retire NAME [--to PRODUCER]", output)
+        self.assertIn("retire NAME [--to PRODUCER] [--duty-to STAFF]", output)
+        self.assertIn("duty move DUTY --to STAFF", output)
         self.assertIn("reboot [--dry-run]", output)
         self.assertIn("stop SESSION", output)
         self.assertIn("remove-stray NAME SESSION", output)
