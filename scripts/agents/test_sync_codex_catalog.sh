@@ -63,20 +63,17 @@ effective_registry() {
 }
 
 
-test_repository_comments() (
+test_registry_comments() (
     local_format="$1"
+    revision="$2"
     directory="$TEST_DIR/$local_format"
     AGENTS="$directory/models.conf"
     CODEX_CONFIG="$directory/config.toml"
     MODELS_CACHE="$directory/models_cache.json"
     SYNC_STATE="$directory/state/last_success"
     mkdir -p "$directory"
-    if [[ "$local_format" == migrated ]]; then
-        git -C "$SCRIPT_DIR" show 93d06844f6:config/models.conf > "$AGENTS"
-        git -C "$SCRIPT_DIR" show 93d06844f6:config/cli.conf > "$directory/cli.conf"
-    else
-        cp "$SCRIPT_DIR/../../config/models.conf" "$AGENTS"
-    fi
+    git -C "$SCRIPT_DIR" show "$revision:config/models.conf" > "$AGENTS"
+    git -C "$SCRIPT_DIR" show "$revision:config/cli.conf" > "$directory/cli.conf"
     printf '%s\n' 'model = "gpt-6.2-sol"' > "$CODEX_CONFIG"
     "$SCRIPT_DIR/../lib/py" - "$AGENTS" "$MODELS_CACHE" <<'PYTHON'
 import json
@@ -92,7 +89,7 @@ Path(sys.argv[2]).write_text(json.dumps({"models": models}), encoding="utf-8")
 PYTHON
     run_sync >/dev/null 2>"$STDERR_FILE" || fail "sync failed on the $local_format registry: $(<"$STDERR_FILE")"
     grep -q '^gpt-6.3-sol=low,medium,high$' "$AGENTS" \
-        || fail "sync did not add the new model to the repository registry"
+        || fail "sync did not add the new model to the $local_format registry"
     "$SCRIPT_DIR/../lib/py" - "$AGENTS" <<'PYTHON' || fail "sync left a registry row outside a comment block"
 import sys
 from pathlib import Path
@@ -104,8 +101,8 @@ for violation in violations:
 raise SystemExit(1 if violations else 0)
 PYTHON
 )
-test_repository_comments repository
-test_repository_comments migrated
+test_registry_comments legacy 93d06844f6^
+test_registry_comments migrated 93d06844f6
 
 test_model_families() (
     AGENTS="$TEST_DIR/families/models.conf"

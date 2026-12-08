@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Literal, cast
 from unittest import mock
 
-from scripts.lib import conf, registry_rows
+from scripts.lib import conf, models_registry, registry_rows
 from scripts.lib.test_models_registry import write_registry
 from scripts.whoami import quota_alert_test_support as support
 from scripts.whoami import quota_alert, quota_state
@@ -1023,41 +1023,72 @@ always=always-there
 
 
 class QuotaAlertRerunTests(support.CodexRerunFixture):
-    def test_migrated_worker_profiles_switch_to_claude_and_back(self) -> None:
+    def test_empty_codex_pool_switches_and_restores_the_same_work_in_both_formats(self) -> None:
         checkout = Path(__file__).resolve().parents[2]
         registry = conf.path("models")
         self.assertTrue(registry.resolve().is_relative_to(self.root.resolve()))
-        paths = (registry, registry.with_name("cli.conf"))
-        models, cli = (subprocess.check_output(["git", "show", f"93d06844f6:config/{path.name}"],
-                                               cwd=checkout, timeout=TEST_HANG_GUARD_SECS) for path in paths)
-        _ = registry.write_bytes(models)
-        _ = paths[1].write_bytes(cli)
-        original = registry_rows.parse_registry(models.decode())
+        cli_path = registry.with_name("cli.conf")
         cache = self.root / "models_cache.json"
-        _ = cache.write_text(json.dumps({"models": [
-            {"slug": slug, "visibility": "list"} for slug in original["codex.agents"]]}))
-        (self.root / "synced").touch()
         owner = self.readings(self.now).selected_account
         assert isinstance(owner, agent_accounts.KnownCodexAccount)
-        worker_keys = ("worker.implement", "worker.test", "worker.fix", "worker.review")
+        worker_tasks = ("impl", "test", "fix", "review")
+        cli_tasks = ("interactive", "merge_branch")
+
+        def selections() -> dict[str, str]:
+            snapshot = models_registry.launch_snapshot()
+            return {**{f"direct.{task}": models_registry.worker_launch_settings(task, configuration=snapshot).kind
+                       for task in worker_tasks},
+                    **{f"cli.{task}": models_registry.cli_family(task, snapshot) for task in cli_tasks}}
+
+        def git(*arguments: str) -> None:
+            _ = subprocess.run(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", *arguments],
+                               cwd=self.root, check=True, capture_output=True, timeout=TEST_HANG_GUARD_SECS)
+
+        git("init", "-q")
+        results: dict[str, tuple[tuple[str, ...], tuple[str, ...], dict[str, str]]] = {}
         with (mock.patch.dict(os.environ, {"MODELS_CONFIG_PUBLISH": "0", "CODEX_MODELS_CACHE_FILE": str(cache)}),
               mock.patch.object(quota_alert, "registry_assignments", new=registry_assignments),
-              mock.patch.object(quota_alert, "edit_registry", new=REAL_EDIT_REGISTRY)):
-            self.assertEqual(quota_alert.codex_work(registry_assignments(), switchable_only=True), list(worker_keys))
-            with quota_alert.state_file() as state:
-                moved = quota_alert.switch_to_claude(state, self.note(1), self.now.isoformat(), owner)
-            self.assertEqual(moved, quota_alert.CodexWorkMovedToClaude(owner.label, worker_keys))
-            switched = registry_rows.parse_registry(registry.read_text())
-            expected_roles = {**original["roles"], **{
-                f"{key}.model": f"claude:{original['direct.claude'][task]}"
-                for key, task in zip(worker_keys, ("impl", "test", "fix", "review"), strict=True)}}
-            self.assertEqual(switched, {**original, "roles": expected_roles})
-            later = self.now + timedelta(hours=1)
-            with quota_alert.state_file() as state:
-                _ = quota_alert.switch_back(state, later, self.readings(later, left=100))
-                self.assertIsInstance(state["fallback"], quota_alert.NoCodexQuotaFallback)
-            self.assertEqual(registry.read_bytes(), models)
-            self.assertEqual(paths[1].read_bytes(), cli)
+              mock.patch.object(quota_alert, "edit_registry", new=REAL_EDIT_REGISTRY),
+              mock.patch.object(quota_alert, "quota_test_role", return_value=""),
+              mock.patch.object(accounts, "pick", return_value=accounts.NoAccountWithRoom(accounts.NoResetKnown(), ()))):
+            for label, revision, at in (("legacy", "93d06844f6^", self.now),
+                                        ("migrated", "93d06844f6", self.now + timedelta(days=4))):
+                with self.subTest(format=label), mock.patch.object(quota_alert, "STATE", self.root / f"{label}.json"):
+                    models, cli = (subprocess.check_output(["git", "show", f"{revision}:config/{path.name}"],
+                                                           cwd=checkout, timeout=TEST_HANG_GUARD_SECS)
+                                   for path in (registry, cli_path))
+                    _ = registry.write_bytes(models)
+                    _ = cli_path.write_bytes(cli)
+                    original = registry_rows.parse_registry(models.decode())
+                    _ = cache.write_text(json.dumps({"models": [
+                        {"slug": slug, "visibility": "list"} for slug in original["codex.agents"]]}))
+                    (self.root / "synced").touch()
+                    git("add", str(registry), str(cli_path))
+                    git("commit", "-qm", f"Seed the {label} registry")
+                    before = selections()
+                    refused = quota_alert.blocked([self.note(1)], owner, at, selection=self.readings(at),
+                                                 window=refusals.KnownWindow("weekly"))
+                    self.assertIsInstance(refused, quota_alert.RefusalRecordedAndRouted)
+                    self.assertTrue(any(line.startswith("switched to claude for ") for line in refused.lines), refused.lines)
+                    after = selections()
+                    switched = tuple(task for task, family in before.items() if family == "codex" and after[task] == "claude")
+                    later = at + timedelta(days=3)
+                    with quota_alert.state_file() as state:
+                        self.assertIsInstance(state["fallback"], quota_alert.AccountCodexQuotaFallback)
+                        _ = quota_alert.switch_back(state, later, self.readings(later, left=100))
+                        self.assertIsInstance(state["fallback"], quota_alert.NoCodexQuotaFallback)
+                    recovered = selections()
+                    restored = tuple(task for task in switched if recovered[task] == before[task])
+                    expected_models = models.replace(b"\ncli=codex\n", b"\ncli=claude\n") if label == "legacy" else models
+                    expected_cli = cli.replace(b"\nfamily=codex\n", b"\nfamily=claude\n") if label == "migrated" else cli
+                    self.assertEqual(registry.read_bytes(), expected_models)
+                    self.assertEqual(cli_path.read_bytes(), expected_cli)
+                    results[label] = switched, restored, recovered
+        self.assertEqual(results.keys(), {"legacy", "migrated"})
+        self.assertEqual(results["migrated"], results["legacy"])
+        self.assertEqual(results["legacy"][0], tuple(f"direct.{task}" for task in worker_tasks)
+                         + tuple(f"cli.{task}" for task in cli_tasks))
+        self.assertEqual(results["legacy"][1], tuple(f"direct.{task}" for task in worker_tasks))
 
     def partially_restore(self) -> None:
         owner = self.readings(self.now).selected_account

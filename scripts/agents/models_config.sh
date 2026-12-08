@@ -1210,6 +1210,7 @@ agents_set_worker_assignments() { models_registry_edit _agents_set_worker_assign
 
 _agents_set_worker_assignments() {
     local family="$1" index key task current pair tmp_file edits="" saved_codex=""
+    local -a cli_changes=()
     shift
     for index in "${!_models_role_keys[@]}"; do
         task="${_models_legacy_tasks[index]}"
@@ -1236,7 +1237,12 @@ _agents_set_worker_assignments() {
     models_registry_text > "$tmp_file"
     _models_apply_role_edits "$tmp_file" "$edits" || return $?
     _models_apply_role_edits "$tmp_file" "$saved_codex" direct.codex || return $?
-    models_registry_store "$tmp_file" "set worker assignments to $family"
+    # The legacy switch changes the shared CLI family and restores only the worker passes.
+    if [[ "$family" == claude && "$(_models_cli_family "" 2>/dev/null)" == codex ]] \
+        && ! _models_registry_has_key assignments cli && [[ -z "$(_agents_pinned_family cli)" ]]; then
+        cli_changes=(family claude)
+    fi
+    _models_registry_store_with_cli "$tmp_file" "set worker assignments to $family" set "${cli_changes[@]}"
 }
 
 _agents_set_assignment() {
