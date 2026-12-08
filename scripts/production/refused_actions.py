@@ -396,7 +396,7 @@ def _send_notice(job: RefusalScan, notice: RefusalNotice, deadline: float) -> No
             f"If work continues, run this command in the {unit} session.\n"
             f"{_COMMAND} resumed {identity}\n\n"
             f"If work stops and needs Nate, run this command in the {unit} session.\n"
-            f'{_COMMAND} file {identity} --action "<what stopped>" --why "<why it stopped>" '
+            f'{_COMMAND} file {identity} --stopped "<what stopped>" --cause "<why it stopped>" '
             '--answer "<choice>: <what changes>" --answer "<choice>: <what changes>"\n\n'
             'Use one plain sentence for what stopped, why it stopped, and each effect. '
             'Omit tool labels, internal names, and commands.'
