@@ -1977,8 +1977,11 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                         self.review_response(content, 'text/html; charset=utf-8', version=version)
                     return None
                 if 'filed' in fields:
-                    url = snapshot.filed_item_url(root, fields['filed'][0], include_done=True,
+                    key = fields['filed'][0]
+                    url = snapshot.filed_item_url(root, key, include_done=True,
                                                   allow_shown_id=fields.get('item-kind') == ['id'])
+                    if not url and change_page.change_review.split_row_key(key) is not None:
+                        url = review_page.card_url(key)
                     self.json_response(200, {"url": url})
                     return None
                 if 'version' not in fields and 'index' not in fields:
@@ -1989,6 +1992,9 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                         if url := snapshot.filed_item_url(root, key, include_done=include_done_link,
                                                           allow_shown_id=allow_shown_id):
                             self.redirect(url)
+                            return None
+                        if 'body' not in fields and change_page.change_review.split_row_key(key) is not None:
+                            self.redirect(review_page.card_url(key))
                             return None
                 if 'body' in fields:
                     view = (review_page.ReviewBodyView.CARD if fields.get('view') == ['card']

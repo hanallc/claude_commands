@@ -7164,7 +7164,7 @@ addEventListener('DOMContentLoaded', async () => {
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the Scheduled browser test.")
     def test_browser_saves_a_scheduled_new_item(self) -> None:
-        _ = self.review_fixture(changes=1)
+        question = self.review_fixture(changes=1).question()
         keeper = self.configure_list_keeper()
         producer = fixture_member("producer", name="dwight")
         _ = write_config_fixture(conf.path("the_list"), "series_run_limit=730\n# whole: 1..\nmax_tags=3\n")
@@ -7186,7 +7186,7 @@ addEventListener('DOMContentLoaded', async () => {
  };
  const frame = name => document.querySelector('iframe[data-console-page="' + name + '"]');
  const reviewToggle = await until(() => frame('review')?.contentDocument?.querySelector(
-  '[data-key="page-owner/C1"] .list-toggle'), 'The console did not load the Review card.');
+  '[data-key="' + CSS.escape(__QUESTION__) + '"] .list-toggle'), 'The console did not load the Review card.');
  reviewToggle.click();
  const draft = await until(() => reviewToggle.ownerDocument.querySelector('[name="feedback"]'),
                            'The Review card did not show its draft field.');
@@ -7258,7 +7258,8 @@ addEventListener('DOMContentLoaded', async () => {
  }
  return link.pathname + link.search + link.hash;
 })();
-""".replace("__PRODUCER__", json.dumps(producer.id)).replace("__ITEM__", json.dumps(f"{keeper.id}/L1"))}, browser.session)
+""".replace("__PRODUCER__", json.dumps(producer.id)).replace("__ITEM__", json.dumps(f"{keeper.id}/L1")).replace(
+                "__QUESTION__", json.dumps(question))}, browser.session)
             self.finish_new_item_posts()
         self.assertNotIn("exceptionDetails", result, result)
         url = cast(str, cast(dict[str, object], result["result"])["value"])
@@ -9573,7 +9574,7 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertEqual(reply.status, 200)
         self.assertIn(b'data-review-index', reply.body)
 
-    def test_review_index_omits_an_unknown_handoff_time(self) -> None:
+    def test_change_card_omits_an_unknown_handoff_time(self) -> None:
         case = self.review_fixture(changes=2)
         saved = '2026-11-16T12:49:08-05:00'
         validator = staff.snapshot().by_doc(local_machine(), case.fixture.production)
@@ -9584,15 +9585,45 @@ addEventListener('DOMContentLoaded', async () => {
             _ = path.write_text(json.dumps({'validation': validation, **time_fields}))
             os.utime(path, (1795123200, 1795123200))
         snapshot = review_page.build_snapshot(case.root)
+        entries: dict[str, review_page.ReviewIndexEntry] = {}
         with patch.object(review_page.ReviewSnapshotCache, 'get', return_value=snapshot):
-            reply = self.request(review_page.PAGE_PATH + '?index=1')
-        self.assertEqual(reply.status, 200)
-        entries = {entry['key']: entry for entry in
-                   test_review_page.unpack_index(json.dumps(json.loads(reply.body)['index']))}
+            for row in ('C1', 'C2'):
+                key = f'page-owner/{row}'
+                reply = self.request(review_page.PAGE_PATH + '?' + urlencode({'body': key}))
+                self.assertEqual(reply.status, 200)
+                summary = reply.body.split(b'data-review-summary>', 1)[1].split(b'</script>', 1)[0]
+                entries[key], = test_review_page.unpack_index(summary.decode())
         unknown = entries['page-owner/C1']
         self.assertEqual(unknown['state'], review_items.ReviewState.VALIDATING)
         self.assertNotIn('handoff', unknown)
         self.assertEqual(entries['page-owner/C2'].get('handoff'), (saved, 'Nov 16 12:49 EST'))
+
+    def test_review_omits_changes_and_keeps_the_card_link(self) -> None:
+        case = self.review_fixture(changes=1)
+        question = case.question()
+        key = 'page-owner/C1'
+        original = case.fixture.review_list.read_bytes()
+        snapshot = review_page.build_snapshot(case.root)
+        with patch.object(self.server.review_cache, 'get', return_value=snapshot):
+            shell = self.request(review_page.PAGE_PATH + '?show=all')
+            self.assertEqual(shell.status, 200)
+            self.assertNotIn(b'data-filter-value="change"', shell.body)
+            embedded = shell.body.split(b'data-review-index>', 1)[1].split(b'</script>', 1)[0]
+            self.assertEqual({entry['key'] for entry in test_review_page.unpack_index(embedded.decode())}, {question})
+            for query in ('?index=1', '?index=1&for-you=1'):
+                index = self.request(review_page.PAGE_PATH + query)
+                self.assertEqual(index.status, 200)
+                entries = test_review_page.unpack_index(json.dumps(json.loads(index.body)['index']))
+                self.assertEqual({entry['key'] for entry in entries}, {question})
+            link = self.request(review_page.PAGE_PATH + '?' + urlencode({'item': key}))
+            self.assertEqual((link.status, link.headers['location']), (303, review_page.card_url(key)))
+            lookup = self.request(review_page.PAGE_PATH + '?' + urlencode({'filed': key}))
+            self.assertEqual(json.loads(lookup.body), {'url': review_page.card_url(key)})
+            card = self.request(link.headers['location'])
+            self.assertEqual(card.status, 200)
+            self.assertIn(b'<template data-card-body><div class="list-panel review-panel change">', card.body)
+            self.assertIn(b'name="row" value="page-owner/C1"', card.body)
+        self.assertEqual(case.fixture.review_list.read_bytes(), original)
 
     def test_review_get_initializes_a_fresh_root(self) -> None:
         _ = self.review_fixture()
@@ -15277,12 +15308,13 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
 
         with patch.object(self.server, 'review_cache', cache):
             before = shown()
-            self.assertTrue({key, action.key} <= before)
+            self.assertIn(action.key, before)
+            self.assertNotIn(key, before)
             _ = case.file_list_handoff(keeper)
             cache.start()
             self.assertTrue(reported.wait(TEST_HANG_GUARD_SECS))
             cache.synchronize()
-            self.assertEqual(shown(), before - {key})
+            self.assertEqual(shown(), before)
 
     def test_for_you_json_reads_global_actions_without_caching_the_response(self) -> None:
         payload: console.ForYouPayload = {"available": True, "count": 0, "entries": []}
