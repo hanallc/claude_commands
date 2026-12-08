@@ -7139,7 +7139,7 @@ class MacProbeFixture(PlacementFixture):
         answer = self.answers[key.session]
         capacity = answer if answer in ("busy", "blocked", "backoff", "state") else "free"
         probe = offload.UNAVAILABLE_PROBE if answer == "unreachable" else offload.ProbeSnapshot(100, "fixture")
-        identity = claim_state.MacMirrorIdentity("fixture-hana", "hana", "hana.json", "hana")
+        identity = claim_state.MacMirrorIdentity(HANA_REPOSITORY, "hana", "hana.json", "hana")
         policy = (mock.patch.object(eligibility, "mac_step_eligibility", return_value=eligibility.IneligibleMacStep("off"))
                   if answer == "off" else nullcontext())
         with (policy, mock.patch.object(claim_state, "mac_repository_identity", return_value=identity),
@@ -7224,7 +7224,7 @@ class MacOrderTests(unittest.TestCase):
         fixture.configure(waiting_pass_seconds=1)
         _ = write_config_fixture(fixture.root / "build_targets.conf",
             "targets=mac,natedev\nkind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac_test.conf\nenabled.mac=on\n"
-            + "kind.natedev=local\nplatform.natedev=linux\n" + UNREACHABLE_WAIT_FIXTURE)
+            + "lanes.mac.hana=1\nkind.natedev=local\nplatform.natedev=linux\n" + UNREACHABLE_WAIT_FIXTURE)
         _ = write_config_fixture(fixture.root / "mac_test.conf", "probe_timeout_s=5\n", template="mac_test")
         _ = fixture.run_pass()
 
