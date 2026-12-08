@@ -476,6 +476,10 @@ wednesday phase 5 supplies both installed publication receipts. Phase 7 finishes
 
 **Acceptance gate:** Run `./scripts/lib/py -m unittest scripts.lib.test_models_registry scripts.lib.test_models_registry_fixture scripts.agents.test_models_conf_publish scripts.direct.test_assign_claude_effort` and the affected gate. Run `bash scripts/agents/test_models_config.sh` with private homes. Repeat the wednesday phase 5 launch, pacer and named pin checks with the strict reader. Run the hold-history, hold-wait and token-wait tests. Verify newly recorded task keys through the public recorder. Exercise both CLI entry points and generated help. Run `git grep` across the entire tracked tree for retired sections, task literals, constructed prefixes and command examples. Classify each match, including matches outside this file list. Require zero active old-form writers, readers, instructions or positive fixtures. Keep refusal examples and historical evidence identifiable. Verify both host receipts and zero production member actions.
 
+### Phase 9 — Write the pilot launch code  · status: done
+
+The code of wednesday Phase 7, specs 2, 3, 4, 5, 8, 9 and 11 (part F, showrunner ruling Dec 7 10:09). The Work Order is in `docs/plans/item1716-plan-wednesday.md` Phase 7. It runs on branch `morticia-pf` from wednesday's Phase 5 join `c6b6802660`. wednesday keeps the live pilot.
+
 ## Sequencing
 
 **Split.** `/producer:to_production` split this plan on 2026-12-05 into the production `familyplan`. The sections Sequencing, Build resources and Daily effects use the source phase numbers from before the split. The table gives the unit and the new number of each source phase. The production doc `docs/plans/familyplan-production-live.md` records the start-order waits.

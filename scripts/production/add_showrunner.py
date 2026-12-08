@@ -23,6 +23,7 @@ except FileNotFoundError:
 
 
 import argparse
+import json
 import os
 import subprocess
 import sys
@@ -30,12 +31,14 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from hashlib import sha256
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
 from scripts.production import add_unit, completion_receipt, development_roles, session_staff, staff
 from scripts.herdr import herdr_types
 from scripts.lib import models_registry, registry_rows
+from scripts.lib.atomic_file import write_text_atomic
 from scripts.agents.remote import local_machine
 from scripts.agents import member_launch
 from scripts.production.staff_sources import ensure_staff_showrunner as ensure_staff_showrunner
@@ -210,6 +213,41 @@ def account_for_launch(child: ProductionDocument, resume: str | None, target: st
         raise Refusal(str(error)) from error
 
 
+def pending_codex_claim(child: ProductionDocument) -> Path:
+    key = sha256(str(child.doc).encode()).hexdigest()
+    return showrunners.SHOWRUNNER_STATE_DIR / "pending-codex" / f"{key}.json"
+
+
+def recover_pending_codex(child: ProductionDocument, caller: str, resume: str, home: Path,
+                          settings: models_registry.ResolvedProfile, where: Path,
+                          ) -> tuple[add_unit.VerifiedDirectorPane, datetime] | herdr.NotInHerdr:
+    path = pending_codex_claim(child)
+    fields = add_unit.read_opening(path)
+    if not fields:
+        return herdr.NotInHerdr()
+    if (fields.get("caller"), fields.get("resume"), fields.get("home"), fields.get("profile")) != (
+            caller, resume, str(home), settings.triple.value()):
+        raise Refusal(f"{child.name}: the pending Codex launch binding changed")
+    place = herdr.HerdrPlace(fields["herdr_session"], fields["pane"])
+    client = herdr.Herdr(place.session)
+    row = client.pane_row(place.pane)
+    if isinstance(row, herdr.NoPane):
+        path.unlink()
+        return herdr.NotInHerdr()
+    previous_terminal = fields.get("terminal")
+    if previous_terminal and row.get("terminal_id") != previous_terminal:
+        raise Refusal(f"{child.name}: the pending Codex terminal changed")
+    if isinstance(client.pane_activity(place.pane), herdr.PaneAtShell):
+        path.unlink()
+        return herdr.NotInHerdr()
+    if not previous_terminal:
+        raise Refusal(f"{child.name}: the pending Codex launch has no saved terminal ID")
+    pane = add_unit.verify_codex_director(place, home, where, settings.settings)
+    if resume and pane.transcript.session_id != resume:
+        raise Refusal(f"{child.name}: the Codex pane resumed another session")
+    return pane, datetime.fromisoformat(fields["started_at"])
+
+
 def launch(child: ProductionDocument, model: str, effort: str, resume: str | None, cwd: Path,
            selected: ClaudeLaunchAccount | CodexWorkersAccount,
            *, identity: ShowrunnerLaunch | NewShowrunnerLaunch = NEW_SHOWRUNNER_LAUNCH,
@@ -232,9 +270,25 @@ def launch(child: ProductionDocument, model: str, effort: str, resume: str | Non
             if before_prompt is not None:
                 return before_prompt(observed)
             return ensure_staff_showrunner(child, runtime_id=observed.session_id)
+
+        def remember_pending(place: herdr.HerdrPlace, at: datetime) -> None:
+            path = pending_codex_claim(child)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                terminal = herdr.Herdr(place.session).command_terminal(place.pane)
+            except herdr_types.HerdrFailure:
+                terminal = ""
+            write_text_atomic(path, json.dumps({
+                "caller": showrunners.own_name(), "resume": resume or "", "home": str(selected.home),
+                "profile": profile.triple.value(), "started_at": at.isoformat(),
+                "herdr_session": place.session, "pane": place.pane,
+                "terminal": terminal,
+            }) + "\n")
+
         return add_unit.launch_codex_director(child.name, child.name, child.name, cwd,
             f"/showrunner:produce {child.doc}" + (" resume" if resume else ""), selected.home, settings,
-            configuration.environment({}), configured, 90_000, publish, resume=resume or "")
+            configuration.environment({}), configured, 90_000, publish, resume=resume or "",
+            remember_pending=remember_pending if development_roles.is_test_role(child.name) else None)
     transcript = herdr.SessionTranscript(selected.dir, session_id)
     resuming = bool(resume) or (isinstance(identity, ShowrunnerLaunch)
         and sessions.latest_transcript(transcript.session_id, transcript.config_dir / "projects") is not None)
@@ -413,6 +467,13 @@ def _main(argv: list[str]) -> int:
                 if (isinstance(place, herdr.HerdrPlace)
                         and herdr.Herdr(place.session).native_session(place.pane, family, 90) != identity.session_id):
                     raise Refusal(f"session {identity.session_id} does not own {child.name}'s tab")
+        if (isinstance(place, herdr.NotInHerdr) and family == "codex" and profile is not None
+                and development_roles.is_test_role(child.name) and not cast(bool, args.check)):
+            pending = recover_pending_codex(child, caller, resume or "", home, profile, where)
+            if not isinstance(pending, herdr.NotInHerdr):
+                pane, started_at = pending
+                place = pane.place
+                identity = ShowrunnerLaunch(pane.transcript.session_id, pane.transcript.config_dir, started_at)
         ending = EndingUnitTab(place.pane) if isinstance(place, herdr.HerdrPlace) else NO_ENDING_TAB
         checked(child, caller, ending=ending, start_in=cwd, config_dir=home)
         if resume and isinstance(place, herdr.NotInHerdr):
@@ -462,6 +523,8 @@ def _main(argv: list[str]) -> int:
         fields.update({"doc": str(child.doc), "config_dir": str(transcript.config_dir),
                        "showrunner_log": child.log_binding.path.as_posix()})
         completion_receipt.write_receipt(path, owner, fields)
+        if family == "codex" and development_roles.is_test_role(child.name):
+            pending_codex_claim(child).unlink(missing_ok=True)
         try:
             admitted = ensure_staff_showrunner(child, caller, runtime_id=native)
             if profile is not None:
