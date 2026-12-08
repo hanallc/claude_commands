@@ -3526,7 +3526,7 @@ class AccountsTests(unittest.TestCase):
     def test_exec_resumes_an_ordinary_director_with_a_code_mode_takeover(self) -> None:
         self.check_exec_code_mode_takeover()
 
-    def test_move_exec_keeps_the_pane_marker_and_mode_after_loading_the_shell(self) -> None:
+    def test_move_exec_uses_the_pane_marker_without_passing_it_to_claude(self) -> None:
         from scripts.agents import code_mode
         from scripts.lib import nix_env
         from scripts.lib.operation_environment import PROMPT_DELIVERY_ENV
@@ -3559,7 +3559,7 @@ class AccountsTests(unittest.TestCase):
                     self.assertEqual(self.run_cli("exec", "claude3", "--resume", identity), (0, "", ""))
                 shell.assert_called_once()
                 variables = cast(dict[str, str], launch.call_args.args[2])
-                self.assertEqual(variables[PROMPT_DELIVERY_ENV], "pane")
+                self.assertNotIn(PROMPT_DELIVERY_ENV, variables)
                 self.assertEqual(variables.get(code_mode.CODE_MODE_ENV), "1" if enabled else None)
 
     def test_exec_takeover_preserves_launch_option_values(self) -> None:

@@ -2094,6 +2094,7 @@ def _exec_program(tool: Literal["claude", "codex"], program: str, arguments: lis
                 program, argv, environment = command.program, command.argv, command.environment
             else:
                 argv = [program, *arguments]
+            _ = environment.pop(PROMPT_DELIVERY_ENV, None)
             os.execvpe(program, argv, environment)
     except (OSError, member_launch.LaunchConfigurationRefused) as error:
         raise AccountsError(f"accounts: could not start {tool}: {' '.join(str(error).splitlines())}") from error

@@ -29,28 +29,41 @@ DEFAULT_MODE = staff.NoCodeMode()
 def role_mode(role: str, instance: tuple[str, ...], configuration: LaunchModelConfiguration, *,
               unique_name: bool = False) -> staff.CodeMode | staff.NoCodeMode:
     """Read the Code Mode setting for a Claude director."""
+    return _role_mode_setting(role, instance, configuration, unique_name=unique_name) or DEFAULT_MODE
+
+
+def _role_mode_setting(role: str, instance: tuple[str, ...], configuration: LaunchModelConfiguration, *,
+                       unique_name: bool = False) -> staff.CodeMode | staff.NoCodeMode | None:
     if role not in ("unit", "showrunner"):
-        return DEFAULT_MODE
+        return None
     from scripts.lib import models_registry
 
     setting = models_registry.role_setting(configuration, role, instance, "code_mode", unique_name=unique_name)
-    return staff.CodeMode() if isinstance(setting, models_registry.RoleSettingValue) and setting.value == "true" else DEFAULT_MODE
+    if isinstance(setting, models_registry.RoleSettingAbsent):
+        return None
+    return staff.CodeMode() if setting.value == "true" else DEFAULT_MODE
 
 
 def member_mode(row: staff.StaffRow, record: staff.StaffSnapshot, configuration: LaunchModelConfiguration
                 ) -> staff.CodeMode | staff.NoCodeMode:
     """Read the setting for a staff row at its role address."""
+    return member_mode_setting(row, record, configuration) or DEFAULT_MODE
+
+
+def member_mode_setting(row: staff.StaffRow, record: staff.StaffSnapshot, configuration: LaunchModelConfiguration
+                        ) -> staff.CodeMode | staff.NoCodeMode | None:
+    """Keep an absent setting distinct from an explicit false value."""
     if row.kind == "unit":
         from scripts.lib import models_registry
 
         parent = record.parent_of(row)
         if parent is None or parent.kind != "showrunner":
-            return role_mode("unit", (), configuration)
+            return _role_mode_setting("unit", (), configuration)
         if not development_roles.is_test_role(row.name):
             record = staff.StaffSnapshot((parent, *staff.active(record, "unit")))
         keys = models_registry.member_profile_keys(record, row)
-        return role_mode("unit", (parent.name, row.name), configuration, unique_name=len(keys) == 2)
-    return role_mode(row.kind, (row.name,), configuration)
+        return _role_mode_setting("unit", (parent.name, row.name), configuration, unique_name=len(keys) == 2)
+    return _role_mode_setting(row.kind, (row.name,), configuration)
 
 
 def unit_mode(name: str, parent: staff.StaffRow, record: staff.StaffSnapshot,

@@ -1395,6 +1395,30 @@ class StandaloneLaunchTests(unittest.TestCase):
         arguments = cast(list[str], launched.call_args.kwargs["agent_arguments"])
         self.assertNotIn("--remote-control", arguments)
 
+    def test_start_explicit_code_mode_false_clears_the_shell_flag_and_keeps_remote_control(self) -> None:
+        from scripts.agents import code_mode
+
+        unit = unit_membership("scenic", "rails")
+        _ = staff.set_worktree(unit.id, staff.PresentWorktree(remote.local_machine(), self.root), expected=unit.worktree)
+        _ = write_registry(Path(os.environ["MODELS_CONFIG_FILE"]),
+                           {"roles": {"unit.code_mode": "true", "unit.scenic/rails.code_mode": "false"}}, update=True)
+        self.destination()
+
+        def load(directory: Path, environment: dict[str, str]) -> herdr.nix_env.Loaded:
+            return herdr.nix_env.Loaded({**environment, code_mode.CODE_MODE_ENV: "1"}, directory / ".envrc")
+
+        with (patch.object(herdr.nix_env, "ensure", side_effect=load) as shell,
+              patch.object(code_mode, "ensure_launch", side_effect=AssertionError("Code Mode preparation")),
+              patch.object(herdr, "launch_prepared_agent", return_value=herdr.AgentLaunched(
+                  "w1:p1", herdr.PromptSubmissionNotRequired())) as launched):
+            self.assertEqual(self.call("start", "--name", "rails", "--cwd", str(self.root),
+                                       "--", "--remote-control", "rails"), (0, ""))
+        shell.assert_called_once()
+        prepared = cast(herdr.PreparedAgentEnvironment, launched.call_args.args[2])
+        self.assertNotIn(code_mode.CODE_MODE_ENV, prepared.env)
+        self.assertIn(code_mode.CODE_MODE_ENV, prepared.unset_environment)
+        self.assertEqual(launched.call_args.kwargs["agent_arguments"], ["--remote-control", "rails", "-n", "rails"])
+
     def test_resume_uses_the_configured_model_and_the_loaded_window(self) -> None:
         unit = unit_membership("sdlc", "resume-window")
         caller_registry = write_registry(Path(os.environ["MODELS_CONFIG_FILE"]), {

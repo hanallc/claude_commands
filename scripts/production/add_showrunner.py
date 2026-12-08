@@ -31,6 +31,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
+from functools import partial
 from hashlib import sha256
 from pathlib import Path
 from typing import TYPE_CHECKING, TypedDict, cast
@@ -261,7 +262,7 @@ def launch(child: ProductionDocument, model: str, effort: str, resume: str | Non
            retained_owner: staff.StaffRow | None = None) -> herdr.PromptSubmitOutcome:
     """Start once and prove the opening prompt reached this showrunner's transcript."""
     from scripts.accounts import accounts
-    from scripts.agents import stop_resume
+    from scripts.agents import pane_record, stop_resume
     from scripts.message import sessions
     from scripts.whoami.account import named_account_environment
 
@@ -324,7 +325,11 @@ def launch(child: ProductionDocument, model: str, effort: str, resume: str | Non
     from scripts.agents.launch_names import LaunchNames
 
     name = LaunchNames.read().name(session_id, child.name)
-    mode = code_mode.role_mode("showrunner", (child.name,), configuration)
+    publication = pane_record.publication_for_session(session_id, record=record) if resuming else None
+    saved_mode = code_mode.saved_mode(publication.entry["environment"] if publication is not None else None)
+    mode = saved_mode if saved_mode is not None else code_mode.role_mode("showrunner", (child.name,), configuration)
+    if resuming and saved_mode is None and isinstance(mode, staff.NoCodeMode):
+        mode = code_mode.resume_mode(owner, session_id, None, selected.dir)
     if isinstance(mode, staff.NoCodeMode):
         arguments.extend(["--remote-control", name])
     arguments.extend(["-n", name,
@@ -353,10 +358,11 @@ def launch(child: ProductionDocument, model: str, effort: str, resume: str | Non
         code_mode.ensure_launch(environment)
     host = herdr.shared_session()
     _ = herdr.start_server(host, 90_000)
-    launched = herdr.launch_agent(host, child.name, name, str(cwd),
+    launch_agent = (partial(herdr.launch_agent, unset_environment=frozenset({code_mode.CODE_MODE_ENV}))
+                    if resuming and isinstance(mode, staff.NoCodeMode) else herdr.launch_agent)
+    launched = launch_agent(host, child.name, name, str(cwd),
         configuration.environment(environment), kind="claude", agent=name, agent_arguments=arguments,
-        opening=opening, timeout_ms=90_000,
-        configured=configured)
+        opening=opening, timeout_ms=90_000, configured=configured)
     if isinstance(launched, herdr.nix_env.Refused):
         raise herdr_types.HerdrFailure(launched.reason)
     outcome = launched.outcome

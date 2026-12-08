@@ -7450,6 +7450,65 @@ class StopResumeTests(unittest.TestCase):
         self.assertEqual(command[command.index("--resume") + 1], row.current_session)
         self.assertEqual([entry["kind"] for entry in moves.read_moves()], ["requested", "confirmed"])
 
+    def test_move_confirms_the_opening_of_a_stopped_bound_replacement(self) -> None:
+        for composer, confirmed in (("", True), ("Other input", False)):
+            with self.subTest(confirmed=confirmed), ExitStack() as scope:
+                case = set_up_fixture(scope.callback, StopResumeTests())
+                case.check_stopped_bound_replacement(composer, confirmed=confirmed)
+
+    def check_stopped_bound_replacement(self, composer: str, *, confirmed: bool) -> None:
+        row = self._code_mode_move_director()
+        home = self.root / ".claude3"
+        replacement = staff.native_id(fixture_runtime_id("stopped-bound-replacement"))
+        opening = stop_resume.code_mode_opening(row, staff.initial_snapshot(), self.root, home,
+                                                code_mode.CodeModeSwitch(home / "source.jsonl"))
+        _ = opening.before_prompt(herdr.SessionTranscript(home, replacement))
+        pending = stop_resume.pending_director_opening(row)
+        assert isinstance(pending, code_mode.PendingDirectorOpening)
+        source = home / "projects/fixture" / f"{replacement}.jsonl"
+        source.touch()
+        pane = "w1:p9"
+
+        def observe(identity: str, _kind: str = "") -> herdr.LiveConversation | herdr.StoppedConversation:
+            return (herdr.LiveConversation("claude", (456,)) if identity in self.launched
+                    else herdr.StoppedConversation())
+
+        def start(_session: str, _target: object, prepared: herdr.PreparedAgentEnvironment, kind: str,
+                  arguments: list[str], notice: herdr.OpeningPrompt | herdr.NoOpeningPrompt, _timeout: int,
+                  **_options: object) -> herdr.AgentLaunched:
+            self.assertEqual(kind, "claude")
+            self.assertEqual(arguments[arguments.index("--resume") + 1], replacement)
+            self.assertIsInstance(notice, herdr.NoOpeningPrompt)
+            self.assertEqual(prepared.env[code_mode.CODE_MODE_ENV], "1")
+            selected = Path(prepared.env["CLAUDE_CONFIG_DIR"])
+            self.assertEqual(selected, self.root / ".claude4")
+            destination = selected / "projects/fixture" / source.name
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            destination.touch()
+            self.launched.add(replacement)
+            return herdr.AgentLaunched(pane, herdr.PromptSubmissionNotRequired())
+
+        with (patch.dict(os.environ, {"HERDR_PANE_ID": ""}),
+              patch.object(herdr, "read_conversation", side_effect=observe),
+              patch.object(herdr, "herdr_place_of", return_value=herdr.HerdrPlace("agents", pane)),
+              patch.object(code_mode, "transcript_mode", side_effect=AssertionError("parsed during move")),
+              patch.object(herdr, "launch_prepared_agent", side_effect=start),
+              patch.object(self.client, "composer", return_value=herdr.ComposerInput(composer)),
+              patch.object(self.client, "remember_row_tab"),
+              patch.object(restart, "_restore_workers", return_value=()),
+              redirect_stderr(io.StringIO()) as errors):
+            result = stop_resume.move(row.id, "claude4", why="account move")
+
+        self.assertEqual(result, stop_resume.ClaudeUp(replacement, pane, "claude4"), repr(result))
+        self.assertEqual(pending.path.exists(), not confirmed)
+        if confirmed:
+            [(opened, submitted)] = self.client.prompts
+            self.assertEqual((opened, submitted.text), (pane, opening.text))
+            self.assertEqual(submitted.transcript, herdr.SessionTranscript(self.root / ".claude4", replacement))
+        else:
+            self.assertEqual(self.client.prompts, [])
+            self.assertIn("takeover opening remains pending", errors.getvalue())
+
     def test_move_keeps_the_id_and_mode_with_an_unreadable_transcript(self) -> None:
         cases = (("true", False, "false"), ("false", True, "false"), ("", True, "invalid"))
         for configured, saved_code_mode, unrelated in cases:

@@ -323,11 +323,18 @@ def confirm_director_opening(row: StaffRow, pending: code_mode.PendingDirectorOp
                              client: herdr.Herdr) -> str:
     """Prove takeover delivery in the new session's pane."""
     pane = bind_live_director_opening(row, pending, live, client)
+    confirm_bound_director_opening(row, pending, pane, client)
+    return pane
+
+
+def confirm_bound_director_opening(row: StaffRow, pending: code_mode.PendingDirectorOpening, pane: str,
+                                   client: herdr.Herdr) -> None:
+    """Prove delivery of the saved opening in the bound pane."""
     transcript = herdr.SessionTranscript(pending.home, pending.session)
     cursor = DirectorTakeoverCursor(transcript, pending.since)
     text = script_prompt(pending.text)
     if isinstance(cursor.submitted_prompt(text), herdr.PromptSubmitted):
-        return pane
+        return
     if isinstance(cursor.readability, herdr.TranscriptUnreadable):
         raise OSError(f"{pending.session}: the takeover transcript is unreadable")
     composer = client.composer(pane)
@@ -338,7 +345,6 @@ def confirm_director_opening(row: StaffRow, pending: code_mode.PendingDirectorOp
     proof = _submit_fresh_opening(client, pane, opening, pending.since, f"opening prompt of {row.name}: not confirmed")
     if isinstance(proof, herdr.PromptNotSubmitted):
         raise OSError(proof.reason)
-    return pane
 
 
 def _submit_fresh_opening(client: herdr.Herdr, pane: str, opening: herdr.OpeningPrompt,

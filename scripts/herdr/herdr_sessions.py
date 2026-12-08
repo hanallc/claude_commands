@@ -198,7 +198,7 @@ def _require_saved_takeover_options(name: str, pending: code_mode.PendingDirecto
         if options == expected:
             return
     raise OSError(f"{name}: launch options differ from the pending takeover. "
-                  "To use the saved options, retry without launch options.")
+                  + "To use the saved options, retry without launch options.")
 
 
 def director_command(row: staff.StaffRow, record: staff.StaffSnapshot, arguments: list[str],
@@ -478,13 +478,16 @@ def _launch(verb: str, arguments: list[str]) -> int:
         if isinstance(prepared, herdr.nix_env.Refused):
             raise herdr_types.HerdrFailure(prepared.reason)
         configuration = models_registry.optional_launch_snapshot(prepared.env)
-        mode = code_mode.member_mode(owner, record, configuration)
-        if isinstance(mode, staff.CodeMode):
-            environment = code_mode.launch_environment(mode, prepared.env)
+        start_mode = code_mode.member_mode_setting(owner, record, configuration)
+        if isinstance(start_mode, staff.CodeMode):
+            environment = code_mode.launch_environment(start_mode, prepared.env)
             code_mode.ensure_launch(environment)
             claude_arguments = code_mode.fresh_arguments(claude_arguments)
             prepared = replace(prepared, env=environment,
                                unset_environment=prepared.unset_environment - {code_mode.CODE_MODE_ENV})
+        elif isinstance(start_mode, staff.NoCodeMode):
+            prepared = replace(prepared, env=code_mode.launch_environment(start_mode, prepared.env),
+                               unset_environment=prepared.unset_environment | {code_mode.CODE_MODE_ENV})
         claude_arguments.extend(["-n", name])
         launched = herdr.launch_prepared_agent(shared, herdr.NewTab(name, name), prepared,
             kind="claude", agent=name, agent_arguments=claude_arguments, opening=opening, timeout_ms=90_000,

@@ -1183,6 +1183,8 @@ The record holds only rows that a restart starts:
   A saved launch with `CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=1` keeps Code Mode during restart, resume, and account move.
   An account move ignores registry Code Mode rows.
   If a replacement already runs, the move binds it and leaves any pending prompt for an explicit resume.
+  If the move restarts a stopped replacement, it checks delivery of the saved opening in the new pane.
+  If delivery fails, the move can complete and the opening stays pending.
   A Code Mode conversation keeps its session ID.
   When the setting is true, an ordinary conversation starts a new Code Mode session on the same staff row.
   The opening prompt names the old session, its transcript, and the run folder.

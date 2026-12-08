@@ -1218,6 +1218,8 @@ class MemberLifecycle(Protocol):
                                  live: herdr.LiveConversation, client: herdr.Herdr) -> str: ...
     def bind_live_director_opening(self, row: staff.StaffRow, pending: code_mode.PendingDirectorOpening,
                                    live: herdr.LiveConversation, client: herdr.Herdr) -> str: ...
+    def confirm_bound_director_opening(self, row: staff.StaffRow, pending: code_mode.PendingDirectorOpening,
+                                       pane: str, client: herdr.Herdr) -> None: ...
     def detach(self, arguments: list[str], task: str, *, program: Path, log: Path | None = None,
                log_fd: int | None = None) -> Path: ...
     def notify_ready(self, ready_fd: int | None, *, systemd: bool) -> None: ...
@@ -1612,7 +1614,7 @@ def finish_takeover_source(row: staff.StaffRow, record: staff.StaffSnapshot, cli
                 resume_checks.replaced_panes.append(cleanup)
             else:
                 DirectorResumeChecks(replaced_panes=[cleanup]).report()
-    except (OSError, ValueError, herdr_types.HerdrFailure) as error:
+    except (OSError, ValueError, herdr_types.HerdrFailure, subprocess.SubprocessError) as error:
         _anomaly(row, error)
 
 
@@ -1669,7 +1671,12 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
                         check: DirectorResumeCheck | NoDirectorResumeChecks = NoDirectorResumeChecks.CURRENT) -> str:
         finish_takeover_source(row, record, client, pending, pane, resume_checks)
         result = finish_start(pane, check, replacement_started=True)
-        pending.confirm()
+        try:
+            pending.confirm()
+        except OSError as error:
+            if not preserve_mode:
+                raise
+            _anomaly(row, f"could not clear the takeover receipt: {_error_reason(error)}")
         return result
 
     with operation_deadline.within(deadline):
@@ -2030,7 +2037,12 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
                 raise OSError(f"{row.name}: cannot prove the restarted takeover session {pending.session}")
             if preserve_mode:
                 pane = stop_resume.bind_live_director_opening(row, pending, current, client)
-                return finish_start(pane, replacement_started=True)
+                try:
+                    stop_resume.confirm_bound_director_opening(row, replace(pending, home=selected_home), pane, client)
+                except (OSError, ValueError, herdr_types.HerdrFailure, subprocess.SubprocessError) as error:
+                    _anomaly(row, f"takeover opening remains pending: {_error_reason(error)}")
+                    return finish_start(pane, replacement_started=True)
+                return finish_takeover(pane, pending)
             pane = stop_resume.confirm_director_opening(row, pending, current, client)
             return finish_takeover(pane, pending)
         if replacing:
