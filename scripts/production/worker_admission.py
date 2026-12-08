@@ -67,7 +67,15 @@ class TranscriptUnavailable:
     reason: str
 
 
-FamilyHandoff = NoFamilyHandoff | TranscriptHandoff | TranscriptUnavailable
+@dataclass(frozen=True)
+class CatchUpHandoff:
+    context: Path
+
+    def opening(self) -> str:
+        return f"Read the catch-up context in {json.dumps(str(self.context))}."
+
+
+FamilyHandoff = NoFamilyHandoff | TranscriptHandoff | TranscriptUnavailable | CatchUpHandoff
 
 
 @dataclass(frozen=True)
@@ -379,6 +387,58 @@ def handoff_path(run: Path, row: staff.StaffRow) -> Path:
     return run / f"{row.id}.handoff.md"
 
 
+class NoRestoredAssignment(Enum):
+    NONE = "no restored assignment"
+
+
+def _restored_handoff(run: Path, worker: staff.StaffId) -> CatchUpHandoff | NoFamilyHandoff | NoRestoredAssignment:
+    from scripts.direct import pass_record, recorder_state
+
+    try:
+        state = recorder_state.read_state(pass_record.state_path(run))
+    except FileNotFoundError:
+        return NoRestoredAssignment.NONE
+    handoff: CatchUpHandoff | NoFamilyHandoff | NoRestoredAssignment = NoRestoredAssignment.NONE
+    for passed in pass_record.open_passes(state).values():
+        recovery = pass_record.object_dict(passed.get("assignment_recovery")) or {}
+        if passed.get("worker_id") != worker or not recovery:
+            continue
+        handoff = NoFamilyHandoff()
+        completion = pass_record.string(recovery.get("completion_id"))
+        if (path := pass_record.string(recovery.get("catch_up_file"))) and completion and (
+                pass_record.assignment_delivery_state(passed, completion) is pass_record.AssignmentDeliveryState.ACCEPTED):
+            context = Path(path)
+            hashes = pass_record.object_dict(recovery.get("artifact_hashes")) or {}
+            try:
+                if (context.is_absolute() and not context.is_symlink() and context.resolve().is_relative_to(run.resolve())
+                        and hashlib.sha256(context.read_bytes()).hexdigest() == hashes.get(path)):
+                    return CatchUpHandoff(context)
+            except OSError:
+                pass
+    return handoff
+
+
+def catch_up_context(row: staff.StaffRow) -> bytes:
+    """Read the compacted context without adding earlier turns."""
+    from scripts.agents import catch_up
+    from scripts.lib import conf
+    from scripts.lib.user_zone import user_zone
+
+    if not is_test_role(row.name) or not isinstance(row.ownership, staff.RecordedOwnership):
+        return b""
+    prefix = "codex" if row.ownership.family == "codex" else "session"
+    try:
+        source = catch_up.find_transcript(f"{prefix}:{row.current_session}")
+    except catch_up.NoSavedTranscript:
+        return b""
+    settings = conf.read("catch_up")
+    # A zero minimum disables the reader's earlier-turn fill.
+    blocks = catch_up.blocks_since_compaction(source, 0, settings.whole("window_bytes"))
+    chars, tool_chars = settings.whole("message_chars"), settings.whole("tool_chars")
+    zone = user_zone()
+    return "\n".join(catch_up.render(block, chars, tool_chars, zone) for block in blocks).encode()
+
+
 def extract_transcript(row: staff.StaffRow, run: Path, backend: staff.ClaudeBackend | staff.CodexBackend | staff.BackendUnavailable) -> FamilyHandoff:
     """Extract assignments, final replies, and changed paths without tool bodies."""
     messages: list[str] = []
@@ -554,23 +614,29 @@ def switch_worker(allowed: WorkerStartAllowed, family: staff.NativeFamily, *,
         prior = dispatch_record(allowed.run, allowed.name)
         request = request or (hashlib.sha256(f"{allowed.slot.row.id}:{family}".encode()).hexdigest()
                               if isinstance(allowed.slot, ExistingWorkerSlot) else "")
+        restored = (_restored_handoff(allowed.run, row.id) if row is not None and is_test_role(row.name)
+                    else NoRestoredAssignment.NONE)
+        if isinstance(restored, CatchUpHandoff):
+            handoff = restored
         retry = bool(request and prior.assignment_id == request)
         if same and retry:
             assert row is not None
             if prior.state is SwitchState.ASSIGNMENT_ACCEPTED:
                 print("unchanged")
                 return PublishedWorker(row)
-            extract = handoff_path(allowed.run, row)
-            try:
-                with extract.open(encoding="utf-8") as saved:
-                    source = uncompressed_path(Path(saved.readline().removeprefix(HANDOFF_SOURCE_PREFIX).strip()))
-                handoff = TranscriptHandoff(extract, source)
-            except OSError as error:
-                print(f"anomaly: {row.name}: transcript extract: {error}".replace("\n", " "), file=sys.stderr)
-                handoff = TranscriptUnavailable(str(error))
+            if restored is NoRestoredAssignment.NONE:
+                extract = handoff_path(allowed.run, row)
+                try:
+                    with extract.open(encoding="utf-8") as saved:
+                        source = uncompressed_path(Path(saved.readline().removeprefix(HANDOFF_SOURCE_PREFIX).strip()))
+                    handoff = TranscriptHandoff(extract, source)
+                except OSError as error:
+                    print(f"anomaly: {row.name}: transcript extract: {error}".replace("\n", " "), file=sys.stderr)
+                    handoff = TranscriptUnavailable(str(error))
         else:
             if row is not None and not same:
-                handoff = extract_transcript(row, allowed.run, backend)
+                if restored is NoRestoredAssignment.NONE:
+                    handoff = extract_transcript(row, allowed.run, backend)
                 release_source = cast(ReleaseSource, import_module("scripts.agents.stop_resume").release_source)
                 released = release_source(row, backend)
                 if not isinstance(released, SourceReleased):
