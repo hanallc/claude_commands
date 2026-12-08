@@ -2259,14 +2259,29 @@ class AccountsTests(unittest.TestCase):
     def test_worker_model_uses_launch_settings_when_the_narrow_pane_shows_the_draft(self) -> None:
         self._check_worker_model(
             screen="› A long draft extends beyond the\n   visible part of the composer.\n  Keep the draft for the next turn",
-            reported=True, expected=accounts.ObservedSessionModel("gpt-6.2-astra", "xhigh", launch_only=True))
+            reported=True, expected=accounts.ObservedSessionModel("gpt-6.2-astra", "xhigh"))
 
     def test_worker_model_reads_equals_flags_when_the_narrow_pane_shows_the_draft(self) -> None:
         self._check_worker_model(
             screen="› A long draft extends beyond the\n   visible part of the composer.\n  Keep the draft for the next turn",
-            reported=True, expected=accounts.ObservedSessionModel("gpt-6.2-sol", "medium", launch_only=True),
+            reported=True, expected=accounts.ObservedSessionModel("gpt-6.2-sol", "medium"),
             flags=["--model=gpt-6.2-sol", "--config=model_reasoning_effort=medium"],
             changes=((-1, "gpt-6.2-astra", "xhigh"),))
+
+    def test_models_board_combines_the_same_pair_from_the_footer_and_launch_arguments(self) -> None:
+        home = self.home / ".codex1"
+        reader = accounts.SessionModelReader()
+        arguments = ["codex", "--model", "gpt-6.2-sol", "-c", 'model_reasoning_effort="high"']
+        with (patch.object(reader, "_footer", side_effect=[("  gpt-6.2-sol high · fixture",), ()]),
+              patch.object(reader, "_worker_launch", return_value=(arguments, accounts.NoRunningSessionStart()))):
+            readings = (reader.worker(home, "footer-worker", "codex"), reader.worker(home, "launch-worker", "codex"))
+        row = replace(SharedStatusDocumentTests().row(), label="codex1", tool="codex", folder=str(home),
+                      roles=("workers",), role_counts=(accounts.RoleSessionCounts(0, 2, 0, 0),),
+                      models_by_role={"workers": Counter(model for model in readings
+                                                         if isinstance(model, accounts.ObservedSessionModel))})
+        board = accounts.models_board(accounts.StatusReading((row,), (), (), timezone.utc, datetime.now(timezone.utc)), {})
+        self.assertEqual([(row["model_name"], row["effort"], row["cells"]["workers"][0]["text"])
+                          for row in board.rows[:-1]], [("gpt-6.2-sol", "high", "2")])
 
     def test_worker_model_reads_the_change_after_launch_when_the_footer_is_hidden(self) -> None:
         self._check_worker_model(
@@ -2284,7 +2299,7 @@ class AccountsTests(unittest.TestCase):
     def test_worker_model_rejects_an_older_pair_after_a_conflicting_turn(self) -> None:
         self._check_worker_model(
             screen="› A draft covers the footer",
-            reported=True, expected=accounts.ObservedSessionModel("gpt-6.2-astra", "xhigh", launch_only=True),
+            reported=True, expected=accounts.ObservedSessionModel("gpt-6.2-astra", "xhigh"),
             changes=((1, "gpt-6.2-sol", "medium"), (2, "gpt-6.1-sol", None)))
 
     def test_worker_model_reads_claude_turn_settings_from_the_current_launch(self) -> None:
@@ -2309,7 +2324,7 @@ class AccountsTests(unittest.TestCase):
               patch.object(reader, "_worker_launch", return_value=(arguments, started))):
             with patch.object(json, "loads", wraps=json.loads) as decode:
                 self.assertEqual(reader.worker(home, identity, "claude"),
-                                 accounts.ObservedSessionModel("claude-opus-5-5", "medium", launch_only=True))
+                                 accounts.ObservedSessionModel("claude-opus-5-5", "medium"))
             self.assertLess(decode.call_count, 10)
             with path.open("a", encoding="utf-8") as stream:
                 _ = stream.write(turn(1, "high"))
@@ -2377,8 +2392,7 @@ class AccountsTests(unittest.TestCase):
         rows, _ = count((account_row,), observed)
         board = accounts.models_board(accounts.StatusReading(rows, (), (), timezone.utc, started), {})
         model_row, _ = board.rows
-        label = f"{expected.effort} (launch settings)" if expected.launch_only else expected.effort
-        self.assertEqual(model_row["cells"]["effort"][0]["text"], label)
+        self.assertEqual(model_row["cells"]["effort"][0]["text"], expected.effort)
 
     def test_peer_counts_age_failure_and_recovery_use_only_the_local_counts(self) -> None:
         row = replace(SharedStatusDocumentTests().row(), label="claude1", roles=("units",),

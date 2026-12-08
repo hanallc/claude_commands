@@ -821,7 +821,7 @@ A Codex footer shows the model ID or its display name. The Codex models cache of
 If the footer is unavailable, the reader checks complete transcript records from the end of the file.
 For Claude, the reader uses the model and effort from the latest complete assistant turn from the current launch.
 For Codex, a later record with a missing value keeps the last confirmed pair if its other values agree.
-If launch arguments supply the only model and effort, the table shows the pair with the label `launch settings`.
+The table counts a pair from launch arguments in the same row as an identical pair from the footer.
 The reader verifies the conversation before it uses either source.
 Each status read that includes models reads each footer again.
 A `/model` or `/effort` change shows at the next read with a readable footer.
