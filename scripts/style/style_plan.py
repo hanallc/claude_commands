@@ -4296,7 +4296,7 @@ def _rust_next_phase(refill: RustRefill, record: staff.StaffSnapshot, *, at_capa
         if at_capacity:
             unread = style_next_adapter.BoardNotRead()
             state = _selection_state(ledger, row, refill.config, refill.doc, refill.repo, refill.first_files,
-                                     refill.limit, lambda: unread, record)
+                                     refill.limit, unread, record)
             reply = style_next_adapter.run_cargo_style("next", refill.repo, ledger.database, unit, state)
             # A ticket can leave assignment before Rust reads it. Read the board if selection needs it.
             if unread.required_by(reply):
@@ -4316,6 +4316,8 @@ def _publish_rust_reply(refill: RustRefill, reply: dict[str, object], observed: 
     context = style_next_adapter.EffectContext(ledger, row.worktree)
     branch_point = refill.config.route.branch_point
     phase_files: dict[Path, bytes] = {}
+    digests = (style_next_adapter.DecisionDigests(ledger.database)
+               if isinstance(observed.ledger_revision, style_next_adapter.PresentLedgerRevision) else None)
     with ledger.selection_write():
         live = style_next_adapter.live_observation(refill.repo, ledger, branch_point, row.branch)
         reported = reply.get("decisions_read")
@@ -4331,7 +4333,7 @@ def _publish_rust_reply(refill: RustRefill, reply: dict[str, object], observed: 
             _ = _refill_decisions(style_config.proposals_folder(refill.doc), ledger.unit_name(unit), reads=reads, direct=direct)
         except (OSError, Refusal, UnicodeError) as error:
             raise _DecisionReadsDiffer from error
-        if not style_next_adapter.decisions_match(reported, reads):
+        if not style_next_adapter.decisions_match(reported, reads, digests=digests):
             raise _DecisionReadsDiffer
         style_next_adapter.check_current(observed, live)
         style_next_adapter.apply_effects(context, style_next_adapter.reply_list(reply, "effects"))
@@ -4340,12 +4342,14 @@ def _publish_rust_reply(refill: RustRefill, reply: dict[str, object], observed: 
         outcome = _rust_outcome(reply, refill, write=phase_files.__setitem__)
     for path, content in phase_files.items():
         atomic_write(path, content)
+    if digests is not None:
+        digests.save()
     return outcome
 
 
 def _selection_state(ledger: style_ledger.Ledger, row: UnitWorktree, config: style_config.StyleRepositoryConfig,
                      doc: Path, repo: Path, first_files: frozenset[str], limit: int,
-                     read_board: Callable[[], style_next_adapter.SelectionBoard],
+                     read_board: Callable[[], style_next_adapter.SelectionBoard] | style_next_adapter.BoardNotRead,
                      record: staff.StaffSnapshot) -> style_next_adapter.SelectionState:
     """The production inputs of one unit that `cargo style next` and `cargo style queue` read."""
     unit = str(row.staff_id)
@@ -4355,9 +4359,14 @@ def _selection_state(ledger: style_ledger.Ledger, row: UnitWorktree, config: sty
     families = config.assignment(row.unit).families
     scopes = family_pilot_scopes(doc, repo)
     times = style_next_adapter.next_stage_times.get()
-    holders = (unit_file_holders(repo, doc, ledger, unit) if times is None
-               else times.call("dirty_paths", unit_file_holders, repo, doc, ledger, unit))
-    board = read_board() if times is None else times.call("board", read_board)
+    if isinstance(read_board, style_next_adapter.BoardNotRead):
+        # A boardless reply ends before selection reads the files that other units hold.
+        holders: dict[str, frozenset[str]] = {}
+        board = read_board
+    else:
+        holders = (unit_file_holders(repo, doc, ledger, unit) if times is None
+                   else times.call("dirty_paths", unit_file_holders, repo, doc, ledger, unit))
+        board = read_board() if times is None else times.call("board", read_board)
     return style_next_adapter.SelectionState(
         unit=style_next_adapter.UnitIdentity(unit, row.unit, row.branch),
         branch_point=config.route.branch_point,

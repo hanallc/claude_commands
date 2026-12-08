@@ -95,6 +95,13 @@ class ObservationTests(unittest.TestCase):
 
 
 class StateTests(unittest.TestCase):
+    def test_board_projection_has_stable_order(self) -> None:
+        one = berth_board.Reservation("1", "main", Path("/one"), "one", ("z.rs", "a.rs"), "active", "blocking")
+        two = replace(one, reservation_id="2", scopes=("b.rs",), edit_blocking_status="clear")
+        board = berth_board.Board((one, two))
+        reordered = berth_board.Board((two, replace(one, scopes=tuple(reversed(one.scopes)))))
+        self.assertEqual(state(board).value(), state(reordered).value())
+
     def test_the_state_file_sorts_sets_and_names_each_scope(self) -> None:
         value = state(berth_board.BoardUnavailable("berth down")).value()
         self.assertEqual(value["first_files"], ["a.rs", "b.rs"])
@@ -507,6 +514,34 @@ def decision_reads(store: Path | None, production: Path | None, *paths: Path,
 
 
 class DecisionReadTests(unittest.TestCase):
+    def test_only_changed_decision_bytes_are_read_again(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            first, second = root / "first.md", root / "second.md"
+            _ = first.write_bytes(b"first")
+            _ = second.write_bytes(b"second")
+            inputs = [style_next_adapter.DecisionInput(path, root, None, "scan") for path in (first, second)]
+            reported = decision_reads(root, None, first, second)
+            database = root / "ledger.sqlite"
+            digests = style_next_adapter.DecisionDigests(database)
+            with mock.patch.object(hashlib, "file_digest", wraps=hashlib.file_digest) as digest:
+                self.assertTrue(style_next_adapter.decisions_match(reported, inputs, digests=digests))
+                self.assertEqual(digest.call_count, 2)
+                digests.save()
+                digest.reset_mock()
+                warm = style_next_adapter.DecisionDigests(database)
+                self.assertTrue(style_next_adapter.decisions_match(reported, inputs, digests=warm))
+                digest.assert_not_called()
+
+                replacement = root / "replacement.md"
+                _ = replacement.write_bytes(b"closed")
+                before = second.stat()
+                os.utime(replacement, ns=(before.st_atime_ns, before.st_mtime_ns))
+                _ = replacement.replace(second)
+                changed = style_next_adapter.DecisionDigests(database)
+                self.assertFalse(style_next_adapter.decisions_match(reported, inputs, digests=changed))
+                digest.assert_called_once()
+
     def test_paths_normalize_without_resolving_symlinks(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
@@ -1001,6 +1036,7 @@ class InstalledBinaryTests(StylePlanFixture):
         refill = style_plan.RustRefill(ledger, row, config, self.doc, self.plan, self.repo,
                                      self.plan.read_text(), frozenset(), 1)
         reads: list[style_next_adapter.SelectionBoard] = []
+        holders = {"peer": frozenset({"held.rs"})}
         result: dict[str, object] = {"status": "no_work", "observed": {
             "main_tip": None, "synced_tip": None, "unit_tip": None, "rule_pins": {}, "ledger_revision": "absent",
         }}
@@ -1010,8 +1046,10 @@ class InstalledBinaryTests(StylePlanFixture):
                    state: style_next_adapter.SelectionState) -> dict[str, object]:
             reads.append(state.board)
             if isinstance(state.board, style_next_adapter.BoardNotRead):
+                self.assertEqual(state.unit_file_holders, {})
                 wire = style_reader.json_object(state.value()["board"])
                 return {"status": "unavailable", "prerequisite": {"kind": "board", "reason": wire["reason"]}}
+            self.assertEqual(state.unit_file_holders, holders)
             return result
 
         next_phase = style_plan._rust_next_phase  # pyright: ignore[reportPrivateUsage]
@@ -1019,10 +1057,12 @@ class InstalledBinaryTests(StylePlanFixture):
         outcome = style_plan.WaitingForSync(0)
         with (mock.patch.object(style_next_adapter, "run_cargo_style", side_effect=select),
               mock.patch.object(berth_board, "read_board", return_value=board) as read,
+              mock.patch.object(style_plan, "unit_file_holders", return_value=holders) as read_holders,
               mock.patch.object(style_plan, publish.__name__, return_value=outcome) as written):
             self.assertEqual(next_phase(refill, record, at_capacity=True), outcome)
         self.assertEqual(reads, [style_next_adapter.BoardNotRead(), board])
         read.assert_called_once_with(self.repo)
+        read_holders.assert_called_once_with(self.repo, self.doc, ledger, str(row.staff_id))
         written.assert_called_once_with(refill, result, Observation(None, None, None, {}, NoLedgerRevision()))
 
     def test_a_renumber_failure_keeps_the_proposal_and_ledger_in_agreement(self) -> None:
