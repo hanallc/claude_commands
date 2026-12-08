@@ -1180,6 +1180,35 @@ class LeaseMaker:
 
 
 class RemoteMirrorLeaseTests(unittest.TestCase):
+    def test_mirror_removal_check_reads_claims_and_processes_without_writes(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        config = private_copy_config(root)
+        tree = root / "mirrors" / "repo"
+        tree.mkdir(parents=True)
+        copies.mark_mirror(tree, "alpha", "repo", "mirror-session")
+        _ = write_config_fixture(Path(config.environment["CONF_DIR"]) / "mac_test.conf", "mirror_root=~/mirrors")
+        record = tree / floor_claims.MIRROR_RECORD
+        before = record.read_bytes(), sorted(root.rglob("*"))
+        args = copies.CopyArguments(owner="alpha", repository="repo", check=True)
+        idle = tmp_sweep.ProcessUsesKnown([])
+        busy = tmp_sweep.ProcessUsesKnown([(str(tree), 4321, tmp_sweep.WORKS_IN)])
+        for claims, processes, refusal in (
+            (floor_claims.ClaimSnapshot(frozenset()), idle, ""),
+            (floor_claims.ClaimSnapshot(frozenset({"repo"})), idle, "busy"),
+            (floor_claims.ClaimSnapshot(frozenset()), busy, "mirror process check"),
+        ):
+            with (self.subTest(refusal=refusal),
+                  mock.patch.dict(os.environ, {**config.environment, "HOME": str(root), "TMPDIR": str(root)}),
+                  mock.patch.object(floor_claims, "read_claims", return_value=claims),
+                  mock.patch.object(copies, "scan_mirror_processes",
+                                    return_value=copies.MirrorProcessScan(processes, frozenset()))):
+                if refusal:
+                    with self.assertRaisesRegex(copies.MirrorClaimRefused, refusal):
+                        _ = copies.remove_leased_mirror(tree, args)
+                else:
+                    self.assertEqual(copies.remove_leased_mirror(tree, args), 0)
+                self.assertEqual((record.read_bytes(), sorted(root.rglob("*"))), before)
+
     def test_fixed_receiver_passes_a_hold_that_survives_its_parent(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         scratch_root = root / "scratch"
