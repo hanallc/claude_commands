@@ -142,9 +142,9 @@ On December 4, 33 account moves succeeded, with a 31.9-second median and a 116.1
 
 nate's order (List 2399, brain's tab 07:31 PST Dec 8): a visible switch on the Accounts page for whether Codex workers move to Claude automatically, off to start. This phase adds the key and the off path. The on path is its own later phase; the page waits for nate's mockup answer.
 
-1. Add `codex_workers.move_to_claude` to `config/accounts.conf` (`# one of: on, off`), value `off`.
+1. Read `codex_workers.move_to_claude` (`on` or `off`) from `config/accounts.conf`. The merge adds no key to the file, so live behavior does not change (familyplan 07:33 PST). A separate publication, after nate's go through brain, writes `off`.
 2. Off: an empty Codex pool switches no family. The units enter no-worker mode, and nate gets the push. This is the Phase 6b manual policy, opened for live roles by the key.
-3. On: main's current path, unchanged in this phase.
+3. Absent or on: main's current path, unchanged in this phase.
 4. One reader of the key in `scripts/whoami/quota_alert.py` gives the policy. `quota_test_role()` keeps only test isolation (private `HOME` and state, unit names, child environment, test recipients). No second gate.
 5. No Accounts page code.
 
