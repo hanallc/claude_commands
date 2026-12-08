@@ -43,7 +43,7 @@ from scripts.buildlog import treekey
 from scripts.buildlog.store import host_name
 from scripts.direct.wait_for_test_state import wait_until
 from scripts.copies import copies
-from scripts.lib import (build_folders, conf, conf_fixture, finished_output, process_group, removal_guard, scratch,
+from scripts.lib import (build_folders, conf, conf_fixture, output_sweep_request, process_group, removal_guard, scratch,
                          session_folder, testing_folders, waiting_rows)
 from scripts.lib.build_copies import CopyQueuePosition
 from scripts.lib.build_copies_test_support import write_private_build_roots
@@ -1377,7 +1377,7 @@ Path({str(marker)!r}).write_text(merge)
             with (self.subTest(branch=branch),
                   mock.patch.object(gate, "gate_production", side_effect=publish_legacy),
                   mock.patch.object(gate, "run_gate_suites", return_value=gate.GateRun((), 0, 0, tests_reused=True)),
-                  mock.patch.object(finished_output, "submit_unused_folder_sweep") as submit):
+                  mock.patch.object(output_sweep_request, "submit_unused_folder_sweep") as submit):
                 result = self.run_gate("--repo", str(checkout), "--merge-branch", branch)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertEqual(self.git(self.origin, "rev-parse", branch), self.git(checkout, "rev-parse", "HEAD"))
