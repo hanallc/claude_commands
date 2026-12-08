@@ -1471,6 +1471,7 @@ Investigations offer Mark read and Send feedback in that group.
 Proposals and efficiencies offer Approve, Decline and Send feedback in that group.
 A plan backlog proposal has no issue to hold an answer, so it offers only Later; the user answers it in chat.
 Cards with actions offer Ask question in the return group and **Later** in its own group.
+A question card has no Later; the user answers it at once (List 2412).
 The menu has three presets.
 
 1. **1 hour** adds `later_soon_minutes` to the current time. The label follows the setting.
