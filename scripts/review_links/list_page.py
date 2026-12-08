@@ -5733,6 +5733,7 @@ border:1px solid var(--line);border-radius:6px;overflow-wrap:anywhere}
 .list-composer{border:1px solid #4a4944;border-radius:10px;background:var(--card);overflow:visible}
 [data-feedback-form] .list-composer textarea{display:block;width:100%;min-height:92px;margin:0;padding:12px 14px;border:0;
  border-radius:10px 10px 0 0;background:transparent;font-size:15px;line-height:23px;outline:0}
+.list-composer .paste-image-previews{margin:0 14px 8px}
 .list-composer-bar{display:flex;align-items:center;flex-wrap:wrap;gap:8px;padding:8px;border-top:1px solid var(--line);
  border-radius:0 0 10px 10px;background:light-dark(#f4f3f0,#1f1f1d)}
 .list-composer-bar .list-actions{margin:0;gap:8px}
