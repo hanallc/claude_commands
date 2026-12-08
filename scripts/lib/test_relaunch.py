@@ -24,7 +24,7 @@ from scripts.lib.process_group import send_process_group
 from scripts.lib.sigint_test_support import with_default_sigint
 from scripts.accounts import accounts
 from scripts.agents.test_support import ShutdownTestCase
-from scripts.lib import relaunch
+from scripts.lib import relaunch, session_folder
 from scripts.lib.state_home_test_support import isolate_state_home
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.production import staff, worker
@@ -104,10 +104,29 @@ class UnitResumeCommandTests(StaffTestCase):
         self.assertIn(notice, arguments[-1])
         self.assertNotIn("Resume your workers", arguments[-1])
 
+    def test_relaunch_of_a_paused_unit_adds_the_notice_without_reading_workers(self) -> None:
+        from scripts.agents import pane_record
+        from scripts.production.staff_test_support import fixture_session
+
+        runner = fixture_member("showrunner", name="demo")
+        unit = fixture_member("unit", name="paused-unit", parent=runner.id)
+        fixture_session(unit.current_session, staff.ClaudeBackend())
+        _ = staff.pause(unit.id, "wait for review")
+        entry = pane_record.launch("w1:p2", unit.current_session, str(self.root), {}, ["claude"])
+        with (patch.object(pane_record, "matching_launch", return_value=entry),
+              patch.object(worker, "resume_workers") as workers):
+            arguments, _ = relaunch.restored_launch(["claude", "--resume", unit.current_session],
+                {"HERDR_ENV": "1", "HERDR_SESSION": "agents", "HERDR_PANE_ID": "w1:p2"})
+        workers.assert_not_called()
+        self.assertIn("You are paused: wait for review.", arguments[-1])
+        self.assertIn("send.py pending", arguments[-1])
+        self.assertNotIn("Continue where you stopped", arguments[-1])
+
 
 class RelaunchTests(ShutdownTestCase):
     root: Path = Path()
     state: Path = Path()
+    environment: dict[str, str] = {}
 
     @override
     def setUp(self) -> None:
@@ -115,12 +134,13 @@ class RelaunchTests(ShutdownTestCase):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.state = self.root / "state"
         (self.state / "relaunch").mkdir(parents=True)
+        self.environment = {"HOME": str(self.root), "PATH": os.defpath, "SHUTDOWN_STATE_DIR": str(self.state),
+                            session_folder.ROOT_ENV: str(self.root / "session")}
 
     def start(self, child: str) -> ManagedProcess[str]:
         process = self.enterContext(launch_process(
             with_default_sigint([sys.executable, str(SUPERVISOR), "run", "--", sys.executable, "-c", child]),
-            cwd=self.root, env={"PATH": os.defpath, "HOME": str(self.root),
-                "SHUTDOWN_STATE_DIR": str(self.state), "REMOVE_ON_RELAUNCH": "old"},
+            cwd=self.root, env={**self.environment, "REMOVE_ON_RELAUNCH": "old"},
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             text=True,
         ))
@@ -369,9 +389,9 @@ class RelaunchTests(ShutdownTestCase):
             + f"open({str(output)!r},'w').write(json.dumps({{'argv':sys.argv[1:],'marks':"
             + "{k:v for k,v in os.environ.items() if k.startswith('SHOWRUNNER_') or k in ('STAFF_ID','CLAUDE_CODE_SESSION_ID')}}))\n")
         program.chmod(0o700)
-        environment = {"HOME": str(self.root), "PATH": os.defpath, "HERDR_ENV": "1",
+        environment = {**self.environment, "HERDR_ENV": "1",
             "HERDR_SESSION": "agents", "HERDR_PANE_ID": "w1:p2", "HERDR_BIN": MISSING_HERDR_BIN,
-            "HERDR_PANE_RECORD_DIR": str(self.root / "panes"), "SHUTDOWN_STATE_DIR": str(self.state)}
+            "HERDR_PANE_RECORD_DIR": str(self.root / "panes")}
         native = {"CLAUDE_CODE_SESSION_ID": "2d058b83-b9da-46fd-9e87-877cd3f50a52"}
         marks = {"SHOWRUNNER_UNIT": "demo", "SHOWRUNNER_UNIT_ID": "alpha", **native}
         retained = pane_record.launch("w1:p2", "2d058b83-b9da-46fd-9e87-877cd3f50a52", str(self.root), {}, ["claude"])

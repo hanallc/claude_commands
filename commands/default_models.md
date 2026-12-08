@@ -26,7 +26,12 @@ Family resolution and catalog sync read the cache through `scripts/lib/codex_mod
 
 ## Pinned functions
 
-A function with only one family set is pinned to it. Every-function family and agent switches keep its assignment and rows and print `# kept <function> on <family>: its only set` after the switch line. Switching that function alone or editing its row with an agent from the other family is refused. `production` has only `[production.claude]`; `/default_models production.director sonnet:xhigh` changes unit director launches.
+A function with one legacy family set is pinned to that family.
+Sweeps keep its legacy assignments and report them as kept.
+A pinned legacy task refuses a pair from another family.
+When a `[roles]` row decides the task, a pair from another family switches the task to that family.
+In the installed format, `production` is pinned to Claude.
+Use `/default_models production.director sonnet:xhigh` to change unit director launches to that pair.
 
 Style units use `production.director` for their directors.
 Each assigned ticket gets its own Codex worker through `assign.sh`, using the `direct.impl` row.
@@ -75,9 +80,13 @@ Render this line before the status table and usage.
 /default_models <function>.<subtask> <agent>[:<effort>]
 ```
 
-The agent names its own family through `[<family>.families]` or `[<family>.agents]` — the Codex and Claude catalogs share no names — so this edits whichever family's row the agent belongs to, active or not. Naming a dormant family's agent is not an error: the row is written and reported dormant. Editing a row never changes which family is live; only `/default_models <function> <family>` or `/default_models <family>` does that. The effort must exist in that agent's catalog entry.
+The agent's catalog determines its family and valid efforts.
+In the installed format, a pair edit updates that family's row and keeps the active family.
+The receipt shows `# updated [<function>.<family>] <task>` and marks the row live or dormant.
+When a `[roles]` row decides the task, a pair edit sets its active family, agent and effort.
+The receipt shows `# updated roles.<key>`.
 
-On success the edit prints a `# updated [<function>.<family>] <task> — live|dormant` line, then the affected function's rows and usage (same output as `/default_models <function>`). Render the `# updated …` line as plain text first, then the rows per the Status rules above.
+Render the receipt as plain text, then render the function's rows and usage as described under Status.
 
 ## Set the codex speed tier
 
@@ -109,3 +118,12 @@ It prints a `# set …` or `# cleared …` line, then `/default_models <function
 ```
 
 `/default_models cli.merge_branch sonnet` sets `merge_branch.claude.model` in `config/cli.conf` and uses Claude's default effort. To use that row, run `/default_models cli claude`.
+
+## Role rows
+
+A family switch within the active family keeps the role's agent and effort.
+A change to another family uses its configured pair or names the role row to edit.
+An agent change within the active family keeps the role's effort.
+An agent change across families uses the target pair's effort when available and the role's effort otherwise.
+Tier edits for tasks with role profiles write `[role_service_tiers]`.
+Use `/set_model` to preview a group or change a named profile.

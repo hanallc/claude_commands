@@ -1,17 +1,17 @@
 """Exercise guarded deployment with a private AWS executable and no network."""
 from __future__ import annotations
-from scripts.lint.memory_test_support import write_config_fixture
 
 from collections.abc import Callable, Generator, Mapping, Sequence
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
+from dataclasses import replace
 from datetime import UTC, datetime
 from decimal import Decimal
 import fcntl
+from fnmatch import fnmatchcase
 from functools import lru_cache
-from hashlib import sha256
 from io import StringIO
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -23,20 +23,22 @@ import sys
 import threading
 import time
 from types import CodeType, SimpleNamespace
-from typing import ClassVar, Literal, cast, override
+from typing import ClassVar, cast, override
 from unittest import mock
 
 
-from scripts.aws_target import admin_secrets, aws_cli, aws_target, aws_trial, box, config as aws_config, deploy, gate_box, gate_probe, gate_source, gpu_size_trial, hana_box, hana_image, hana_render, hana_spend, ledger, plan_identity, plan_run, quota_requests, remote
-from scripts.aws_target.control_test_support import TestClock
-from scripts.aws_target.controller_lock import HanaCommandAccess, account_stack_lock, hana_command_lock
-from scripts.aws_target.ledger_test_support import CostFixture, account_reply, numeric_settings, text_setting, write_hana_config
-from scripts.aws_target.hana_provider import AwsHanaProvider
+from scripts.aws_target import admin_secrets, aws_cli, aws_target, aws_trial, box, config as aws_config, deploy, gate_box, gate_probe, gpu_size_trial, hana_image, ledger, plan_identity, plan_run, quota_requests, remote
+from scripts.aws_target import aws_page, cloud_gate, gate_retirement, teardown
+from scripts.aws_target.controller_lock import account_stack_lock
+from scripts.aws_target import machines
+from scripts.aws_target.test_machines import machine_entries
+from scripts.aws_target import hana_removal, test_hana_removal
+from scripts.aws_target.ledger_test_support import CostFixture, account_reply, text_setting
 from scripts.aws_target.measurement_test_support import DAY, narrow
 from scripts.aws_target.test_box import SYSTEM, FakeTailnet, write_aws_claim
-from scripts.aws_target.test_spot_end import Disk, FakeEc2, TAG as HANA_TAG
+from scripts.lint.memory_test_support import write_config_fixture
 from scripts.lib.atomic_file import write_text_atomic
-from scripts.lib import conf, file_lock
+from scripts.lib import atomic_file, conf, file_lock
 from scripts.mac_test import mac_test
 from scripts.build_targets import target_config
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -71,6 +73,10 @@ with (root / 'commands.jsonl').open('a') as output:
 def reply(value):
     print(json.dumps(value))
 override = root / (operation + '.json')
+if '--bucket' in args:
+    bucket_override = root / (operation + '-' + args[args.index('--bucket') + 1] + '.json')
+    if bucket_override.exists():
+        override = bucket_override
 if override.exists():
     reply(json.loads(override.read_text()))
     sys.exit(0)
@@ -267,6 +273,18 @@ elif operation == 'describe-spot-price-history':
                                  'SpotPrice': '0.1'}]})
 elif operation == 'get-service-quota':
     reply({'Quota': {'Value': 128}})
+elif operation == 'list-buckets':
+    reply({'Buckets': []})
+elif operation == 'delete-objects':
+    (root / 'list-objects-v2.json').write_text('{}')
+    reply({})
+elif operation == 'delete-bucket':
+    name = args[args.index('--bucket') + 1]
+    buckets = root / 'list-buckets.json'
+    current = json.loads(buckets.read_text())
+    current['Buckets'] = [row for row in current['Buckets'] if row['Name'] != name]
+    buckets.write_text(json.dumps(current))
+    reply({})
 elif operation == 'get-cost-and-usage':
     period = args[args.index('--time-period') + 1]
     assert all(len(part.split('=')[1]) == 10 for part in period.split(','))
@@ -355,6 +373,83 @@ class FixtureExecutor:
         return result
 
 
+class RegionalRetirementAws:
+    """Keep CloudFormation status and storage counts for the retirement tests."""
+
+    def __init__(self, regions: Sequence[str], fault: str) -> None:
+        self.fault: str = fault
+        self.calls: list[tuple[str, str]] = []
+        self.deletes: list[str] = []
+        self.waits: list[str] = []
+        self.status: dict[str, str] = dict.fromkeys(regions, 'UPDATE_COMPLETE')
+
+    @staticmethod
+    def stack_id(region: str) -> str:
+        return f'arn:aws:cloudformation:{region}:123456789012:stack/fixture-build-gates-{region}/fixture'
+
+    def run(self, arguments: Sequence[str], **options: object) -> subprocess.CompletedProcess[str]:
+        region_index = arguments.index('--region') + 1
+        region, operation = arguments[region_index], arguments[region_index + 2]
+        self.calls.append((region, operation))
+        assert '--profile' not in arguments
+        assert ledger.mapping(options['env'])['AWS_ACCESS_KEY_ID'] == 'fixture-admin-id'
+        reply: dict[str, object]
+        if operation == 'get-caller-identity':
+            reply = {'Account': '999999999999' if self.fault == 'account' else '123456789012'}
+        else:
+            reply = self.regional_reply(region, operation, arguments)
+        error = reply.get('failure', '')
+        return subprocess.CompletedProcess(arguments, 254 if error else 0, json.dumps(reply), str(error))
+
+    def regional_reply(self, region: str, operation: str, arguments: Sequence[str]) -> dict[str, object]:
+        status = self.status[region]
+        stack_id = self.stack_id(region)
+        second = region == next(reversed(self.status))
+        if operation == 'list-stacks':
+            return {'StackSummaries': [{'StackName': f'fixture-build-gates-{region}', 'StackStatus': status,
+                    'StackId': stack_id + '-new' if second and self.fault == 'replaced' else stack_id}]}
+        if operation == 'get-template':
+            resources = {'GateSecurityGroup': {'Type': 'AWS::EC2::SecurityGroup'}}
+            if second and self.fault == 'template':
+                resources['OtherBucket'] = {'Type': 'AWS::S3::Bucket'}
+            if second and self.fault == 'template-text':
+                return {'TemplateBody': 'Resources:\n  GateSecurityGroup:\n    Type: AWS::EC2::SecurityGroup\n'}
+            return {'TemplateBody': {'Resources': resources}}
+        if operation == 'list-stack-resources':
+            summaries = [{'LogicalResourceId': 'GateSecurityGroup', 'ResourceType': 'AWS::EC2::SecurityGroup',
+                          'PhysicalResourceId': 'sg-fixture-retired'}]
+            if second and self.fault == 'resource':
+                summaries.append({'LogicalResourceId': 'OtherBucket', 'ResourceType': 'AWS::S3::Bucket'})
+            return {'StackResourceSummaries': summaries}
+        if operation == 'describe-instances':
+            return {'Reservations': [{'Instances': [{}]}] if second and self.fault == 'instance' else []}
+        if operation == 'describe-spot-instance-requests':
+            return {'SpotInstanceRequests': [{'State': 'open'}] if second and self.fault == 'spot' else []}
+        if operation == 'describe-snapshots':
+            if second and (self.fault == 'storage' or self.fault == 'after-storage' and status == 'DELETE_COMPLETE'):
+                return {'failure': 'An error occurred (AccessDenied) when calling the DescribeSnapshots operation'}
+            return {'Snapshots': [{'StorageTier': 'archive'}, {'StorageTier': 'standard'}]}
+        if operation == 'describe-volumes':
+            volumes = [{'VolumeType': 'gp3', 'Size': 24}]
+            if second:
+                volumes.extend([{'VolumeType': 'gp3', 'Size': 40}, {'VolumeType': 'io2', 'Size': 128}])
+            return {'Volumes': volumes}
+        if operation == 'describe-log-groups':
+            return {'logGroups': [] if status == 'DELETE_COMPLETE' else [{'storedBytes': 123}]}
+        if operation == 'list-buckets':
+            return {'Buckets': [{'Name': 'private-fixture-bucket'}]}
+        if operation == 'delete-stack':
+            self.deletes.append(arguments[arguments.index('--stack-name') + 1])
+            self.status[region] = 'DELETE_IN_PROGRESS'
+            return {}
+        if operation == 'wait':
+            self.waits.append(arguments[arguments.index('--stack-name') + 1])
+            if not (second and self.fault == 'unconfirmed'):
+                self.status[region] = 'DELETE_COMPLETE'
+            return {}
+        raise AssertionError(f'Unexpected regional AWS operation: {operation}')
+
+
 class GateImageAws:
     """Keep the gate stack, the saved gate image and its snapshot in local test state."""
     def __init__(self, failure: str = '') -> None:
@@ -363,6 +458,7 @@ class GateImageAws:
         self.version: int = 1
         self.gate_changes: list[dict[str, object]] = []
         self.image_parameter: str = 'ami-old'
+        self.region_images: str = ''
         self.manifest: Path = Path()
         self.live_template: dict[str, object] = {'Resources': {
             'GateExpiryFunction': {'live': 'keep'}, 'GateScalerPolicy': {'Properties': {
@@ -389,9 +485,12 @@ class GateImageAws:
         if operation == 'get-cost-and-usage':
             reply = account_reply(arguments)
         elif operation == 'describe-stacks':
+            parameters = [{'ParameterKey': 'GateImage', 'ParameterValue': self.image_parameter},
+                          {'ParameterKey': 'VpcId', 'ParameterValue': 'vpc-fixture'}]
+            if self.region_images:
+                parameters.append({'ParameterKey': 'GateRegionImages', 'ParameterValue': self.region_images})
             reply = {'Stacks': [{'StackStatus': 'UPDATE_COMPLETE', 'StackId': 'fixture-stack',
-                'Parameters': [{'ParameterKey': 'GateImage', 'ParameterValue': self.image_parameter},
-                               {'ParameterKey': 'VpcId', 'ParameterValue': 'vpc-fixture'}],
+                'Parameters': parameters,
                 'Outputs': [{'OutputKey': 'GateLaunchVersion', 'OutputValue': str(self.version)}]}]}
         elif operation == 'get-template':
             reply = {'TemplateBody': self.live_template}
@@ -408,6 +507,8 @@ class GateImageAws:
                 change = self.gate_changes[-1]
                 self.live_template = ledger.mapping(change['Template'])
                 for row in ledger.rows(change, 'Parameters'):
+                    if row['ParameterKey'] == 'GateRegionImages' and 'ParameterValue' in row:
+                        self.region_images = str(row['ParameterValue'])
                     if row['ParameterKey'] == 'GateImage' and 'ParameterValue' in row:
                         image = ledger.text(row, 'ParameterValue')
                         if image != self.image_parameter:
@@ -437,7 +538,8 @@ class GateImageAws:
             raise AssertionError(operation)
         if self.manifest.exists():
             record = remote.read_record(self.manifest)
-            selected = ledger.text(ledger.rows(record, 'regions')[0] if 'regions' in record else record, 'image')
+            home = ledger.rows(record, 'regions')[0] if 'regions' in record else record
+            selected = str(home.get('cpu_image', home.get('image')))
             if selected not in self.launchable_images():
                 raise AssertionError(f'The selected image {selected} has no launch permission')
         return subprocess.CompletedProcess(args, int(bool(error)), json.dumps(reply), error)
@@ -446,1593 +548,9 @@ class GateImageAws:
         policy = ledger.mapping(ledger.mapping(ledger.mapping(
             ledger.mapping(self.live_template['Resources'])['GateScalerPolicy'])['Properties'])['PolicyDocument'])
         transition = [row for row in ledger.rows(policy, 'Statement') if row.get('Sid') == 'GateImageTransition']
-        return {self.image_parameter, *[ledger.text(ledger.mapping(row['Resource']), 'Fn::Sub').split('/')[-1]
+        return {self.image_parameter, *(arn.split('/')[-1] for arn in self.region_images.split(',') if arn),
+                *[ledger.text(ledger.mapping(row['Resource']), 'Fn::Sub').split('/')[-1]
                                       for row in transition]}
-
-
-class HanaSetupFailureTests(CostFixture):
-    PROBE_OPERATIONS: ClassVar[tuple[str, ...]] = ('export-credentials', 'describe-instances',
-        'describe-spot-instance-requests', 'describe-instance-attribute', 'modify-instance-attribute',
-        'start-instances', 'stop-instances', 'put-object', 'get-object')
-    clock: TestClock = TestClock()
-    workload: Path = Path()
-    setup_path: Path = Path()
-    book: ledger.CostLedger = ledger.CostLedger(Path())
-    calls: list[list[str]] = []
-    policy_calls: list[tuple[str, str]] = []
-    scaler_calls: list[tuple[str, str]] = []
-    instance_reads: list[list[str]] = []
-    deleted_stacks: dict[str, tuple[int, list[dict[str, str]]]] = {}
-
-    @override
-    def setUp(self) -> None:
-        super().setUp()
-        self.clock = TestClock()
-        self.workload = write_hana_config()
-        self.setup_path = self.state / 'hana/setup.json'
-        self.book = ledger.CostLedger(self.state)
-        self.calls = []
-        self.policy_calls = []
-        self.scaler_calls = []
-        self.instance_reads = []
-        self.deleted_stacks = {}
-        numeric_settings(self.workload, {'intent_lookup_timeout_s': '15', 'idle_stop_seconds': '10',
-                                          'stop_wait_timeout_s': '25', 'setup_idle_wait_timeout_s': '45'})
-        self.book.record_inventory(ledger.ResourceInventory(self.clock.now, (), 'fixture setup inventory', True))
-        self.book.observe(ledger.InstanceObservation(self.clock.now, 'terminated', 'fixture setup account'))
-        original = conf.read_or_repository
-
-        def configuration(name: str) -> conf.ConfigRead:
-            return conf.read(self.workload) if name == 'hana_aws' else original(name)
-
-        _ = self.enterContext(mock.patch.object(conf, 'read_or_repository', side_effect=configuration))
-        original_path = conf.path
-
-        def configuration_path(name: str | Path) -> Path:
-            return self.workload if name == 'hana_aws' else original_path(name)
-
-        _ = self.enterContext(mock.patch.object(conf, 'path', side_effect=configuration_path))
-        settings = aws_config.DeploymentSettings('us-east-2', 'fixture-admin', 'fixture-gate', 'image',
-            'owner', 'fixture-release', 'us-east-2b', 'vpc', 'subnet', '/dev/xvda', 1, 2, 3, 10, 300, 'fixture-scaler')
-        _ = self.enterContext(mock.patch.object(deploy, 'read_deployment_settings', return_value=settings))
-        _ = self.enterContext(mock.patch.object(deploy.Deployment, '_check_credentials'))
-        _ = self.enterContext(mock.patch.object(deploy.Deployment, '_validate_inputs'))
-
-    def subject(self, fake: FakeEc2, *, waiter_timeout: bool = False, retain_on_delete: bool = False,
-                spot_prices: tuple[tuple[str, str], ...] = (('us-east-2b', '0.10'),),
-                launch_errors: tuple[str, ...] = (), volume_errors: tuple[str, ...] = (),
-                legacy_stack: bool = False) -> deploy.Deployment:
-        status = 'CREATE_COMPLETE' if fake.stack else 'CREATE_IN_PROGRESS'
-        created = self.clock.now
-        stack_id = 'active-stack'
-        errors = iter(launch_errors)
-        disk_errors = iter(volume_errors)
-
-        def execute(arguments: Sequence[str], *, capture_output: bool, text: bool, timeout: float,
-                    check: bool, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
-            nonlocal status, created, stack_id
-            self.calls.append(list(arguments))
-            offset = arguments.index('--region') + 2
-            operation = arguments[offset + 1]
-            if operation == 'describe-subnets':
-                vpc = conf.read(self.workload).text('vpc_id')
-                self.assertIn(f'Name=vpc-id,Values={vpc}', arguments)
-                return subprocess.CompletedProcess(arguments, 0, json.dumps({'Subnets': [
-                    {'SubnetId': 'fixture-subnet-' + suffix, 'AvailabilityZone': 'us-east-2' + suffix,
-                     'VpcId': vpc, 'State': 'available', 'DefaultForAz': True} for suffix in ('a', 'c')]}), '')
-            if operation == 'describe-spot-price-history':
-                if fake.fail == operation:
-                    return subprocess.CompletedProcess(arguments, 1, '', 'fixture Spot read failed')
-                size = conf.read(self.workload).text('instance_type')
-                rows = [{'InstanceType': size, 'AvailabilityZone': zone, 'SpotPrice': price,
-                         'Timestamp': datetime.fromtimestamp(self.clock.now, UTC).isoformat()}
-                        for zone, price in spot_prices]
-                return subprocess.CompletedProcess(arguments, 0, json.dumps({'SpotPriceHistory': rows}), '')
-            if operation == 'create-change-set':
-                created = self.clock.now
-                stack_id = f'active-stack-{len(self.deleted_stacks)}'
-                status = 'CREATE_IN_PROGRESS'
-            if operation == 'describe-stacks' and fake.stack:
-                fake.operations.append(operation)
-                stack: dict[str, object] = {'StackStatus': status, 'StackId': stack_id}
-                if status == 'CREATE_COMPLETE':
-                    outputs = {'ControlBucket': 'control-bucket', 'LaunchTemplate': 'fixture-template',
-                               'LaunchTemplateVersion': '1', 'SecurityGroup': 'fixture-group'}
-                    if legacy_stack:
-                        outputs.update(Instance='fixture-instance', DataVolume='fixture-disk')
-                    stack['Outputs'] = [{'OutputKey': key, 'OutputValue': value} for key, value in outputs.items()]
-                return subprocess.CompletedProcess(arguments, 0, json.dumps({'Stacks': [stack]}), '')
-            if operation == 'run-instances':
-                fake.operations.append(operation)
-                if fake.raise_once == operation:
-                    fake.raise_once = ''
-                    raise subprocess.TimeoutExpired('fixture launch', timeout)
-                if launch_errors:
-                    return subprocess.CompletedProcess(arguments, 1, '', next(errors))
-                instance = fake.launch(tagged=True)
-                reply = {'Instances': [{'InstanceId': instance, 'SpotInstanceRequestId': fake.boxes[instance].request}]}
-                return subprocess.CompletedProcess(arguments, 0, json.dumps(reply), '')
-            if operation == 'create-volume':
-                fake.operations.append(operation)
-                if fake.raise_once == operation:
-                    fake.raise_once = ''
-                    raise subprocess.TimeoutExpired('fixture volume creation', timeout)
-                return subprocess.CompletedProcess(arguments, 1, '', next(disk_errors))
-            if operation == 'list-stacks':
-                self.assertIn('DELETE_COMPLETE', arguments)
-                fake.operations.append(operation)
-                stack_name = conf.read(self.workload).text('stack_name')
-                summaries = [{'StackName': stack_name, 'StackId': identity, 'StackStatus': 'DELETE_COMPLETE',
-                              'CreationTime': datetime.fromtimestamp(at, UTC).isoformat()}
-                             for identity, (at, _) in self.deleted_stacks.items()]
-                return subprocess.CompletedProcess(arguments, 0, json.dumps({'StackSummaries': summaries}), '')
-            if operation == 'describe-stack-events':
-                identity = arguments[arguments.index('--stack-name') + 1]
-                if identity in self.deleted_stacks:
-                    fake.operations.append(operation)
-                    return subprocess.CompletedProcess(arguments, 0, json.dumps({
-                        'StackEvents': self.deleted_stacks[identity][1]}), '')
-            if 'stack-create-complete' in arguments:
-                self.clock.advance(1)
-                if waiter_timeout:
-                    raise subprocess.TimeoutExpired('fixture stack create waiter', timeout)
-                if fake.fail_wait == 'stack-create-complete':
-                    status = 'ROLLBACK_COMPLETE'
-                    fake.events.append({'LogicalResourceId': 'Instance', 'ResourceType': 'AWS::EC2::Instance',
-                        'ResourceStatus': 'CREATE_FAILED', 'ResourceStatusReason': 'No capacity in this zone',
-                        'Timestamp': datetime.fromtimestamp(self.clock.now, UTC).isoformat()})
-                else:
-                    status = 'CREATE_COMPLETE'
-            if operation == 'delete-stack' and fake.stack:
-                if retain_on_delete:
-                    fake.create_retained()
-                fake.roll_back()
-                self.deleted_stacks[stack_id] = (created, fake.events.copy())
-            return fake(arguments, capture_output=capture_output, text=text, timeout=timeout, check=check, env=env)
-
-        def api(settings: aws_config.DeploymentSettings) -> aws_cli.AwsCli:
-            return aws_cli.AwsCli(settings.profile, settings.region, settings.timeout_s, execute)
-
-        _ = self.enterContext(mock.patch.object(deploy.Deployment, '_api', side_effect=api))
-        return deploy.Deployment(self.settings, self.state, self.root / 'output', clock=self.clock, notify=lambda _event: True)
-
-    def write_leftover(self, subject: deploy.Deployment, *, instance: str = '') -> int:
-        limits = hana_spend.read_settings(conf.read(self.workload))
-        reservation = hana_spend.HanaSpending(self.book, self.settings, limits).reserve_setup(
-            self.clock.now, self.clock.now + limits.permit_max_seconds)
-        assert isinstance(reservation, hana_spend.StartReserved)
-        generation = reservation.exposure.generation
-        self.setup_path.parent.mkdir()
-        saved = {'version': 1, 'deployment': HANA_TAG[1], 'stack': conf.read(self.workload).text('stack_name'),
-                 'region': limits.region, 'requested': True, 'generation': generation,
-                 'template_sha256': 'old-template', 'parameters_sha256': 'old-parameters'}
-        if instance:
-            saved['instance'] = instance
-        write_text_atomic(self.setup_path, json.dumps(saved))
-        self.clock.advance(limits.permit_max_seconds + 1)
-        _ = subject.prepare_hana()
-        return generation
-
-    def advance_pause(self, seconds: float) -> None:
-        self.clock.advance(int(seconds))
-
-    def assert_spot_price_refusal(self, subject: deploy.Deployment) -> str:
-        _ = subject.prepare_hana()
-        with redirect_stdout(StringIO()), self.assertRaises(deploy.DeploymentRefused) as failure:
-            _ = subject.hana_setup(approve_resources=True)
-        subnets, call = self.calls
-        self.assertIn('describe-subnets', subnets)
-        self.assertIn('describe-spot-price-history', call)
-        self.assertIn('us-east-2', call)
-        self.assertIn('--instance-types', call)
-        self.assertIn(conf.read(self.workload).text('instance_type'), call)
-        self.assertNotIn('--availability-zone', call)
-        self.assertEqual(self.book.read_snapshot().hana_compute, [])
-        return str(failure.exception)
-
-    def test_hana_setup_refuses_price_above_ceiling_and_suggests_a_new_ceiling(self) -> None:
-        text_setting(self.workload, 'spot_max_usd_per_hour', '0.15')
-        text_setting(self.workload, 'spot_ceiling_margin', '0.27')
-        subject = self.subject(FakeEc2(), spot_prices=(
-            ('us-east-2a', '0.2010'), ('us-east-2b', '0.1928'), ('us-east-2c', '0.1828')))
-        message = self.assert_spot_price_refusal(subject)
-        self.assertIn('No Hana Spot candidate meets the 0.15 USD/h ceiling.', message)
-        size = conf.read(self.workload).text('instance_type')
-        self.assertIn(f'The cheapest candidate is {size} in us-east-2c at 0.1828 USD/h.', message)
-        self.assertEqual(message.splitlines()[-3:], [
-            '1. Run /tune hana_aws spot_max_usd_per_hour 0.24',
-            '2. Run deploy.py prepare --workload hana',
-            '3. Run deploy.py hana-setup --approve-resources',
-        ])
-
-    def test_hana_setup_suggests_tuning_the_effective_host_ceiling(self) -> None:
-        key = 'spot_max_usd_per_hour.hana-test'
-        text_setting(self.workload, key, '0.15')
-        subject = self.subject(FakeEc2(), spot_prices=(('us-east-2b', '0.18'),))
-        with mock.patch('socket.gethostname', return_value='hana-test.example'):
-            message = self.assert_spot_price_refusal(subject)
-            _ = conf.editable_line(self.workload, key)
-        self.assertIn('No Hana Spot candidate meets the 0.15 USD/h ceiling.', message)
-        self.assertIn(f'1. Run /tune hana_aws {key} 0.23', message.splitlines())
-
-    def test_hana_setup_reports_another_host_override_that_blocks_tune(self) -> None:
-        key = 'spot_max_usd_per_hour'
-        text_setting(self.workload, key, '0.15')
-        text_setting(self.workload, f'{key}.other-host', '0.20')
-        subject = self.subject(FakeEc2(), spot_prices=(('us-east-2b', '0.18'),))
-        with mock.patch('socket.gethostname', return_value='hana-test.example'):
-            with self.assertRaises(conf.Unusable) as refusal:
-                _ = conf.editable_line(self.workload, key)
-            message = self.assert_spot_price_refusal(subject)
-        self.assertIn('The suggested ceiling is 0.23 USD/hour.', message.splitlines())
-        self.assertIn(str(refusal.exception), message.splitlines())
-        self.assertNotIn('/tune hana_aws', message)
-
-    def test_hana_setup_and_the_configuration_validator_refuse_a_zero_margin(self) -> None:
-        key = 'spot_ceiling_margin'
-        source = self.workload.read_text()
-        conf.check(self.workload, key, '0.25')
-        with self.assertRaises(conf.Unusable):
-            conf.check(self.workload, key, '0')
-        _ = self.workload.write_text(source.replace('spot_ceiling_margin=0.25', 'spot_ceiling_margin=0'))
-        subject = self.subject(FakeEc2())
-        _ = subject.prepare_hana()
-        with redirect_stdout(StringIO()), self.assertRaisesRegex(deploy.DeploymentRefused, 'positive spot_ceiling_margin'):
-            _ = subject.hana_setup(approve_resources=True)
-        self.assertEqual(self.calls, [])
-        self.assertEqual(self.book.read_snapshot().hana_compute, [])
-
-    def test_hana_setup_continues_at_the_price_ceiling(self) -> None:
-        text_setting(self.workload, 'spot_max_usd_per_hour', '0.15')
-        fake = FakeEc2(fail_wait='stack-create-complete')
-        subject = self.subject(fake, spot_prices=(('us-east-2b', '0.15'),))
-        _ = subject.prepare_hana()
-
-        output = StringIO()
-        with redirect_stdout(output), self.assertRaises(deploy.HanaCreateRolledBack):
-            _ = subject.hana_setup(approve_resources=True)
-        self.assertIn('create-change-set', fake.operations)
-        self.assertIn('updating the separate Hana stack', output.getvalue())
-
-    def test_hana_setup_refuses_when_no_eligible_subnet_has_a_price(self) -> None:
-        subject = self.subject(FakeEc2(), spot_prices=(('us-east-2d', '0.14'),))
-        message = self.assert_spot_price_refusal(subject)
-        self.assertIn('AWS lists no Spot prices for Hana instance types in the eligible subnets of us-east-2.', message)
-
-    def test_hana_setup_refuses_when_the_price_read_fails(self) -> None:
-        subject = self.subject(FakeEc2(fail='describe-spot-price-history'))
-        message = self.assert_spot_price_refusal(subject)
-        self.assertIn('Could not read Spot prices for Hana instance types in us-east-2.', message)
-
-    def test_hana_setup_keeps_the_stack_after_all_launches_fail_and_reuses_it(self) -> None:
-        fake = FakeEc2()
-        failures = ('aws: [ERROR]: An error occurred (SpotMaxPriceTooLow) when calling the RunInstances operation: price increased',
-                    'no Spot capacity in this zone')
-        subject = self.subject(fake, spot_prices=(('us-east-2b', '0.14'), ('us-east-2c', '0.10')),
-                               launch_errors=failures * 2)
-        _ = subject.prepare_hana()
-        for run in (1, 2):
-            with self.subTest(run=run), redirect_stdout(StringIO()) as output, self.assertRaises(deploy.DeploymentRefused) as raised:
-                _ = subject.hana_setup(approve_resources=True)
-            self.assertIn('No Hana Spot candidate launched.', str(raised.exception))
-            self.assertIn('us-east-2b: attempt 1 failed:', str(raised.exception))
-            self.assertIn('us-east-2c: attempt 2 failed:', str(raised.exception))
-            self.assertEqual(sum(line.startswith('attempt ') for line in output.getvalue().splitlines()), 4)
-            self.assertEqual(fake.operations.count('create-change-set'), 1)
-            self.assertNotIn('delete-stack', fake.operations)
-            self.assertNotIn('pending_launch', remote.read_record(self.setup_path))
-            self.assertTrue(fake.stack)
-        self.assertEqual(len(self.book.read_snapshot().hana_compute), 2)
-        self.assertTrue(all(isinstance(row.state, ledger.HanaExposureClosed) for row in self.book.read_snapshot().hana_compute))
-
-    def test_hana_down_completes_after_the_first_launch_is_denied(self) -> None:
-        fake = FakeEc2()
-        subject = self.subject(fake, spot_prices=(('us-east-2b', '0.12'), ('us-east-2c', '0.10')), launch_errors=(
-            'aws: [ERROR]: An error occurred (UnauthorizedOperation) when calling the RunInstances operation: denied',))
-        _ = subject.prepare_hana()
-        with redirect_stdout(StringIO()), self.assertRaisesRegex(deploy.DeploymentRefused, 'attempt 1 failed: .*denied'):
-            _ = subject.hana_setup(approve_resources=True)
-        self.assertEqual(fake.operations.count('run-instances'), 1)
-        self.assertNotIn('delete-stack', fake.operations)
-        self.assertNotIn('pending_launch', remote.read_record(self.setup_path))
-        with redirect_stdout(StringIO()):
-            self.assertTrue(subject.hana_down(approve_destroy=True))
-        self.assertEqual(fake.leftovers(), ([], [], [], [], False))
-        self.assertFalse(self.setup_path.exists())
-
-    def test_hana_down_completes_after_the_first_launch_hits_a_full_subnet(self) -> None:
-        fake = FakeEc2()
-        subject = self.subject(fake, spot_prices=(('us-east-2b', '0.12'), ('us-east-2c', '0.10')), launch_errors=(
-            'aws: [ERROR]: An error occurred (InsufficientFreeAddressesInSubnet) '
-            + 'when calling the RunInstances operation: subnet full',))
-        _ = subject.prepare_hana()
-        with redirect_stdout(StringIO()), self.assertRaisesRegex(deploy.DeploymentRefused, 'InsufficientFreeAddressesInSubnet'):
-            _ = subject.hana_setup(approve_resources=True)
-        self.assertEqual(fake.operations.count('run-instances'), 1)
-        self.assertNotIn('pending_launch', remote.read_record(self.setup_path))
-        with redirect_stdout(StringIO()):
-            self.assertTrue(subject.hana_down(approve_destroy=True))
-        self.assertEqual(fake.leftovers(), ([], [], [], [], False))
-        self.assertFalse(self.setup_path.exists())
-
-    def test_hana_setup_keeps_the_launch_token_if_a_retry_after_timeout_is_refused(self) -> None:
-        fake = FakeEc2(raise_once='run-instances')
-        failures = (
-            'no Spot capacity',
-            'aws: [ERROR]: An error occurred (InsufficientFreeAddressesInSubnet) '
-            + 'when calling the RunInstances operation: subnet full',
-        )
-        subject = self.subject(fake, launch_errors=failures)
-        _ = subject.prepare_hana()
-        with redirect_stdout(StringIO()), self.assertRaises(subprocess.TimeoutExpired):
-            _ = subject.hana_setup(approve_resources=True)
-        pending = ledger.mapping(remote.read_record(self.setup_path)['pending_launch'])
-        for error in ('no Spot capacity', 'InsufficientFreeAddressesInSubnet'):
-            with self.subTest(error=error):
-                with redirect_stdout(StringIO()), self.assertRaisesRegex(deploy.DeploymentRefused, error):
-                    _ = subject.hana_setup(approve_resources=True)
-                self.assertEqual(remote.read_record(self.setup_path)['pending_launch'], pending)
-        calls = [call for call in self.calls if 'run-instances' in call]
-        self.assertEqual([call[call.index('--client-token') + 1] for call in calls], [pending['token']] * 3)
-        self.assertEqual(fake.operations.count('create-change-set'), 1)
-
-    def test_hana_setup_keeps_the_launch_token_after_an_internal_error(self) -> None:
-        fake = FakeEc2()
-        subject = self.subject(fake,
-            launch_errors=('An error occurred (InternalFailure) when calling the RunInstances operation: unknown outcome',))
-        _ = subject.prepare_hana()
-        with redirect_stdout(StringIO()), self.assertRaisesRegex(deploy.DeploymentRefused, 'unknown outcome'):
-            _ = subject.hana_setup(approve_resources=True)
-        pending = ledger.mapping(remote.read_record(self.setup_path)['pending_launch'])
-        launch, = [call for call in self.calls if 'run-instances' in call]
-        self.assertEqual(pending['token'], launch[launch.index('--client-token') + 1])
-
-    def test_hana_down_completes_after_the_first_disk_creation_is_denied(self) -> None:
-        fake = FakeEc2()
-        subject = self.subject(fake, volume_errors=(
-            'aws: [ERROR]: An error occurred (UnauthorizedOperation) when calling the CreateVolume operation: denied',))
-        _ = subject.prepare_hana()
-        with redirect_stdout(StringIO()), self.assertRaisesRegex(aws_cli.AwsUnavailable, 'denied'):
-            _ = subject.hana_setup(approve_resources=True)
-        saved = remote.read_record(self.setup_path)
-        self.assertIn('instance', saved)
-        self.assertNotIn('pending_volume', saved)
-        with redirect_stdout(StringIO()):
-            self.assertTrue(subject.hana_down(approve_destroy=True))
-        self.assertEqual(fake.leftovers(), ([], [], [], [], False))
-        self.assertFalse(self.setup_path.exists())
-
-    def test_hana_setup_keeps_the_disk_intent_if_a_retry_after_timeout_is_denied(self) -> None:
-        fake = FakeEc2(raise_once='create-volume')
-        subject = self.subject(fake, volume_errors=(
-            'aws: [ERROR]: An error occurred (UnauthorizedOperation) when calling the CreateVolume operation: denied',))
-        workload = conf.read(self.workload)
-        fake.image = workload.text('ami_id')
-        _ = hana_image.save(self.state, hana_image.RegisteredImage('fixture', fake.image,
-            workload.text('ami_owner_id'), workload.text('vpc_id'), workload.text('subnet_id'),
-            hana_render.guest_digest(self.workload)))
-        _ = subject.prepare_hana()
-        with redirect_stdout(StringIO()), self.assertRaises(subprocess.TimeoutExpired):
-            _ = subject.hana_setup(approve_resources=True)
-        token = ledger.text(remote.read_record(self.setup_path), 'pending_volume')
-        with redirect_stdout(StringIO()), self.assertRaisesRegex(aws_cli.AwsUnavailable, 'denied'):
-            _ = subject.hana_setup(approve_resources=True)
-        self.assertEqual(remote.read_record(self.setup_path)['pending_volume'], token)
-        calls = [call for call in self.calls if 'create-volume' in call]
-        self.assertEqual([call[call.index('--client-token') + 1] for call in calls], [token] * 2)
-
-    def test_hana_create_commands_use_one_cli_attempt(self) -> None:
-        execute = mock.Mock(return_value=subprocess.CompletedProcess([], 0, '{}', ''))
-        subject = deploy.Deployment(self.settings, self.state, self.root / 'output', execute=execute)
-        settings, _, _ = subject._hana_inputs()  # pyright: ignore[reportPrivateUsage]
-        api = subject._api(settings)  # pyright: ignore[reportPrivateUsage]
-        environment = {'AWS_MAX_ATTEMPTS': '3'}
-        with mock.patch.object(subject.admin, 'environment', return_value=environment):
-            _ = api.call('run-instances')
-            _ = api.call('create-volume')
-            _ = api.call('describe-volumes')
-        self.assertEqual([call.kwargs['env']['AWS_MAX_ATTEMPTS'] for call in execute.call_args_list], ['1', '1', '3'])
-
-    def test_hana_down_deletes_a_direct_volume_before_it_deletes_the_stack(self) -> None:
-        fake = FakeEc2(stack=True)
-        instance = fake.launch(tagged=True)
-        request = fake.boxes[instance].request
-        fake.requests[request].tags.clear()
-        fake.boxes[instance].tags.clear()
-        fake.disks['fixture-data'] = Disk('available', {})
-        subject = self.subject(fake)
-        _ = self.write_leftover(subject)
-        saved = remote.read_record(self.setup_path)
-        saved.update(version=2, instance=instance, spot_request=request, data_volume='fixture-data')
-        write_text_atomic(self.setup_path, json.dumps(saved))
-        with redirect_stdout(StringIO()):
-            self.assertTrue(subject.hana_down(approve_destroy=True))
-        actions = ('cancel-spot-instance-requests', 'terminate-instances', 'wait instance-terminated',
-                   'delete-volume', 'wait volume-deleted', 'delete-stack')
-        positions = [fake.operations.index(action) for action in actions]
-        self.assertEqual(positions, sorted(positions))
-        self.assertEqual(fake.leftovers(), ([], [], [], [], False))
-        self.assertFalse(self.setup_path.exists())
-        self.assertIsInstance(self.book.read_snapshot().hana_storage[0].state, ledger.HanaExposureClosed)
-
-    def test_hana_down_waits_for_a_disk_hidden_after_aws_accepts_creation(self) -> None:
-        fake = FakeEc2(stack=True, hidden_volume_reads=1)
-        instance = fake.launch(tagged=True)
-        token = 'fixture-volume-token'
-        fake.disks['fixture-data'] = Disk('available', {'HanaDeployment': HANA_TAG[1], 'HanaVolumeToken': token})
-        subject = self.subject(fake)
-        _ = self.write_leftover(subject)
-        saved = remote.read_record(self.setup_path)
-        saved.update(version=2, instance=instance, spot_request=fake.boxes[instance].request, pending_volume=token)
-        write_text_atomic(self.setup_path, json.dumps(saved))
-        subject.pause = self.advance_pause
-        with redirect_stdout(StringIO()), mock.patch.object(time, 'monotonic', self.clock):
-            self.assertTrue(subject.hana_down(approve_destroy=True))
-        lookups = [call for call in self.calls if 'describe-volumes' in call]
-        self.assertEqual(len(lookups), 2)
-        self.assertTrue(all(f'Name=tag:HanaVolumeToken,Values={token}' in call for call in lookups))
-        self.assertLess(fake.operations.index('delete-volume'), fake.operations.index('delete-stack'))
-        self.assertEqual(fake.leftovers(), ([], [], [], [], False))
-        self.assertFalse(self.setup_path.exists())
-        self.assertIsInstance(self.book.read_snapshot().hana_storage[0].state, ledger.HanaExposureClosed)
-
-    def test_hana_down_resolves_a_pending_launch_before_teardown(self) -> None:
-        fake = FakeEc2(stack=True, hidden_launch_reads=1)
-        instance = fake.launch(tagged=False)
-        request = fake.boxes[instance].request
-        fake.requests[request].tags.clear()
-        fake.launch_tokens[instance] = 'fixture-launch-token'
-        subject = self.subject(fake)
-        _ = self.write_leftover(subject)
-        saved = remote.read_record(self.setup_path)
-        saved.update(version=2, pending_launch={'instance_type': 'm7a.4xlarge', 'zone': 'us-east-2b',
-                                                'subnet': 'fixture-subnet', 'token': fake.launch_tokens[instance]})
-        write_text_atomic(self.setup_path, json.dumps(saved))
-        subject.pause = self.advance_pause
-        with redirect_stdout(StringIO()), mock.patch.object(time, 'monotonic', self.clock):
-            self.assertTrue(subject.hana_down(approve_destroy=True))
-        self.assertEqual(sum('Name=client-token,Values=fixture-launch-token' in call for call in self.calls), 2)
-        actions = ('cancel-spot-instance-requests', 'terminate-instances', 'delete-stack')
-        positions = [fake.operations.index(action) for action in actions]
-        self.assertEqual(positions, sorted(positions))
-        self.assertEqual(fake.leftovers(), ([], [], [], [], False))
-
-    def test_hana_down_keeps_the_stack_and_charges_when_an_intent_stays_unresolved(self) -> None:
-        fake = FakeEc2(stack=True)
-        subject = self.subject(fake)
-        _ = self.write_leftover(subject)
-        saved = remote.read_record(self.setup_path)
-        evidence = self.book.read_snapshot()
-        subject.pause = self.advance_pause
-        intent = {'instance_type': 'm7a.4xlarge', 'zone': 'us-east-2b', 'subnet': 'fixture-subnet', 'token': 'missing-launch'}
-        for kind, pending in (('launch', {'pending_launch': intent}), ('disk creation', {'pending_volume': 'missing-disk'})):
-            with self.subTest(kind=kind):
-                record = {**saved, **pending, 'version': 2}
-                write_text_atomic(self.setup_path, json.dumps(record))
-                with redirect_stdout(StringIO()), mock.patch.object(time, 'monotonic', self.clock), \
-                        self.assertRaisesRegex(deploy.DeploymentRefused, f'AWS did not confirm the pending Hana {kind}'):
-                    _ = subject.hana_down(approve_destroy=True)
-                self.assertNotIn('delete-stack', fake.operations)
-                self.assertTrue(fake.stack)
-                self.assertEqual(remote.read_record(self.setup_path), record)
-                self.assertEqual(self.book.read_snapshot(), evidence)
-
-    def test_hana_down_recovers_the_request_and_disk_from_a_saved_instance(self) -> None:
-        fake = FakeEc2(stack=True)
-        instance = fake.launch(tagged=False)
-        fake.disks['fixture-data'] = Disk('available', {'HanaDeployment': HANA_TAG[1], 'HanaData': 'true'})
-        subject = self.subject(fake)
-        _ = self.write_leftover(subject)
-        saved = remote.read_record(self.setup_path)
-        saved.update(version=2, instance=instance)
-        write_text_atomic(self.setup_path, json.dumps(saved))
-        with redirect_stdout(StringIO()):
-            self.assertTrue(subject.hana_down(approve_destroy=True))
-        self.assertIn('cancel-spot-instance-requests', fake.operations)
-        self.assertIn('delete-volume', fake.operations)
-        self.assertEqual(fake.leftovers(), ([], [], [], [], False))
-
-    def test_hana_down_reports_missing_direct_ids_and_continues(self) -> None:
-        fake = FakeEc2(stack=True)
-        subject = self.subject(fake)
-        _ = subject.prepare_hana()
-        with redirect_stdout(StringIO()) as output:
-            self.assertTrue(subject.hana_down(approve_destroy=True))
-        for missing in ('Spot request', 'instance', 'data disk'):
-            self.assertIn(f'no saved {missing} ID', output.getvalue())
-        self.assertIn('delete-stack', fake.operations)
-        self.assertFalse(self.setup_path.exists())
-
-    def test_hana_setup_refuses_a_stack_with_legacy_instance_outputs(self) -> None:
-        fake = FakeEc2(stack=True)
-        subject = self.subject(fake, legacy_stack=True)
-        _ = self.write_leftover(subject)
-        with redirect_stdout(StringIO()), self.assertRaisesRegex(deploy.DeploymentRefused, 'down --workload hana --approve-destroy first'):
-            _ = subject.hana_setup(approve_resources=True)
-        self.assertEqual(fake.operations, ['describe-stacks'])
-
-    def test_hana_setup_refuses_a_legacy_stack_instance_even_without_its_output(self) -> None:
-        fake = FakeEc2(stack=True, resources={'Instance': ('AWS::EC2::Instance', 'fixture-instance')})
-        subject = self.subject(fake)
-        _ = self.write_leftover(subject)
-        with redirect_stdout(StringIO()), self.assertRaisesRegex(deploy.DeploymentRefused, 'down --workload hana --approve-destroy first'):
-            _ = subject.hana_setup(approve_resources=True)
-        self.assertEqual(fake.operations, ['describe-stacks', 'describe-stack-resources'])
-
-    @staticmethod
-    def stack_owned_hana_template() -> dict[str, object]:
-        template = ledger.mapping(cast(object, json.loads(deploy.HANA_TEMPLATE.read_bytes())))
-        parameters = ledger.mapping(template['Parameters'])
-        parameters.update({key: {'Type': 'String'} for key in ('InstanceType', 'AvailabilityZone', 'SubnetId')})
-        parameters['DataGiB'] = {'Type': 'Number', 'MinValue': 1}
-        resources = ledger.mapping(template['Resources'])
-        tags = [{'Key': 'HanaDeployment', 'Value': {'Ref': 'DeploymentId'}}, {'Key': 'Workload', 'Value': 'hana'}]
-        resources['Instance'] = {'Type': 'AWS::EC2::Instance', 'DeletionPolicy': 'Retain', 'UpdateReplacePolicy': 'Retain',
-            'Properties': {'AvailabilityZone': {'Ref': 'AvailabilityZone'}, 'Tags': tags, 'LaunchTemplate': {
-                'LaunchTemplateId': {'Ref': 'LaunchTemplate'},
-                'Version': {'Fn::GetAtt': ['LaunchTemplate', 'LatestVersionNumber']}}}}
-        resources['DataVolume'] = {'Type': 'AWS::EC2::Volume', 'DeletionPolicy': 'Retain', 'UpdateReplacePolicy': 'Retain',
-            'Properties': {'AvailabilityZone': {'Ref': 'AvailabilityZone'}, 'Size': {'Ref': 'DataGiB'},
-                           'VolumeType': 'gp3', 'Encrypted': True, 'Tags': tags}}
-        resources['DataAttachment'] = {'Type': 'AWS::EC2::VolumeAttachment', 'Properties': {
-            'InstanceId': {'Ref': 'Instance'}, 'VolumeId': {'Ref': 'DataVolume'}, 'Device': '/dev/sdf'}}
-        launch = ledger.mapping(ledger.mapping(resources['LaunchTemplate'])['Properties'])
-        ledger.mapping(launch['LaunchTemplateData']).update(InstanceType={'Ref': 'InstanceType'},
-            NetworkInterfaces=[{'DeviceIndex': 0, 'SubnetId': {'Ref': 'SubnetId'},
-                                'AssociatePublicIpAddress': True, 'Groups': [{'Ref': 'SecurityGroup'}]}])
-        policy = ledger.mapping(ledger.mapping(resources['ScalerPolicy'])['Properties'])
-        for statement in ledger.rows(ledger.mapping(policy['PolicyDocument']), 'Statement'):
-            if statement.get('Action') == ['ec2:ModifyInstanceAttribute']:
-                ledger.mapping(ledger.mapping(statement['Condition'])['StringEquals'])['ec2:Attribute'] = 'userData'
-        template['Outputs'] = {key: {'Value': {'Ref': key}} for key in ('Instance', 'DataVolume', 'ControlBucket', 'LaunchTemplate')}
-        return template
-
-    def policy_update_fixture(self, changes: list[dict[str, object]], *, fail_update: bool = False,
-                              change_status: str = 'CREATE_COMPLETE', next_token: str = '',
-                              execution: Literal['accepted', 'refused', 'timeout', 'unknown'] = 'accepted',
-                              stack_disappears: bool = False, changed_scaler_user: str = '',
-                              live_state: ledger.InstanceState = 'stopped', execution_error: str = '',
-                              admin_spot_error: str = '',
-                              scaler_faults: Mapping[tuple[str, str], str] | None = None,
-                              bad_readback: bool = False, volume_device: str = '/dev/sdf',
-                              stack_owned: bool = False, current_guest_image: bool = False
-                              ) -> tuple[deploy.Deployment, dict[str, str]]:
-        scaler_faults = scaler_faults or {}
-        credentials = self.root / '.config/aws-build/credentials'
-        service_settings = self.root / 'service-aws-target.conf'
-        _ = service_settings.write_text('credentials_profile=fixture-service-scaler\n')
-        original_path = conf.path
-
-        def configuration_path(name: str | Path) -> Path:
-            return service_settings if name == 'aws_target' else original_path(name)
-
-        _ = self.enterContext(mock.patch.object(conf, 'path', side_effect=configuration_path))
-        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
-            'AWS_SHARED_CREDENTIALS_FILE': str(self.root / 'caller-credentials'), 'AWS_ACCESS_KEY_ID': 'fixture-admin-key',
-            'AWS_SECRET_ACCESS_KEY': 'fixture-admin-secret', 'AWS_SESSION_TOKEN': 'fixture-admin-token',
-            'AWS_PROFILE': 'fixture-admin', 'AWS_MAX_ATTEMPTS': '5', 'AWS_CLI_ERROR_FORMAT': 'json'})))
-
-        updated = False
-        object_body = b''
-
-        def scaler(arguments: Sequence[str], *, capture_output: bool, text: bool, timeout: float,
-                   check: bool, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
-            nonlocal object_body
-            _ = capture_output, text, timeout, check
-            self.assertEqual({key: value for key, value in (env or {}).items() if key.startswith('AWS_')}, {
-                'AWS_SHARED_CREDENTIALS_FILE': str(credentials), 'AWS_CONFIG_FILE': os.devnull,
-                'AWS_EC2_METADATA_DISABLED': 'true'})
-            self.assertEqual(arguments[:5], ['aws', '--profile', 'fixture-service-scaler', '--region', 'us-east-2'])
-            service, operation = arguments[5:7]
-            phase = 'after' if updated else 'before'
-            self.scaler_calls.append((phase, operation))
-            reply: dict[str, object] = {}
-            dry_run = operation in ('modify-instance-attribute', 'start-instances', 'stop-instances')
-            self.assertEqual('--dry-run' in arguments, dry_run)
-            self.policy_calls.append((service, operation + (' --dry-run' if dry_run else '')))
-            if operation == 'export-credentials':
-                self.assertEqual(service, 'configure')
-                reply = {'AccessKeyId': 'fixture-access', 'SecretAccessKey': 'fixture-secret'}
-            elif operation in ('put-object', 'get-object'):
-                self.assertEqual(service, 's3api')
-                self.assertEqual(arguments[7:11], ['--bucket', 'fixture-bucket',
-                    '--key', f"control/{saved['deployment']}/setup-probe.json"])
-                if operation == 'put-object':
-                    object_body = Path(arguments[arguments.index('--body') + 1]).read_bytes()
-                    self.assertTrue(object_body)
-                else:
-                    _ = Path(arguments[-3]).write_bytes(b'wrong' if bad_readback else object_body)
-            else:
-                self.assertEqual(service, 'ec2')
-                if operation == 'describe-spot-instance-requests':
-                    self.assertEqual(arguments[7:9], ['--spot-instance-request-ids', 'fixture-spot-request'])
-                elif operation in ('describe-instance-attribute', 'modify-instance-attribute'):
-                    self.assertEqual(arguments[7:11], ['--instance-id', 'fixture-box', '--attribute', 'userData'])
-                    if operation == 'describe-instance-attribute':
-                        reply = {'UserData': {'Value': 'Zml4dHVyZQ=='}}
-                    else:
-                        value = arguments[arguments.index('--value') + 1]
-                        self.assertTrue(value.startswith('file://'))
-                        original = Path(value.removeprefix('file://')).read_text()
-                        self.assertEqual(original, '' if (phase, 'describe-instance-attribute') in scaler_faults else 'Zml4dHVyZQ==')
-                else:
-                    self.assertEqual(arguments[7:9], ['--instance-ids', 'fixture-box'])
-            code = scaler_faults.get((phase, operation), 'DryRunOperation' if dry_run else '')
-            if code:
-                action = ''.join(word.title() for word in operation.split('-'))
-                return subprocess.CompletedProcess(arguments, 1, '',
-                    f'aws: [ERROR]: An error occurred ({code}) when calling the {action} operation: private diagnostic')
-            return subprocess.CompletedProcess(arguments, 0, json.dumps(reply), '')
-
-        subject = deploy.Deployment(self.settings, self.state, self.root / 'output',
-                                    execute=scaler, clock=self.clock, notify=lambda _event: True)
-        if current_guest_image:
-            text_setting(self.workload, 'enabled', 'on')
-        # Exercise the policy update path separately from the existing box preflight.
-        _ = self.enterContext(mock.patch.object(subject, '_hana_root_replacement', return_value=False))
-        prepared = subject.prepare_hana()
-        outputs = {'ControlBucket': 'fixture-bucket', 'LaunchTemplate': 'fixture-template',
-                   'LaunchTemplateVersion': '3', 'SecurityGroup': 'fixture-group'}
-        instance, volume = 'fixture-box', 'fixture-volume'
-        saved = remote.read_record(self.setup_path)
-        saved.update(requested=True, generation=1, instance=instance, data_volume=volume,
-                     instance_type=prepared.parameters['InstanceType'], bucket=outputs['ControlBucket'],
-                     launch_template='LaunchTemplateId=fixture-template,Version=3', security_group=outputs['SecurityGroup'],
-                     spot_request='fixture-spot-request',
-                     template_sha256=sha256(b'previous fixture template').hexdigest(),
-                     parameters_sha256=sha256(json.dumps(prepared.parameters, sort_keys=True).encode()).hexdigest())
-        current = ledger.mapping(cast(object, json.loads(deploy.HANA_TEMPLATE.read_bytes())))
-        template = self.stack_owned_hana_template() if stack_owned else current
-        live_parameters = {key: prepared.parameters[key] for key in ledger.mapping(template['Parameters'])}
-        if stack_owned:
-            outputs = {'ControlBucket': 'fixture-bucket', 'LaunchTemplate': 'fixture-template',
-                       'Instance': instance, 'DataVolume': volume}
-            saved.update(version=1, parameters_sha256=sha256(json.dumps(live_parameters, sort_keys=True).encode()).hexdigest())
-            for key in ('launch_template', 'security_group', 'instance_type'):
-                del saved[key]
-            shutil.rmtree(subject.output / 'hana')
-        if current_guest_image:
-            saved['guest_digest'] = hana_render.guest_digest(self.workload).value
-        pending_template = template
-        write_text_atomic(self.setup_path, json.dumps(saved))
-        hana_box.HanaController(self.state, self.settings, self.workload, hana_box.ProviderNotInstalled(),
-            clock=self.clock).register(hana_box.DeploymentIdentity(ledger.text(saved, 'deployment'), instance,
-                ledger.text(saved, 'spot_request'), ledger.text(saved, 'region')))
-        stack_reads = 0
-        _ = self.enterContext(mock.patch.object(subject.admin, 'environment', side_effect=lambda: dict(os.environ)))
-
-        def execute(arguments: Sequence[str], *, capture_output: bool, text: bool, timeout: float,
-                    check: bool, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
-            nonlocal stack_reads, updated, pending_template, template
-            _ = capture_output, text, check
-            offset = arguments.index('--region') + 2
-            service, operation = arguments[offset:offset + 2]
-            self.policy_calls.append((service, operation + (' ' + arguments[offset + 2] if operation == 'wait' else '')))
-            if service == 'ec2' and operation == 'describe-instances':
-                self.instance_reads.append(list(arguments))
-                self.assertEqual(arguments[offset + 2:offset + 4], ['--instance-ids', instance])
-                reply = {'Reservations': [{'Instances': [{'InstanceId': instance,
-                    'LaunchTime': 'fixture-launch', 'State': {'Name': live_state}, 'InstanceLifecycle': 'spot',
-                    'BlockDeviceMappings': [{'DeviceName': '/dev/sdf', 'Ebs': {
-                        'VolumeId': volume, 'DeleteOnTermination': False}}],
-                    'SpotInstanceRequestId': saved['spot_request']}]}]}
-                return subprocess.CompletedProcess(arguments, 0, json.dumps(reply), '')
-            if service == 'ec2' and operation == 'describe-volumes':
-                self.assertEqual(arguments[offset + 2:offset + 4], ['--volume-ids', volume])
-                reply = {'Volumes': [{'VolumeId': volume, 'Attachments': [
-                    {'InstanceId': instance, 'Device': volume_device, 'State': 'attached',
-                     'AttachTime': '2026-01-15T11:00:00Z', 'DeleteOnTermination': False}]}]}
-                return subprocess.CompletedProcess(arguments, 0, json.dumps(reply), '')
-            if admin_spot_error and (service, operation, arguments[offset + 2]) == ('ec2', 'wait', 'instance-exists'):
-                return subprocess.CompletedProcess(arguments, 0, '{}', '')
-            if service == 'ec2' and operation == 'describe-spot-instance-requests' and admin_spot_error:
-                self.assertIn(saved['spot_request'], arguments)
-                assert env is not None
-                self.assertEqual(env['AWS_CLI_ERROR_FORMAT'], 'json')
-                error_format = env['AWS_CLI_ERROR_FORMAT']
-                if '--cli-error-format' in arguments:
-                    error_format = arguments[arguments.index('--cli-error-format') + 1]
-                stderr = (admin_spot_error if error_format == 'legacy' else
-                          json.dumps({'Code': 'InvalidSpotInstanceRequestID.NotFound', 'Message': admin_spot_error}))
-                return subprocess.CompletedProcess(arguments, 1, '', stderr)
-            self.assertEqual(service, 'cloudformation')
-            if operation == 'describe-stack-resources':
-                return subprocess.CompletedProcess(arguments, 0, '{"StackResources":[]}', '')
-            self.calls.append(list(arguments))
-            reply: dict[str, object] = {}
-            if operation == 'describe-stacks':
-                stack_reads += 1
-                if stack_disappears and stack_reads == 2:
-                    return subprocess.CompletedProcess(arguments, 1, '', 'ValidationError: stack does not exist')
-                reply = {'Stacks': [{'StackId': 'fixture-stack-id', 'StackStatus': 'CREATE_COMPLETE',
-                    'Outputs': [{'OutputKey': key, 'OutputValue': value} for key, value in outputs.items()],
-                    'Parameters': [{'ParameterKey': key, 'ParameterValue': value} for key, value in live_parameters.items()]}]}
-            elif operation == 'get-template' and stack_owned:
-                self.assertEqual(arguments[offset + 2:offset + 6], ['--stack-name', 'fixture-stack-id', '--template-stage', 'Original'])
-                reply = {'TemplateBody': template if updated else json.dumps(template)}
-            elif operation == 'create-change-set' and stack_owned:
-                self.assertEqual(arguments[arguments.index('--change-set-type') + 1], 'UPDATE')
-                self.assertEqual(arguments[arguments.index('--stack-name') + 1], 'fixture-stack-id')
-                values = cast(object, json.loads(arguments[arguments.index('--parameters') + 1]))
-                self.assertCountEqual(ledger.rows({'parameters': values}, 'parameters'),
-                    [{'ParameterKey': key, 'UsePreviousValue': True} for key in live_parameters])
-                body = arguments[arguments.index('--template-body') + 1]
-                pending_template = ledger.mapping(cast(object, json.loads(Path(body.removeprefix('file://')).read_bytes())))
-                self.assertEqual(pending_template, {**template, 'Resources': {
-                    **ledger.mapping(template['Resources']), 'ScalerPolicy': ledger.mapping(current['Resources'])['ScalerPolicy']}})
-            elif operation == 'describe-change-set':
-                effective = dict(live_parameters)
-                if changed_scaler_user:
-                    effective['ScalerUser'] = changed_scaler_user
-                reply = {'Status': change_status, 'Changes': [{'ResourceChange': change} for change in changes],
-                         'Parameters': [{'ParameterKey': key, 'ParameterValue': value} for key, value in effective.items()]}
-                if stack_owned and not changed_scaler_user:
-                    reply['Parameters'] = [{'ParameterKey': key, 'UsePreviousValue': True} for key in live_parameters]
-                if change_status == 'FAILED':
-                    reply['StatusReason'] = "The submitted information didn't contain changes."
-                if next_token:
-                    reply['NextToken'] = next_token
-            elif operation == 'execute-change-set':
-                self.assertIsNotNone(env)
-                assert env is not None
-                self.assertEqual(env['AWS_MAX_ATTEMPTS'], '1')
-                if execution_error:
-                    return subprocess.CompletedProcess(arguments, 1, '', execution_error)
-                if execution == 'refused':
-                    return subprocess.CompletedProcess(arguments, 1, '',
-                        'An error occurred (AccessDenied) when calling the ExecuteChangeSet operation '
-                        + '(reached max retries: 0): Fixture refusal')
-                if execution == 'timeout':
-                    raise subprocess.TimeoutExpired('fixture execution', timeout)
-                if execution == 'unknown':
-                    return subprocess.CompletedProcess(arguments, 0, '[]', '')
-            elif operation == 'wait' and arguments[offset + 2] == 'stack-update-complete':
-                self.assertEqual(remote.read_record(self.setup_path), saved)
-                self.assertEqual(self.scaler_calls, [('before', action) for action in self.PROBE_OPERATIONS])
-                if fail_update:
-                    return subprocess.CompletedProcess(arguments, 1, '', 'fixture update failed')
-                template = pending_template
-                updated = True
-            elif operation not in ('create-change-set', 'execute-change-set', 'delete-change-set', 'wait'):
-                raise AssertionError('Unexpected CloudFormation operation: ' + operation)
-            return subprocess.CompletedProcess(arguments, 0, json.dumps(reply), '')
-
-        if admin_spot_error:
-            _ = self.enterContext(mock.patch.object(aws_cli, 'subprocess', SimpleNamespace(run=execute)))
-
-        def admin_api(settings: aws_config.DeploymentSettings, *, single_attempt: bool = False) -> aws_cli.AwsCli:
-            executor = subject.admin.executor(aws_cli.execute_command if admin_spot_error else execute,
-                                              single_attempt=single_attempt)
-            return aws_cli.AwsCli(settings.profile, settings.region, settings.timeout_s, executor)
-
-        _ = self.enterContext(mock.patch.object(deploy.Deployment, '_api', side_effect=admin_api))
-        return subject, live_parameters
-
-    def run_hana_setup_cli(self, subject: deploy.Deployment) -> tuple[int, str, str]:
-        argv = ['deploy.py', 'hana-setup', '--approve-resources']
-        output, errors = StringIO(), StringIO()
-        child = deploy.Deployment(self.settings, self.state, subject.output / 'hana', clock=self.clock)
-        with mock.patch.object(sys, 'argv', argv), redirect_stdout(output), redirect_stderr(errors), \
-                mock.patch.object(deploy, 'Deployment', side_effect=(subject, child)):
-            status = deploy.main()
-        return status, output.getvalue(), errors.getvalue()
-
-    def test_scaler_policy_limits_instance_attribute_changes_to_hana_tags(self) -> None:
-        template = ledger.mapping(cast(object, json.loads(deploy.HANA_TEMPLATE.read_text())))
-        policy = ledger.mapping(ledger.mapping(ledger.mapping(template['Resources'])['ScalerPolicy'])['Properties'])
-        statements = ledger.rows(ledger.mapping(policy['PolicyDocument']), 'Statement')
-        action = 'ec2:ModifyInstanceAttribute'
-        attribute_statements: list[dict[str, object]] = []
-        for row in statements:
-            actions = row.get('Action')
-            if actions == action or (isinstance(actions, list) and action in cast(list[object], actions)):
-                attribute_statements.append(row)
-        statement, = attribute_statements
-        self.assertEqual(statement['Action'], [action])
-        self.assertEqual(statement['Condition'], {
-            'StringEquals': {'ec2:ResourceTag/HanaDeployment': {'Ref': 'DeploymentId'},
-                             'ec2:ResourceTag/Workload': 'hana'},
-        })
-
-    def test_hana_setup_updates_only_iam_policies_and_saves_the_template_hash(self) -> None:
-        subject, parameters = self.policy_update_fixture([{
-            'LogicalResourceId': 'ScalerPolicy', 'ResourceType': 'AWS::IAM::ManagedPolicy',
-            'Action': 'Modify', 'Replacement': 'False',
-        }])
-        saved = remote.read_record(self.setup_path)
-        evidence = self.book.read_snapshot()
-
-        output = StringIO()
-        with redirect_stdout(output):
-            self.assertFalse(subject.hana_setup())
-            self.assertEqual(self.calls, [])
-            self.assertEqual(self.scaler_calls, [])
-            self.assertEqual(remote.read_record(self.setup_path), saved)
-            self.assertTrue(subject.hana_setup(approve_resources=True))
-
-        lines = [line for line in output.getvalue().splitlines() if line.startswith('hana-setup probe:')]
-        passed = [f'hana-setup probe: {action}: pass' for action in self.PROBE_OPERATIONS]
-        self.assertEqual(lines, ['hana-setup probe: before the policy update', *passed,
-                                 'hana-setup probe: after the policy update', *passed])
-        self.assertEqual(self.scaler_calls,
-                         [(phase, action) for phase in ('before', 'after') for action in self.PROBE_OPERATIONS])
-        operations = [call[call.index('cloudformation') + 1] for call in self.calls]
-        self.assertEqual(operations, ['describe-stacks', 'describe-stacks', 'create-change-set', 'wait',
-                                     'describe-change-set', 'execute-change-set', 'wait'])
-        for call in self.calls[2:]:
-            self.assertEqual(call[call.index('--stack-name') + 1], 'fixture-stack-id')
-        create = self.calls[operations.index('create-change-set')]
-        self.assertEqual(create[create.index('--change-set-type') + 1], 'UPDATE')
-        values = cast(object, json.loads(create[create.index('--parameters') + 1]))
-        self.assertCountEqual(ledger.rows({'parameters': values}, 'parameters'),
-                              [{'ParameterKey': key, 'UsePreviousValue': True} for key in parameters])
-        self.assertEqual(remote.read_record(self.setup_path),
-                         {**saved, 'template_sha256': sha256(deploy.HANA_TEMPLATE.read_bytes()).hexdigest()})
-        self.assertEqual(self.book.read_snapshot(), evidence)
-
-    def test_hana_setup_updates_a_version_one_stack_owned_box_then_runs_as_a_no_op(self) -> None:
-        subject, _ = self.policy_update_fixture([{
-            'LogicalResourceId': 'ScalerPolicy', 'ResourceType': 'AWS::IAM::ManagedPolicy',
-            'Action': 'Modify', 'Replacement': 'False',
-        }], stack_owned=True)
-        saved = remote.read_record(self.setup_path)
-        lifecycle = self.setup_path.with_name('lifecycle.json')
-        registration = lifecycle.read_bytes()
-        self.assertEqual(set(saved), {'bucket', 'data_volume', 'deployment', 'generation', 'instance',
-            'parameters_sha256', 'region', 'requested', 'spot_request', 'stack', 'template_sha256', 'version'})
-        self.assertEqual(saved['version'], 1)
-        self.assertIs(saved['requested'], True)
-        self.assertFalse((subject.output / 'hana').exists())
-
-        with redirect_stdout(StringIO()) as output:
-            self.assertTrue(subject.hana_setup(approve_resources=True))
-        passed = [f'hana-setup probe: {action}: pass' for action in self.PROBE_OPERATIONS]
-        self.assertEqual([line for line in output.getvalue().splitlines() if line.startswith('hana-setup probe:')],
-                         ['hana-setup probe: before the policy update', *passed,
-                          'hana-setup probe: after the policy update', *passed])
-        checks = [('cloudformation', 'describe-stacks'), ('ec2', 'describe-instances'),
-                  ('ec2', 'describe-volumes'), ('cloudformation', 'get-template')]
-        probes = [('configure', 'export-credentials'), ('ec2', 'describe-instances'),
-                  ('ec2', 'describe-spot-instance-requests'), ('ec2', 'describe-instance-attribute'),
-                  ('ec2', 'modify-instance-attribute --dry-run'), ('ec2', 'start-instances --dry-run'),
-                  ('ec2', 'stop-instances --dry-run'), ('s3api', 'put-object'), ('s3api', 'get-object')]
-        self.assertEqual(self.policy_calls, [*checks, *probes, ('cloudformation', 'describe-stacks'),
-            ('cloudformation', 'create-change-set'), ('cloudformation', 'wait change-set-create-complete'),
-            ('cloudformation', 'describe-change-set'), ('cloudformation', 'execute-change-set'),
-            ('cloudformation', 'wait stack-update-complete'), *probes])
-        patched = self.stack_owned_hana_template()
-        current = ledger.mapping(cast(object, json.loads(deploy.HANA_TEMPLATE.read_bytes())))
-        ledger.mapping(patched['Resources'])['ScalerPolicy'] = ledger.mapping(current['Resources'])['ScalerPolicy']
-        expected = {**saved, 'template_sha256': sha256(json.dumps(patched, sort_keys=True).encode()).hexdigest()}
-        self.assertEqual(remote.read_record(self.setup_path), expected)
-        self.assertEqual(lifecycle.read_bytes(), registration)
-
-        self.policy_calls.clear()
-        with redirect_stdout(StringIO()) as output:
-            self.assertTrue(subject.hana_setup(approve_resources=True))
-        self.assertIn('The Hana scaler policy is current.', output.getvalue())
-        self.assertEqual([line for line in output.getvalue().splitlines() if line.startswith('hana-setup probe:')], passed)
-        self.assertEqual(self.policy_calls, [*checks, *probes])
-        self.assertEqual(remote.read_record(self.setup_path), expected)
-        self.assertEqual(lifecycle.read_bytes(), registration)
-
-    def test_hana_setup_probes_a_version_one_box_after_a_no_change_response(self) -> None:
-        subject, _ = self.policy_update_fixture([], change_status='FAILED', stack_owned=True)
-        with redirect_stdout(StringIO()) as output:
-            self.assertTrue(subject.hana_setup(approve_resources=True))
-        self.assertIn('The Hana scaler policy is current.', output.getvalue())
-        self.assertEqual(self.scaler_calls, [('before', action) for _ in range(2) for action in self.PROBE_OPERATIONS])
-        self.assertIn(('cloudformation', 'delete-change-set'), self.policy_calls)
-        self.assertNotIn(('cloudformation', 'execute-change-set'), self.policy_calls)
-
-    def test_hana_setup_refuses_other_old_records_with_resources(self) -> None:
-        subject, _ = self.policy_update_fixture([], stack_owned=True)
-        saved = remote.read_record(self.setup_path)
-        cases: list[tuple[str, dict[str, object]]] = [
-            (f'generation={value!r}', {**saved, 'generation': value})
-            for value in (None, True, 1.0, '1', -1)
-        ]
-        cases.extend((f'extra {key}', {**saved, key: None}) for key in (
-            'pending_launch', 'pending_volume', 'launch_template', 'security_group',
-            'instance_type', 'zone', 'subnet', 'stop_pending', 'spot_max_price', 'unexpected',
-        ))
-        cases.extend((f'missing {key}', {name: value for name, value in saved.items() if name != key})
-                     for key in ('generation', 'bucket', 'parameters_sha256'))
-        cases.extend((
-            ('wrong version', {**saved, 'version': 0}),
-            ('wrong version type', {**saved, 'version': True}),
-            ('wrong instance type', {**saved, 'instance': []}),
-        ))
-        for name, record in cases:
-            with self.subTest(name=name):
-                write_text_atomic(self.setup_path, json.dumps(record))
-                with redirect_stdout(StringIO()), self.assertRaisesRegex(
-                        deploy.DeploymentRefused, 'uses stack-owned resources'):
-                    _ = subject.hana_setup(approve_resources=True)
-                self.assertEqual(self.policy_calls, [])
-                self.assertEqual(remote.read_record(self.setup_path), record)
-
-    def test_hana_setup_refuses_a_stack_owned_box_with_a_different_scaler_user(self) -> None:
-        subject, parameters = self.policy_update_fixture([], stack_owned=True)
-        saved = self.setup_path.read_bytes()
-        parameters['ScalerUser'] = 'fixture-other-scaler'
-        with redirect_stdout(StringIO()), self.assertRaisesRegex(deploy.DeploymentRefused, 'scaler user differs'):
-            _ = subject.hana_setup(approve_resources=True)
-        self.assertEqual(self.policy_calls, [('cloudformation', 'describe-stacks')])
-        self.assertEqual(self.scaler_calls, [])
-        self.assertEqual(self.setup_path.read_bytes(), saved)
-
-    def test_hana_setup_refuses_to_change_a_stack_owned_disk_attachment(self) -> None:
-        subject, _ = self.policy_update_fixture([{
-            'LogicalResourceId': 'DataAttachment', 'ResourceType': 'AWS::EC2::VolumeAttachment',
-            'Action': 'Modify', 'Replacement': 'False',
-        }], stack_owned=True)
-        saved = self.setup_path.read_bytes()
-        with redirect_stdout(StringIO()), self.assertRaisesRegex(deploy.DeploymentRefused, 'only IAM policy modifications'):
-            _ = subject.hana_setup(approve_resources=True)
-        self.assertEqual(self.policy_calls[-2:], [('cloudformation', 'describe-change-set'),
-                                                ('cloudformation', 'delete-change-set')])
-        self.assertNotIn(('cloudformation', 'execute-change-set'), self.policy_calls)
-        self.assertEqual(self.setup_path.read_bytes(), saved)
-
-    def test_hana_probe_reports_all_calls_after_a_failed_user_data_read(self) -> None:
-        subject, _ = self.policy_update_fixture([{
-            'LogicalResourceId': 'ScalerPolicy', 'ResourceType': 'AWS::IAM::ManagedPolicy',
-            'Action': 'Modify', 'Replacement': 'False',
-        }], scaler_faults={('before', 'describe-instance-attribute'): 'UnauthorizedOperation'})
-        output = StringIO()
-        with redirect_stdout(output):
-            self.assertTrue(subject.hana_setup(approve_resources=True))
-
-        lines = [line for line in output.getvalue().splitlines() if line.startswith('hana-setup probe:')]
-        passed = [f'hana-setup probe: {action}: pass' for action in self.PROBE_OPERATIONS]
-        before = [line if action != 'describe-instance-attribute' else
-                  'hana-setup probe: describe-instance-attribute: fail (UnauthorizedOperation)'
-                  for action, line in zip(self.PROBE_OPERATIONS, passed, strict=True)]
-        self.assertEqual(lines, ['hana-setup probe: before the policy update', *before,
-                                 'hana-setup probe: after the policy update', *passed])
-        self.assertNotIn('private diagnostic', output.getvalue())
-
-    def test_hana_setup_exits_one_when_the_last_probe_run_has_a_failure(self) -> None:
-        for operation, code, bad_readback in (
-            ('start-instances', 'UnauthorizedOperation', False),
-            ('stop-instances', 'IncorrectInstanceState', False),
-            ('start-instances', '', False),
-            ('get-object', '', True),
-        ):
-            with self.subTest(operation=operation, code=code, bad_readback=bad_readback):
-                self.scaler_calls.clear()
-                subject, _ = self.policy_update_fixture([{
-                    'LogicalResourceId': 'ScalerPolicy', 'ResourceType': 'AWS::IAM::ManagedPolicy',
-                    'Action': 'Modify', 'Replacement': 'False',
-                }], scaler_faults={('after', operation): code}, bad_readback=bad_readback)
-                status, output, errors = self.run_hana_setup_cli(subject)
-                self.assertEqual(status, 1)
-                self.assertEqual(errors, '')
-                after = output.split('hana-setup probe: after the policy update\n')[1]
-                detail = f' ({code})' if code else ''
-                self.assertEqual(after.splitlines(), [f'hana-setup probe: {action}: '
-                    + (f'fail{detail}' if action == operation else 'pass') for action in self.PROBE_OPERATIONS])
-                self.assertEqual(remote.read_record(self.setup_path)['template_sha256'],
-                                 sha256(deploy.HANA_TEMPLATE.read_bytes()).hexdigest())
-
-    def test_hana_setup_discards_non_policy_changes_and_replacements(self) -> None:
-        changes: list[dict[str, object]] = []
-        subject, _parameters = self.policy_update_fixture(changes)
-        saved = self.setup_path.read_bytes()
-        evidence = self.book.read_snapshot()
-        kinds = {'Instance': 'AWS::EC2::Instance', 'DataVolume': 'AWS::EC2::Volume', 'ControlBucket': 'AWS::S3::Bucket'}
-        unsafe = [(name, kind, 'Modify', replacement) for name, kind in kinds.items() for replacement in ('False', 'True')]
-        unsafe.extend(('ScalerPolicy', 'AWS::IAM::ManagedPolicy', action, replacement) for action, replacement in (
-            ('Add', 'False'), ('Remove', 'False'), ('Modify', 'True'), ('Modify', 'Conditional'), ('Modify', '')))
-
-        for name, kind, action, replacement in unsafe:
-            with self.subTest(name=name, action=action, replacement=replacement):
-                change: dict[str, object] = {'LogicalResourceId': name, 'ResourceType': kind, 'Action': action}
-                if replacement:
-                    change['Replacement'] = replacement
-                changes[:] = [
-                    {'LogicalResourceId': 'FixturePolicy', 'ResourceType': 'AWS::IAM::ManagedPolicy',
-                     'Action': 'Modify', 'Replacement': 'False'},
-                    change,
-                ]
-                self.calls.clear()
-                with redirect_stdout(StringIO()), self.assertRaisesRegex(deploy.DeploymentRefused, 'IAM policy|replacement'):
-                    _ = subject.hana_setup(approve_resources=True)
-                operations = [call[call.index('cloudformation') + 1] for call in self.calls]
-                self.assertNotIn('execute-change-set', operations)
-                self.assertEqual(operations[-2:], ['describe-change-set', 'delete-change-set'])
-                create = self.calls[operations.index('create-change-set')]
-                delete = self.calls[-1]
-                self.assertEqual(delete[delete.index('--change-set-name') + 1], create[create.index('--change-set-name') + 1])
-                self.assertEqual(self.setup_path.read_bytes(), saved)
-                self.assertEqual(self.book.read_snapshot(), evidence)
-
-    def test_hana_setup_policy_update_refuses_changed_parameters(self) -> None:
-        subject, parameters = self.policy_update_fixture([])
-        saved = self.setup_path.read_bytes()
-        text_setting(self.workload, 'spot_max_usd_per_hour', str(Decimal(parameters['SpotMaxPrice']) / 2))
-        _ = subject.prepare_hana()
-
-        with redirect_stdout(StringIO()), self.assertRaisesRegex(deploy.DeploymentRefused, 'parameters or region changed'):
-            _ = subject.hana_setup(approve_resources=True)
-
-        self.assertEqual([call[call.index('cloudformation') + 1] for call in self.calls], ['describe-stacks'])
-        self.assertEqual(self.setup_path.read_bytes(), saved)
-
-    def test_hana_policy_update_refuses_changed_live_parameters(self) -> None:
-        subject, live_parameters = self.policy_update_fixture([])
-        saved = self.setup_path.read_bytes()
-        live_parameters['ScalerUser'] = 'fixture-other-scaler'
-
-        with redirect_stdout(StringIO()), self.assertRaisesRegex(deploy.DeploymentRefused, 'live Hana stack parameters differ'):
-            _ = subject.hana_setup(approve_resources=True)
-
-        self.assertEqual([call[call.index('cloudformation') + 1] for call in self.calls], ['describe-stacks', 'describe-stacks'])
-        self.assertEqual(self.setup_path.read_bytes(), saved)
-
-    def test_hana_policy_update_discards_changed_effective_parameters(self) -> None:
-        subject, _ = self.policy_update_fixture([{
-            'LogicalResourceId': 'ScalerPolicy', 'ResourceType': 'AWS::IAM::ManagedPolicy',
-            'Action': 'Modify', 'Replacement': 'False',
-        }], changed_scaler_user='fixture-new-scaler')
-        saved = self.setup_path.read_bytes()
-
-        with redirect_stdout(StringIO()), self.assertRaisesRegex(deploy.DeploymentRefused, 'change set parameters differ'):
-            _ = subject.hana_setup(approve_resources=True)
-
-        operations = [call[call.index('cloudformation') + 1] for call in self.calls]
-        self.assertEqual(operations[-2:], ['describe-change-set', 'delete-change-set'])
-        self.assertNotIn('execute-change-set', operations)
-        self.assertEqual(self.setup_path.read_bytes(), saved)
-
-    def test_hana_policy_update_refuses_when_the_lifecycle_stays_busy(self) -> None:
-        subject, _ = self.policy_update_fixture([])
-        subject.pause = self.advance_pause
-        path = self.setup_path.with_name('lifecycle.json')
-        lifecycle = remote.read_record(path)
-        busy_values: tuple[dict[str, object], ...] = (
-            {'state': 'ready'}, {'claims': [{'execution': 'fixture-claim'}]},
-            {'start': {'token': 'fixture-start'}}, {'operation': {'action': 'start'}},
-        )
-        for values in busy_values:
-            with self.subTest(values=values):
-                self.calls.clear()
-                write_text_atomic(path, json.dumps({**lifecycle, **values}))
-                state = values.get('state', 'idle-stopped')
-                holder = 'unrecorded' if 'claims' in values else 'none'
-                with redirect_stdout(StringIO()) as output, mock.patch.object(time, 'monotonic', self.clock), \
-                        self.assertRaisesRegex(deploy.DeploymentRefused,
-                            rf'still busy after 45 s \(state {state}, claim holder {holder}\).*again when the box is idle'):
-                    _ = subject.hana_setup(approve_resources=True)
-                self.assertIn('waiting up to 45 s for Hana to become idle', output.getvalue())
-                self.assertEqual(self.instance_reads, [])
-                self.assertEqual(self.scaler_calls, [])
-                self.assertEqual(self.policy_calls, [])
-
-    def test_hana_setup_takes_the_box_at_the_deadline_and_holds_it_through_the_probe(self) -> None:
-        subject, _ = self.policy_update_fixture([{
-            'LogicalResourceId': 'ScalerPolicy', 'ResourceType': 'AWS::IAM::ManagedPolicy',
-            'Action': 'Modify', 'Replacement': 'False',
-        }], stack_owned=True, current_guest_image=True)
-        controller = hana_box.HanaController(self.state, self.settings, self.workload, hana_box.ProviderNotInstalled(),
-                                            clock=self.clock)
-        path = self.setup_path.with_name('lifecycle.json')
-        idle = path.read_bytes()
-        self.assertIsInstance(controller.request('fixture-live-claim'), hana_box.ClaimCommitted)
-        lifecycle = remote.read_record(path)
-        write_text_atomic(path, json.dumps(lifecycle | {'state': 'starting'}))
-        live_claim, = ledger.rows(lifecycle, 'claims')
-        pauses: list[float] = []
-
-        def advance(seconds: float) -> None:
-            self.assertEqual(self.policy_calls, [])
-            self.assertIsInstance(controller.inspect(), hana_box.HanaLifecycleEvidence)
-            pauses.append(seconds)
-            self.advance_pause(seconds)
-            if len(pauses) == 1:
-                write_text_atomic(path, json.dumps(lifecycle | {
-                    'state': 'ready', 'claims': [live_claim | {'active': True}],
-                }))
-            elif len(pauses) == 3:
-                _ = path.write_bytes(idle)
-
-        original_probe = subject._probe_hana_scaler  # pyright: ignore[reportPrivateUsage]
-
-        subject.pause = advance
-        with ThreadPoolExecutor(max_workers=1) as worker:
-            def check_claim(provider: AwsHanaProvider, identity: hana_box.DeploymentIdentity) -> bool:
-                claim = worker.submit(controller.request, 'fixture-late-claim')
-                self.assertIsInstance(claim.result(timeout=5), hana_box.HanaResourcesHeld)
-                self.assertIsInstance(worker.submit(controller.tick).result(timeout=5), hana_box.HanaResourcesHeld)
-                self.assertEqual(path.read_bytes(), idle)
-                return original_probe(provider, identity)
-
-            with mock.patch.object(time, 'monotonic', self.clock), \
-                    mock.patch.object(subject, '_probe_hana_scaler', side_effect=check_claim) as probe:
-                status, output, errors = self.run_hana_setup_cli(subject)
-        self.assertEqual((status, errors), (0, ''), output)
-        self.assertEqual(pauses, [15, 15, 15])
-        self.assertEqual([line for line in output.splitlines() if line.startswith('hana-setup:')][:4], [
-            'hana-setup: waiting up to 45 s for Hana to become idle (state starting, claim holder local process).',
-            'hana-setup: still waiting for Hana (state ready, claim holder local process, 15 s of 45 s).',
-            'hana-setup: still waiting for Hana (state ready, claim holder local process, 30 s of 45 s).',
-            'hana-setup: Hana is idle-stopped. Setup holds the box.',
-        ])
-        self.assertEqual(probe.call_count, 2)
-        self.assertIn(('cloudformation', 'execute-change-set'), self.policy_calls)
-        self.assertIsInstance(controller.request('fixture-late-claim'), hana_box.ClaimCommitted)
-
-    def test_exclusive_commands_refuse_while_approved_hana_setup_holds_the_box(self) -> None:
-        subject, _ = self.policy_update_fixture([], stack_owned=True)
-        unexpected_aws = mock.Mock(side_effect=AssertionError('Unexpected AWS call'))
-        plan = plan_run.PlanRun(unexpected_aws, unexpected_aws, unexpected_aws)
-        planned = deploy.Deployment(self.settings, self.state, self.root / 'plan', mode=plan)
-        image = hana_image.BuiltImage('fixture-image', self.root, self.root / 'image.raw', 'raw', 'uefi', 1024)
-        operations: tuple[tuple[str, Callable[[], object]], ...] = (
-            ('hana-down', lambda: subject.hana_down(approve_destroy=True)),
-            ('hana-image', lambda: subject.hana_image(self.root, approve_resources=True)),
-            ('hana-setup', lambda: subject.hana_setup(approve_resources=True)),
-            ('hana-setup --plan', planned.hana_setup),
-            ('prepare --workload hana', subject.prepare_hana),
-            ('prepare', subject.prepare),
-            ('apply', lambda: subject.apply(approve_resources=True)),
-            ('down', lambda: subject.down(approve_destroy=True)),
-        )
-
-        def check_competing_commands(*_arguments: object) -> bool:
-            with (mock.patch.object(subject, '_api', side_effect=AssertionError('Unexpected AWS call')) as api,
-                    mock.patch.object(subject, 'pause', side_effect=AssertionError('Unexpected idle wait')),
-                    mock.patch.object(hana_image, 'read_built', return_value=image)):
-                for name, operation in operations:
-                    with self.subTest(command=name), self.assertRaisesRegex(deploy.HanaControlRefused,
-                            f'^{name}: Another command is using the Hana resources. '
-                            + r'Run the same command again when that command ends\.$'):
-                        _ = operation()
-                api.assert_not_called()
-                unexpected_aws.assert_not_called()
-            return True
-
-        with (redirect_stdout(StringIO()),
-                mock.patch.object(subject, '_update_stack_owned_hana', side_effect=check_competing_commands) as update):
-            self.assertTrue(subject.hana_setup(approve_resources=True))
-        update.assert_called_once()
-        self.assertEqual(self.calls, [])
-        self.assertEqual(self.policy_calls, [])
-        self.assertEqual(self.scaler_calls, [])
-
-    def test_hana_setup_rejects_a_wait_that_cannot_cover_the_warm_idle_and_stop_intervals(self) -> None:
-        subject, _ = self.policy_update_fixture([])
-        for timeout in ('34', '35'):
-            with self.subTest(timeout=timeout), redirect_stdout(StringIO()):
-                numeric_settings(self.workload, {'setup_idle_wait_timeout_s': timeout})
-                with self.assertRaisesRegex(deploy.HanaSetupTimingRefused,
-                        'setup_idle_wait_timeout_s must exceed idle_stop_seconds plus stop_wait_timeout_s'):
-                    _ = subject.hana_setup(approve_resources=True)
-                self.assertEqual(self.calls, [])
-        numeric_settings(self.workload, {'setup_idle_wait_timeout_s': '36'})
-        self.assertEqual(deploy.HanaSetupTiming.read(conf.read(self.workload)).idle_wait_s, 36)
-
-    def test_hana_setup_interrupt_while_waiting_leaves_the_lifecycle_and_aws_untouched(self) -> None:
-        subject, _ = self.policy_update_fixture([], stack_owned=True)
-        path = self.setup_path.with_name('lifecycle.json')
-        write_text_atomic(path, json.dumps(remote.read_record(path) | {'state': 'ready'}))
-        busy = path.read_bytes()
-
-        def interrupt(_seconds: float) -> None:
-            raise KeyboardInterrupt
-
-        subject.pause = interrupt
-        status, output, errors = self.run_hana_setup_cli(subject)
-        self.assertEqual(status, 130)
-        self.assertIn('waiting up to 45 s for Hana to become idle', output)
-        self.assertEqual(errors, 'hana-setup: interrupted\n')
-        self.assertEqual(self.policy_calls, [])
-        self.assertEqual(path.read_bytes(), busy)
-        with file_lock.exclusive(self.state / 'controller.lock', wait=False) as result:
-            self.assertIs(result, file_lock.LockResult.ACQUIRED)
-
-    def test_hana_policy_update_requires_the_live_instance_to_be_stopped(self) -> None:
-        subject, _ = self.policy_update_fixture([], live_state='running')
-
-        with redirect_stdout(StringIO()), self.assertRaisesRegex(deploy.DeploymentRefused, 'stopped.*again when the box is idle'):
-            _ = subject.hana_setup(approve_resources=True)
-
-        self.assertEqual(len(self.instance_reads), 1)
-        self.assertEqual(self.scaler_calls, [])
-        self.assertEqual([call[call.index('cloudformation') + 1] for call in self.calls], ['describe-stacks'])
-
-    def test_hana_policy_update_requires_saved_identities_and_lifecycle_registration(self) -> None:
-        subject, _parameters = self.policy_update_fixture([])
-        saved = remote.read_record(self.setup_path)
-
-        for key in ('instance', 'data_volume', 'bucket'):
-            with self.subTest(key=key):
-                write_text_atomic(self.setup_path, json.dumps({name: value for name, value in saved.items() if name != key}))
-                self.calls.clear()
-                with redirect_stdout(StringIO()), self.assertRaisesRegex(deploy.DeploymentRefused, f'lacks {key}'):
-                    _ = subject.hana_setup(approve_resources=True)
-                self.assertEqual([call[call.index('cloudformation') + 1] for call in self.calls], ['describe-stacks'])
-
-        write_text_atomic(self.setup_path, json.dumps(saved))
-        self.setup_path.with_name('lifecycle.json').unlink()
-        self.calls.clear()
-        with redirect_stdout(StringIO()), self.assertRaisesRegex(deploy.DeploymentRefused, 'no lifecycle registration'):
-            _ = subject.hana_setup(approve_resources=True)
-        self.assertEqual([call[call.index('cloudformation') + 1] for call in self.calls], ['describe-stacks'])
-        self.assertEqual(remote.read_record(self.setup_path), saved)
-
-    def test_hana_policy_update_refuses_changed_resource_identities(self) -> None:
-        subject, _parameters = self.policy_update_fixture([])
-        saved = remote.read_record(self.setup_path)
-        saved['bucket'] = 'fixture-other-bucket'
-        write_text_atomic(self.setup_path, json.dumps(saved))
-
-        with redirect_stdout(StringIO()), self.assertRaisesRegex(deploy.DeploymentRefused, 'resource identities changed'):
-            _ = subject.hana_setup(approve_resources=True)
-
-        self.assertEqual([call[call.index('cloudformation') + 1] for call in self.calls], ['describe-stacks'])
-        self.assertEqual(remote.read_record(self.setup_path), saved)
-
-    def test_hana_policy_update_refuses_a_changed_disk_attachment(self) -> None:
-        subject, _parameters = self.policy_update_fixture([], volume_device='/dev/sdg')
-        saved = self.setup_path.read_bytes()
-
-        with redirect_stdout(StringIO()), self.assertRaisesRegex(deploy.DeploymentRefused, 'retained Hana data attachment'):
-            _ = subject.hana_setup(approve_resources=True)
-
-        self.assertEqual(self.scaler_calls, [])
-        self.assertEqual([call[call.index('cloudformation') + 1] for call in self.calls], ['describe-stacks'])
-        self.assertEqual(self.setup_path.read_bytes(), saved)
-
-    def test_hana_policy_update_refuses_stale_preparation(self) -> None:
-        subject, _parameters = self.policy_update_fixture([])
-        saved = self.setup_path.read_bytes()
-        self.clock.advance(301)
-
-        with redirect_stdout(StringIO()), self.assertRaisesRegex(deploy.DeploymentRefused, 'preparation expired'):
-            _ = subject.hana_setup(approve_resources=True)
-
-        self.assertEqual(self.calls, [])
-        self.assertEqual(self.setup_path.read_bytes(), saved)
-
-    def test_hana_policy_update_refuses_changed_region(self) -> None:
-        subject, _parameters = self.policy_update_fixture([])
-        saved = self.setup_path.read_bytes()
-        text_setting(self.workload, 'region', 'us-east-1')
-        text_setting(self.workload, 'availability_zone', 'us-east-1b')
-        _ = subject.prepare_hana()
-
-        with redirect_stdout(StringIO()), self.assertRaisesRegex(deploy.DeploymentRefused, 'parameters or region changed'):
-            _ = subject.hana_setup(approve_resources=True)
-
-        self.assertEqual([call[call.index('cloudformation') + 1] for call in self.calls], ['describe-stacks'])
-        self.assertEqual(self.setup_path.read_bytes(), saved)
-
-    def test_hana_policy_update_refuses_a_stack_that_disappears(self) -> None:
-        subject, _parameters = self.policy_update_fixture([], stack_disappears=True)
-        saved = self.setup_path.read_bytes()
-
-        with redirect_stdout(StringIO()), self.assertRaisesRegex(deploy.DeploymentRefused, 'stack is absent'):
-            _ = subject.hana_setup(approve_resources=True)
-
-        self.assertEqual([call[call.index('cloudformation') + 1] for call in self.calls], ['describe-stacks', 'describe-stacks'])
-        self.assertEqual(self.setup_path.read_bytes(), saved)
-
-    def test_hana_policy_update_discards_a_paginated_change_set(self) -> None:
-        subject, _parameters = self.policy_update_fixture([{
-            'LogicalResourceId': 'ScalerPolicy', 'ResourceType': 'AWS::IAM::ManagedPolicy',
-            'Action': 'Modify', 'Replacement': 'False',
-        }], next_token='fixture-next-page')
-        saved = self.setup_path.read_bytes()
-
-        with redirect_stdout(StringIO()), self.assertRaisesRegex(deploy.DeploymentRefused, 'more than one page'):
-            _ = subject.hana_setup(approve_resources=True)
-
-        operations = [call[call.index('cloudformation') + 1] for call in self.calls]
-        self.assertIn('--no-paginate', self.calls[operations.index('describe-change-set')])
-        self.assertEqual(operations[-2:], ['describe-change-set', 'delete-change-set'])
-        self.assertNotIn('execute-change-set', operations)
-        create, delete = self.calls[operations.index('create-change-set')], self.calls[-1]
-        self.assertEqual(delete[delete.index('--change-set-name') + 1], create[create.index('--change-set-name') + 1])
-        self.assertEqual(delete[delete.index('--stack-name') + 1], 'fixture-stack-id')
-        self.assertEqual(self.setup_path.read_bytes(), saved)
-
-    def test_hana_policy_update_discards_empty_and_failed_change_sets(self) -> None:
-        for status in ('CREATE_COMPLETE', 'FAILED'):
-            with self.subTest(status=status):
-                subject, _parameters = self.policy_update_fixture([], change_status=status)
-                saved = self.setup_path.read_bytes()
-                self.calls.clear()
-
-                with redirect_stdout(StringIO()), self.assertRaisesRegex(deploy.DeploymentRefused, 'no changes|failed to create'):
-                    _ = subject.hana_setup(approve_resources=True)
-
-                operations = [call[call.index('cloudformation') + 1] for call in self.calls]
-                self.assertEqual(operations[-2:], ['describe-change-set', 'delete-change-set'])
-                self.assertNotIn('execute-change-set', operations)
-                self.assertFalse(any('stack-update-complete' in call for call in self.calls))
-                self.assertEqual(self.setup_path.read_bytes(), saved)
-
-    def test_hana_policy_update_discards_a_definitely_refused_execution(self) -> None:
-        subject, _parameters = self.policy_update_fixture([{
-            'LogicalResourceId': 'ScalerPolicy', 'ResourceType': 'AWS::IAM::ManagedPolicy',
-            'Action': 'Modify', 'Replacement': 'False',
-        }], execution='refused')
-        saved = self.setup_path.read_bytes()
-
-        with redirect_stdout(StringIO()), self.assertRaisesRegex(aws_cli.AwsUnavailable, 'AccessDenied'):
-            _ = subject.hana_setup(approve_resources=True)
-
-        operations = [call[call.index('cloudformation') + 1] for call in self.calls]
-        self.assertEqual(operations[-2:], ['execute-change-set', 'delete-change-set'])
-        execute, delete = self.calls[-2:]
-        self.assertEqual(delete[delete.index('--change-set-name') + 1], execute[execute.index('--change-set-name') + 1])
-        self.assertEqual(delete[delete.index('--stack-name') + 1], 'fixture-stack-id')
-        self.assertEqual(self.setup_path.read_bytes(), saved)
-
-    def test_hana_policy_update_keeps_a_change_set_with_an_uncertain_execution(self) -> None:
-        for execution in ('timeout', 'unknown'):
-            with self.subTest(execution=execution):
-                subject, _parameters = self.policy_update_fixture([{
-                    'LogicalResourceId': 'ScalerPolicy', 'ResourceType': 'AWS::IAM::ManagedPolicy',
-                    'Action': 'Modify', 'Replacement': 'False',
-                }], execution=execution)
-                saved = self.setup_path.read_bytes()
-                self.calls.clear()
-
-                with redirect_stdout(StringIO()), self.assertRaises(aws_cli.AwsUnavailable):
-                    _ = subject.hana_setup(approve_resources=True)
-
-                operations = [call[call.index('cloudformation') + 1] for call in self.calls]
-                self.assertEqual(operations[-1], 'execute-change-set')
-                self.assertNotIn('delete-change-set', operations)
-                self.assertEqual(self.setup_path.read_bytes(), saved)
-
-    def test_hana_policy_update_keeps_the_change_set_without_a_definite_first_attempt_refusal(self) -> None:
-        for error in (
-            'An error occurred (InvalidChangeSetStatus) when calling the ExecuteChangeSet operation (reached max retries: 2)',
-            'An error occurred (AccessDenied) when calling the DescribeChangeSet operation',
-            'An error occurred (InternalFailure) when calling the ExecuteChangeSet operation',
-        ):
-            with self.subTest(error=error):
-                self.calls.clear()
-                subject, _ = self.policy_update_fixture([{
-                    'LogicalResourceId': 'ScalerPolicy', 'ResourceType': 'AWS::IAM::ManagedPolicy',
-                    'Action': 'Modify', 'Replacement': 'False',
-                }], execution_error=error)
-                saved = self.setup_path.read_bytes()
-                with redirect_stdout(StringIO()), self.assertRaises(aws_cli.AwsUnavailable):
-                    _ = subject.hana_setup(approve_resources=True)
-                operations = [call[call.index('cloudformation') + 1] for call in self.calls]
-                self.assertEqual(operations[-1], 'execute-change-set')
-                self.assertNotIn('delete-change-set', operations)
-                self.assertEqual(self.setup_path.read_bytes(), saved)
-
-    def test_hana_setup_policy_update_failure_prints_the_update_error_and_keeps_the_old_hash(self) -> None:
-        subject, _parameters = self.policy_update_fixture([{
-            'LogicalResourceId': 'ScalerPolicy', 'ResourceType': 'AWS::IAM::ManagedPolicy',
-            'Action': 'Modify', 'Replacement': 'False',
-        }], fail_update=True)
-        saved = self.setup_path.read_bytes()
-        evidence = self.book.read_snapshot()
-
-        status, output, errors = self.run_hana_setup_cli(subject)
-
-        self.assertEqual(status, 1)
-        self.assertIn('hana-setup: updating the Hana IAM policy failed after', output)
-        self.assertEqual(errors, 'aws_deploy: fixture update failed\n')
-        self.assertEqual(self.scaler_calls, [('before', action) for action in self.PROBE_OPERATIONS])
-        self.assertEqual(self.calls[-1][self.calls[-1].index('cloudformation') + 1:][:2], ['wait', 'stack-update-complete'])
-        self.assertFalse(any('describe-stack-events' in call or 'delete-stack' in call for call in self.calls))
-        self.assertEqual(self.setup_path.read_bytes(), saved)
-        self.assertEqual(self.book.read_snapshot(), evidence)
-
-    def test_hana_setup_spot_lookup_reports_the_code_with_a_json_error_format_override(self) -> None:
-        subject, _ = self.policy_update_fixture([], admin_spot_error=
-            'An error occurred (InvalidSpotInstanceRequestID.NotFound) when calling the DescribeSpotInstanceRequests operation: '
-            + 'The request sir-0123456789abcdef0 was not found')
-        saved = remote.read_record(self.setup_path)
-        saved['template_sha256'] = sha256(deploy.HANA_TEMPLATE.read_bytes()).hexdigest()
-        write_text_atomic(self.setup_path, json.dumps(saved))
-
-        status, output, errors = self.run_hana_setup_cli(subject)
-
-        self.assertEqual(status, 1)
-        self.assertEqual(errors, 'aws_deploy: describe-spot-instance-requests: fail (InvalidSpotInstanceRequestID.NotFound)\n')
-        self.assertNotIn('sir-0123456789abcdef0', output)
-        self.assertEqual(self.scaler_calls, [])
-
-    def test_failed_hana_create_reports_resource_failure_and_retries_with_changed_ceiling(self) -> None:
-        fake = FakeEc2(launch_on_execute=True, fail_wait='stack-create-complete')
-        subject = self.subject(fake)
-        _ = subject.prepare_hana()
-
-        with redirect_stdout(StringIO()), self.assertRaises(aws_cli.AwsUnavailable) as failure:
-            _ = subject.hana_setup(approve_resources=True)
-        self.assertIn('Instance (AWS::EC2::Instance): CREATE_FAILED: No capacity in this zone', str(failure.exception))
-        self.assertLess(fake.operations.index('describe-stack-events'), fake.operations.index('delete-stack'))
-        self.assertFalse(self.setup_path.exists())
-        state = self.book.read_snapshot()
-        self.assertIsInstance(state.hana_compute[0].state, ledger.HanaExposureClosed)
-        self.assertIsInstance(state.hana_storage[0].state, ledger.HanaExposureClosed)
-
-        ceiling = str(state.hana_compute[0].usd_per_hour / 2)
-        text_setting(self.workload, 'spot_max_usd_per_hour', ceiling)
-        _ = subject.prepare_hana()
-        with redirect_stdout(StringIO()), self.assertRaisesRegex(aws_cli.AwsUnavailable, 'fixture rollback'):
-            _ = subject.hana_setup(approve_resources=True)
-        first, second = [call for call in self.calls if 'create-change-set' in call]
-        self.assertIn('CREATE', first)
-        self.assertIn('CREATE', second)
-        parameters = cast(object, json.loads(second[second.index('--parameters') + 1]))
-        self.assertIn({'ParameterKey': 'SpotMaxPrice', 'ParameterValue': ceiling},
-                      ledger.rows({'parameters': parameters}, 'parameters'))
-
-    def test_failed_hana_cleanup_keeps_the_setup_and_reservation(self) -> None:
-        fake = FakeEc2(launch_on_execute=True, fail_wait='stack-create-complete', fail='delete-volume')
-        subject = self.subject(fake)
-        _ = subject.prepare_hana()
-
-        with redirect_stdout(StringIO()), self.assertRaisesRegex(aws_cli.AwsUnavailable, 'did not remove what it made'):
-            _ = subject.hana_setup(approve_resources=True)
-        saved = remote.read_record(self.setup_path)
-        exposure, = self.book.read_snapshot().hana_compute
-        self.assertEqual(saved['generation'], exposure.generation)
-        self.assertIs(saved['requested'], True)
-        self.assertIsInstance(exposure.state, ledger.HanaExposureOpen)
-        self.assertFalse(fake.stack)
-        self.assertTrue(fake.disks)
-        fake.fail = ''
-        with redirect_stdout(StringIO()):
-            self.assertTrue(subject.hana_down(approve_destroy=True))
-        self.assertEqual(fake.leftovers(), ([], [], [], [], False))
-        self.assertFalse(self.setup_path.exists())
-        state = self.book.read_snapshot()
-        storage, = state.hana_storage
-        self.assertEqual(storage.state, ledger.HanaExposureClosed(self.clock.now))
-        charges = ledger.hana_intervals(state, self.clock.now, 0)
-        self.assertEqual(ledger.hana_intervals(state, self.clock.now + 3600, 0), charges)
-
-    def test_hana_create_timeout_before_rollback_keeps_the_setup_and_reservation(self) -> None:
-        fake = FakeEc2(launch_on_execute=True)
-        subject = self.subject(fake, waiter_timeout=True)
-        _ = subject.prepare_hana()
-
-        with redirect_stdout(StringIO()), self.assertRaisesRegex(aws_cli.AwsUnavailable, 'terminal rollback') as failure:
-            _ = subject.hana_setup(approve_resources=True)
-        self.assertNotIsInstance(failure.exception, deploy.HanaCreateRolledBack)
-        self.assertTrue(self.setup_path.exists())
-        state = self.book.read_snapshot()
-        self.assertIsInstance(state.hana_compute[0].state, ledger.HanaExposureOpen)
-        self.assertIsInstance(state.hana_storage[0].state, ledger.HanaExposureOpen)
-        self.assertTrue(fake.stack)
-        self.assertNotIn('delete-stack', fake.operations)
-
-    def test_failed_hana_create_deletes_resources_retained_by_stack_delete(self) -> None:
-        fake = FakeEc2(fail_wait='stack-create-complete')
-        subject = self.subject(fake, retain_on_delete=True)
-        _ = subject.prepare_hana()
-
-        with redirect_stdout(StringIO()), self.assertRaises(deploy.HanaCreateRolledBack):
-            _ = subject.hana_setup(approve_resources=True)
-
-        waited = fake.operations.index('wait stack-delete-complete')
-        self.assertGreater(fake.operations.index('delete-volume'), waited)
-        self.assertGreater(fake.operations.index('delete-bucket'), waited)
-        self.assertEqual(fake.leftovers(), ([], [], [], [], False))
-        self.assertFalse(self.setup_path.exists())
-        state = self.book.read_snapshot()
-        self.assertIsInstance(state.hana_compute[0].state, ledger.HanaExposureClosed)
-        self.assertIsInstance(state.hana_storage[0].state, ledger.HanaExposureClosed)
-
-    def test_hana_setup_clears_a_missing_stack_record_before_creating_again(self) -> None:
-        fake = FakeEc2(launch_on_execute=True, fail_wait='stack-create-complete')
-        _ = fake.launch(tagged=True)
-        created = self.clock.now
-        fake.create_retained()
-        fake.roll_back()
-        self.deleted_stacks['previous-stack'] = (created, fake.events.copy())
-        fake.events.clear()
-        subject = self.subject(fake)
-        previous_generation = self.write_leftover(subject)
-
-        output = StringIO()
-        with redirect_stdout(output), self.assertRaisesRegex(aws_cli.AwsUnavailable, 'fixture rollback'):
-            _ = subject.hana_setup(approve_resources=True)
-        self.assertIn('hana-setup: cleared the saved setup for the missing stack', output.getvalue())
-        create = fake.operations.index('create-change-set')
-        self.assertLess(fake.operations.index('wait instance-terminated'), create)
-        self.assertLess(fake.operations.index('delete-volume'), create)
-        self.assertLess(fake.operations.index('delete-bucket'), create)
-        price_read = next(index for index, call in enumerate(self.calls) if 'describe-spot-price-history' in call)
-        bucket_delete = next(index for index, call in enumerate(self.calls) if 'delete-bucket' in call)
-        create_call = next(index for index, call in enumerate(self.calls) if 'create-change-set' in call)
-        self.assertLess(bucket_delete, price_read)
-        self.assertLess(price_read, create_call)
-        self.assertEqual(fake.leftovers(), ([], [], [], [], False))
-        evidence = self.book.read_snapshot()
-        first, second = evidence.hana_compute
-        self.assertEqual(first.generation, previous_generation)
-        self.assertIsInstance(first.state, ledger.HanaExposureClosed)
-        self.assertGreater(second.generation, previous_generation)
-        self.assertIsInstance(evidence.hana_storage[0].state, ledger.HanaExposureClosed)
-
-    def test_hana_setup_cleans_up_a_missing_requested_stack_before_image_validation(self) -> None:
-        fake = FakeEc2()
-        fake.create_retained()
-        fake.roll_back()
-        self.deleted_stacks['previous-stack'] = (self.clock.now, fake.events.copy())
-        subject = self.subject(fake)
-        _ = self.write_leftover(subject)
-
-        with mock.patch.object(subject, '_validate_inputs', side_effect=aws_cli.AwsUnavailable('Image is unavailable')), \
-                redirect_stdout(StringIO()), self.assertRaisesRegex(aws_cli.AwsUnavailable, 'Image is unavailable'):
-            _ = subject.hana_setup(approve_resources=True)
-
-        self.assertEqual(fake.operations[:3], ['describe-stacks', 'list-stacks', 'describe-stack-events'])
-        self.assertEqual(fake.leftovers(), ([], [], [], [], False))
-        self.assertFalse(self.setup_path.exists())
-        state = self.book.read_snapshot()
-        self.assertIsInstance(state.hana_compute[0].state, ledger.HanaExposureClosed)
-        self.assertIsInstance(state.hana_storage[0].state, ledger.HanaExposureClosed)
-        self.assertFalse(any('describe-spot-price-history' in call for call in self.calls))
-
-    def test_hana_setup_refuses_to_clear_a_record_without_deleted_stack_evidence(self) -> None:
-        fake = FakeEc2()
-        self.deleted_stacks['older-stack'] = (self.clock.now - 1, [])
-        subject = self.subject(fake)
-        _ = self.write_leftover(subject)
-        saved = self.setup_path.read_bytes()
-        evidence = self.book.read_snapshot()
-
-        with redirect_stdout(StringIO()), self.assertRaisesRegex(deploy.DeploymentRefused, 'down --workload hana --approve-destroy'):
-            _ = subject.hana_setup(approve_resources=True)
-        self.assertEqual(fake.operations, ['describe-stacks', 'list-stacks'])
-        self.assertEqual(self.setup_path.read_bytes(), saved)
-        self.assertEqual(self.book.read_snapshot(), evidence)
-
-    def test_hana_down_clears_the_record_and_charges_without_deleted_stack_history(self) -> None:
-        fake = FakeEc2()
-        subject = self.subject(fake)
-        generation = self.write_leftover(subject)
-        self.assertIs(remote.read_record(self.setup_path)['requested'], True)
-        before = self.book.read_snapshot()
-        self.assertIsInstance(before.hana_compute[0].state, ledger.HanaExposureOpen)
-        self.assertIsInstance(before.hana_storage[0].state, ledger.HanaExposureOpen)
-
-        output = StringIO()
-        with redirect_stdout(output):
-            self.assertTrue(subject.hana_down(approve_destroy=True))
-
-        self.assertIn('down --workload hana: no deleted Hana stack since setup started', output.getvalue())
-        self.assertFalse(self.setup_path.exists())
-        self.assertEqual(fake.leftovers(), ([], [], [], [], False))
-        after = self.book.read_snapshot()
-        compute, = after.hana_compute
-        storage, = after.hana_storage
-        self.assertEqual(compute.generation, generation)
-        closed = ledger.HanaExposureClosed(self.clock.now)
-        self.assertEqual(compute.state, closed)
-        self.assertEqual(storage.state, closed)
-
-    def test_hana_setup_refuses_a_missing_stack_record_that_names_an_instance(self) -> None:
-        fake = FakeEc2()
-        instance = fake.launch(tagged=True)
-        subject = self.subject(fake)
-        _ = self.write_leftover(subject, instance=instance)
-        workload = conf.read(self.workload)
-        _ = hana_image.save(self.state, hana_image.RegisteredImage('fixture', workload.text('ami_id'),
-            workload.text('ami_owner_id'), workload.text('vpc_id'), workload.text('subnet_id'),
-            hana_render.guest_digest(self.workload)))
-        saved = self.setup_path.read_bytes()
-        evidence = self.book.read_snapshot()
-
-        with redirect_stdout(StringIO()), self.assertRaisesRegex(deploy.DeploymentRefused, 'down --workload hana --approve-destroy'):
-            _ = subject.hana_setup(approve_resources=True)
-        self.assertEqual(fake.operations, [])
-        self.assertEqual(self.setup_path.read_bytes(), saved)
-        self.assertEqual(self.book.read_snapshot(), evidence)
 
 
 class CloudTrailExportTests(CostFixture):
@@ -2176,6 +694,7 @@ class DeploymentTests(CostFixture):
     credentials: Path = Path()
     notification_file: Path = Path()
     price_file: Path = Path()
+    gate_admin_api: aws_target.AwsCli | None = None
     patch_sections: ClassVar[dict[str, str]] = {}
 
     @override
@@ -2219,7 +738,7 @@ class DeploymentTests(CostFixture):
             self.replace(key, value)
         gates = self.root / 'cloud_gate.conf'
         self.configure_gate(
-            "regions=us-east-1\nroot_gib=40\nspot_max_usd_per_hour=0.8\nshared_usd_per_month=1\n")
+            "regions=us-east-1\nroot_gib=40\nshared_usd_per_month=1\n")
         # Quota cases assume these targets; pin them in place so a /tune of the shipped values never breaks a test.
         _ = gates.write_text(re.sub(r'^(gpu_spot_quota_request_vcpus)=.*$', r'\1=4',
                                     re.sub(r'^(spot_quota_request_vcpus)=.*$', r'\1=128', gates.read_text(), flags=re.M), flags=re.M))
@@ -2549,32 +1068,6 @@ sys.exit(7)
             'fixture-admin', 'us-east-1', 1, execute=fake)))
         return subject, fake
 
-    def test_account_apply_takes_the_account_stack_lock_before_the_hana_hold(self) -> None:
-        subject = self.deployment()
-
-        @contextmanager
-        def take_hana_hold(directory: Path) -> Generator[HanaCommandAccess]:
-            with account_stack_lock(directory) as account:
-                self.assertIs(account, file_lock.LockResult.BUSY)
-            with hana_command_lock(directory) as access:
-                yield access
-
-        def check_holds(*_arguments: object) -> None:
-            with account_stack_lock(self.state) as account:
-                self.assertIs(account, file_lock.LockResult.BUSY)
-            with hana_command_lock(self.state) as hana:
-                self.assertIs(hana, HanaCommandAccess.RESOURCES_HELD)
-            raise ValueError('Fixture stops apply before AWS')
-
-        with (mock.patch.object(deploy, 'hana_command_lock', new=take_hana_hold),
-              mock.patch.object(subject, '_load', side_effect=check_holds) as load,
-              self.assertRaisesRegex(ValueError, 'Fixture stops apply before AWS')):
-            _ = subject.apply(approve_resources=True)
-        load.assert_called_once()
-        with account_stack_lock(self.state) as account, hana_command_lock(self.state) as hana:
-            self.assertIs(account, file_lock.LockResult.ACQUIRED)
-            self.assertIs(hana, HanaCommandAccess.ACQUIRED)
-
     def test_remove_gate_image_dry_run_needs_no_credentials_and_writes_nothing(self) -> None:
         self.credentials.unlink()
         before = {path: path.read_bytes() for path in self.root.rglob('*') if path.is_file()}
@@ -2683,23 +1176,134 @@ sys.exit(7)
             self.assertTrue(subject.remove_images(approve_destroy=True))
         self.assertIn('remove-images: nothing to remove', output.getvalue())
         self.assertEqual(len(fake.gate_changes), 2)
+        self.check_remove_images_hana_scope(subject)
+
+    def check_remove_images_hana_scope(self, subject: deploy.Deployment) -> None:
+        region = conf.read(subject.settings_path).text('region')
+        tag = [{'Key': 'Project', 'Value': 'fixture-build'}]
+        images = [{'ImageId': image, 'Name': name, 'Tags': tags, 'CreationDate': '2026-01-02T03:04:05.000Z',
+                   'BlockDeviceMappings': [{'Ebs': {'SnapshotId': 'snap-' + image}}]}
+                  for image, name, tags in (
+                      ('ami-hana-current', 'nixos-hana-current', tag),
+                      ('ami-hana-registered', 'nixos-hana-registered', tag),
+                      ('ami-hana-old', 'nixos-hana-old', tag),
+                      ('ami-hana-untagged', 'nixos-hana-untagged', []),
+                      ('ami-other', 'nixos-other', tag))]
+        registration = subject.directory / hana_image.RECORD
+        registration.parent.mkdir(exist_ok=True)
+        write_text_atomic(registration, '{"image":"ami-hana-registered"}\n')
+        removed: list[str] = []
+
+        def execute(arguments: Sequence[str], **_options: object) -> subprocess.CompletedProcess[str]:
+            service = 'sts' if arguments[6] == 'get-caller-identity' else 'ec2'
+            self.assertEqual(arguments[3:6], ['--region', region, service])
+            operation = arguments[6]
+            reply: dict[str, object] = {}
+            if operation == 'describe-images':
+                self.assertIn('self', arguments)
+                reply = {'Images': images}
+            elif operation == 'get-caller-identity':
+                reply = {'Account': '000000000000'}
+            elif operation == 'describe-instances':
+                self.assertIn('Name=image-id,Values=ami-hana-current,ami-hana-old', arguments)
+                reply = {'Reservations': [{'Instances': [{'ImageId': 'ami-hana-current'}]}]}
+            elif operation in ('deregister-image', 'delete-snapshot'):
+                removed.append(arguments[8])
+            else:
+                raise AssertionError(arguments)
+            return subprocess.CompletedProcess(arguments, 0, json.dumps(reply), '')
+
+        api = aws_cli.AwsCli('fixture-admin', region, 1, execute=execute)
+        command = ['deploy.py', 'remove-images', '--workload', 'hana']
+        before = {path: path.read_bytes() for path in subject.directory.rglob('*') if path.is_file()}
+        with (mock.patch.object(sys, 'argv', command), mock.patch.object(deploy, 'Deployment', return_value=subject),
+              mock.patch.object(subject, '_api', return_value=api), redirect_stdout(StringIO()) as output):
+            self.assertEqual(deploy.main(), 0)
+            self.assertEqual(removed, [])
+            self.assertEqual({path: path.read_bytes() for path in subject.directory.rglob('*') if path.is_file()}, before)
+            self.assertEqual(output.getvalue().splitlines(), [
+                f'remove-images --workload hana: candidates in {region}',
+                'ami-hana-old  nixos-hana-old  2026-01-02T03:04:05.000Z  snapshots: snap-ami-hana-old',
+                'Verify that each image belongs to this deployment.',
+                teardown.HANA_IMAGES_APPROVAL,
+            ])
+            command.append('--approve-destroy')
+            self.assertEqual(deploy.main(), 0)
+        self.assertEqual(removed, ['ami-hana-old', 'snap-ami-hana-old'])
+        self.assertIn('remove-images --workload hana: removed the old Hana images and snapshots', output.getvalue())
+        self.assertEqual(remote.read_record(registration), {'image': 'ami-hana-registered'})
+
+    def test_down_hana_workload_never_touches_the_gate_target(self) -> None:
+        subject = self.deployment()
+        test_hana_removal.save_setup(subject.directory)
+        for name in ('deployment.json', 'gate-deployment.json'):
+            _ = (subject.directory / name).write_text('{"stack": "fixture-build"}\n')
+        gate_files = {path: path.read_bytes() for path in subject.directory.rglob('*')
+                      if path.is_file() and 'hana' not in path.relative_to(subject.directory).parts}
+        fake = test_hana_removal.FakeHanaAws()
+
+        def api(settings: aws_config.DeploymentSettings) -> aws_cli.AwsCli:
+            self.assertEqual(settings.region, test_hana_removal.REGION)
+            return aws_cli.AwsCli('fixture-admin', settings.region, 1, execute=fake.execute)
+
+        command = ['deploy.py', 'down', '--workload', 'hana']
+        with (mock.patch.object(sys, 'argv', command), mock.patch.object(deploy, 'Deployment', return_value=subject),
+              mock.patch.object(subject, '_api', side_effect=api),
+              mock.patch.object(subject, 'down', side_effect=AssertionError('the gate down ran')),
+              redirect_stdout(StringIO()) as output):
+            self.assertEqual(deploy.main(), 0)
+            self.assertEqual(fake.mutations(), [])
+            self.assertIn(hana_removal.APPROVAL, output.getvalue())
+            command.append('--approve-destroy')
+            self.assertEqual(deploy.main(), 0)
+        self.assertIn('delete-stack', fake.mutations())
+        stacks = {call[index + 1] for call in fake.calls for index, argument in enumerate(call) if argument == '--stack-name'}
+        self.assertEqual(stacks, {'hana-build'})
+        self.assertEqual({path: path.read_bytes() for path in gate_files}, gate_files)
+        self.assertFalse((subject.directory / 'hana').exists())
+        self.assertIn('down --workload hana: done', output.getvalue())
 
     def test_remove_images_preserves_regional_stacks_and_copied_images(self) -> None:
-        subject, fake = self.gate_image_fixture()
-        manifest = aws_config.gate_deployment(fake.manifest, 'us-east-1')
-        regional: dict[str, object] = {'region': 'us-west-2', 'stack': 'fixture-west', 'image': 'ami-west'}
-        manifest['regions'] = [*ledger.rows(manifest, 'regions'), regional]
-        write_text_atomic(fake.manifest, json.dumps(manifest))
-        records = {'regional-stacks.json': {'us-west-2': 'fixture-west'},
-                   'regional-images.json': {'copy': {'region': 'us-west-2', 'image': 'ami-west'}}}
-        for name, record in records.items():
-            _ = (subject.directory / name).write_text(json.dumps(record))
-        before = {name: (subject.directory / name).read_bytes() for name in records}
-        with redirect_stdout(StringIO()):
-            self.assertTrue(subject.remove_images(approve_destroy=True))
-        self.assertEqual(ledger.rows(remote.read_record(fake.manifest), 'regions')[1], regional)
-        self.assertEqual({name: (subject.directory / name).read_bytes() for name in records}, before)
-        self.assertTrue(all(command[command.index('--region') + 1] == 'us-east-1' for command in fake.commands))
+        for cpu in ('', 'ami-home-cpu'):
+            with self.subTest(cpu=cpu):
+                subject, fake = self.gate_image_fixture(cpu)
+                manifest = aws_config.gate_deployment(fake.manifest, 'us-east-1')
+                home = ledger.rows(manifest, 'regions')[0]
+                regional: dict[str, object] = {'region': 'us-west-2', 'stack': 'fixture-west', 'image': 'ami-west'}
+                records = {'regional-stacks.json': {'us-west-2': 'fixture-west'},
+                           'regional-images.json': {'copy': {'region': 'us-west-2', 'image': 'ami-west'}}}
+                for name, record in records.items():
+                    _ = (subject.directory / name).write_text(json.dumps(record))
+                before = {name: (subject.directory / name).read_bytes() for name in records}
+                registration = subject.directory / deploy.CPU_GATE_IMAGE_STATE
+                if cpu:
+                    home.update(image='ami-fixture', cpu_image=cpu)
+                    regional['cpu_image'] = 'ami-west-cpu'
+                    fake.image_parameter = 'ami-fixture'
+                    fake.region_images = f'arn:aws:ec2:us-east-1::image/{cpu},arn:aws:ec2:us-west-2::image/ami-west-cpu'
+                    fake.images[cpu] = {'ImageId': cpu}
+                    fake.snapshots['snap-home-cpu'] = {'SnapshotId': 'snap-home-cpu', 'Tags': []}
+                    images: dict[str, object] = {
+                        **records['regional-images.json'],
+                        'west-cpu': {'region': 'us-west-2', 'image': 'ami-west-cpu', 'cpu_gate': True},
+                    }
+                    before['regional-images.json'] = json.dumps(images).encode() + b'\n'
+                    images['home-cpu'] = {'region': 'us-east-1', 'image': cpu, 'cpu_gate': True,
+                                          'snapshots': ['snap-home-cpu']}
+                    write_text_atomic(subject.directory / 'regional-images.json', json.dumps(images))
+                    write_text_atomic(registration, json.dumps({'image': cpu}))
+                manifest['regions'] = [home, regional]
+                write_text_atomic(fake.manifest, json.dumps(manifest))
+                with redirect_stdout(StringIO()):
+                    self.assertTrue(subject.remove_images(approve_destroy=True))
+                self.assertEqual(ledger.rows(remote.read_record(fake.manifest), 'regions')[1], regional)
+                self.assertEqual({name: (subject.directory / name).read_bytes() for name in records}, before)
+                self.assertTrue(all(command[command.index('--region') + 1] == 'us-east-1' for command in fake.commands))
+                if cpu:
+                    self.assertEqual(fake.region_images, 'arn:aws:ec2:us-west-2::image/ami-west-cpu')
+                    self.assertNotIn('cpu_image', ledger.rows(remote.read_record(fake.manifest), 'regions')[0])
+                    self.assertEqual((fake.images, fake.snapshots), ({}, {}))
+                    self.assertFalse(registration.exists())
 
     def test_remove_gate_image_reads_events_when_the_update_wait_fails(self) -> None:
         subject, fake = self.gate_image_fixture('waiter')
@@ -2741,8 +1345,8 @@ sys.exit(7)
                      ) -> tuple[deploy.Deployment, list[list[str]]]:
         subject = self.update_fixture()
         self.set_clock(self.now + 1)
-        self.configure_gate('instance_types.default=m7a.8xlarge m7a.4xlarge\n'
-            + 'hana_gpu_instance_types=g4dn.2xlarge g6.2xlarge\n'
+        self.configure_gate('machines=m7a.8xlarge cpu 32, m7a.4xlarge cpu 16\n'
+            + 'test_machines=g4dn.2xlarge gpu 8, g6.2xlarge gpu 8\n'
             + 'spot_candidate_regions=us-east-2\n'
             + 'gpu_setup_dry_run_retry_timeout_s=1\ngpu_setup_dry_run_retry_interval_s=1')
         text_setting(self.settings, 'region', 'us-east-2')
@@ -2828,12 +1432,10 @@ sys.exit(7)
                 raise AssertionError(operation)
             return subprocess.CompletedProcess(args, 0, json.dumps(reply), '')
 
-        _ = self.enterContext(mock.patch.object(subject, '_api', return_value=aws_target.AwsCli(
-            'build-admin', 'us-east-1', 1, execute=execute)))
+        self.gate_admin_api = aws_target.AwsCli('build-admin', 'us-east-1', 1, execute=execute)
+        _ = self.enterContext(mock.patch.object(subject, '_api', return_value=self.gate_admin_api))
         _ = self.enterContext(mock.patch.object(subject, '_stack', return_value=outputs))
         _ = self.enterContext(mock.patch.object(aws_trial, 'host_nixpkgs_revision', return_value='fixture-revision'))
-        _ = self.enterContext(mock.patch.object(gate_source, 'prepare_tools',
-                                               return_value=('/nix/store/' + 'a' * 32 + '-fixture',)))
 
         def scaler(arguments: Sequence[str], *, env: dict[str, str] | None = None,
                    **_options: object) -> subprocess.CompletedProcess[str]:
@@ -2953,6 +1555,476 @@ sys.exit(7)
         self.assertFalse(notify('fixture-key', object(), 1.0))
         self.assertIn('cloud-gate: Spot prices and quotas read', output.getvalue())
 
+    def test_official_gate_inventory_uses_the_snapshot_cost_lock(self) -> None:
+        subject, _commands = self.gate_fixture()
+        book = ledger.CostLedger(self.state)
+        hana = ledger.PricedResource(teardown.hana_snapshot_cost_name('us-east-2', 'nixos-hana-new'), Decimal('0.20'))
+        lock_path = self.state / teardown.IMAGE_SNAPSHOT_COST_LOCK
+        record_inventory = ledger.CostLedger.record_inventory
+        def advance(seconds: float) -> None:
+            self.set_clock(self.now + math.ceil(seconds))
+
+        subject.pause = advance
+
+        @contextmanager
+        def snapshot_lock(path: Path) -> Generator[file_lock.LockResult]:
+            self.assertEqual(path, lock_path)
+            with file_lock.exclusive(path) as lock:
+                previous = book.read_snapshot().inventories[-1]
+                if hana not in previous.resources:
+                    book.record_inventory(ledger.ResourceInventory(self.now, (*previous.resources, hana),
+                        'Fixture Hana registration', builder_removed=previous.builder_removed))
+                yield lock
+
+        def check_write(current: ledger.CostLedger, inventory: ledger.ResourceInventory) -> None:
+            if inventory.source == 'gate deployment':
+                self.assertIs(file_lock.probe_existing_exclusive(lock_path), file_lock.LockAvailability.HELD)
+                self.assertIn(hana, inventory.resources)
+            record_inventory(current, inventory)
+
+        with (mock.patch.object(teardown, 'exclusive', new=snapshot_lock),
+              mock.patch.object(ledger.CostLedger, 'record_inventory', new=check_write),
+              redirect_stdout(StringIO())):
+            self.assertTrue(subject.gate_up(approve_resources=True))
+        self.assertIn(hana, book.read_snapshot().inventories[-1].resources)
+
+    def cpu_gate_artifact(self) -> tuple[Path, str, dict[str, object]]:
+        text_setting(self.root / 'cloud_gate.conf', 'packages', 'git  \tpython3')
+        tools: dict[str, object] = {
+            'revision': 'fixture-revision', 'packages': ['git', 'python3'],
+        }
+        name = 'nixos-cpu-gate-fixture-aaaaaaaaaaaa'
+        result = self.root / 'result'
+        disk = self.root / 'aaaaaaaaaaaa-gate-image'
+        (disk / 'nix-support').mkdir(parents=True)
+        result.mkdir()
+        (result / 'disk').symlink_to(disk)
+        write_text_atomic(result / 'tools.json', json.dumps(tools))
+        _ = (disk / 'fixture.raw').write_bytes(b'fixture')
+        write_text_atomic(disk / 'nix-support/image-info.json', json.dumps({
+            'file': str(disk / 'fixture.raw'), 'label': 'fixture', 'boot_mode': 'legacy-bios', 'logical_bytes': '21474836480',
+        }))
+        return result, name, tools
+
+    @staticmethod
+    def cpu_snapshot_quote(region: str, rate: str) -> dict[str, object]:
+        quote = {'unit': 'GB-Mo', 'beginRange': '0', 'endRange': 'Inf', 'pricePerUnit': {'USD': rate}}
+        return {'PriceList': [json.dumps({
+            'product': {'attributes': {'regionCode': region, 'usagetype': 'FIX-EBS:SnapshotUsage'}},
+            'terms': {'OnDemand': {'fixture': {'priceDimensions': {'fixture': quote}}}},
+        })]}
+
+    def test_gate_up_prices_replacement_images_before_copy_and_removes_old_images_after_publication(self) -> None:
+        west = 'us-west-2'
+        east = 'us-east-2'
+        subject, commands = self.gate_fixture(regional_stacks={west: {'StackStatus': 'UPDATE_COMPLETE',
+            'StackId': 'fixture-stack-west'}})
+        text_setting(self.root / 'cloud_gate.conf', 'regions', f'{east} {west}')
+        result, name, tools = self.cpu_gate_artifact()
+        images = self.state / 'regional-images.json'
+        old_release = 'nixos-cpu-gate-old'
+        write_text_atomic(images, json.dumps({
+            f'{east}:ami-old-east': {'region': east, 'image': 'ami-old-east', 'cpu_gate': True,
+                                    'snapshots': ['snap-old-east'], 'release': old_release},
+            f'{west}:ami-old-east': {'region': west, 'image': 'ami-old-west', 'cpu_gate': True,
+                                    'snapshots': ['snap-old-west'], 'release': old_release},
+            f'{west}:ami-old-alias': {'region': west, 'image': 'ami-old-west', 'cpu_gate': True},
+            f'{west}:ami-fixture': {'region': west, 'image': 'ami-official-west'},
+        }))
+        old = {'regions': [{'region': east, 'cpu_image': 'ami-old-east'}, {'region': west, 'cpu_image': 'ami-old-west'}]}
+        manifest = self.state / 'gate-deployment.json'
+        write_text_atomic(manifest, json.dumps(old))
+        settings = aws_config.read_deployment_settings(self.settings)
+        base = self.gate_admin_api
+        assert base is not None
+        book = ledger.CostLedger(self.state)
+        planned = {teardown.cpu_snapshot_cost_name(region, old_release): Decimal('0.40') for region in (east, west)}
+        teardown.record_cpu_snapshot_costs(self.state, subject.clock, planned)
+        self.set_clock(self.now + 1)
+
+        def advance(seconds: float) -> None:
+            self.set_clock(self.now + math.ceil(seconds))
+
+        subject.pause = advance
+        calls: list[tuple[str, str]] = []
+        attempts: dict[str, str] = {}
+        deleted: list[str] = []
+        policy: set[str] = {'ami-old-east', 'ami-old-west'}
+        pending_policy: set[str] = set()
+        home_cost = teardown.cpu_snapshot_cost_name(east, name)
+        west_cost = teardown.cpu_snapshot_cost_name(west, name)
+        rate = '0.051'
+        registered = False
+        copied = False
+        stop_publish = True
+        stop_narrow = False
+        first_copy: list[tuple[str, str]] = []
+        orphan_token = 'fixture-unconfirmed-copy-token'
+
+        def costs() -> dict[str, Decimal]:
+            return {row.name: row.usd_per_month for row in book.read_snapshot().inventories[-1].resources}
+
+        def save_deployment(path: Path, record: dict[str, object]) -> None:
+            if path == manifest and stop_publish and any(row.get('cpu_image') for row in ledger.rows(record, 'regions')):
+                raise OSError('fixture stops before publishing the CPU images')
+            write_text_atomic(path, json.dumps(record))
+
+        def execute(arguments: Sequence[str], *, capture_output: bool, text: bool, timeout: float, check: bool,
+                    env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+            nonlocal registered, copied, pending_policy
+            args = list(arguments)
+            region = args[args.index('--region') + 1]
+            operation = args[args.index('--region') + 3]
+            calls.append((operation, region))
+            reply: dict[str, object]
+            if operation == 'describe-images':
+                cpu_source = (region == east and ('ami-cpu-east' in args or 'Name=name,Values=' + name in args))
+                if cpu_source and registered:
+                    rows = [{'ImageId': 'ami-cpu-east', 'Name': name, 'OwnerId': 'fixture-account', 'State': 'available',
+                             'Description': deploy.cpu_gate_image_description(tools), 'Architecture': 'x86_64',
+                             'VirtualizationType': 'hvm', 'RootDeviceName': settings.root_device_name,
+                             'BlockDeviceMappings': [{'DeviceName': settings.root_device_name,
+                                                      'Ebs': {'SnapshotId': 'snap-cpu-east', 'VolumeSize': 20}}]}]
+                elif region == west and 'ami-failed' in args:
+                    rows = [{'ImageId': 'ami-failed', 'State': 'failed'}]
+                elif region == west and 'ami-missing' in args:
+                    return subprocess.CompletedProcess(args, 1, '',
+                        'An error occurred (InvalidAMIID.NotFound) when calling the DescribeImages operation: fixture gone')
+                elif region == west and f'Name=tag:CpuGateCopyToken,Values={orphan_token}' in args:
+                    rows = [{'ImageId': 'ami-orphan'}]
+                elif any('tag:' in arg for arg in args):
+                    rows = []
+                elif '--image-ids' not in args:
+                    if 'Name=name,Values=' + name in args:
+                        rows = [{'ImageId': 'ami-cpu-west', 'BlockDeviceMappings': [
+                            {'Ebs': {'SnapshotId': 'snap-cpu-west'}}]}] if copied and region == west else []
+                    else:
+                        rows = [{'ImageId': 'ami-official-west'}]
+                else:
+                    rows = [{'Name': 'nixos-official', 'OwnerId': 'official-owner'}]
+                reply = {'Images': rows}
+            elif operation == 'describe-snapshots':
+                if any('tag:' in arg for arg in args) and region == east:
+                    return subprocess.CompletedProcess(args, 0, '{"Snapshots":[]}', '')
+                if region == west:
+                    token = next(reversed(attempts))
+                    self.assertEqual(args[args.index('--filters') + 1], 'Name=tag:CpuGateCopyToken,Values=' + token)
+                    snapshot = {'ami-failed': 'snap-failed', 'ami-orphan': 'snap-orphan'}.get(attempts[token])
+                    rows = [{'SnapshotId': snapshot}] if snapshot else []
+                    return subprocess.CompletedProcess(args, 0, json.dumps({'Snapshots': rows}), '')
+                if '--snapshot-ids' in args:
+                    self.assertEqual(args[args.index('--snapshot-ids') + 1], 'snap-cpu-east')
+                else:
+                    self.assertEqual(args[args.index('--filters') + 1], 'Name=description,Values=' + name)
+                reply = {'Snapshots': [{'SnapshotId': 'snap-cpu-east', 'StorageTier': 'standard', 'State': 'completed',
+                                        'FullSnapshotSizeInBytes': 10 * 2**30, 'VolumeSize': 20}]}
+            elif operation == 'register-image':
+                self.assertEqual(region, east)
+                self.assertIn('SnapshotId=snap-cpu-east', args[args.index('--block-device-mappings') + 1])
+                self.assertEqual(args[args.index('--boot-mode') + 1], 'legacy-bios')
+                registered = True
+                reply = {'ImageId': 'ami-cpu-east'}
+            elif operation == 'get-products':
+                priced_region = next(arg.rsplit('=', 1)[1] for arg in args if 'Field=regionCode' in arg)
+                reply = self.cpu_snapshot_quote(priced_region, rate if priced_region == west else '0.043')
+            elif operation == 'describe-vpcs':
+                reply = {'Vpcs': [{'VpcId': 'vpc-west'}]}
+            elif operation == 'copy-image':
+                self.assertEqual(region, west)
+                self.assertEqual(args[args.index('--source-image-id') + 1], 'ami-cpu-east')
+                self.assertEqual(args[args.index('--source-region') + 1], east)
+                token = args[args.index('--client-token') + 1]
+                if not attempts:
+                    first_copy.extend(calls)
+                    amounts = costs()
+                    self.assertEqual(amounts[home_cost], Decimal('0.43'))
+                    self.assertNotIn(west_cost, amounts)
+                    self.assertTrue(planned.keys() <= amounts.keys())
+                    attempts[token] = 'ami-failed'
+                    return subprocess.CompletedProcess(args, 1, '', 'fixture lost the first copy reply')
+                reply = {'ImageId': attempts.setdefault(token, 'ami-missing' if len(attempts) == 1 else 'ami-cpu-west')}
+            elif operation == 'wait' and 'ami-failed' in args:
+                self.assertEqual(costs()[west_cost], Decimal('0.50'))
+                return subprocess.CompletedProcess(args, 1, '', 'fixture copy failed')
+            elif operation == 'wait' and 'ami-missing' in args:
+                return subprocess.CompletedProcess(args, 1, '', 'fixture copy disappeared')
+            elif operation == 'wait' and 'ami-cpu-west' in args:
+                copied = True
+                reply = {}
+            elif region == east and operation == 'get-template':
+                reply = {'TemplateBody': json.loads(deploy.TEMPLATE.read_bytes())}
+            elif region == east and operation == 'describe-stacks':
+                reply = {'Stacks': [{'Parameters': [{'ParameterKey': 'GateRegionImages', 'ParameterValue': ','.join(
+                    f'arn:aws:ec2:{east if resource.endswith("-east") else west}::image/{resource}'
+                    for resource in sorted(policy))}]}]}
+            elif region == east and operation == 'create-change-set':
+                parameters = ledger.rows({'rows': json.loads(args[args.index('--parameters') + 1])}, 'rows')
+                arns = next(ledger.text(row, 'ParameterValue') for row in parameters if row['ParameterKey'] == 'GateRegionImages')
+                pending_policy = {arn.split('/')[-1] for arn in arns.split(',')}
+                if stop_narrow and 'ami-old-east' not in pending_policy:
+                    return subprocess.CompletedProcess(args, 1, '', 'fixture stops before removing the old permission')
+                return base.execute(args, capture_output=capture_output, text=text, timeout=timeout, check=check, env=env)
+            elif region == east and operation == 'execute-change-set':
+                policy.clear()
+                policy.update(pending_policy)
+                selected = {row['cpu_image'] for row in ledger.rows(remote.read_record(manifest), 'regions')
+                            if 'cpu_image' in row}
+                self.assertTrue(selected <= policy)
+                return base.execute(args, capture_output=capture_output, text=text, timeout=timeout, check=check, env=env)
+            elif operation == 'simulate-principal-policy':
+                arn = args[args.index('--resource-arns') + 1]
+                reply = {'EvaluationResults': [{'EvalActionName': 'ec2:TerminateInstances',
+                                                'EvalResourceName': arn, 'EvalDecision': 'allowed'}]}
+            elif operation in ('deregister-image', 'delete-snapshot'):
+                target = '--image-id' if operation == 'deregister-image' else '--snapshot-id'
+                prefix = 'ami' if operation == 'deregister-image' else 'snap'
+                resource = args[args.index(target) + 1]
+                self.assertNotIn(resource, deleted)
+                deleted.append(resource)
+                if resource.startswith(f'{prefix}-old-'):
+                    self.assertTrue(registered and copied)
+                    self.assertEqual([row['cpu_image'] for row in ledger.rows(remote.read_record(manifest), 'regions')],
+                                     ['ami-cpu-east', 'ami-cpu-west'])
+                    self.assertEqual(resource, f'{prefix}-old-{"east" if region == east else "west"}')
+                if resource in ('ami-cpu-west', 'snap-cpu-west'):
+                    self.assertNotIn('ami-cpu-west', policy)
+                    self.assertNotIn('cpu_image', ledger.rows(remote.read_record(manifest), 'regions')[1])
+                reply = {}
+            else:
+                return base.execute(args, capture_output=capture_output, text=text, timeout=timeout, check=check, env=env)
+            return subprocess.CompletedProcess(args, 0, json.dumps(reply), '')
+
+        api = aws_target.AwsCli('build-admin', east, 1, execute=execute)
+        with (mock.patch.object(subject, '_api', return_value=api),
+              mock.patch.object(cloud_gate, 'save', side_effect=save_deployment)):
+            self.assertTrue(subject.cpu_gate_image(result, approve_resources=True))
+            self.assertEqual(costs()[home_cost], Decimal('0.43'))
+            with redirect_stdout(StringIO()) as refused, self.assertRaisesRegex(deploy.DeploymentRefused, '0.50 USD'):
+                _ = subject.gate_up(approve_resources=True)
+            self.assertIn('10,737,418,240 stored bytes', refused.getvalue())
+            self.assertIn(f'{west}: 0.510000 USD per month', refused.getvalue())
+            self.assertNotIn(('copy-image', west), calls)
+            self.assertEqual(remote.read_record(manifest), old)
+            rate = '0.05'
+            limit = conf.read(self.settings).text('monthly_limit_usd')
+            for cap, reason in (('0.01', 'monthly_limit'), ('1.50', 'monthly_limit: CPU gate copy')):
+                with self.subTest(monthly_limit=cap):
+                    before_guard = book.read_snapshot().inventories
+                    text_setting(self.settings, 'monthly_limit_usd', cap)
+                    with redirect_stdout(StringIO()), self.assertRaisesRegex(deploy.DeploymentRefused, reason):
+                        _ = subject.gate_up(approve_resources=True)
+                    self.assertNotIn(('copy-image', west), calls)
+                    self.assertNotIn(west_cost, costs())
+                    self.assertEqual(book.read_snapshot().inventories, before_guard)
+            text_setting(self.settings, 'monthly_limit_usd', limit)
+            for interruption in ('lost the first copy reply', 'copy failed', 'copy disappeared',
+                                 'stops before publishing the CPU images'):
+                with (self.subTest(interruption=interruption), redirect_stdout(StringIO()),
+                      self.assertRaisesRegex((OSError, aws_target.AwsUnavailable), interruption)):
+                    _ = subject.gate_up(approve_resources=True)
+                self.assertEqual(remote.read_record(manifest), old)
+                if interruption == 'lost the first copy reply':
+                    self.assertNotIn(west_cost, costs())
+            self.assertEqual(len(attempts), 3)
+            self.assertEqual(calls.count(('copy-image', west)), 4)
+            self.assertTrue({'ami-old-east', 'ami-old-west', 'ami-cpu-east', 'ami-cpu-west'} <= policy)
+            stop_publish = False
+            stop_narrow = True
+            with redirect_stdout(StringIO()), self.assertRaisesRegex(aws_target.AwsUnavailable, 'removing the old permission'):
+                _ = subject.gate_up(approve_resources=True)
+            self.assertEqual([row['cpu_image'] for row in ledger.rows(remote.read_record(manifest), 'regions')],
+                             ['ami-cpu-east', 'ami-cpu-west'])
+            stop_narrow = False
+            self.set_clock(self.now + 1)
+            with redirect_stdout(StringIO()) as output:
+                self.assertTrue(subject.gate_up(approve_resources=True))
+        self.assertIn(f'{west}: 0.500000 USD per month', output.getvalue())
+        self.assertLess(max(i for i, call in enumerate(first_copy) if call[0] == 'get-products'),
+                        first_copy.index(('copy-image', west)))
+        changes = next(command for command in reversed(commands) if 'create-change-set' in command)
+        parameters = {ledger.text(row, 'ParameterKey'): row.get('ParameterValue') for row in ledger.rows({
+            'rows': json.loads(changes[changes.index('--parameters') + 1])}, 'rows')}
+        self.assertEqual(parameters['GateRegionImages'], ','.join((
+            f'arn:aws:ec2:{west}::image/ami-official-west', f'arn:aws:ec2:{east}::image/ami-cpu-east',
+            f'arn:aws:ec2:{west}::image/ami-cpu-west')))
+        self.assertEqual([row['image'] for row in ledger.rows(remote.read_record(manifest), 'regions')],
+                         [settings.ami_id, 'ami-official-west'])
+        self.assertEqual(set(remote.read_record(images)), {f'{east}:ami-cpu-east', f'{west}:ami-cpu-east', f'{west}:ami-fixture'})
+        for suffix in ('east', 'west'):
+            self.assertLess(deleted.index(f'ami-old-{suffix}'), deleted.index(f'snap-old-{suffix}'))
+        self.assertEqual(set(deleted), {'ami-failed', 'snap-failed', 'ami-old-east', 'snap-old-east', 'ami-old-west', 'snap-old-west'})
+        self.assertFalse(planned.keys() & costs().keys())
+
+        configuration = conf.read(self.settings)
+
+        def scaler_read(arguments: Sequence[str], **_options: object) -> subprocess.CompletedProcess[str]:
+            region, operation = arguments[4], arguments[6]
+            suffix = 'east' if region == east else 'west'
+            self.assertEqual(tuple(arguments[1:4]), ('--profile', configuration.text('credentials_profile'), '--region'))
+            self.assertIn(region, (east, west))
+            reply: dict[str, object]
+            if operation == 'describe-images':
+                if arguments[10].startswith('Name=tag:'):
+                    reply = {'Images': []}
+                else:
+                    self.assertEqual(arguments[10], f'Name=image-id,Values=ami-cpu-{suffix}')
+                    reply = {'Images': [{'ImageId': f'ami-cpu-{suffix}', 'Name': name, 'State': 'available',
+                                        'CreationDate': '2026-01-01T10:00:00Z',
+                                        'BlockDeviceMappings': [{'Ebs': {'SnapshotId': f'snap-cpu-{suffix}'}}]}]}
+            else:
+                self.assertEqual(operation, 'describe-snapshots')
+                self.assertEqual(arguments[10], f'snap-cpu-{suffix}')
+                reply = {'Snapshots': [{'SnapshotId': f'snap-cpu-{suffix}', 'State': 'completed',
+                                        'StorageTier': 'standard', 'FullSnapshotSizeInBytes': 10 * 2**30}]}
+            return subprocess.CompletedProcess(arguments, 0, json.dumps(reply), '')
+
+        scaler = aws_target.AwsCli(configuration.text('credentials_profile'), east, 1, scaler_read)
+        storage = aws_page.image_storage(self.state, self.now, (east, west), configuration, scaler)
+        self.assertEqual(storage['errors'], [])
+        self.assertEqual([(row['region'], row['name'], row['replaced']) for row in storage['rows']],
+                         [(east, 'claude_commands', False), (west, 'claude_commands', False)])
+        self.assertTrue(all(row['costs']['month'] is not None for row in storage['rows']))
+
+        with (self.subTest(action='remove-images then up'), mock.patch.object(subject, '_api', return_value=api),
+              redirect_stdout(StringIO())):
+            self.set_clock(self.now + 1)
+            self.assertTrue(subject.remove_images(approve_destroy=True))
+            self.assertIn('ami-cpu-west', policy)
+            self.assertEqual(ledger.rows(remote.read_record(manifest), 'regions')[1]['cpu_image'], 'ami-cpu-west')
+            self.assertEqual(costs()[west_cost], Decimal('0.50'))
+            saved = remote.read_record(images)
+            saved[f'{west}:ami-orphan-source'] = {'region': west, 'cpu_gate': True,
+                                                  'copy_token': orphan_token, 'release': old_release}
+            omitted = 'us-west-1'
+            omitted_copy = {'region': omitted, 'cpu_gate': True, 'image': 'ami-omitted',
+                            'snapshots': ['snap-omitted']}
+            saved[f'{omitted}:ami-omitted'] = omitted_copy
+            write_text_atomic(images, json.dumps(saved))
+            attempts[orphan_token] = 'ami-orphan'
+            self.set_clock(self.now + 1)
+            self.assertTrue(subject.gate_up(approve_resources=True))
+            self.assertEqual(policy, {'ami-official-west'})
+            self.assertEqual([row['image'] for row in ledger.rows(remote.read_record(manifest), 'regions')],
+                             [settings.ami_id, 'ami-official-west'])
+            retained = remote.read_record(images)
+            self.assertEqual(set(retained), {f'{west}:ami-fixture', f'{omitted}:ami-omitted'})
+            self.assertEqual(retained[f'{omitted}:ami-omitted'], omitted_copy)
+            self.assertFalse({'ami-omitted', 'snap-omitted'} & set(deleted))
+            self.assertTrue({'ami-cpu-east', 'snap-cpu-east', 'ami-cpu-west', 'snap-cpu-west'} <= set(deleted))
+            self.assertLess(deleted.index('ami-orphan'), deleted.index('snap-orphan'))
+            self.assertNotIn(west_cost, costs())
+
+    def test_cpu_gate_image_recovers_or_removes_an_interrupted_upload_and_registration(self) -> None:
+        subject, commands = self.gate_fixture()
+        result, name, tools = self.cpu_gate_artifact()
+        settings = aws_config.read_deployment_settings(self.settings)
+        records = self.state / 'regional-images.json'
+        snapshots: dict[str, str] = {}
+        image: dict[str, object] = {}
+        uploads: list[str] = []
+        submitted: set[str] = set()
+        registrations: list[str] = []
+        stop = ''
+
+        def execute(arguments: Sequence[str], **_options: object) -> subprocess.CompletedProcess[str]:
+            args = list(arguments)
+            reply: dict[str, object] = {}
+            if args[0] == 'nix':
+                stdout = '/nix/store/coldsnap\n' if 'build' in args else ''
+                return subprocess.CompletedProcess(args, 0, stdout, '')
+            if args[0].endswith('/bin/coldsnap'):
+                self.assertEqual(args[args.index('--description') + 1], name)
+                self.assertIn(f'us-east-2:upload:{name}', remote.read_record(records))
+                snapshot = f'snap-{len(uploads) + 1:08x}'
+                uploads.append(snapshot)
+                snapshots[snapshot] = 'pending'
+                if stop == 'upload reply':
+                    raise subprocess.TimeoutExpired('coldsnap', 1)
+                submitted.add(snapshot)
+                return subprocess.CompletedProcess(args, 0, snapshot + '\n', '')
+            operation = args[args.index('--region') + 3]
+            commands.append(args)
+            if operation == 'get-caller-identity':
+                reply = {'Account': 'fixture-account'}
+            elif operation == 'describe-images':
+                reply = {'Images': [image] if image else []}
+            elif operation == 'describe-snapshots':
+                if '--snapshot-ids' in args:
+                    snapshot = args[args.index('--snapshot-ids') + 1]
+                    reply = {'Snapshots': [{'SnapshotId': snapshot, 'State': snapshots[snapshot],
+                                            'FullSnapshotSizeInBytes': 2**30, 'StorageTier': 'standard'}]}
+                else:
+                    self.assertIn('Name=description,Values=' + name, args)
+                    reply = {'Snapshots': [{'SnapshotId': snapshot, 'State': state}
+                                           for snapshot, state in snapshots.items()]}
+            elif operation == 'get-products':
+                reply = self.cpu_snapshot_quote(settings.region, '0.043')
+            elif operation == 'wait' and 'snapshot-completed' in args:
+                snapshot = args[args.index('--snapshot-ids') + 1]
+                self.assertIn(snapshot, submitted)
+                if stop == 'snapshot waiter':
+                    return subprocess.CompletedProcess(args, 1, '', stop)
+                snapshots[snapshot] = 'completed'
+            elif operation == 'register-image':
+                mount = args[args.index('--block-device-mappings') + 1]
+                snapshot = next(snapshot for snapshot, state in snapshots.items() if state == 'completed')
+                self.assertIn(f'SnapshotId={snapshot}', mount)
+                registrations.append(snapshot)
+                image.update(ImageId='ami-cpu-home', Name=name, Description=deploy.cpu_gate_image_description(tools),
+                             OwnerId='fixture-account', State='pending', Architecture='x86_64',
+                             VirtualizationType='hvm', RootDeviceName=settings.root_device_name,
+                             BlockDeviceMappings=[{'DeviceName': settings.root_device_name,
+                                                   'Ebs': {'SnapshotId': snapshot}}])
+                if stop == 'registration reply':
+                    return subprocess.CompletedProcess(args, 1, '', stop)
+                reply = {'ImageId': image['ImageId']}
+            elif operation == 'wait' and 'image-available' in args:
+                if stop == 'AMI waiter':
+                    return subprocess.CompletedProcess(args, 1, '', stop)
+                image['State'] = 'available'
+            elif operation == 'deregister-image':
+                self.assertEqual(args[args.index('--image-id') + 1], image['ImageId'])
+                image.clear()
+            elif operation == 'delete-snapshot':
+                snapshot = args[args.index('--snapshot-id') + 1]
+                self.assertFalse(image)
+                del snapshots[snapshot]
+            else:
+                raise AssertionError(operation)
+            return subprocess.CompletedProcess(args, 0, json.dumps(reply), '')
+
+        api = aws_target.AwsCli('fixture', 'us-east-2', 1, execute=execute)
+        with (mock.patch.object(subject, '_api', return_value=api),
+              mock.patch.object(subject.admin, 'executor', return_value=execute),
+              mock.patch.object(subject, 'execute', new=execute), redirect_stdout(StringIO())):
+            for stop in ('upload reply', 'upload reply', 'snapshot waiter',
+                         'registration reply', 'registration reply', 'AMI waiter'):
+                with self.subTest(stop=stop, uploads=len(uploads)):
+                    if stop == 'upload reply':
+                        with self.assertRaises(subprocess.TimeoutExpired):
+                            _ = subject.cpu_gate_image(result, approve_resources=True)
+                        if len(uploads) == 1:
+                            self.assertTrue(teardown.remove_regional_gates(api, self.state))
+                            self.assertFalse(snapshots)
+                    else:
+                        with self.assertRaisesRegex(aws_target.AwsUnavailable, stop):
+                            _ = subject.cpu_gate_image(result, approve_resources=True)
+                        if stop == 'registration reply' and len(registrations) == 1:
+                            self.assertTrue(teardown.remove_regional_gates(api, self.state))
+                            self.assertFalse(image or snapshots)
+            self.assertEqual(len(uploads), 4)
+            self.assertEqual(registrations, uploads[-2:])
+            self.assertEqual(snapshots, {uploads[-1]: 'completed'})
+            self.assertEqual(remote.read_record(records)['us-east-2:ami-cpu-home'], {
+                'region': 'us-east-2', 'image': 'ami-cpu-home', 'cpu_gate': True,
+                'release': name, 'snapshots': uploads[-1:],
+            })
+            self.assertFalse((self.state / deploy.CPU_GATE_IMAGE_STATE).exists())
+            stop = ''
+            self.assertTrue(subject.cpu_gate_image(result, approve_resources=True))
+            self.assertEqual(registrations, uploads[-2:])
+            self.assertEqual(remote.read_record(self.state / deploy.CPU_GATE_IMAGE_STATE)['image'], 'ami-cpu-home')
+
     def test_failed_price_read_retries_and_keeps_the_deploy(self) -> None:
         subject, _commands = self.gate_fixture()
         pauses: list[float] = []
@@ -2977,6 +2049,9 @@ sys.exit(7)
     def test_gate_up_records_regional_stack_after_home_stack(self) -> None:
         subject, commands = self.gate_fixture()
         text_setting(self.root / 'cloud_gate.conf', 'regions', 'us-east-2 us-west-2')
+        write_text_atomic(self.state / 'gate-deployment.json', json.dumps({
+            'source_tool_paths': ['/nix/store/' + 'a' * 32 + '-fixture'],
+        }))
         west: dict[str, object] = {'region': 'us-west-2', 'image': 'ami-west', 'subnets': [],
             'template': 'lt-west', 'version': '1', 'security_group': 'sg-west', 'stack': 'fixture-west'}
         network = deploy.RegionalNetwork('us-west-2', 'vpc-fixture-west', [], 'ami-west')
@@ -3000,6 +2075,7 @@ sys.exit(7)
         self.assertTrue(vpcs[1].endswith(':vpc/vpc-fixture-west'))
         self.assertTrue(ledger.text(passed['GateRegionImages'], 'ParameterValue').endswith(':ec2:us-west-2::image/ami-west'))
         saved = remote.read_record(self.state / 'gate-deployment.json')
+        self.assertNotIn('source_tool_paths', saved)
         self.assertEqual([row['region'] for row in ledger.rows(saved, 'regions')], ['us-east-2', 'us-west-2'])
         self.assertEqual(ledger.rows(saved, 'regions')[1], west)
         self.assertEqual(saved['instance_types'], ['m7a.8xlarge', 'm7a.4xlarge'])
@@ -3242,6 +2318,10 @@ sys.exit(7)
         subject, _commands = self.gate_fixture()
         text_setting(self.root / 'cloud_gate.conf', 'regions', 'us-east-2 us-west-2')
         (self.state / 'gate-region-times.json').mkdir()
+        images = self.state / 'regional-images.json'
+        saved = {'us-west-2:ami-old': {'region': 'us-west-2', 'image': 'ami-old',
+                                       'cpu_gate': True, 'snapshots': ['snap-old']}}
+        write_text_atomic(images, json.dumps(saved))
         network = deploy.RegionalNetwork('us-west-2', 'fixture-vpc', [], 'fixture-image')
         with (mock.patch.object(subject, 'regional_network', return_value=network),
                 mock.patch.object(subject, 'regional_gate_stack', return_value={'region': network.region}),
@@ -3251,6 +2331,7 @@ sys.exit(7)
         self.assertEqual(warnings, ['cloud-gate: warning: could not write gate-region-times.json'] * 2)
         manifest = remote.read_record(self.state / 'gate-deployment.json')
         self.assertEqual([row['region'] for row in ledger.rows(manifest, 'regions')], ['us-east-2', 'us-west-2'])
+        self.assertEqual(remote.read_record(images), saved)
 
     def test_gate_up_saves_each_successful_region_before_a_later_region_fails(self) -> None:
         subject, _commands = self.gate_fixture()
@@ -3281,8 +2362,8 @@ sys.exit(7)
         text_setting(self.root / 'cloud_gate.conf', 'spot_candidate_regions', 'us-west-2 us-east-1 us-east-2 us-west-2')
         gpu_types = ('g6.xlarge', 'g4dn.xlarge', 'g4ad.xlarge', 'g5.xlarge')
         # The fixture names its own types, so a tuned live value never changes this test.
-        text_setting(self.root / 'cloud_gate.conf', 'instance_types.default', 'm7a.8xlarge')
-        text_setting(self.root / 'cloud_gate.conf', 'gpu_instance_types', ' '.join(gpu_types))
+        text_setting(self.root / 'cloud_gate.conf', 'machines', 'm7a.8xlarge cpu 32')
+        text_setting(self.root / 'cloud_gate.conf', 'test_machines', machine_entries(gpu_types, 'gpu'))
         price_regions: list[str] = []
         def execute(arguments: Sequence[str], **_options: object) -> subprocess.CompletedProcess[str]:
             args = list(arguments)
@@ -3329,17 +2410,14 @@ sys.exit(7)
             ('m7a.4xlarge m7a.8xlarge', {'us-east-1': 'timeout', 'us-west-2': 32}, 32),
             ('m7a.xlarge', {'us-east-1': 2, 'us-west-2': 4}, 4),
             ('m7a.large', {'us-east-1': 1, 'us-west-2': 2}, 2),
-            ('m7a', {'us-east-1': 1, 'us-west-2': 32}, 0),
-            ('m7a.metal', {'us-east-1': 1, 'us-west-2': 32}, 0),
-            ('m7a.unknown', {'us-east-1': 1, 'us-west-2': 32}, 0),
-            ('m7a m7a.metal m7a.large m7a.8xlarge m7a.xlarge', {'us-east-1': 16, 'us-west-2': 32}, 32))
+            ('m7a.large m7a.8xlarge m7a.xlarge', {'us-east-1': 16, 'us-west-2': 32}, 32))
         for command in ('prices',):
             for instance_types, quotas, largest in cases:
                 with self.subTest(command=command, quotas=quotas, instance_types=instance_types):
                     gates = self.root / 'cloud_gate.conf'
                     text_setting(gates, 'regions', ' '.join(quotas))
                     text_setting(gates, 'spot_candidate_regions', ' '.join(quotas))
-                    text_setting(gates, 'instance_types.default', instance_types)
+                    text_setting(gates, 'machines', machine_entries(instance_types.split()))
                     subject = self.deployment()
                     subject.admin.credentials = subject.admin.get()
                     calls: list[tuple[str, str]] = []
@@ -3402,9 +2480,7 @@ sys.exit(7)
                             expected.append(line)
                         else:
                             expected.append(f'{region}: Spot quota {quota} vCPUs')
-                            if largest == 0:
-                                expected.append(f'{region}: gate vCPU count is unknown')
-                            elif quota < largest:
+                            if quota < largest:
                                 expected.append(f'{region}: cannot run one gate ({largest} vCPUs); ask AWS for a Spot vCPU quota increase in this region.')
                     self.assertEqual(lines, expected)
                     self.assertNotIn('fixture-admin-secret', output)
@@ -3484,7 +2560,7 @@ sys.exit(7)
         other, candidate = 'us-west-2', 'eu-north-1'
         text_setting(gates, 'regions', home + ' ' + other)
         text_setting(gates, 'spot_candidate_regions', other + ' ' + candidate)
-        text_setting(gates, 'gpu_size_trial_spot_max_usd_per_hour', '{"g6.8xlarge": "1"}')
+        text_setting(gates, 'test_machines', 'g6.8xlarge gpu 32')
         applied = {'L-34B43A08': 120, 'L-3819A6DF': 32}
         day_ago = datetime.fromtimestamp(self.now - 86400, UTC)
         hours_ago = datetime.fromtimestamp(self.now - 10800, UTC).isoformat()
@@ -3590,7 +2666,7 @@ sys.exit(7)
         home = conf.read(self.settings).text('region')
         other = 'us-west-2'
         text_setting(gates, 'regions', home + ' ' + other)
-        text_setting(gates, 'gpu_size_trial_spot_max_usd_per_hour', '{"g6.8xlarge": "1"}')
+        text_setting(gates, 'test_machines', 'g6.8xlarge gpu 32')
         history = 'list-requested-service-quota-change-history-by-quota'
         cases = (
             ('get-service-quota', 'AccessDeniedException'), (history, 'AccessDeniedException'),
@@ -3660,7 +2736,7 @@ sys.exit(7)
         applied = 4
         for size, needed in (('g4dn.xlarge', 4), ('g6.8xlarge', 32)):
             with self.subTest(size=size):
-                text_setting(gates, 'gpu_size_trial_spot_max_usd_per_hour', json.dumps({size: '1'}))
+                text_setting(gates, 'test_machines', machine_entries((size,), 'gpu'))
                 subject = self.deployment()
                 def execute(arguments: Sequence[str], **_options: object) -> subprocess.CompletedProcess[str]:
                     operation = arguments[arguments.index('service-quotas') + 1]
@@ -3685,7 +2761,7 @@ sys.exit(7)
         home = conf.read(self.settings).text('region')
         other = 'us-west-2'
         text_setting(gates, 'regions', home + ' ' + other)
-        text_setting(gates, 'gpu_size_trial_spot_max_usd_per_hour', '{"g6.8xlarge": "1"}')
+        text_setting(gates, 'test_machines', 'g6.8xlarge gpu 32')
         needed = 32
         history = 'list-requested-service-quota-change-history-by-quota'
         for failure in ('get-service-quota', history):
@@ -3714,7 +2790,7 @@ sys.exit(7)
 
     def test_quota_status_omits_identifiers_from_a_closed_request(self) -> None:
         gates = self.root / 'cloud_gate.conf'
-        text_setting(gates, 'gpu_size_trial_spot_max_usd_per_hour', '{"g6.xlarge": "1"}')
+        text_setting(gates, 'test_machines', 'g6.xlarge gpu 4')
         subject = self.deployment()
 
         def execute(arguments: Sequence[str], **_options: object) -> subprocess.CompletedProcess[str]:
@@ -4343,7 +3419,7 @@ sys.exit(7)
             return list(cast(list[object], ledger.mapping(row).get('Users', [])))
         attached = [name for name, row in home.items() if ledger.text(ledger.mapping(row), 'Type') == 'AWS::IAM::ManagedPolicy'
                     and {'Ref': 'ScalerUser'} in users(ledger.mapping(row)['Properties'])]
-        self.assertEqual(sorted(attached), ['GateGpuTrialScalerPolicy', 'GateScalerPolicy'])
+        self.assertEqual(sorted(attached), ['GateGpuTrialScalerPolicy', 'GateImageReadScalerPolicy', 'GateScalerPolicy'])
         def block_users(row: object) -> list[object]:
             definition = ledger.mapping(ledger.mapping(ledger.mapping(row)['Properties'])['Definition'])
             return users(definition.get('IamActionDefinition', {}))
@@ -4353,56 +3429,92 @@ sys.exit(7)
                     if ledger.text(ledger.mapping(row), 'Type') in ('AWS::IAM::ManagedPolicy', 'AWS::IAM::Policy')]
         return len(attached) + len(blocks) + len(regional) * (regions - 1)
 
-    def test_scaler_user_keeps_two_gate_policies_and_the_budget_block_in_every_region_count(self) -> None:
+    def test_scaler_user_keeps_three_gate_policies_and_the_budget_block_in_every_region_count(self) -> None:
         gates = conf.read(self.root / 'cloud_gate.conf')
         for key in ('regions', 'spot_candidate_regions'):
             with self.subTest(regions=len(gates.words(key))):
                 # AWS attaches at most 10 managed policies to one IAM user; the budget block needs a free slot.
-                self.assertEqual(self.scaler_policy_count(len(gates.words(key))), 3)
+                self.assertEqual(self.scaler_policy_count(len(gates.words(key))), 4)
 
     def test_gate_scaler_policy_for_every_candidate_region_fits_the_managed_policy_size(self) -> None:
         gates = conf.read(self.root / 'cloud_gate.conf')
         regions = gates.words('spot_candidate_regions')
-        partition, account = 'aws', '1' * 12
-        values: dict[str, object] = {
-            'GateVpcs': [f'arn:{partition}:ec2:{region}:{account}:vpc/vpc-{"f" * 17}' for region in regions],
-            'GateRegionImages': [f'arn:{partition}:ec2:{region}::image/ami-{"f" * 17}' for region in regions[1:]],
-            'GateInstanceTypes': gates.words('instance_types.default'), 'GateGpuInstanceTypes': gates.words('gpu_instance_types')}
-        names = {'AWS::Partition': partition, 'AWS::AccountId': account, 'AWS::Region': regions[0]}
-        def render(value: object) -> object:
-            if isinstance(value, str):
-                return re.sub(r'\$\{([^}]+)\}', lambda found: names.get(found.group(1), 'x' * 64), value)
-            if isinstance(value, list):
-                return [render(item) for item in cast(list[object], value)]
-            if isinstance(value, dict):
-                row = cast(dict[str, object], value)
-                if 'Ref' in row:
-                    return values.get(ledger.text(row, 'Ref'), 'x' * 64)
-                if 'Fn::Sub' in row or 'Fn::GetAtt' in row:
-                    return render(row.get('Fn::Sub', 'x' * 128))
-                if 'Fn::If' in row:
-                    return render(cast(list[object], row['Fn::If'])[1])
-                return {key: render(item) for key, item in row.items()}
-            return value
-        home = ledger.mapping(ledger.mapping(cast(object, json.loads(deploy.TEMPLATE.read_text())))['Resources'])
-        for name in ('GateScalerPolicy', 'GateGpuTrialScalerPolicy'):
-            with self.subTest(policy=name):
-                document = render(ledger.mapping(ledger.mapping(home[name])['Properties'])['PolicyDocument'])
-                # AWS counts a managed policy document without white space, to at most 6144 characters.
-                self.assertLessEqual(len(json.dumps(document, separators=(',', ':'))), 6144)
+        owner = QUOTA_PLAN_KEY.owner
+        deployment = 'd' * 32
+        settings = replace(aws_config.read_deployment_settings(self.settings), region=regions[0],
+                           ami_id='ami-' + 'f' * 17, vpc_id='vpc-' + 'f' * 17)
+        networks = [deploy.RegionalNetwork(region, settings.vpc_id, [], settings.ami_id) for region in regions[1:]]
+        gpu_types = list(machines.listed('gpu', gates, list_name='test_machines'))
+        parameters = deploy.gate_parameters(settings, gates, owner.partition, owner.account, deployment,
+                                            networks, gpu_types)
+        parameters['DeploymentId'] = deployment
+        deploy.allow_cpu_gate_images(parameters, owner.partition, dict.fromkeys(regions, 'ami-' + 'a' * 17))
+        transition = parameters.copy()
+        deploy.allow_cpu_gate_images(transition, owner.partition, dict.fromkeys(regions, 'ami-' + 'b' * 17))
+        template = ledger.mapping(cast(object, json.loads(deploy.TEMPLATE.read_text())))
+        unexpected_aws = mock.Mock(side_effect=AssertionError('Unexpected AWS call'))
+        plan = plan_run.PlanRun(lambda: QUOTA_PLAN_KEY, unexpected_aws, unexpected_aws)
+        for phase, values in (('current', parameters), ('transition', transition)):
+            documents, _ = plan.gate_policy_documents(settings.region, settings.scaler_user_name, template, values)
+            for name, document in zip(plan_run.GATE_SCALER_POLICY_IDS, documents, strict=True):
+                with self.subTest(phase=phase, policy=name):
+                    self.assertLessEqual(len(document), 6144)
+
+    def test_gate_scaler_image_reads_use_only_the_configured_candidate_regions(self) -> None:
+        gates = conf.read(self.root / 'cloud_gate.conf')
+        regions = list(dict.fromkeys(gates.words('spot_candidate_regions')))
+        settings = aws_config.read_deployment_settings(self.settings)
+        parameters = deploy.gate_parameters(settings, gates, 'aws', '1' * 12, 'd' * 32, [], [])
+        refs = {'GateImageReadRegions': parameters['GateImageReadRegions'].split(',')}
+        template = ledger.mapping(cast(object, json.loads(deploy.TEMPLATE.read_text())))
+        resources = ledger.mapping(template['Resources'])
+        properties = ledger.mapping(ledger.mapping(resources['GateImageReadScalerPolicy'])['Properties'])
+        statements = ledger.rows(ledger.mapping(properties['PolicyDocument']), 'Statement')
+        actions = ['ec2:DescribeImages', 'ec2:DescribeSnapshots']
+        statement, = (row for row in statements if 'Fn::If' not in row and any(
+            fnmatchcase(action, pattern) for action in actions
+            for pattern in cast(list[str], row['Action'])))
+        grant = ledger.mapping(plan_run.resolve_template(statement, refs, {}))
+        self.assertEqual(grant, {'Effect': 'Allow', 'Action': actions, 'Resource': '*',
+                                 'Condition': {'StringEquals': {'aws:RequestedRegion': regions}}})
+        condition = ledger.mapping(ledger.mapping(grant['Condition'])['StringEquals'])
+        self.assertNotIn('ap-southeast-2', cast(list[str], condition['aws:RequestedRegion']))
+
+    def test_gate_scaler_image_reads_omit_a_candidate_word_with_a_comma(self) -> None:
+        settings = aws_config.read_deployment_settings(self.settings)
+        path = self.root / 'cloud_gate.conf'
+        for words, expected in (('us-east-2 eu-west-1,us-west-2', 'us-east-2'), ('eu-west-1,us-west-2', '')):
+            with self.subTest(words=words):
+                text_setting(path, 'spot_candidate_regions', words)
+                parameters = deploy.gate_parameters(settings, conf.read(path), 'aws', '1' * 12, 'd' * 32, [], [])
+                self.assertEqual(parameters['GateImageReadRegions'], expected)
 
     def test_regional_image_uses_matching_name_without_copy(self) -> None:
         subject = self.deployment()
-        calls: list[list[str]] = []
-        def execute(arguments: Sequence[str], **_options: object) -> subprocess.CompletedProcess[str]:
-            args = list(arguments)
-            calls.append(args)
-            home = args[args.index('--region') + 1] == 'us-east-2'
-            image = {'ImageId': 'ami-home' if home else 'ami-west', 'Name': 'fixture-nixos', 'OwnerId': 'fixture-owner'}
-            return subprocess.CompletedProcess(args, 0, json.dumps({'Images': [image]}), '')
-        api = aws_target.AwsCli('fixture', 'us-east-2', 1, execute=execute)
-        self.assertEqual(subject.regional_image(api, aws_config.read_deployment_settings(self.settings), 'us-west-2'), 'ami-west')
-        self.assertFalse(any('copy-image' in command for command in calls))
+        for release in ('fixture-nixos', 'nixos-cpu-gate-fixture'):
+            with self.subTest(release=release):
+                calls: list[list[str]] = []
+                def execute(arguments: Sequence[str], **_options: object) -> subprocess.CompletedProcess[str]:
+                    args = list(arguments)
+                    calls.append(args)
+                    home = args[args.index('--region') + 1] == 'us-east-2'
+                    image = {'ImageId': 'ami-home' if home else 'ami-west', 'Name': release,
+                             'OwnerId': 'fixture-owner'}
+                    return subprocess.CompletedProcess(args, 0, json.dumps({'Images': [image]}), '')
+                records = self.state / 'regional-images.json'
+                if release.startswith('nixos-cpu-gate-'):
+                    write_text_atomic(records, json.dumps({'us-west-2:ami-former-home': {
+                        'region': 'us-west-2', 'image': 'ami-west', 'cpu_gate': True, 'snapshots': ['snap-west'],
+                    }}))
+                api = aws_target.AwsCli('fixture', 'us-east-2', 1, execute=execute)
+                settings = aws_config.read_deployment_settings(self.settings)
+                self.assertEqual(subject.regional_image(api, settings, 'us-west-2'), 'ami-west')
+                self.assertFalse(any('copy-image' in command for command in calls))
+                if release.startswith('nixos-cpu-gate-'):
+                    self.assertEqual(remote.read_record(records), {f'us-west-2:{settings.ami_id}': {
+                        'region': 'us-west-2', 'image': 'ami-west', 'cpu_gate': True,
+                        'release': release, 'snapshots': ['snap-west'],
+                    }})
 
     def test_regional_network_refuses_missing_default_vpc(self) -> None:
         subject = self.deployment()
@@ -4460,6 +3572,147 @@ sys.exit(7)
         self.assertEqual(snapshots, ['snap-west'])
         self.assertFalse(teardown.remove_regional_gates(api, self.state))
 
+    def retirement_fixture(self, *retired: str, fault: str = '') -> RegionalRetirementAws:
+        text_setting(self.root / 'cloud_gate.conf', 'regions', 'us-east-1 us-west-2')
+        kept = ('us-west-2',)
+        names = {region: f'fixture-build-gates-{region}' for region in (*retired, *kept)}
+        if fault == 'home':
+            names[retired[-1]] = 'fixture-build'
+        digests = {region: {'StackId': RegionalRetirementAws.stack_id(region),
+                            'digest': 'b' * 64, 'LastUpdatedTime': None} for region in names}
+        if fault == 'digest-only':
+            del names[retired[-1]]
+        if fault == 'missing-digest':
+            del digests[retired[-1]]
+        manifest = {'regions': [{'region': region} for region in ('us-east-1', *kept)]}
+        home = {'stack_id': 'arn:aws:cloudformation:us-east-1:123456789012:stack/fixture-build/fixture'}
+        for file, record in (('regional-stacks.json', names), ('regional-stack-digests.json', digests),
+                             ('gate-deployment.json', manifest), ('deployment.json', home)):
+            write_text_atomic(self.state / file, json.dumps(record))
+        return RegionalRetirementAws(retired, fault)
+
+    def run_retirement(self, cloud: RegionalRetirementAws, *flags: str) -> tuple[int, str, str]:
+        def run(arguments: Sequence[str], **options: object) -> subprocess.CompletedProcess[str]:
+            with account_stack_lock(self.state) as access:
+                self.assertIs(access, file_lock.LockResult.BUSY)
+            return cloud.run(arguments, **options)
+
+        process = SimpleNamespace(**{**cast(Mapping[str, object], vars(subprocess)), 'run': run})
+        command = ['deploy.py', 'retire-gate-regions', '--settings', str(self.settings), *flags]
+        with (mock.patch.object(aws_cli, 'subprocess', process), mock.patch.object(sys, 'argv', command),
+              redirect_stdout(StringIO()) as output, redirect_stderr(StringIO()) as errors):
+            result = deploy.main()
+        return result, output.getvalue(), errors.getvalue()
+
+    def test_retire_gate_regions_deletes_verified_stacks_and_reports_storage(self) -> None:
+        retired = ('ap-northeast-1', 'sa-east-1')
+        cloud = self.retirement_fixture(*retired)
+        result, output, errors = self.run_retirement(cloud, '--approve-destroy')
+        self.assertEqual(result, 0, errors)
+        self.assertEqual(output.splitlines()[0], 'Retire gate regions: ap-northeast-1, sa-east-1')
+        self.assertEqual(cloud.deletes, [cloud.stack_id(region) for region in retired])
+        self.assertEqual(cloud.deletes, cloud.waits)
+        first_delete = next(index for index, call in enumerate(cloud.calls) if call[1] == 'delete-stack')
+        storage = (('ap-northeast-1', 1, {'gp3': 1}, {'gp3': 24}),
+                   ('sa-east-1', 3, {'gp3': 2, 'io2': 1}, {'gp3': 64, 'io2': 128}))
+        for region, total, counts, gib in storage:
+            self.assertIn((region, 'list-stack-resources'), cloud.calls[:first_delete])
+            self.assertIn((region, 'list-buckets'), cloud.calls[:first_delete])
+            for phase, logs in (('before delete', 1), ('after delete', 0)):
+                prefix = f'{region}: {phase} '
+                line = next(line for line in output.splitlines() if line.startswith(prefix))
+                self.assertEqual(cast(object, json.loads(line.removeprefix(prefix))), {
+                    'snapshots_by_tier': {'archive': 1, 'standard': 1}, 'volumes': total,
+                    'volume_count_by_type': counts, 'volume_gib_by_type': gib, 'log_groups': logs,
+                    'log_stored_bytes': 123 if logs else 0, 'general_purpose_buckets': 1,
+                })
+            self.assertIn(f'{region}: DELETE_COMPLETE', output)
+        self.assertNotRegex(output + errors, r'arn:|123456789012|sg-fixture|private-fixture')
+        for name in ('regional-stacks.json', 'regional-stack-digests.json'):
+            self.assertEqual(set(remote.read_record(self.state / name)), {'us-west-2'})
+
+    def test_retire_gate_regions_refuses_all_deletes_when_preflight_fails(self) -> None:
+        for fault, reason in (('resource', 'resource outside'), ('template', 'resource outside'),
+                              ('template-text', 'must be a JSON object'),
+                              ('home', 'regional gate stack'), ('account', 'saved build account'),
+                              ('digest-only', 'requires DELETE_COMPLETE'), ('missing-digest', 'StackId is missing'),
+                              ('replaced', 'different StackId'), ('instance', 'gate instance'),
+                              ('spot', 'Spot request'), ('storage', 'AccessDenied')):
+            with self.subTest(fault=fault):
+                cloud = self.retirement_fixture('ap-northeast-1', 'sa-east-1', fault=fault)
+                records = [self.state / name for name in ('regional-stacks.json', 'regional-stack-digests.json')]
+                before = [path.read_bytes() for path in records]
+                result, output, errors = self.run_retirement(cloud, '--approve-destroy')
+                self.assertEqual(result, 1, output + errors)
+                self.assertIn(reason, errors)
+                self.assertEqual(cloud.deletes, [])
+                self.assertEqual([path.read_bytes() for path in records], before)
+                if fault == 'account':
+                    self.assertEqual(cloud.calls, [('us-east-1', 'get-caller-identity')])
+
+    def test_retire_gate_regions_resumes_when_deletion_or_storage_read_is_incomplete(self) -> None:
+        retired = ('ap-northeast-1', 'sa-east-1')
+        names, digests = 'regional-stacks.json', 'regional-stack-digests.json'
+        kept = {'us-west-2'}
+        pending_records = kept | {'sa-east-1'}
+        cases = (
+            ('unconfirmed', '', 'did not confirm DELETE_COMPLETE', pending_records, pending_records),
+            ('after-storage', '', 'after delete storage read failed', pending_records, pending_records),
+            ('before-publish', names, 'interrupted', pending_records, pending_records),
+            ('after-publish', names, 'durability unconfirmed', kept, pending_records),
+            ('before-publish', digests, 'interrupted', kept, pending_records),
+            ('after-publish', digests, 'durability unconfirmed', kept, kept),
+        )
+        for fault, record, reason, saved_names, saved_digests in cases:
+            with self.subTest(fault=fault, record=record):
+                cloud = self.retirement_fixture(*retired, fault=fault)
+
+                def stop_before_publish() -> None:
+                    raise KeyboardInterrupt
+
+                def fail_sync(folder: Path) -> None:
+                    raise OSError(f'Fixture could not sync {folder.name}')
+
+                def write(path: Path, data: str, *, new_file_mode: int) -> None:
+                    if path.name != record or retired[-1] in ledger.mapping(cast(object, json.loads(data))):
+                        write_text_atomic(path, data, new_file_mode=new_file_mode)
+                    elif fault == 'before-publish':
+                        write_text_atomic(path, data, new_file_mode=new_file_mode, before_replace=stop_before_publish)
+                    else:
+                        with mock.patch.object(atomic_file, 'sync_folder', fail_sync):
+                            write_text_atomic(path, data, new_file_mode=new_file_mode)
+
+                with mock.patch.object(gate_retirement, 'write_text_atomic', write):
+                    result, output, errors = self.run_retirement(cloud, '--approve-destroy')
+                self.assertEqual(result, 1)
+                self.assertIn('Retired regions done: ap-northeast-1', output)
+                pending = 'sa-east-1' if fault == 'unconfirmed' else 'none'
+                self.assertIn(f'Retired regions not done: {pending}', output)
+                self.assertIn(reason, errors)
+                self.assertEqual(set(remote.read_record(self.state / names)), saved_names)
+                self.assertEqual(set(remote.read_record(self.state / digests)), saved_digests)
+                cloud.fault = ''
+                result, output, errors = self.run_retirement(cloud, '--approve-destroy')
+                self.assertEqual(result, 0, output + errors)
+                self.assertEqual(cloud.deletes, [cloud.stack_id(region) for region in retired])
+                waits = (*retired, 'sa-east-1') if fault == 'unconfirmed' else retired
+                self.assertEqual(cloud.waits, [cloud.stack_id(region) for region in waits])
+                for name in (names, digests):
+                    self.assertEqual(set(remote.read_record(self.state / name)), kept)
+
+    def test_retire_gate_regions_requires_destroy_approval_and_skips_an_empty_set(self) -> None:
+        cloud = self.retirement_fixture('ap-northeast-1')
+        result, output, errors = self.run_retirement(cloud)
+        self.assertEqual(result, 0, errors)
+        self.assertIn('Retire gate regions: ap-northeast-1', output)
+        self.assertIn('--approve-destroy', output)
+        self.assertEqual(cloud.calls, [])
+        cloud = self.retirement_fixture()
+        result, output, errors = self.run_retirement(cloud, '--approve-destroy')
+        self.assertEqual(result, 0, errors)
+        self.assertEqual(output, 'Retire gate regions: none\n')
+        self.assertEqual(cloud.calls, [])
+
     def test_down_removes_regional_stack_and_copied_image_before_snapshot(self) -> None:
         from scripts.aws_target import teardown
         text_setting(self.root / 'cloud_gate.conf', 'regions', 'us-east-2 us-west-2')
@@ -4509,11 +3762,9 @@ sys.exit(7)
                     self.assertEqual(progress[0], f'{command}: {title} (can take several minutes)')
                     self.assertRegex(progress[1], '^' + re.escape(f'{command}: {title}') + r' done in \d+ s$')
 
-    def test_gate_up_allows_each_default_and_testing_type(self) -> None:
-        # List 1051: a --box-type run can launch a type allowed for testing, so the stack allows both lists.
+    def test_gate_up_grants_every_cpu_type(self) -> None:
         subject, commands = self.gate_fixture()
-        text_setting(self.root / 'cloud_gate.conf', 'instance_types.default', 'm7a.8xlarge')
-        text_setting(self.root / 'cloud_gate.conf', 'instance_types.allowed_for_testing', 'c7a.4xlarge m7a.8xlarge')
+        text_setting(self.root / 'cloud_gate.conf', 'machines', 'm7a.8xlarge cpu 32, c7a.4xlarge cpu 16')
         self.assertTrue(subject.gate_up(approve_resources=True))
         arguments = next(args for args in commands if 'create-change-set' in args)
         parameters = ledger.rows({'rows': cast(object, json.loads(arguments[arguments.index('--parameters') + 1]))}, 'rows')
@@ -4522,8 +3773,84 @@ sys.exit(7)
         self.assertEqual(remote.read_record(self.state / 'gate-deployment.json')['instance_types'],
                          ['m7a.8xlarge', 'c7a.4xlarge'])
 
+    def test_gate_trial_commands_change_only_the_home_stack_type_parameter(self) -> None:
+        subject = self.deployment()
+        configuration = self.root / 'cloud_gate.conf'
+        original = configuration.read_bytes()
+        stack_id = 'fixture-stack'
+        settings = aws_config.read_deployment_settings(self.settings)
+        _ = (self.state / 'deployment.json').write_text(json.dumps({'stack_id': stack_id}))
+        manifest = self.state / 'gate-deployment.json'
+        base = ['m7a.8xlarge', 'm7a.4xlarge', 'fixture-live-type']
+        saved: dict[str, object] = {'instance_types': base, 'gpu_instance_types': ['g6.2xlarge'],
+            'regions': [{'region': settings.region, 'image': 'ami-home'}, {'region': 'eu-west-1', 'image': 'ami-eu'}],
+            'revision': 'fixture-revision'}
+        cloud_gate.save(manifest, saved)
+        parameters = {'GateInstanceTypes': ','.join(base), 'GateRootGiB': '81', 'VpcId': 'vpc-live',
+                      'GateImage': 'ami-home', 'GateGpuInstanceTypes': 'g6.2xlarge'}
+        commands: list[str] = []
+        desired = ''
+        policy_change: dict[str, object] = {'LogicalResourceId': 'GateScalerPolicy', 'Action': 'Modify',
+                                            'Replacement': 'False'}
+
+        def execute(arguments: Sequence[str], **_options: object) -> subprocess.CompletedProcess[str]:
+            nonlocal desired
+            args = list(arguments)
+            self.assertEqual(args[3:6], ['--region', settings.region, 'cloudformation'])
+            self.assertEqual(args[args.index('--stack-name') + 1], stack_id)
+            operation = args[6]
+            commands.append(operation)
+            reply: dict[str, object] = {}
+            if operation == 'describe-stacks':
+                reply = {'Stacks': [{'StackId': stack_id, 'StackStatus': 'UPDATE_COMPLETE', 'Outputs': [],
+                    'Parameters': [{'ParameterKey': key, 'ParameterValue': value} for key, value in parameters.items()]}]}
+            elif operation == 'create-change-set':
+                self.assertIn('--use-previous-template', args)
+                self.assertNotIn('--template-body', args)
+                rows = ledger.rows({'rows': cast(object, json.loads(args[args.index('--parameters') + 1]))}, 'rows')
+                changes = {ledger.text(row, 'ParameterKey'): row for row in rows}
+                desired = ledger.text(changes.pop('GateInstanceTypes'), 'ParameterValue')
+                self.assertEqual(changes, {key: {'ParameterKey': key, 'UsePreviousValue': True}
+                                           for key in parameters if key != 'GateInstanceTypes'})
+            elif operation == 'describe-change-set':
+                reply = {'Status': 'CREATE_COMPLETE', 'Changes': [{'ResourceChange': policy_change}]}
+            elif operation == 'execute-change-set':
+                parameters['GateInstanceTypes'] = desired
+            else:
+                self.assertIn(operation, ('wait', 'delete-change-set'))
+            return subprocess.CompletedProcess(args, 0, json.dumps(reply), '')
+
+        _ = self.enterContext(mock.patch.object(subject, '_api',
+            return_value=aws_target.AwsCli('fixture-admin', settings.region, 1, execute=execute)))
+        expected: list[tuple[list[str], list[str]]] = [
+            (['c7a.large', 'c7a.xlarge'], base + ['c7a.large', 'c7a.xlarge']),
+            (['c7a.large'], base + ['c7a.large']),
+            ([], base),
+        ]
+        for types, installed in expected:
+            with self.subTest(types=types):
+                commands.clear()
+                arguments = ['deploy.py', 'up', '--workload', 'gates', '--approve-resources', '--trial-instance-types-only']
+                for size in types:
+                    arguments.extend(('--trial-instance-type', size))
+                with (mock.patch.object(sys, 'argv', arguments), mock.patch.object(deploy, 'Deployment', return_value=subject),
+                      mock.patch.dict(os.environ)):
+                    self.assertEqual(deploy.main(), 0)
+                self.assertEqual(commands, ['describe-stacks', 'create-change-set', 'wait', 'describe-change-set',
+                                            'execute-change-set', 'wait'])
+                self.assertEqual(parameters['GateInstanceTypes'], ','.join(installed))
+                self.assertEqual(remote.read_record(manifest), {**saved, 'instance_types': installed})
+        policy_change['LogicalResourceId'] = 'GateLaunchTemplate'
+        commands.clear()
+        with self.assertRaisesRegex(deploy.DeploymentRefused, 'must only modify GateScalerPolicy'):
+            subject.gate_trial_types(['c7a.large'], approve_resources=True)
+        self.assertNotIn('execute-change-set', commands)
+        self.assertEqual(remote.read_record(manifest), saved)
+        self.assertEqual(configuration.read_bytes(), original)
+
     def test_gate_deployment_preserves_rust_parameters_and_records_scoped_resources(self) -> None:
         subject, commands = self.gate_fixture()
+        text_setting(self.root / 'cloud_gate.conf', 'spot_candidate_regions', 'us-east-2 eu-west-1')
         before = ledger.CostLedger(self.state).read_snapshot().inventories[-1].resources
         self.assertTrue(subject.gate_up(approve_resources=True))
         arguments = next(args for args in commands if 'create-change-set' in args)
@@ -4532,8 +3859,9 @@ sys.exit(7)
         for key in ('VpcId', 'NotificationEmail'):
             self.assertEqual(by_name[key], {'ParameterKey': key, 'UsePreviousValue': True})
         self.assertEqual(by_name['GateInstanceTypes']['ParameterValue'], 'm7a.8xlarge,m7a.4xlarge')
+        self.assertEqual(by_name['GateImageReadRegions']['ParameterValue'], 'us-east-2,eu-west-1')
         self.assertEqual(by_name['GateRootGiB']['ParameterValue'], '40')
-        self.assertEqual(by_name['GateSpotMaxPrice']['ParameterValue'], '0.8')
+        self.assertEqual(by_name['GateSpotMaxPrice']['ParameterValue'], '0.80')
         saved = remote.read_record(self.state / 'gate-deployment.json')
         self.assertEqual(saved['artifact_prefix'], 'artifacts/fixture-role:')
         self.assertEqual(saved['revision'], 'fixture-revision')
@@ -4542,16 +3870,15 @@ sys.exit(7)
         self.assertEqual(after, before + (ledger.PricedResource('gate-shared', Decimal(1)),))
         self.assertTrue(any('execute-change-set' in args for args in commands))
 
-    def test_gate_setup_grants_and_records_the_sorted_union_of_gpu_trial_types(self) -> None:
+    def test_gate_setup_grants_the_test_machines_in_list_order(self) -> None:
         subject, commands = self.gate_fixture()
         self.configure_gate(
-            'regions=us-east-2\nhana_gpu_instance_types=g6.2xlarge g4dn.2xlarge\n' +
-            'gpu_size_trial_spot_max_usd_per_hour={"g6.2xlarge":0.98,"g4dn.xlarge":0.5}')
+            'regions=us-east-2\ntest_machines=g6.2xlarge gpu 8, g4dn.2xlarge gpu 8, g4dn.xlarge gpu 4')
         self.assertTrue(subject.gate_up(approve_resources=True))
         arguments = next(args for args in commands if 'create-change-set' in args)
         parameters = ledger.rows({'rows': cast(object, json.loads(arguments[arguments.index('--parameters') + 1]))}, 'rows')
         applied = next(row['ParameterValue'] for row in parameters if row['ParameterKey'] == 'GateGpuInstanceTypes')
-        expected = ['g4dn.2xlarge', 'g4dn.xlarge', 'g6.2xlarge']
+        expected = ['g6.2xlarge', 'g4dn.2xlarge', 'g4dn.xlarge']
         self.assertEqual(applied, ','.join(expected))
         self.assertEqual(remote.read_record(self.state / 'gate-deployment.json')['gpu_instance_types'], expected)
 
@@ -4574,8 +3901,7 @@ sys.exit(7)
     def test_gate_setup_proves_each_saved_gpu_type_and_the_result_transfer(self) -> None:
         subject, commands = self.gate_fixture()
         self.configure_gate(
-            'regions=us-east-2\nhana_gpu_instance_types=g4dn.2xlarge\n' +
-            'gpu_size_trial_spot_max_usd_per_hour={"g6.2xlarge":0.98}')
+            'regions=us-east-2\ntest_machines=g4dn.2xlarge gpu 8, g6.2xlarge gpu 8')
         subject.clock = lambda: self.now + 3 if any('abort-multipart-upload' in args for args in commands) else self.now
         with (mock.patch.dict(os.environ, {'AWS_ACCESS_KEY_ID': 'fixture-admin', 'AWS_PROFILE': 'build-admin'}),
               redirect_stdout(StringIO()) as output):
@@ -4919,13 +4245,71 @@ sys.exit(7)
         regional = ledger.mapping(deploy.region_gate_template()['Resources'])
         self.assertNotIn('GateScalerPolicy', regional)
         self.assertNotIn('GateGpuTrialScalerPolicy', regional)
+        self.assertNotIn('GateImageReadScalerPolicy', regional)
         gpu_statements = ledger.rows(ledger.mapping(properties[1]['PolicyDocument']), 'Statement')
-        vcpu_read = 'ec2:DescribeInstanceTypes'
-        self.assertEqual([(row['Effect'], row['Resource']) for row in gpu_statements
-                          if vcpu_read in gpu_size_trial.string_list(row['Action'])], [('Allow', '*')])
+        vcpu_grants: list[tuple[object, object]] = []
+        for row in gpu_statements:
+            action = row['Action']
+            actions = (action,) if isinstance(action, str) else gpu_size_trial.string_list(action)
+            if 'ec2:DescribeInstanceTypes' in actions:
+                vcpu_grants.append((row['Effect'], row['Resource']))
+        self.assertEqual(vcpu_grants, [('Allow', '*')])
         gpu_instance = gpu_statements[0]
         self.assertEqual(ledger.mapping(ledger.mapping(gpu_instance['Condition'])['Null'])['aws:RequestTag/GpuSizeTrial'], 'false')
         self.assertIn('ec2:InstanceProfile', ledger.mapping(ledger.mapping(gpu_instance['Condition'])['ArnEquals']))
+        granted = [statement for statement in gpu_statements if 's3:ResourceAccount' in
+                   ledger.mapping(ledger.mapping(statement.get('Condition', {})).get('StringEquals', {}))]
+        bucket_scope, object_scope = granted
+        self.assertIn('s3:ListBucket', cast(list[str], bucket_scope['Action']))
+        self.assertCountEqual(cast(list[str], object_scope['Action']),
+                              ('s3:GetObject', 's3:PutObject', 's3:AbortMultipartUpload'))
+        text_setting(self.root / 'cloud_gate.conf', 'spot_candidate_regions', 'us-east-1 eu-central-1 ap-south-1')
+        gates = conf.read(self.root / 'cloud_gate.conf')
+        settings = aws_config.read_deployment_settings(self.settings)
+        deployment = 'd' * 32
+        prefix = f'arn:aws:s3:::cloud-claude-gate-{deployment}-'
+        parameters = deploy.gate_parameters(settings, gates, 'aws', '123456789012', deployment, [], [])
+        refs: dict[str, object] = {'GateGpuBucketArns': parameters['GateGpuBucketArns'].split(','),
+                                  'GateGpuInputArns': parameters['GateGpuInputArns'].split(','),
+                                  'GateGpuCreationArn': parameters['GateGpuCreationArn']}
+        for statement, suffix in ((bucket_scope, ''), (object_scope, '/requests/gpu-size-trial/*')):
+            self.assertEqual(ledger.mapping(ledger.mapping(statement['Condition'])['StringEquals'])['s3:ResourceAccount'],
+                             {'Ref': 'AWS::AccountId'})
+            arns = plan_run.resolve_template(statement['Resource'], refs, {})
+            self.assertCountEqual(cast(list[str], arns),
+                                  [prefix + region + suffix for region in ('us-east-1', 'eu-central-1')])
+        object_arns = cast(list[str], plan_run.resolve_template(object_scope['Resource'], refs, {}))
+        for region, key, allowed in (
+            ('eu-central-1', 'requests/gpu-size-trial/closure/key', True),
+            ('eu-central-1', 'nested/requests/gpu-size-trial/closure/key', False),
+            ('ap-south-1', 'requests/gpu-size-trial/closure/key', False),
+        ):
+            with self.subTest(region=region, key=key):
+                self.assertEqual(any(fnmatchcase(prefix + region + '/' + key, arn) for arn in object_arns), allowed)
+        create, = (statement for statement in gpu_statements
+                   if statement['Effect'] == 'Allow' and 's3:CreateBucket' in cast(list[str], statement['Action']))
+        self.assertEqual(create['Resource'], bucket_scope['Resource'])
+        deny_name, = (statement for statement in gpu_statements if 'NotResource' in statement)
+        deny_location, = (statement for statement in gpu_statements
+                          if statement['Effect'] == 'Deny' and 'Resource' in statement)
+        self.assertEqual((deny_name['Effect'], deny_name['Action']), ('Deny', 's3:CreateBucket'))
+        self.assertEqual(deny_location['Action'], 's3:CreateBucket')
+        self.assertEqual(deny_location['Resource'], deny_name['NotResource'])
+        self.assertEqual(ledger.mapping(deny_location['Condition']),
+                         {'StringNotEquals': {'aws:RequestedRegion': 'us-east-1'}, 'Null': {'s3:LocationConstraint': 'true'}})
+        self.assertEqual(ledger.mapping(ledger.mapping(create['Condition'])['StringEqualsIfExists']),
+                         {'s3:LocationConstraint': '${aws:RequestedRegion}'})
+        bucket_arns = cast(list[str], plan_run.resolve_template(create['Resource'], refs, {}))
+        enforced_arn = plan_run.resolve_template(deny_name['NotResource'], refs, {})
+        assert isinstance(enforced_arn, str)
+        for name_region, endpoint, allowed in (('eu-central-1', 'eu-central-1', True),
+                                                ('us-east-1', 'us-east-1', True),
+                                                ('eu-central-1', 'us-east-1', False),
+                                                ('ap-south-1', 'ap-south-1', False)):
+            with self.subTest(name_region=name_region, endpoint=endpoint):
+                requested = prefix + name_region
+                self.assertEqual(requested in bucket_arns
+                    and requested == enforced_arn.replace('${aws:RequestedRegion}', endpoint), allowed)
 
     def test_gate_deployment_rejects_a_change_to_a_rust_resource(self) -> None:
         subject, commands = self.gate_fixture('Instance')
@@ -4954,6 +4338,18 @@ sys.exit(7)
                     self.assertIn('deploy.py down --approve-destroy, then deploy.py up --approve-resources', str(failure.exception))
                     self.assertEqual(len(self.commands('execute-change-set')), before)
                     self.assertFalse((self.root / 'update-change-set.json').exists())
+
+    def test_account_update_supplies_the_new_image_read_parameter_for_deployed_gates(self) -> None:
+        subject = self.update_fixture()
+        (self.state / 'gate-deployment.json').touch()
+        text_setting(self.root / 'cloud_gate.conf', 'spot_candidate_regions', 'us-east-2 eu-west-1')
+        _ = subject.apply(approve_resources=True)
+        arguments = cast(list[str], self.commands('create-change-set')[-1]['args'])
+        values = cast(object, json.loads(arguments[arguments.index('--parameters') + 1]))
+        parameters = {row['ParameterKey']: row for row in ledger.rows({'rows': values}, 'rows')}
+        self.assertEqual(parameters['EnableGates'], {'ParameterKey': 'EnableGates', 'UsePreviousValue': True})
+        self.assertEqual(parameters['GateImageReadRegions'], {
+            'ParameterKey': 'GateImageReadRegions', 'ParameterValue': 'us-east-2,eu-west-1'})
 
     def test_update_refuses_removal_for_each_protected_type(self) -> None:
         subject = self.update_fixture()
@@ -5441,6 +4837,46 @@ else: raise AssertionError(args)
         self.assertIn('admin.gpg, and the box image', output.getvalue())
         self.assertIn('--approve-destroy', output.getvalue())
         self.assertEqual({path: path.read_bytes() for path in self.root.rglob('*') if path.is_file()}, before)
+
+    def test_down_removes_only_the_deployments_lazy_gpu_buckets(self) -> None:
+        _ = self.removal_fixture()
+        identity = remote.read_record(self.state / 'deployment.json')
+        deployment = ledger.text(identity, 'deployment_id')
+        prefix = 'cloud-claude-gate-' + deployment
+        region = 'eu-central-1'
+        bucket = prefix + '-' + region
+        unrelated = [prefix, 'cloud-claude-gate-another-us-west-2']
+        operations = ('abort-multipart-upload', 'delete-objects', 'delete-bucket')
+        for refused in ([], [prefix + '-eu-south-1', prefix + '-us-west-2']):
+            with self.subTest(refused=refused):
+                before = {operation: len(self.commands(operation)) for operation in operations}
+                for file, contents in (
+                    ('list-buckets', {'Buckets': [{'Name': name} for name in [*refused, bucket, *unrelated]]}),
+                    ('get-bucket-tagging', {'TagSet': [{'Key': 'GateDeployment', 'Value': deployment},
+                                                      {'Key': 'Workload', 'Value': 'cloud-claude-gate'}]}),
+                    ('list-multipart-uploads', {'Uploads': [
+                        {'Key': 'requests/gpu-size-trial/incomplete', 'UploadId': 'one'}]}),
+                    ('list-objects-v2', {'Contents': [{'Key': 'requests/gpu-size-trial/closure/export'}]}),
+                    ('abort-multipart-upload', {}),
+                ):
+                    write_text_atomic(self.root / (file + '.json'), json.dumps(contents))
+                for name in refused:
+                    write_text_atomic(self.root / f'get-bucket-tagging-{name}.json', '{"TagSet":[]}')
+
+                success, output = self.down_output()
+
+                self.assertEqual(success, not refused, output)
+                self.assertIn(f'removed: regional GPU bucket {bucket}', output)
+                for name in refused:
+                    self.assertIn(f'{name}: The bucket has incorrect ownership tags', output)
+                for operation in operations:
+                    command, = self.commands(operation)[before[operation]:]
+                    args = cast(list[str], command['args'])
+                    self.assertEqual(args[args.index('--bucket') + 1], bucket)
+                    self.assertEqual(args[args.index('--expected-bucket-owner') + 1], identity['account_id'])
+                    self.assertEqual(args[args.index('--region') + 1], region)
+                remaining = ledger.rows(remote.read_record(self.root / 'list-buckets.json'), 'Buckets')
+                self.assertEqual([row['Name'] for row in remaining], [*refused, *unrelated])
 
     def test_down_removes_resources_and_preserves_spend_and_other_profiles(self) -> None:
         devices = self.removal_fixture()

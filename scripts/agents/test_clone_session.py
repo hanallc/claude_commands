@@ -1,6 +1,7 @@
 """Fixture checks for the agents clone command."""
 from __future__ import annotations
 
+from collections.abc import Callable
 from contextlib import AbstractContextManager, nullcontext, redirect_stderr
 from functools import cached_property
 import io
@@ -12,8 +13,9 @@ from unittest.mock import ANY, Mock, call, patch
 
 from scripts.agents import member_account, pane_record, restart, shutdown, shutdown_record, stop_resume
 from scripts.herdr import herdr, pane_launch
-from scripts.lib import conf, copy_record, models_registry, scratch, session_folder
+from scripts.lib import build_folders, conf, copy_record, models_registry, scratch, session_folder
 from scripts.lib.test_models_registry import write_registry
+from scripts.lint.memory_test_support import config_environment, write_config_fixture
 from scripts.message import roster, send, sessions
 from scripts.message.review_hold import SessionMessageKind
 from scripts.production import broadcast, staff
@@ -56,6 +58,7 @@ class CloneCommandTests(StaffTestCase):
     @override
     def setUp(self) -> None:
         super().setUp()
+
         _ = self.enterContext(cast(AbstractContextManager[object], patch.dict(os.environ, {
             "CONF_DIR": str(Path(__file__).resolve().parents[2] / "config"),
             copy_record.ROOT_ENV: str(self.root / "scratch"),
@@ -136,7 +139,7 @@ class CloneCommandTests(StaffTestCase):
     def clone_producer(self, *, profile: str = "claude:opus:high", sonnet_model: str = "sonnet"
                        ) -> tuple[staff.StaffRow, staff.StaffRow]:
         registry = self.root / "models.conf"
-        _ = write_registry(registry, {"producers": {"morty": profile}, "claude.families": {"sonnet": sonnet_model}})
+        _ = write_registry(registry, {"producer_defaults": {"model": profile}, "claude.families": {"sonnet": sonnet_model}})
         _ = self.enterContext(cast(AbstractContextManager[object], patch.dict(os.environ, {
             "MODELS_CONFIG_FILE": str(registry), "MODELS_CONFIG_PUBLISH": "0", "MODELS_CONFIG_TIER_ONLY": "1",
         })))
@@ -183,18 +186,12 @@ class CloneCommandTests(StaffTestCase):
         self.assertEqual(arguments[-1], "You are morty-copy, a clone of morty. "
                          + "Do not continue the ongoing work of morty. Do new actions that Nate gives you.")
 
-    def test_producer_clone_has_its_own_profile_and_resumes_by_name(self) -> None:
-        producer, clone = self.clone_producer()
-        profiles = models_registry.parse_registry(models_registry.registry_text())["producers"]
-        self.assertEqual(profiles[producer.name], "claude:opus:high")
-        self.assertEqual(profiles[clone.name], "claude:opus:high")
+    def test_producer_clone_resumes_by_name_with_the_producer_profile(self) -> None:
+        _, clone = self.clone_producer()
         self.assert_producer_resume(clone.name, "opus", "high")
 
-    def test_producer_clone_forks_and_resumes_with_the_source_profile(self) -> None:
-        producer, clone = self.clone_producer(profile="claude:sonnet:medium", sonnet_model="claude-sonnet-4-6")
-        profiles = models_registry.parse_registry(models_registry.registry_text())["producers"]
-        self.assertEqual(profiles[producer.name], "claude:sonnet:medium")
-        self.assertEqual(profiles[clone.name], profiles[producer.name])
+    def test_producer_clone_forks_and_resumes_with_the_producer_profile(self) -> None:
+        _, clone = self.clone_producer(profile="claude:sonnet:medium", sonnet_model="claude-sonnet-4-6")
         launched = cast(Mock, self.launch).call_args
         assert launched is not None
         arguments = models_registry.claude_arguments(cast(list[str], launched.args[4]), self.launched_environment().env)
@@ -208,20 +205,14 @@ class CloneCommandTests(StaffTestCase):
         registry = self.root / "models.conf"
         profile = "codex:gpt-test:high"
         saved_options = ("--sandbox", "read-only", "-c", 'notify=["/fixture/notify"]')
-        cases = (
-            ("fast", "", "fast"),
-            ("flex", "fast", "flex"),
-            ("", "", ""),
-        )
         with patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry), "MODELS_CONFIG_PUBLISH": "0",
                                      "MODELS_CONFIG_TIER_ONLY": "1"}):
-            for index, (shared, source_override, tier) in enumerate(cases, start=1):
-                with self.subTest(shared=shared, source_override=source_override):
+            for index, tier in enumerate(("fast", "flex", ""), start=1):
+                with self.subTest(tier=tier):
                     name = f"morty-copy-{index}"
                     identity = f"019b3a40-4250-7000-8000-00000000021{index}"
-                    _ = write_registry(registry, {"producers": {producer.name: profile}, "producers.options": {
-                        "codex_service_tier": shared or None, f"codex_service_tier.{producer.name}": source_override or None,
-                    }})
+                    _ = write_registry(registry, {"producer_defaults": {"model": profile},
+                                                  "producer_defaults.options": {"codex_service_tier": tier or None}})
                     self.source("codex", self.clone_scratch / ".codex4", ["codex"], identity=producer.current_session,
                                 fork_identity=identity, fork_options=("--model", "old-model", "-c",
                                     'model_reasoning_effort="low"', "-c", 'service_tier="default"', *saved_options))
@@ -232,7 +223,6 @@ class CloneCommandTests(StaffTestCase):
                     self.assertEqual(shutdown.main(["clone", producer.name, name]), 0)
                     clone = staff.initial_snapshot().by_current_session(identity)
                     assert clone is not None
-                    self.assertEqual(models_registry.parse_registry(registry.read_text())["producers"][name], profile)
                     saved = pane_record.publication_for_session(identity)
                     assert saved is not None
                     launched = cast(Mock, self.launch).call_args
@@ -277,17 +267,13 @@ class CloneCommandTests(StaffTestCase):
             self.assertEqual(result, 0, diagnostic.getvalue())
         launch.assert_called_once()
 
-    def test_producer_clone_rename_moves_only_its_profile(self) -> None:
-        producer, clone = self.clone_producer()
+    def test_producer_clone_rename_keeps_its_session_and_source(self) -> None:
+        _, clone = self.clone_producer()
         with patch.object(shutdown, "rename_repair_displays", return_value=True) as displays:
             diagnostic = io.StringIO()
             with redirect_stderr(diagnostic):
                 result = shutdown.main(["rename", clone.name, "morty-new"])
             self.assertEqual(result, 0, diagnostic.getvalue())
-        profiles = models_registry.parse_registry(models_registry.registry_text())["producers"]
-        self.assertEqual(profiles[producer.name], "claude:opus:high")
-        self.assertNotIn(clone.name, profiles)
-        self.assertEqual(profiles["morty-new"], "claude:opus:high")
         renamed = staff.initial_snapshot().by_id(clone.id)
         assert renamed is not None
         self.assertEqual((renamed.name, renamed.current_session, renamed.clone_of),
@@ -426,6 +412,17 @@ class CloneCommandTests(StaffTestCase):
         call = cast(Mock, self.launch).call_args
         assert call is not None
         self.assertEqual(cast(list[str], call.args[4])[:3], ["--resume", THIRD, "--fork-session"])
+
+    def test_clone_refuses_a_held_checkout_before_launch_or_admission(self) -> None:
+        self.source("claude", self.clone_scratch / ".claude4", ["claude"], footer="Opus 4.8 high")
+        with (patch.object(build_folders, "hold_checkout_publication",
+                           side_effect=BlockingIOError("publication name is held")) as hold,
+              redirect_stderr(io.StringIO()) as errors):
+            self.assertNotEqual(shutdown.main(["clone", SOURCE, "alpha-copy"]), 0)
+        hold.assert_called_once_with(self.folder)
+        self.assertIn("publication name is held", errors.getvalue())
+        cast(Mock, self.launch).assert_not_called()
+        self.assertEqual(staff.initial_snapshot().rows, (self.owner,))
 
     def test_clone_refuses_an_existing_staff_name_before_launch(self) -> None:
         self.assertEqual(shutdown.main(["clone", SOURCE, "ALPHA"]), 2)
@@ -570,20 +567,51 @@ class CloneCommandTests(StaffTestCase):
         self.assertEqual(staff.initial_snapshot().rows, (self.owner,))
         cast(Mock, self.client.close_terminal_pane).assert_called_once_with(FORK_PANE, "fixture-terminal")
 
-    def test_clone_keeps_the_launch_if_staff_commits_before_its_reply_fails(self) -> None:
-        self.source("claude", self.clone_scratch / ".claude", ["claude"], footer="Opus 4.8 high")
-        create = staff.create_session
+    def test_clone_recovers_a_managed_fork_after_the_staff_reply_is_lost(self) -> None:
+        self.assert_clone_recovers_after_lost_reply(managed=True)
 
-        def lose_reply(name: str, identity: str, folder: staff.SessionLaunchFolder, home: staff.SessionHome) -> staff.StaffRow:
-            _ = create(name, identity, folder, home)
+    def test_clone_recovers_an_unmanaged_fork_after_the_staff_reply_is_lost(self) -> None:
+        self.assert_clone_recovers_after_lost_reply(managed=False)
+
+    def test_clone_recovers_after_another_pane_write_converts_the_fork_record(self) -> None:
+        self.assert_clone_recovers_after_lost_reply(managed=True, convert_pane=True)
+
+    def assert_clone_recovers_after_lost_reply(self, *, managed: bool, convert_pane: bool = False) -> None:
+        config = self.root / "clone-config"
+        environment = config_environment(config)
+        workspace = self.folder.parent if managed else self.root / "unrelated-worktrees"
+        _ = write_config_fixture(config / "build_folders.conf", f"roots.workspace={workspace}\n")
+        self.source("claude", self.clone_scratch / ".claude", ["claude"], footer="Opus 4.8 high")
+        store = cast(Callable[..., None], getattr(staff, "_store"))
+
+        def lose_reply(*args: object, **kwargs: object) -> None:
+            store(*args, **kwargs)
             raise staff.StaffUnreadable("lost staff reply")
 
         diagnostic = io.StringIO()
-        with patch.object(staff, "create_session", side_effect=lose_reply), redirect_stderr(diagnostic):
-            self.assertEqual(shutdown.main(["clone", SOURCE, "alpha-copy"]), 2)
-        self.assertIn("staff admission is unconfirmed", diagnostic.getvalue())
-        self.assertIsNotNone(staff.initial_snapshot().by_current_session(FORK))
+        with patch.dict(os.environ, environment):
+            with patch.object(staff, "_store", side_effect=lose_reply), redirect_stderr(diagnostic):
+                self.assertEqual(shutdown.main(["clone", SOURCE, "alpha-copy"]), 2)
+            self.assertIn("staff admission is unconfirmed", diagnostic.getvalue())
+            row = staff.initial_snapshot().by_current_session(FORK)
+            assert row is not None
+            if convert_pane:
+                server = self.client.session
+                self.assertEqual(pane_record.read_strict(server)[FORK_PANE].get("session_id"), FORK)
+                pane_record.write(server, pane_record.launch("w1:p3", THIRD, str(self.folder), {}, ["claude"], kind="claude"))
+                self.assertEqual(pane_record.read_strict(server)[FORK_PANE].get("staff_id"), row.id)
+            names = build_folders.checkout_publication_names(self.folder)
+            if managed:
+                self.assertIn("remains unresolved", build_folders.publication_removal_use(names))
+            else:
+                self.assertEqual(names, ())
+            with (patch.object(staff, "create_session", side_effect=AssertionError("retry tried to create the row")),
+                  redirect_stderr(retry_errors := io.StringIO())):
+                self.assertEqual(shutdown.main(["clone", SOURCE, "alpha-copy"]), 0, retry_errors.getvalue())
+            self.assertEqual(staff.initial_snapshot().by_current_session(FORK), row)
+            self.assertEqual(build_folders.publication_removal_use(names), "")
         self.assertIsNotNone(pane_record.publication_for_session(FORK))
+        cast(Mock, self.launch).assert_called_once()
         cast(Mock, self.client.close_terminal_pane).assert_not_called()
 
     def test_create_session_validates_name_and_identity_on_the_staff_owner(self) -> None:

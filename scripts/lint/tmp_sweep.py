@@ -25,8 +25,9 @@ An entry is one top-level file, folder or link under a root: /tmp/claude,
 /tmp/claude/delegate, /tmp/claude/unit, or a /tmp/claude-<uid>/-<project>/
 folder of each /tmp/claude-<uid> this user owns, or a scratch root of scripts/lib/scratch.py
 (build_folders.conf roots.scratch, and /tmp/claude/scratch, which natedev used before /build),
-where each task's folder is an entry. After its until: deadline or TASK_IDLE_SECONDS of inactivity,
-the sweep lists it for vetted manual removal if the other checks pass.
+where each task's folder is an entry. The sweep checks each entry after its deadline or
+after `tmp_sweep.task_idle_seconds` seconds without a change.
+If the entry passes the other checks, the sweep lists it for manual removal.
 Each running session's temp root (SESSION_TEMP_ROOT/<session id>, its TMPDIR) stays.
 Each run's tmp/ folder (its TMPDIR) also stays.
 Run keep reasons keep the run folder. Its tmp/ entries use the 4 h and process-use rules.
@@ -66,7 +67,7 @@ Staff records each director's open run.
 A run also stays when its ownership record identifies a running director.
 The `unit_runs.director` reader resolves that owner through staff.
 A session folder stays when its name identifies a running session.
-The sweep checks entries of at least SESSION_ENTRY_MIN_BYTES in its scratchpad/ and tasks/ folders.
+The sweep uses `tmp_sweep.session_entry_min_mib` as the minimum entry size in its scratchpad/ and tasks/ folders.
 A live session keeps smaller entries there. Reads do not change mtime.
 The sweep keeps entries when it cannot read the session record or the entry.
 A change review verdict ends the scratch task and keeps its folder for vetted manual removal.
@@ -124,10 +125,6 @@ delete_tree = delete_sweep_tree
 GIB = 1 << 30
 HOUR_SECONDS = 3600
 IDLE_SECONDS = 4 * HOUR_SECONDS
-# List eligible scratch folders after this many idle seconds, even for open tasks.
-TASK_IDLE_SECONDS = 7 * 24 * HOUR_SECONDS
-# Inside a running session's folders only an entry this large can go (showrunner, 2026-10-25).
-SESSION_ENTRY_MIN_BYTES = GIB
 RUN_INTERVAL_SECONDS = HOUR_SECONDS
 LOG_KEEP_SECONDS = 7 * 24 * HOUR_SECONDS
 TMP_ROOT = "/tmp/claude"
@@ -147,7 +144,7 @@ SESSION_SCRATCH_PREFIX = "claude-"
 PROC_DIR = "/proc"
 NO_IGNORED_FDS: frozenset[int] = frozenset()
 # Where no /proc exists (the Mac), one lsof scan lists what each process uses.
-LSOF = ("lsof", "-n", "-P", "-w", "-F", "pfan")
+LSOF = ("lsof", "-n", "-P", "-w", "-F", "pcfan")
 LSOF_TIMEOUT_SECONDS = 120
 # lsof's fd names for a working folder and for mapped files (program text, memory maps).
 LSOF_CWD = "cwd"
@@ -343,7 +340,7 @@ class Roots:
             if isinstance(record, copy_record.Registered) and scratch.ended(record.task, now):
                 return Limit(float("inf"), RECENT)
             if isinstance(record, copy_record.Registered):
-                return Limit(now - TASK_IDLE_SECONDS, TASK_OPEN)
+                return Limit(now - lint_settings.whole("tmp_sweep.task_idle_seconds"), TASK_OPEN)
         if root in self.copies:
             if isinstance(scratch.checked_removal(Path(entry.path)), copy_record.Registered):
                 return Limit(float("inf"), TASK_OPEN)
@@ -552,6 +549,7 @@ class ProcessUsesKnown:
     unreadable_process_pids: tuple[int, ...] = ()
     kernel_hidden: tuple[KernelHiddenProcess, ...] = ()
     cwd_only_processes: dict[int, CwdOnlyProcess] = field(default_factory=dict)
+    commands: dict[int, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -562,6 +560,13 @@ class ProcessUsesUnavailable:
 @dataclass(frozen=True)
 class ProcessUsesIncomplete(ProcessUsesUnavailable):
     """The proc table exists, but the scan could not finish."""
+
+
+@dataclass(frozen=True)
+class LsofScanFailed(ProcessUsesUnavailable):
+    """The lsof scan did not supply complete process evidence."""
+
+    reason: str
 
 
 class UserProcessStatus(Enum):
@@ -730,10 +735,19 @@ def _shares_leader_paths(pid: int, tid: int) -> bool:
     return syscall(number, pid, tid, KCMP_FILES, 0, 0) == 0 and syscall(number, pid, tid, KCMP_FS, 0, 0) == 0
 
 
+def _shares_descriptor_table(pid: int, tid: int) -> bool:
+    kcmp = _kcmp_syscall()
+    if kcmp is None:
+        return False
+    number, syscall = kcmp
+    return syscall(number, pid, tid, KCMP_FILES, 0, 0) == 0
+
+
 def _read_process_paths(path: str, pid: int, prefix: tuple[bytes, ...], *, strict: bool,
                         ignored_fds: frozenset[int], found: list[tuple[str, int, str]],
                         unreadable: set[int], read_shared_paths: bool = True,
-                        stop_after_first_use: bool = False) -> set[int | None | MissingProcessData]:
+                        stop_after_first_use: bool = False,
+                        classify_fd_access: bool = True) -> set[int | None | MissingProcessData]:
     read_errors: set[int | None | MissingProcessData] = set()
     process = os.fsencode(path)
     first_match = len(found)
@@ -789,7 +803,9 @@ def _read_process_paths(path: str, pid: int, prefix: tuple[bytes, ...], *, stric
                 try:
                     target = os.readlink(os.fsencode(fd.path))
                 except FileNotFoundError:
-                    read_errors.add(MissingProcessData.DESCRIPTOR)
+                    # A descriptor that closed after the listing holds nothing; a busy process such as kwin closes them often.
+                    if os.path.lexists(fd.path):
+                        read_errors.add(MissingProcessData.DESCRIPTOR)
                     continue
                 except OSError as error:
                     read_errors.add(error.errno)
@@ -798,7 +814,7 @@ def _read_process_paths(path: str, pid: int, prefix: tuple[bytes, ...], *, stric
                 if not matches:
                     continue
                 how = HOLDS_FILE
-                if not strict:
+                if not strict and classify_fd_access:
                     try:
                         with open(os.path.join(path, "fdinfo", fd.name), encoding="utf-8") as info:
                             for line in info:
@@ -850,17 +866,29 @@ def process_clear_beyond_cwd(process: Path, pid: int, folders: tuple[str, ...]) 
     )
 
 
+def _live_proc_table(proc: str) -> bool:
+    if sys.platform == "linux" and proc.rstrip("/") == "/proc":
+        with suppress(OSError):
+            return os.readlink(os.path.join(proc, "self")) == str(os.getpid())
+    return False
+
+
 def process_paths(proc: str, prefix: str | tuple[str, ...], *,
                   require_readable_user_processes: bool = False,
+                  user_processes_only: bool = False,
                   ignored_self_fds: frozenset[int] = NO_IGNORED_FDS,
                   worker_fds: WorkerRemovalDescriptors | NoWorkerDescriptors = NoWorkerDescriptors.NONE,
                   stop_after_first_use: bool = False,
+                  classify_fd_access: bool = True,
+                  read_runner_uses: Callable[[str, int], None] | None = None,
                   ) -> ProcessUsesKnown | ProcessUsesUnavailable:
     """Read matching paths from live processes and report incomplete reads.
 
     Read the leader before comparing its threads or reading their status.
     Ignore processes that end during the scan.
     Stop at the first confirmed use per process when the caller checks one folder.
+    With user_processes_only, skip other users' processes as strict mode does, but keep the
+    non-strict reads.
     """
     try:
         _ = os.stat(proc, follow_symlinks=False)
@@ -873,18 +901,20 @@ def process_paths(proc: str, prefix: str | tuple[str, ...], *,
             processes = list(entries)
     except OSError:
         return ProcessUsesIncomplete()
-    live_proc = False
-    if sys.platform == "linux" and proc.rstrip("/") == "/proc":
-        with suppress(OSError):
-            live_proc = os.readlink(os.path.join(proc, "self")) == str(os.getpid())
+    live_proc = _live_proc_table(proc)
     strict = require_readable_user_processes
-    caller_capabilities = 0
-    if strict:
+    owned_only = strict or user_processes_only
+
+    @cache
+    def caller_capabilities() -> int | None:
         try:
             with open(os.path.join(proc, "self", "status"), encoding="ascii", errors="replace") as handle:
-                caller_capabilities = _permitted_capabilities(handle.read().splitlines())
+                return _permitted_capabilities(handle.read().splitlines())
         except (OSError, ValueError):
-            return ProcessUsesIncomplete()
+            return None
+
+    if strict and caller_capabilities() is None:
+        return ProcessUsesIncomplete()
     found: list[tuple[str, int, str]] = []
     path_prefix = tuple(map(os.fsencode, (prefix,) if isinstance(prefix, str) else prefix))
     stop_after_first_use = stop_after_first_use and strict and len(path_prefix) == 1
@@ -903,30 +933,36 @@ def process_paths(proc: str, prefix: str | tuple[str, ...], *,
         leader = _user_task(entry.path, user)
         if leader is UserProcessStatus.UNREADABLE:
             incomplete.add(pid)
-        if not isinstance(leader, UserTask) or (strict and not leader.owned_by_user):
+        if not isinstance(leader, UserTask) or (owned_only and not leader.owned_by_user):
             continue
+        if read_runner_uses is not None and not leader.exited:
+            read_runner_uses(leader.path, pid)
         threaded = leader.has_other_threads()
         threads = _thread_entries(entry) if threaded else ()
         read_shared_paths = True
         compare_threads = False
         for task in chain((leader,), threads):
+            task_ignored_fds = ignored_fds
             if isinstance(task, os.DirEntry):
-                if compare_threads and _shares_leader_paths(pid, int(task.name)):
+                tid = int(task.name)
+                if compare_threads and _shares_leader_paths(pid, tid):
                     continue
+                if ignored_fds and (not live_proc or not _shares_descriptor_table(pid, tid)):
+                    task_ignored_fds = NO_IGNORED_FDS
                 task = _user_task(task.path, user)
             if task is UserProcessStatus.UNREADABLE:
                 incomplete.add(pid)
-            if not isinstance(task, UserTask) or task.exited or (strict and not task.owned_by_user):
+            if not isinstance(task, UserTask) or task.exited or (owned_only and not task.owned_by_user):
                 continue
             start_ticks = -1
             if strict and not threaded and not stop_after_first_use:
                 with suppress(OSError, ValueError, IndexError):
                     start_ticks = linux_process_stat(task.path).start_ticks
             first_path = len(found)
-            task_ignored_fds = ignored_fds if task is leader else NO_IGNORED_FDS
             read_errors = _read_process_paths(task.path, pid, path_prefix, strict=strict, ignored_fds=task_ignored_fds,
                                              found=found, unreadable=unreadable, read_shared_paths=read_shared_paths,
-                                             stop_after_first_use=stop_after_first_use)
+                                             stop_after_first_use=stop_after_first_use,
+                                             classify_fd_access=classify_fd_access)
             if task is leader:
                 compare_threads = live_proc and not read_errors and not ignored_fds
             read_shared_paths = False
@@ -945,8 +981,9 @@ def process_paths(proc: str, prefix: str | tuple[str, ...], *,
                     read_errors.difference_update(missing)
             if read_errors:
                 # A thread can hold a capability that its leader lacks, so the kernel can hide one thread alone.
-                access = (_kernel_hidden_process(task.path, pid, task.status, user, caller_capabilities)
-                          if strict and read_errors == {EACCES} else UserProcessStatus.UNREADABLE)
+                capabilities = caller_capabilities() if owned_only and read_errors == {EACCES} else None
+                access = (_kernel_hidden_process(task.path, pid, task.status, user, capabilities)
+                          if capabilities is not None else UserProcessStatus.UNREADABLE)
                 if isinstance(access, KernelHiddenProcess):
                     _ = kernel_hidden.setdefault(pid, access)
                 elif access is UserProcessStatus.UNREADABLE:
@@ -967,15 +1004,38 @@ def lsof_paths(prefix: str | tuple[str, ...], *, require_complete: bool = False,
             command = (*command, "-u", str(os.geteuid()))
         completed = subprocess.run(command, capture_output=True, text=True, errors="replace",
                                    timeout=LSOF_TIMEOUT_SECONDS, check=False)
-    except (OSError, subprocess.TimeoutExpired):
-        return ProcessUsesUnavailable()
+    except (OSError, subprocess.TimeoutExpired) as error:
+        return LsofScanFailed(f"cannot run lsof: {error}") if require_complete else ProcessUsesUnavailable()
     # lsof exits 1 when it cannot read some process; the lines it printed still hold.
-    if completed.returncode != 0 and (require_complete or completed.returncode != 1):
+    if require_complete:
+        if completed.returncode:
+            return LsofScanFailed(f"lsof exited {completed.returncode}")
+        if completed.stderr:
+            return LsofScanFailed(f"lsof reported a warning: {completed.stderr}")
+        if not completed.stdout.endswith("\n"):
+            return LsofScanFailed("lsof output is incomplete")
+    elif completed.returncode not in (0, 1):
         return ProcessUsesUnavailable()
-    if require_complete and (completed.stderr or not completed.stdout.endswith("\n")):
-        return ProcessUsesIncomplete()
-    return (ProcessUsesKnown(parse_lsof(completed.stdout, prefix, ignored_self_fds=ignored_self_fds))
-            if completed.stdout else ProcessUsesUnavailable())
+    if not completed.stdout:
+        return ProcessUsesUnavailable()
+    paths = parse_lsof(completed.stdout, prefix, ignored_self_fds=ignored_self_fds)
+    commands = {int(match[1]): match[2] for match in re.finditer(r"^p([0-9]+)\nc([^\n]+)$",
+                                                                 completed.stdout, re.MULTILINE)}
+    return ProcessUsesKnown(paths, commands=commands)
+
+
+def removal_process_paths(prefix: str, *, ignored_self_fds: frozenset[int] = NO_IGNORED_FDS,
+                          read_runner_uses: Callable[[str, int], None] | None = None,
+                          ) -> ProcessUsesKnown | ProcessUsesUnavailable:
+    """Read process paths for build folder removal.
+
+    Build folders belong to this user, so the Linux scan reads this user's processes only.
+    The proc table hides the paths of system processes, so a scan of all users is never complete.
+    """
+    if sys.platform == "darwin":
+        return lsof_paths(prefix, require_complete=True, ignored_self_fds=ignored_self_fds)
+    return process_paths(PROC_DIR, prefix, user_processes_only=True, ignored_self_fds=ignored_self_fds,
+                         classify_fd_access=False, read_runner_uses=read_runner_uses)
 
 
 def process_uses_with_lsof(proc: str, prefix: str | tuple[str, ...]) -> ProcessUsesKnown | ProcessUsesUnavailable:
@@ -984,6 +1044,22 @@ def process_uses_with_lsof(proc: str, prefix: str | tuple[str, ...]) -> ProcessU
     if type(uses) is ProcessUsesUnavailable:
         return lsof_paths(prefix, require_complete=True)
     return uses
+
+
+def removal_process_scan_failure(uses: ProcessUsesKnown | ProcessUsesUnavailable) -> str:
+    """Explain why the process scan cannot verify build folder use.
+
+    A process with more capabilities than the caller does not count, as in worktree migration.
+    Desktop services such as systemd and kwin are always such processes.
+    """
+    if isinstance(uses, LsofScanFailed):
+        return uses.reason
+    if isinstance(uses, ProcessUsesUnavailable):
+        return PROCESS_SCAN_INCOMPLETE if isinstance(uses, ProcessUsesIncomplete) else NO_PROC
+    hidden = {process.pid for process in uses.kernel_hidden}
+    if uses.unreadable_process_pids or not hidden.issuperset(uses.unreadable_cwd_pids):
+        return PROCESS_SCAN_INCOMPLETE
+    return ""
 
 
 def process_scan_failure(uses: ProcessUsesKnown | ProcessUsesUnavailable) -> str:
@@ -1401,8 +1477,7 @@ def owner_reason(entry: os.DirEntry[str], root: str, roots: Roots, live: frozens
 
 
 def session_folders(roots: Roots, live: frozenset[str] | None) -> tuple[str, ...]:
-    """Each folder inside a running session's folder (scratchpad/, tasks/): the session folder stays,
-    and each entry of SESSION_ENTRY_MIN_BYTES or more in these is judged like any other."""
+    """Return the folders inside each running session folder."""
     if live is None:
         return ()
     return tuple(inner.path for project in roots.projects for session in listing(project)
@@ -1471,6 +1546,7 @@ def judge_entries(roots: Roots, now: float, proc: str, *,
     assert isinstance(paths, ProcessUsesKnown)
     live = running_session_ids()
     inner = session_folders(roots, live)
+    session_min_bytes = lint_settings.whole("tmp_sweep.session_entry_min_mib") << 20 if inner else 0
     try:
         pane_use = read_pane_runs() if isinstance(pane_use, ReadPaneRuns) else pane_use
         if isinstance(pane_use, PaneRunsUnreadable):
@@ -1547,7 +1623,7 @@ def judge_entries(roots: Roots, now: float, proc: str, *,
                 yield KeptEntry(entry.path, change)
                 continue
             newest, size = change
-            if root in inner and size < SESSION_ENTRY_MIN_BYTES:
+            if root in inner and size < session_min_bytes:
                 yield KeptEntry(entry.path, SMALL_IN_LIVE_SESSION)
                 continue
             path = Path(entry.path)
@@ -1871,10 +1947,10 @@ def state_dir() -> Path:
 
 def record(result: Sweep, dry_run: bool, now: float, *,
            lint_settings: conf.ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT) -> RunRecord:
-    """The run's log line: every count, and the first lint.conf tmp_sweep_log_sample paths of each listed reason."""
+    """Record each keep count and up to tmp_sweep.log_sample paths for each listed reason."""
     if isinstance(lint_settings, UseConfiguredValue):
         lint_settings = conf.read("lint")
-    sample = lint_settings.whole("tmp_sweep_log_sample")
+    sample = lint_settings.whole("tmp_sweep.log_sample")
     return RunRecord(
         at=datetime.fromtimestamp(now, user_zone()).isoformat(timespec="seconds"),
         dry_run=dry_run,
@@ -1889,11 +1965,10 @@ def record(result: Sweep, dry_run: bool, now: float, *,
 
 def append_log(path: Path, entry: RunRecord, now: float, *,
                lint_settings: conf.ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT) -> None:
-    """Add entry to the log. Drop each line older than LOG_KEEP_SECONDS, then the oldest lines
-    while the log is larger than lint.conf tmp_sweep_log_max_mib."""
+    """Add an entry to the log. Drop expired lines, then the oldest lines beyond tmp_sweep.log_max_mib."""
     if isinstance(lint_settings, UseConfiguredValue):
         lint_settings = conf.read("lint")
-    limit = lint_settings.whole("tmp_sweep_log_max_mib") << 20
+    limit = lint_settings.whole("tmp_sweep.log_max_mib") << 20
     added = (json.dumps(entry, sort_keys=True) + "\n").encode()
     path.parent.mkdir(parents=True, exist_ok=True)
     # The first pass measures the lines that stay by age; the second writes the newest that fit.

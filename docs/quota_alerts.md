@@ -13,9 +13,9 @@ The page uses the ordered move log on natedev.
 See `docs/accounts.md` for the CLI, holds, and groups with more than one move.
 
 At 2% weekly or below, an in-use Claude account with an uncovered group sends one phone reminder per episode.
-For example, the title is “claude3 has 2% left with no move”.
+For example, the title is “claude3 (units) has 2% left with no move”.
 Both next-move reminders use the full account labels and show positive quota below 1% as `<1%`.
-The action is “In the natedev session, type /agents move <group> <account>.”
+The action is “Move it on the Accounts page.”
 The reminder has no body.
 Only entries that target another account and have readable role history count as coverage.
 Entries that cover every group on the account suppress the reminder.
@@ -38,20 +38,24 @@ It skips refills and gaps over 15 minutes, including gaps that cross the lookbac
 It also skips spans that start at 100% used or have two readings at 0% used.
 The alert needs a positive rate and a known future reset.
 The weekly balance used for the forecast must come from the current weekly window.
-The quota check sends `quota.claude_expiry` when the forecast is before the reset and fewer than `claude_expiry.alert_hours` away.
+The quota check sends `quota.claude_expiry` at or below `claude_expiry.alert_percent` if the forecast is before the weekly reset.
+The threshold defaults to 10% in `config/showrunners.conf`.
+The quota check sends at most one expiry push per account per weekly period.
 Scheduled moves suppress the push when they cover every group on that account.
 Consumed moves give no coverage.
-The push title is `<account> runs out <time>`, with the forecast time in the user's zone.
-Its action is `Type /agents move <role> <account>`, and it has no body.
-The repeat interval starts at the attempt time and uses `claude_expiry.repeat_hours`.
-Both keys are in `config/showrunners.conf`.
-The lead time is 12 hours and the repeat interval is 2 hours.
-During silence, the quota check skips the expiry push and saves no attempt.
-The first quota check after silence uses the current forecast.
-A clear send failure removes the attempt so the next check can retry.
-An unconfirmed result keeps the attempt until the repeat interval ends.
-A forecast outside the alert window, a missing reading, or scheduled coverage suppresses the push.
-The next weekly window has its own repeat interval.
+The push title is `<account> (<roles>) runs out <time>`.
+The forecast uses the user's time zone.
+The title shows the time alone for today and the weekday and time for later days.
+Its action is “Move it on the Accounts page.” The push has no body.
+The quota check skips the expiry push during silence or when the Alerts switch is off.
+The check saves no attempt for those skips.
+An expiry check holds the account lock through reservation, delivery, and rollback.
+A check skips the account if another check holds its lock.
+A confirmed send failure releases the attempt so the next check can retry.
+If a previous attempt exists, the check restores it.
+A timeout or output error after the sender starts keeps the attempt.
+A new weekly period starts when the reported reset is at least half a week after the reset saved with the last attempt.
+A missing reading or a forecast at or after the reset leaves the push available for a later check.
 The expiry template requires current approval before sending.
 
 Claude sends no weekly session alert, 30-minute repeat, showrunner relay, `Quota restored:` notice or instruction to start no new work. `/quota_ack` and its acknowledgement state are removed. `/quota_refresh` still refreshes readings when the user reports a reset; routing restoration is recorded in the moves journal without a session notice. A scheduled move consumes its entry when its group selection is recorded, keeps the usual safe shutdown/showrunner notices, and sends no phone alert.

@@ -444,13 +444,14 @@ class DetachedRunsTests(unittest.TestCase):
 
     def test_verify_supervisor_reports_the_copy_when_cleanup_cannot_lock(self) -> None:
         original = self.root / "installed"
-        pin = self.root / "verify-scripts.fixture"
-        pin.mkdir()
-        self.stamp_pin(pin, original)
         record = self.record(["bash", str(original / "scripts/direct/verify.sh"), "check"])
         real_flock = fcntl.flock
 
         for interrupted in (False, True):
+            pin = self.root / f"verify-scripts.fixture-{interrupted}"
+            pin.mkdir()
+            self.stamp_pin(pin, original)
+
             def refuse_cleanup(lock: IO[str], operation: int) -> None:
                 if Path(lock.name).name != ".sweep-lock":
                     real_flock(lock, operation)
@@ -6830,8 +6831,13 @@ class PaneRunDeliveryTests(unittest.TestCase):
         parent = self.fixture.parent
         with worker_panes.worker_lock(parent.id, staff.WorkerName.parse(case.row.name)) as hold:
             assert isinstance(hold, worker_panes.WorkerLockHold)
-            self.assertEqual(turn_end.recover_completion(case.row, parent, self.run_dir, hold,
-                record=staff.snapshot(), pane=worker.KeepCompletedPane.KEEP), worker.CompletionRecovery.NO_PENDING_NOTICE)
+            self.assertEqual(
+                turn_end.recover_completion(
+                    case.row, parent, self.run_dir, hold,
+                    record=staff.snapshot(), pane=worker_panes.KeepCompletedPane.KEEP,
+                ),
+                worker.CompletionRecovery.NO_PENDING_NOTICE,
+            )
             self.assertEqual(self.saved_diagnostics(case.dispatch, case.diagnostics), {first_message: False})
         self.assertEqual(self.saved_diagnostics(case.dispatch, case.diagnostics), {first_message: True})
         self.assertEqual(case.agent.notices[1:], [later_message, first_message])

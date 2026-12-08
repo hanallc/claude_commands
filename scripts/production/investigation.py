@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Literal, cast, override
 
 from scripts.console_text import check as console_text
+from scripts.notify import review
 
 from scripts.lib import atomic_file
 from scripts.lib.user_zone import user_zone
@@ -561,7 +562,7 @@ def _cli_filing_words(title: str, question: str, reason: str) -> CliFilingWords:
 
 
 @contextmanager
-def cli_filing(owner: staff.StaffId, title: str, question: str, reason: str
+def cli_filing(owner: staff.StaffId, title: str, question: str, reason: str, *, check_title: Callable[[str], None]
                ) -> Generator[tuple[Path, Investigation]]:
     """Resume an unfinished CLI filing with the same words."""
     reason = review_events.require_waiting_why(reason)
@@ -593,6 +594,7 @@ def cli_filing(owner: staff.StaffId, title: str, question: str, reason: str
             if _cli_filing_words(report.title, report.question, report.waiting_why) == requested:
                 break
         else:
+            check_title(requested.title)
             with file_for_list(InvestigationPurpose.LIST_INVESTIGATION):
                 report = file(owner, title, question, waiting_why=reason)
             path = _record_path(store, report.id)
@@ -646,9 +648,21 @@ def prepare_submission_reply(path: Path, key: new_item_dialog.ScopedSubmissionKe
     return lambda: save()[1]
 
 
+def answer_review_key(owner: staff.StaffId, identity: str, question_id: str) -> review.QuestionKey:
+    """Return the review key of a native answer. The save and its repeat share it (List 2495)."""
+    return _answer_key(_record_path(_store(owner), identity), question_id)
+
+
+def _answer_key(path: Path, exchange: str) -> review.QuestionKey:
+    return console_text.key_for_identity("investigation answer", f"{path}/{exchange}")
+
+
 def _answer_target(store: Investigations, identity: str, text: str, question_id: str,
                    reply: SubmissionReply | NativeReply, source: Path | None) -> tuple[Path, Investigation, bool]:
     path = _record_path(store, identity) if source is None else source
+    # List 2495: a repeat of words that saved in a rewritten form matches that saved form.
+    text = console_text.saved_form(text, _answer_key(path, reply.key.request_id if isinstance(reply, SubmissionReply)
+                                                     else question_id))
     item = _load(store, identity, path)
     if isinstance(reply, SubmissionReply):
         key = reply.key
@@ -681,10 +695,9 @@ def _prepare_answer(store: Investigations, identity: str, text: str, question_id
     if not text.strip():
         raise InvestigationError("answer must not be empty")
     selected_path, selected, repeated = _answer_target(store, identity, text, question_id, reply, source)
-    if not repeated:
-        exchange = reply.key.request_id if isinstance(reply, SubmissionReply) else question_id
-        console_text.require(text, "investigation answer", identity=f"{selected_path}/{exchange}",
-                             refusal=InvestigationError)
+    key = _answer_key(selected_path, reply.key.request_id if isinstance(reply, SubmissionReply) else question_id)
+    # List 2495: an answer saves at the first call, in its simple form when it fails the check.
+    answer = text if repeated else console_text.settle(text, "investigation answer", key=key).words
 
     def save() -> tuple[Investigation, bool]:
         with store.locked():
@@ -693,9 +706,10 @@ def _prepare_answer(store: Investigations, identity: str, text: str, question_id
                 return item, False
             if (path, item) != (selected_path, selected):
                 raise InvestigationError("The selected investigation changed.")
-            item = replace(item, state=InvestigationState.ANSWER_READY, answered=_now(), answer=text,
-                           log=(*item.log, ReviewLog(datetime.now(timezone.utc), str(store.owner), "Answer: "+text)))
+            item = replace(item, state=InvestigationState.ANSWER_READY, answered=_now(), answer=answer,
+                           log=(*item.log, ReviewLog(datetime.now(timezone.utc), str(store.owner), "Answer: "+answer)))
             _ = _save(store, item, path)
+            console_text.clear_refusal(key)
             return item, True
 
     return save

@@ -135,6 +135,7 @@ class PaneResultAttempt(TypedDict):
 
 class RunRecord(CommandRunRecord, TypedDict, total=False):
     worker_result_attempt: PaneResultAttempt
+    worker_park_confirmed: Literal[True]
     pane_submit_failure_counted: Literal[True]
     push_alert_delivery: str
     push_alert_missing_director_reported: Literal[True]
@@ -155,7 +156,8 @@ def _valid_delivery_fields(fields: Mapping[str, object]) -> bool:
                  or isinstance(failed_sends, int) and not isinstance(failed_sends, bool) and failed_sends >= 0)
             and isinstance(fields.get("push_alert_delivery", ""), str)
             and all(key not in fields or fields[key] is True
-                    for key in ("pane_submit_failure_counted", "push_alert_missing_director_reported")))
+                    for key in ("pane_submit_failure_counted", "push_alert_missing_director_reported",
+                                "worker_park_confirmed")))
 
 
 def _is_run_record(fields: dict[str, object]) -> TypeGuard[RunRecord]:
@@ -1309,10 +1311,15 @@ def _replay_completion(path: Path, record: RunRecord, *,
                 return CompletionReplay.RETRY
         if (_cancels_pass(record) and delivery in ("", ORPHAN_RESULT_PENDING)) or release_undelivered:
             delivery = _complete_stopped_run(path, record, release_undelivered=release_undelivered)
-            if delivery is CompletionReplay.RETRY or _worker_result_pending(delivery):
+            if delivery is CompletionReplay.RETRY:
                 return CompletionReplay.RETRY
-            if (_stop_fallback_delivered(record, delivery)
+            parked = delivery == PARKED_WORKER_RESULT
+            if ((parked or _stop_fallback_delivered(record, delivery))
                     and _complete_worker_dispatch(record, pane_wait) == CompletionReplay.RETRY):
+                return CompletionReplay.RETRY
+            if parked:
+                delivery = _read_record(path).get("delivery", "")
+            if _worker_result_pending(delivery):
                 return CompletionReplay.RETRY
             if delivery.startswith("finished: the pane pass "):
                 pending_close = cast(Callable[[staff.StaffId, Path], bool],
@@ -1372,6 +1379,7 @@ def _complete_stopped_run(path: Path, record: RunRecord, *,
 
     run = Path(record["session_dir"])
     runs = _runs_dir(record["session_dir"])
+    parked_pass = worker_panes.Kept("the worker parked for this result")
 
     @contextlib.contextmanager
     def guard_ended() -> Generator[worker_panes.CloseAllowed | worker_panes.Kept]:
@@ -1379,11 +1387,14 @@ def _complete_stopped_run(path: Path, record: RunRecord, *,
         with (runs / ".start.lock").open("a") as admission:
             cancellation.interruptible(partial(fcntl.flock, admission, fcntl.LOCK_EX))
             current = _read_record(path)
-            if release_undelivered and not _stop_canceled_before_receipt(current):
-                yield worker_panes.Kept("the result delivery still needs a worker reply")
-                return
             if not _stopped_group_has_ended(current):
                 yield worker_panes.Kept("the command group has no confirmed end")
+                return
+            if not release_undelivered and current.get("worker_park_confirmed"):
+                yield parked_pass
+                return
+            if release_undelivered and not _stop_canceled_before_receipt(current):
+                yield worker_panes.Kept("the result delivery still needs a worker reply")
                 return
             now = time.time()
             paths = _run_record_paths(runs)
@@ -1410,6 +1421,9 @@ def _complete_stopped_run(path: Path, record: RunRecord, *,
         worker_panes.StoppedRunPassCompletion | worker_panes.Kept | worker_panes.NoOwningPanePass],
         import_module("scripts.herdr.turn_end").stop_pass)
     result = stop_pass(run, record, guard_ended)
+    if result is parked_pass:
+        # The run-finished event restores the worker if it still needs a pane.
+        return _save_delivery(path, PARKED_WORKER_RESULT, if_current=record.get("delivery", ""))
     if isinstance(result, worker_panes.StoppedRunPassCompletion):
         _stage_results_released_by_stop(run, record)
         if result.send_notice() is worker_panes.StoppedPassCleanup.RETRY:
@@ -1976,7 +1990,7 @@ def _stop_canceled_before_receipt(record: RunRecord, worker: staff.StaffRow | No
         return False
     delivery = record.get("delivery", "")
     if delivery.startswith((DEFERRED_WORKER_RESULT, FAILED_WORKER_SUBMISSION)) and delivery != ORPHAN_RESULT_PENDING:
-        return True
+        return not record.get("worker_park_confirmed", False)
     if not delivery.startswith(UNCONFIRMED_WORKER_RESULT) or delivery.startswith(UNCONFIRMED_RESULT_PUSH):
         return False
     attempt: object = record.get("worker_result_attempt")
@@ -2778,12 +2792,14 @@ def _verify_command_pin(command: list[str]) -> verify_script_pin.VerifyScriptPin
 
 
 def _launch_supervisor(record: Path, log: IO[bytes], cwd: str, *,
-                       ready_fd: int = -1) -> subprocess.Popen[bytes]:
+                       ready_fd: int = -1, pin: verify_script_pin.VerifyScriptPin | None = None) -> subprocess.Popen[bytes]:
     script = Path(__file__).resolve()
     environment = dict(os.environ)
     _ = environment.pop(PIN_READY_FD, None)
     if ready_fd >= 0:
         environment[PIN_READY_FD] = str(ready_fd)
+    if pin is not None:
+        environment.update(pin.environment())
     return subprocess.Popen([str(script.parents[1] / "lib/py"), str(script), "supervise", str(record)],
                             stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
                             start_new_session=True, cwd=cwd, env=environment,
@@ -2794,12 +2810,13 @@ class PinnedSupervisorStartFailed(RuntimeError):
     """The launcher did not confirm that it owns the script copy."""
 
 
-def _launch_pinned_supervisor(record: Path, log: IO[bytes], cwd: str) -> subprocess.Popen[bytes]:
+def _launch_pinned_supervisor(record: Path, log: IO[bytes], cwd: str,
+                              pin: verify_script_pin.VerifyScriptPin) -> subprocess.Popen[bytes]:
     """Wait for the supervisor to accept the script copy before Verify exits."""
     read_fd, write_fd = os.pipe()
     try:
         try:
-            supervisor = _launch_supervisor(record, log, cwd, ready_fd=write_fd)
+            supervisor = _launch_supervisor(record, log, cwd, ready_fd=write_fd, pin=pin)
         finally:
             os.close(write_fd)
         readable, _, _ = select.select([read_fd], [], [], DETACHED_RUN_START_GRACE_SECS)
@@ -2944,7 +2961,7 @@ def command_start(args: argparse.Namespace) -> int:
             with log_path.open("ab") as log:
                 if isinstance(pin, verify_script_pin.VerifyScriptPin):
                     try:
-                        supervisor = _launch_pinned_supervisor(record_path, log, cwd)
+                        supervisor = _launch_pinned_supervisor(record_path, log, cwd, pin)
                     except (OSError, PinnedSupervisorStartFailed) as error:
                         record_path.unlink(missing_ok=True)
                         print(f"detached_runs: {error}; see {log_path}", file=sys.stderr)
@@ -3203,6 +3220,25 @@ def guard_worker_park(run: Path, run_ids: tuple[str, ...]) -> Generator[bool]:
             else:
                 guarded = True
         yield guarded
+
+
+def confirm_worker_park(run: Path, worker: staff.StaffRow, passed: dict[str, object]) -> None:
+    """Save the confirmed close for each pending run under the worker lock."""
+    runs = run / DETACHED_RUNS_DIR
+    for saved in _registered_runs(runs, worker.id):
+        if (saved.get("worker_park_confirmed") or _result_delivery_accepted(saved.get("delivery", ""))
+                or result_pass_ownership(saved, worker, run, passed) is not ResultPassOwnership.CURRENT):
+            continue
+        path = runs / f"{saved['run_id']}.json"
+        with record_lock(path):
+            record = _read_record_if_present(path)
+            if (record is None or record["run_id"] != saved["run_id"] or record.get("worker_park_confirmed")
+                    or "worker_result_receipt" in record or "delivered_at" in record
+                    or _result_delivery_accepted(record.get("delivery", ""))
+                    or result_pass_ownership(record, worker, run, passed) is not ResultPassOwnership.CURRENT):
+                continue
+            record["worker_park_confirmed"] = True
+            write_text_atomic(path, json.dumps(record, indent=2, sort_keys=True))
 
 
 def result_message(record: CommandRunRecord, result: CommandResult) -> str:
@@ -4415,8 +4451,7 @@ def command_supervise(args: argparse.Namespace) -> int:
                 for number in CANCELLATION_SIGNALS:
                     previous = signal.signal(number, _cancel_supervisor)
                     _ = cleanup.callback(signal.signal, number, previous)
-                # This rename and the attached cleanup compete for the same file.
-                _ = pin.attached_owner.rename(pin.detached_marker)
+                pin.take_detached_ownership()
                 _ = cleanup.callback(_remove_supervisor_pin, pin)
                 _ = ready.write(b"1")
         else:

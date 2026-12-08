@@ -1047,6 +1047,188 @@ test_inherited_editor_writes_without_catalog_sync
 test_spaced_keys_and_shell_quoting
 test_editor_uses_matching_text_and_values_after_a_concurrent_edit
 
+test_canonical_profiles() (
+    CONF_DIR="$TEST_DIR/canonical"
+    mkdir -p "$CONF_DIR"
+    write_test_registry "$CONF_DIR/models.conf" --replace-section assignments
+    cat >> "$CONF_DIR/models.conf" <<'EOF'
+
+[roles]
+unit=claude:opus:high
+unit.ops%231/na%2Eme%20%3D%20caf%C3%A9%25=codex:gpt-test:medium
+unit.na%2Eme%20%3D%20caf%C3%A9%25=claude:sonnet:max
+unit.single=claude:sonnet:high
+showrunner.ops%231=claude:opus:high
+showrunner.ops%25231=claude:sonnet:max
+worker.implement=codex:gpt-test:
+worker.test=codex:gpt-test:high
+
+[role_service_tiers]
+worker=flex
+worker.implement=fast
+EOF
+    cat > "$CONF_DIR/cli.conf" <<'EOF'
+family=claude
+interactive.claude.model=sonnet:high
+merge_branch.family=codex
+merge_branch.codex.model=gpt-test:medium
+merge_branch.codex.service_tier=default
+EOF
+    agents_resolve_profile 'unit.ops%231/na%2Eme%20%3D%20caf%C3%A9%25' unit 1
+    [[ "$AGENT_FAMILY:$AGENT_MODEL:$AGENT_EFFORT" == codex:gpt-test:medium ]] \
+        || fail "encoded unit profile did not resolve"
+    while read -r unique_name expected; do
+        agents_resolve_profile unit.east/single unit "$unique_name"
+        [[ "$AGENT_FAMILY:$AGENT_MODEL:$AGENT_EFFORT" == "$expected" ]] \
+            || fail "bare unit fallback did not match verified uniqueness"
+    done <<'EOF'
+1 claude:sonnet:high
+0 claude:opus:high
+EOF
+    agents_resolve_profile showrunner.ops%231
+    [[ "$AGENT_MODEL:$AGENT_EFFORT" == opus:high ]] || fail "literal hash profile did not resolve"
+    agents_resolve_profile showrunner.ops%25231
+    [[ "$AGENT_MODEL:$AGENT_EFFORT" == sonnet:max ]] || fail "literal percent profile collided with the hash profile"
+    agents_resolve direct.impl
+    [[ "$(agents_codex_args)" == '-m gpt-test -c service_tier="fast"' ]] \
+        || fail "implement did not preserve native effort or its pass tier"
+    agents_resolve direct.test
+    [[ "$AGENT_SERVICE_TIER" == flex ]] || fail "test did not inherit the worker tier"
+    output="$(agents_list_assignments)"
+    [[ "$output" == *'task=cli.merge_branch family=codex agent=gpt-test effort=medium tier=default'* ]] \
+        || fail "canonical CLI selection did not appear in assignment status"
+    output="$(agents_list_function production)"
+    [[ "$output" == *'task=production.director family=claude agent=opus effort=high'* ]] \
+        || fail "canonical unit default did not appear in function status"
+)
+test_canonical_profiles
+
+test_default_models_role_writes() (
+    local fixture_dir="$1" profiles_before output task expected
+    mkdir -p "$fixture_dir"
+    unset MODELS_LAUNCH_CONFIGURATION MODELS_REGISTRY_EDIT_BASE
+    write_test_registry "$fixture_dir/models.conf" --replace-provided-sections \
+        assignments/production=claude assignments/direct=codex assignments/design_roles=codex \
+        assignments/ordinary=codex \
+        production.claude/director=opus:high production.claude/showrunner=opus:high \
+        production.codex/director=gpt-old:medium \
+        direct.claude/impl=opus:medium direct.claude/test=opus:high \
+        direct.claude/fix=opus:max direct.claude/review=sonnet:high \
+        direct.codex/impl=gpt-old:high direct.codex/test=gpt-old:medium \
+        direct.codex/fix=gpt-old:high direct.codex/review=gpt-old:low \
+        design_roles.claude/designer=sonnet:medium design_roles.claude/reviewer=opus:max \
+        design_roles.codex/designer=gpt-old:low design_roles.codex/reviewer=gpt-old:high \
+        ordinary.claude/work=opus:medium ordinary.codex/work=gpt-old:high \
+        codex.agents/gpt-old=low,medium,high codex.agents/gpt-test=low,medium,high \
+        claude.agents/opus=low,medium,high,max claude.agents/sonnet=low,medium,high,max \
+        roles/unit=claude:opus:high roles/worker.implement=codex:gpt-test:medium \
+        roles/worker.test=codex:gpt-test:high roles/worker.fix=codex:gpt-test:low \
+        roles/worker.review=codex:gpt-test:high roles/designer=codex:gpt-test:high \
+        roles/reviewer=codex:gpt-test:medium role_service_tiers/worker=flex role_service_tiers/worker.review=default \
+        roles/unit.i1716-00e4a339-9-named=claude:sonnet:high
+
+    check_write() {
+        local receipt="$1" task="$2" expected="$3" tier="$4" output
+        shift 4
+        output="$(admin "$@")" || fail "write failed: $*"
+        [[ "$output" == *"$receipt"* ]] || fail "wrong receipt for $*: $output"
+        agents_resolve "$task"
+        [[ "$AGENT_FAMILY:$AGENT_MODEL:$AGENT_EFFORT" == "$expected" && "$AGENT_SERVICE_TIER" == "$tier" ]] \
+            || fail "$* resolved $task to $AGENT_FAMILY:$AGENT_MODEL:$AGENT_EFFORT tier=$AGENT_SERVICE_TIER"
+        [[ "$output" == *"task=$task family=$AGENT_FAMILY agent=$AGENT_MODEL effort=$AGENT_EFFORT"* ]] \
+            || fail "status disagrees with $task after $*: $output"
+    }
+
+    cp "$fixture_dir/models.conf" "$fixture_dir/before-quota.conf"
+    profiles_before="$(_models_config_section_values roles)"
+    agents_set_all_assignments claude
+    [[ "$(_models_registry_get assignments direct)" == claude ]] || fail "quota fallback missed the legacy assignment"
+    [[ "$(_models_config_section_values roles)" == "$profiles_before" ]] || fail "quota fallback changed a role profile"
+    agents_set_assignment direct codex
+    [[ "$(_models_registry_get assignments direct)" == codex ]] || fail "quota restore missed the legacy assignment"
+    [[ "$(_models_config_section_values roles)" == "$profiles_before" ]] || fail "quota restore changed a role profile"
+    cp "$fixture_dir/before-quota.conf" "$fixture_dir/models.conf"
+
+    check_write '# current family: codex' direct.impl codex:gpt-test:medium flex direct codex
+    check_write $'# switched every function to codex\n# kept legacy production assignments on claude: its only set' \
+        production.director codex:gpt-old:medium '' codex
+    check_write '# switched every function to claude' production.director claude:opus:high '' claude
+    while IFS=' ' read -r task expected; do
+        agents_resolve "$task"
+        [[ "$AGENT_FAMILY:$AGENT_MODEL:$AGENT_EFFORT" == "$expected" ]] \
+            || fail "the family sweep resolved $task to $AGENT_FAMILY:$AGENT_MODEL:$AGENT_EFFORT"
+    done <<'EOF'
+direct.impl claude:opus:medium
+direct.test claude:opus:high
+direct.fix claude:opus:max
+direct.review claude:sonnet:high
+design_roles.designer claude:sonnet:medium
+design_roles.reviewer claude:opus:max
+ordinary.work claude:opus:medium
+EOF
+    check_write $'# switched every function to gpt-test (codex), efforts kept\n# kept legacy production assignments on claude: its only set' \
+        design_roles.reviewer codex:gpt-test:high '' gpt-test
+    agents_resolve ordinary.work
+    [[ "$AGENT_FAMILY:$AGENT_MODEL:$AGENT_EFFORT" == codex:gpt-test:high ]] \
+        || fail "the agent sweep missed the function without role defaults"
+    check_write '# current family: claude' direct.test claude:opus:high '' direct claude
+    [[ "$(_models_registry_get assignments direct)" == codex ]] || fail "the family switch changed a shadowed assignment"
+    check_write '# switched direct to gpt-test (codex), efforts kept' direct.fix codex:gpt-test:high flex direct gpt-test
+    check_write '# updated roles.worker.review' direct.review codex:gpt-test:medium default direct.review gpt-test:medium
+    check_write '# updated roles.unit' production.director claude:sonnet:max '' production.director sonnet:max
+    [[ "$(_models_registry_get production.claude director)" == opus:high ]] || fail "pair edit changed the shadowed family row"
+    check_write '# set [role_service_tiers] worker.review=fast' direct.review codex:gpt-test:medium fast direct.review fast
+    check_write '# cleared [role_service_tiers] worker.review' direct.review codex:gpt-test:medium flex direct.review inherit
+    check_write '# set codex_service_tier=default for direct' direct.review codex:gpt-test:medium default direct default
+    check_write '# cleared Codex tiers for direct' direct.review codex:gpt-test:medium '' direct inherit
+    agents_resolve_profile unit.i1716-00e4a339-9-named unit 1
+    [[ "$AGENT_FAMILY:$AGENT_MODEL:$AGENT_EFFORT" == claude:sonnet:high ]] || fail "a sweep changed the named unit"
+
+    write_test_registry "$fixture_dir/models.conf" --update --replace-section production.codex
+    cp "$fixture_dir/models.conf" "$TEST_DIR/before-role-refusal.conf"
+    if output="$(admin production codex 2>&1)"; then
+        fail "a family switch without a target model succeeded"
+    fi
+    [[ "$output" == *'[roles] unit'*'default_models.sh production.director'* ]] || fail "wrong refusal: $output"
+    cmp "$TEST_DIR/before-role-refusal.conf" "$fixture_dir/models.conf" || fail "the refusal changed the registry"
+    if output="$(admin direct.impl sonnet:xhigh 2>&1)"; then
+        fail "a cross-family pair with an unsupported effort succeeded"
+    fi
+    [[ "$output" == *"effort 'xhigh' is not allowed for agent 'sonnet'"* \
+        && "$output" == *'[roles] worker.implement'*'default_models.sh direct.impl AGENT[:EFFORT]'* ]] \
+        || fail "the rejected pair omitted the catalog error or deciding row: $output"
+    cmp "$TEST_DIR/before-role-refusal.conf" "$fixture_dir/models.conf" || fail "the rejected pair changed the registry"
+    check_write '# updated roles.unit' production.director codex:gpt-test:medium '' production.director gpt-test:medium
+    output="$(admin production)"
+    [[ "$output" == *'active family, even for a pinned function.'*'function refuses a pair from another family.'* ]] \
+        || fail "pinned pair help did not cover both formats"
+
+    write_test_registry "$fixture_dir/models.conf" --update --replace-section direct.claude \
+        assignments/direct.impl=codex roles/worker.implement=claude:sonnet:medium \
+        direct.claude/test=opus:high direct.claude/fix=opus:max direct.claude/review=sonnet:high \
+        direct.claude/extra=opus:high direct.codex/extra=gpt-old:medium
+    check_write '# switched every function to claude' direct.impl claude:sonnet:medium '' claude
+    [[ "$(_models_registry_get assignments direct.impl)" == codex ]] || fail "sweep changed the shadowed override"
+    write_test_registry "$fixture_dir/models.conf" --update assignments/direct.impl=claude
+    check_write '# switched direct to gpt-test (codex), efforts kept' direct.extra codex:gpt-test:medium '' direct gpt-test
+    [[ "$(_models_registry_get direct.codex impl)" == gpt-old:high ]] || fail "scoped edit changed the shadowed pair"
+    [[ "$(_models_registry_get assignments direct.impl)" == claude ]] || fail "scoped edit changed the shadowed override"
+
+    write_test_registry "$fixture_dir/models.conf" --update --replace-section roles \
+        roles/worker.test=codex:gpt-old:medium role_service_tiers/worker=flex
+    check_write '# set [role_service_tiers] worker.test=fast' direct.test codex:gpt-old:medium fast direct.test fast
+    check_write '# cleared [role_service_tiers] worker.test' direct.test codex:gpt-old:medium flex direct.test inherit
+    write_test_registry "$fixture_dir/models.conf" --update --replace-section roles
+    check_write '# set [direct.options] codex_service_tier.test=fast — live' \
+        direct.test codex:gpt-old:medium flex direct.test fast
+    [[ "$(_models_registry_get direct.options codex_service_tier.test)" == fast \
+        && -z "$(_models_registry_get role_service_tiers worker.test)" ]] || fail "legacy tier edit chose the wrong row"
+    check_write '# updated [direct.claude] direct.test — dormant' direct.test codex:gpt-old:medium flex direct.test sonnet:high
+    [[ "$(_models_registry_get direct.claude test)" == sonnet:high ]] || fail "pair edit missed the dormant family row"
+)
+role_fixture_dir="$TEST_DIR/i1716-00e4a339-9-role-writes"
+CONF_DIR="$role_fixture_dir" test_default_models_role_writes "$role_fixture_dir"
+
 write_test_registry "$CONF_DIR/models.conf" --update assignments/cli=codex
 cat > "$CONF_DIR/cli.conf" <<'EOF'
 # agent: codex

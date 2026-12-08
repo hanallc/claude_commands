@@ -15,7 +15,7 @@ from uuid import uuid4
 from scripts.agents import pane_record, producer_creation, remote, restart, restart_support, shutdown_record, stop_resume
 from scripts.herdr import herdr
 from scripts.herdr.place import HerdrPlace
-from scripts.lib import atomic_file, models_registry
+from scripts.lib import atomic_file, build_folders, models_registry
 from scripts.maintenance.vault_save import install_producer_media_rules
 from scripts.message import roster
 from scripts.production import staff
@@ -68,18 +68,6 @@ def pending_rename(old: str) -> bool:
     return _path("rename", old).exists()
 
 
-def _profiles() -> dict[str, str]:
-    return models_registry.parse_registry(models_registry.registry_text()).get("producers", {})
-
-
-def _profile(profiles: dict[str, str], name: str) -> models_registry.ProducerProfile:
-    path = models_registry.registry_path()
-    try:
-        return models_registry.parse_producer_profile(profiles.get(name, ""))
-    except ValueError as error:
-        raise ValueError(f"{path}: producers.{name}: {error}") from error
-
-
 def require_free_name(name: str, record: staff.StaffSnapshot, *,
                        own: staff.StaffRow | None = None, pane: str = "") -> None:
     key = name.casefold()
@@ -102,23 +90,8 @@ def require_free_name(name: str, record: staff.StaffSnapshot, *,
         raise ValueError(f"{name}: cannot check live session names: {report.problems[0]}")
 
 
-def _check_key(name: str, profiles: dict[str, str], *, own: str = "") -> None:
-    if any(key.casefold() == name.casefold() and key != own for key in profiles):
-        raise ValueError(f"{name}: {models_registry.registry_path()} already has a producer key")
-
-
 def _print_started(row: staff.StaffRow, account: str, tab: str) -> None:
     print(f"{row.name}: staff {row.id}, account {account}, tab {tab}")
-
-
-def _new_profile(model: str, effort: str) -> models_registry.ProducerProfile:
-    default = models_registry.producer_defaults()
-    family, separator, name = model.partition(":")
-    if separator:
-        if family not in ("claude", "codex") or not name:
-            raise ValueError("--model must name a model or use FAMILY:MODEL")
-        return models_registry.ProducerProfile(family, name, effort or default.effort)
-    return models_registry.ProducerProfile(default.family, model or default.model, effort or default.effort)
 
 
 def _create_readme(path: Path, text: str) -> None:
@@ -129,7 +102,7 @@ def _create_readme(path: Path, text: str) -> None:
         raise FileExistsError(f"{path}: the README path is occupied")
 
 
-def add(name: str, *, model: str = "", effort: str = "", job: str = "") -> int:
+def add(name: str, *, job: str = "") -> int:
     """Save the creation request before it changes the registry or document."""
     producer_creation.check_name(name)
     if len(job.splitlines()) > 1 or "\n" in job or "\r" in job:
@@ -144,12 +117,9 @@ def add(name: str, *, model: str = "", effort: str = "", job: str = "") -> int:
         own = matches[0] if matches else None
         saved = producer_creation.read_record(path)
         current_marker = producer_creation.require_record(name, saved)
-        profiles = _profiles()
         if saved:
             folder = Path(_text(saved, "folder"))
-            profile = models_registry.parse_producer_profile(_text(saved, "profile"))
-            if (model and model not in (profile.model, f"{profile.family}:{profile.model}")
-                    or effort and effort != profile.effort or job and job != _text(saved, "job")):
+            if job and job != _text(saved, "job"):
                 raise ValueError(f"{name}: retry the creation with its original options")
             if "staff" in saved:
                 if own is None or own.id != _text(saved, "staff"):
@@ -161,26 +131,18 @@ def add(name: str, *, model: str = "", effort: str = "", job: str = "") -> int:
                                     or own.worktree != staff.PresentWorktree(remote.local_machine(), folder)):
                 raise ValueError(f"{name}: another staff row has this name")
             reservation = _read(stop_resume.producer_admission_record(name))
-            if name in profiles and profiles[name] != profile.value():
-                raise ValueError(f"{name}: its producer settings changed during creation")
-            _check_key(name, profiles, own=name)
             require_free_name(name, record, own=own, pane=_text(reservation, "pane") if reservation else "")
         else:
-            _check_key(name, profiles)
             require_free_name(name, record)
-            profile = _new_profile(model, effort)
-            _ = models_registry.producer_settings(name, *profile)
+            _ = models_registry.producer_launch_settings()
             template = TEMPLATE.read_text(encoding="utf-8")
             values = {"name": name, "job": job}
             readme = re.sub(r"\{(name|job)\}", lambda match: values[match[1]], template)
-            saved = {"profile": profile.value(), "job": job, "readme": readme, "folder": str(folder),
+            saved = {"job": job, "readme": readme, "folder": str(folder),
                      "opening_since": datetime.now(timezone.utc).isoformat(), "creation_id": uuid4().hex}
             producer_creation.write_record(path, saved)
-        if not isinstance(saved.get("opening_confirmed"), str):
-            if current_marker is None:
-                producer_creation.claim(name, producer_creation.marker_for(saved), profile)
-            producer_creation.sync_profile(name)
-        _ = os.environ.pop(models_registry.OPERATION_ENVIRONMENT[0], None)
+        if current_marker is None and not isinstance(saved.get("opening_confirmed"), str):
+            producer_creation.claim(name, producer_creation.marker_for(saved))
         _create_readme(folder / "README.md", _text(saved, "readme"))
         install_producer_media_rules(folder)
         request = stop_resume.ProducerFirstStart(name, folder)
@@ -224,7 +186,7 @@ def _require_no_admission(name: str) -> None:
 
 
 def rename(old: str, new: str, repair_displays: Callable[[staff.StaffRow], bool]) -> int:
-    """Move the key and repair displays without moving the document."""
+    """Rename the row and repair displays without moving the document."""
     producer_creation.check_name(new)
     path = _path("rename", old)
     with staff.slot_operation("producer-lifecycle", old):
@@ -258,26 +220,16 @@ def rename(old: str, new: str, repair_displays: Callable[[staff.StaffRow], bool]
                 raise ValueError(f"{old}: the producer changed before the rename")
             _require_local(row)
             folder = _document_folder(row)
-            profiles = _profiles()
             if saved:
-                profile = models_registry.parse_producer_profile(_text(saved, "profile"))
                 folder = Path(_text(saved, "folder"))
                 require_free_name(new, record, own=row)
             elif row.name != new:
-                _check_key(new, profiles, own=row.name)
                 require_free_name(new, record, own=row)
-                previous = row.name
-                profile = _profile(profiles, previous)
-                _write(path, {"staff": row.id, "name": new, "old": previous,
-                              "profile": profile.value(), "folder": str(folder)})
+                _write(path, {"staff": row.id, "name": new, "old": row.name, "folder": str(folder)})
             else:
                 _ = repair_displays(row)
                 print(f"{row.name}: the document folder remains {folder}")
                 return 0
-            keep_old = row.name != previous
-            if keep_old and previous in profiles:
-                print(f"{previous}: kept the producer key because the saved producer has a different name")
-            models_registry.rename_producer(previous, new, profile, keep_old=keep_old)
             if row.name != new:
                 row = staff.rename(row.id, new)
             _ = repair_displays(row)
@@ -295,14 +247,14 @@ def _send(recipient: str, text: str, key: str) -> None:
         raise ValueError(f"{recipient}: handoff notice is unconfirmed: {outcome}")
 
 
-def _request_handoff(row: staff.StaffRow, handoff: Path, profile: models_registry.ProducerProfile) -> None:
+def _request_handoff(row: staff.StaffRow, handoff: Path) -> None:
     receipt = _path("handoff", row.id)
     saved = _read(receipt)
     if not saved:
         saved = {"notice": uuid4().hex}
         _write(receipt, saved)
     if saved.get("sent") is not True:
-        address = "codex:" if profile.family == "codex" else "session:"
+        address = "codex:" if models_registry.producer_launch_settings().kind == "codex" else "session:"
         _send(address + row.current_session,
               f"Write {handoff}. List each item, its state, and its open design points.",
               f"producer-handoff:{_text(saved, 'notice')}")
@@ -384,18 +336,18 @@ def retire(reference: str, *, to: str | None) -> int:
         _require_local(row)
         path = _path("retire", row.id)
         name = row.name
-        with staff.slot_operation("producer-first-" + name, name), staff.row_operation(row.id):
+        checkouts = (row.worktree.path,) if isinstance(row.worktree, (staff.PresentWorktree, staff.RemovedWorktree)) else ()
+        expected_worktree = row.worktree
+        with (build_folders.hold_checkout_publication(*checkouts),
+              staff.slot_operation("producer-first-" + name, name), staff.row_operation(row.id)):
             _require_no_admission(name)
             record = staff.initial_snapshot()
             row = record.by_id(row.id)
-            if row is None or row.kind != "producer" or row.name != name:
+            if row is None or row.kind != "producer" or row.name != name or row.worktree != expected_worktree:
                 raise ValueError(f"{reference}: the producer changed before retirement")
             _require_local(row)
             if not requires_handoff(row):
                 _machinery_stop(row)
-                profile = _profiles().get(row.name)
-                if profile is not None:
-                    models_registry.remove_producer(row.name, models_registry.parse_producer_profile(profile))
                 return _finish_retirement(row)
             return _retire(row, record, path, to)
 
@@ -463,15 +415,13 @@ def _retire(row: staff.StaffRow, record: staff.StaffSnapshot, path: Path, to: st
         raise ValueError(f"{row.name}: finish the retirement to {destination.name}")
     if to or destination.id != keeper.id:
         _require_live_destination(destination)
-    profile = (models_registry.parse_producer_profile(_text(saved, "profile")) if saved
-               else _profile(_profiles(), row.name))
     handoff = _document_folder(row) / "handoff.md"
     if not saved and not handoff.is_file():
-        _request_handoff(row, handoff, profile)
+        _request_handoff(row, handoff)
         print(f"{row.name}: run agents retire again after {handoff} exists.")
         return 0
     if not saved:
-        saved = {"profile": profile.value(), "destination": destination.id, "session": row.current_session,
+        saved = {"destination": destination.id, "session": row.current_session,
                  "pending": [], "notified": [], "notice": uuid4().hex}
         _write(path, saved)
     _machinery_stop(row)
@@ -490,5 +440,4 @@ def _retire(row: staff.StaffRow, record: staff.StaffSnapshot, path: Path, to: st
         saved["pending"] = pending[index + 1:]
         _write(path, saved)
     with the_list.require_no_open_producer_items(keeper.id, row.id):
-        models_registry.remove_producer(row.name, profile)
         return _finish_retirement(row)

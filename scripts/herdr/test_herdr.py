@@ -9,7 +9,7 @@ from importlib import import_module
 import io
 import ctypes
 from contextlib import contextmanager, nullcontext, redirect_stderr, redirect_stdout
-from collections.abc import Callable, Generator, Iterable, Mapping
+from collections.abc import Callable, Generator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
@@ -1625,14 +1625,14 @@ class PromptSubmissionTests(unittest.TestCase):
 
     def test_inaccessible_projects_directory_blocks_an_opening_send(self) -> None:
         self.submit_on_type = True
-        iterdir = Path.iterdir
+        scandir = os.scandir
 
-        def list_projects(path: Path) -> Iterable[Path]:
-            if path == self.transcript.config_dir / "projects":
+        def list_projects(path: str | os.PathLike[str]) -> object:
+            if Path(path) == self.transcript.config_dir / "projects":
                 raise PermissionError("fixture projects directory denied")
-            return iterdir(path)
+            return scandir(path)
 
-        with patch.object(Path, "iterdir", list_projects):
+        with patch.object(os, "scandir", side_effect=list_projects):
             outcome = self.submit(timeout_ms=1000)
         assert isinstance(outcome, herdr.PromptNotSubmitted)
         self.assertIn("transcript unreadable", outcome.reason)
@@ -3723,7 +3723,11 @@ class LaunchDestinationTests(StaffTestCase):
 
     def test_a_member_claude_launch_starts_in_the_member_session_folder(self) -> None:
         member = fixture_member("showrunner", name="boss")
-        _ = cast(object, self.enterContext(patch.dict(os.environ, {"AGENT_NOTES_DIR": str(Path.home() / "launch-notes")})))
+        registry = self.root / "models.conf"
+        _ = registry.write_text("[production.claude]\nshowrunner=opus:high\n[claude.agents]\nopus=high\n")
+        _ = cast(object, self.enterContext(patch.dict(os.environ, {
+            "AGENT_NOTES_DIR": str(Path.home() / "launch-notes"), "MODELS_CONFIG_FILE": str(registry),
+        })))
         create_staff_launch_claude_account("claude2", "claude2@example.invalid")
         account = self.root / "folder-account"
         account.mkdir()
@@ -4485,6 +4489,42 @@ class HerdrTests(unittest.TestCase):
               patch.object(client, "run", side_effect=run)):
             yield commands
 
+    def test_codex_clone_reads_the_footer_below_a_short_draft(self) -> None:
+        from scripts.agents import clone_session
+        from scripts.lib import models_registry
+
+        client = self.herdr
+        pane, identity = "w1:p1", "clone-source"
+        process = herdr.NativeAgentProcess(herdr.PaneSessionReport(identity), "fixture-start", {})
+        launch = herdr.ForegroundLaunch(process, 42, str(self.root), ["codex"])
+        source = clone_session.CloneSource(identity, pane, "codex", launch, staff.NotAClone())
+        screen = "› A short draft\n\n  gpt-6.2-astra xhigh"
+        with (patch.object(client, "run", side_effect=[screen]),
+              patch.object(client, "command_terminal", return_value="fixture-terminal"),
+              patch.object(client, "native_session", return_value=identity)):
+            live = clone_session._live_settings(source, client, self.root)  # pyright: ignore[reportPrivateUsage]
+        self.assertEqual(live, models_registry.LaunchSettings("codex", "gpt-6.2-astra", "xhigh", ""))
+
+    def test_reverse_transcript_read_starts_at_the_last_complete_record(self) -> None:
+        class MeasuredTranscript(io.BytesIO):
+            bytes_read: int = 0
+
+            @override
+            def read(self, size: int | None = -1) -> bytes:
+                block = super().read(size)
+                self.bytes_read += len(block)
+                return block
+
+        prefix = b"older\n" * 65536
+        long_record = b"x" * 150000
+        stream = MeasuredTranscript(prefix + long_record + b"\nlatest\nunfinished")
+        records = herdr.complete_transcript_lines_from_end(stream)
+        self.assertEqual(next(records), b"latest")
+        self.assertLess(stream.bytes_read, len(prefix))
+        self.assertEqual(next(records), long_record)
+        self.assertEqual(next(records), b"older")
+        records.close()
+
     def test_answer_question_checks_the_target_with_the_expected_composer_before_each_key(self) -> None:
         client = self.herdr
         pane, session, text = "w1:p1", "fixture-question", "Use JSON."
@@ -4583,7 +4623,7 @@ class HerdrTests(unittest.TestCase):
         text = "/model gpt-6.2-sol --reasoning=high"
         for draft in ("", "typed text", " "):
             screen = f"Earlier output\n  › {draft}\n\n  gpt-6.1-sol medium"
-            responses = [screen, screen, ""]
+            responses = [screen, ""]
             with (self.subTest(draft=draft),
                   patch.dict(os.environ, {"CONVERSATION_PAUSE_STATE_DIR": str(self.root / "evidence")}),
                   patch.object(client, "readiness",
@@ -4595,45 +4635,134 @@ class HerdrTests(unittest.TestCase):
                 transport.attach_mock(native, "conversation")
                 transport.attach_mock(destination, "terminal")
                 transport.attach_mock(run, "run")
-                reads = [
-                    call("pane", "read", pane, "--source", "recent-unwrapped", "--lines", "60", deadline=math.inf),
-                    call("pane", "read", pane, "--source", "visible", "--format", "ansi"),
-                ]
+                reads = [call("pane", "read", pane, "--source", "visible", "--format", "ansi")]
                 if draft:
                     with self.assertRaisesRegex(herdr_types.HerdrFailure, "^has unsent text$"):
-                        _ = client.idle_command(pane, terminal, text, target=session, codex=True)
+                        client.idle_command(pane, terminal, text, target=session, codex=True)
                     self.assertEqual(run.call_args_list, reads)
                 else:
-                    self.assertEqual(client.idle_command(pane, terminal, text, target=session, codex=True),
-                                     ("Earlier output",))
+                    client.idle_command(pane, terminal, text, target=session, codex=True)
                     self.assertEqual(run.call_args_list, [*reads, call("agent", "prompt", pane, text)])
                 self.assertEqual([step[0] for step in transport.mock_calls],
-                                 ["run", "conversation", "terminal", "run"] + ([] if draft else ["run"]))
+                                 ["conversation", "terminal", "run"] + ([] if draft else ["run"]))
 
-    def test_idle_command_refuses_a_conversation_that_changes_during_the_history_read(self) -> None:
+    def test_idle_command_still_requires_idle_by_default(self) -> None:
+        client = self.herdr
+        with (patch.object(client, "readiness",
+                           return_value={"agent_status": herdr.AgentStatus.WORKING, "interactive_ready": True}),
+              patch.object(client, "run") as run):
+            with self.assertRaisesRegex(herdr_types.HerdrFailure, "the pane is not idle"):
+                client.idle_command("w1:p1", "terminal-1", "/resume", target="fixture-submission", codex=True)
+        run.assert_not_called()
+
+    def test_working_claude_command_submits_while_output_scrolls(self) -> None:
+        client = self.herdr
+        pane, terminal, target = "w1:p1", "terminal-1", "fixture-submission"
+        output_rows = 1100
+
+        def read_screen(pane_id: str) -> str:
+            nonlocal output_rows
+            self.assertEqual(pane_id, pane)
+            output_rows += 1
+            return f"Output line {output_rows}\n\n────────\n❯ \n────────\n  Opus 5.5 medium\n"
+
+        def pane_rows(*arguments: str) -> dict[str, object]:
+            self.assertEqual(arguments, ("pane", "get", pane))
+            return {"pane": {"scroll": {"viewport_rows": 6, "max_offset_from_bottom": output_rows,
+                                        "offset_from_bottom": 0}}}
+
+        with (patch.dict(os.environ, {"CONVERSATION_PAUSE_STATE_DIR": str(self.root / "evidence")}),
+              patch.object(client, "readiness",
+                           return_value={"agent_status": herdr.AgentStatus.WORKING, "interactive_ready": True}),
+              patch.object(client, "check_command_target") as check_target,
+              patch.object(client, "_prompt") as prompt,
+              patch.object(client, "result", side_effect=pane_rows) as get,
+              patch.object(client, "_visible_screen", side_effect=read_screen) as visible):
+            client.idle_command(pane, terminal, "/effort high", target=target, codex=False, allow_working=True)
+        self.assertEqual(visible.call_args_list, [call(pane), call(pane)])
+        check_target.assert_called_once_with(pane, terminal, target=target, codex=False)
+        get.assert_not_called()
+        prompt.assert_called_once_with(pane, "/effort high")
+
+    def test_working_command_refuses_a_draft_that_appears_after_the_first_composer_read(self) -> None:
+        client = self.herdr
+        pane, terminal, session = "w1:p1", "terminal-1", "fixture-submission"
+        empty = "Earlier output\n  › \n\n  gpt-6.1-sol medium"
+        screen = empty
+
+        def read_composer(_pane: str) -> str:
+            nonlocal screen
+            observed = screen
+            screen = empty.replace("› ", "› typed text")
+            return observed
+
+        with (patch.object(client, "readiness",
+                           return_value={"agent_status": herdr.AgentStatus.WORKING, "interactive_ready": True}),
+              patch.object(client, "read", return_value=empty) as scrollback,
+              patch.object(client, "native_session", return_value=session),
+              patch.object(client, "command_terminal", return_value=terminal),
+              patch.object(client, "_visible_screen", side_effect=read_composer) as visible,
+              patch.object(client, "_prompt") as submit):
+            with self.assertRaisesRegex(herdr_types.HerdrFailure, "^has unsent text$"):
+                client.idle_command(pane, terminal, "/model gpt-6.2-sol --reasoning=high",
+                                    target=session, codex=True, allow_working=True)
+        self.assertEqual(visible.call_args_list, [call(pane), call(pane)])
+        submit.assert_not_called()
+        scrollback.assert_not_called()
+
+    def test_socket_request_uses_the_remaining_deadline_for_each_exchange_step(self) -> None:
+        now = 100.0
+        fragments = iter((b'{"result":', b'{"ok":true}}\n'))
+
+        def connected(address: str) -> None:
+            nonlocal now
+            self.assertTrue(address.endswith("/herdr.sock"))
+            now += 0.125
+
+        def sent(request: bytes) -> None:
+            nonlocal now
+            self.assertTrue(request.endswith(b"\n"))
+            now += 0.125
+
+        def receive(size: int) -> bytes:
+            nonlocal now
+            self.assertGreater(size, 0)
+            now += 0.0625
+            return next(fragments)
+
+        set_timeout = Mock()
+        stream = SimpleNamespace(connect=connected, sendall=sent, recv=receive, settimeout=set_timeout)
+        with (patch.object(time, "monotonic", side_effect=lambda: now), operation_deadline.within(100.5),
+              patch("socket.socket", return_value=nullcontext(stream))):
+            self.assertEqual(herdr.session_socket_request("fixture", "pane.process_info"), {"ok": True})
+        self.assertEqual(set_timeout.call_args_list, [call(0.5), call(0.375), call(0.25), call(0.1875)])
+
+    def test_working_command_refuses_a_conversation_that_changes_during_the_first_composer_read(self) -> None:
         client = self.herdr
         pane, terminal, session = "w1:p1", "terminal-1", "fixture-submission"
         text = "/model gpt-6.2-sol --reasoning=high"
+        screen = "Earlier output\n  › \n\n  gpt-6.1-sol medium"
         conversation = session
 
-        def read_history(pane: str, lines: int, *, joined: bool, ansi: bool, deadline: float = math.inf) -> str:
+        def read_composer(pane_id: str) -> str:
             nonlocal conversation
-            del pane, lines, joined, ansi, deadline
+            self.assertEqual(pane_id, pane)
             conversation = "replacement"
-            return "Earlier output\n  › \n\n  gpt-6.1-sol medium"
+            return screen
 
         def read_conversation(_pane: str, _kind: str, _timeout: float) -> str:
             return conversation
 
         with (patch.dict(os.environ, {"CONVERSATION_PAUSE_STATE_DIR": str(self.root / "evidence")}),
               patch.object(client, "readiness",
-                           return_value={"agent_status": herdr.AgentStatus.IDLE, "interactive_ready": True}),
+                           return_value={"agent_status": herdr.AgentStatus.WORKING, "interactive_ready": True}),
               patch.object(client, "native_session", side_effect=read_conversation),
               patch.object(client, "command_terminal", return_value=terminal),
-              patch.object(client, "read", side_effect=read_history),
-              patch.object(client, "run") as run):
+              patch.object(client, "_visible_screen", side_effect=read_composer) as visible,
+              patch.object(client, "run", return_value=screen) as run):
             with self.assertRaisesRegex(herdr_types.HerdrFailure, "the conversation changed"):
-                _ = client.idle_command(pane, terminal, text, target=session, codex=True)
+                client.idle_command(pane, terminal, text, target=session, codex=True, allow_working=True)
+        visible.assert_called_once_with(pane)
         run.assert_not_called()
 
     def test_timed_out_prose_keeps_its_source_in_the_delayed_hook(self) -> None:
@@ -5479,9 +5608,9 @@ class HerdrTests(unittest.TestCase):
         _ = shutil.copytree(Path(herdr.__file__).resolve().parents[1] / "lib", isolated.parent / "lib", dirs_exist_ok=True,
                             ignore=shutil.ignore_patterns("__pycache__", "test_*"))
         for relative in ("accounts/moves.py", "accounts/role_map.py", "accounts/worker_names.py",
-                         "agents/member_launch.py", "agents/remote.py", "agents/stop_results.py",
+                         "agents/member_launch.py", "agents/remote.py", "agents/staff_record.py", "agents/stop_results.py",
                          "agents/worker_lifecycle.py", "message/session_send.py", "whoami/note_file.py",
-                         "production/production_doc.py", "production/production_names.py",
+                         "production/development_roles.py", "production/production_doc.py", "production/production_names.py",
                          "production/showrunners.py", "production/staff.py", "production/behavior_check.py"):
             destination = isolated.parent / relative
             destination.parent.mkdir(parents=True, exist_ok=True)
@@ -5894,17 +6023,16 @@ class HerdrTests(unittest.TestCase):
                 json.dumps({"result": {"process_info": {"shell_pid": 998070 + n}}}))
         process_reads: list[str] = []
         def server(*_arguments: object) -> object:
-            replies = io.StringIO()
+            replies = io.BytesIO()
             def send(data: bytes) -> None:
                 request = cast(dict[str, object], json.loads(data.splitlines()[0]))
                 params = cast(dict[str, object], request["params"])
                 pane = str(params["pane_id"])
                 process_reads.append(pane)
-                _ = replies.write(json.dumps({"id": pane, "result": {"process_info": {
-                    "shell_pid": 998070 + int(pane[-1])}}}) + "\n")
+                _ = replies.write((json.dumps({"id": pane, "result": {"process_info": {
+                    "shell_pid": 998070 + int(pane[-1])}}}) + "\n").encode())
                 _ = replies.seek(0)
-            return nullcontext(SimpleNamespace(connect=Mock(), sendall=send, settimeout=Mock(),
-                                                makefile=Mock(return_value=replies)))
+            return nullcontext(SimpleNamespace(connect=Mock(), sendall=send, settimeout=Mock(), recv=replies.read))
 
         for repeated_scope in (False, True):
             with self.subTest(repeated_scope=repeated_scope):

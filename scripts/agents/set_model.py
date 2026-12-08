@@ -9,14 +9,17 @@ import re
 import subprocess
 import sys
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from datetime import datetime, timezone
 from enum import StrEnum
+from hashlib import sha256
 from pathlib import Path
-from typing import cast
+from typing import TypedDict, cast
 
+from scripts.accounts import accounts, moves, role_map
 from scripts.agents import remote, worker_lifecycle
 from scripts.herdr import herdr
-from scripts.lib import conf, models_registry, operation_deadline, registry_rows
+from scripts.lib import codex_models_cache, conf, models_registry, operation_deadline, registry_rows, session_footer
 from scripts.lib.transcripts import open_transcript
 from scripts.message import codex_daemon
 from scripts.production import session_staff, staff, unit_lookup, worker_admission
@@ -33,6 +36,7 @@ ROLE_KINDS: dict[str, staff.Kind] = {
     "worker": "worker",
 }
 DESIGN_TASKS: dict[staff.WorkerRole, str] = {"astra-designer": "designer", "astra-reviewer": "reviewer"}
+ORDINARY_WORKER_ROLES: tuple[staff.WorkerRole, ...] = ("impl", "test", "fix", "review")
 
 
 @dataclass(frozen=True)
@@ -44,20 +48,15 @@ class Role:
 @dataclass(frozen=True)
 class ScreenChecks:
     delay: float
-    reads: int
     pane_timeout: float
-
-
-@dataclass(frozen=True)
-class ScreenModel:
-    model: str = ""
-    effort: str = ""
 
 
 def select_role(word: str) -> Role:
     singular = word.removesuffix("s")
     if singular == "director":
         singular = "unit"
+    if singular == "implement":
+        singular = "impl"
     if singular in ROLE_KINDS:
         return Role(ROLE_KINDS[singular])
     for role in staff.WORKER_ROLES:
@@ -84,7 +83,7 @@ def default_changes(role: Role, word: str, target: models_registry.LaunchSetting
     pair = f"{word}:{target.effort}"
     profile = f"{target.kind}:{pair}"
     if role.kind == "producer":
-        return [_change("producer_defaults", "model", profile)]
+        return [_change(*models_registry.PRODUCER_PROFILE_ROW, profile)]
     if role.kind in ("unit", "showrunner"):
         key = "director" if role.kind == "unit" else "showrunner"
         return [_change(f"production.{target.kind}", key, pair)]
@@ -99,10 +98,6 @@ def default_changes(role: Role, word: str, target: models_registry.LaunchSetting
             changes.append(_change(f"direct.{target.kind}", task, pair))
             changes.append(_change("assignments", f"direct.{task}", target.kind))
     return changes
-
-
-_CLAUDE_MODEL = r"(?:claude-)?[a-zA-Z]+[ -]\d+(?:[.-]\d+)*"
-DISPLAY_EFFORT = r"low|medium|high|xhigh|max|ultra"
 
 
 class CodexRolloutResult(StrEnum):
@@ -188,78 +183,37 @@ class CodexTranscriptCursor:
         return CodexRolloutResult.UNCONFIRMED if saw_user_prompt else result
 
 
-def _claude_model_key(model: str) -> str:
-    return re.sub(r"[ .]", "-", model.lower().removeprefix("claude-"))
-
-
-def current_claude_model(footer: tuple[str, ...]) -> ScreenModel:
-    """Read the model and effort that Claude displays now."""
-    for line in footer:
-        for field in line.split("|"):
-            if status := re.fullmatch(rf"\s*({_CLAUDE_MODEL})(?:\s+({DISPLAY_EFFORT}))?(?:\s+·.*)?\s*", field):
-                return ScreenModel(_claude_model_key(status[1]), status[2] or "")
-    return ScreenModel()
-
-
-def _new_output(before: tuple[str, ...], after: tuple[str, ...]) -> tuple[str, ...]:
-    if not before:
-        return after
-    if not after:
-        return ()
-    # Keep the longest unchanged suffix of the earlier screen.
-    for start in range(len(before)):
-        common = len(before) - start
-        if before[start:] == after[:common]:
-            return after[common:]
-    return ()
-
-
-def _claude_receipt(lines: tuple[str, ...], previous_model: str) -> ScreenModel:
-    current = ScreenModel(previous_model)
-    for line in lines:
-        line = line.lstrip(" │└╰⎿●•").rstrip()
-        if result := re.match(rf"(?:Set model to |Model set to |Kept model as )({_CLAUDE_MODEL})(?=\s|\(|\[|$)", line):
-            effort = re.search(r"\(effort: (\w+)\)|with (\w+) effort", line)
-            current = ScreenModel(_claude_model_key(result[1]), "" if effort is None else effort[1] or effort[2])
-        if result := re.match(r"Set effort level to ([\w-]+)(?=\s|:|$)", line):
-            current = ScreenModel(current.model, result[1].lower())
-    return current
-
-
-def _wait_for_claude_model(client: herdr.Herdr, pane: str, terminal: str, identity: str, before: tuple[str, ...],
-                           command: str, target: models_registry.LaunchSettings, checks: ScreenChecks, *,
-                           require_effort: bool, previous_model: str = "") -> str:
-    wanted = _claude_model_key(target.model)
-    prompt_pattern = re.compile(r"^ {0,2}[❯>][ \xa0](.*)$")
-    saw_command = False
-    for _ in range(checks.reads):
-        time.sleep(operation_deadline.remaining(checks.delay))
-        after = client.command_screen(pane, terminal, target=identity)
-        lines = _new_output(before, after.history)
-        for index, line in enumerate(lines):
-            if prompt := prompt_pattern.fullmatch(line):
-                lines = lines[index + 1:]
-                following = next((row for row in lines if row.strip()), "")
-                continuation = following.startswith("  ") and not following.lstrip().startswith("⎿")
-                if prompt[1] != command or continuation:
-                    return "input mixed with user text"
-                saw_command = True
+def _wait_for_claude_model(client: herdr.Herdr, pane: str, terminal: str, identity: str,
+                           wanted: session_footer.ScreenModel, interval: float, deadline: float, *, require_effort: bool) -> str:
+    while time.monotonic() < deadline:
+        try:
+            current = session_footer.current_claude_model(client.command_footer(pane, terminal, target=identity, codex=False))
+        except (TimeoutError, HerdrFailure):
+            if time.monotonic() >= deadline:
                 break
-        else:
-            continue
-        current = current_claude_model(after.footer)
-        if current.model and current.model != wanted:
-            continue
-        if require_effort and current.effort and current.effort != target.effort:
-            continue
-        if current.model == wanted and (not require_effort or current.effort):
+            raise
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        if current.model == wanted.model and (not require_effort or current.effort == wanted.effort):
             return ""
-        receipt = _claude_receipt(lines, previous_model)
-        if receipt.model == wanted and (not require_effort or receipt.effort == target.effort):
-            return ""
-    if not saw_command:
-        return "the screen did not confirm the command prompt"
+        time.sleep(min(interval, remaining))
     return "the screen did not confirm the model and effort" if require_effort else "the screen did not confirm the model"
+
+
+def _codex_model_labels(home: Path, model: str) -> set[str]:
+    try:
+        catalog = codex_models_cache.read_models_cache(home / "models_cache.json", retry_delays=())
+    except codex_models_cache.ModelsCacheUnreadable:
+        return {model}
+    slugs: dict[str, set[str]] = {}
+    for item in cast(list[object], catalog["models"]):
+        if isinstance(item, dict):
+            entry = cast(dict[str, object], item)
+            label, slug = entry.get("display_name"), entry.get("slug")
+            if isinstance(label, str) and isinstance(slug, str):
+                slugs.setdefault(label, set()).add(slug)
+    return {model, *(label for label, matches in slugs.items() if matches == {model})}
 
 
 def _update_codex(client: herdr.Herdr, pane: str, terminal: str, identity: str,
@@ -268,7 +222,10 @@ def _update_codex(client: herdr.Herdr, pane: str, terminal: str, identity: str,
     interval = checks.delay or herdr.PANE_POLL_SECONDS
     command = f"/model {target.model} --reasoning={target.effort}"
     transcript = CodexTranscriptCursor.before_send(client, pane, identity)
-    _ = client.idle_command(pane, terminal, command, target=identity, codex=True)
+    settings = {f"{label} {target.effort}{tier}" for label in _codex_model_labels(transcript.home, target.model)
+                for tier in ("", " fast", " standard", " flex")}
+    client.idle_command(pane, terminal, command, target=identity, codex=True, allow_working=True)
+    footer_mismatch = False
     while time.monotonic() < deadline:
         result = transcript.check_settings(command, target)
         if result in (CodexRolloutResult.MIXED_INPUT, CodexRolloutResult.UNCONFIRMED):
@@ -282,44 +239,51 @@ def _update_codex(client: herdr.Herdr, pane: str, terminal: str, identity: str,
         if time.monotonic() >= deadline:
             break
         try:
-            client.check_command_target(pane, terminal, target=identity, codex=True)
+            footer = client.command_footer(pane, terminal, target=identity, codex=True)
         except TimeoutError:
             break
+        except HerdrFailure:
+            if time.monotonic() >= deadline:
+                break
+            raise
         if time.monotonic() >= deadline:
             break
         result = transcript.check_settings(command, target)
         if result is CodexRolloutResult.MATCH:
-            return "" if time.monotonic() < deadline else CodexRolloutResult.UNCONFIRMED.value
+            if time.monotonic() >= deadline:
+                break
+            footer_mismatch = not any(field.strip() in settings for line in footer for field in line.split(" · "))
+            if not footer_mismatch:
+                return ""
+            continue
         if result is CodexRolloutResult.SETTINGS_CONFLICT:
-            break
+            return CodexRolloutResult.UNCONFIRMED.value
         if result is not CodexRolloutResult.PENDING:
             return result.value
-    return CodexRolloutResult.UNCONFIRMED.value
+    return "the footer did not confirm the model and effort" if footer_mismatch else CodexRolloutResult.UNCONFIRMED.value
 
 
 def update_pane(place: unit_lookup.Place, identity: str, target: models_registry.LaunchSettings,
                 checks: ScreenChecks) -> str:
     client = herdr.Herdr(place.session)
     pane = place.pane
-    terminal = client.command_terminal(pane)
-    if target.kind == "codex":
-        return _update_codex(client, pane, terminal, identity, target, checks)
-    screen = client.command_screen(pane, terminal, target=identity)
-    current = current_claude_model(screen.footer)
-    wanted = _claude_model_key(target.model)
-    if current == ScreenModel(wanted, target.effort):
-        return ""
-    if current.model != wanted:
-        command = f"/model {target.model}"
-        before = client.idle_command(pane, terminal, command, target=identity, codex=False)
-        problem = _wait_for_claude_model(client, pane, terminal, identity, before, command, target, checks,
-                                        require_effort=False)
-        if problem:
-            return problem
-    command = f"/effort {target.effort}"
-    before = client.idle_command(pane, terminal, command, target=identity, codex=False)
-    return _wait_for_claude_model(client, pane, terminal, identity, before, command, target, checks,
-                                 require_effort=True, previous_model=wanted)
+    with worker_lifecycle.operation_deadline(timeout=checks.pane_timeout) as deadline:
+        terminal = client.command_terminal(pane)
+        if target.kind == "codex":
+            return _update_codex(client, pane, terminal, identity, target, checks)
+        current = session_footer.current_claude_model(client.command_footer(pane, terminal, target=identity, codex=False))
+        wanted = session_footer.ScreenModel(session_footer.claude_model_key(target.model), target.effort)
+        if current == wanted:
+            return ""
+        interval = checks.delay or herdr.PANE_POLL_SECONDS
+        if current.model != wanted.model:
+            client.idle_command(pane, terminal, f"/model {target.model}", target=identity, codex=False, allow_working=True)
+            problem = _wait_for_claude_model(client, pane, terminal, identity, wanted, interval, deadline,
+                                             require_effort=False)
+            if problem:
+                return problem
+        client.idle_command(pane, terminal, f"/effort {target.effort}", target=identity, codex=False, allow_working=True)
+        return _wait_for_claude_model(client, pane, terminal, identity, wanted, interval, deadline, require_effort=True)
 
 
 class SessionState(StrEnum):
@@ -327,6 +291,7 @@ class SessionState(StrEnum):
     ABSENT = "absent"
     UNKNOWN = "unknown"
     NO_PANE = "no pane"
+    MOVING = "moving"
     CONFIRMED = "confirmed"
     FAILED = "failed"
 
@@ -335,6 +300,22 @@ class SessionState(StrEnum):
 class SessionResult:
     state: SessionState
     reason: str = ""
+
+
+def _moving_sessions(rows: list[staff.StaffRow]) -> dict[staff.StaffId, SessionResult]:
+    return {identity: SessionResult(SessionState.MOVING, "an account move of this unit runs")
+            for identity in moves.read_moving_staff_ids([row.id for row in rows])}
+
+
+def _observe_with_moves(rows: list[staff.StaffRow]) -> dict[staff.StaffId, unit_lookup.LabeledSession | SessionResult]:
+    moving = _moving_sessions(rows)
+    return _observe([row for row in rows if row.id not in moving]) | moving
+
+
+def _with_move_cause(row: staff.StaffRow, result: SessionResult) -> SessionResult:
+    if result.state in (SessionState.CONFIRMED, SessionState.PANE, SessionState.MOVING):
+        return result
+    return _moving_sessions([row]).get(row.id, result)
 
 
 def _observe(rows: list[staff.StaffRow]) -> dict[staff.StaffId, unit_lookup.LabeledSession | SessionResult]:
@@ -388,11 +369,11 @@ def _claude_selection(pane: unit_lookup.LabeledSession, owner: unit_lookup.LiveC
             raise ValueError("the process configuration directory is unknown")
     except (OSError, ValueError, HerdrFailure, subprocess.SubprocessError) as error:
         operation_deadline.check()
-        raise ValueError("the selected pane's Claude account is unresolved") from error
+        raise ValueError(f"the selected pane's Claude account is unresolved: {error}") from error
     environment = {**os.environ, models_registry.OPERATION_ENVIRONMENT[0]: "", "CLAUDE_CONFIG_DIR": config_dir}
     model = models_registry.claude_model(target.model, environment, timeout=operation_deadline.remaining())
     operation_deadline.check()
-    if not TOKEN.fullmatch(model) or not re.fullmatch(_CLAUDE_MODEL, model):
+    if not TOKEN.fullmatch(model) or not re.fullmatch(session_footer.CLAUDE_MODEL, model):
         raise ValueError(f"could not resolve {target.model} to one Claude model version")
     return target._replace(model=model)
 
@@ -419,8 +400,7 @@ def _apply(row: staff.StaffRow, pane: unit_lookup.LabeledSession, target: models
 
 
 def _checks(settings: conf.ConfigRead) -> ScreenChecks:
-    return ScreenChecks(settings.number("screen_wait_seconds"), settings.whole("screen_reads"),
-                        settings.number("pane_timeout_seconds"))
+    return ScreenChecks(settings.number("screen_wait_seconds"), settings.number("pane_timeout_seconds"))
 
 
 def _peer_results(rows: list[staff.StaffRow], command: list[str], allowed: tuple[SessionState, ...], *,
@@ -472,7 +452,7 @@ def on_remote(arguments: list[str]) -> int:
             results[identity] = SessionResult(SessionState.UNKNOWN, "the staff conversation changed or is unavailable")
         else:
             rows.append(row)
-    observed = _observe(rows)
+    observed = _observe_with_moves(rows)
     checks = _checks(conf.read("set_model"))
     for row in rows:
         owner = observed[row.id]
@@ -482,6 +462,7 @@ def on_remote(arguments: list[str]) -> int:
             results[row.id] = SessionResult(SessionState.FAILED, "the pane stopped before the update")
         else:
             results[row.id] = owner
+        results[row.id] = _with_move_cause(row, results[row.id])
         if target is not None:
             result = results.pop(row.id)
             print(json.dumps({row.id: [result.state, result.reason]}), flush=True)
@@ -492,81 +473,236 @@ def on_remote(arguments: list[str]) -> int:
 
 def _update_sessions(rows: list[staff.StaffRow], target: models_registry.LaunchSettings, checks: ScreenChecks
                      ) -> dict[staff.StaffId, SessionResult]:
-    local = _observe(rows)
-    peer = _peer_results(rows, ["observe"],
-                         (SessionState.PANE, SessionState.NO_PANE, SessionState.ABSENT, SessionState.UNKNOWN))
-    results: dict[staff.StaffId, SessionResult] = {}
+    local = _observe_with_moves(rows)
+    results = {identity: result for identity, result in local.items()
+               if isinstance(result, SessionResult) and result.state is SessionState.MOVING}
+    unchecked = [row for row in rows if row.id not in results]
+    peer = _peer_results(unchecked, ["observe"],
+                         (SessionState.PANE, SessionState.NO_PANE, SessionState.ABSENT, SessionState.UNKNOWN,
+                          SessionState.MOVING))
     remote_rows: list[staff.StaffRow] = []
-    for row in rows:
+    for row in unchecked:
         here, there = local[row.id], peer[row.id]
-        if isinstance(here, unit_lookup.LabeledSession):
+        if there.state is SessionState.MOVING:
+            result = there
+        elif isinstance(here, unit_lookup.LabeledSession):
             if there.state == SessionState.PANE:
-                results[row.id] = SessionResult(SessionState.FAILED, "both hosts report a pane for the conversation")
+                result = SessionResult(SessionState.FAILED, "both hosts report a pane for the conversation")
             else:
-                results[row.id] = _apply(row, here, target, checks)
+                result = _apply(row, here, target, checks)
         elif there.state == SessionState.PANE:
             remote_rows.append(row)
+            continue
         elif here.state == SessionState.NO_PANE:
-            results[row.id] = here
+            result = here
         elif here.state == SessionState.UNKNOWN and there.state != SessionState.NO_PANE:
-            results[row.id] = here
+            result = here
         else:
-            results[row.id] = there
-    return {**results, **_peer_results(remote_rows, ["apply", target.kind, target.model, target.effort],
-                                       (SessionState.CONFIRMED, SessionState.FAILED, SessionState.UNKNOWN,
-                                        SessionState.NO_PANE), limit={"kind": "while link alive"})}
+            result = there
+        results[row.id] = _with_move_cause(row, result)
+    applied = _peer_results(remote_rows, ["apply", target.kind, target.model, target.effort],
+                            (SessionState.CONFIRMED, SessionState.FAILED, SessionState.UNKNOWN,
+                             SessionState.NO_PANE, SessionState.MOVING), limit={"kind": "while link alive"})
+    results.update((row.id, _with_move_cause(row, applied[row.id])) for row in remote_rows)
+    return results
 
 
-def _save(path: Path, before: str, after: str, description: str, label: str, *,
-          preserve_producer_rows: bool = False) -> tuple[str, bool]:
+def _save(configuration: models_registry.RegistryEditBase, changes: tuple[registry_rows.RowChange, ...],
+          description: str, *, report_receipt: bool = True) -> bool:
+    """Save the role default with ordinary publication."""
+    before = configuration.text
+    after = registry_rows.replay(before, list(changes), False)
+    if registry_rows.values(before) == registry_rows.values(after):
+        return True
+    label = "role default"
     try:
-        saved = models_registry.save_registry(path, before, after, description,
-                                             preserve_producer_rows=preserve_producer_rows)
+        saved = models_registry.save_registry(configuration.path, before, after, description)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         print(f"{label}: local save failed: {error}", file=sys.stderr)
         print(f"{label}: publication skipped", file=sys.stderr)
-        return before, False
+        return False
+    if report_receipt or saved.publication == models_registry.RegistryPublication.UNCONFIRMED:
+        return _report_default_save(saved)
+    return True
+
+
+def _report_default_save(saved: models_registry.SavedRegistry) -> bool:
+    label = "role default"
     local = "saved locally" if saved.changed else "local rows are current"
     print(f"{label}: {local}", file=sys.stderr)
     detail = f": {saved.detail}" if saved.detail else ""
     print(f"{label}: publication {saved.publication}{detail}", file=sys.stderr)
-    return saved.text, saved.publication != models_registry.RegistryPublication.UNCONFIRMED
+    return saved.publication != models_registry.RegistryPublication.UNCONFIRMED
 
 
-def run(role_name: str, model: str, effort: str) -> int:
-    role = select_role(role_name)
-    settings = conf.read("set_model")
-    effort = effort or settings.text("default_effort")
-    if not TOKEN.fullmatch(model) or not TOKEN.fullmatch(effort):
-        raise ValueError("model and effort must be single names")
-    configuration = models_registry.edit_base({**os.environ, models_registry.OPERATION_ENVIRONMENT[1]: ""})
-    path, before = configuration.path, configuration.text
-    target = models_registry.requested_model(model, effort, configuration)
-    rows = role_rows(staff.initial_snapshot(), role)
-    after = registry_rows.replay(before, default_changes(role, model, target), False)
-    description = f"set {role_name} to {model} {effort}"
-    registry_ok = True
-    if registry_rows.values(before) != registry_rows.values(after):
-        after, registry_ok = _save(path, before, after, description, "role default")
-    results = _update_sessions(rows, target, _checks(settings))
-    if role.kind == "producer":
-        profiles = models_registry.parse_registry(after).get("producers", {})
-        missing = [_change("producers", row.name, f"{target.kind}:{model}:{target.effort}") for row in rows
-                   if row.name not in profiles and results[row.id].state == SessionState.CONFIRMED]
-        if missing:
-            _, profiles_ok = _save(path, after, registry_rows.replay(after, missing, False),
-                                   description, "producer profiles", preserve_producer_rows=True)
-            registry_ok = registry_ok and profiles_ok
+def _default_edit(role: Role, model: str, target: models_registry.LaunchSettings,
+                  configuration: models_registry.RegistryEditBase,
+                  ) -> tuple[tuple[models_registry.RoleDefaultOwner, ...], tuple[registry_rows.RowChange, ...]]:
+    names: tuple[str, ...] = (role.kind,)
+    if role.kind == "worker":
+        passes = ORDINARY_WORKER_ROLES if configuration.approved_roles or target.kind == "claude" else staff.WORKER_ROLES
+        names = role.worker_roles or passes
+    owners: list[models_registry.RoleDefaultOwner] = []
+    record = staff.StaffSnapshot(())
+    for name in names:
+        owner = models_registry.resolve_profile_owner(name, "", record)
+        assert isinstance(owner, models_registry.RoleDefaultOwner)
+        owners.append(owner)
+    changes = (
+        [_change("roles", owner.key, f"{target.kind}:{model}:{target.effort}") for owner in owners]
+        if configuration.approved_roles else default_changes(role, model, target)
+    )
+    return tuple(owners), tuple(changes)
+
+
+def _apply_default(role_name: str, role: Role, model: str, target: models_registry.LaunchSettings,
+                   configuration: models_registry.RegistryEditBase, record: staff.StaffSnapshot, *,
+                   revalidate: bool = False) -> int:
+    rows = role_rows(record, role)
+    if configuration.approved_roles and role.kind == "worker":
+        names = role.worker_roles or ORDINARY_WORKER_ROLES
+        rows = [row for row in rows if isinstance(row.role, staff.KnownWorkerRole) and row.role.value in names]
+    owners, changes = _default_edit(role, model, target, configuration)
+    if revalidate:
+        edit = models_registry.prepare_group_profile_edit(owners, configuration, changes, role=role.kind)
+        registry_ok = _report_default_save(models_registry.apply_group_profile_edit(edit))
+        if not registry_ok:
+            return 1
+    else:
+        registry_ok = _save(configuration, changes, f"Set {role_name} to {model} {target.effort}")
+    saved_at = datetime.now(timezone.utc)
+    results = _update_sessions(rows, target, _checks(conf.read("set_model")))
+    moves_after_save: set[staff.StaffId] = set()
+    if registry_ok and role.kind == "unit" and target.kind == "claude" and configuration.path == models_registry.registry_path():
+        # The move records the member start before it stops or resumes the prior session.
+        moves_after_save = moves.read_moving_staff_ids(
+            [identity for identity, result in results.items() if result.state is SessionState.MOVING],
+            scope=moves.LocalMovesStartedAfter(saved_at))
     failed = False
     for row in rows:
         result = results[row.id]
         if result.state not in (SessionState.CONFIRMED, SessionState.ABSENT):
             failed = True
-            print(f"{row.name}: {result.reason}")
+            reason = ("the account move uses the new model and effort if it restarts this unit"
+                      if row.id in moves_after_save else result.reason)
+            print(f"{row.name}: {reason}")
     if failed or not registry_ok:
         return 1
     print("100 percent")
     return 0
+
+
+@dataclass(frozen=True)
+class ModelRequest:
+    role: str
+    model: str
+    effort: str
+    account: str
+    request_id: str
+
+
+class PreviewProfile(TypedDict):
+    family: str
+    model: str
+    effort: str
+
+
+class ModelPreview(TypedDict):
+    role: str
+    key: str
+    source: str
+    account: str
+    requested_account: str
+    account_verified: bool
+    eligible: bool
+    reason: str
+    actual_profile: PreviewProfile
+    profile: PreviewProfile
+    revision: str
+    request_id: str
+    preview_id: str
+
+
+def _profile_values(settings: models_registry.LaunchSettings) -> PreviewProfile:
+    return PreviewProfile(family=settings.kind, model=settings.model, effort=settings.effort)
+
+
+def preview_move(request: ModelRequest, role: Role, owner: models_registry.RoleDefaultOwner,
+                 actual: models_registry.ResolvedProfile, desired: models_registry.LaunchSettings,
+                 configuration: models_registry.RegistryEditBase) -> ModelPreview:
+    """Resolve the requested profile and account against frozen inputs."""
+    ad_hoc = request.role in DESIGN_TASKS.values()
+    account, reason, account_revision = "", "", ""
+    if not ad_hoc:
+        group: role_map.ClaudeGroup = (
+            "units" if role.kind == "unit" else "producers" if role.kind == "producer" else "showrunners")
+        try:
+            routes = accounts.read_authoritative_role_map()
+            account_revision = role_map.encode_role_map(replace(routes, upcoming_moves=()))
+            account = accounts.profile_preview_account(routes, desired.kind, group, requested=request.account,
+                                                        claude_worker=role.kind == "worker").label
+        except accounts.AccountsError as error:
+            reason = str(error)
+    source = actual.key if ad_hoc and not configuration.approved_roles else owner.key
+    preview = ModelPreview(
+        role=request.role, key=owner.key, source=source,
+        account=account, requested_account=request.account, account_verified=bool(account), eligible=ad_hoc or bool(account),
+        reason=reason, actual_profile=_profile_values(actual.settings), profile=_profile_values(desired),
+        revision=configuration.revision, request_id=request.request_id, preview_id="")
+    token = json.dumps(
+        [preview, request.model, request.effort, account_revision], sort_keys=True, separators=(",", ":"))
+    preview["preview_id"] = sha256(token.encode()).hexdigest()
+    return preview
+
+
+def _report_profile_save(saved: models_registry.SavedRegistry, preview: ModelPreview) -> int:
+    if saved.publication == models_registry.RegistryPublication.UNCONFIRMED:
+        raise ValueError(f"{preview['key']}: publication unconfirmed: {saved.detail}")
+    print(json.dumps(preview, sort_keys=True))
+    return 0
+
+
+def run(role_name: str, model: str, effort: str, *, account: str = "", request_id: str = "",
+        preview_id: str = "", dry_run: bool = False) -> int:
+    effort = effort or conf.read("set_model").text("default_effort")
+    if not TOKEN.fullmatch(model) or not TOKEN.fullmatch(effort):
+        raise ValueError("model and effort must be single names")
+    profile_role_name = role_name.removesuffix("s")
+    ad_hoc_role, selected_role = next(
+        ((name, task) for task, name in DESIGN_TASKS.items() if profile_role_name in (task, name)),
+        ("", role_name))
+    role = select_role(selected_role)
+    environment = {**os.environ, models_registry.OPERATION_ENVIRONMENT[1]: ""}
+    if not (request_id or preview_id or dry_run):
+        configuration = models_registry.edit_base(environment)
+        target = models_registry.requested_model(model, effort, configuration)
+        return _apply_default(role_name, role, model, target, configuration, staff.initial_snapshot())
+
+    configuration = models_registry.preview_snapshot(environment)
+    scope = ad_hoc_role or next(iter(role.worker_roles), role.kind)
+    owner = models_registry.resolve_profile_owner("impl" if scope == "worker" else scope, "", staff.StaffSnapshot(()))
+    assert isinstance(owner, models_registry.RoleDefaultOwner)
+    actual = models_registry.resolve_owned_profile(owner, configuration)
+    target = models_registry.requested_model(model, effort, configuration)
+    request = ModelRequest(scope, model, effort, account, request_id)
+    preview = preview_move(request, role, owner, actual, target, configuration)
+    if preview_id and preview_id != preview["preview_id"]:
+        raise ValueError("the preview is stale or belongs to a different request")
+    if dry_run:
+        print(json.dumps(preview, sort_keys=True))
+        return 0
+    if not preview["eligible"]:
+        raise ValueError(preview["reason"])
+    if ad_hoc_role:
+        owners, changes = _default_edit(role, model, target, configuration)
+        if not configuration.approved_roles:
+            if not _save(configuration, changes, f"Set {role_name} to {model} {target.effort}", report_receipt=False):
+                return 1
+            print(json.dumps(preview, sort_keys=True))
+            return 0
+        group_edit = models_registry.prepare_group_profile_edit(owners, configuration, changes, role=scope)
+        return _report_profile_save(models_registry.apply_group_profile_edit(group_edit), preview)
+    return _apply_default(role_name, role, model, target, configuration, staff.initial_snapshot(), revalidate=True)
 
 
 def report_error(error: Exception) -> int:

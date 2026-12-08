@@ -40,6 +40,7 @@ else:
     from scripts.direct import step_record
     from scripts.buildlog import mac_idle_alert
 
+
 @dataclass(frozen=True)
 class MacIdlePaths:
     state: Path
@@ -314,30 +315,75 @@ class MacStateUnreadable:
     reason: str
 
 
+@dataclass(frozen=True)
+class FreshMacWork:
+    probe_started_at: float
+
+
+class NoFreshMacWork:
+    """No fresh work observation exists for this host."""
+
+
+NO_FRESH_MAC_WORK = NoFreshMacWork()
+
+
+def fresh_work_on_host(paths: MacIdlePaths, claims: tuple[mac_test.HeldClaim, ...], host: str, now: float
+                       ) -> FreshMacWork | NoFreshMacWork:
+    from scripts.mac_test import claim_state, mac_test
+
+    work = read_record(paths.mac_state / mac_test.MAC_WORK_OBSERVATIONS)
+    if not work:
+        return NO_FRESH_MAC_WORK
+    stale = mac_idle_alert.read_idle_config().stale_seconds
+    latest: float | None = None
+    for claim in claims:
+        observed = work.get(claim_state.pending_start_key(claim_state.claim_identity(claim.record)))
+        if not isinstance(observed, dict):
+            continue
+        sample = cast(dict[str, object], observed)
+        at_value = sample.get("observed_at")
+        if sample.get("host") == host and mac_idle_alert.nonnegative_time(at_value):
+            at = cast(float, at_value)
+            if 0 <= now - at <= stale:
+                latest = at if latest is None else max(at, latest)
+    return FreshMacWork(probe_started_at=latest) if latest is not None else NO_FRESH_MAC_WORK
+
+
 def mac_work(paths: MacIdlePaths, now: float, *, waiting_for_mac: bool = False
              ) -> NatedevJobOnMac | IdleMac | MacUnreachable | MacStateUnreadable:
-    """Use the claim owner's live rule and its saved work reading; never contact the Mac."""
-    from scripts.mac_test import mac_test
+    """Read saved work before checking claim owners. Do not contact the Mac."""
+    from scripts.mac_test import eligibility, mac_test
 
     try:
         claims = tuple(mac_test.read_claims(mac_test.StatePaths(paths.mac_state)))
+        host = eligibility.read_target_settings().text("host") if claims else ""
+        work = fresh_work_on_host(paths, claims, host, now) if claims else NO_FRESH_MAC_WORK
         live = tuple(claim for claim in claims
-                     if mac_test.run_holds_work(claim.record))
+                     if claim.record.get("remote_host", host) == host and mac_test.run_holds_work(claim.record))
         block = mac_test.read_block(paths.mac_state / "block.json")
-        if (any("work_idle_since" not in claim.record for claim in live)
+        if (isinstance(work, NoFreshMacWork) and any("work_idle_since" not in claim.record for claim in live)
                 or isinstance(block, mac_test.PendingMacBlock)
                 and isinstance(block.waiting_on, mac_test.WaitingOnCiMacJob)):
             return NatedevJobOnMac()
         try:
-            until = float((paths.mac_state / "unreachable_until").read_text())
+            with (paths.mac_state / "unreachable_until").open() as backoff:
+                until = float(backoff.read())
+                backoff_written = os.fstat(backoff.fileno()).st_mtime
         except FileNotFoundError:
-            until = 0.0
+            until = backoff_written = 0.0
         if not math.isfinite(until):
             return MacStateUnreadable("unreachable_until is not finite")
+        if until > now and (isinstance(work, NoFreshMacWork) or backoff_written > work.probe_started_at):
+            return MacUnreachable(until)
+        try:
+            failed_at = (paths.mac_state / "failed_probe").stat().st_mtime
+        except FileNotFoundError:
+            failed_at = None
+        if isinstance(work, FreshMacWork) and (failed_at is None or failed_at <= work.probe_started_at):
+            return NatedevJobOnMac()
         if until > now:
             return MacUnreachable(until)
-        failed_probe = (paths.mac_state / "failed_probe").exists()
-        if not failed_probe:
+        if failed_at is None:
             if not isinstance(block, mac_test.NoMacBlock):
                 return IdleReservation("blocked", block.holder, block.reason, block.delivery, live)
             if live:
@@ -349,7 +395,7 @@ def mac_work(paths: MacIdlePaths, now: float, *, waiting_for_mac: bool = False
             config = mac_test.read_config()
             if config.ci_repo and isinstance(mac_test.ci_activity(config), mac_test.CiMacJobRunning):
                 return NatedevJobOnMac()
-        if failed_probe:
+        if failed_at is not None:
             return MacUnreachable(until)
         return FreeMac(sum(mac_test.run_is_kept(claim.record) for claim in claims))
     except (OSError, ValueError, UnicodeError) as error:
@@ -362,7 +408,13 @@ def live_state_agrees(saved: mac_idle_alert.SavedAlert, now: float) -> bool:
     The saved reading can be one sample old. In that time a block can end or a claim can start work.
     The live read uses only local files and never contacts the Mac.
     """
-    live = mac_work(watch_paths(), now)
+    from scripts.mac_test import eligibility
+
+    paths = watch_paths()
+    if (saved["state"] == "idle"
+            and isinstance(eligibility.active_mirror_busy(paths.mac_state, now), eligibility.MirrorBusyBackoff)):
+        return False
+    live = mac_work(paths, now)
     if saved["state"] == "unreachable":
         return isinstance(live, MacUnreachable)
     if saved["cause"] in ("blocked", "claim_idle"):
@@ -373,8 +425,17 @@ def live_state_agrees(saved: mac_idle_alert.SavedAlert, now: float) -> bool:
 def view_alert_line(now: float, zone: ZoneInfo,
                     *, block: mac_idle_alert.BlockText = mac_idle_alert.BlockText.SHOWN) -> str | None:
     """The saved alert line for a view; a Mac condition that the live state does not agree with is hidden."""
+    from scripts.mac_test import eligibility
+
+    paths = watch_paths()
+
+    def mirror_busy_agrees(saved: mac_idle_alert.SavedMirrorBusy) -> bool:
+        return (eligibility.active_mirror_busy(paths.mac_state, now)
+                == eligibility.MirrorBusyBackoff(saved["repository"], saved["until"]))
+
     return mac_idle_alert.alert_line(mac_idle_alert.state_dir() / "alert.json", now, zone, block=block,
-                                     live_agrees=lambda saved: live_state_agrees(saved, now))
+                                     live_agrees=lambda saved: live_state_agrees(saved, now),
+                                     mirror_busy_agrees=mirror_busy_agrees)
 
 
 def notify_outage(paths: MacIdlePaths, saved: mac_idle_alert.SavedAlert, now: float,
@@ -411,17 +472,10 @@ def push_outage(saved: mac_idle_alert.SavedAlert, now: float) -> bool:
         options=("--repeat-minutes", f"{window:g}"))
 
 
-def mac_off_on_purpose() -> bool:
-    """Tell whether the user turned the Mac off: a Mac block, offload=off or enabled.mac=off."""
-    from scripts.mac_test import mac_test
-
-    return isinstance(mac_test.machine_off_on_purpose("mac"), mac_test.OffOnPurpose)
-
-
 def push_retired(saved: mac_idle_alert.SavedAlert, off: bool) -> bool:
     """Tell whether a sent unreachable push is over. The clear check uses this rule.
 
-    The push is over when the user turned the Mac off, when the Mac is not unreachable, or when no step waits.
+    The push is over when the Mac switch is off, when the Mac is not unreachable, or when no step waits.
     """
     return off or saved["state"] != "unreachable" or saved["waiting"] == 0
 
@@ -464,7 +518,7 @@ def calls_past_wait_limit(paths: MacIdlePaths, calls: tuple[VerifyCall, ...], no
 
 def watch_once(paths: MacIdlePaths, now: float) -> None:
     """Save the one idle reading, notify its outage and repair free-Mac waits."""
-    from scripts.mac_test import mac_test
+    from scripts.mac_test import eligibility, mac_test
 
     paths.state.mkdir(parents=True, exist_ok=True)
     with (paths.state / "watch.lock").open("a+") as lock:
@@ -477,6 +531,7 @@ def watch_once(paths: MacIdlePaths, now: float) -> None:
         live: dict[int, LiveProcess] = {}
         calls = waiting_calls(paths, live) if has_steps else ()
         reading = mac_work(paths, now, waiting_for_mac=bool(calls))
+        mirror_busy = eligibility.active_mirror_busy(paths.mac_state, now)
         settings = mac_idle_alert.read_idle_config()
         calls = calls_past_wait_limit(paths, calls, now, settings.alert_seconds)
         previous = mac_idle_alert.read_alert(paths.state / "alert.json")
@@ -484,7 +539,19 @@ def watch_once(paths: MacIdlePaths, now: float) -> None:
             "waiting": len(calls), "cause": "", "holder": "", "detail": "", "until": 0.0,
             "messaged": False}
         kept: mac_idle_alert.SavedAlert | None = None
-        if isinstance(reading, NatedevJobOnMac):
+        if isinstance(mirror_busy, eligibility.MirrorBusyBackoff):
+            saved["mirror_busy"] = {"repository": mirror_busy.repository, "until": mirror_busy.until}
+        if isinstance(reading, MacUnreachable | MacStateUnreadable):
+            if (isinstance(previous, dict) and previous.get("since_first_failure") is True
+                    and previous["state"] in ("unreachable", "unreadable")):
+                kept = previous
+            saved["since"] = kept["since"] if kept is not None else now
+            saved["since_first_failure"] = True
+            if isinstance(reading, MacUnreachable):
+                saved["state"], saved["until"] = "unreachable", reading.until
+            else:
+                saved["state"], saved["detail"] = "unreadable", reading.reason
+        elif isinstance(reading, NatedevJobOnMac) or "mirror_busy" in saved:
             idle_file.unlink(missing_ok=True)
         else:
             idle = read_record(idle_file)
@@ -500,31 +567,26 @@ def watch_once(paths: MacIdlePaths, now: float) -> None:
                             claim.record.get("work_idle_since"), claim.path, "work_idle_since").timestamp()
                         latest_idle = max(latest_idle, min(now, work_idle_since))
                 since = latest_idle
-            kept = previous if isinstance(previous, dict) and int(previous["since"]) == int(since) else None
+            if isinstance(previous, dict) and previous["state"] == "idle" and int(previous["since"]) == int(since):
+                kept = previous
             saved["since"] = since
-            if isinstance(reading, MacStateUnreadable):
-                saved["state"], saved["detail"] = "unreadable", reading.reason
-            elif isinstance(reading, MacUnreachable):
-                saved["state"], saved["until"] = "unreachable", reading.until
+            saved["state"] = "idle"
+            if isinstance(reading, FreeMac):
+                saved["cause"] = "free"
+                saved["kept_claims"] = reading.kept_claims
                 write_record(idle_file, {"since": since})
             else:
-                saved["state"] = "idle"
-                if isinstance(reading, FreeMac):
-                    saved["cause"] = "free"
-                    saved["kept_claims"] = reading.kept_claims
-                    write_record(idle_file, {"since": since})
+                saved["cause"], saved["detail"] = reading.cause, reading.detail
+                owner = {"holder": reading.holder,
+                         "session": reading.delivery.name if isinstance(reading.delivery, mac_test.RecordedSession) else None}
+                if kept is not None and kept["cause"] == reading.cause and idle.get("owner") == owner:
+                    saved["holder"] = kept["holder"]
                 else:
-                    saved["cause"], saved["detail"] = reading.cause, reading.detail
-                    owner = {"holder": reading.holder,
-                             "session": reading.delivery.name if isinstance(reading.delivery, mac_test.RecordedSession) else None}
-                    if kept is not None and kept["cause"] == reading.cause and idle.get("owner") == owner:
-                        saved["holder"] = kept["holder"]
-                    else:
-                        labels = (unit_labels_for([reading.delivery.name], os.environ)
-                                  if isinstance(reading.delivery, mac_test.RecordedSession) else {})
-                        label = labels.get(reading.delivery.name)
-                        saved["holder"] = label.session if label is not None else reading.holder
-                    write_record(idle_file, {"since": since, "owner": owner})
+                    labels = (unit_labels_for([reading.delivery.name], os.environ)
+                              if isinstance(reading.delivery, mac_test.RecordedSession) else {})
+                    label = labels.get(reading.delivery.name)
+                    saved["holder"] = label.session if label is not None else reading.holder
+                write_record(idle_file, {"since": since, "owner": owner})
         if any(call.local_reason == "disk" for call in calls):
             # Disk is the cause only when no other step waits for the free Mac.
             if saved["cause"] == "free" and all(call.local_reason == "disk" for call in calls):
@@ -537,7 +599,10 @@ def watch_once(paths: MacIdlePaths, now: float) -> None:
             if outage_key(kept) == outage_key(saved):
                 saved["messaged"] = kept["messaged"]
         write_record(paths.state / "alert.json", saved)
-        if (not isinstance(reading, IdleMac | MacUnreachable)
+        # The machine switch is the one switch: a Mac that is off gets no message (List 2531).
+        if mac_test.machine_switched_off("mac"):
+            return
+        if (saved["state"] not in ("idle", "unreachable")
                 or now - saved["since"] < settings.alert_seconds or not calls):
             return
         # Only wait evidence and repairs need the process ancestry.
@@ -582,7 +647,10 @@ def watch_once(paths: MacIdlePaths, now: float) -> None:
             cases[cause] = action
             write_record(case_file, cases)
 
+
 def main(args: list[str]) -> int:
+    from scripts.mac_test import mac_test
+
     paths = watch_paths()
     if args[:2] == ["cleared", "--since"] and len(args) == 3:
         try:
@@ -591,8 +659,8 @@ def main(args: list[str]) -> int:
             return 1
         if not math.isfinite(since):
             return 1
-        # With no fresh saved alert, only a Mac that the user turned off ends the push.
-        off = mac_off_on_purpose()
+        # With no fresh saved alert, only the Mac switch off ends the push.
+        off = mac_test.machine_switched_off("mac")
         saved = mac_idle_alert.read_alert(paths.state / "alert.json")
         try:
             freshness = mac_idle_alert.read_idle_config().stale_seconds

@@ -20,47 +20,43 @@ import re
 import subprocess
 import sys
 from pathlib import Path
-from typing import NamedTuple, cast
+from typing import TYPE_CHECKING, NamedTuple, cast
 
 
-from scripts.production import ci_points, investigation, session_staff, staff, unit_config
-from scripts.agents import pane_record, shutdown, stop_resume
-from scripts.lib import conf, git_files, git_merge_tree, land_main, main_publish, main_push_lock, main_sync, merged_branch, origin_deletion
-from scripts.herdr import herdr, worker_panes
+from scripts.production import session_staff, staff, unit_config
+from scripts.agents import pane_record
+from scripts.lib import build_folders, conf, git_files, git_merge_tree, land_main, main_publish, main_push_lock, main_sync, merged_branch, origin_deletion
+from scripts.herdr import herdr
 from scripts.agents.remote import local_machine
 from scripts.lib.git_exclude import ExcludeRefused, ensure_excluded, require_untracked_ignored
+from scripts.lib.showrunner_state import state_root
 
 from scripts.production.store_owner import showrunner_id
 from scripts.production import showrunners
 from scripts.production import showrunner_tree
-from scripts.production import tidy_wrapped
 from scripts.production import unit_lookup
 from scripts.production.production_doc import Production, Refusal, production_field, read_production, staged_notes_directory
 from scripts.production.production_admission import (
     canonical_document_path, capture_rollout_inventory, complete_document_rebind, prepare_document_rebind,
     record_verified_move, require_admission, require_document_receipt,
-    require_guard_ready as require_guard_ready,
     require_new_document as require_new_document,
 )
 from scripts.production.checkpoint_gate import Stop, report
-from scripts.production.merge_checkpoint import (
-    PromotionAlreadyAtTip, PromotionOriginPushed, PromotionNotPushed, VerifiedIntegrationTip,
-    git, good, merged_checkpoints, promote_local_checkout, pull_mac_checkout,
-)
-from scripts.production import production_doc, promotion as publication
+from scripts.production import production_doc
 from scripts.production.production_names import (
     CARGO_LINER_PRODUCTION, LIVE_DOCUMENT_SUFFIX, MOVE_RECORD,
     MOVE_VERSION, NOTES_DIRECTORY,
 )
-from scripts.production.update_registration import (
-    QuestionStaff, RegistrationFailure, judgment_state, status_line,
-)
-
 from scripts.lib.atomic_file import prepared_replacement, sync_folder, write_text_atomic
 from scripts.lib.process_failure import failure_detail
 from scripts.lib import berth_board
 from scripts.worktree import worktree_records, worktrees
 from scripts.worktree.worktrees import main_checkout, release_worktree_pair
+
+if TYPE_CHECKING:
+    from scripts.agents import shutdown
+    from scripts.production.merge_checkpoint import MergedCheckpoint
+    from scripts.production.update_registration import QuestionStaff
 
 PHASE_TABLE = Path(__file__).resolve().parent.parent / "direct" / "phase_table.py"
 OFFSET_TIME = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt][0-9]{2}:[0-9]{2}:[0-9]{2}"
@@ -113,7 +109,22 @@ class LifecycleStop(Exception):
         self.detail: str = detail
 
 
+def git(checkout: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    from scripts.production import merge_checkpoint
+
+    return merge_checkpoint.git(checkout, *args)
+
+
+def merged_checkpoints(production: Production, *,
+                       record: staff.StaffSnapshot | None = None) -> tuple[MergedCheckpoint, ...]:
+    from scripts.production import merge_checkpoint
+
+    return merge_checkpoint.merged_checkpoints(production, record=record)
+
+
 def checked(checkout: Path, step: str, *args: str) -> str:
+    from scripts.production.merge_checkpoint import good
+
     return good(git(checkout, *args), step)
 
 
@@ -257,9 +268,13 @@ def read_move_approval(path: Path) -> MoveApproval | NoMoveApproval:
         raise Refusal(f"{path}: {error}") from error
 
 
+def _move_record(owner: staff.StaffRow) -> Path:
+    return state_root() / staff.native_id(owner.id) / MOVE_RECORD
+
+
 @contextmanager
 def locked_move(owner: staff.StaffRow) -> Generator[Path]:
-    path = showrunners.SHOWRUNNER_STATE_DIR / staff.native_id(owner.id) / MOVE_RECORD
+    path = _move_record(owner)
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.with_suffix(".lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -401,26 +416,37 @@ def write_move_copy(path: Path, data: bytes, mode: int) -> None:
             sync_folder(path.parent)
 
 
+def approved_move(production: Production, executor: str, plan: MovePlan, *, reverse: bool) -> MoveApproval:
+    """Read and check the approval before a client can use the move route."""
+    path = _move_record(production.owner)
+    approval = read_move_approval(path)
+    if isinstance(approval, NoMoveApproval):
+        raise Refusal(f"{path}: move approval is missing")
+    if (approval.production != production.name or approval.target_staff_id != production.owner.id
+            or approval.executor_staff_id != executor):
+        raise Refusal(f"{path}: approval must name this production and executor")
+    if approval.destinations != plan.destinations:
+        raise Refusal(f"{path}: approval must name both move destinations")
+    if reverse:
+        if production.name != CARGO_LINER_PRODUCTION:
+            raise Refusal("Only cargo-liner has worktree records to reverse.")
+    else:
+        _ = require_move_window(approval)
+    return approval
+
+
 def move_files(production: Production, lines: list[str], record: staff.StaffSnapshot, *,
                reverse: bool = False) -> None:
     caller = move_caller(record)
     plan = move_plan(production, lines)
     targets = plan.destinations
     with locked_move(production.owner) as path:
-        approval = read_move_approval(path)
-        if isinstance(approval, NoMoveApproval):
-            raise Refusal(f"{path}: move approval is missing")
-        if (approval.production != production.name or approval.target_staff_id != production.owner.id
-                or approval.executor_staff_id != caller.id or approval.destinations != targets):
-            raise Refusal(f"{path}: approval must name this production, executor, and both destinations")
+        approval = approved_move(production, caller.id, plan, reverse=reverse)
         receipt = path.with_name(f"worktrees-{approval.approved_at:%Y%m%dT%H%M%S%fZ}.json")
         if reverse:
-            if production.name != CARGO_LINER_PRODUCTION:
-                raise Refusal("only cargo-liner has worktree records to reverse")
             count = worktrees.retarget_cargo_liner_records(plan.main, plan.merge_branch, receipt, reverse=True)
             print(f"Restored {count} cargo-liner worktree records.")
             return
-        _ = require_move_window(approval)
         require_admission(production)
         for destination in (targets.live_doc, targets.log):
             require_untracked_ignored(plan.main, destination.relative_to(plan.main).as_posix())
@@ -486,6 +512,8 @@ def stage_notes(production: Production, lines: list[str], record: staff.StaffSna
 
 
 def doc_status(lines: list[str]) -> ProductionPlanned | ProductionRunning | ProductionWrapped:
+    from scripts.production.update_registration import status_line
+
     match = status_line(lines)
     if match is None:
         raise LifecycleStop("input", "failed", "production doc lacks a valid status")
@@ -498,6 +526,8 @@ def doc_status(lines: list[str]) -> ProductionPlanned | ProductionRunning | Prod
 
 
 def wrap_branch_path(row: staff.StaffRow) -> Path:
+    from scripts.production import tidy_wrapped
+
     assert isinstance(row.parent, staff.ReportsTo)
     return tidy_wrapped.wrap_unit_records(row.parent.id) / f"{row.id}.json"
 
@@ -559,6 +589,8 @@ RETIREMENT_BRANCH_ERRORS = (OSError, ValueError, subprocess.SubprocessError, Sto
 
 def fetch_retirement_tip(run: git_merge_tree.GitRunner, fetch_url: str, ref: str,
                          local_tip: merged_branch.TipState) -> merged_branch.PresentTip | merged_branch.AbsentTip:
+    from scripts.production.merge_checkpoint import good
+
     commit = origin_deletion.exact_tip(run, ref, fetch_url)
     if not commit:
         return merged_branch.AbsentTip()
@@ -570,6 +602,9 @@ def fetch_retirement_tip(run: git_merge_tree.GitRunner, fetch_url: str, ref: str
 
 def unmerged_retirement_tips(unit: shutdown.RetiringUnit, tips: merged_branch.BranchTips, fetch_url: str,
                              *, settings: conf.ConfigRead) -> set[str]:
+    from scripts.agents import shutdown
+    from scripts.production.merge_checkpoint import good
+
     remaining = {tip for _, tip in tips.commits()}
     if not remaining:
         return set()
@@ -618,6 +653,8 @@ def unmerged_retirement_tips(unit: shutdown.RetiringUnit, tips: merged_branch.Br
 
 def retirement_branch_state(unit: shutdown.RetiringUnit, settings: conf.ConfigRead, *,
                             protect_origin: bool = False, wrap_proof: WrapBranchProof | None = None) -> RetirementBranch:
+    from scripts.agents import shutdown
+
     branch = unit.branch
     ref = f"refs/heads/{branch}"
     tips = merged_branch.BranchTips()
@@ -683,6 +720,8 @@ def retirement_branch_state(unit: shutdown.RetiringUnit, settings: conf.ConfigRe
 def retirement_branches(production: Production, row: staff.StaffRow, *, checkout_branch: str = "",
                         protect_origin: bool = False, wrap_proof: WrapBranchProof | None = None) -> RetirementBranches:
     """Read all branch names and check each branch in the production repository."""
+    from scripts.agents import shutdown
+
     location = row.worktree
     if isinstance(location, staff.WorktreeUnfilled):
         return RetirementBranches((), ("worktree is unfilled",))
@@ -796,6 +835,8 @@ def move_session_state(production_name: str, scratch: Path) -> None:
 
 
 def load(production: Production, lines: list[str], resume: bool, scratch: Path | None) -> None:
+    from scripts.production.update_registration import RegistrationFailure, judgment_state
+
     require_admission(production)
     status = ProductionRunning() if resume else doc_status(lines)
     state = checkout_ready(production)
@@ -912,12 +953,9 @@ def open_production(production: Production, lines: list[str]) -> None:
     if remote.returncode:
         raise LifecycleStop("push", "failed", remote.stderr.strip())
     if not remote.stdout.startswith(tip):
-        if publication.is_main_branch(production.merge_branch) and isinstance(enrolled, production_doc.LegacyProduction):
-            _ = checked(production.checkout, "push", "push", "-u", "origin", "main")
-        else:
-            push_integration_tip(production, tip, "push")
-            branch = production.merge_branch.removeprefix("refs/heads/")
-            _ = checked(production.checkout, "push", "branch", "--set-upstream-to", f"origin/{branch}", branch)
+        push_production_tip(production, tip, "push")
+        branch = production.merge_branch.removeprefix("refs/heads/")
+        _ = checked(production.checkout, "push", "branch", "--set-upstream-to", f"origin/{branch}", branch)
         report("push", "ok", f"{production.merge_branch} at {tip}")
     else:
         report("push", "ok", f"already at {tip}")
@@ -937,6 +975,8 @@ def ci_steps(production: Production, tip: str, no_ci: bool,
              ci_green: CommitVerdict | VerdictMissing,
              smoke_passed: CommitVerdict | VerdictMissing) -> None:
     if production.name == CARGO_LINER_PRODUCTION and staff.declares_merge_checkout(doc_lines(production)):
+        from scripts.production import ci_points
+
         if no_ci:
             raise LifecycleStop("ci", "held", "this production requires CI on the integration tip")
         state_dir = showrunners.session_state_dir(production.owner.id) / "waiting_state"
@@ -969,9 +1009,14 @@ def ci_steps(production: Production, tip: str, no_ci: bool,
     report("mac-run", "ok", "Mac run is recorded with the CI point")
 
 
-def push_integration_tip(production: Production, tip: str, step: str) -> None:
+def push_production_tip(production: Production, tip: str, step: str) -> None:
+    from scripts.production import promotion as publication
+
+    def run_push(checkout: Path, operation: str, remote: str, refspec: str) -> str:
+        return checked(checkout, step, operation, remote, refspec)
+
     try:
-        publication.push_integration(production.checkout, tip, production.merge_branch)
+        publication.push_checkpoint(production, tip, run_push=run_push)
     except Stop as error:
         raise LifecycleStop(step, error.state, error.detail) from error
 
@@ -980,6 +1025,12 @@ def promote_main(production: Production, lines: list[str], no_ci: bool,
                  ci_green: CommitVerdict | VerdictMissing,
                  smoke_passed: CommitVerdict | VerdictMissing,
                  checked_tip: CommitVerdict | VerdictMissing = VERDICT_MISSING) -> str:
+    from scripts.production import promotion as publication
+    from scripts.production.merge_checkpoint import (
+        PromotionAlreadyAtTip, PromotionOriginPushed, PromotionNotPushed, VerifiedIntegrationTip,
+        promote_local_checkout, pull_mac_checkout,
+    )
+
     state = checkout_ready(production)
     if isinstance(state, PlanPending):
         raise LifecycleStop("promote", "held", "merge branch does not exist")
@@ -1241,6 +1292,8 @@ def require_unused_wrap_branch(production: Production, unit: UnitRow, branch: st
 
 def checked_wrap_branch(production: Production, unit: UnitRow, proof: WrapBranchProof
                         ) -> tuple[RetirementBranch, shutdown.RetirementOrigin]:
+    from scripts.agents import shutdown
+
     evidence = require_wrap_branches(production, unit, proof, checkout_branch=unit.branch)
     branch = evidence.branches[0]
     if unit.branch and (not isinstance(branch.tips.local, merged_branch.PresentTip)
@@ -1288,6 +1341,9 @@ def prepare_wrap_units(production: Production, rows: tuple[UnitRow, ...]) -> tup
 def clean_wrap_unit(production: Production, item: PreparedWrapUnit, record: staff.StaffSnapshot,
                     initial_branch: RetirementBranch, initial_origin: shutdown.RetirementOrigin) -> None:
     """Remove the unit's checkout and branches before the phase note archive."""
+    from scripts.agents import stop_resume
+    from scripts.herdr import worker_panes
+
     unit = item.unit
     member = unit.member
     with staff.slot_operation(member.id, member.name):
@@ -1402,6 +1458,8 @@ def retire_wrap_branch(production: Production, unit: UnitRow, checked_branch: Re
 
 def tidy_state(production_name: str, document: Path, *, identities: QuestionStaff) -> None:
     """Close owned questions and delete state files. Keep the files when cleanup fails."""
+    from scripts.production import tidy_wrapped
+
     try:
         removed = tidy_wrapped.tidy(production_name, document, identities=identities)
     except (tidy_wrapped.TidyRefused, OSError) as error:
@@ -1415,6 +1473,9 @@ def tidy_state(production_name: str, document: Path, *, identities: QuestionStaf
 def wrap(production: Production, lines: list[str], no_ci: bool,
          ci_green: CommitVerdict | VerdictMissing,
          smoke_passed: CommitVerdict | VerdictMissing, done: tuple[str, ...]) -> int:
+    from scripts.production import investigation
+    from scripts.production.update_registration import QuestionStaff
+
     held = False
     status = doc_status(lines)
     enrolled = staff.declares_merge_checkout(lines)
@@ -1466,11 +1527,7 @@ def wrap(production: Production, lines: list[str], no_ci: bool,
         current = checked(production.checkout, "wrap", "rev-parse", "HEAD")
         if current != tip:
             raise LifecycleStop("wrap", "held", f"integration tip changed from {tip} to {current}")
-        if (publication.is_main_branch(production.merge_branch)
-                and isinstance(production.enrolled_main, production_doc.LegacyProduction)):
-            _ = checked(production.checkout, "push", "push", "origin", "main")
-        else:
-            push_integration_tip(production, tip, "push")
+        push_production_tip(production, tip, "push")
         report("push", "ok", f"{production.merge_branch} pushed")
         _ = checked(production.checkout, "main", "fetch", "origin", "main")
         commit_count = checked(production.checkout, "main", "rev-list", "--count", f"origin/main..{tip}")
@@ -1481,29 +1538,30 @@ def wrap(production: Production, lines: list[str], no_ci: bool,
     branch = session_staff.production_merge_git(production.doc, current_lines).branch
     if branch != production.merge_branch:
         raise LifecycleStop("retire", "held", f"{production.checkout}: branch changed to {branch}")
-    for item, (branch, origin) in zip(prepared, checked_branches, strict=True):
-        clean_wrap_unit(production, item, record, branch, origin)
-    if isinstance(status, ProductionRunning):
-        release_edges(production.name, record=record)
-        archived = command(
-            "phase-notes",
-            production.checkout,
-            sys.executable,
-            str(PHASE_TABLE),
-            "archive",
-            "--production-doc",
-            str(production.doc),
-        )
-        count = len(archived.splitlines())
-        report(
-            "phase-notes",
-            "ok",
-            f"archived {count} phase note{'' if count == 1 else 's'}"
-            if count
-            else "no phase notes to archive",
-        )
-    for unit in rows:
-        held = not finish_wrap_unit(production, unit) or held
+    with build_folders.hold_checkout_publication(*(unit.worktree for unit in rows)):
+        for item, (branch, origin) in zip(prepared, checked_branches, strict=True):
+            clean_wrap_unit(production, item, record, branch, origin)
+        if isinstance(status, ProductionRunning):
+            release_edges(production.name, record=record)
+            archived = command(
+                "phase-notes",
+                production.checkout,
+                sys.executable,
+                str(PHASE_TABLE),
+                "archive",
+                "--production-doc",
+                str(production.doc),
+            )
+            count = len(archived.splitlines())
+            report(
+                "phase-notes",
+                "ok",
+                f"archived {count} phase note{'' if count == 1 else 's'}"
+                if count
+                else "no phase notes to archive",
+            )
+        for unit in rows:
+            held = not finish_wrap_unit(production, unit) or held
     if record.find(kind="worker", parent=runner.id):
         staff.defer_retire((runner.id,))
         held = True
@@ -1559,11 +1617,7 @@ def wrap(production: Production, lines: list[str], no_ci: bool,
     if remote_tip.returncode:
         raise LifecycleStop("wrap", "failed", remote_tip.stderr.strip())
     if not remote_tip.stdout.startswith(current_tip):
-        if (publication.is_main_branch(production.merge_branch)
-                and isinstance(production.enrolled_main, production_doc.LegacyProduction)):
-            _ = checked(production.checkout, "wrap", "push", "origin", "main")
-        else:
-            push_integration_tip(production, current_tip, "wrap")
+        push_production_tip(production, current_tip, "wrap")
         report("wrap", "ok", "production doc pushed")
     else:
         report("wrap", "ok", "production doc already pushed")

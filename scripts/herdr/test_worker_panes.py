@@ -1824,7 +1824,10 @@ class WorkerPaneTests(StaffTestCase):
                 arguments = self.world.requests[-1][1]
                 if family == "codex":
                     self.assertEqual(arguments[:2], ["resume", str(first.row.current_session)])
-                    self.assertEqual(arguments[arguments.index("--cd") + 1], str(self.root))
+                    for launch in (first_arguments, arguments):
+                        self.assertEqual(launch.count("-C"), 1)
+                        self.assertEqual(launch[launch.index("-C") + 1], str(self.root.resolve()))
+                        self.assertEqual(sum(argument.startswith("projects=") for argument in launch), 1)
                     self.assertNotIn("--autocompact", first_arguments)
                     self.assertNotIn("--autocompact", arguments)
                 else:
@@ -3961,6 +3964,8 @@ class WorkerPaneTests(StaffTestCase):
                 (["resume", "id", "--model", "gpt-6.1-sol", "-c", 'model_reasoning_effort="xhigh"', "-c", 'service_tier="flex"'],
                  models_registry.LaunchSettings("codex", "gpt-6.1-sol", "xhigh", "flex")),
                 (["--resume", "id", "--model", "opus", "--effort", "max"], models_registry.LaunchSettings("codex", "opus", "max", "")),
+                (["resume", "id", "-mgpt-6.2-sol", "-cmodel_reasoning_effort=medium"],
+                 models_registry.LaunchSettings("codex", "gpt-6.2-sol", "medium", "")),
                 (["resume", "id"], configured)):
             with self.subTest(arguments=arguments):
                 self.assertEqual(worker_panes.kept_settings(configured, arguments), expected)

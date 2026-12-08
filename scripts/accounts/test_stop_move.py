@@ -303,6 +303,9 @@ class StopMoveTests(unittest.TestCase):
             self.assertEqual(running.group, "units")
             self.assertFalse(running.stop_allowed)
             self.assertNotIn("data-stop-move", accounts_page.moves_dialog((running,), timezone.utc, 75))
+            card = accounts_page.moves_board((running,), datetime.now(timezone.utc), timezone.utc, 75,
+                                             shown_after_end=timedelta())
+            self.assertNotIn("data-stop-move", card)
             self.assertEqual(moves.open_group_batches("units"), ())
             self.assertEqual(moves.group_member_admissions(running.batch_id), {})
             return stop_resume.ClaudeUp(identity, "w1:p1", target)
@@ -394,7 +397,10 @@ class StopMoveTests(unittest.TestCase):
         self.assertEqual(host_record.remote_expires, registered[live].expires)
         running, = (item for item in moves.read_move_progress() if item.batch_id == live)
         self.assertTrue(running.active)
-        self.assertIn('data-stop-move="units">Stop move</button>', accounts_page.moves_dialog((running,), timezone.utc, 75))
+        dialog = accounts_page.moves_dialog((running,), timezone.utc, 75)
+        self.assertIn(f'data-show-move-progress="{live}">Show</button>', dialog)
+        card = accounts_page.moves_board((running,), now, timezone.utc, 75, shown_after_end=timedelta())
+        self.assertIn('data-stop-move="units">Stop move</button>', card)
 
         drain_clock = Mock(wraps=time, monotonic=Mock(side_effect=count(step=1_000)), sleep=Mock(return_value=None))
         with (patch.object(moves, "group_batch_live", return_value=False),
@@ -615,7 +621,7 @@ class StopMoveTests(unittest.TestCase):
         _ = self.group_members("units")
         identity = NATIVE["started"]
         moves.write_latest_request(identity, moves.LatestMoveRequest(batch, "group:units"))
-        self.assertTrue(moves.record_group_admission(batch, identity, identity, TARGET))
+        self.assertTrue(moves.save_group_member_admission(batch, identity, identity, TARGET))
         clock = Mock(wraps=time, monotonic=Mock(side_effect=count(step=1_000)), sleep=Mock(return_value=None))
         with patch.object(accounts, "time", clock):
             _ = self.stop_group("units")
@@ -685,7 +691,7 @@ class StopMoveTests(unittest.TestCase):
             self.assertEqual(moves.group_member_admissions(batch), {
                 identity: moves.GroupMemberAdmission(identity, identity, TARGET),
             })
-            self.assertFalse(moves.record_group_admission(batch, identity, identity, SOURCE))
+            self.assertFalse(moves.save_group_member_admission(batch, identity, identity, SOURCE))
             raise SystemExit("Fixture batch exit.")
 
         with (patch.dict(os.environ, {"HOME": str(mac), "XDG_STATE_HOME": str(mac / "state")}),

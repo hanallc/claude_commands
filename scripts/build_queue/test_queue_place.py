@@ -516,6 +516,33 @@ class QueuePlaceTests(unittest.TestCase):
             self.assertEqual(poll_times, [0, 1])
             cancel.assert_called_once()
 
+    def test_leaving_placement_closes_the_mac_busy_terminal_line(self) -> None:
+        self.check_terminal_line_closes_on_placement_end(client.LeftQueue())
+
+    def test_dispatch_refusal_closes_the_mac_busy_terminal_line(self) -> None:
+        from scripts.build_queue import placement
+
+        reason = "fixture dispatch refusal"
+        refusal = wire.DispatchStatus(placement.UnknownAssignment("episode", ""),
+            placement.ClosedAssignment(reason), placement.NoLaunchPermission(reason), reason)
+        self.check_terminal_line_closes_on_placement_end(refusal)
+
+    def check_terminal_line_closes_on_placement_end(self, end: client.LeftQueue | wire.DispatchStatus) -> None:
+        from scripts.build_queue.placement_test_support import placement_request
+
+        with AdmissionFixture() as fixture:
+            request = placement_request(fixture)
+            busy = wire.PlacementWait(request.episode, request.since, 1, (), wire.PlacementResourceWait("mac", "busy"))
+            with (mock.patch.object(queue, "time", fixture.clock),
+                  mock.patch.object(client, "acquire_placement", side_effect=[busy, end]),
+                  mock.patch.object(client, "cancel_placement") as cancel,
+                  mock.patch.dict(os.environ, {"BUILD_QUEUE_LOCAL_REASON": ""}),
+                  redirect_stderr(io.StringIO()) as terminal,
+                  mock.patch.object(terminal, "isatty", return_value=True)):
+                self.assertIs(queue.wait_for_placement(request, "placement ended"), end)
+            cancel.assert_called_once()
+            self.assertEqual(terminal.getvalue(), "\r\x1b[Kwaiting for mac: busy\n")
+
     def test_detached_module_scope_stays_in_builds_slice(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             builds = Path(directory) / "builds.slice"

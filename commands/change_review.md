@@ -112,15 +112,16 @@ check cell is `<how to try it> You see: <what you see>`. Pass `--merged` when a
 commit holds the change. The Merged cell holds the date and time of the add, in the
 user's zone, then the commit: `2026-11-13 16:20 · 31770c75`. It prints the new row's id, such as `C12`.
 
-`add`, `list-ready`, and `live` first save the row with an empty `Item` cell.
-They use one List item whose `reviews` key names the row.
-A join record can show that a link belongs to an older row.
-If the join moved the List links, publication can use a link added after the join.
-If no item qualifies, publication creates an item and removes that key from all other items in the same List write.
-A second edit fills the `Item` cell. If item filing or the edit fails, the command keeps the row and prints a warning.
-If an add fails during the write, repeat the original command with the reported `--request-id`.
-The row stores its request ID after publication.
-A join preserves the request ID.
+Name the List item of each change with `add --item L123` or `| item L123` in its `Change-Review` line.
+Publication then tries `Change-Review-Item`, the digits in the subject scope, and the nearest recorded checkpoint on the first-parent line.
+`add --merged` finds the merge that carries a supplied row commit.
+It searches `origin/main` if the production's merge branch lacks the commit.
+With a merge ID, it searches for the row in that merge's own commits.
+It uses the same checkpoint row selection as `list-ready`.
+One List item carries all changes to its work. Publication creates a separate item when no work item resolves.
+A producer can run `change_review.py move-item --row OWNER/C123 --from L456 --item L789` to correct a separate item created in error. The command moves the change to its work item. It refuses a separate item with Nate's answer or verdict.
+Repeat the command after a write failure. Use the reported `--request-id` for an interrupted `add`.
+The retry can finish a saved row after the checkpoint's phase item changes.
 
 ## backfill-items
 

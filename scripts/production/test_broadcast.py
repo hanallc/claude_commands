@@ -443,7 +443,7 @@ class BroadcastTests(unittest.TestCase):
                     ])
                     self.assertEqual([line for line in lines if line.startswith(broadcast.NOT_REACHED_SUMMARY)], [
                         "Sessions not reached - session:local-claude (skipped: inside the repeat window) | "
-                        "mac: session:mac-claude (replaced: a newer message took its place)",
+                        + "mac: session:mac-claude (replaced: a newer message took its place)",
                     ])
                 else:
                     self.assertEqual(lines[:2], [
@@ -455,7 +455,7 @@ class BroadcastTests(unittest.TestCase):
         for reason, expected in (("inside the repeat window", "inside the repeat window"), ("", "skipped")):
             with self.subTest(reason=reason):
                 done = subprocess.CompletedProcess(["send.py"], 0, f"SKIPPED: {reason}\n", "")
-                with patch.object(broadcast.subprocess, "run", return_value=done):
+                with patch.object(subprocess, "run", return_value=done):
                     self.assertEqual(broadcast.send("session:claude", "natedev", "The build is ready."), expected)
 
     def test_peer_outcomes_survive_colons_in_session_names(self) -> None:
@@ -467,10 +467,10 @@ class BroadcastTests(unittest.TestCase):
             "Release: Mac [session:release] - NOT sent: relay failed",
         ]
         done = subprocess.CompletedProcess(["ssh"], 1, "\n".join(output), "")
-        with patch.object(broadcast.subprocess, "run", return_value=done):
-            deliveries = broadcast._remote_broadcast(
-                "natedev", {broadcast.AllRoles(): "The build is ready."}, broadcast.SessionMessageKind.ORDINARY,
-            )
+        group = broadcast.WorkersOfUnit("session:director", "build", "mac")
+        with (patch.object(roster, "roster", side_effect=self.fixture_roster),
+              patch.object(subprocess, "run", return_value=done)):
+            deliveries = broadcast.broadcast("natedev", {group: "The build is ready."})
         self.assertEqual([delivery.outcome for delivery in deliveries], ["skipped", "sent", "kept", "held", "NOT sent"])
 
     def test_showrunners_with_no_members_say_none_and_send_nothing(self) -> None:

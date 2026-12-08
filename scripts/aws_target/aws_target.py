@@ -1,5 +1,5 @@
 #!/usr/bin/env -S ${HOME}/.claude/scripts/lib/py
-"""Reconcile Hana lifecycle state and refresh regional prices and account charges."""
+"""Refresh regional prices and account charges."""
 from __future__ import annotations
 
 import time
@@ -30,10 +30,10 @@ from typing import cast, final
 from uuid import uuid4
 
 from scripts.alerts import switch
-from scripts.aws_target import hana_spend, key_refusal, ledger, measurement, price_days, quota_requests, run_cost
+from scripts.aws_target import key_refusal, ledger, machines, measurement, price_days, quota_requests, run_cost
 from scripts.aws_target.aws_cli import KEY_REFUSED_CODES, aws_error_code
 from scripts.aws_target.aws_cli import AwsCli as AwsCli, AwsExecutor as AwsExecutor, AwsUnavailable as AwsUnavailable, execute_command as execute_command
-from scripts.aws_target.config import AwsOff, AwsOn, allowed_gate_types, aws_switch, default_gate_types, read_settings
+from scripts.aws_target.config import AwsOff, AwsOn, aws_switch, default_gate_types, read_settings
 from scripts.aws_target.controller_lock import control_lock as control_lock
 from scripts.build_targets.target_config import ssh_target_state_directory
 from scripts.for_you.action import ActionStore, ActionStoreError, PRICE_READ_REQUESTER, action_id
@@ -62,11 +62,6 @@ HOURS_GAP_ALERT = 24
 SNAPSHOT_FAILED_ALERT = 27
 HOURS_GAP_RECIPIENT = 'staff:a898cb38-dbac-4751-b72b-d0b14ab9c38d'
 PRICE_READ_ACTION_KEY = 'aws-price-read'
-
-
-def machine_settings() -> tuple[conf.ConfigRead, conf.ConfigRead]:
-    """Read the cloud gate and Hana settings, whose enabled keys switch the two AWS machines."""
-    return conf.read_or_repository('cloud_gate'), conf.read_or_repository('hana_aws')
 
 
 def largest_gate_vcpus(instance_types: tuple[str, ...]) -> int:
@@ -153,9 +148,20 @@ def snapshot_permission_failure(failure: SnapshotFailure) -> bool:
 
 
 def snapshot_failure_push(failures: Sequence[SnapshotFailure]) -> push_texts.RenderedPush:
-    """Send the region and read name for each permission error."""
+    """Render the refused reads and include a console link when available."""
     reads = [{'region': failure.region, 'read': failure.read} for failure in failures]
-    return push_texts.render('aws.snapshot_failed', failures=json.dumps(reads))
+    values = {'failures': json.dumps(reads)}
+    try:
+        # The verify offload tree imports this module without review_links.
+        from scripts.review_links import review_link
+
+        host = review_link.link_host()
+        port = conf.read('review_links').whole('server_port')
+        if host:
+            values['for_you_url'] = f'http://{host}:{port}/console/?page=for-you'
+    except (ImportError, OSError, ValueError, subprocess.SubprocessError):
+        pass
+    return push_texts.render('aws.snapshot_failed', **values)
 
 
 def withdraw_price_read_action(actions: ActionStore, *, reason: str, keep_key: str = '') -> None:
@@ -188,28 +194,17 @@ def file_price_read_action(failures: Sequence[SnapshotFailure], *, key: str) -> 
 
 
 def gpu_price_sizes(values: conf.ConfigRead) -> tuple[str, ...]:
-    """Include Hana GPU types when the price configuration has the new key."""
-    hana = values.origin('hana_gpu_instance_types', str.split)
-    return tuple(dict.fromkeys((*values.words('gpu_instance_types'),
-                                *(hana.value if not isinstance(hana, conf.UnavailableValue) else ()))))
+    """Read the GPU types for price reports."""
+    return machines.listed('gpu', values)
 
 
 def gate_sizes(values: conf.ConfigRead) -> tuple[str, ...]:
-    """Every type a cloud gate can launch or compare."""
-    return tuple(dict.fromkeys((*allowed_gate_types(values), *values.words('price_compare_instance_types'),
-                                *gpu_price_sizes(values))))
+    """Read the CPU and GPU types for price reports."""
+    return (*machines.listed('cpu', values), *gpu_price_sizes(values))
 
 
 def hours_check_scope(gate: conf.ConfigRead) -> run_cost.SpotHoursScope:
-    sizes = gate_sizes(gate)
-    try:
-        configuration = conf.read_or_repository('hana_aws')
-        region = configuration.text('region')
-        primary = configuration.text('instance_type')
-        hana = (primary, *hana_spend.read_fallback_instance_types(configuration, primary))
-    except conf.Unusable:
-        return run_cost.SpotHoursScope(sizes, {})
-    return run_cost.SpotHoursScope(tuple(dict.fromkeys((*sizes, *hana))), {region: hana})
+    return run_cost.SpotHoursScope(gate_sizes(gate))
 
 
 def spot_placement_requests(values: conf.ConfigRead) -> tuple[ledger.SpotPlacementRequest, ...]:
@@ -356,20 +351,18 @@ def placement_snapshot(settings_path: Path, directory: Path, *, execute: AwsExec
 def hours_gap_message(day: str, size: str, region: str, check: run_cost.HoursCheck, limit: Decimal) -> str:
     gap = (f'The gap is {check.hours_gap_ratio:.0%}.' if check.hours_gap_ratio is not None
            else 'The gap covers all billed hours.')
-    reservation = ((f'The ledger also reserves {check.hana_reserved_hours:.2f} h of Hana box time in that region for that day.',)
-                   if check.hana_reserved_hours else ())
     return '\n'.join((
         'AWS Spot hours differ from the cost ledger.',
         f'On {day} UTC, AWS billed {check.billed_hours or 0:.2f} h of {size} Spot in {region}.',
         f'The cost ledger records {check.box_hours:.2f} h for that size, region, and day.',
-        *reservation,
         f'{gap} The limit is {limit:.0%}.',
         'File an investigation for this gap and add it to the list.',
     ))
 
 
 def send_hours_gap(message: str, delivery_timeout: float) -> bool:
-    """Check whether send.py confirms delivery or accepts the message for bob's queue. A switched-off alert counts as sent."""
+    """Check whether send.py delivers the message, keeps it for bob's next batch, or accepts it for bob's queue.
+    A switched-off alert counts as sent."""
     if not switch.allowed(HOURS_GAP_ALERT):
         return True
     command = send_argv('--to', HOURS_GAP_RECIPIENT, '--from', 'AWS hours check',
@@ -380,7 +373,8 @@ def send_hours_gap(message: str, delivery_timeout: float) -> bool:
     except (OSError, subprocess.SubprocessError):
         return False
     outcome = send_result.send_outcome(result.returncode, result.stdout)
-    return isinstance(outcome, send_result.ConfirmedSendOutcome) and outcome.header.outcome in ('sent', 'skipped', 'queued')
+    return (isinstance(outcome, send_result.ConfirmedSendOutcome)
+            and outcome.header.outcome in ('sent', 'kept', 'skipped', 'queued'))
 
 
 def hours_gap_notices(settings_path: Path, directory: Path, *, clock: Callable[[], float] = time.time) -> int:
@@ -528,7 +522,8 @@ def snapshot(settings_path: Path, directory: Path, *, execute: AwsExecutor = exe
                 prices.extend(dict(region=row.region, zone=row.zone, instance_type=row.instance_type,
                     usd_per_hour=str(row.usd_per_hour), read_at=row.read_at) for row in regional)
                 readings = [row for row in readings if row.get('region') != region]
-                readings.append(dict(region=region, read_at=now, standard_vcpus=str(standard), gpu_vcpus=str(gpu)))
+                readings.append(dict(region=region, read_at=now, requested_types=list(sizes),
+                                     standard_vcpus=str(standard), gpu_vcpus=str(gpu)))
                 read_prices.extend(regional)
                 _ = failures.pop(region, None)
             except (AwsUnavailable, OSError, ValueError, KeyError, TypeError, ArithmeticError, subprocess.SubprocessError) as error:
@@ -603,14 +598,20 @@ def snapshot(settings_path: Path, directory: Path, *, execute: AwsExecutor = exe
                 streak = replace(streak, action_created=True)
                 save_snapshot()
             if not streak.notice_claimed:
-                # Save the claim before delivery because note keys alone do not suppress repeats.
-                streak = replace(streak, notice_claimed=True)
-                save_snapshot()
-                if not notify(f'aws-spot-snapshot:{streak.since}', snapshot_failure_push(access_failures),
-                              configuration.number('snapshot_notification_timeout_s')):
-                    streak = replace(streak, notice_claimed=False)
+                try:
+                    push = snapshot_failure_push(access_failures)
+                    timeout = configuration.number('snapshot_notification_timeout_s')
+                except (OSError, ValueError, subprocess.SubprocessError) as error:
+                    detail = ' '.join(str(error).split())
+                    print(f'aws_target: snapshot user notice remains pending: {detail}', file=sys.stderr)
+                else:
+                    # Save the claim before delivery because note keys alone do not suppress repeats.
+                    streak = replace(streak, notice_claimed=True)
                     save_snapshot()
-                    print('aws_target: snapshot user notice remains pending', file=sys.stderr)
+                    if not notify(f'aws-spot-snapshot:{streak.since}', push, timeout):
+                        streak = replace(streak, notice_claimed=False)
+                        save_snapshot()
+                        print('aws_target: snapshot user notice remains pending', file=sys.stderr)
         if aws_unavailable and allow_aws_unavailable:
             print('aws_target: AWS not available', file=sys.stderr)
         return status or int(aws_unavailable and not allow_aws_unavailable)
@@ -716,7 +717,7 @@ class AccountRefresh:
         self.start_read = start_read
 
     def tick(self) -> None:
-        if not isinstance(aws_switch(*machine_settings()), AwsOn):
+        if not isinstance(aws_switch("claude-aws", "hana-gpu"), AwsOn):
             return
         now = int(self.clock())
         configuration = conf.read(self.settings_path)
@@ -737,11 +738,6 @@ class AccountRefresh:
 
 def refused_key_code(error: Exception) -> str:
     """Name the AWS code when AWS refused the key itself; empty for every other failure."""
-    from scripts.aws_target.hana_provider import ProviderKeyRefused, ProviderStartRefused
-    if isinstance(error, ProviderKeyRefused):
-        return error.code
-    if isinstance(error, ProviderStartRefused):
-        return error.code if error.code in KEY_REFUSED_CODES else ''
     code = aws_error_code(error) if isinstance(error, AwsUnavailable) else ''
     return code if code in KEY_REFUSED_CODES else ''
 
@@ -751,7 +747,7 @@ def key_refusal_holds(directory: Path) -> bool:
     refusal = key_refusal.read(directory)
     if isinstance(refusal, key_refusal.NoKeyRefusal):
         return False
-    switch = aws_switch(*machine_settings())
+    switch = aws_switch("claude-aws", "hana-gpu")
     if not isinstance(switch, AwsOn):
         # An unusable value is no proof that a person turned the machines off.
         if isinstance(switch, AwsOff) and not refusal.off_seen:
@@ -764,39 +760,28 @@ def key_refusal_holds(directory: Path) -> bool:
     return False
 
 
-def controller_tick(settings_path: Path, directory: Path, workload_path: Path, *,
-                    lifecycle: Callable[[], object] | None = None, refresh: Callable[[], object] | None = None,
+def controller_tick(settings_path: Path, directory: Path, *, refresh: Callable[[], object] | None = None,
                     clock: Callable[[], float] = time.time) -> int:
-    """Recover lifecycle state before an independent account refresh attempt; make no call after a refused key."""
-    from scripts.aws_target.hana_box import HanaController
-    from scripts.aws_target.hana_provider import AwsHanaProvider
+    """Refresh the account charges; make no call after a refused key."""
     if key_refusal_holds(directory):
         return 0
-    status = 0
-    controller = HanaController(directory, settings_path, workload_path,
-        AwsHanaProvider.from_settings(settings_path, directory, workload_path))
-    for name, step in (('Hana lifecycle', controller.tick if lifecycle is None else lifecycle),
-                       ('account refresh', AccountRefresh(settings_path, directory).tick if refresh is None else refresh)):
-        try:
-            _ = step()
-        except (OSError, ValueError, RuntimeError, ArithmeticError, subprocess.SubprocessError) as error:
-            detail = f'{type(error).__name__}: {error}' if name == 'Hana lifecycle' else type(error).__name__
-            print(f'aws_target: {name} unavailable: {detail}', file=sys.stderr)
-            code = refused_key_code(error)
-            if code:
-                key_refusal.write(directory, key_refusal.KeyRefused(code, int(clock()), off_seen=False))
-                print(f'aws_target: {key_refusal.REFUSED_REASON} ({code})', file=sys.stderr)
-                return 1
-            status = 1
-    return status
+    try:
+        _ = (AccountRefresh(settings_path, directory).tick if refresh is None else refresh)()
+    except (OSError, ValueError, RuntimeError, ArithmeticError, subprocess.SubprocessError) as error:
+        print(f'aws_target: account refresh unavailable: {type(error).__name__}', file=sys.stderr)
+        code = refused_key_code(error)
+        if code:
+            key_refusal.write(directory, key_refusal.KeyRefused(code, int(clock()), off_seen=False))
+            print(f'aws_target: {key_refusal.REFUSED_REASON} ({code})', file=sys.stderr)
+        return 1
+    return 0
 
 
-def serve(settings_path: Path, directory: Path, workload_path: Path, *,
+def serve(settings_path: Path, directory: Path, *,
           run: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
           pause: Callable[[float], None] = time.sleep, keep_running: Callable[[], bool] = lambda: True,
           code_version: Callable[[], str] | None = None) -> int:
     """Bound each tick in a child process and release all tick locks between attempts."""
-    from scripts.aws_target.hana_box import read_settings as lifecycle_settings
     if code_version is None:
         source_root = Path(__file__).resolve().parents[2]
         paths = loaded_source_paths(source_root)
@@ -810,14 +795,13 @@ def serve(settings_path: Path, directory: Path, workload_path: Path, *,
         if code_version() != started_version:
             print('aws_target: the installed code changed; exiting so systemd restarts the service', file=sys.stderr)
             return 1
-        settings = lifecycle_settings(conf.read(workload_path))
+        settings = conf.read(settings_path)
         try:
             _ = run([sys.executable, str(Path(__file__).resolve()), 'tick', '--settings', str(settings_path),
-                '--directory', str(directory), '--hana-settings', str(workload_path)],
-                timeout=settings.controller_tick_timeout_s, check=False, text=True)
+                '--directory', str(directory)], timeout=settings.whole('refresh_timeout_s'), check=False, text=True)
         except (OSError, subprocess.SubprocessError) as error:
             print(f'aws_target: bounded tick failed: {type(error).__name__}', file=sys.stderr)
-        pause(settings.tick_interval_s)
+        pause(settings.whole('refresh_interval_s'))
     return 0
 
 
@@ -851,17 +835,15 @@ def hana_disk_check(settings_path: Path, directory: Path, *, execute: AwsExecuto
             raise
     if any(row.get('State') != 'deleted' for row in volumes):
         return 0
-    spending = hana_spend.HanaSpending(book, settings_path, hana_spend.read_settings(conf.read_or_repository('hana_aws')))
-    spending.confirm_storage_deleted(int(clock()))
+    book.close_hana_storage(int(clock()))
     print(f'aws_target: the Hana data disk {volume} is gone; its storage cost row is closed', file=sys.stderr)
     return 0
 
 
 def hourly(settings_path: Path, directory: Path, *, allow_aws_unavailable: bool = False) -> int:
     """Read prices and placement scores, check billed hours and the Hana disk, only while AWS is on."""
-    cloud_gate_settings, hana_settings = machine_settings()
     # With AWS off, no charge refresh runs, so a provisional bill would give false hours-gap notices.
-    if not isinstance(aws_switch(cloud_gate_settings, hana_settings), AwsOn):
+    if not isinstance(aws_switch("claude-aws", "hana-gpu"), AwsOn):
         return 0
     # After a refused key, each call is refused too; only the controller tick clears the record.
     if isinstance(key_refusal.read(directory), key_refusal.KeyRefused):
@@ -878,7 +860,7 @@ def hourly(settings_path: Path, directory: Path, *, allow_aws_unavailable: bool 
                 continue
             print(f'aws_target: {label} failed: {type(error).__name__}', file=sys.stderr)
             status = max(status, 1)
-    if not isinstance(aws_switch(cloud_gate_settings), AwsOn):
+    if not isinstance(aws_switch("claude-aws"), AwsOn):
         return status
     try:
         placement_snapshot(settings_path, directory)
@@ -892,7 +874,6 @@ def main() -> int:
     _ = parser.add_argument('command', choices=('tick', 'snapshot', 'serve', 'open-gates'))
     _ = parser.add_argument('--settings', type=Path)
     _ = parser.add_argument('--directory', type=Path)
-    _ = parser.add_argument('--hana-settings', type=Path)
     args = parser.parse_args(namespace=RefreshArguments())
     if args.command == 'open-gates':
         from scripts.aws_target.open_gates import report
@@ -900,8 +881,8 @@ def main() -> int:
     if args.command == 'snapshot':
         return hourly(args.settings, args.directory)
     if args.command == 'serve':
-        return serve(args.settings, args.directory, args.hana_settings)
-    return controller_tick(args.settings, args.directory, args.hana_settings)
+        return serve(args.settings, args.directory)
+    return controller_tick(args.settings, args.directory)
 
 
 class RefreshArguments(argparse.Namespace):
@@ -910,7 +891,6 @@ class RefreshArguments(argparse.Namespace):
         self.command: str = ''
         self.settings: Path = conf.path('aws_target')
         self.directory: Path = ssh_target_state_directory('aws')
-        self.hana_settings: Path = conf.path('hana_aws')
 
 
 if __name__ == '__main__':

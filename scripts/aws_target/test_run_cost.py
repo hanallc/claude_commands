@@ -45,7 +45,7 @@ class SettledSpotHoursTests(ledger_test_support.CostFixture):
         _ = (folder / (bill.day + '.json')).write_text(json.dumps(document))
 
     def check(self, end: datetime) -> run_cost.HoursCheck:
-        scope = run_cost.SpotHoursScope((self.size,), {})
+        scope = run_cost.SpotHoursScope((self.size,))
         checks = run_cost.day_hours_checks(ledger.CostLedger(self.state), self.day, end, self.region,
                                           'm7a.4xlarge', scope, Decimal('0.15'),
                                           settlement=aws_config.read_settings(self.settings))
@@ -100,7 +100,7 @@ class GateRunPricingTests(ledger_test_support.CostFixture):
     def test_a_type_with_no_box_time_gets_a_default_that_scales_with_its_vcpus(self) -> None:
         config = self.root / 'cloud_gate.conf'
         ledger_test_support.override_fixture_settings(config,
-            'instance_types.default=c7a.4xlarge c7a.8xlarge\nlifetime_minutes=20\ngate_wait_usd_per_minute=0\n')
+            'machines=c7a.4xlarge cpu 16, c7a.8xlarge cpu 32\nlifetime_minutes=20\ngate_wait_usd_per_minute=0\n')
         evidence = run_cost.RunEvidence({}, {}, {}, {}, {}, Decimal(0))
         home = 'us-east-2'
         pricing = run_cost.GateRunPricing.from_config(conf.read(config), evidence, home, ('gate',))

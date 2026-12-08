@@ -15,7 +15,7 @@ from unittest import mock
 from unittest.mock import patch
 
 from scripts.copies import copies
-from scripts.lib import build_folders, build_copies, conf, copy_record, nix_env, scratch
+from scripts.lib import build_folders, build_copies, conf, copy_record, nix_env, scratch, verify_script_pin
 from scripts.lib.build_copies_test_support import private_copy_config
 from scripts.lib.nix_env_test_support import HELPER, ROOT, NixFixture
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -185,6 +185,27 @@ class EnsureTests(NixFixture):
         self.assertEqual(refused.stdout, "")
         self.assertEqual(len(refused.stderr.splitlines()), 1)
         self.assertTrue(refused.stderr.startswith("nix_env: "))
+
+    def test_verify_reexec_exports_identity_from_a_legacy_pin_environment(self) -> None:
+        pin = self.root / "verify-scripts.legacy"
+        pin.mkdir()
+        repo = self.root / "source"
+        commit = "a" * 40
+        _ = (pin / ".verify-source").write_bytes(os.fsencode(repo) + b"\0" + commit.encode() + b"\0")
+        info = pin.stat()
+        inherited = {**self.env, "VERIFY_SCRIPT_PIN": str(pin), "VERIFY_SCRIPT_REPO": str(repo),
+                     "VERIFY_SCRIPT_COMMIT": commit}
+        exec_environment = {**self.env, "VERIFY_SCRIPT_PIN_IDENTITY": "0:0"}
+        program = str(pin / verify_script_pin.VERIFY_ENTRY)
+        with (patch.dict(os.environ, inherited, clear=True),
+              patch.object(nix_env, "__file__", str(pin / "scripts/lib/nix_env.py")),
+              patch.object(nix_env, "_load_exec_environment", return_value=exec_environment),
+              patch.object(os, "execvpe", side_effect=SystemExit(0)) as execute,
+              self.assertRaises(SystemExit)):
+            _ = nix_env.main(["exec", program, "check"])
+        execute.assert_called_once_with(program, [program, "check"], mock.ANY)
+        environment = cast(dict[str, str], execute.call_args.args[2])
+        self.assertEqual(environment["VERIFY_SCRIPT_PIN_IDENTITY"], f"{info.st_dev}:{info.st_ino}")
 
     def test_cli_exec_rejects_relative_program_and_never_runs_on_refusal(self) -> None:
         _ = self.envrc(self.work)

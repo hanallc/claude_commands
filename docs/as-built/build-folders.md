@@ -97,8 +97,7 @@ A style production uses `worktree` as its main short name and `<style>-worktree`
 - A phase that runs beside the current phase uses a model worktree.
   The director creates it with `worktrees.py make <repo word> <unit> p<phase id>`.
   The director uses a distinct short name `p<phase id>` for each phase.
-  The director runs `~/.claude/scripts/lib/py ~/.claude/scripts/worktree/worktrees.py remove <path>` after the checkpoint reaches origin.
-  The director sends the reported checkout and output paths to the showrunner as a removal list.
+  The director runs `~/.claude/scripts/lib/py ~/.claude/scripts/worktree/worktrees.py finish <path>` when the merge notice says the phase is on main.
   `phase_reservation.py claim` accepts the unit's home worktree or a model worktree.
   The command records the path only for a separate model worktree.
 - `worktrees.py move <path> <unit> <short-name>` gets the repo word from origin and prints the new path.
@@ -130,6 +129,7 @@ A style production uses `worktree` as its main short name and `<style>-worktree`
   It names the missing information when it cannot give a fix command.
   Add `--json` for one JSON object. An empty result has `left` set to zero.
   The command reads the paths and records. It does not execute the fix.
+- `~/.claude/scripts/lib/py ~/.claude/scripts/worktree/worktrees.py finish <path>` removes a finished worktree, its assigned output and its branches. [Worktrees](worktrees.md) gives its checks.
 - `~/.claude/scripts/lib/py ~/.claude/scripts/worktree/worktrees.py remove <path>` reports the checkout and its assigned output for manual removal.
   `worktrees.py retire <unit>` removes that unit's named outputs and numbered copies across the build root.
   A held lock prevents removal of its folder.
@@ -336,19 +336,34 @@ A lease marked `removing` stays a pending removal record, because its Git direct
 
 The Nix environment check uses the lease to verify the numbered copy's `.envrc` against the recorded commit in a trusted source. Style lint passes its copy lease to the verifier. Legacy temporary cleanup excludes these folders and their lock and lease files.
 
-The Hana AWS guest fetches verified bundles into its main checkout at `~/rust/hana`.
-The command uses its assigned copy number under `~/build/hana/aws-hana`.
-Each copy keeps its Cargo output under `target`.
-The guest keeps the shell cache under `~/build/hana/main/shells` and holds the main output lock during use.
-
-`lint/sweep.py --unused-folders` uses each folder's `.lint-sweep-used` stamp. The cutoff is two days. The sweep checks the stamp again under the folder lock. It keeps unstamped folders, folders in use, and CI folders. It lists eligible folders and keeps unit and repository parents. The nightly gate invokes the sweep.
+`lint/sweep.py --unused-folders` uses each folder's `.lint-sweep-used` stamp. The cutoff is two days. The sweep checks the stamp again under the folder lock. It keeps unstamped folders, folders in use, and CI folders. It lists eligible folders and keeps unit and repository parents.
 The sweep lists folders with `build_folders.form_folders`. It skips links, root exceptions, protected names and `old-*` folders.
+After a successful push to `main` through `land_main.push_to_origin`, the helper checks the effective push URLs of `origin`.
+It uses the repository name in each push URL to find the configured main checkout.
+It submits one sweep with `--repo <main checkout>` if that checkout's effective origin URL names the same destination.
+Local paths and file URLs without a host must resolve to the same path.
+All other URLs must match exactly.
+The helper also checks pushes from standalone clones and pushes to `main` when the default branch has another name.
+Retirement submits the same repository sweep after it confirms the primary checkout is gone.
+Both triggers assess the repository's build folders and registered worktrees.
+The borrower check can read Git metadata outside the repository.
+The push and retirement wait only for submission. A sweep failure stays separate from the push or retirement result.
+The nightly sweep uses both hosts and all managed repositories.
+With `removal.mode=report`, the sweep publishes the list and keeps every folder.
+The sweep sends bob one keyed notice per folder that needs a person. It sends notices in report mode too.
+A finished worktree with changes needs a person.
+A guard refusal or an incomplete removal needs a person when the next sweep finds the same failure for the folder.
+Report mode runs the claim checks for expired numbered copies and records guard refusals such as protected mounts.
+In remove mode, the sweep also records guard refusals that occur during removal. A held lock is a normal wait.
+The sweep records those failures in `~/.local/state/removal-lists/sweep-keeps`.
+Unit homes, unstarted worktrees, active use, and work that awaits publication stay without a notice.
+Dry-run prints the assessment without publishing a list or sending a notice.
 The sweep lists worktree output `<build root>/<repo>/<unit>/<short name>` at once, with no cutoff, when `~/worktrees/<repo>` exists and `~/worktrees/<repo>/<unit>/<short name>` does not.
 A worktree that exists keeps its output, because the next phase of the unit builds there.
 The sweep uses `finished_output.assess_whole_folder` to check finished folders and folders selected with `--target-dir`.
-The removal guard reads the repository names from producer and unit worktrees in the staff record.
-It uses the Git files to find the shared Git directory for each worktree.
-It reads the origin once per shared Git directory and applies the configured alias.
+The removal guard, the worktree maker and the phase reservation read the approved repository names from `build_folders.verified_main_checkouts()`.
+The main checkouts are `~/.claude`, each Git checkout in `~/rust`, and each `main_checkout.<repo>` setting; a setting replaces the `~/rust` path.
+A checkout gives its name only when it is the main worktree of its repository and its origin gives the same repo word, with the configured alias.
 The origin lookup clears inherited Git variables and uses the configured Git timeout.
 The guard applies the same build forms to `claude` as to other repositories.
 The `<unit>` part accepts current and former names from unit rows.
@@ -501,7 +516,7 @@ The standard list approves removal only for places named by the cleanup settings
 Other places found by the scans show `list only: no setting names it`.
 Each row shows the place, the machine, the size when measured, and the result of the checks.
 On natedev it also reads the Mac list over SSH. When SSH fails, the command shows the first error line if available.
-The Mac slot folder is list-only. Bob handles its removal by hand.
+A machine with no list-only folder has no `cleanup.list_only` keys. The Mac has none.
 `/build/sccache` is a shared tool cache from the system configuration. The cleanup lists it and keeps it.
 
 Gate suites use `<build root>/test-runs/<repo>/<unit>/<copy>` for numbered copies.

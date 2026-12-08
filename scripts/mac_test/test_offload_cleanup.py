@@ -28,7 +28,7 @@ from scripts.lint.memory_test_support import (
 )
 from scripts.mac_test.offload_test_support import HANA, HANA_COMMAND_PATTERN, SelectorEvent
 from scripts.lib.checkout_test_support import fixture_shim_source
-from scripts.lib import build_folders, conf, removal_guard, test_hang_guard
+from scripts.lib import build_folders, conf, removal_guard, test_hang_guard, testing_folders
 from scripts.lib.shell_test_support import fixture_zsh_environment
 
 
@@ -89,6 +89,8 @@ def shell_environment(root: Path) -> dict[str, str]:
                 else {"PYTHONDONTWRITEBYTECODE": "1"})
     return {
         **fixture_zsh_environment(),
+        # The run marker keeps the shells' holds in the test namespace.
+        **testing_folders.run_environment(),
         "CONF_DIR": str(root / "config"),
         "HOME": str(root / "home with spaces"),
         "TMPDIR": str(root / "tmp"),
@@ -873,9 +875,10 @@ class MacActivityShellTests(unittest.TestCase):
         marker = "select_leftovers() { return 1; }\n"
         root = MacMirrorRoot("saved/mirror")
         with mock.patch.object(offload, "mirror_selector_script", return_value=marker) as selector:
-            self.assertTrue(offload.leftover_check_script(HANA).startswith(marker))
+            self.assertTrue(offload.leftover_check_script(HANA, mode=offload.LeftoverCheckMode.SIGNAL_MIRROR_PROCESSES)
+                            .startswith(marker))
             self.assertTrue(mac_test.mac_activity_script().startswith(marker))
-            observation = offload.leftover_check_script(HANA, observe=True, mirror_root=root)
+            observation = offload.leftover_check_script(HANA, mode=offload.LeftoverCheckMode.OBSERVE, mirror_root=root)
             self.assertTrue(observation.startswith(marker))
         self.assertEqual(selector.call_args_list, [mock.call(HANA, "mac", 1, mirror_root=None),
             mock.call(offload.ALL_MIRRORS), mock.call(HANA, "mac", 1, mirror_root=root)])

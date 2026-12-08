@@ -1,9 +1,11 @@
 """Remove the target while retaining its spending evidence and encrypted credentials."""
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Collection, Mapping
 from contextlib import ExitStack
 from dataclasses import asdict, dataclass
+from decimal import Decimal
+from functools import partial
 from io import StringIO
 import json
 import shutil
@@ -17,6 +19,7 @@ from scripts.aws_target.aws_target import AwsCli, AwsExecutor, AwsUnavailable, c
 from scripts.aws_target.config import deployment_record
 from scripts.lib import conf, process_stop
 from scripts.lib.atomic_file import write_bytes_atomic, write_text_atomic
+from scripts.lib.file_lock import exclusive
 from scripts.mac_test import mac_test
 
 
@@ -36,11 +39,13 @@ down would remove deployment.json, gate-deployment.json, up.json, setup proofs, 
 down keeps the spend ledger, charge history, disabled routing.json, admin.gpg, and the box image.
 Run deploy.py down --approve-destroy to remove the target.'''
 
-IMAGES_DRY_RUN = '''remove-images would switch the gate stack to the official NixOS image.
+IMAGES_DRY_RUN = '''remove-images would switch the home gates to the official NixOS image.
 remove-images would keep the old image launchable until gate-deployment.json names the official image.
-remove-images would delete the saved gate image, its snapshot, and its cost row.
+remove-images would delete the saved home gate images, their snapshots, and their cost rows.
 remove-images would delete the former builder image, its snapshot, and image.json.
 Run deploy.py remove-images --approve-destroy to stop the snapshot charges.'''
+
+HANA_IMAGES_APPROVAL = 'Run deploy.py remove-images --workload hana --approve-destroy to remove the listed images and snapshots.'
 
 
 @dataclass(frozen=True)
@@ -537,6 +542,14 @@ def delete_gate_stack(api: AwsCli, stack: dict[str, object], identity: RemovalId
             start_delete = stack.get('StackStatus') != 'DELETE_IN_PROGRESS'
 
 
+def delete_regional_stack(api: AwsCli, stack: str, *, timeout_s: float | None = None,
+                          already_deleting: bool = False) -> None:
+    if not already_deleting:
+        _ = api.call('delete-stack', '--stack-name', stack, service='cloudformation')
+    _ = api.call('wait', 'stack-delete-complete', '--stack-name', stack,
+                 service='cloudformation', timeout_s=timeout_s)
+
+
 def remove_regional_gates(api: AwsCli, directory: Path, *, include_home: bool = False) -> bool:
     """Remove regional stacks before deleting their copied images."""
     from scripts.aws_target.config import gate_deployment
@@ -564,8 +577,7 @@ def remove_regional_gates(api: AwsCli, directory: Path, *, include_home: bool = 
     for region, name in list(stacks.items()):
         target = api.in_region(region)
         try:
-            _ = target.call('delete-stack', '--stack-name', str(name), service='cloudformation')
-            _ = target.call('wait', 'stack-delete-complete', '--stack-name', str(name), service='cloudformation')
+            delete_regional_stack(target, str(name))
         except AwsUnavailable as error:
             if 'does not exist' not in str(error):
                 raise
@@ -574,36 +586,344 @@ def remove_regional_gates(api: AwsCli, directory: Path, *, include_home: bool = 
     if manifest and len(ledger.rows(manifest, 'regions')) > 1:
         manifest['regions'] = ledger.rows(manifest, 'regions')[:1]
         write_text_atomic(manifest_path, json.dumps(manifest, sort_keys=True) + '\n')
+    removed = remove_regional_images(api, directory, AllSavedImages())
+    (directory / 'cpu-gate-image.json').unlink(missing_ok=True)
+    return changed or removed
+
+
+@dataclass(frozen=True)
+class AllSavedImages:
+    """Remove every recorded image and upload."""
+
+
+@dataclass(frozen=True)
+class SupersededCpuImages:
+    keep: frozenset[tuple[str, str]]
+    preserve_home: bool = False
+
+
+@dataclass(frozen=True)
+class HomeCpuImages:
+    """Remove only CPU images and uploads in the home region."""
+
+
+def remove_regional_images(api: AwsCli, directory: Path,
+                           scope: AllSavedImages | SupersededCpuImages | HomeCpuImages) -> bool:
+    """Remove the images and snapshots in the selected scope."""
     image_path = directory / 'regional-images.json'
     images = remote.read_record(image_path) if image_path.exists() else {}
-    for identity, value in list(images.items()):
-        row = ledger.mapping(value)
-        target = api.in_region(ledger.text(row, 'region'))
-        image = ledger.text(row, 'image')
-        if 'snapshots' not in row:
-            reply = target.call('describe-images', '--image-ids', image)
-            row['snapshots'] = [ledger.text(ledger.mapping(mapping['Ebs']), 'SnapshotId')
-                for item in ledger.rows(reply, 'Images') for mapping in ledger.rows(item, 'BlockDeviceMappings') if mapping.get('Ebs')]
-            images[identity] = row
+    replacement_regions: set[str] = set()
+    if isinstance(scope, SupersededCpuImages):
+        replacement_regions = {region for region, _ in scope.keep}
+    changed = False
+    for identity in tuple(images):
+        if identity not in images:
+            continue
+        row = ledger.mapping(images[identity])
+        region = ledger.text(row, 'region')
+        if isinstance(scope, HomeCpuImages) and (row.get('cpu_gate') is not True or region != api.region):
+            continue
+        if isinstance(scope, SupersededCpuImages) and (
+                row.get('cpu_gate') is not True or (region, str(row.get('image', ''))) in scope.keep
+                or region not in replacement_regions
+                or scope.preserve_home and region == api.region):
+            continue
+        if row.get('cpu_gate') is True and row.get('image') and not row.get(CPU_IMAGE_REMOVAL_PENDING):
+            row[CPU_IMAGE_REMOVAL_PENDING] = True
             write_text_atomic(image_path, json.dumps(images) + '\n')
-        if not row.get('deregistered'):
+        changed = remove_saved_image(api.in_region(region), image_path, images, identity, scope) or changed
+    return changed
+
+
+CPU_GATE_COPY_TAG = 'CpuGateCopyToken'
+CPU_GATE_IMAGE_PREFIX = 'nixos-cpu-gate-'
+
+
+def cpu_upload_snapshots(api: AwsCli, name: str) -> tuple[dict[str, object], ...]:
+    return ledger.rows(api.call('describe-snapshots', '--owner-ids', 'self',
+                                '--filters', 'Name=description,Values=' + name), 'Snapshots')
+
+
+def deregister_saved_image(api: AwsCli, image: str) -> None:
+    try:
+        _ = api.call('deregister-image', '--image-id', image)
+    except AwsUnavailable as error:
+        if 'InvalidAMIID.NotFound' not in str(error):
+            raise
+
+
+def delete_saved_snapshot(api: AwsCli, snapshot: str) -> None:
+    try:
+        _ = api.call('delete-snapshot', '--snapshot-id', snapshot)
+    except AwsUnavailable as error:
+        if 'InvalidSnapshot.NotFound' not in str(error):
+            raise
+
+
+def image_snapshots(images: tuple[dict[str, object], ...]) -> tuple[str, ...]:
+    return tuple(ledger.text(ledger.mapping(mapping['Ebs']), 'SnapshotId')
+                 for image in images if 'BlockDeviceMappings' in image
+                 for mapping in ledger.rows(image, 'BlockDeviceMappings') if mapping.get('Ebs'))
+
+
+HANA_IMAGE_CREATIONS = Path('hana/image-creations')
+CREATED_HANA_IMAGE_REMOVALS = 'created-hana-images'
+APPROVED_HANA_IMAGE_REMOVALS = 'approved-hana-images'
+CPU_IMAGE_REMOVAL_PENDING = 'removal_pending'
+
+
+@final
+class HanaImageCreations:
+    """Record resources created by this deployment in one account and region."""
+
+    def __init__(self, directory: Path, api: AwsCli) -> None:
+        account = ledger.text(api.call('get-caller-identity', service='sts'), 'Account')
+        self.scope = f'{account}-{api.region}.json'
+        self.path = directory / HANA_IMAGE_CREATIONS / self.scope
+        saved = remote.read_record(self.path) if self.path.exists() else {}
+        self.uploads = ledger.mapping(saved.get('uploads', {}))
+        self.registrations = ledger.mapping(saved.get('registrations', {}))
+        self.account = account
+        self.region = api.region
+
+    def record_upload(self, snapshot: str) -> None:
+        self.uploads[snapshot] = True
+        self._save()
+
+    def record_registration(self, image: str, snapshot: str) -> None:
+        self.registrations[image] = snapshot
+        self._save()
+
+    def _save(self) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        write_text_atomic(self.path, json.dumps({'account': self.account, 'region': self.region,
+            'uploads': self.uploads, 'registrations': self.registrations}, sort_keys=True) + '\n')
+
+
+@dataclass(frozen=True)
+class RecordedHanaImages:
+    """Remove only resources that this deployment created."""
+
+
+@dataclass(frozen=True)
+class TaggedHanaImages:
+    """Select unused images by name and cost tag for manual approval."""
+
+    tag_key: str
+    tag_value: str
+
+
+def remove_hana_images(api: AwsCli, directory: Path, scope: RecordedHanaImages | TaggedHanaImages, *,
+                       keep_images: set[str], keep_snapshots: set[str], approve_destroy: bool,
+                       clock: Callable[[], float] = time.time, pause: Callable[[float], None] = time.sleep) -> bool:
+    """List or remove Hana images and their unshared snapshots."""
+    automatic = isinstance(scope, RecordedHanaImages)
+    if automatic and not (directory / HANA_IMAGE_CREATIONS).exists():
+        return False
+    creations = HanaImageCreations(directory, api)
+    if automatic and not creations.registrations:
+        return False
+    journal = CREATED_HANA_IMAGE_REMOVALS if automatic else APPROVED_HANA_IMAGE_REMOVALS
+    path = directory / 'hana' / journal / creations.scope
+    pending = remote.read_record(path) if path.exists() else {}
+    observed = {ledger.text(row, 'ImageId'): row for row in ledger.rows(api.call(
+        'describe-images', '--owners', 'self', '--include-deprecated', '--include-disabled'), 'Images')}
+    if isinstance(scope, TaggedHanaImages):
+        selected = {image for image, row in observed.items() if str(row.get('Name', '')).startswith('nixos-hana-')
+                    and 'Tags' in row and any(tag.get('Key') == scope.tag_key and tag.get('Value') == scope.tag_value
+                                              for tag in ledger.rows(row, 'Tags'))}
+    else:
+        pending = {image: row for image, row in pending.items() if image in creations.registrations}
+        selected = observed.keys() & creations.registrations.keys()
+    candidates = (selected | (pending.keys() - observed.keys())) - keep_images
+    if candidates:
+        reservations = ledger.rows(api.call('describe-instances', '--filters',
+            'Name=image-id,Values=' + ','.join(sorted(candidates)),
+            'Name=instance-state-name,Values=pending,running,shutting-down,stopping,stopped'), 'Reservations')
+        candidates -= {ledger.text(instance, 'ImageId') for row in reservations
+                       for instance in ledger.rows(row, 'Instances')}
+    if not approve_destroy:
+        print(f'remove-images --workload hana: candidates in {api.region}')
+        for image in sorted(candidates):
+            if image in observed:
+                row = observed[image]
+                snapshots = ', '.join(image_snapshots((row,))) or 'none'
+                print(f"{image}  {row.get('Name', 'unknown')}  {row.get('CreationDate', 'unknown')}  snapshots: {snapshots}")
+            else:
+                row = ledger.mapping(pending[image])
+                snapshots = ', '.join(cast(list[str], row['snapshots'])) or 'none'
+                print(f"{image}  {row['name']}  {row['created']}  pending snapshots: {snapshots}")
+        if candidates:
+            print('Verify that each image belongs to this deployment.')
+            print(HANA_IMAGES_APPROVAL)
+        else:
+            print('No unused Hana images or snapshots to remove.')
+        return False
+    if not candidates:
+        return False
+    protected = keep_snapshots.union(image_snapshots(tuple(row for image, row in observed.items()
+                                                           if image not in candidates)))
+    for image in candidates & observed.keys():
+        row = observed[image]
+        snapshots = image_snapshots((row,))
+        if automatic:
+            recorded = ledger.text(creations.registrations, image)
+            snapshots = (recorded,) if recorded in snapshots and recorded in creations.uploads else ()
+        _ = pending.setdefault(image, {'region': api.region, 'image': image,
+            'name': row.get('Name', 'unknown'), 'created': row.get('CreationDate', 'unknown'),
+            'snapshots': list(snapshots)})
+    path.parent.mkdir(parents=True, exist_ok=True)
+    write_text_atomic(path, json.dumps(pending, sort_keys=True) + '\n')
+    for image in sorted(candidates):
+        row = ledger.mapping(pending[image])
+        name = str(row.get('name', ''))
+        snapshots = cast(list[str], row['snapshots'])
+        clear_cost = partial(_clear_hana_snapshot_cost, directory, clock, pause, api.region, name) if (
+            name.startswith('nixos-hana-') and len(snapshots) == 1
+            and not any(other != image and record.get('Name') == name for other, record in observed.items())) else None
+        _ = remove_saved_image(api, path, pending, image, AllSavedImages(), protected_snapshots=protected,
+                               on_snapshot_deletion=clear_cost)
+    return True
+
+
+def remove_saved_image(target: AwsCli, path: Path, images: dict[str, object], identity: str,
+                       scope: AllSavedImages | SupersededCpuImages | HomeCpuImages, *,
+                       protected_snapshots: Collection[str] = (),
+                       on_snapshot_deletion: Callable[[], None] | None = None) -> bool:
+    row = ledger.mapping(images[identity])
+    image = str(row.get('image', ''))
+    if 'snapshots' not in row:
+        matches: tuple[dict[str, object], ...] = ()
+        snapshots: tuple[str, ...] = ()
+        if 'upload' in row:
+            name = ledger.text(row, 'upload')
+            matches = ledger.rows(target.call('describe-images', '--owners', 'self',
+                                              '--filters', 'Name=name,Values=' + name), 'Images')
+            snapshots = tuple(ledger.text(item, 'SnapshotId') for item in cpu_upload_snapshots(target, name))
+            if 'submitted' in row:
+                snapshots += (ledger.text(row, 'submitted'),)
+        elif 'copy_token' in row:
+            tagged = f'Name=tag:{CPU_GATE_COPY_TAG},Values=' + ledger.text(row, 'copy_token')
+            if not image:
+                matches = ledger.rows(target.call('describe-images', '--owners', 'self', '--filters', tagged), 'Images')
+            snapshots = tuple(ledger.text(item, 'SnapshotId') for item in ledger.rows(
+                target.call('describe-snapshots', '--owner-ids', 'self', '--filters', tagged), 'Snapshots'))
+        if matches:
+            if len(matches) != 1:
+                raise ValueError('EC2 returned more than one image for a saved request')
+            image = ledger.text(matches[0], 'ImageId')
+            row['image'] = image
+        if image and not matches:
             try:
-                _ = target.call('deregister-image', '--image-id', image)
+                reply = target.call('describe-images', '--image-ids', image)
             except AwsUnavailable as error:
                 if 'InvalidAMIID.NotFound' not in str(error):
                     raise
-            row['deregistered'] = True
-            write_text_atomic(image_path, json.dumps(images) + '\n')
-        for snapshot in cast(list[str], row['snapshots']):
-            try:
-                _ = target.call('delete-snapshot', '--snapshot-id', snapshot)
-            except AwsUnavailable as error:
-                if 'InvalidSnapshot.NotFound' not in str(error):
-                    raise
-        del images[identity]
-        write_text_atomic(image_path, json.dumps(images) + '\n')
-        changed = True
-    return changed
+            else:
+                matches = ledger.rows(reply, 'Images')
+        row['snapshots'] = list(dict.fromkeys((*snapshots, *image_snapshots(matches))))
+        write_text_atomic(path, json.dumps(images) + '\n')
+    if isinstance(scope, SupersededCpuImages) and (target.region, image) in scope.keep:
+        return False
+    if image and row.get('cpu_gate') is True and not row.get(CPU_IMAGE_REMOVAL_PENDING):
+        row[CPU_IMAGE_REMOVAL_PENDING] = True
+        write_text_atomic(path, json.dumps(images) + '\n')
+    aliases = [key for key, other in images.items() if key == identity or image
+               and ledger.mapping(other).get('image') == image and ledger.mapping(other).get('region') == target.region]
+    snapshots_to_remove = dict.fromkeys(snapshot for key in aliases
+        for snapshot in cast(list[str], ledger.mapping(images[key]).get('snapshots', [])))
+    retained_snapshots = {snapshot for key, other in images.items() if key not in aliases
+        and ledger.mapping(other).get('region') == target.region
+        for snapshot in cast(list[str], ledger.mapping(other).get('snapshots', []))}
+    if image and not row.get('deregistered'):
+        deregister_saved_image(target, image)
+        row['deregistered'] = True
+        write_text_atomic(path, json.dumps(images) + '\n')
+    deleted = [snapshot for snapshot in snapshots_to_remove
+               if snapshot not in retained_snapshots and snapshot not in protected_snapshots]
+    for snapshot in deleted:
+        delete_saved_snapshot(target, snapshot)
+    if deleted and on_snapshot_deletion is not None:
+        on_snapshot_deletion()
+    for key in aliases:
+        del images[key]
+    write_text_atomic(path, json.dumps(images) + '\n')
+    return True
+
+
+def cpu_snapshot_cost_name(region: str, release: str) -> str:
+    return f'cpu-gate-snapshot:{region}:{release}'
+
+
+def hana_snapshot_cost_name(region: str, release: str) -> str:
+    return f'hana-snapshot:{region}:{release}'
+
+
+def _clear_hana_snapshot_cost(directory: Path, clock: Callable[[], float], pause: Callable[[float], None],
+                              region: str, name: str) -> None:
+    book = ledger.CostLedger(directory)
+    if not book.path.exists():
+        return
+    with exclusive(directory / IMAGE_SNAPSHOT_COST_LOCK):
+        inventories = book.read_snapshot().inventories
+        if not inventories:
+            return
+        previous = inventories[-1]
+        resources = {item.name: item.usd_per_month for item in previous.resources}
+        if resources.pop(hana_snapshot_cost_name(region, name), None) is not None:
+            _write_image_cost_inventory(book, previous, resources, clock, pause, 'Hana image removed')
+
+
+IMAGE_SNAPSHOT_COST_LOCK = 'image-snapshot-costs.lock'
+
+
+def _write_image_cost_inventory(book: ledger.CostLedger, previous: ledger.ResourceInventory | None,
+                                resources: Mapping[str, Decimal], clock: Callable[[], float],
+                                pause: Callable[[float], None], reason: str) -> None:
+    now = clock()
+    if previous is not None and previous.at == int(now):
+        pause(previous.at + 1 - now)
+        now = clock()
+    book.record_inventory(ledger.ResourceInventory(int(now),
+        tuple(ledger.PricedResource(name, price) for name, price in resources.items()), reason,
+        builder_removed=previous.builder_removed if previous is not None else False))
+
+
+def record_gate_shared_cost(directory: Path, clock: Callable[[], float], monthly: Decimal, *,
+                            pause: Callable[[float], None]) -> None:
+    """Save the shared cost while the snapshot costs cannot change."""
+    book = ledger.CostLedger(directory)
+    with exclusive(directory / IMAGE_SNAPSHOT_COST_LOCK):
+        inventories = book.read_snapshot().inventories
+        previous = inventories[-1] if inventories else None
+        resources = {item.name: item.usd_per_month for item in previous.resources} if previous is not None else {}
+        resources['gate-shared'] = monthly
+        _write_image_cost_inventory(book, previous, resources, clock, pause, 'gate deployment')
+
+
+def record_cpu_snapshot_costs(directory: Path, clock: Callable[[], float], confirmed: Mapping[str, Decimal], *,
+                              pause: Callable[[float], None] = time.sleep, legacy_image_removed: bool = False) -> None:
+    """Keep confirmed snapshot prices and remove prices for deleted copies."""
+    book = ledger.CostLedger(directory)
+    if not book.path.exists():
+        return
+    with exclusive(directory / IMAGE_SNAPSHOT_COST_LOCK):
+        inventories = book.read_snapshot().inventories
+        if not inventories:
+            return
+        previous = inventories[-1]
+        path = directory / 'regional-images.json'
+        saved = remote.read_record(path) if path.exists() else {}
+        retained = {cpu_snapshot_cost_name(ledger.text(row, 'region'), ledger.text(row, 'release'))
+                    for value in saved.values() if 'release' in (row := ledger.mapping(value))}
+        original = {item.name: item.usd_per_month for item in previous.resources}
+        resources = {name: price for name, price in original.items()
+                     if (not name.startswith('cpu-gate-snapshot:') or name in retained)
+                     and not (legacy_image_removed and name == 'gate-image')}
+        resources.update(confirmed)
+        if resources != original:
+            reason = 'gate image removed' if legacy_image_removed else 'gate deployment'
+            _write_image_cost_inventory(book, previous, resources, clock, pause, reason)
 
 
 def _gate_image_folder_identity(folder: Path) -> tuple[int, int]:
@@ -628,19 +948,14 @@ def remove_gate_images(api: AwsCli, directory: Path, clock: Callable[[], float])
     try:
         original = _gate_image_folder_identity(folder)
     except FileNotFoundError:
+        record_cpu_snapshot_costs(directory, clock, {})
         return False
     except (OSError, RuntimeError, ValueError) as error:
         print(f'kept for a manual removal list: {folder} (teardown, {error})')
         return GateImageRemovalRefused(str(error))
     from scripts.aws_target.gate_box import GATE_IMAGE_OWNER_TAG
     _ = box.cleanup_images(api, {}, GATE_IMAGE_OWNER_TAG)
-    book = ledger.CostLedger(directory)
-    inventories = book.read_snapshot().inventories
-    if inventories and any(item.name == 'gate-image' for item in inventories[-1].resources):
-        previous = inventories[-1]
-        book.record_inventory(ledger.ResourceInventory(int(clock()),
-            tuple(item for item in previous.resources if item.name != 'gate-image'), 'gate image removed',
-            builder_removed=previous.builder_removed))
+    record_cpu_snapshot_costs(directory, clock, {}, legacy_image_removed=True)
     try:
         if _gate_image_folder_identity(folder) != original:
             raise ValueError('the gate-image directory changed during teardown')

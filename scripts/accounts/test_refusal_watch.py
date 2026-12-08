@@ -497,7 +497,7 @@ class RefusalWatchTests(unittest.TestCase):
         probe.assert_called_once()
         self.assertIn("claude2 login renewal failed: probe exited with status 7", first)
         blocked = ("units 1 → claude2 due, claude2's login expired, and a probe session on it failed "
-                   "(probe exited with status 7). Log in on claude2 by hand.")
+                   "(probe exited with status 7). Run claude2 login in a terminal.")
         self.assertIn(blocked, first)
         self.assertNotIn("login renewal failed:", "\n".join(later))
         self.assertEqual(stored_group_labels(path)["units"], "claude1")
@@ -3018,8 +3018,26 @@ class RefusalWatchTests(unittest.TestCase):
         registry = conf.path("models")
         _ = registry.write_text("\n".join((
             "[claude.families]", *(f"{name}={name}" for name in sorted(CLAUDE_FAMILIES)), "",
-            "[producers]", "brain=claude:fable:high", "morty=claude:fable:high", "",
+            "[producer_defaults]", "model=claude:fable:high", "",
             "[production.claude]", f"director={director}:xhigh", "showrunner=opus:high", "")))
+
+    def test_group_model_families_use_role_defaults_and_named_profiles(self) -> None:
+        self.write_models()
+        with conf.path("models").open("a") as registry:
+            _ = registry.write("\n".join((
+                "", "[roles]", "unit=codex:gpt-test:high",
+                "unit.i1716-00e4a339-9-east=claude:sonnet:high", "unit.i1716-00e4a339-9-west=claude:fable:high",
+                "showrunner=claude:haiku:medium", "showrunner.i1716-00e4a339-9-ops=codex:gpt-test:medium",
+                "producer.i1716-00e4a339-9-brain=codex:gpt-test:high", "",
+            )))
+        cases: tuple[tuple[accounts.ClaudeGroup, tuple[str, ...]], ...] = (
+            ("units", ("sonnet", "fable")),
+            ("showrunners", ("haiku",)),
+            ("producers", ("fable",)),
+        )
+        for group, names in cases:
+            with self.subTest(group=group):
+                self.assertEqual(accounts.group_model_families(group), frozenset(refusals.ModelFamily(name) for name in names))
 
     def test_fable_overage_refusal_entry_gives_a_fable_family_refusal_with_its_reset(self) -> None:
         self.write_models()

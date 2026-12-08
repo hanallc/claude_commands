@@ -1,4 +1,5 @@
 """Test AWS CLI error codes and the prices that the AWS page shows."""
+import ast
 from collections.abc import Sequence
 from contextlib import redirect_stderr
 from dataclasses import replace
@@ -9,17 +10,105 @@ from io import StringIO
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
+import sys
 from typing import cast, override
 import unittest
 from unittest import mock
 
+from scripts.alerts import switch
 from scripts.aws_target import aws_target, ledger, plan_identity, price_days, run_cost, spot_table
 from scripts.aws_target.aws_cli import AwsUnavailable, aws_error_code
+from scripts.aws_target.test_machines import machine_entries
 from scripts.aws_target.ledger_test_support import AwsSettingsFixture, CostFixture, account_fixture_path, instant, write_settled_bill
 from scripts.build_targets import target_config
 from scripts.buildlog import cli
 from scripts.lib import conf
+from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.production.fixture_conf_keys import python_key_reads
+
+
+
+class ConfigNumberReaderTests(unittest.TestCase):
+    def test_literal_numeric_readers_match_the_config_notes(self) -> None:
+        root = Path(__file__).resolve().parents[2]
+        paths = subprocess.check_output(
+            ['git', 'ls-files', '-z', 'config/', 'scripts/'], cwd=root, text=True, timeout=TEST_HANG_GUARD_SECS)
+        tracked = [Path(name) for name in paths.split('\0') if name]
+        reader_notes = {'number': '# range:', 'whole': '# whole:'}
+        notes: dict[str, dict[str, str]] = {}
+        for path in tracked:
+            if path.parent == Path('config') and path.suffix == '.conf':
+                for key, setting in conf.settings((root / path).read_text(encoding='utf-8')).items():
+                    note = setting.limit.partition(':')[0] + ':'
+                    if note in reader_notes.values():
+                        notes.setdefault(key, {})[path.name] = note
+
+        # These readers get the config through a helper or a parameter.
+        shared_keys = {
+            ('scripts/build_queue/admission_service.py', 'free_floor_gib'): 'mac_test.conf',
+            ('scripts/hana_instances/hana_instances.py', 'stop_grace_seconds'): 'hana_instances.conf',
+            ('scripts/lib/nix_env.py', 'command_timeout_seconds'): 'nix_env.conf',
+            ('scripts/lint/sweep.py', 'free_floor_gib'): 'mac_test.conf',
+            ('scripts/mac_test/eligibility.py', 'free_floor_gib'): 'mac_test.conf',
+            ('scripts/mac_test/offload.py', 'free_floor_gib'): 'mac_test.conf',
+        }
+        problems: list[str] = []
+        for path in tracked:
+            if (path.parts[0] != 'scripts' or path.suffix not in {'.py', ''}
+                    or path.name.startswith('test_') or path.name.endswith(('_test_support.py', '_fixture.py'))
+                    or {'fixtures', 'tests', 'testdata', 'test_data'}.intersection(path.parts)
+                    or not (root / path).is_file()):
+                continue
+            content = (root / path).read_bytes()
+            if not path.suffix and not re.match(rb'#![^\n]*\bpython[\d.]*\b', content):
+                continue
+            if not re.search(rb'\.\s*(?:number|whole)\b', content):
+                continue
+            resolved: dict[tuple[int, str], str] | None = None
+            for node in ast.walk(ast.parse(content, filename=str(path))):
+                if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
+                    continue
+                expected = reader_notes.get(node.func.attr)
+                if expected is None:
+                    continue
+                key = node.args[0] if node.args else next((kw.value for kw in node.keywords if kw.arg == 'key'), None)
+                if not isinstance(key, ast.Constant) or not isinstance(key.value, str) or key.value not in notes:
+                    continue
+                definitions = notes[key.value]
+                if len(set(definitions.values())) > 1:
+                    if resolved is None:
+                        reads = python_key_reads(str(path), content, set(notes))
+                        resolved = {(read.line, read.setting.key): read.setting.conf_name for read in reads.resolved}
+                    file = resolved.get((key.lineno, key.value), shared_keys.get((str(path), key.value)))
+                    if file is None:
+                        problems.append(f'{path}:{node.lineno}: identify the config file for {key.value}')
+                        continue
+                    definitions = {file: definitions[file]} if file in definitions else {}
+                for file, note in definitions.items():
+                    if note != expected:
+                        problems.append(f'{path}:{node.lineno}: {node.func.attr}({key.value!r}) expects {expected} '
+                                        + f'config/{file} uses {note}')
+        self.assertEqual(problems, [], '\n'.join(problems))
+
+
+class AwsServeTests(unittest.TestCase):
+    def test_serve_runs_one_tick_with_repository_settings(self) -> None:
+        settings = Path(__file__).resolve().parents[2] / 'config' / 'aws_target.conf'
+        values = conf.settings(settings.read_text(encoding='utf-8'))
+        directory = Path('fixture-state')
+        run = mock.Mock(return_value=subprocess.CompletedProcess([], 0))
+        pause = mock.Mock()
+        keep_running = iter((True, False))
+
+        self.assertEqual(aws_target.serve(settings, directory, run=run, pause=pause,
+            keep_running=keep_running.__next__, code_version=lambda: 'fixture-version'), 0)
+
+        run.assert_called_once_with([sys.executable, str(settings.parents[1] / 'scripts/aws_target/aws_target.py'),
+            'tick', '--settings', str(settings), '--directory', str(directory)],
+            timeout=int(values['refresh_timeout_s'].value), check=False, text=True)
+        pause.assert_called_once_with(int(values['refresh_interval_s'].value))
 
 
 class AwsErrorCodeTests(unittest.TestCase):
@@ -57,8 +146,7 @@ class AwsErrorCodeTests(unittest.TestCase):
 class HanaGpuSnapshotTests(CostFixture):
     def test_snapshot_reads_and_displays_hana_gpu_prices(self) -> None:
         self.configure_gate('spot_candidate_regions=us-east-1\n'
-                                  + 'gpu_instance_types=g6.2xlarge\n'
-                                  + 'hana_gpu_instance_types=g4dn.2xlarge g6.2xlarge')
+                                  + 'test_machines=g4dn.2xlarge gpu 8, g6.2xlarge gpu 8')
         now = 1768478400
         reads: list[str] = []
 
@@ -82,7 +170,8 @@ class HanaGpuSnapshotTests(CostFixture):
         self.assertEqual(reads.count('g4dn.2xlarge'), 1)
         prices = ledger.read_spot_prices(self.state)
         self.assertEqual({price.usd_per_hour for price in prices if price.instance_type == 'g4dn.2xlarge'}, {Decimal('.52')})
-        _, gpu = spot_table.spot_tables(self.state, now, settings_path=self.settings).prices
+        _, gpu = spot_table.spot_tables(self.state, now, conf.read_or_repository('cloud_gate'),
+            settings_path=self.settings).prices
         self.assertEqual(gpu.rows[0][gpu.headers.index('g4dn.2xlarge')], '0.5200')
 
 
@@ -128,7 +217,7 @@ class HoursGapPolicyTests(CostFixture):
     def setUp(self) -> None:
         super().setUp()
         self.configure('region=us-east-2\ncost_explorer_interval_seconds=1\n')
-        self.configure_gate('instance_types.default=m7a.8xlarge\n')
+        self.configure_gate('machines=m7a.8xlarge cpu 32\n')
         end = instant('2026-01-15T00:00:00Z')
         book = ledger.CostLedger(self.state)
         with book.transaction():
@@ -152,6 +241,17 @@ class HoursGapPolicyTests(CostFixture):
             self.replace('cost_explorer_unchanged_reads', '2')
             self.assertEqual(aws_target.hours_gap_notices(self.settings, self.state, clock=lambda: self.now), 0)
             notice.assert_called_once()
+
+    def test_a_notice_kept_for_the_next_batch_counts_as_sent(self) -> None:
+        # List 2249: send.py keeps a message for bob's next batch; the hourly service failed and sent it again each hour.
+        for header, code, accepted in (('SENT: delivered', 0, True), ('KEPT: saved for the next batch to bob', 0, True),
+                                       ('QUEUED: queued for bob', 1, True), ('FAILED: no route', 3, False),
+                                       ('HELD: waits for review', 4, False)):
+            with self.subTest(header=header):
+                answer = subprocess.CompletedProcess(['send.py'], code, header + '\n', '')
+                with (mock.patch.object(switch, 'allowed', return_value=True),
+                      mock.patch.object(subprocess, 'run', return_value=answer)):
+                    self.assertEqual(aws_target.send_hours_gap('fixture notice', 5), accepted)
 
     def test_unreadable_settlement_policy_sends_no_gap_notice(self) -> None:
         self.remove('cost_explorer_unchanged_reads')
@@ -268,8 +368,8 @@ class SpotPlacementTests(CostFixture):
     @override
     def setUp(self) -> None:
         super().setUp()
-        self.configure_gate('regions=' + ' '.join(self.regions) + '\ninstance_types.default='
-                                 + ' '.join(self.types))
+        self.configure_gate('regions=' + ' '.join(self.regions) + '\nmachines='
+                                 + machine_entries(self.types))
         self.credential_file = self.root / '.config/aws-build/credentials'
         self.credential_file.parent.mkdir(parents=True)
         self.credential_file.touch()
@@ -467,7 +567,7 @@ class TurnOnPriceReadTests(CostFixture):
     @override
     def setUp(self) -> None:
         super().setUp()
-        self.configure_gate('enabled=on\nspot_candidate_regions=us-east-1')
+        self.configure_gate('spot_candidate_regions=us-east-1')
         self.reads = []
         self.starts = []
         _ = self.enterContext(mock.patch.object(plan_identity, 'plan_credentials',
@@ -492,6 +592,13 @@ class TurnOnPriceReadTests(CostFixture):
     def test_the_tick_starts_one_read_when_no_quota_row_is_current(self) -> None:
         self.tick()
         self.assertEqual(self.starts, [(self.settings, self.state)])
+
+    def test_the_tick_refreshes_the_account_with_only_hana_gpu_on(self) -> None:
+        self.configure_targets('enabled.claude-aws=off\nenabled.hana-aws=off\nenabled.hana-gpu=on')
+        with mock.patch.object(aws_target.AccountRefresh, 'refresh_charges') as charges:
+            self.tick()
+        self.assertEqual(self.starts, [(self.settings, self.state)])
+        charges.assert_called_once()
 
     def test_the_tick_starts_no_read_while_a_quota_row_is_current(self) -> None:
         _ = (self.state / 'spot-prices.json').write_text(json.dumps({'prices': [], 'regions': [

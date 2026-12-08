@@ -30,6 +30,14 @@ class KeyException:
 
 
 @dataclass(frozen=True)
+class KeyPatternException:
+    path: str
+    pattern: str
+    reason: str
+    until: ExceptionLifetime | RemoveInPhase
+
+
+@dataclass(frozen=True)
 class ReaderException:
     path: str
     reads: tuple[str, ...]
@@ -80,11 +88,6 @@ READER_EXCEPTIONS: tuple[ReaderException, ...] = (
         "Read config/design_roles/designer.md as data.", ExceptionLifetime.PERMANENT,
     ),
     ReaderException(
-        "scripts/aws_target/hana_render.py", ("build_folders.conf", "build_targets.conf", "copies.conf", "hana_aws.conf"),
-        "Read build_folders.conf, build_targets.conf, copies.conf and hana_aws.conf to render settings for a guest host.",
-        ExceptionLifetime.PERMANENT,
-    ),
-    ReaderException(
         "scripts/direct/pass_record.py", ("direct.conf",),
         "Hash the exact bytes of config/direct.conf.",
         ExceptionLifetime.PERMANENT,
@@ -102,7 +105,6 @@ READER_EXCEPTIONS: tuple[ReaderException, ...] = (
     *(
         ReaderException(path, (file.rsplit("/", 1)[-1],), f"Read {file} as data.", ExceptionLifetime.PERMANENT)
         for path, file in (
-            ("scripts/direct/simplify_result.py", "config/review/simplify.md"),
             ("scripts/hooks/post-tool-use-random-ack.sh", "config/acknowledgements.txt"),
             ("scripts/hooks/session-start-ste.py", "config/simplified-technical-english.md"),
             ("scripts/hooks/stop-context-deferral.py", "config/context_deferral_patterns.txt"),
@@ -136,18 +138,6 @@ VARIABLE_EXCEPTIONS: tuple[VariableException, ...] = (
 
 LITERAL_INVENTORY: tuple[TunableLiteral | ExternalLiteral | InternalLiteral, ...] = (
     InternalLiteral(
-        "scripts/accounts/accounts.py", "MODEL_TAIL_BLOCK_BYTES",
-        "Read each transcript tail in fixed chunks.",
-    ),
-    InternalLiteral(
-        "scripts/accounts/accounts.py", "_MODEL_EDGE_BYTES",
-        "Hash a fixed sample at each end of the cached prefix.",
-    ),
-    InternalLiteral(
-        "scripts/accounts/accounts.py", "_MODEL_CACHE_ENTRY_BYTES",
-        "Keep a fixed size ceiling for each cached scan entry.",
-    ),
-    InternalLiteral(
         "scripts/agents/detached_runs.py", "LIVE_RUN_LIMIT_REACHED",
         "The detached runner returns this status when it reaches the live run limit.",
     ),
@@ -160,16 +150,16 @@ LITERAL_INVENTORY: tuple[TunableLiteral | ExternalLiteral | InternalLiteral, ...
         "Read the nextest tail in fixed chunks.",
     ),
     InternalLiteral(
-        "scripts/aws_target/hana_protocol.py", "CONTROL_MAX_BYTES",
-        "The Hana control message format has a fixed size limit.",
+        "scripts/aws_target/gpu_size_trial.py", "ARCHIVE_SINGLE_PUT_BYTES",
+        "Use one PUT for archives up to 5 GB.",
     ),
     InternalLiteral(
-        "scripts/aws_target/hana_protocol.py", "COMMAND_ENVELOPE_RESERVE_BYTES",
-        "Reserve space for the Hana control envelope.",
+        "scripts/aws_target/gpu_size_trial.py", "ARCHIVE_PART_BYTES",
+        "The uploader and cost calculation use the same fixed 128 MiB part size.",
     ),
     InternalLiteral(
-        "scripts/aws_target/hana_result.py", "RESULT_MAX_BYTES",
-        "The Hana result sender and receiver share this message size limit.",
+        "scripts/aws_target/gpu_size_trial.py", "GPU_CLOSURE_COPY_PART_BYTES",
+        "The regional copy uses 1 GiB parts, raised to stay within the 10,000-part S3 limit.",
     ),
     InternalLiteral(
         "scripts/aws_target/ledger.py", "_GATE_JOURNAL_TAIL_BYTES",
@@ -288,6 +278,10 @@ LITERAL_INVENTORY: tuple[TunableLiteral | ExternalLiteral | InternalLiteral, ...
         "Bound the bytes read from a saved batch record while the origin ledger is locked.",
     ),
     InternalLiteral(
+        "scripts/production/the_list.py", "LIST_POST_MAX_BYTES",
+        "Bound a List page request; the CLI keeps each saved description editable within it.",
+    ),
+    InternalLiteral(
         "scripts/review_links/new_item_dialog.py", "MAX_REQUEST_ID_LENGTH",
         "Bound the request ID that identifies a submission.",
     ),
@@ -358,8 +352,23 @@ KEY_FORM_FILES: tuple[FileException, ...] = (
 KEY_FORM_KEYS: tuple[KeyException, ...] = tuple(
     KeyException(f"config/{stem}.conf", key, reason, until)
     for stem, reason, until, keys in (
+        ("build_targets", "Lane keys use repository names as recorded.", ExceptionLifetime.PERMANENT, (
+            "lanes.mac.cargo-liner",
+            "lanes.natedev.cargo-liner",
+            "lanes.natedev.cargo-liner-port",
+            "lanes.natedev.cargo-liner-tile",
+            "lanes.natedev.cargo-liner-tile-58h",
+            "lanes.natedev.hana_catalyst-assembly",
+            "lanes.natedev.hana_catalyst-cables",
+            "lanes.natedev.hana_catalyst-merge-gate",
+            "lanes.natedev.hana_catalyst-spacetime-praxis",
+            "lanes.natedev.tool-based-ui-frame-time",
+            "lanes.natedev.tool-based-ui-geometry-material",
+            "lanes.natedev.tool-based-ui-startup",
+            "lanes.natedev.tool-based-ui-trunk",
+            "lanes.natedev.widget-enhancements",
+        )),
         ("build_admission", "The build queue uses hyphenated program and repository names.", ExceptionLifetime.PERMANENT, (
-            "max_runs.natedev.cargo-liner",
             "peak_hold_seconds.test-affected",
             "program_first_peak_gib.hand-made",
             "program_first_peak_gib.rust-analyzer",
@@ -463,17 +472,6 @@ KEY_FORM_KEYS: tuple[KeyException, ...] = tuple(
             "linux_only.cargo-liner",
             "offload_exclude..claude",
         )),
-        ("producer_map", "The producer map uses project UUIDs as keys.", ExceptionLifetime.PERMANENT, (
-            "20b0427d-945b-4c40-bb24-a6bec83dd648",
-            "439f9cfc-4aef-41ce-931a-c7abac39327e",
-            "450ac99b-caed-49ba-8c6f-29016df421ab",
-            "49511209-add0-40d2-8c53-bca664aaa852",
-            "51505394-82db-43d3-a528-136f4ee38d7a",
-            "96b016bf-87cf-4a19-af7a-77425852c2e2",
-            "b6374931-fe3a-4f6d-96b7-ad20415a8346",
-            "e404d92e-8cc6-4714-952f-528c8de5cb7c",
-            "e46c8ba2-9fde-4b71-b1ee-c1d87ad1f850",
-        )),
         ("statusline", "The colors use role, background, and model names.", ExceptionLifetime.PERMANENT, (
             "background.codex-pair",
             "model.claude-fable-5-1",
@@ -486,6 +484,13 @@ KEY_FORM_KEYS: tuple[KeyException, ...] = tuple(
         )),
     )
     for key in keys
+)
+
+KEY_FORM_PATTERNS: tuple[KeyPatternException, ...] = (
+    KeyPatternException(
+        "config/producer_map.conf", r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",
+        "producer_map.py set adds rows keyed by staff UUIDs.", ExceptionLifetime.PERMANENT,
+    ),
 )
 
 SECTION_FILES: tuple[FileException, ...] = (

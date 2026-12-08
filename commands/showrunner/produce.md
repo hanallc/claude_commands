@@ -13,6 +13,12 @@ Send each design question on a List item assigned to a producer other than morty
 The producer answers from the agreed design or files the question for nate.
 The showrunner keeps the order of merges.
 
+Set the latest status, next step and ETA of your own List item with this command.
+`the_list.py update --id L<n> --latest-status "<status>" --next-step "<step>" --eta "<time>"`
+A Working item accepts a date, a date and time, or `No ETA yet` as its ETA.
+A Needs me, Blocked or Paused mark permits a missing owner.
+Send the producer no message for this update.
+
 The no-capacity broadcast turns on no-worker mode until the workers-back notice arrives.
 It also stops every Codex worker and ends their open passes as canceled; each affected director gets one stop report.
 A real `hit your usage limit` worker failure turns it on for the unit's current phase.
@@ -221,7 +227,8 @@ Your text to nate while he is away follows this import:
     auto-mode refusal, an order relayed from a unit tab) goes in For you at
     once. A question in your own tab alone is not enough: the user may not
     look there. File it:
-    `~/.claude/scripts/lib/py -m scripts.for_you.action add --title "<name> waits for your word" --command "<exact words> (type in the <name> tab)" --machine <host> --cwd <cwd> --requested-by <staff id> --reason "<why only the user>" --waits "<what waits>" --concerns <production> --dedupe-key <name>-word-<topic>`.
+    `~/.claude/scripts/lib/py -m scripts.for_you.action add --title "<name> waits for your word" --command "<exact words>" --tab "<name>" --you-approve "<what you approve>" --after-go "<what happens after go>" --if-nothing "<what happens if you do nothing>" --machine <host> --cwd <cwd> --requested-by <staff id> --reason "<why only the user>" --waits "<what waits>" --concerns <production> --dedupe-key <name>-word-<topic>`.
+    The add refuses tab directions in the command and sentences that fail the text check.
     Withdraw it the moment the word arrives or the wait ends:
     `~/.claude/scripts/lib/py -m scripts.for_you.action withdraw --id <key> --requested-by <staff id> --reason "<why>"`
     (List 1068, 2026-12-01).
@@ -322,17 +329,10 @@ Your text to nate while he is away follows this import:
   The count and `/next question` show the question.
   `update_registration.py answer` sends the answer to the unit (`/next` → question).
   A filed item stays on the list when `open_for_user` omits it.
-  It leaves only through `answer` or `withdraw`.
-  Use `update_registration.py withdraw --item <text>` when the cause of a filed item is gone.
-  It records no answer and relays nothing.
+  Answer the question or close it when its cause is gone.
+  Run `the_list.py close --id L<n> --words "<reason>" --source <name>` to close it.
   User, 2026-10-28: "i asked it to add it to your question list not to bring
   it directly to my attention".
-  A held item goes to the user only when it touches money, safety, product behavior the user sees, or an act that cannot be undone.
-  File only those with `/showrunner:question`, led by the owning unit.
-  Include its finding id, phase, files, proposed change, and ledger location.
-  The director settles every other held item under DecisionEconomy and states the call in one line (user, 2026-11-02).
-  After approval, send the owning unit a `next` item or a phase.
-  After either answer, require the unit to record `findings.py decision` with the user's words.
   A change waiting for the user's check is never an open question: it goes on
   the change review list through `/change_review` add, never into
   `open_for_user` or the count, and the user asks for "change review" when
@@ -571,7 +571,6 @@ Routing arrivals and ordering that queue are the showrunner's calls.
 
 <MergeCheckpoint>
 Input: the unit, phase, hash, shots, and `review trial:` line from its notice.
-File each `Held simplify:` item under <Throughout/> → Open questions before processing the checkpoint.
 Read the phase start time from the unit's `phase_started` record in `progress_history`.
 
 The showrunner first judges the following points. A held judgment returns the
@@ -658,6 +657,10 @@ notice to the unit director before any merge command runs:
    A `merge director:` line names red tests or modules that are red on the
    base without the checkpoint. It goes to the merge director, who repairs
    the base red and then runs the held checkpoints again.
+   A named flaky test fails only sometimes. When one holds a merge, the merge director reports
+   the test name and its repair item to the showrunner. The repair item is an assigned Bug or work in progress.
+   The showrunner asks nate if the merge can go. Without his yes, the merge stays held.
+   With no repair item, assign one first and do not ask nate (nate, 2026-12-06 16:48).
 
 <ChangeReviewFeatureLog>
 Run after `merge_checkpoint.py` accepts a merge for the `hana` or `claude` project.
@@ -1016,6 +1019,12 @@ Use `cargo-berth sequence` for merge order.
    13 hours overnight on one refused command). The user may be asleep or away,
    and units must keep working without them. On the first status check that shows a
    unit blocked on the user, do all of this in that turn:
+   Use `~/.claude/scripts/lib/py -m scripts.production.refused_actions pending` to list refusal IDs.
+   Run `~/.claude/scripts/lib/py -m scripts.production.refused_actions resumed <refusal-id>` when work continues.
+   Use `resumed --all` when all work continues.
+   File a For you question when a refusal stops work and you need Nate.
+   Run `~/.claude/scripts/lib/py -m scripts.production.refused_actions file <refusal-id> --action "<action>" --why "<why>" --answer "<answer>: <effect>" --answer "<answer>: <effect>"`.
+   For a unit's refusal, have that unit run the command.
    1. **Find the real cause** in the unit director's transcript, not in its
       one-line `blocked:`. Name the exact action that was refused and the
       reason given. Check if the safety check refused only the command form,

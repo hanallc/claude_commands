@@ -9,6 +9,7 @@ from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager, suppress
 from datetime import datetime, timezone
 import faulthandler
+import fcntl
 from functools import partial
 import json
 import os
@@ -92,21 +93,39 @@ with patch.object(remote, "this_machine", return_value=machine), \
 '''
 
 OFFLOAD_COMMAND_STUB = r'''
+if [[ ${0##*/} == ssh && ${!#} == *' publication-unmanaged '* ]]; then
+    exec "$MAC_TEST_STUB_DIR/check-staff-publication" "$@"
+fi
 if [[ ${0##*/} == ssh && ${!#} == *'mac_queue_run.py hold-offload-folder '* ]]; then
     MAC_TEST_ZERO_HELD_STATUS=1 exec "$MAC_TEST_STUB_DIR/fixed-folder-holder" "${!#}"
 fi
 ''' + COMMAND_STUB
 
+CHECK_STAFF_PUBLICATION = '''
+from pathlib import Path
+import shlex
+import sys
+
+from scripts.production.fake_ssh import STAFF_COMMAND, publication_reply
+
+command = shlex.split(sys.argv[-1])
+if command[:2] != STAFF_COMMAND:
+    raise SystemExit("unexpected staff publication command")
+reply = publication_reply(command[2:], sys.argv[-2], Path(__file__).parent.parent)
+sys.stdout.write(reply.stdout)
+sys.stderr.write(reply.stderr)
+raise SystemExit(reply.status)
+'''
+
 
 def write_mac_target_registry(directory: Path, settings_name: str, *, stall_timeout_seconds: int = 120) -> None:
-    _ = (directory / "build_targets.conf").write_text(
+    _ = write_config_fixture(directory / "build_targets.conf",
         "targets=mac\n"
         + "kind.mac=ssh\n"
         + "platform.mac=macos\n"
         + f"settings.mac={settings_name}\n"
         + UNREACHABLE_WAIT_LINES
         + stall_timeout_lines(stall_timeout_seconds),
-        encoding="utf-8",
     )
 
 
@@ -474,6 +493,7 @@ class OffloadCommandFixture(OffloadHangBudgetFixture):
         self.bin_directory: Path = Path()
         self.config_path: Path = Path()
         self.result_path: Path = Path()
+        self.mac_enabled: str = "on"
         self.environment: dict[str, str] = {}
         self.config: dict[str, str] = {}
         self.fixture: CommandFixture = {
@@ -535,6 +555,7 @@ class OffloadCommandFixture(OffloadHangBudgetFixture):
         write_shell(stub, OFFLOAD_COMMAND_STUB)
         (self.stub_directory / "scripts").symlink_to(SCRIPT.resolve().parent.parent, target_is_directory=True)
         self.write_executable(self.stub_directory / "fixed-folder-holder", FIXED_FOLDER_HOLDER)
+        self.write_executable(self.stub_directory / "check-staff-publication", CHECK_STAFF_PUBLICATION)
         for name in ("ssh", "rsync", "gh", "systemd-run"):
             (self.bin_directory / name).symlink_to(stub)
         self.write_executable(self.bin_directory / "pgrep", "raise SystemExit(1)\n")
@@ -542,7 +563,6 @@ class OffloadCommandFixture(OffloadHangBudgetFixture):
         self.config = {
             "mirror_root": "~/" + FIXTURE_MIRROR_ROOT,
             "mirror_busy_backoff_s": "120",
-            "offload": "on",
             "host": "mac",
             "connect_timeout_s": "6",
             "probe_timeout_s": "300",
@@ -686,29 +706,32 @@ class OffloadCommandFixture(OffloadHangBudgetFixture):
             return ["--assignment-file", str(assignment_file)]
 
     def end_fixture_placements(self, *, keep: str = "") -> None:
-        """End each unused grant of this test process, except the grant of episode keep.
+        """Cancel waits and unused grants from fixture assignment files.
 
-        Every in-process command has this process as its coordinator, and this process stays alive.
-        The service keeps one grant per Mac scope current (List 519), so an unused grant that never
-        ends makes the next grant for its scope wait for ever (List 737). A coordinator exit ends it.
-        A grant can also come after its command ended, for example after a busy attempt. So a
-        command that asks for a new grant ends the earlier grants first, and while it waits.
+        The fixture supplies these assignments without a Verify coordinator.
+        It must end the retry wait when the adapter command ends.
         """
         admission = caller_admission(self, self.root, self.environment)
         with self.protect_wait("unused fixture placements to end"), admission.loop_turn():
-            unused = [saved for key in admission.server.current_assignments.values()
-                      if (saved := admission.server.assignments.get(key)) is not None
-                      and saved.assignment.owner.pid == os.getpid() and saved.assignment.episode != keep
-                      and isinstance(saved.state, placement.CurrentAssignment)
-                      and isinstance(saved.permission, placement.PermissionAvailable)]
-            for saved in unused:
-                _ = admission.server.handle_request(wire.CancelPlacement(
-                    uuid.uuid4().hex, saved.assignment.episode, saved.assignment.owner, "the command ended"))
+            server = admission.server
+            waiting = cast(Callable[[wire.PlacementRequest], bool], getattr(server, "_placement_waiting"))
+            for episode, request in tuple(server.placement_requests.items()):
+                if (episode == keep or request.owner.pid != os.getpid()
+                        or not (self.root / f"assignment-{episode}.json").is_file()):
+                    continue
+                key = server.current_assignments.get(episode, "")
+                saved = server.assignments.get(key)
+                unused = (saved is not None and isinstance(saved.state, placement.CurrentAssignment)
+                          and isinstance(saved.permission, placement.PermissionAvailable))
+                if unused or waiting(request):
+                    _ = server.handle_request(wire.CancelPlacement(
+                        uuid.uuid4().hex, episode, request.owner, "the command ended"))
 
     def write_executable(self, path: Path, source: str) -> None:
         write_python_tool(path, source)
 
     def sync_config(self) -> None:
+        _ = write_config_fixture(self.config_path.with_name("build_targets.conf"), f"enabled.mac={self.mac_enabled}\n")
         ready = self.config_path.with_suffix(".ready")
         _ = write_config_fixture(ready, "".join(f"{name}={value}\n" for name, value in self.config.items()), template="mac_test")
         lines = ready.read_text().splitlines()
@@ -940,10 +963,14 @@ raise SystemExit(offload.main())
 
     def events(self) -> list[CommandEvent]:
         path = self.stub_directory / "events.jsonl"
-        if not path.exists():
+        try:
+            stream = path.open(encoding="utf-8")
+        except FileNotFoundError:
             return []
-        events = [cast(CommandEvent, json.loads(line))
-                  for line in path.read_text(encoding="utf-8").splitlines()]
+        with stream:
+            fcntl.flock(stream, fcntl.LOCK_SH)
+            contents = stream.read()
+        events = [cast(CommandEvent, json.loads(line)) for line in contents.splitlines()]
         for event in events:
             if event["command"] == "ssh" and "copies.py mirror-use " in event["args"][-1]:
                 event["args"] = mirror_use_payload(self, event["args"])
@@ -1028,9 +1055,12 @@ raise SystemExit(offload.main())
             command, cwd = HANA_COMMAND_PATTERN, HANA_CWD_PATTERN
         self.assertIn(f"mirror_command_pattern={shlex.quote(command)}\n", remote)
         self.assertIn(f"mirror_file_pattern={shlex.quote(cwd)}\n", remote)
-        self.assertIn('pgrep -u "$(id -u)" -f "$mirror_command_pattern"', remote)
-        self.assertIn('lsof -n -P -a -u "$(id -u)" -d cwd -Fpn', remote)
-        self.assertIn("awk -v pattern=\"$mirror_file_pattern\" '/^p/ { pid = substr($0, 2) } $0 ~ pattern { print pid }'", remote)
+        self.assertIn('uid=$(id -u) || return 1', remote)
+        self.assertIn('pgrep -u "$uid" -f "$mirror_command_pattern"', remote)
+        self.assertIn('lsof -n -P -a -u "$uid" -d cwd -Fpn', remote)
+        self.assertIn('MAC_FILE_PATTERN="$mirror_file_pattern" awk', remote)
+        self.assertIn('/^p/ { pid = substr($0, 2) }', remote)
+        self.assertIn('$0 ~ ENVIRON["MAC_FILE_PATTERN"] { print pid }', remote)
         self.assertNotIn("pkill", remote)
         self.assertNotIn("PIPESTATUS", remote)
         self.assertNotIn(FIXTURE_MIRROR_ROOT + "/", remote.replace(FIXTURE_MIRROR_PATTERN + "/", ""))

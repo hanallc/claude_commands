@@ -32,9 +32,9 @@ def _usage() -> str:
   agents restart [ACCOUNT] [--all] [--dry-run] [--only ID[,ID...]] [--here]
   agents stop SESSION [--dry-run] | --all [--dry-run] [--only ID[,ID...]] [--account ACCOUNT]
   agents remove-stray NAME SESSION
-  agents transfer NAME [--model MODEL --effort EFFORT]
-  agents add-producer NAME [--model MODEL] [--effort EFFORT] [--job TEXT]
-  agents {set_model.COMMAND} {set_model.ARGUMENTS}   (example: {example})
+  agents transfer NAME
+  agents add-producer NAME [--job TEXT]
+  agents {set_model.COMMAND} {set_model.ARGUMENTS} [OPTIONS]   (example: {example})
 """
 
 if __name__ == "__main__" and sys.argv[1:2] == ["status"]:
@@ -62,7 +62,7 @@ from typing import Literal, TypedDict, NamedTuple, NotRequired, cast
 from uuid import uuid4
 from urllib.parse import unquote, urlsplit
 
-from scripts.accounts import accounts, role_map, session_state
+from scripts.accounts import accounts, role_map
 from scripts.build_hold import override_guard
 from scripts.buildlog import repository as build_repository
 from scripts.herdr import herdr_types
@@ -95,10 +95,11 @@ from scripts.production.production_doc import (
 from scripts.production.production_names import MERGE_CHECKOUT_FIELD, NOTES_DIRECTORY
 from scripts.production.session_staff import production_merge_git
 from scripts.production.unit_move import RenameRefused, read_json, write_json
-from scripts.lib import merged_branch, origin_deletion, scratch, time_limit
+from scripts.lib import finished_output, merged_branch, origin_deletion, scratch, time_limit
 from scripts.lib.atomic_file import sync_folder, write_bytes_atomic, write_text_atomic
 from scripts.worktree import worktree_records, worktrees
 from scripts.agents import (
+    code_mode,
     producer_lifecycle,
     producer_transfer,
     restart,
@@ -149,6 +150,8 @@ class CommandLine(argparse.Namespace):
     producer: str = ""
     model: str = ""
     effort: str = ""
+    request_id: str = ""
+    preview_id: str = ""
     job: str = ""
 
 
@@ -241,16 +244,7 @@ def _cancel_closed_worker_passes(row: staff.StaffRow, stopped: stop_resume.NotRu
                 return _result_code(stop_resume.StopUnproved(stopped.session_id, observed.reason))
             if isinstance(observed, herdr.LiveConversation):
                 return _result_code(stop_resume.StopFailed(stopped.session_id, "the worker resumed before pass cancellation"))
-            directories = worker_panes.worker_run_directories(record, scanned=scanned)
-            known_runs = {run.resolve() for run in runs}
-            known_runs.update(Path(run).resolve() for folders in scanned.values() for run in folders)
-            known_runs.update(run.resolve() for folders in directories.by_worker.values() for run in folders)
-            known_runs.update(member.run.path.resolve() for member in record.rows if isinstance(member.run, staff.OpenRun))
-            status_runs = tuple(sorted(known_runs))
-            detached_directories = unit_runs.LauncherRunDirectories({**directories.by_worker, current.id: status_runs}, scanned)
-            detached = session_state.running_detached_work(record, worker_runs=detached_directories)
-            ownership = progress_history.VerifyAssignmentStatusOwnership(
-                status_runs, detached.staff_ids | detached.unreadable_workers)
+            detached, ownership = worker_panes.assignment_status_evidence(record, current.id, runs, scanned=scanned)
             ended = (sum(cancellation.count for cancellation in progress_history.cancel_worker_passes_in_runs(
                 runs, current.id, status_ownership=ownership))
                      if has_open else 0)
@@ -541,7 +535,8 @@ def _message(row: staff.StaffRow, text: str, *, require_live: bool = False,
         result = restart_support.MessageUnconfirmed(kind="unconfirmed", reason=str(error))
     accepted = (restart_support.message_was_accepted(result) if key else restart_support.message_was_delivered(result))
     if not accepted:
-        print(f"anomaly: {row.name}: continuation delivery: {result}", file=sys.stderr)
+        purpose = "pause notice" if text == review_hold.PAUSE_NOTICE else "continuation delivery"
+        print(f"anomaly: {row.name}: {purpose}: {result}", file=sys.stderr)
     return result
 
 
@@ -740,10 +735,12 @@ def _lifecycle(options: CommandLine) -> int:
                     continue
                 pause = row.paused
                 if isinstance(pause, staff.Paused):
-                    if not _paused_resume_needs_message(row):
+                    takeover_pending = row.kind in ("unit", "showrunner") and isinstance(
+                        stop_resume.pending_director_opening(row), code_mode.PendingDirectorOpening)
+                    if takeover_pending or not _paused_resume_needs_message(row):
                         result = stop_resume.resume(str(row.id), why=why, to=options.to, keep_workers=pause.keep_workers)
                         code = max(code, _result_code(result))
-                        if not isinstance(result, stop_resume.ClaudeUp):
+                        if row.kind in ("unit", "showrunner") or not isinstance(result, stop_resume.ClaudeUp):
                             continue
                         started = result
                     status = _deliver_pending_resume(staff.begin_resume(row.id, pause), started=started)
@@ -828,18 +825,19 @@ def _parse_command(arguments: list[str]) -> CommandLine:
     _ = command.add_argument("session", metavar="SESSION")
     command = commands.add_parser("transfer")
     _ = command.add_argument("producer", metavar="NAME")
-    _ = command.add_argument("--model", default="")
-    _ = command.add_argument("--effort", default="")
     command = commands.add_parser("add-producer")
     _ = command.add_argument("producer", metavar="NAME")
-    _ = command.add_argument("--model", default="")
-    _ = command.add_argument("--effort", default="")
     _ = command.add_argument("--job", default="")
     example = SET_MODEL_EXAMPLE.format(command=set_model.COMMAND)
-    command = commands.add_parser(set_model.COMMAND, description=f"Example: {example}")
-    _ = command.add_argument("role", metavar="ROLE")
-    _ = command.add_argument("model", metavar="MODEL")
-    _ = command.add_argument("effort", metavar="EFFORT", nargs="?", default="")
+    model_command = commands.add_parser(
+        set_model.COMMAND, usage="%(prog)s [-h] ROLE MODEL [EFFORT]", description=f"Example: {example}")
+    _ = model_command.add_argument("role", metavar="ROLE")
+    _ = model_command.add_argument("model", metavar="MODEL")
+    _ = model_command.add_argument("effort", metavar="EFFORT", nargs="?", default="")
+    _ = model_command.add_argument("--account", help="Check the selected numbered account with --dry-run.")
+    _ = model_command.add_argument("--request-id", default="", help="Identify the request.")
+    _ = model_command.add_argument("--preview-id", default="", help="Submit or retry with the same preview ID and request ID.")
+    _ = model_command.add_argument("--dry-run", action="store_true", help="Print the preview.")
     for verb in ("pause", "exit", "resume"):
         command = commands.add_parser(verb)
         selection = command.add_mutually_exclusive_group(required=True)
@@ -895,7 +893,10 @@ def _parse_command(arguments: list[str]) -> CommandLine:
     _ = command.add_argument("--proc-start", required=True)
     _ = command.add_argument("--who", required=True)
     _ = command.add_argument("--session", dest="account", required=True)
-    return parser.parse_args(arguments, namespace=CommandLine())
+    options = parser.parse_args(arguments, namespace=CommandLine())
+    if options.command == set_model.COMMAND and options.account is not None and not options.dry_run:
+        model_command.error("--account requires --dry-run")
+    return options
 
 
 def _save_held_sessions(options: CommandLine) -> int:
@@ -1062,7 +1063,8 @@ def main(argv: list[str] | None = None) -> int:
     options = _parse_command(arguments)
     if options.command == set_model.COMMAND:
         try:
-            return set_model.run(options.role, options.model, options.effort)
+            return set_model.run(options.role, options.model, options.effort, account=options.account or "",
+                                 request_id=options.request_id, preview_id=options.preview_id, dry_run=options.dry_run)
         except (OSError, ValueError, conf.Unusable, staff.StaffRefused) as error:
             return set_model.report_error(error)
     locks = ExitStack()
@@ -1080,9 +1082,9 @@ def main(argv: list[str] | None = None) -> int:
         if options.command == "remove-stray":
             return remove_stray_producer(options.producer, options.session)
         if options.command == "transfer":
-            return producer_transfer.transfer(options.producer, model=options.model, effort=options.effort)
+            return producer_transfer.transfer(options.producer)
         if options.command == "add-producer":
-            return producer_lifecycle.add(options.producer, model=options.model, effort=options.effort, job=options.job)
+            return producer_lifecycle.add(options.producer, job=options.job)
         if options.command == "reboot":
             from scripts.agents import reboot
 
@@ -1180,8 +1182,10 @@ def retirement_run(argv: list[str], cwd: Path | None = None, *, settings: conf.C
     if isinstance(settings, UseConfiguredValue):
         settings = conf.read("production")
     environment = {key: value for key, value in os.environ.items() if key != "CLAUDE_CODE_SESSION_ID"}
-    return subprocess.run(argv, pass_fds=staff.operation_fds(), cwd=cwd, env=environment, capture_output=True, text=True, check=False,
-                          timeout=retirement_command_seconds(settings))
+    descriptors = staff.operation_fds()
+    with build_folders.child_publication_descriptors((), descriptors) as inherited:
+        return subprocess.run(argv, pass_fds=inherited, cwd=cwd, env=environment, capture_output=True,
+                              text=True, check=False, timeout=retirement_command_seconds(settings))
 
 
 def retirement_seconds_remaining() -> float:
@@ -1947,6 +1951,7 @@ def retirement_remove(unit: RetiringUnit, checked: RetirementCheck, *, settings:
         return [str(error)]
     if os.path.lexists(unit.worktree):
         raise RetirementDeferred(f"{unit.worktree}: the worktree still exists")
+    finished_output.submit_unused_folder_sweep(unit.production.checkout)
     if not unit.branch:
         return []
     if (rebasing := retirement_rebase(unit, settings=settings)) is not None:
@@ -2032,6 +2037,8 @@ class LocalUnitOutcome(TypedDict):
     cleanup_refused: NotRequired[bool]
     work_kept: NotRequired[bool]
     active_retry: NotRequired[bool]
+    publication_required: NotRequired[bool]
+    retirement_removal: NotRequired[object]
 
 
 def retirement_legacy_merge_branch(owner: staff.StaffRow) -> str:
@@ -2070,7 +2077,8 @@ def retirement_journal(row: staff.StaffRow) -> Path:
 
 def unit_remote_command(action: str, row: staff.StaffRow, record: staff.StaffSnapshot,
                         *, merge_branch: str = "", finish_step: bool = False,
-                        why: str | None = None, merge_tips: tuple[str, ...] = ()) -> LocalUnitOutcome:
+                        why: str | None = None, merge_tips: tuple[str, ...] = (),
+                        origin: staff.RetiredUnitOrigin | None = None) -> LocalUnitOutcome:
     """Run machine-bound work and require an attributed remote answer."""
     location = row.worktree
     assert not isinstance(location, staff.WorktreeUnfilled)
@@ -2079,10 +2087,14 @@ def unit_remote_command(action: str, row: staff.StaffRow, record: staff.StaffSna
     try:
         if unit_machine_is_local(location.machine):
             raise ValueError(f"worktree belongs to this machine: {location.machine}")
-        payload = {"action": action, "identity": str(row.id), "finish_step": finish_step, "merge_branch": merge_branch,
+        payload: dict[str, object] = {"action": action, "identity": str(row.id),
+                                      "finish_step": finish_step, "merge_branch": merge_branch,
                    "merge_tips": merge_tips, "rows": [member.to_json() for member in record.rows]}
         if why is not None:
             payload["why"] = why
+        if origin is not None:
+            payload["origin"] = {"machine": origin.machine, "checkout": str(origin.checkout),
+                                 "tip": origin.tip if isinstance(origin.tip, str) else None}
         status, output = run_remote(["_unit-local"], stdin=json.dumps(payload), limit=remote.WhileLinkAlive(kind="while link alive"))
         if status == 255:
             raise ValueError(f"cannot reach {location.machine} or read its command status")
@@ -2104,6 +2116,13 @@ def unit_remote_command(action: str, row: staff.StaffRow, record: staff.StaffSna
             if not isinstance(active_retry, bool):
                 raise ValueError("remote command did not classify the retirement journal")
             result["active_retry"] = active_retry
+        if action == "retired-check" and status == 0:
+            required = fields.get("publication_required")
+            if not isinstance(required, bool):
+                raise ValueError("remote command did not classify the checkout publication")
+            result["publication_required"] = required
+        if action == "retired-remove" and status == 0:
+            result["retirement_removal"] = fields.get("retirement_removal")
         result["code"] = status
         if action == "retire-complete" and status and fields.get("cleanup_refused") is not True:
             report_retirement_cleanup(row, "Remote cleanup is incomplete", result["output"] or "the worktree host returned an error")
@@ -2156,10 +2175,13 @@ def retirement_staff(row: staff.StaffRow, expected: staff.StaffSnapshot) -> staf
 def retirement_member_locks(row: staff.StaffRow, record: staff.StaffSnapshot) -> Generator[None]:
     with ExitStack() as locks:
         try:
+            location = row.worktree
+            if not isinstance(location, staff.WorktreeUnfilled):
+                _ = locks.enter_context(build_folders.hold_checkout_publication(location.path))
             _ = locks.enter_context(staff.slot_operation(row.id, row.name))
             for worker in record.find(kind="worker", parent=row.id):
                 _ = locks.enter_context(staff.slot_operation(worker.id, worker.name))
-        except staff.StaffRefused as error:
+        except (OSError, ValueError, staff.StaffRefused) as error:
             raise RetirementDeferred(str(error)) from error
         yield
 
@@ -2269,10 +2291,33 @@ def unit_local_command() -> int:
                 if fields["action"] == "retired-check":
                     check_retired_checkout(location)
                     check_peer_retired_branch(location, saved, cast(list[str], fields["merge_tips"]))
-                    if isinstance(saved, LegacyRetirementJournal) and not complete_legacy_retirement(row, record, saved):
-                        raise RetirementRefused("pane cleanup is incomplete")
+                    names = build_folders.checkout_publication_names(location.path)
+                    with build_folders.hold_publication_names(names):
+                        if isinstance(saved, LegacyRetirementJournal) and not complete_legacy_retirement(row, record, saved):
+                            raise RetirementRefused("pane cleanup is incomplete")
+                    result["publication_required"] = bool(names)
                 elif isinstance(saved, LegacyRetirementJournal):
                     _ = forget_retirement_journal(row.id, row.name)
+                result["code"] = 0
+            elif fields["action"] == "retired-remove":
+                if not isinstance(location, staff.RemovedWorktree):
+                    raise ValueError("retirement requires a retired staff row")
+                raw_origin = fields["origin"]
+                match raw_origin:
+                    case {"machine": str(machine), "checkout": str(checkout), "tip": str(tip)}:
+                        origin = staff.RetiredUnitOrigin(machine, Path(checkout), tip)
+                    case {"machine": str(machine), "checkout": str(checkout), "tip": None}:
+                        origin = staff.RetiredUnitOrigin(machine, Path(checkout), staff.OriginBranchAbsent())
+                    case _:
+                        raise ValueError("invalid retired unit origin")
+                if not origin.checkout.is_absolute():
+                    raise ValueError("the retirement origin checkout must be absolute")
+                merge_tips = cast(list[str], fields["merge_tips"])
+                with build_folders.hold_checkout_publication(location.path):
+                    check_retired_checkout(location)
+                    saved = read_legacy_retirement_journal(row, location)
+                    check_peer_retired_branch(location, saved, merge_tips)
+                    result["retirement_removal"] = staff.remove_retired_unit(row, origin).to_json()
                 result["code"] = 0
             elif fields["action"] == "retire-complete":
                 retirement = finish_retirement_on_worktree_host(row)
@@ -2793,7 +2838,7 @@ def check_retired_checkout(location: staff.RemovedWorktree) -> None:
 
 
 def check_peer_retired_branch(location: staff.RemovedWorktree, saved: NoRetirementJournal | LegacyRetirementJournal,
-                              merge_tips: list[str]) -> None:
+                              merge_tips: Sequence[str]) -> None:
     assert isinstance(location.branch, staff.ParkedBranch)
     branch = location.branch.value
     if isinstance(saved, LegacyRetirementJournal) and (checkout := Path(saved.facts["checkout"])).is_absolute():
@@ -3671,46 +3716,52 @@ def remove_retired_record(unit: RetiringUnit, location: staff.RemovedWorktree, r
     if not isinstance(location.branch, staff.ParkedBranch):
         raise RetirementRefused(f"{unit.name}: the retired record has no branch")
     local = unit_machine_is_local(location.machine)
-    saved = NoRetirementJournal()
-    if local:
-        check_retired_checkout(location)
-        saved = read_legacy_retirement_journal(row, location)
-        if isinstance(saved, LegacyRetirementJournal) and not complete_legacy_retirement(row, record, saved):
-            return RetirementResult.REFUSED
-
-    run = partial(retirement_git, unit, settings=settings)
-    tips = merged_branch.read_tips(run, unit.branch)
-    targets = (merged_branch.read_tips(run, unit.production.merge_branch)
-               if tips.commits() or not local else merged_branch.BranchTips())
-    peer_status = 0
-    if not local:
-        peer_status = unit_remote_command("retired-check", row, record,
-            merge_tips=tuple(dict.fromkeys(tip for _, tip in targets.commits())))["code"]
-    refused = retired_branch_refusals(unit, tips, targets, settings=settings)
-    if refused:
-        print("\n".join(f"refused: {reason}" for reason in refused))
-    if peer_status or refused:
-        return RetirementResult.REFUSED
-    origin = staff.RetiredUnitOrigin(local_machine(), unit.production.checkout,
-                                    tips.origin.commit if isinstance(tips.origin, merged_branch.PresentTip)
-                                    else staff.OriginBranchAbsent())
-    removal = staff.remove_retired_unit(row, origin)
-    if isinstance(removal, staff.RetiredUnitRemovalRefused):
-        match removal.reason:
-            case staff.RetiredUnitRemovalFailure.MEMBERS_CHANGED:
-                raise retirement_race(row, "The unit changed before retirement")
-            case staff.RetiredUnitRemovalFailure.MEMBER_BUSY:
-                report_retirement_deferred(row, removal.detail)
-                return RetirementResult.PENDING
-            case staff.RetiredUnitRemovalFailure.CHECK_FAILED:
-                raise staff.StaffRefused(removal.detail)
-            case staff.RetiredUnitRemovalFailure.WRITE_UNCONFIRMED:
-                print(f"{unit.name}: {removal.detail}. Run agents retire {row.id} again.")
+    with ExitStack() as publication:
+        saved = NoRetirementJournal()
+        if local:
+            _ = publication.enter_context(build_folders.hold_checkout_publication(location.path))
+            check_retired_checkout(location)
+            saved = read_legacy_retirement_journal(row, location)
+            if isinstance(saved, LegacyRetirementJournal) and not complete_legacy_retirement(row, record, saved):
                 return RetirementResult.REFUSED
-    if not local:
-        _ = unit_remote_command("retired-forget-journal", row, record)
-    elif isinstance(saved, LegacyRetirementJournal):
-        _ = forget_retirement_journal(row.id, row.name)
+
+        run = partial(retirement_git, unit, settings=settings)
+        tips = merged_branch.read_tips(run, unit.branch)
+        targets = (merged_branch.read_tips(run, unit.production.merge_branch)
+                   if tips.commits() or not local else merged_branch.BranchTips())
+        merge_tips = tuple(dict.fromkeys(tip for _, tip in targets.commits()))
+        peer = (unit_remote_command("retired-check", row, record, merge_tips=merge_tips) if not local else None)
+        refused = retired_branch_refusals(unit, tips, targets, settings=settings)
+        if refused:
+            print("\n".join(f"refused: {reason}" for reason in refused))
+        if refused or (peer is not None and peer["code"]):
+            return RetirementResult.REFUSED
+        origin = staff.RetiredUnitOrigin(local_machine(), unit.production.checkout,
+                                        tips.origin.commit if isinstance(tips.origin, merged_branch.PresentTip)
+                                        else staff.OriginBranchAbsent())
+        if peer is not None and peer.get("publication_required"):
+            outcome = unit_remote_command("retired-remove", row, record, origin=origin, merge_tips=merge_tips)
+            if outcome["code"]:
+                return RetirementResult.REFUSED
+            removal = staff.read_retired_unit_removal(row.id, outcome.get("retirement_removal"))
+        else:
+            removal = staff.remove_retired_unit(row, origin)
+        if isinstance(removal, staff.RetiredUnitRemovalRefused):
+            match removal.reason:
+                case staff.RetiredUnitRemovalFailure.MEMBERS_CHANGED:
+                    raise retirement_race(row, "The unit changed before retirement")
+                case staff.RetiredUnitRemovalFailure.MEMBER_BUSY:
+                    report_retirement_deferred(row, removal.detail)
+                    return RetirementResult.PENDING
+                case staff.RetiredUnitRemovalFailure.CHECK_FAILED:
+                    raise staff.StaffRefused(removal.detail)
+                case staff.RetiredUnitRemovalFailure.WRITE_UNCONFIRMED:
+                    print(f"{unit.name}: {removal.detail}. Run agents retire {row.id} again.")
+                    return RetirementResult.REFUSED
+        if not local:
+            _ = unit_remote_command("retired-forget-journal", row, record)
+        elif isinstance(saved, LegacyRetirementJournal):
+            _ = forget_retirement_journal(row.id, row.name)
     if isinstance(removal, staff.RetiredUnitRemoved):
         print(f"{unit.name}: retired record removed")
         return resume_retired_copy_cleanup(row.id, removal.cleanup)
@@ -4394,16 +4445,38 @@ def _unit_rename_target(value: str, old_name: str, new_name: str) -> str | None:
             or unit_names.swap_stem(value, new_name, new_name))
 
 
+def _unit_rename_folder(row: staff.StaffRow, name: str) -> tuple[Path, Path]:
+    if isinstance(row.worktree, staff.WorktreeUnfilled):
+        raise RenameRefused(f"{row.name}: the staff worktree is unfilled")
+    folder = row.worktree.path.expanduser().resolve()
+    layout = worktrees.unit_rename_destination(folder, row.name, name)
+    target = _unit_rename_target(folder.name, row.name, name) if row.name != name else folder.name
+    return folder, layout or (folder.with_name(target) if target is not None else folder)
+
+
+def _unit_rename_names(row: staff.StaffRow, name: str,
+                       pending: unit_move.PendingRename | None) -> frozenset[build_folders.PublicationName]:
+    names = () if pending is None else unit_move.folder_publication_names(pending.source, pending.destination)
+    if isinstance(row.worktree, staff.WorktreeUnfilled):
+        return frozenset(names)
+    if row.worktree.machine != remote.local_machine():
+        raise RenameRefused(f"{row.name}: run rename on {row.worktree.machine}")
+    return frozenset((*names, *unit_move.folder_publication_names(*_unit_rename_folder(row, name))))
+
+
 def rename_apply_unit(request: RenamePlan) -> RenamePlan:
-    with staff.row_operation(str(request.member.id)):
+    names = _unit_rename_names(request.member, request.name, unit_move.pending_rename(request.member.id))
+    with build_folders.hold_publication_names(names, wait=True), staff.row_operation(str(request.member.id)):
         record = staff.snapshot()
         if (row := record.by_id(request.member.id)) is None:
             raise ValueError(f"{request.member.id}: no unit staff row")
+        pending = unit_move.pending_rename(row.id)
+        if _unit_rename_names(row, request.name, pending) != names:
+            raise RenameRefused(f"{row.name}: the unit location changed during rename lock acquisition")
         changed = row.name != request.name
         if changed:
             staff.validate_unit_name_for_write(request.name)
         replaced_pending = False
-        pending = unit_move.pending_rename(row.id)
         if pending is not None and (pending.name != request.name or isinstance(request.move, UnitBranchMove)
                                     and request.move.branch != pending.branch):
             if not unit_move.rename_unstarted(record, row, pending):
@@ -4419,10 +4492,9 @@ def rename_apply_unit(request: RenamePlan) -> RenamePlan:
             else:
                 if row.worktree.machine != remote.local_machine():
                     raise ValueError(f"{row.name}: run rename on {row.worktree.machine}")
-                folder = row.worktree.path.expanduser().resolve()
+                folder, destination = _unit_rename_folder(row, request.name)
                 layout_destination = worktrees.unit_rename_destination(folder, row.name, request.name)
                 target = _unit_rename_target(folder.name, row.name, request.name) if changed else folder.name
-                destination = layout_destination or (folder.with_name(target) if target is not None else folder)
                 unit_move.require_move_destination(record, row, destination)
                 checkout = unit_move.move_checkout(record, row)
                 branch = unit_move.checked_out_branch(checkout) if checkout.exists() else ""
