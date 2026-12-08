@@ -445,7 +445,8 @@ def main(arguments: list[str]) -> int:
         source = build_folders.verified_main_checkouts().get(repo)
         if source is None:
             raise worktrees.UnknownRepoWord(f"repo name is not approved: {repo}")
-        snapshot = worktrees.staff_record()
+        snapshot = worktrees.make_staff_record()
+        _ = worktrees.require_make_owner(unit, snapshot)
         finished = finished_worktrees(source, checkout.resolve(), unit, snapshot)
         if not finished:
             root = build_folders.build_root()
