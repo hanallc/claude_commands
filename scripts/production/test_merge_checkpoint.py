@@ -242,7 +242,7 @@ class MergeCheckpointTests(MergeCheckpointFixture):
         self.env["BUILDLOG_GATE_TARGETS"] = "natedev"
         queue = self.root / "queue"
         queue.mkdir()
-        registry = "targets=natedev\nlanes.natedev.origin=unlimited\n"
+        registry = "targets=natedev\nlanes.natedev.origin=99\n"
         for folder in (self.root, queue):
             _ = write_config_fixture(folder / "build_targets.conf", registry)
         _ = caller_admission(self, queue, self.env)
@@ -944,7 +944,8 @@ if "-E" not in args:
                 if outcome == "batch":
                     self.write(self.other, "src/beta.txt", "local batch item\n")
                     _ = self.git("add", "src/beta.txt", cwd=self.other)
-                    _ = self.git("commit", "-m", "beta work", cwd=self.other)
+                    _ = self.git("commit", "-m", "beta work",
+                                 "-m", "Change-Review: none — batch fixture", cwd=self.other)
                     _ = self.git("push", "origin", "beta-branch", cwd=self.other)
                     beta_tip = self.git("rev-parse", "HEAD", cwd=self.other)
                     flags = ("--started", STARTED, "--review-trial", TRIAL, "--delivers", DELIVERS)
@@ -1016,7 +1017,8 @@ if "-E" not in args:
                 if failure == "rustfmt missing module":
                     self.write(self.checkout, rust_file, "fn work() {}\n")
                     _ = self.git("add", rust_file)
-                    _ = self.git("commit", "-m", "Add alpha module")
+                    _ = self.git("commit", "-m", "Add alpha module",
+                                 "-m", "Change-Review: none — Rust module fixture")
                     _ = self.git("merge", "--ff-only", self.git("rev-parse", "HEAD"), cwd=self.unit)
                 self.write(self.checkout, "local-only.txt", "local commit must survive\n")
                 _ = self.git("add", "local-only.txt")
@@ -1030,7 +1032,8 @@ if "-E" not in args:
                 progress = "still waiting for memory (47 min): place 8 in line"
                 if failure == "rustfmt missing module":
                     _ = self.git("rm", rust_file, cwd=self.unit)
-                    _ = self.git("commit", "-m", "Remove alpha module", cwd=self.unit)
+                    _ = self.git("commit", "-m", "Remove alpha module",
+                                 "-m", "Change-Review: none — Rust module fixture", cwd=self.unit)
                     checkpoint = self.git("rev-parse", "HEAD", cwd=self.unit)
                     _ = self.git("push", "origin", "alpha-branch", cwd=self.unit)
                 else:
@@ -1234,7 +1237,8 @@ raise SystemExit(1)
 
         self.write(self.other, "crates/alpha/imported.txt", "other production\n")
         _ = self.git("add", "crates/alpha/imported.txt", cwd=self.other)
-        _ = self.git("commit", "-m", "checkpoint(other): already on another production", cwd=self.other)
+        _ = self.git("commit", "-m", "checkpoint(other): already on another production", cwd=self.other,
+                     fixture_trailer=False)
         foreign = self.git("rev-parse", "HEAD", cwd=self.other)
         _ = self.git("push", "origin", "HEAD:refs/heads/other-production", cwd=self.other)
         _ = self.git("fetch", "origin", cwd=self.unit)
@@ -2017,7 +2021,8 @@ raise SystemExit(1)
         first = self.run_checkpoint(self.checkpoint())
         self.assertEqual(first.process.returncode, 0, first.process.stderr + first.process.stdout)
         first_log = self.log.read_bytes()
-        sha = self.checkpoint(content="alpha repair\n", subject="repair alpha")
+        sha = self.checkpoint(content="alpha repair\n",
+                              subject="repair alpha\n\nChange-Review: none — repair fixture")
         failure = self.state / "fail-review_regime.py"
         failure.touch()
 

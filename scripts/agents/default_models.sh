@@ -17,7 +17,7 @@ list_skills() {
         seen="$seen $key"
         echo "$key"
     done < <(
-        _models_config_section_values assignments
+        _agents_operator_assignment_rows --include-roles
         for task in $(_agents_shadowed_tasks); do
             printf '%s\n' "$task"
         done
@@ -287,6 +287,10 @@ elif [[ "$#" -eq 2 ]]; then
             [[ "$pair" == *:* ]] || pair="$pair:"
             if [[ "$family" != claude && "$family" != codex ]]; then
                 printf 'ERROR: unknown or ambiguous model %s.\n' "${pair%%:*}" >&2
+                return 1
+            fi
+            if [[ "$family" == codex ]] && _agents_migrated_production "$fn"; then
+                _agents_pinned_error "$fn" claude
                 return 1
             fi
             if agents_set_role_profile "$role_key" "$family:$pair"; then

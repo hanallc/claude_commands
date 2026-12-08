@@ -1,6 +1,6 @@
 """The console Accounts page draws the accounts board table."""
 from __future__ import annotations
-from scripts.lint.memory_test_support import copy_config_fixture, write_config_fixture
+from scripts.lint.memory_test_support import write_config_fixture
 
 from collections import Counter
 from collections.abc import Callable
@@ -42,7 +42,7 @@ from scripts.message import session_records
 from scripts.production import staff
 from scripts.review_links import accounts_page, console_theme, console_tune, new_item_dialog, page_frame, serve
 from scripts.review_links.server_test_support import started_review_server
-from scripts.review_links.setting_controls_test_support import assert_shared_switches
+from scripts.review_links.setting_controls_test_support import assert_shared_switches, copy_console_config_fixture
 from scripts.whoami import account, agent_accounts, github_unlock, note_file, quota_state, run_out, usage_store
 from scripts.whoami.account_test_support import create_claude_account, stored_room
 from scripts.whoami.credit_accounts_test_support import CLAUDE_CREDIT_CASES, hold_credit_accounts
@@ -61,6 +61,13 @@ LOGIN_CARD_SETTINGS = (
     "# whole: 1..\nlogin_peer_read_timeout_seconds=30\n"
     "# whole: 1..\nlogin_card.error_days=2\n"
     "# whole: 1..\nlogin_card.warning_days=6\n"
+)
+
+
+DOCUMENT_JOB_PROFILES = (
+    ("design_roles.codex.{role}", "[assignments]\ndesign_roles=codex\n"
+     + "[design_roles.codex]\ndesigner=astra:{effort}\nreviewer=astra:xhigh\n"),
+    ("roles.{role}.model", "[roles]\ndesigner.model=codex:astra:{effort}\nreviewer.model=codex:astra:xhigh\n"),
 )
 
 
@@ -753,9 +760,8 @@ class AccountsPageTests(unittest.TestCase):
         _ = self.enterContext(patch.object(usage_store, "store_file", return_value=scratch / "home" / "usage.json"))
         _ = self.enterContext(patch.object(moves, "store_file", return_value=scratch / "moves.jsonl"))
         source_config = Path(__file__).resolve().parents[2] / "config"
-        _ = copy_config_fixture(source_config, configuration)
+        _ = copy_console_config_fixture(source_config, configuration)
         registry = configuration / "models.conf"
-        _ = shutil.copyfile(source_config / registry.name, registry)
         _ = write_config_fixture(configuration / "accounts.conf", ACCOUNT_SETTINGS + LOGIN_CARD_SETTINGS)
         _ = write_config_fixture(configuration / "console.conf", PAGE_STATUS_SETTINGS)
         _ = write_config_fixture(configuration / "review_links.conf", "page_refresh_seconds=15\naccounts_page_seconds=30\n")
@@ -5068,6 +5074,11 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
     def test_shared_move_form_previews_and_submits_accounts_and_profiles(self) -> None:
+        for source, profiles in DOCUMENT_JOB_PROFILES:
+            with self.subTest(source=source):
+                self.assert_shared_move_form(source.format(role="designer"), profiles)
+
+    def assert_shared_move_form(self, source: str, profiles: str) -> None:
         prefix = f"i1716-{uuid4().hex}-4"
         registry = self.review_root.parent / "staff.json"
         _ = registry.write_text(staff.StaffSnapshot(()).encode(), encoding="utf-8")
@@ -5081,12 +5092,12 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
             next_moves.ClaudeGroupMove(f"{prefix}-saved-move", "units", 4.5, 0, "claude2", AT)))
         with (patch.dict(os.environ, {"STAFF_FILE": str(registry)}),
               patch.object(accounts, "read_status", return_value=reading)):
-            rendered = accounts_page.page(profile_revision=1)
             models = Path(os.environ["MODELS_CONFIG_FILE"])
-            defaults = models.read_text(encoding="utf-8")
-            _ = models.write_text(defaults + "\n[roles]\ndesigner.model=codex:astra:medium\n", encoding="utf-8")
+            _ = models.write_text(profiles.format(effort="xhigh"), encoding="utf-8")
+            rendered = accounts_page.page(profile_revision=1)
+            _ = models.write_text(profiles.format(effort="medium"), encoding="utf-8")
             saved_settings = accounts_page.page(profile_revision=2).decode()
-            _ = models.write_text(defaults, encoding="utf-8")
+            _ = models.write_text(profiles.format(effort="xhigh"), encoding="utf-8")
             later_settings = accounts_page.page(profile_revision=3).decode()
         initial = accounts_page.AccountsRender(rendered, 0.5, 200).with_recent_times((0.5,)).decode()
         setup = MENU_SETUP.replace("FRESH_PAGE", json.dumps(initial).replace("</", "<\\/"))
@@ -5107,7 +5118,7 @@ const producer={
 };
 const designer={
  id:prefix+'-design-id',name:prefix+'-design',group:'designer',profile_key:'designer',
- account:'',profile:'codex:astra:xhigh',source:'design_roles.codex.designer',override:false
+ account:'',profile:'codex:astra:xhigh',source:FIXTURE_SOURCE,override:false
 };
 const previews=[], applies=[], receiptReads=[], receipts=new Map();
 let previewRows=[], resultRows=[];
@@ -5136,7 +5147,7 @@ window.accountsMoveAdapter={
   return receipts.get(operation_id);
  }
 };
-</script>""".replace("FIXTURE_PREFIX", json.dumps(prefix))
+</script>""".replace("FIXTURE_PREFIX", json.dumps(prefix)).replace("FIXTURE_SOURCE", json.dumps(source))
         probe = r"""<script>
 (async()=>{
  const failures=[], check=(ok,message)=>{if(!ok) failures.push(message);};
@@ -5192,8 +5203,8 @@ window.accountsMoveAdapter={
   freshPage=SAVED_SETTINGS;
   await refresh();
   check(!initialJob.isConnected && jobSetting().textContent==='codex:astra:medium' &&
-   jobSetting().title==='roles.designer.model' && !receipt(designer,'saved'),
-   'the refreshed server setting changes without a receipt');
+   jobSetting().title===designer.source && !receipt(designer,'saved'),
+   'F010: the refreshed server setting changes without a receipt');
   freshPage=initialPage;await refresh();
 
   previewRows=unitMembers.map(unit=>row(unit,actual,'claude2','unit','account-rev'));
@@ -5466,7 +5477,7 @@ window.accountsMoveAdapter={
    previews.at(-1)?.request.scope.member===worker.id,'the next preview follows the new inherited default');
   cancel();
 
-  const nextJob={...row(designer,updatedDefault,'','roles.designer.model',2),next_job:true};
+  const nextJob={...row(designer,updatedDefault,'',designer.source,2),next_job:true};
   previewRows=[nextJob];
   document.querySelector('[data-move-profile-key="designer"]').click();
   choose(profile(),updatedDefault);await flush();
@@ -5539,6 +5550,13 @@ window.accountsMoveAdapter={
         self.assertEqual(results, [[]], str(results))
 
     def test_document_jobs_show_local_counts_and_names_independently_of_the_peer(self) -> None:
+        models = Path(os.environ["MODELS_CONFIG_FILE"])
+        for source, profiles in DOCUMENT_JOB_PROFILES:
+            with self.subTest(source=source):
+                _ = models.write_text(profiles.format(effort="xhigh"), encoding="utf-8")
+                self.assert_document_job_counts_and_names(source)
+
+    def assert_document_job_counts_and_names(self, source: str) -> None:
         prefix = f"i1716-{uuid4().hex}-4"
         showrunner = staff.StaffRow(staff.StaffId(str(uuid4())), "showrunner", f"{prefix}-showrunner", staff.StaffRoot(),
                                     current_session=staff.StaffId(str(uuid4())))
@@ -5661,8 +5679,9 @@ window.accountsMoveAdapter={
         self.assertNotIn("held", markup.casefold())
         self.assertIn(f"1 paused ({reviewer.name})", available)
         for role in ("designer", "reviewer"):
+            setting = source.format(role=role)
             self.assertIn(f'<li data-job-profile="{role}"><strong>{role}</strong> '
-                          + f'<span data-job-setting title="design_roles.codex.{role}">codex:astra:xhigh</span>', available)
+                          + f'<span data-job-setting title="{setting}">codex:astra:xhigh</span>', available)
         roles = no_capacity.split('aria-label="Roles"', 1)[1].split("</table>", 1)[0]
         for role in ("workers", "designer", "reviewer"):
             with self.subTest(finding="F005", role=role):

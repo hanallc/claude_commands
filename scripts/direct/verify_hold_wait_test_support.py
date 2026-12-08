@@ -433,8 +433,8 @@ exit "$status"
         _ = (self.fixture.root / "build_targets.conf").write_text(
             f"targets={targets}\nkind.natedev=local\nplatform.natedev=linux\nenabled.natedev=on\n"
             + f"kind.mac=ssh\nplatform.mac=macos\nsettings.mac={settings.name}\nenabled.mac=on\n"
-            + f"lanes.natedev.{self.fixture.root.name.lower()}=unlimited\n"
-            + f"lanes.mac.{self.fixture.root.name.lower()}=1\nlanes.natedev.fixture=unlimited\n"
+            + f"lanes.natedev.{self.fixture.root.name.lower()}=99\n"
+            + f"lanes.mac.{self.fixture.root.name.lower()}=1\nlanes.natedev.fixture=99\n"
             + UNREACHABLE_WAIT_FIXTURE)
         self.fixture.environment["BUILD_TARGETS_SCRIPT"] = str(TARGETS)
 

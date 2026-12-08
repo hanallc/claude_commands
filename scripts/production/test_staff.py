@@ -2874,6 +2874,27 @@ class StaffTests(StaffCommandTestCase):
             self.assertFalse(staff.delivery_recorded(producer.id, expired))
             self.assertTrue(staff.delivery_recorded(producer.id, recent))
 
+    def test_assignment_delivery_import_preserves_newer_proof_and_skips_live_rows(self) -> None:
+        prefix = f"i1716-{uuid4().hex[:8]}-3"
+        showrunner = fixture_member("showrunner", name=f"{prefix}-showrunner")
+        unit = fixture_member("unit", name=f"{prefix}-director", parent=showrunner.id)
+        member = fixture_member("worker", name=f"{prefix}-review", parent=unit.id)
+        now = datetime.now(timezone.utc)
+        prepared = staff.PendingDelivery("prepared", 1, staff.DeliveryPhase.PREPARED)
+        started = staff.PendingDelivery("started", 1, staff.DeliveryPhase.STARTED, started_at=now)
+        rejected = replace(started, proof="rejected", proof_at=now + timedelta(seconds=1))
+        accepted = staff.DeliveryReceiptEvidence(now + timedelta(seconds=1))
+        for key, evidence in (("prepared", prepared), ("started", started), ("rejected", rejected), ("accepted", accepted)):
+            with self.subTest(key=key):
+                self.assertEqual(staff.import_assignment_delivery(member.id, key, evidence), evidence)
+                self.assertEqual(staff.import_assignment_delivery(member.id, key, evidence), evidence)
+                self.assertEqual(staff.assignment_delivery_evidence(member.id, key), evidence)
+        self.assertEqual(staff.import_assignment_delivery(member.id, "rejected", started), rejected)
+        self.assertEqual(staff.import_assignment_delivery(member.id, "accepted", started), accepted)
+        live = staff.rename(member.id, f"live-{prefix}")
+        self.assertEqual(staff.import_assignment_delivery(live.id, "accepted", accepted), staff.DeliveryEvidenceUnavailable.ROLE_CHANGED)
+        self.assertEqual(staff.authority_snapshot().by_id(live.id), live)
+
     def test_remote_producer_clone_records_the_source_and_launch_in_one_write(self) -> None:
         started = datetime(2026, 12, 6, tzinfo=timezone.utc)
         self.ssh_log.touch()

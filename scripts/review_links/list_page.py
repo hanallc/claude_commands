@@ -38,6 +38,7 @@ from scripts.review_links.review_actions import ListFeedbackDelivery as ListFeed
 from scripts.statusline import rebuild_row
 
 PAGE_PATH = page_frame.LIST_PAGE_PATH
+STUDIO_CARD_PATH = review_actions.STUDIO_CARD_PATH
 COUNTS_QUERY = "counts=1"
 REVIEW_UNAVAILABLE = "Linked review status unavailable"
 COUNTS_AND_LINKS_QUERY = COUNTS_QUERY + "&linked-reviews=1"
@@ -62,6 +63,7 @@ HEADERS = ("#", FIELD_LABELS["owner"], FIELD_LABELS["producer"], FIELD_LABELS["e
 # The characters before the first scheme letter can belong to the previous URL.
 ITEM_URL_BOUNDARY = re.compile(r'[\s<>"]|(?<![A-Za-z0-9+.-])[0-9+.-]*(?P<scheme>[A-Za-z][A-Za-z0-9+.-]*)://')
 BRACKETED_URL_HOST = re.compile(r"https?://[^/?#\[\]]*\[[^/?#\[\]]+\]", re.IGNORECASE)
+RELATIVE_REVIEW_URL = re.compile(r"(?m)^[ \t]*(/console/(?:review(?:\.html)?[?#]|studio/card\?|\?page=(?:review|studio)&)[^\s<>]+)[ \t]*$")
 
 
 class ItemUrlMatch(NamedTuple):
@@ -104,7 +106,7 @@ def http_item_url_matches(text: str) -> Iterable[ItemUrlMatch]:
 
 
 def has_item_link_text(text: str) -> bool:
-    return '://' in text or has_picture_link_text(text)
+    return '://' in text or '/console/' in text or has_picture_link_text(text)
 
 
 def has_picture_link_text(text: str) -> bool:
@@ -114,12 +116,14 @@ def has_picture_link_text(text: str) -> bool:
 
 def item_url_matches(text: str) -> Iterable[ItemUrlMatch]:
     http = http_item_url_matches(text)
-    if not has_picture_link_text(text):
+    pictures = tuple(picture_links.relative_picture_links(text)) if has_picture_link_text(text) else ()
+    reviews = tuple((match.start(1), match[1]) for match in RELATIVE_REVIEW_URL.finditer(text)) if '/console/' in text else ()
+    if not pictures and not reviews:
         yield from http
         return
-    pictures = (ItemUrlMatch(start, url, urlsplit(url)) for start, url in picture_links.relative_picture_links(text))
+    relative = (ItemUrlMatch(start, url, urlsplit(url)) for start, url in (*pictures, *reviews))
     end = 0
-    for link in sorted((*http, *pictures), key=lambda match: match.start):
+    for link in sorted((*http, *relative), key=lambda match: match.start):
         if link.start >= end:
             yield link
             end = link.start + len(link.text)
@@ -128,6 +132,37 @@ def item_url_matches(text: str) -> Iterable[ItemUrlMatch]:
 def item_url_html(url: str, label: str, css: str = "item-url") -> str:
     return (f'<a class="{css}" href="{html.escape(url)}" target="_blank" rel="noopener">'
             + html.escape(label) + '</a>')
+
+
+def studio_review_href(match: ItemUrlMatch) -> str:
+    """Use the Studio card route on the host named by the saved link."""
+    saved = route = match.address
+    if saved.path.rstrip("/") in ("/console", "/console/console.html", "/console/index.html"):
+        query = parse_qs(saved.query)
+        if query.get("page") != ["review"] or not query.get("at.review"):
+            return match.text
+        try:
+            route = urlsplit(query["at.review"][0])
+        except ValueError:
+            return match.text
+        if route.netloc and (route.scheme, route.netloc) != (saved.scheme, saved.netloc):
+            return match.text
+        if route.path == STUDIO_CARD_PATH:
+            card = urlsplit(console.place_url("studio", route.path + "?" + route.query))
+            return saved._replace(path=card.path, query=card.query, fragment="").geturl()
+    if route.path.removesuffix(".html") != "/console/review":
+        return match.text
+    query = parse_qs(route.query)
+    fragment = parse_qs(route.fragment)
+    for fields, field in ((query, "jump"), (query, "item"), (query, "body"), (fragment, "jump"), (fragment, "item")):
+        key = fields.get(field)
+        if key:
+            if len(key) != 1:
+                return match.text
+            shown_id = field == "item" and fragment.get("item-kind", query.get("item-kind")) == ["id"]
+            card = urlsplit(review_actions.studio_card_place(key[0], shown_id=shown_id))
+            return saved._replace(path=card.path, query=card.query, fragment="").geturl()
+    return match.text
 
 
 def item_text_html(text: str, *, paragraphs: bool = False, link_urls: bool = True) -> str:
@@ -146,7 +181,7 @@ def item_text_html(text: str, *, paragraphs: bool = False, link_urls: bool = Tru
         marker += "\0"
     for match in item_url_matches(text) if link_urls else ():
         token = f"{marker}url{len(links)}{marker}"
-        links[token] = item_url_html(match.text, match.text)
+        links[token] = item_url_html(studio_review_href(match), match.text)
         parts.extend((text[end:match.start], token))
         end = match.start + len(match.text)
     parts.append(text[end:])
@@ -455,7 +490,10 @@ def waiting_updates(request: console.NewsRequest) -> frozenset[str]:
 
 
 def owner_name(members: staff.StaffSnapshot, owner: the_list.ItemOwner) -> str:
-    return str(owner) if isinstance(owner, the_list.UnassignedOwner) else members.page_name(owner)
+    if isinstance(owner, the_list.UnassignedOwner):
+        return str(owner)
+    row = page_frame.owner_row(members, owner)
+    return row.name if row is not None else members.page_name(owner)
 
 
 def eta_text(eta: the_list.Eta | the_list.LegacyEtaWord, today: datetime) -> str:
@@ -789,7 +827,8 @@ def item_log(record: ListRecord, today: datetime, names: staff_names.StaffNames,
         elif not the_list.is_page_request_receipt(change):
             markup = log_entry_html(change, index, today, names, fields, f"list-evidence-{row_id}-{index}", record.keeper, asked)
             rows.append((change.time, markup))
-            if (has_item_link_text(markup) or isinstance(content, (the_list.AskOpened, the_list.GoGiven, the_list.GoNotDelivered))
+            if (has_item_link_text(markup) or isinstance(content, the_list.FieldChange) and "evidence" in content.fields
+                    or isinstance(content, (the_list.AskOpened, the_list.GoGiven, the_list.GoNotDelivered))
                     and has_item_link_text(content.ask.why)):
                 url_candidates.append(change)
     for question in item.questions:
@@ -1371,14 +1410,15 @@ def feedback_form(entry: ListRecord, secret: str, *, members: staff.StaffSnapsho
             + f'<div class="list-parking-actions"><p data-parked-detail{parked}>{note}</p>{start_now}'
             + f'<button name="action" value="unpark" id="unpark-{key}"{parked}>Unpark</button>'
             + f'<div class="list-park"{" data-park-only" if question else ""}>' + record_table.park_control(
-                picker_label, field="until", action="action", value="park", identity="park-" + key, allow_delivery=True)
+                picker_label, field="until", action="action", value="park", identity="park-" + key,
+                allow_delivery=not the_list.is_refusal_question(entry.item))
             + '</div></div></div>'
             + '<div class="list-tell"><span role="status" data-send-status hidden></span>'
             + ask + tell + '</div></div></div>' + repair + schedule_editor + '</form>')
 
 
 def review_card_link(key: str, label: str) -> str:
-    url = html.escape(review_page.card_url(key), quote=True)
+    url = html.escape(review_actions.studio_card_url(key), quote=True)
     return f'<a href="{url}" data-list-review-card="" aria-haspopup="dialog">{html.escape(label)}</a>'
 
 
@@ -1925,7 +1965,7 @@ def item_link_sources(item: the_list.ListItem, log_candidates: Iterable[the_list
 
 def console_item_label(address: SplitResult) -> str:
     path = address.path.removesuffix(".html")
-    if path.endswith("/console/review"):
+    if path.endswith(("/console/review", STUDIO_CARD_PATH)):
         return "Review item"
     if path.endswith(("/console/images", "/console/list", "/console/studio")):
         fragment = parse_qs(address.fragment)
@@ -2047,7 +2087,7 @@ def item_links_html(entry: ListRecord, log: ItemLog, displayed_next_step: str,
                       + ' aria-label="Delete picture" aria-description="Delete picture">'
                       + page_frame.icon_svg("trash") + '</button></span>')
             thumbnails = picture_thumbnails(record)
-        links.append(row + item_url_html(url, item_url_label(match.address), "item-link-label")
+        links.append(row + item_url_html(studio_review_href(match), item_url_label(match.address), "item-link-label")
                      + f'<span class="item-link-field">{field}</span>{delete}'
                      + f'<span class="item-link-address">{html.escape(url)}</span>{thumbnails}</li>')
     if not blockers and not links:
@@ -2896,6 +2936,10 @@ def review_links(item: the_list.ListItem, reviews: ReviewDisplay, today: datetim
             cards = (review_card(identity, reviews) for identity in keys)
             links = ('<p>' + review_summary(item, reviews, today, change_keys=change_keys)
                      + '</p><p>' + ' · '.join(cards) + '</p>')
+        reasons = dict.fromkeys(review.waiting_why for key in review_detail_keys(item, change_keys=change_keys)
+                                if (review := reviews.get(key)) is not None
+                                and review.state is review_items.ReviewState.WAITING and review.waiting_why)
+        links += ''.join(review_page.waiting_reason_html(reason) for reason in reasons)
         links += _report_review_details(item, reviews, change_keys=change_keys)
     return '<div data-list-review-links>' + links + '</div>'
 
@@ -4487,20 +4531,25 @@ def _deliver_go(ledger: Path, go_id: str, *, retry_words: bool) -> change_page.D
     producer = None if notice is None else notice.recipient_id(keeper)
     with_next_step = producer if notice is not None and (notice.state == "pending" or producer in retrying_words) else None
     pending_words: set[staff.StaffId] = set()
+    unconfirmed: set[staff.StaffId] = set()
 
     def send_go(targets: tuple[staff.StaffId, ...], text: str) -> list[change_page.DeliveryFailure]:
-        return change_page.send_with_retries(change_page.SENDER, targets, text, tries, pause, key=key,
-                                             pending_recipients=pending_words if entry.get("feedback") else None)
+        failures = change_page.send_with_retries(change_page.SENDER, targets, text, tries, pause, key=key,
+                                                 pending_recipients=pending_words if entry.get("feedback") else None)
+        unconfirmed.update(failure.recipient for failure in failures
+                           if isinstance(failure, change_page.UnconfirmedDelivery)
+                           and failure.needs_staff_receipt and isinstance(failure.recipient, str))
+        return [failure for failure in failures if failure.recipient not in unconfirmed]
 
     plain = tuple(recipient for recipient in recipients if recipient != with_next_step)
     failures = send_go(plain, message)
     failed = {failure.recipient for failure in failures}
-    sent = [recipient for recipient in plain if recipient not in failed]
+    sent = [recipient for recipient in plain if recipient not in failed and recipient not in unconfirmed]
     if with_next_step is not None and with_next_step in recipients:
         def send(_: the_list.ListItem, saved: the_list.PageFeedback) -> the_list.PageFeedback:
             missed = send_go((with_next_step,), message + "\n" + saved.words)
             failures.extend(missed)
-            if missed:
+            if missed or with_next_step in unconfirmed:
                 return saved
             sent.append(with_next_step)
             return replace(saved, state="sent")
@@ -4517,6 +4566,8 @@ def _deliver_go(ledger: Path, go_id: str, *, retry_words: bool) -> change_page.D
     if not new:
         if failures:
             return change_page.FailedDelivery(go_id, source, item.id, failures[-1].error)
+        if unconfirmed:
+            return change_page.DeliveryUnconfirmed(needs_staff_receipt=True)
         if pending_words or not set((*pending, *words_unconfirmed)) <= set(sent):
             return change_page.DeliveryUnconfirmed()
         return change_page.DeliveryConfirmed()
@@ -4589,7 +4640,7 @@ def recover_pending(ledger: Path, *, send_notice: Callable[[ListFeedbackDelivery
 
 def count_link(page: str, place: str, text: str) -> str:
     """Open the count's page through the console navigation."""
-    path = f"/{change_page.CONSOLE_FOLDER}/" + console.place_query(page, place)
+    path = console.place_url(page, place)
     return f'<a href="{html.escape(path, quote=True)}" target="_top">{text}</a>'
 
 
@@ -5263,7 +5314,7 @@ DONE_COLORS = console_theme.palette("--done:#166534;--done-bg:#dcfce7", "--done:
                                     "--done:#b9f8cf;--done-bg:transparent")
 STYLE = (record_table.STYLE + record_table.DATE_TIME_STYLE + '<style>' + DONE_COLORS + VALUE_PICKER_COLORS + TAG_STYLE
          + review_page.QUESTION_COLOR_RULE
-         + review_page.SUBMISSION_EVIDENCE_STYLE + review_page.REVIEW_FORM_STYLE + page_frame.UNDO_TOAST_STYLE) + '''
+         + review_page.SUBMISSION_EVIDENCE_STYLE + review_page.REVIEW_FORM_STYLE + review_page.WAITING_REASON_STYLE + page_frame.UNDO_TOAST_STYLE) + '''
 [data-list-review-dialog]{position:fixed;inset:0;margin:calc(var(--page-window-top,0px) + 16px) auto auto;
 width:min(1060px,calc(100% - 48px));
 max-width:none;max-height:calc(100dvh - 32px - var(--page-window-top,0px));padding:0;
@@ -7008,7 +7059,7 @@ function bindLinkedChange(card,view){
    if(view!==tableView) await refreshRefusedListOverlay(item,view,{changeKey:key,reason,focus});
   };
   await saveReviewAction(data,{
-   url:reviewPagePath,form,hold,button,saveOnly:!button,
+   url:studioCardPath,form,hold,button,saveOnly:!button,
    confirmItemWords:thumbDown ? ()=>itemWords?.clear() : undefined,
    sending:()=>{
     card.dataset.changeSaving='true';
@@ -7320,11 +7371,11 @@ async function loadStudioQuestion(item,card,view){
  if(card.dataset.loaded==='loading') return;
  const session=view.openSession;
  const current=()=>view.openItem===item && view.openSession===session && card.isConnected;
- const query=new URLSearchParams({body:card.dataset.studioQuestionCard,view:'studio-inline',item:item.dataset.key});
+ const query=new URLSearchParams({body:card.dataset.studioQuestionCard,item:item.dataset.key});
  const notice=card.querySelector('[data-send-status]');
  card.dataset.loaded='loading';
  try{
-  const response=await fetch(reviewPagePath+'?'+query,{cache:'no-store',signal:listRequestSignal()});
+  const response=await fetch(studioCardPath+'?'+query,{cache:'no-store',signal:listRequestSignal()});
   if(!response.ok) throw new Error('The item is unavailable.');
   const template=document.createElement('template');
   template.innerHTML=await response.text();
@@ -7384,7 +7435,7 @@ function bindStudioQuestion(item,card,form,view){
    }
   };
   await saveReviewAction(data,{
-   url:reviewPagePath,form,hold,button,saveOnly:true,undoText:'Saving.',
+   url:studioCardPath,form,hold,button,saveOnly:true,undoText:'Saving.',
    sending:()=>setCardSubmitting(form,true),
    confirmedSave:result=>{
     saved=true;
@@ -9432,6 +9483,8 @@ function applyListSnapshot(fresh){
  restoreEvidenceDetails(fresh);
  keepOpenLogs(fresh);
  keepClosedRows(fresh);
+ const linked=tableView.linkedItem;
+ const linkedArrives=linked && !rowIn(content,linked) && rowIn(fresh,linked);
  const key=tableView.openItem?.dataset.key;
  const nextItem=key && rowIn(fresh,key);
  if(nextItem && !recordDetails(nextItem).firstElementChild){
@@ -9458,6 +9511,10 @@ function applyListSnapshot(fresh){
  closedKeys=new Set(closedFilterRows(content).map(row=>row.key));
  closedPending=pendingClosedRows(content);
  bindListControls();tableView.replace();
+ if(linkedArrives){
+  tableView.followItemLink({inheritFilters:true,revealInView:true});
+  if(tableView.openItem?.dataset.key===linked) tableView.releaseLink(linked);
+ }
  controls.scrollTop=tabScroll;
  const clearingOverlay=activeListCard()?.item;
  const clearingKey=clearingOverlay?.dataset.key;
@@ -9509,8 +9566,7 @@ const reviewDialog=document.querySelector('[data-list-review-dialog]');
 const listOverlay=reviewDialog.querySelector('[data-list-linked-overlay]');
 const reviewTitle=reviewDialog.querySelector('#list-review-title'),reviewClose=reviewDialog.querySelector('[data-close]');
 const reviewPagePath=''' + json.dumps(review_page.PAGE_PATH) + r''';
-// The Studio source serves the card even after the answer moves to the List.
-const studioCardSource=''' + json.dumps(review_page.ReviewBodyView.STUDIO_QUESTION.value) + r''';
+const studioCardPath=''' + json.dumps(STUDIO_CARD_PATH) + r''';
 const reviewMotion=createCardMotion(()=>content);
 const listHost=window.frameElement?.matches('iframe[data-console-page="list"],iframe[data-console-page="studio"]')
  ? window.frameElement : null;
@@ -9895,18 +9951,20 @@ function studioReviewCard(link,row){
  if((!marked && !row.dataset.listReviewKeys) || !URL.canParse(link.href)) return;
  let url=new URL(link.href);
  if(url.origin!==location.origin) return;
- if(!marked && url.searchParams.get('page')==='review' &&
+ const page=url.searchParams.get('page');
+ if(!marked && (page==='review' || page==='studio') &&
     /^\/console(?:\/(?:console\.html|index\.html)?)?$/.test(url.pathname)){
-  const place=url.searchParams.get('at.review');
+  const place=url.searchParams.get('at.'+page);
   if(!place || !URL.canParse(place,url)) return;
   url=new URL(place,url);
  }
- if(url.origin!==location.origin || url.pathname.replace(/\.html$/,'')!==reviewPagePath.replace(/\.html$/,'')) return;
+ if(url.origin!==location.origin || (url.pathname!==studioCardPath &&
+    url.pathname.replace(/\.html$/,'')!==reviewPagePath.replace(/\.html$/,''))) return;
  const fragment=new URLSearchParams(url.hash.slice(1));
  const key=url.searchParams.get('jump') || url.searchParams.get('item') || url.searchParams.get('body') ||
     fragment.get('jump') || fragment.get('item');
  if(!key || (!marked && !JSON.parse(row.dataset.listReviewKeys).includes(key))) return;
- return new URL(reviewPagePath+'?'+new URLSearchParams({body:key,view:'card',from:studioCardSource}),location.href).href;
+ return new URL(studioCardPath+'?'+new URLSearchParams({body:key}),location.href).href;
 }
 const titleSaves=new Set();
 function setTitleText(title,text){

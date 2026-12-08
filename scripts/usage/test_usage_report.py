@@ -12,7 +12,7 @@ import subprocess
 import unittest
 from unittest import mock
 from contextlib import closing
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import TypedDict, cast, final, override
 from zoneinfo import ZoneInfo
@@ -31,6 +31,13 @@ REPORT = Path(__file__).with_name("usage_report.py")
 METRICS = ("weighted", "weighted_per_checkpoint", "before_first_edit_share", "cache_read_share",
            "output_share", "compactions_per_thread", "compaction_reread_share", "weighted_per_finding_closed",
            "weighted_per_review_round", "account_switches")
+RAW_TOKEN_METRICS = (
+    ("input_tokens", "Uncached input tokens"),
+    ("cache_write_5m_tokens", "Five-minute cache write tokens"),
+    ("cache_write_1h_tokens", "One-hour cache write tokens"),
+    ("cache_read_tokens", "Cache read tokens"),
+    ("output_tokens", "Output tokens"),
+)
 
 
 def setUpModule() -> None:
@@ -191,6 +198,33 @@ class ReportFixture(OutcomeFixture):
 
 @final
 class UsageReportTests(ReportFixture):
+    def test_report_preserves_token_categories_by_job_role_family_and_host(self) -> None:
+        self.clear_metric_turns()
+        at = datetime.fromisoformat("2026-10-11T12:00:00+00:00")
+        designer = collect.DocumentUsageJob("i1716-report-4-designer", "natedev", "designer", "claude", "designer-job", at)
+        reviewer = collect.DocumentUsageJob("i1716-report-4-reviewer", "mac", "reviewer", "codex", "reviewer-job", at)
+        local_counts = collect.RawTokens(11, 5, 7, 13, 17)
+        mac_counts = collect.RawTokens(19, 0, 0, 23, 29)
+        with closing(sqlite3.connect(self.db_path)) as db:
+            db.row_factory = sqlite3.Row
+            for job, counts, capture in ((designer, local_counts, collect.CompleteJobUsage()),
+                                         (reviewer, mac_counts, collect.UnmeasuredJobInterval(at, at + timedelta(minutes=1)))):
+                turn = collect.JobUsageTurn("first", at, collect.ModelNotReported(), collect.EffortNotReported(), counts)
+                _ = collect.save_job_usage(db, job.host, collect.JobUsageReceipt(
+                    job, collect.JobUsageOutcome.COMPLETED, capture, (turn,)))
+        self.metric_request("producer", 1, 31, role="producer")
+        for name, local_count, mac_count in zip(collect.TOKEN_FIELDS, collect.token_values(local_counts),
+                                              collect.token_values(mac_counts)):
+            result = self.report(f"{name}_tokens", "--by", "machine,family,role,job", "--exact")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn(f"| natedev | claude | designer | {designer.job_id} | {local_count} | 1 | {local_count} |",
+                          result.stdout)
+            self.assertIn(f"| mac | codex | reviewer | {reviewer.job_id} | {mac_count} | 1 | {mac_count} |", result.stdout)
+            self.assertIn("Unmeasured job intervals", result.stdout)
+            self.assertIn(f"| {reviewer.job_id} | mac | reviewer | codex |", result.stdout)
+        result = self.report("input_tokens", "--by", "machine,family,role,job", "--exact")
+        self.assertIn("| natedev | codex | producer | none | 31 | 1 | 31 |", result.stdout)
+
     def test_new_model_turns_are_weighted_and_the_invented_model_stays_unweighted(self) -> None:
         self.clear_metric_turns()
         for model in ("gpt-6-sol", "gpt-6-astra", "invented-unweighted-model"):
@@ -391,7 +425,10 @@ raise SystemExit(result)
 
     @process_boundary
     def test_list_names_each_metric_with_its_description(self) -> None:
-        self.assert_report("list", "list")
+        result = self.report("list")
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        expected = self.expected_report("list") + "".join(f"{name} — {description}\n" for name, description in RAW_TOKEN_METRICS)
+        self.assertEqual(result.stdout, expected)
 
     def test_every_initial_metric_uses_one_aggregate_per_side(self) -> None:
         for metric in METRICS:
@@ -553,6 +590,10 @@ raise SystemExit(result)
                 self.assertEqual(result.returncode, 2)
                 self.assertEqual(result.stdout, "")
                 expected = (FIXTURES / "expected" / f"{name}.txt").read_text(encoding="utf-8")
+                if name == "unknown-metric":
+                    expected = expected.rstrip("\n") + ", " + ", ".join(metric for metric, _ in RAW_TOKEN_METRICS) + "\n"
+                if name in ("unknown-dimension", "duplicate-dimension"):
+                    expected = expected.replace("machine, unit", "machine, family, job, unit")
                 self.assertEqual(result.stderr, expected)
                 self.assertEqual(len(result.stderr.splitlines()), 1)
 

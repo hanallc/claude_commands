@@ -369,3 +369,18 @@ class Child(unittest.TestCase):
                 opened.reset_mock()
             self.assertEqual([call.args[0] for call in opened.call_args_list if call.args[0] == live], [])
             self.assertFalse(path.exists())
+
+
+class CopyCommandHoldTests(unittest.TestCase):
+    def test_a_command_with_the_copy_lease_puts_its_test_runs_outside_the_copy(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        checkout = root / "1"
+        checkout.mkdir()
+        lease = (root / "1.lock").open("w")
+        self.addCleanup(lease.close)
+        other = (root / "other.lock").open("w")
+        self.addCleanup(other.close)
+        for value, holds in ((str(lease.fileno()), True), (f"{other.fileno()},{lease.fileno()}", True),
+                             (str(other.fileno()), False), ("", False), ("x", False)):
+            with self.subTest(value=value), mock.patch.dict(os.environ, {testing_folders.COPY_COMMAND_LEASE_ENV: value}):
+                self.assertEqual(testing_folders._copy_command_holds(checkout), holds)  # pyright: ignore[reportPrivateUsage]

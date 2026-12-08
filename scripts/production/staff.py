@@ -2935,6 +2935,11 @@ mkdir -p "$directory"
 temporary=$(mktemp "$directory/staff.json.mac-copy.XXXXXXXX")
 trap 'rm -f "$temporary"' EXIT
 cat > "$temporary"
+# A dropped link ends cat with success, so check that the whole record arrived.
+python3 -c 'import json, sys; json.load(open(sys.argv[1], encoding="utf-8"))' "$temporary" 2>/dev/null || {
+    echo "the record reached the Mac incomplete; the Mac keeps its old record" >&2
+    exit 1
+}
 mv -f "$temporary" "$directory/staff.json"
 '''
         seconds = remote.STANDARD_TIME_LIMIT["seconds"]
@@ -3859,6 +3864,115 @@ def delivery_recorded(staff_id: StaffId, delivery_id: str) -> bool:
     receipt = row.delivery_receipts.get(delivery_id)
     return (receipt is not None and not isinstance(receipt, UndatedDeliveryReceipt)
             and receipt >= _delivery_cutoff(datetime.now(timezone.utc)))
+
+
+class DeliveryEvidenceUnavailable(Enum):
+    MISSING = "no delivery evidence"
+    ROLE_CHANGED = "the staff row is not a current test role"
+
+
+@dataclass(frozen=True)
+class DeliveryReceiptEvidence:
+    accepted_at: datetime | UndatedDeliveryReceipt
+
+
+type DeliveryEvidence = DeliveryReceiptEvidence | PendingDelivery | DeliveryEvidenceUnavailable
+
+
+def _saved_delivery_evidence(row: StaffRow | None, delivery_id: str) -> DeliveryEvidence:
+    if row is None or not is_test_role(row.name):
+        return DeliveryEvidenceUnavailable.ROLE_CHANGED
+    receipt = row.delivery_receipts.get(delivery_id)
+    if receipt is not None:
+        return DeliveryReceiptEvidence(receipt)
+    return row.pending_deliveries.get(delivery_id, DeliveryEvidenceUnavailable.MISSING)
+
+
+def assignment_delivery_evidence(staff_id: StaffId, delivery_id: str) -> DeliveryEvidence:
+    """Read the exact delivery evidence, including receipts outside the retention window."""
+    return _saved_delivery_evidence(authority_snapshot().by_id(staff_id), delivery_id)
+
+
+def delivery_evidence_json(evidence: DeliveryEvidence) -> dict[str, object]:
+    if isinstance(evidence, DeliveryReceiptEvidence):
+        stamp = evidence.accepted_at
+        return {"receipt": stamp.isoformat() if isinstance(stamp, datetime) else ""}
+    if isinstance(evidence, PendingDelivery):
+        return {"attempt": evidence.to_json()}
+    return {"unavailable": evidence.value}
+
+
+def read_delivery_evidence(value: object) -> DeliveryEvidence:
+    if isinstance(value, dict):
+        fields = cast(dict[str, object], value)
+        if len(fields) == 1:
+            if "attempt" in fields:
+                return PendingDelivery.from_json(fields["attempt"])
+            stamp = fields.get("receipt")
+            if isinstance(stamp, str):
+                if not stamp:
+                    return DeliveryReceiptEvidence(UndatedDeliveryReceipt())
+                date = datetime.fromisoformat(stamp)
+                if date.utcoffset() is not None:
+                    return DeliveryReceiptEvidence(date)
+            unavailable = fields.get("unavailable")
+            if isinstance(unavailable, str):
+                return DeliveryEvidenceUnavailable(unavailable)
+    raise StaffUnreadable("invalid assignment delivery evidence")
+
+
+def _newer_delivery_attempt(saved: PendingDelivery, current: PendingDelivery) -> bool:
+    if saved.matches(current):
+        if current.proof != "unproved":
+            return (saved.proof == current.proof and isinstance(saved.proof_at, datetime)
+                    and (not isinstance(current.proof_at, datetime) or saved.proof_at > current.proof_at))
+        return saved.proof != "unproved" or (saved.phase is DeliveryPhase.STARTED and
+            (current.phase is DeliveryPhase.PREPARED or (isinstance(saved.started_at, datetime)
+                and (not isinstance(current.started_at, datetime) or saved.started_at > current.started_at))))
+    return (saved.generation > current.generation or (saved.generation == current.generation
+            and isinstance(saved.started_at, datetime) and isinstance(current.started_at, datetime)
+            and saved.started_at > current.started_at))
+
+
+def import_assignment_delivery(staff_id: StaffId, delivery_id: str, saved: DeliveryEvidence) -> DeliveryEvidence:
+    """Merge verified delivery evidence into the current test staff row."""
+    if not delivery_id:
+        raise StaffRefused("assignment delivery id is empty")
+    if not is_owner():
+        fields = {"staff_id": staff_id, "delivery_id": delivery_id, "evidence": delivery_evidence_json(saved)}
+        result = _remote(["owner-write", "import-assignment-delivery"], input_text=json.dumps(fields))
+        return read_delivery_evidence(result)
+
+    def edit(rows: list[StaffRow]) -> DeliveryEvidence:
+        row = next((member for member in rows if member.id == staff_id), None)
+        current = _saved_delivery_evidence(row, delivery_id)
+        if row is None or current is DeliveryEvidenceUnavailable.ROLE_CHANGED or isinstance(saved, DeliveryEvidenceUnavailable):
+            return current
+        if isinstance(saved, PendingDelivery):
+            if isinstance(current, DeliveryReceiptEvidence) or (
+                    isinstance(current, PendingDelivery) and not _newer_delivery_attempt(saved, current)):
+                return current
+            if (isinstance(saved.started_at, datetime) and saved.proof == "unproved"
+                    and saved.started_at < _delivery_cutoff(datetime.now(timezone.utc))):
+                return current
+            rows[rows.index(row)] = replace(row, pending_deliveries={**row.pending_deliveries, delivery_id: saved})
+            return saved
+        stamp = saved.accepted_at
+        if isinstance(current, DeliveryReceiptEvidence):
+            current_stamp = current.accepted_at
+            if not isinstance(stamp, datetime) or (isinstance(current_stamp, datetime) and current_stamp >= stamp):
+                return current
+        if isinstance(current, PendingDelivery) and (not isinstance(stamp, datetime) or (
+                isinstance(current.started_at, datetime) and current.started_at > stamp)):
+            return current
+        if isinstance(stamp, datetime) and stamp < _delivery_cutoff(datetime.now(timezone.utc)):
+            return current
+        pending = {key: value for key, value in row.pending_deliveries.items() if key != delivery_id}
+        rows[rows.index(row)] = replace(row, delivery_receipts={**row.delivery_receipts, delivery_id: stamp},
+                                        pending_deliveries=pending)
+        return saved
+
+    return _record_transaction(lambda rows, pending, cleanup: edit(rows), report_unchanged=False)
 
 
 def _remote_owner_write(action: str, row: StaffRow, fields: dict[str, object]) -> object:
@@ -6706,7 +6820,7 @@ def _parser() -> argparse.ArgumentParser:
     owner_write = verbs.add_parser("owner-write", help=argparse.SUPPRESS)
     _ = owner_write.add_argument("value", choices=("publish", "fence-switch", "publish-switch", "reserve-delivery",
                                                    "start-delivery", "prove-delivery", "confirm-delivery",
-                                                   "release-delivery"))
+                                                   "release-delivery", "import-assignment-delivery"))
     _ = owner_write.add_argument("--json", action="store_true")
     start = verbs.add_parser("record-start", help=argparse.SUPPRESS)
     _ = start.add_argument("target")
@@ -7066,6 +7180,12 @@ def _owner_write(action: str, value: object) -> StaffRow | bool | str | dict[str
     if not is_owner() or not isinstance(value, dict):
         raise StaffRefused("the staff authority must write the owner evidence")
     fields = cast(dict[str, object], value)
+    if action == "import-assignment-delivery":
+        identity, delivery = fields.get("staff_id"), fields.get("delivery_id")
+        if not isinstance(identity, str) or not isinstance(delivery, str):
+            raise StaffUnreadable("invalid assignment delivery identity")
+        return delivery_evidence_json(import_assignment_delivery(StaffId(identity), delivery,
+                                                               read_delivery_evidence(fields.get("evidence"))))
     if action == "start-delivery":
         return start_delivery(DeliveryReservation.from_json(fields))
     if action == "prove-delivery":

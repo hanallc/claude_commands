@@ -47,7 +47,6 @@ WORDS: Mapping[str | type[object], str | WaitWords] = {
     "count": records.USAGE_COUNT_FORMAT,
     "limit": "Limit {limit}",
     "limit_set": "Limit set",
-    "no_limit": "No limit",
     "running": "{count} running",
     "occupied": "{count} in use",
     "kept": "{count} kept (leftover of a stopped run)",
@@ -119,6 +118,8 @@ WORDS: Mapping[str | type[object], str | WaitWords] = {
         "{count} runs wait because all GPU test places are in use."),
     records.RunLimitWait: WaitWords("1 run waits because the run limit for {repository} on {machine} is full.",
         "{count} runs wait because the run limit for {repository} on {machine} is full."),
+    "lane_zero": WaitWords("1 run waits because the {repository} lane on {machine} is 0.",
+        "{count} runs wait because the {repository} lane on {machine} is 0."),
     "run_limit_full": WaitWords("1 run waits because the repository run limit is full.",
         "{count} runs wait because the repository run limit is full."),
     records.BehindHead: WaitWords("1 run waits behind an earlier step in the queue.",
@@ -217,7 +218,8 @@ HANA_GPU_READING_ABSENT: AbsentHanaGpuReading = None
 class CellPolicy(StrEnum):
     UNRESOLVED = "unresolved"
     CONFIGURED = "configured"
-    NO_LIMIT = "no_limit"
+    # The cell has no lane of its own: its runs count in the shared AWS places.
+    SHARED = "shared"
 
 
 @dataclass
@@ -552,9 +554,7 @@ def read_cloud_slots() -> CloudGateLimit:
 
 
 def read_guest_lanes() -> int:
-    limit = target_config.enabled_lane_limit(conf.read("build_targets"), "mac-linux", "claude_commands")
-    assert not isinstance(limit, target_config.UnlimitedLane)
-    return limit.count if isinstance(limit, target_config.CappedLane) else 0
+    return target_config.lane_count(target_config.enabled_lane_limit(conf.read("build_targets"), "mac-linux", "claude_commands"))
 
 
 def safe_read[T](read: Callable[[], T]) -> T | ReadingState:
@@ -747,8 +747,7 @@ def configured_mac_limits(path: Path, stamp: conf.ConfigurationStamp, target: st
         raise conf.Unusable("The target registry is unavailable or changed during the read.")
     lanes = target_config.repository_lanes(registry, target)
     enabled = target_config.target_enabled(registry, target)
-    return {name: limit.count if enabled and isinstance(limit, target_config.CappedLane) else 0
-            for name, limit in lanes.items() if not isinstance(limit, target_config.UnlimitedLane)}
+    return {name: target_config.lane_count(limit) if enabled else 0 for name, limit in lanes.items()}
 
 
 @final
@@ -810,7 +809,7 @@ def wait_words(reason: records.WaitingStepReason | wire.CloudSlotWait) -> WaitWo
         name = policy_label(reason.repository)
         machine = clean_label(reason.machine)
         if name and machine:
-            words = WAIT_WORDS[records.RunLimitWait]
+            words = WAIT_WORDS["lane_zero" if reason.limit == 0 else records.RunLimitWait]
             return WaitWords(words.one.format(repository=name, machine=machine),
                              words.many.format(repository=name, machine=machine, count="{count}"))
         return WAIT_WORDS["run_limit_full"]
@@ -1016,9 +1015,9 @@ def build_limits(reading: records.QueueRead, snapshots: target_availability.Snap
     gpu_claims = saved.hana_gpu.claims if isinstance(saved.hana_gpu, HanaGpuCapacity) else ReadingState.OMITTED
     aws_hana_gpu = Cell(limit=0, used=0, policy=CellPolicy.CONFIGURED) if isinstance(saved.routes, RoutesRead) else None
     if isinstance(saved.hana_gpu, HanaGpuCapacity):
-        limit = target_config.lane_count(saved.hana_gpu.limit)
-        aws_hana_gpu = Cell(limit=limit, used=gpu_claims.gpu_tests if isinstance(gpu_claims, HanaGpuClaims) else None,
-                            policy=CellPolicy.NO_LIMIT if limit is None else CellPolicy.CONFIGURED,
+        aws_hana_gpu = Cell(limit=target_config.lane_count(saved.hana_gpu.limit),
+                            used=gpu_claims.gpu_tests if isinstance(gpu_claims, HanaGpuClaims) else None,
+                            policy=CellPolicy.CONFIGURED,
                             parent_lane_closed=saved.hana_gpu.parent_lane_closed)
     elif hana_gpu_running or "hana-gpu" in saved.aws_targets:
         aws_hana_gpu = Cell()
@@ -1042,7 +1041,7 @@ def build_limits(reading: records.QueueRead, snapshots: target_availability.Snap
         word = gpu_test_repository(reservation)
         key = lane_key(word)
         if key in local_limits and reservation["step"] in records.REPOSITORY_GATE_STEPS:
-            # An unlimited lane still admits its gate steps.
+            # A lane counts its gate steps.
             admitted_lanes.setdefault(owner, set()).add(key)
         if gpu_test_reservation(reservation, gpu):
             count_key = gpu.count_key(word)
@@ -1138,7 +1137,7 @@ def build_limits(reading: records.QueueRead, snapshots: target_availability.Snap
         cell = rows[name].aws
         if name == "hana" and aws_hana_gpu is None and isinstance(saved.routes, ReadingState):
             return
-        cell.policy = CellPolicy.NO_LIMIT
+        cell.policy = CellPolicy.SHARED
         cell.other_used += 1
         if label:
             cell.other.append(label)
@@ -1184,9 +1183,7 @@ def build_limits(reading: records.QueueRead, snapshots: target_availability.Snap
         cell = row.natedev
         if name in row_lanes:
             cell.limit = local_limits[name]
-            cell.policy = CellPolicy.CONFIGURED if cell.limit is not None else CellPolicy.NO_LIMIT
-        elif not policy.configured:
-            cell.policy = CellPolicy.NO_LIMIT
+            cell.policy = CellPolicy.CONFIGURED
         if name in row_lanes:
             cell.used = len(owners) if occupancy is not None else None
         cell.verify_used = len(owners & verify_owners)
@@ -1219,7 +1216,7 @@ def build_limits(reading: records.QueueRead, snapshots: target_availability.Snap
                 and item.aws.policy is CellPolicy.UNRESOLVED and not item.aws.waits):
             item.aws.limit = 0
         for cell in (item.natedev, item.mac, item.aws):
-            if cell.policy is CellPolicy.NO_LIMIT:
+            if cell.policy is CellPolicy.SHARED:
                 cell.runs.extend(cell.other)
                 if cell is item.natedev and cell.used is not None:
                     cell.used += cell.other_used
@@ -1256,7 +1253,7 @@ def build_limits(reading: records.QueueRead, snapshots: target_availability.Snap
                  PAGE_WORDS["not_available"] if saved.routes is ReadingState.UNAVAILABLE else "")
     cloud = Metric("cloud", cloud_used if not isinstance(cloud_slots, ReadingState) else None,
                    cloud_slots if isinstance(cloud_slots, int) else None,
-                   qualifier=PAGE_WORDS["no_limit"] if cloud_slots is None else "", waits=metric_waits.get("cloud", {}),
+                   waits=metric_waits.get("cloud", {}),
                    unreadable=cloud_slots is ReadingState.UNAVAILABLE, reserved_waiting=cloud_waiting)
     first_rows = {CLOUD_GATE_REPOSITORY: 0, "hana": 1}
 

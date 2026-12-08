@@ -587,7 +587,7 @@ def linux_process_stat(path: str | Path) -> LinuxProcessStat:
     return LinuxProcessStat(fields[0], int(fields[1]), int(fields[19]))
 
 
-def _permitted_capabilities(status: Sequence[str]) -> int:
+def permitted_capabilities(status: Sequence[str]) -> int:
     for line in status:
         if line.startswith("CapPrm:"):
             value = line.removeprefix("CapPrm:").strip()
@@ -647,11 +647,11 @@ def _thread_entries(leader: os.DirEntry[str]) -> Iterator[os.DirEntry[str] | Use
         yield UserProcessStatus.UNREADABLE
 
 
-def _kernel_hidden_process(path: str, pid: int, status: list[str], user: int, caller_capabilities: int
-                           ) -> KernelHiddenProcess | UserProcessStatus:
+def kernel_hidden_process(path: str, pid: int, status: list[str], user: int, caller_capabilities: int
+                          ) -> KernelHiddenProcess | UserProcessStatus:
     """Check the kernel exceptions after a path read returns EACCES."""
     try:
-        if (_permitted_capabilities(status) & ~caller_capabilities == 0
+        if (permitted_capabilities(status) & ~caller_capabilities == 0
                 and os.lstat(os.path.join(path, "cwd")).st_uid == user):
             return UserProcessStatus.UNREADABLE
         with open(os.path.join(path, "comm"), encoding="utf-8", errors="replace") as handle:
@@ -909,7 +909,7 @@ def process_paths(proc: str, prefix: str | tuple[str, ...], *,
     def caller_capabilities() -> int | None:
         try:
             with open(os.path.join(proc, "self", "status"), encoding="ascii", errors="replace") as handle:
-                return _permitted_capabilities(handle.read().splitlines())
+                return permitted_capabilities(handle.read().splitlines())
         except (OSError, ValueError):
             return None
 
@@ -982,7 +982,7 @@ def process_paths(proc: str, prefix: str | tuple[str, ...], *,
             if read_errors:
                 # A thread can hold a capability that its leader lacks, so the kernel can hide one thread alone.
                 capabilities = caller_capabilities() if owned_only and read_errors == {EACCES} else None
-                access = (_kernel_hidden_process(task.path, pid, task.status, user, capabilities)
+                access = (kernel_hidden_process(task.path, pid, task.status, user, capabilities)
                           if capabilities is not None else UserProcessStatus.UNREADABLE)
                 if isinstance(access, KernelHiddenProcess):
                     _ = kernel_hidden.setdefault(pid, access)
