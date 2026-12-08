@@ -2507,12 +2507,14 @@ class LedgerTests(CostFixture):
                           arguments[arguments.index("--text") + 1]))
             return subprocess.CompletedProcess(list(arguments), 0, "SENT: fixture recipient\n", "")
 
-        with mock.patch.object(subprocess, "run", side_effect=message):
+        holder = duty_holder_fixture(staff.Duty.BACKUP_ALERTS, "new-limit-holder")
+        with (staff.supplied_snapshot(staff.StaffSnapshot((COST_HOLDER, LIMIT_HOLDER, holder))),
+              mock.patch.object(subprocess, "run", side_effect=message)):
             self.assertIsInstance(self.book.guard(self.settings, "admission", pending.retry_after),
                                   ledger.SpendingRefused)
 
         (recipient, timeout, message_text), = sends
-        self.assertEqual((recipient, timeout), ("backup-alerts", 23))
+        self.assertEqual((recipient, timeout), (f"staff:{holder.id}", 23))
         self.assertIn("daily limit for 2026-01-15", message_text)
         delivered, = self.saved_events()
         self.assertEqual(delivered["delivery"], "delivered")

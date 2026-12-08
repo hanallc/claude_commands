@@ -6390,7 +6390,8 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertEqual(confirmed.status, 200)
         self.assertEqual(json.loads(confirmed.body)["id"], first.id)
         self.assertEqual(investigation.records(request.recipient_id), [first])
-        retry.assert_called_once_with(*send.call_args.args, **send.call_args.kwargs)
+        first_delivery = next(call for call in send.call_args_list if call.kwargs.get("purpose") != "alert")
+        retry.assert_called_once_with(*first_delivery.args, **first_delivery.kwargs)
 
     def test_new_item_releases_the_claim_when_screenshot_save_fails(self) -> None:
         _, _, request = self.page_bug_fixture(screenshot=True)
@@ -11223,7 +11224,8 @@ addEventListener('DOMContentLoaded', async () => {
         message_keys: set[object] = set()
 
         def fail_delivery(*_args: object, **_kwargs: object) -> None:
-            message_keys.add(_kwargs.get('key'))
+            if _kwargs.get('purpose') != 'alert':
+                message_keys.add(_kwargs.get('key'))
             if not reports:
                 reports.append(self.review_save_report(form, attempt, 'The held reply was lost.'))
             raise OSError('The owner is offline.')

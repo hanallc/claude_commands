@@ -1697,7 +1697,8 @@ class ReviewSubmissionTests(unittest.TestCase):
         row = self.members.by_id(OWNER)
         assert row is not None
         identity = staff.native_id(fixture_runtime_id("review-wrap-recovery"))
-        row = replace(row, id=identity, current_session=identity, doc=staff.LiveDoc(local_machine(), active_doc))
+        row = replace(row, id=identity, current_session=identity, doc=staff.LiveDoc(local_machine(), active_doc),
+                      duties=())
         active = staff.StaffSnapshot((row,))
         _ = self.enterContext(patch.object(staff, "snapshot", return_value=active))
         _ = self.enterContext(patch.object(staff, "authority_snapshot", return_value=active))

@@ -309,6 +309,8 @@ class StaffRouting:
 
     @cached_property
     def _root(self) -> staff.StaffRow | None:
+        if not self.runners:
+            return None
         key = "unrouted_alert_recipient"
         duty = duty_alert.parse(key, routing_setting("review_links", key, sources=self.sources))
         try:
@@ -415,12 +417,12 @@ class StaffRouting:
                 return UnroutedChange(note + "; no message goes out")
             identity = staff.StaffId(producer)
 
-            def still_unrouted() -> bool:
+            def still_unrouted() -> staff.StaffSnapshot | bool:
                 try:
                     fresh = staff.authority_snapshot()
                 except staff.StaffUnreadable:
                     return True
-                return isinstance(_route_producer(fresh, identity), UnroutedChange)
+                return fresh if isinstance(_route_producer(fresh, identity), UnroutedChange) else False
 
             member = self.record.by_id(identity)
             names = (member.name if member is not None else producer,)

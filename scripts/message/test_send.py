@@ -88,7 +88,7 @@ from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.message.repeat_guard_test_support import install_guard_test_budget, run_guard_in_process
 from scripts.accounts.home_test_support import scratch_accounts_config
 from scripts.production.staff_test_support import (
-    fixture_member, fixture_worker, fixture_runtime_id, fixture_session, isolated_staff_file,
+    duty_holder_fixture, fixture_member, fixture_worker, fixture_runtime_id, fixture_session, isolated_staff_file,
 )
 from scripts.whoami import usage_store
 
@@ -13774,9 +13774,13 @@ class PeerSendTests(RecipientStaffFixture, ShutdownTestCase):
         self.assertEqual(self.relayed, [])
 
     def test_missing_live_name_is_refused_after_peer_durable_warnings(self) -> None:
+        holder = duty_holder_fixture(staff.Duty.UNIT_ANOMALIES)
+        self.staff_rows[holder.id] = holder
         warning = 'durable role /fixture/design.json: missing or invalid repository'
         os.environ['SSH_SNAPSHOT'] = roster.RosterSnapshot(roster.Roster([], [], [warning])).encode()
-        status, output, errors = self.run_main('bare missing')
+        with mock.patch.object(failed_lookup, "send_notice") as notice:
+            status, output, errors = self.run_main('bare missing')
+        notice.assert_called_once_with(f"staff:{holder.id}", mock.ANY)
         self.assertEqual(status, 2, output + errors)
         self.assertEqual(self.relayed, [])
         self.assertEqual(errors.splitlines(), [
@@ -13815,6 +13819,8 @@ class PeerSendTests(RecipientStaffFixture, ShutdownTestCase):
 
     def test_unreachable_peer_reports_one_problem_and_fails_the_send(self) -> None:
         self.staff_member("remote", "only peer")
+        holder = duty_holder_fixture(staff.Duty.UNIT_ANOMALIES)
+        self.staff_rows[holder.id] = holder
         director = self.row("queue", "codex:director-thread", machine="natedev")
         self.local = self.recipient_roster([director], [])
         os.environ["SSH_SNAPSHOT"], os.environ["SSH_ROSTER_STATUS"] = "ssh: connection refused", "255"
@@ -13823,14 +13829,16 @@ class PeerSendTests(RecipientStaffFixture, ShutdownTestCase):
         ):
             if expected_status == 2:
                 self.local = roster.Roster([], [])
-                self.staff_rows.clear()
+                self.staff_rows = {holder.id: holder}
                 self.peer([])
                 os.environ["SSH_ROSTER_STATUS"] = "0"
             with (self.subTest(target=target),
+                  mock.patch.object(failed_lookup, "send_notice") as notice,
                   mock.patch.object(failed_lookup, "report", wraps=failed_lookup.report) as report):
                 status, output, errors = self.run_main(target)
                 self.assertEqual(status, expected_status, output + errors)
                 if expected_status == 3:
+                    notice.assert_called_once_with(f"staff:{holder.id}", mock.ANY)
                     self.assertEqual(len(errors.splitlines()), 1)
                     self.assertEqual(errors, "send.py: roster problems omitted: 1; "
                                      + "run ~/.claude/scripts/lib/py ~/.claude/scripts/message/roster.py\n")
@@ -13839,11 +13847,13 @@ class PeerSendTests(RecipientStaffFixture, ShutdownTestCase):
                     report.assert_called_once()
                     self.assertEqual(cast(tuple[str, ...], report.call_args.args)[:2], ("fixture sender", target))
                 elif expected_status == 2:
+                    notice.assert_called_once_with(f"staff:{holder.id}", mock.ANY)
                     reason = f"send.py: no staff row or live session for {target!r}"
                     self.assertEqual(output, "")
                     self.assertEqual(errors, reason + "\n")
                     report.assert_called_once_with("fixture sender", target, reason)
                 else:
+                    notice.assert_not_called()
                     report.assert_not_called()
                     self.assertEqual(errors, "")
                     self.assertEqual(self.daemon_calls[-1], "director-thread")
