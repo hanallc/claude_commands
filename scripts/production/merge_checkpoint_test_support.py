@@ -471,8 +471,9 @@ class MergeCheckpointFixture(unittest.TestCase):
                 _ = fixture_member("unit", name=name, parent=owner.id,
                                    worktree=staff.PresentWorktree(remote.local_machine(), folder))
 
-    def git(self, *args: str, cwd: Path | None = None) -> str:
-        if cwd in (self.unit, self.other) and len(args) == 3 and args[:2] in (("commit", "-m"), ("commit", "-am")):
+    def git(self, *args: str, cwd: Path | None = None, fixture_trailer: bool = True) -> str:
+        if (fixture_trailer and cwd in (self.unit, self.other) and len(args) == 3
+                and args[:2] in (("commit", "-m"), ("commit", "-am"))):
             args = (*args[:2], fixture_review_message(args[2]))
         result = subprocess.run(["git", *args], cwd=cwd or self.checkout,
                                 env=self.env, capture_output=True, text=True, check=False, timeout=TEST_HANG_GUARD_SECS)
