@@ -120,8 +120,6 @@ def _write_assignment(output: BinaryIO, agent_id: str, assignment: Assignment) -
     }
     if assignment.lens is not None:
         row["lens"] = _lens(assignment.lens)
-    elif isinstance(assignment.review_lens, HistoricalSimplifyLens):
-        row["lens"] = "simplify"
     if assignment.approximate:
         row["approximate"] = True
     _ = output.write((json.dumps(row, separators=(",", ":")) + "\n").encode("utf-8"))

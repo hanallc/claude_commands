@@ -3507,6 +3507,10 @@ _parked_restore_request: ContextVar[ParkedRestoreRequest | RestoreFromRunEvent] 
     "parked_restore_request", default=RestoreFromRunEvent.CURRENT)
 
 
+def current_parked_restore_request() -> ParkedRestoreRequest | RestoreFromRunEvent:
+    return _parked_restore_request.get()
+
+
 def restore_parked_worker(row: staff.StaffRow, parent: StaffId, hold: worker_panes.WorkerLockHold) -> bool:
     """Restore the pane for a result without repeating its accepted assignment."""
     record = staff.snapshot()
@@ -3530,7 +3534,7 @@ def restore_parked_worker(row: staff.StaffRow, parent: StaffId, hold: worker_pan
         return False
     if quota_state.no_worker_mode() and policy.settings.kind == "codex":
         return False
-    request = _parked_restore_request.get()
+    request = current_parked_restore_request()
     restore_request = request if isinstance(request, ParkedRestoreRequest) and row.id in request.workers else None
     account = restore_request.account if restore_request is not None else worker_panes.ConfiguredWorkerAccount.CURRENT
     if held := worker_panes.start_hold(lambda: policy.settings.kind, account):
@@ -3721,7 +3725,7 @@ def restore(parent: StaffId, *, record: staff.StaffSnapshot | None = None,
                                 and (plan := _resume_needed(state, (run, *held_runs), current_record)) is None):
                             if only != "all" and report is None:
                                 print(f"{name}: closed; its next assign resumes it")
-                            if report is not None:
+                            if isinstance(report, RestoreReport):
                                 report.skipped[state.row.id] = "The worker has no active dispatch"
                             continue
                         _require_review_delivery(current_holder, current, run, passed)
