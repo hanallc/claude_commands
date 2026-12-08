@@ -765,7 +765,9 @@ class AccountsPageTests(unittest.TestCase):
         _ = self.enterContext(patch.object(machines, "sys", SimpleNamespace(platform="linux")))
         _ = self.enterContext(patch.object(usage_store, "store_file", return_value=scratch / "home" / "usage.json"))
         _ = self.enterContext(patch.object(moves, "store_file", return_value=scratch / "moves.jsonl"))
-        if self._testMethodName == self.test_document_jobs_show_local_counts_and_names_independently_of_the_peer.__name__:
+        if self._testMethodName in (
+                self.test_document_jobs_show_local_counts_and_names_independently_of_the_peer.__name__,
+                self.test_served_profile_dialog_uses_the_shared_account_frame.__name__):
             _ = write_accounts_console_config(configuration)
             _ = self.enterContext(patch.object(accounts_page, "active_faults", return_value=""))
             _ = self.enterContext(patch.object(github_unlock, "read_all", return_value=()))
@@ -5117,6 +5119,185 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
             with self.subTest(source=source):
                 self.assert_shared_move_form(source.format(role="designer"), profiles)
 
+    def pilot_form_fixture(self, *, duplicate_names: bool = False) -> str:
+        rows = (replace(status_row("claude1"), selected_roles=("units",)), status_row("claude2"), status_row("claude3"),
+                replace(status_row("codex1"), tool="codex", weekly_left_percent=74),
+                replace(status_row("codex2"), tool="codex", weekly_left_percent=42),
+                replace(status_row("codex3"), tool="codex"))
+        reading = accounts.StatusReading(rows, (), (), timezone.utc, AT,
+            first_next_moves=first_moves(claude_move("units", "claude2")))
+        with patch.object(accounts, "read_status", return_value=reading):
+            html = accounts_page.AccountsRender(accounts_page.page(serve_move_form=True), 0.5, 200).with_recent_times((0.5,)).decode()
+        roles = [dict(role=role, name=name, editable=True,
+                     profile="claude:opus:high" if group in ("units", "showrunners", "producers") else "codex:sol:high")
+                 for role, group, _, name in moves.PROFILE_ROLES]
+        script = r"""<script>
+const realFetch=fetch, requests=[], submits=[], accountPosts=[], previews=[];
+const roles=ROLES, members=Array.from({length:14},(_,i)=>({
+ id:'test-unit-'+i,name:MEMBER_NAMES[i] ?? 'test unit '+i,role:'unit',group:'units',role_label:'unit director',
+ profile:'claude:opus:high',family:'claude',account:'claude1',override:false,
+}));
+members.push({id:'test-worker',name:'test worker',role:'impl',group:'workers',role_label:'implementation worker',
+ profile:'codex:sol:high',family:'codex',account:'codex1',override:false});
+const profiles=['claude:opus:high','claude:sonnet:xhigh','claude:fable:medium','codex:sol:high','codex:astra:xhigh'];
+const labels={'claude:opus':'claude-opus-5-5','claude:sonnet':'claude-sonnet-4-6','claude:fable':'claude-fable-5-1',
+ 'codex:sol':'gpt-6.2-sol','codex:astra':'gpt-6.2-astra'};
+const codexCapacity=[{label:'codex1',left:'74.0%',picked:true},{label:'codex2',left:'42.0%',picked:false}];
+const capacity={'codex:sol':codexCapacity,'codex:astra':codexCapacity,
+ 'claude:fable':[{label:'claude2',left:'60.0%',fable:'68%',picked:true}]};
+const reply=data=>({ok:true,json:async()=>data});
+let fresh=PAGE, receipts=[], delayPreview=false, delaySubmit=false, rejectSubmit=false, respondSubmit;
+function getRows({scope,target}){
+ return (scope.role ? members.filter(member=>member.role===scope.role && !member.override) :
+  members.filter(member=>member.id===scope.member)).map(member=>({
+   member_id:member.id,name:member.name,actual_profile:member.profile,
+   desired_profile:target.profile || roles.find(role=>role.role===member.role).profile,
+   actual_account:member.account,desired_account:target.account || member.account,
+   eligible:true,reason:'',revision:'fixture-revision',
+  }));
+}
+window.fetch=async(path,options)=>{
+ if(path===location.pathname+'?view=move-data') return reply({members,roles,profiles,model_labels:labels,capacity,receipts,accounts:[]});
+ if(options?.method!=='POST') return {ok:true,text:async()=>fresh};
+ if(options.headers['Content-Type']==='application/x-www-form-urlencoded'){
+  accountPosts.push(Object.fromEntries(new URLSearchParams(options.body)));
+  return reply({state:'saved'});
+ }
+ const request=JSON.parse(options.body);
+ requests.push(request);
+ if(request.action==='preview'){
+  const data={preview_id:'preview-'+requests.length,members:getRows(request)};
+  if(delayPreview) return new Promise(resolve=>previews.push(()=>resolve(reply(data))));
+  return reply(data);
+ }
+ submits.push(request);
+ if(rejectSubmit){rejectSubmit=false;throw new Error('Fixture connection closed.');}
+ if(delaySubmit) await new Promise(resolve=>{respondSubmit=resolve;});
+ const result=getRows(request);
+ for(const row of result){
+  const member=members.find(member=>member.id===row.member_id);
+  member.profile=row.desired_profile;
+  member.override=Boolean(request.scope.member && !request.target.remove_override);
+ }
+ const saved=result.map(row=>({...row,state:'saved',operation_id:request.request_id}));
+ receipts.push(...saved);
+ return reply({members:saved});
+};
+</script>""".replace("ROLES", json.dumps(roles)).replace(
+            "MEMBER_NAMES", json.dumps(["report", "report" if duplicate_names else "release"])
+        ).replace("PAGE", json.dumps(html).replace("</", "<\\/"))
+        return html.replace("<script>", script + "<script>", 1)
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
+    def test_served_profile_dialog_uses_the_shared_account_frame(self) -> None:
+        probe = r"""<script>
+(async()=>{
+ const failures=[], check=(ok,words)=>{if(!ok) failures.push(words);};
+ const flush=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+ const dialog=document.querySelector('[data-move-dialog]'), find=selector=>document.querySelector(selector);
+ const field=selector=>dialog.querySelector(selector), visible=node=>Boolean(node?.getClientRects().length);
+ const family=field('[data-pilot-family]'), model=field('[data-pilot-model]'), submit=field('[data-move-submit]');
+ const cancel=field('[data-move-cancel]'), title=field('#move-title'), preview=field('[data-move-preview]');
+ const change=(select,value)=>{select.value=value;select.dispatchEvent(new Event('change',{bubbles:true}));};
+ const key=(input,key)=>input.dispatchEvent(new KeyboardEvent('keydown',{key,bubbles:true,cancelable:true}));
+ const search=query=>{model.focus();model.value=query;model.dispatchEvent(new Event('input',{bubbles:true}));};
+ const choose=query=>{search(query);key(model,'ArrowDown');key(model,'Enter');};
+ const capacity=()=>[...dialog.querySelectorAll('[name=target]')].map(row=>row.value);
+ const openRole=()=>find('[data-pilot-role=unit] button');
+ const when=value=>field('[name=when][value='+value+']');
+ try{
+  await flush();
+  const accounts=find('[data-next-button][data-move-group=units]');
+  const baseline=accounts.outerHTML;
+  for(const [timing,fields] of [
+   ['now',{group:'units',move_now:'claude2'}],
+   ['percent',{group:'units',to:'claude2',percent:'7',measure:'all-models'}],
+   ['reset',{group:'units',to:'claude2',reset:RESET}],
+   ['clear',{group:'units',clear:'first'}],
+  ]){
+   find('[data-next-button][data-move-group=units]').click();
+   check(dialog.open && !dialog.hasAttribute('data-profile-mode') && submit.textContent==='Save' &&
+    title.textContent==='Next move of units' && visible(field('[data-move-when]')) &&
+    !visible(family) && !visible(field('[data-move-add-override]')),'The account form uses its existing controls.');
+   if(timing==='clear') field('[name=target][value=""]').click();
+   else {
+    field('[name=target][value=claude2]').click();
+    field('[name=percent]').value='7';
+    when(timing).click();
+   }
+   submit.click();await flush();
+   check(JSON.stringify(accountPosts.at(-1))===JSON.stringify(fields),'The '+timing+' fields match the account form.');
+   if(dialog.open) cancel.click();
+  }
+  check(find('[data-next-button][data-move-group=units]').outerHTML===baseline && !requests.length,
+   'The account form uses no profile requests.');
+  const open=openRole();open.focus();open.click();
+  check(dialog.open && title.textContent==='Move units' && family.value==='claude' &&
+   model.value==='claude-opus-5-5' && !visible(field('[data-move-accounts]')),
+   'Role Change opens the same dialog with its configured profile.');
+  delayPreview=true;
+  choose('snt46');choose('op55');choose('sont');
+  check(model.value==='claude-sonnet-4-6' && submit.disabled,'Fuzzy search accepts partial model names on the keyboard.');
+  previews[1]();await flush();previews[0]();await flush();delayPreview=false;
+  check(!submit.disabled && !preview.hidden && field('[data-move-preview-count]').textContent==='14 members move',
+   'A late preview has no effect on the selected profile.');
+  check(field('[data-move-preview-rows]').scrollHeight>field('[data-move-preview-rows]').clientHeight &&
+   visible(field('[data-move-scroll-cue]')),'The member list scrolls and shows its cue.');
+  frameElement.style.width='390px';frameElement.style.height='490px';await flush();
+  check(submit.getBoundingClientRect().bottom<=innerHeight,'The footer stays visible in a narrow viewport.');
+  check(!visible(field('[data-move-accounts]')),'A model change within the family hides the account list.');
+  change(family,'codex');choose('g62sl');await flush();
+  const quotas=[...dialog.querySelectorAll('[data-move-choices] .move-all')].map(row=>row.textContent);
+  check(capacity().join(',')==='codex1,codex2' && quotas.join(',')==='74.0%,42.0%' &&
+   field('[name=target]:checked')?.value==='codex1' && !submit.disabled &&
+   requests.at(-1).target.account==='codex1',
+   'The form lists eligible Codex accounts and previews the picker choice.');
+  const capacityField=field('[data-move-accounts]');
+  check(capacityField.scrollWidth===capacityField.clientWidth,'The capacity list fits the dialog width.');
+  field('[name=target][value=codex2]').click();await flush();
+  check(!submit.disabled && requests.at(-1).scope.role==='unit' && requests.at(-1).target.account==='codex2',
+   'The role preview binds the chosen account.');
+  choose('g62astra');await flush();choose('g62sl');await flush();
+  check(field('[name=target]:checked')?.value==='codex2','An eligible manual choice stays selected.');
+  key(dialog,'Escape');await flush();
+  check(!submits.length && !dialog.open && document.activeElement===openRole(),'Cancel restores focus without a submit.');
+
+  find('[data-move-override-picker]').click();
+  const picker=()=>find('[data-override-member]');
+  check(picker().options[1].textContent===picker().options[2].textContent &&
+   picker().options[1].value!==picker().options[2].value,'The picker distinguishes equal names by member ID.');
+  change(picker(),'test-unit-1');
+  const chooseProfile=()=>find('[data-move-profile-entry=choose]');
+  chooseProfile().click();choose('sonnt');await flush();
+  check(title.textContent==='Move report' && !submit.disabled && requests.at(-1).scope.member==='test-unit-1',
+   'Choose profile previews the selected member.');
+  rejectSubmit=true;submit.click();await flush();
+  check(dialog.open && !submit.disabled && visible(field('[data-move-error]')),'An unknown result permits a retry.');
+  delaySubmit=true;submit.click();submit.click();
+  check(submits.length===2 && JSON.stringify(submits[0])===JSON.stringify(submits[1]),
+   'A retry sends the original request once.');
+  respondSubmit();await flush();await flush();
+  const override=find('[data-profile-override]');
+  check(!dialog.open && override?.previousElementSibling?.dataset.pilotRole==='unit' &&
+   override.textContent.includes('claude-sonnet-4-6') && document.activeElement===chooseProfile(),
+   'Save reads the new override under the role and restores focus.');
+  check(roles.find(role=>role.role==='unit').profile==='claude:opus:high' && !members[0].override,
+   'A member change keeps the role default and the other member.');
+
+  change(picker(),'test-worker');chooseProfile().click();
+  change(family,'claude');choose('fbl51');await flush();
+  check(capacity().join(',')==='claude2' && field('[name=target]:checked')?.value==='claude2' &&
+   field('[data-move-accounts]').innerText.includes('68%') &&
+   field('[data-move-accounts]').innerText.includes('Fable'),'Fable lists only Fable capacity with its percent.');
+  cancel.click();
+ }catch(error){failures.push(String(error));}
+ await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>"""
+        page = self.pilot_form_fixture(duplicate_names=True).replace("</body>", probe + "</body>")
+        reset = json.dumps((AT + timedelta(days=1)).isoformat())
+        self.assertEqual(firefox_probe_results(page.replace("RESET", reset).encode()), [[]])
+
     def assert_shared_move_form(self, source: str, profiles: str) -> None:
         prefix = f"i1716-{uuid4().hex}-4"
         registry = self.review_root.parent / "staff.json"
@@ -5243,7 +5424,7 @@ window.accountsMoveAdapter={
   await refresh();
   check(!initialJob.isConnected && jobSetting().textContent==='codex:astra:medium' &&
    jobSetting().title===designer.source && !receipt(designer,'saved'),
-   'F010: the refreshed server setting changes without a receipt');
+   'The refreshed server setting changes without a receipt.');
   freshPage=initialPage;await refresh();
 
   previewRows=unitMembers.map(unit=>row(unit,actual,'claude2','unit','account-rev'));

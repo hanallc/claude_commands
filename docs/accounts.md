@@ -74,6 +74,19 @@ On the Mac, the role-map reply supplies the list and saves it in the role-map ca
 Stored and offline reads use the saved list without another SSH call.
 Without a saved list, the terminal shows `Upcoming moves: unavailable; natedev unreachable`, and the `next` column shows unavailable.
 Run account operations in a terminal with `~/.claude/scripts/lib/py ~/.claude/scripts/accounts/accounts.py`.
+
+Open Accounts with `?view=move-form` to use the profile pilot.
+In Role profiles, select **Change** to change a role default in the private pilot registry.
+To set a member override, select **Add override**, select the member, and select **Choose profile**.
+Select the family, search for a model, and select the effort.
+A family change lists accounts with capacity for the selected model and selects the account that the Accounts picker chooses.
+For Fable, the list shows the Fable percent left.
+Review the members and select **Save**.
+Accounts shows a saved override below its role with **Change** and **Remove** controls.
+A saved profile supplies settings for the next start.
+Move results show a proved move when Accounts confirms the running profile and account.
+The `profile_publication.peer_timeout_seconds` setting limits the time to read a profile publication from the other listener.
+
 The terminal status table lists the numbered Claude and Codex accounts.
 The table includes accounts without a login.
 `~/.claude` is the shared config home and has no account row.

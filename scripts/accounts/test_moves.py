@@ -212,6 +212,29 @@ class GroupMoveLockTests(unittest.TestCase):
                 self.assertIs(claim, file_lock.LockResult.BUSY)
         self.assertEqual([record.batch_id for record in moves.read_move_progress()], ["b" * 32])
 
+    def test_a_waiting_claim_that_loses_the_lock_has_an_end_record(self) -> None:
+        wait = self.hand_wait()
+        _ = wait.stage(wait.batch_id, holder=moves.GroupLockHolder.QUOTA_CHECK.value)
+        with patch.object(moves, "_take_for_hand_move", return_value=None):
+            with moves.group_move_lock("units", wait=wait) as claim:
+                self.assertIs(claim, file_lock.LockResult.BUSY)
+        ended = moves.read_tracked_move(wait.batch_id)
+        self.assertIsInstance(ended.ended, datetime)
+        self.assertFalse(ended.progress.active)
+        state = ended.progress.members[0].state
+        assert isinstance(state, moves.MemberMoveFailed)
+        self.assertIs(state.failure_kind, moves.MoveFailureKind.MOVE_IN_PROGRESS)
+
+    def test_peer_profile_publication_uses_config_and_returns_no_receipt_on_timeout(self) -> None:
+        folder = self.staff_file.parent / "private-config"
+        folder.mkdir()
+        _ = (folder / "accounts.conf").write_text("# whole: 1..\nprofile_publication.peer_timeout_seconds=3\n")
+        with (patch.dict(os.environ, {"CONF_DIR": str(folder)}),
+              patch.object(machines, "other_machine", return_value="private-peer"),
+              patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired("fixture", 3)) as read):
+            self.assertIsNone(moves.read_profile_publication("fixture", "inputs", "preview"))
+        self.assertEqual(read.call_args.kwargs["timeout"], 3)
+
     def test_a_waiting_record_of_an_ended_process_reads_as_failed(self) -> None:
         now = datetime.now(timezone.utc)
         member = moves.MoveMemberProgress(moves.MoveMember("units", "units"),
@@ -1985,7 +2008,11 @@ class WorkerGroupAdmissionTests(unittest.TestCase):
 
     @staticmethod
     def record_pane_receipts(fixture: PaneWorkerMoveTests, worker: staff.StaffRow, target: str) -> None:
-        world_run = fixture.world.run
+        from scripts.herdr.test_worker_panes import PaneWorld
+
+        world = cast(object, fixture.world)
+        assert isinstance(world, PaneWorld)
+        world_run = world.run
         transcript = WorkerGroupAdmissionTests.continuation_transcript(fixture, worker, target)
 
         def record_prompt(*arguments: str, deadline: float = math.inf) -> str:
@@ -1994,7 +2021,7 @@ class WorkerGroupAdmissionTests(unittest.TestCase):
                 WorkerGroupAdmissionTests.save_continuation(transcript, target, arguments[3])
             return result
 
-        _ = fixture.enterContext(patch.object(fixture.world, "run", side_effect=record_prompt))
+        _ = fixture.enterContext(patch.object(world, "run", side_effect=record_prompt))
 
     def use_pane_peer(self, fixture: PaneWorkerMoveTests) -> Callable[[tuple[str, ...]], str]:
         authority_store = moves.store_file()
@@ -2496,10 +2523,14 @@ class ProfileWorkerGroupTests(unittest.TestCase):
     def test_profile_account_move_uses_native_proof_and_keeps_completed_work(self) -> None:
         from scripts.accounts.test_accounts import PaneWorkerMoveTests
 
+        from scripts.herdr.test_worker_panes import PaneWorld
+
         for condition in ("lost-progress", "wrong-account", "idle"):
             with self.subTest(condition=condition), ExitStack() as stack:
                 fixture = set_up_fixture(stack.callback, PaneWorkerMoveTests())
-                stack.enter_context(fixture.world.process_starts())
+                world = cast(object, fixture.world)
+                assert isinstance(world, PaneWorld)
+                _ = stack.enter_context(world.process_starts())
                 self.exercise_profile_account_move(fixture, condition)
 
     def exercise_profile_account_move(self, fixture: PaneWorkerMoveTests, condition: str) -> None:
@@ -2610,9 +2641,13 @@ class ProfileWorkerGroupTests(unittest.TestCase):
                                condition: str) -> None:
         from scripts.agents import catch_up, member_launch, set_model, shutdown_record
         from scripts.agents.test_stop_resume import ProfileSwitchPeer
+        from scripts.herdr.test_worker_panes import PaneWorld
         from scripts.lib import session_folder
         from scripts.lint.memory_test_support import copy_config_file_fixture
         from scripts.production import worker_admission
+
+        world = cast(object, fixture.world)
+        assert isinstance(world, PaneWorld)
 
         worker = fixture.worker(f"i1716-gomez-2-ordinary-{family}", family=family)
         fixture.world.locations["w1:p1"]["agent_status"] = "working" if family == "claude" else "idle"
@@ -2759,14 +2794,14 @@ class ProfileWorkerGroupTests(unittest.TestCase):
             self.assertIsInstance(staff.resolve_owner(staff.snapshot(), old.id), staff.OwnerFenced)
             stops.append(identity)
             pid = fixture.world.foreground["w1:p1"][0]
-            fixture.world.end_agent("w1:p1")
+            world.end_agent("w1:p1")
             return stop_results.Stopped(identity, pid)
 
         def reserve(launch: restart.ProfileSwitchLaunch, client: herdr.Herdr) -> str:
             self.assertIs(client, fixture.world)
             self.assertEqual(launch.member.id, old.id)
             shell = replace(old, current_session=staff.native_id(fixture_runtime_id(request + "-shell")))
-            fixture.world.add(shell, pane, live=False, label=launch.title, tab="w1:t2")
+            world.add(shell, pane, live=False, label=launch.title, tab="w1:t2")
             return pane
 
         def start(launch: restart.ProfileSwitchLaunch, selected: str, client: herdr.Herdr, *,
@@ -2810,7 +2845,7 @@ class ProfileWorkerGroupTests(unittest.TestCase):
                 raise herdr_types.HerdrFailure("Fixture destination process evidence is unavailable.")
             if kind == "codex":
                 process = replace(process, identity=herdr.PaneSessionReport(identity))
-            return herdr.ForegroundLaunch(process, pid, str(fixture.world.launch_directories[0]), arguments)
+            return herdr.ForegroundLaunch(process, pid, str(world.launch_directories[0]), arguments)
 
         def live_process(selected: str, kind: staff.NativeFamily, timeout: float) -> herdr.NativeAgentProcess:
             self.assertGreater(timeout, 0)
@@ -2843,7 +2878,7 @@ class ProfileWorkerGroupTests(unittest.TestCase):
             self.assertGreater(timeout, 0)
             if condition == "destination-exits" and len(fixture.world.launches) == 1:
                 self.assertEqual(staff.by_current_session(destinations[0]), staff.by_id(old.id))
-                fixture.world.end_agent(selected)
+                world.end_agent(selected)
                 return herdr.PromptNotSubmitted("The destination exited before it accepted work.")
             check_prompt(selected, opening.text, destinations[0])
             accepted.append(opening.text)

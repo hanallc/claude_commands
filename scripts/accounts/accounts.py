@@ -2103,24 +2103,26 @@ def profile_preview_account(routes: RoleMap, family: member_launch.Family, group
 
 class ProfileMoveController(Protocol):
     def preview_move(self, scope: moves.ProfileMoveScope, target: moves.ProfileMoveTarget,
-                     request_id: str) -> moves.ModelPreview: ...
+                     request_id: str, *, pilot: bool = False) -> moves.ModelPreview: ...
 
     def apply_move(self, preview_id: str, request_id: str, *, scope: moves.ProfileMoveScope,
-                   target: moves.ProfileMoveTarget, form: bool = False, family: str = "") -> moves.ProfileMoveResult: ...
+                   target: moves.ProfileMoveTarget, digest: bool = False, family: str = "",
+                   pilot: bool = False) -> moves.ProfileMoveResult: ...
 
 
 def preview_move(scope: moves.ProfileMoveScope, target: moves.ProfileMoveTarget,
-                 request_id: str) -> moves.ModelPreview:
+                 request_id: str, *, pilot: bool = False) -> moves.ModelPreview:
     """Use the operator profile controller for an Accounts preview."""
     controller = cast(ProfileMoveController, cast(object, import_module("scripts.agents.set_model")))
-    return controller.preview_move(scope, target, request_id)
+    return controller.preview_move(scope, target, request_id, pilot=pilot)
 
 
 def apply_move(preview_id: str, request_id: str, *, scope: moves.ProfileMoveScope,
-               target: moves.ProfileMoveTarget, form: bool = False, family: str = "") -> moves.ProfileMoveResult:
+               target: moves.ProfileMoveTarget, digest: bool = False, family: str = "",
+               pilot: bool = False) -> moves.ProfileMoveResult:
     """Submit the same bound request as the operator interface."""
     controller = cast(ProfileMoveController, cast(object, import_module("scripts.agents.set_model")))
-    return controller.apply_move(preview_id, request_id, scope=scope, target=target, form=form, family=family)
+    return controller.apply_move(preview_id, request_id, scope=scope, target=target, digest=digest, family=family, pilot=pilot)
 
 
 def check_profile_switch_account(family: member_launch.Family, label: str) -> AccountSelection:
@@ -2987,6 +2989,8 @@ class PickReason:
     weekly: ReadingWindow | NoWindow
     five_hour: ReadingWindow | NoWindow
     status: str
+    has_room: bool = False
+    fable: ReadingWindow | NoWindow = field(default_factory=NoWindow)
 
 
 @dataclass(frozen=True)
@@ -3133,7 +3137,7 @@ def pick(tool: Literal["claude", "codex"], now: datetime, *, exclude: frozenset[
             available.append(PickedAccount(label, directory, reading.weekly.left, reading.weekly.reset))
             if tool == "codex" and _codex_reading_can_work(reading, now, agent_accounts.CreditsOff()):
                 allowance_available.add(label)
-        reasons.append(PickReason(label, weekly, five, reason))
+        reasons.append(PickReason(label, weekly, five, reason, bool(available and available[-1].label == label), fable))
     if not any_fresh:
         default_label = home_account_label(tool) if tool == "codex" else (fallback[0].label if fallback else "")
         preferred = keep.label if isinstance(keep, KeepAccount) else default_label
@@ -3158,6 +3162,13 @@ def pick(tool: Literal["claude", "codex"], now: datetime, *, exclude: frozenset[
                 -item.weekly_left, item.label)
     chosen = min(available, key=order)
     return replace(chosen, reasons=tuple(replace(reason, status="picked") if reason.label == chosen.label else reason for reason in reasons))
+
+
+def profile_account_capacity(tool: member_launch.Family, model: str, model_families: frozenset[str],
+                             now: datetime) -> tuple[PickReason, ...]:
+    """List accounts that the picker finds ready for this model."""
+    family = refusals.model_family(model, model_families) if tool == "claude" else refusals.UNKNOWN_FAMILY
+    return tuple(reason for reason in pick(tool, now, family=family).reasons if reason.has_room)
 
 
 def codex_destination_uses_credits(chosen: PickedAccount, now: datetime) -> bool:
@@ -9848,7 +9859,7 @@ def _member_pin_command(arguments: list[str]) -> int:
             requested = moves.MemberMoveRequest(operation, revision, label, driver)
             print(moves.admit_authority_member_move(member, moves.AccountSelectionAdmission(group), requested, source))
         case ["member-pin-write", identity, "units" | "showrunners" | "producers" | "workers" as group, label,
-              "test-role", "move" | "rollback" as action, revision] if moves.development_move_member(identity):
+              "test-role", "move" | "rollback" | "profile" as action, revision] if moves.development_move_member(identity):
             if not moves.pin_member(staff.StaffId(identity), group, label, action=moves.MemberPinAction(action),
                                     expected_revision=revision, test_pin=True):
                 print("changed")

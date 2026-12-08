@@ -1344,6 +1344,27 @@ The page keeps the card closed across refreshes.
 When the move ends, the dialog replaces progress with the result and enables **Clear**.
 The card expires after `accounts_moves_shown_after_end_minutes`, which defaults to 10 minutes.
 
+### Profile pilot
+
+The pilot view at `?view=move-form` uses the same dialog for profile changes and account moves.
+The Role profiles card lists the configured role defaults and test member overrides.
+A role change saves the default in a private pilot registry and applies it to test members that inherit it.
+A member change saves a named row in `config/models.conf` through the registry resolver.
+Remove deletes the named row and uses the inherited profile.
+Named designer and reviewer changes supply the profile for the next job.
+
+The family, model, and effort identify the destination profile.
+A family change uses the Accounts picker to list accounts with capacity and select the destination.
+Fable rows show the percent left in the Fable weekly window.
+The profile preview binds the member IDs, registry revision and destination.
+Accounts saves the original request and result in `profile-move-requests` beside the move journal.
+The publication record lets another listener recover the original request.
+The setting `profile_publication.peer_timeout_seconds` limits that read to 5 seconds by default.
+Move results show pending status until the controller can prove the destination or save a terminal result.
+
+The account form sends the existing account move request.
+Save can start a move now, schedule it at a percent or reset, or clear the first scheduled move.
+
 ## Token end dates
 
 The Tokens table appears below Models on the Accounts page.

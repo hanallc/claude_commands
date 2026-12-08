@@ -39,6 +39,7 @@ class FollowMemberGroup:
 class MemberPinAction(Enum):
     MOVE = "move"
     ROLLBACK = "rollback"
+    PROFILE = "profile"
 
 
 @dataclass(frozen=True)
@@ -196,13 +197,16 @@ def pin_member(staff_id: staff.StaffId, group: role_map.Role, target: str, *, te
                action: MemberPinAction = MemberPinAction.MOVE, expected_revision: str = "") -> bool:
     """Save a pin and report whether its expected selection was current."""
     label = _pin_label(target, group).label
+    if (test_pin and group == "workers" and action is MemberPinAction.MOVE and expected_revision
+            and _profile_switch_owns_account(staff_id, label)):
+        action = MemberPinAction.PROFILE
     if not role_map.is_role_map_host():
         arguments = ("member-pin-write", staff_id, group, label)
         if test_pin:
             try:
                 response = role_map.ssh_role_map((*arguments, "test-role", action.value, expected_revision)).strip()
             except role_map.RemoteCommandRefused as error:
-                if not development_pin_command_unsupported(error):
+                if action is MemberPinAction.PROFILE or not development_pin_command_unsupported(error):
                     raise
             else:
                 return response != "changed"
@@ -322,6 +326,8 @@ def expire_test_group_pins(group: role_map.ClaudeGroup, selection_id: str, membe
 
 def member_move_revision(group: role_map.Role, *, member: str = "", target: str = "") -> str:
     """Read a test selection revision from its authority."""
+    if group == "workers" and member and target and _profile_switch_owns_account(staff.StaffId(member), target):
+        target = ""
     if not role_map.is_role_map_host():
         arguments = ("member-pin-read", member, group, "test-role", "revision")
         return role_map.ssh_role_map((*arguments, target) if target else arguments).strip()
@@ -340,6 +346,12 @@ def _member_selection_lock() -> Generator[Path]:
 
 def _pin_revision(selection: MemberPinSelection) -> str:
     return json.dumps((selection.role, selection.revision), sort_keys=True)
+
+
+def _profile_switch_owns_account(member: staff.StaffId, target: str) -> bool:
+    claim = read_member_move_claims(member).admitted
+    return (isinstance(claim, MemberMoveClaim) and claim.request.driver is ProfileFamilyMove.SWITCH
+            and claim.request.account == target)
 
 
 @dataclass(frozen=True)
@@ -761,16 +773,42 @@ class ProfileMoveTarget:
     remove_override: bool = False
 
 
+PROFILE_ROLES: tuple[tuple[str, str, str, str], ...] = (
+    ("producer", "producers", "producer", "producers"),
+    ("showrunner", "showrunners", "showrunner", "showrunners"),
+    ("unit", "units", "unit director", "units"),
+    ("impl", "workers", "implementation worker", "workers · implement"),
+    ("test", "workers", "test worker", "workers · test"),
+    ("fix", "workers", "repair worker", "workers · fix"),
+    ("review", "workers", "review worker", "workers · review"),
+    ("designer", "", "", "held designer"),
+    ("reviewer", "", "", "held reviewer"),
+)
+
+
+def is_private_profile_registry(path: Path) -> bool:
+    """Keep pilot defaults outside the installed registry."""
+    from scripts.lib import models_registry
+
+    return path.resolve() != models_registry.DEFAULT_PATH.resolve()
+
+
 def profile_submission_inputs(scope: ProfileMoveScope, target: ProfileMoveTarget) -> str:
     """Encode the scope and target saved with a move submission."""
     return json.dumps((scope.role, scope.member, target.model, target.effort, target.account, target.remove_override))
 
 
 def is_test_profile_member(row: staff.StaffRow, kind: str) -> bool:
-    """Identify a continuing test role that can use the Accounts form."""
-    return (row.kind == kind and not row.awaits_legacy_removal and development_roles.is_test_role(row.name)
-            and (row.kind != "worker" or isinstance(row.role, staff.KnownWorkerRole)
-                 and row.role.value in ("impl", "test", "fix", "review")))
+    """Identify a continuing test member of a role."""
+    if row.awaits_legacy_removal or not development_roles.is_test_role(row.name):
+        return False
+    if row.kind != "worker":
+        return row.kind == kind
+    return (isinstance(row.role, staff.KnownWorkerRole)
+            and any(group == "workers" and role == row.role.value and kind in ("worker", role)
+                    for role, group, _, _ in PROFILE_ROLES)
+            and not isinstance(row.job_binding, staff.DocumentJobBinding)
+            and not isinstance(row.design_claim, staff.DesignWorkerClaim))
 
 
 def profile_preview_digest(preview_id: str) -> str:
@@ -851,14 +889,14 @@ def _profile_submission_path(request_id: str) -> Path:
     return store_file().parent / "profile-move-requests" / f"{key}.json"
 
 
-def read_profile_submission(request_id: str, inputs: str, preview_id: str, *, form: bool = False
+def read_profile_submission(request_id: str, inputs: str, preview_id: str, *, digest: bool = False
                             ) -> ProfileSubmission | None:
     """Find a saved submission and check that its request binds the same inputs."""
     fields = _read_stop_document(_profile_submission_path(request_id))
     if not fields:
         return None
     saved = _decode_profile_submission(fields)
-    saved_id = profile_preview_digest(saved.preview_id) if form else saved.preview_id
+    saved_id = profile_preview_digest(saved.preview_id) if digest else saved.preview_id
     if (saved.request_id, saved.inputs, saved_id) != (request_id, inputs, preview_id):
         raise ValueError("the request ID already belongs to a different submission or preview")
     return saved
@@ -913,8 +951,13 @@ def save_profile_publication(submission: ProfileSubmission, commit: str) -> None
 def read_peer_profile_publication(filename: str) -> str:
     """Read a published move record from the other listener."""
     command = f'cat "$HOME/.local/state/accounts/profile-move-publications/"{shlex.quote(filename)}'
-    result = subprocess.run(["ssh", "-o", "BatchMode=yes", machines.other_machine(), command],
-                            capture_output=True, text=True, timeout=5, check=False)
+    try:
+        result = subprocess.run(["ssh", "-o", "BatchMode=yes", machines.other_machine(), command],
+                                capture_output=True, text=True,
+                                timeout=conf.read("accounts").whole("profile_publication.peer_timeout_seconds"),
+                                check=False)
+    except subprocess.TimeoutExpired:
+        return ""
     return result.stdout if result.returncode == 0 else ""
 
 
@@ -962,13 +1005,13 @@ def _write_profile_submission(saved: ProfileSubmission) -> None:
 
 @contextmanager
 def claim_profile_submission(request_id: str, inputs: str, preview_id: str, preview: str, *, operation_id: str = "",
-                             form: bool = False
+                             digest: bool = False
                              ) -> Generator[ProfileSubmission]:
     """Claim one submission and release the filesystem lock before executing it."""
     path = _profile_submission_path(request_id)
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with claim_lock():
-        saved = read_profile_submission(request_id, inputs, preview_id, form=form)
+        saved = read_profile_submission(request_id, inputs, preview_id, digest=digest)
         if saved is None:
             saved = ProfileSubmission(request_id, inputs, preview_id, operation_id or uuid4().hex, preview)
         if not saved.result:
@@ -2794,7 +2837,7 @@ class HandMoveWait:
             _ = self.stage(self.batch_id, holder=holder, revision=group_revision(groups, self.group))
         print(f"{self.group}: waits for {holder} to end.", file=sys.stderr, flush=True)
 
-    def end(self) -> None:
+    def end(self, *, lost: bool = False) -> None:
         with group_admission_lock(self.group):
             try:
                 record = read_tracked_move(self.batch_id)
@@ -2804,10 +2847,16 @@ class HandMoveWait:
                        for row in record.progress.members):
                 return
             stopped = group_stop_request(self.group, self.batch_id, record.progress.selection_id)
-            if stopped is None:
-                self.discard_startup()
-            else:
+            if stopped is not None:
                 finish_stopped_group_batch(record, stopped)
+            elif lost:
+                now = datetime.now(timezone.utc)
+                members = tuple(replace(row, state=MemberMoveFailed(now, now - record.progress.started, GROUP_MOVE_BUSY_REASON,
+                                        failure_kind=MoveFailureKind.MOVE_IN_PROGRESS))
+                                for row in record.progress.members)
+                finish_move_progress(replace(record, progress=replace(record.progress, members=members), updated=now))
+            else:
+                self.discard_startup()
 
 
 QUOTA_CHECK_HOLDS_REASON = "The quota check holds the group. The move tries again when it ends."
@@ -2887,15 +2936,18 @@ def group_move_lock(group: role_map.ClaudeGroup, holder: GroupLockHolder = Group
     """
     path = _group_lock_path(group)
     path.parent.mkdir(parents=True, exist_ok=True)
+    lost = False
     try:
         lock = file_lock.take_exclusive(path) if wait is None else _take_for_hand_move(group, wait)
         if not isinstance(lock, file_lock.ExclusiveLock):
+            lost = True
             yield file_lock.LockResult.BUSY
             return
         try:
             os.ftruncate(lock.descriptor, 0)
             _ = os.pwrite(lock.descriptor, holder.value.encode(), 0)
-            yield file_lock.LockResult.BUSY if _group_move_running(group, wait) else file_lock.LockResult.ACQUIRED
+            lost = _group_move_running(group, wait)
+            yield file_lock.LockResult.BUSY if lost else file_lock.LockResult.ACQUIRED
         finally:
             try:
                 os.ftruncate(lock.descriptor, 0)
@@ -2903,7 +2955,7 @@ def group_move_lock(group: role_map.ClaudeGroup, holder: GroupLockHolder = Group
                 lock.release()
     finally:
         if isinstance(wait, HandMoveWait):
-            wait.end()
+            wait.end(lost=lost)
 
 
 def own_claim_owner() -> ClaimOwner:
