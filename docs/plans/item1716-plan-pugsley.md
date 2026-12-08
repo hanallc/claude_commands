@@ -379,9 +379,17 @@ Start jobs from producer, showrunner and unit callers on both families. Include 
 
 Run the four added suites for the direct command, showrunner guard, side pane and kill action. Run `scripts.direct.test_verify_python_starts` and `scripts.direct.test_verify_wait_holder`. Check both registered showrunner hooks and the native read-only launch arguments. Check the board guide’s `designer` and `verification` mappings. Run `scripts.agents.test_restart` with an ordinary `review` dispatch as the successful Codex control. Keep the separate invalid `impl` profile and its refusal. Check the accepted review worker restarts exactly once. Run the Astra work, Astra review, worker admission, Berth hook and behavior review suites. Run the affected gate. Require the owner’s live guide receipt, both host cutover receipts and zero active callers of retired entries across tracked files, installed skills and the package manifest.
 
+### Phase 5r — Document job repairs  · status: todo
+
+On `pugsley-w5`. brain's review of `9282a075e1` (F1–F10): a caller with no staff row stays on the legacy review route until Phase 5b; the live `/astra_review` text stays as on main; the job uses the account home with no credential copy; `staff.runtime_id` and `_profile_edit` keep main's live cost and errors; a job has an end and keeps its reply; retry and cleanup fixes; the job code moves to its own module; names say "document job". Phase 5a has no go until this phase passes.
+
 ### Phase 5b — Live cutover and removal of the old design roles (specs 10–15)  · status: todo
 
 **Depends on:** Phase 5a, and nate's authorized live cutover.
 
 Build specs 10–15 of the Phase 5a Work Order and the acceptance rows that need the live cutover: matching receipts from both hosts, the owner's live guide receipt, and zero active callers of retired entries.
+
+Also before the cutover (brain, 5a review):
+1. An account move moves at once and restarts the last work. `pane_moves.py` must restart an open document job on the new account, not end it.
+2. `behavior_review.prepare_review_evidence` reads all transcripts with no limit. Bound it.
 
