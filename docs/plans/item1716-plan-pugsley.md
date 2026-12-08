@@ -142,6 +142,10 @@ On December 4, 33 account moves succeeded, with a 31.9-second median and a 116.1
 
 **As built:** on branch `pugsley-qk` (`d754c44efd`) from origin/main `00d39f6c79`, nate's order (List 2399, 07:31-07:42 PST Dec 8). `config/accounts.conf` writes `codex_workers.move_to_claude=off` (`on` or `off`; absent gives `off`). `workers_move_to_claude()` in `scripts/whoami/quota_alert.py` is the one reader; policy branches use `_manual_family_selection()` (key off, or a private `QUOTA_TEST_ROLE`). Off: an empty Codex pool keeps the family, starts no-worker mode and pushes `quota.codex_workers_stay` with the wait time. On: every path is main's. A move to a second Codex account with room stays, and a workers move nate queued (also to Claude) still runs. `QUOTA_TEST_ROLE` keeps only test isolation. Revert: set the key `on`. The on-path fixes and the Accounts page switch are later work (wednesday; the page waits for nate's mockup answer).
 
+### Phase 6d — Key off: quota refresh and the return to Codex  · status: todo
+
+brain's follow-up on `d754c44efd` (08:28 PST): with the key off, `/quota_refresh` after a reset ends no-worker mode at once; a queued workers move to Claude returns to Codex at the weekly reset as on main; the next-move push for live roles says the units work alone.
+
 ### Phase 6a — `/default_models` writes for the role tables  · status: done
 
 **As built:** Phase 6 specs 16 and 17, on branch `pugsley-w6a` (`1c278dfdb9`, brain text fix `547c93b16f`) from join `52d8c5eb2e`. Role-table writes apply only to tasks the role tables resolve; installed-format output matches main byte for byte. `commands/default_models.md` keeps main's text and adds only the after-migration lines; the full new text goes in with the 6b publication. The drain of stale operator editors (spec 16) is a publication step.
