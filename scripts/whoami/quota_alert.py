@@ -2752,10 +2752,10 @@ def run_weekly_zero_cleanup(home: Path, token: str,
 
 def _weekly_zero_stop_due(state: State, owner: agent_accounts.KnownCodexAccount, clock: Callable[[], datetime],
                           credit_accounts: frozenset[str]) -> bool:
-    tracked = state.setdefault("weekly_zero_stop_accounts", {})
-    home = str(owner.home)
     now = clock()
     reading = refusals.stored_reading("codex", owner.login, now)
+    tracked = state.setdefault("weekly_zero_stop_accounts", {})
+    home = str(owner.home)
     if owner.label in credit_accounts:
         _ = tracked.pop(home, None)
         return False
@@ -2902,16 +2902,20 @@ def enforce_claude_credit_use(notes: Sequence[AgentNote], selection: ClaudeAccou
         run_moves = cast(PreparedClaudeMoveRunner, import_module("scripts.accounts.refusal_watch").run_auto_moves)
         log.extend(run_moves(now, moved_groups=frozenset(accounts.CLAUDE_GROUPS) - due,
             source_readings={evidence.label: evidence.source for evidence in exhausted.values()}))
+    recoveries: list[tuple[ClaudeStopTarget, codex_hard_stop.ClaudeMoveProtection, tuple[ProcessLifetime, ...]]] = []
     if targets:
         local_labels = frozenset(target.identity.label for target in targets)
         with _claim_groups(_groups_on_accounts(local_labels)) as busy:
             protection = _claude_move_protection(busy)
-            with state_file(stop_on_mode_entry=False) as state:
-                for target in targets:
-                    if target.stop_is_due(clock()):
-                        _stop_claude_account(state, target, clock, protection.protects)
+            for target in targets:
+                if target.stop_is_due(clock()):
+                    if deferred := _stop_claude_account(protection.protects, target, clock):
+                        recoveries.append((target, protection, deferred))
     if mac_available:
         log.extend(_stop_exhausted_claude_on_mac(exhausted.values(), clock))
+    for target, protection, deferred in recoveries:
+        if target.stop_is_due(clock()):
+            _ = _stop_claude_account(protection.protects, target, clock, recovery=deferred)
     return log
 
 
@@ -3061,35 +3065,31 @@ def _worker_processes(leaders: dict[ProcessLifetime, PendingWorkerOwner]) -> dic
     return owners
 
 
-def _capture_account_workers(home: Path, locks: ExitStack,
-                             sessions: set[str], *, include_unknown: bool
+def _capture_account_workers(home: Path, sessions: set[str], *, include_unknown: bool, locks: ExitStack | None = None
                              ) -> list[codex_hard_stop.WorkerCleanupTarget]:
     from scripts.herdr import worker_panes
     from scripts.production import staff
 
-    initial = staff.local_snapshot()
+    current = staff.local_snapshot()
     recorded_home = staff.SessionHome(home)
-    candidates = [row for row in initial.find(kind="worker")
+    candidates = [row for row in current.find(kind="worker")
                   if row.current_session in sessions or (include_unknown and row.home == recorded_home)]
     if not candidates:
         return []
-    for row in candidates:
-        try:
-            locks.enter_context(worker_panes.worker_id_lock(row.id))
-        except OSError:
-            # The worker lock may be busy. Capture the pass ID for the later check.
-            continue
-    current = staff.local_snapshot()
+    if locks is not None:
+        for row in candidates:
+            try:
+                locks.enter_context(worker_panes.worker_id_lock(row.id))
+            except OSError:
+                # Cleanup checks the saved pass ID again.
+                continue
+        current = staff.local_snapshot()
     scanned = worker_panes.parent_run_index(current)
-    targets: list[codex_hard_stop.WorkerCleanupTarget] = []
     with staff.supplied_snapshot(current):
-        for candidate in candidates:
-            row = current.by_id(candidate.id)
-            if (row is not None and row.current_session == candidate.current_session
-                    and row.parent == candidate.parent and row.name == candidate.name
-                    and row.home == candidate.home):
-                targets.append(_worker_cleanup_target(row, current, scanned))
-    return targets
+        return [_worker_cleanup_target(row, current, scanned) for candidate in candidates
+                if (row := current.by_id(candidate.id)) is not None
+                and row.current_session == candidate.current_session and row.parent == candidate.parent
+                and row.name == candidate.name and row.home == candidate.home]
 
 
 class WorkerCleanupResolution(Enum):
@@ -3141,9 +3141,12 @@ def _matching_cleanup(cleanups: dict[str, WeeklyZeroStopCleanup], home: Path, le
     return uuid.uuid4().hex
 
 
-def _stop_codex_account(owner: agent_accounts.KnownCodexAccount, clock: Callable[[], datetime]) -> bool:
-    """Stop the natedev Codex processes of an account at zero; return True when the stop is complete."""
+def _stop_codex_account(owner: agent_accounts.KnownCodexAccount, clock: Callable[[], datetime], *,
+                        recovery: tuple[ProcessLifetime, ...] = ()) -> codex_hard_stop.HardStopReport | None:
+    """Stop the natedev Codex processes of an account at zero."""
     from scripts.accounts import accounts
+    from scripts.herdr import worker_panes
+    from scripts.production import staff
 
     state: State | None = None
     captured: dict[ProcessLifetime, tuple[str, WeeklyZeroStopCleanup]] = {}
@@ -3152,14 +3155,13 @@ def _stop_codex_account(owner: agent_accounts.KnownCodexAccount, clock: Callable
     with ExitStack() as locks:
         def save_request(processes: tuple[codex_hard_stop.CodexTreeProcess, ...]) -> None:
             nonlocal state
-            state = locks.enter_context(state_file(stop_on_mode_entry=False))
-            if (agent_accounts.codex_account(owner.home) != owner or not _weekly_zero_stop_due(
-                    state, owner, clock, agent_accounts.codex_credit_accounts())):
-                raise AccountStopDeferred
-            if locks.enter_context(accounts.hold_workers_move_for_stop()) is not file_lock.LockResult.ACQUIRED:
-                raise AccountStopDeferred
-
-            cleanups = state.setdefault("weekly_zero_stop_cleanups", {})
+            if not recovery:
+                state = locks.enter_context(state_file(stop_on_mode_entry=False))
+                if (agent_accounts.codex_account(owner.home) != owner or not _weekly_zero_stop_due(
+                        state, owner, clock, agent_accounts.codex_credit_accounts())):
+                    raise AccountStopDeferred
+                if locks.enter_context(accounts.hold_workers_move_for_stop()) is not file_lock.LockResult.ACQUIRED:
+                    raise AccountStopDeferred
             exits: dict[ProcessLifetime, list[PendingProcessExit]] = {}
             for process in processes:
                 lifetime = process.member.lifetime
@@ -3170,11 +3172,26 @@ def _stop_codex_account(owner: agent_accounts.KnownCodexAccount, clock: Callable
             known_sessions = {session.session for session in sessions.values()
                               if isinstance(session, codex_hard_stop.RecordedCodexSession)}
             try:
-                targets = _capture_account_workers(owner.home, locks, known_sessions, include_unknown=any(
-                    isinstance(session, codex_hard_stop.CodexSessionUnreadable) for session in sessions.values()))
+                targets = _capture_account_workers(owner.home, known_sessions, include_unknown=any(
+                    isinstance(session, codex_hard_stop.CodexSessionUnreadable) for session in sessions.values()),
+                    locks=None if recovery else locks)
             except (OSError, ValueError) as error:
                 print(f"quota-alert: cannot capture workers for {owner.label}: {error}", flush=True)
                 targets = []
+            if recovery:
+                state = locks.enter_context(state_file(stop_on_mode_entry=False))
+                if (agent_accounts.codex_account(owner.home) != owner or not _weekly_zero_stop_due(
+                        state, owner, clock, agent_accounts.codex_credit_accounts())):
+                    raise AccountStopDeferred
+                if locks.enter_context(accounts.hold_workers_move_for_stop()) is not file_lock.LockResult.ACQUIRED:
+                    raise AccountStopDeferred
+                for target in targets:
+                    try:
+                        locks.enter_context(worker_panes.worker_id_lock(staff.StaffId(target["worker"])))
+                    except OSError:
+                        continue
+            assert state is not None
+            cleanups = state.setdefault("weekly_zero_stop_cleanups", {})
             for leader, members in exits.items():
                 identity = PendingProcessExit(pid=leader.pid, start=leader.start)
                 session = sessions[leader]
@@ -3199,6 +3216,7 @@ def _stop_codex_account(owner: agent_accounts.KnownCodexAccount, clock: Callable
             _write_state(state)
 
         def save_signals(signalled: tuple[ProcessLifetime, ...]) -> None:
+            nonlocal state
             assert state is not None
             cleanups = state.get("weekly_zero_stop_cleanups", {})
             accepted = set(signalled)
@@ -3222,14 +3240,18 @@ def _stop_codex_account(owner: agent_accounts.KnownCodexAccount, clock: Callable
                     else:
                         cleanups[token] = earlier
             _write_state(state)
+            if recovery:
+                locks.close()
+                state = None
 
         try:
-            report = codex_hard_stop.stop_live(owner.home, before_signal=save_request, after_signals=save_signals)
+            report = codex_hard_stop.stop_live(owner.home, before_signal=save_request, after_signals=save_signals,
+                                               recovery=recovery)
         except AccountStopDeferred:
-            return False
-        except (OSError, ValueError) as error:
+            return None
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
             print(f"quota-alert: hard stop failed for {owner.label}: {error}", flush=True)
-            return False
+            return None
         if state is None:
             state = locks.enter_context(state_file(stop_on_mode_entry=False))
         cleanups = state.get("weekly_zero_stop_cleanups", {})
@@ -3243,7 +3265,7 @@ def _stop_codex_account(owner: agent_accounts.KnownCodexAccount, clock: Callable
             _write_state(state)
 
     _log_account_stop(owner.label, report)
-    return not report.unverified and not report.failures and not report.awaiting_exit
+    return report
 
 
 def _stop_codex_on_mac(owner: agent_accounts.KnownCodexAccount, clock: Callable[[], datetime]) -> bool:
@@ -3292,35 +3314,44 @@ def _log_account_stop(label: str, report: codex_hard_stop.HardStopReport) -> Non
         print(f"quota-alert: {label}: pid {failure.pid}: {failure.reason}", flush=True)
 
 
-def _stop_claude_account(state: State, target: ClaudeStopTarget, clock: Callable[[], datetime],
-                         move_guard: Callable[[codex_hard_stop.AccountProcess], bool]) -> None:
+def _stop_claude_account(move_guard: Callable[[codex_hard_stop.AccountProcess], bool], target: ClaudeStopTarget,
+                         clock: Callable[[], datetime], *,
+                         recovery: tuple[ProcessLifetime, ...] = ()) -> tuple[ProcessLifetime, ...]:
     owner = target.identity
-    cleanups = state.setdefault("weekly_zero_stop_cleanups", {})
     token = uuid.uuid4().hex
+    state: State | None = None
+    with ExitStack() as locks:
+        def save_request(processes: tuple[codex_hard_stop.AccountStopProcess, ...]) -> None:
+            nonlocal state
+            state = locks.enter_context(state_file(stop_on_mode_entry=False))
+            if not target.stop_is_due(clock()):
+                raise PermissionError("the Claude account no longer needs a stop")
+            exits = [PendingProcessExit(pid=process.member.lifetime.pid, start=process.member.lifetime.start)
+                     for process in processes]
+            state.setdefault("weekly_zero_stop_cleanups", {})[token] = WeeklyZeroStopCleanup(
+                home=str(owner.home), agent="claude", workers=[], awaiting_exit=exits)
+            _write_state(state)
 
-    def save_request(processes: tuple[codex_hard_stop.AccountStopProcess, ...]) -> None:
-        if not target.stop_is_due(clock()):
-            raise PermissionError("the Claude account no longer needs a stop")
-        exits = [PendingProcessExit(pid=process.member.lifetime.pid, start=process.member.lifetime.start)
-                 for process in processes]
-        cleanups[token] = WeeklyZeroStopCleanup(home=str(owner.home), agent="claude", workers=[], awaiting_exit=exits)
-        _write_state(state)
-
-    try:
-        report = codex_hard_stop.stop_live(target.config, agent="claude", before_signal=save_request, move_guard=move_guard)
-    except (OSError, ValueError) as error:
-        print(f"quota-alert: hard stop failed for {owner.label}: {error}", flush=True)
-        return
-    _log_account_stop(owner.label, report)
-    if (request := cleanups.get(token)) is None:
-        return
-    if not report.killed:
-        del cleanups[token]
-        return
-    confirmed = set(report.killed) - {process.pid for process in report.awaiting_exit}
-    request["awaiting_exit"] = [entry for entry in request["awaiting_exit"] if entry["pid"] not in confirmed]
-    if not request["awaiting_exit"]:
-        request["completed"] = True
+        try:
+            report = codex_hard_stop.stop_live(target.config, agent="claude", before_signal=save_request,
+                                               move_guard=move_guard, recovery=recovery)
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            print(f"quota-alert: hard stop failed for {owner.label}: {error}", flush=True)
+            return ()
+        _log_account_stop(owner.label, report)
+        if state is None:
+            state = locks.enter_context(state_file(stop_on_mode_entry=False))
+        cleanups = state.get("weekly_zero_stop_cleanups", {})
+        if (request := cleanups.get(token)) is None:
+            return report.deferred
+        if not report.killed:
+            del cleanups[token]
+            return report.deferred
+        confirmed = set(report.killed) - {process.pid for process in report.awaiting_exit}
+        request["awaiting_exit"] = [entry for entry in request["awaiting_exit"] if entry["pid"] not in confirmed]
+        if not request["awaiting_exit"]:
+            request["completed"] = True
+        return report.deferred
 
 
 def _pending_worker_owner(request: WeeklyZeroStopCleanup) -> PendingWorkerOwner:
@@ -3399,10 +3430,18 @@ def _weekly_zero_state(readings: CodexAlertPassReadings,
         exhausted = _exhausted_codex_accounts(state, readings, clock, credit_accounts)
 
     # Keep an account tracked until each stop reports done, so a stale reading still retries.
-    stopped = [owner for owner in exhausted if _stop_codex_account(owner, clock)]
+    local = {owner: _stop_codex_account(owner, clock) for owner in exhausted}
+    incomplete: set[agent_accounts.KnownCodexAccount] = set()
     if exhausted and accounts.is_mac_stop_authority():
-        on_mac = [owner for owner in exhausted if _stop_codex_on_mac(owner, clock)]
-        stopped = [owner for owner in stopped if owner in on_mac]
+        incomplete.update(owner for owner in exhausted if not _stop_codex_on_mac(owner, clock))
+    for owner, report in local.items():
+        if report is None or report.unverified or report.failures or report.awaiting_exit:
+            incomplete.add(owner)
+        if report is not None and report.deferred:
+            later = _stop_codex_account(owner, clock, recovery=report.deferred)
+            if later is None or later.unverified or later.failures or later.awaiting_exit:
+                incomplete.add(owner)
+    stopped = [owner for owner in exhausted if owner not in incomplete]
     if stopped:
         _end_weekly_zero_tracking(stopped)
 

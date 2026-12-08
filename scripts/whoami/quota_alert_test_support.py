@@ -354,8 +354,12 @@ def setUpModule() -> None:
 
 
 def fixture_configuration(root: Path) -> dict[str, str]:
-    """Copy the config and set the worker-mode messages that these tests assert."""
+    """Set the private model, CLI and worker mode fixtures."""
     configuration = root / "config"
+    if not (configuration / "models.conf").exists():
+        _ = write_registry(configuration / "models.conf", base_text=REGISTRY)
+    if not (configuration / "cli.conf").exists():
+        write_quota_cli_fixture(configuration / "cli.conf")
     environment = config_environment(configuration)
     _ = write_config_fixture(configuration / "accounts.conf",
         "no_worker_mode_on=Codex workers have no capacity. Send no assign. Do your current work yourself: "
@@ -368,7 +372,7 @@ def fixture_configuration(root: Path) -> dict[str, str]:
 
 def write_quota_cli_fixture(path: Path) -> None:
     """Supply model rows for both CLI families in quota tests."""
-    _ = write_config_fixture(path,
+    _ = path.write_text(
         "merge_branch.codex.model=gpt-6-sol:high\ninteractive.codex.model=gpt-6-sol:high\n"
         + "merge_branch.claude.model=sonnet:high\ninteractive.claude.model=opus:max\n")
 

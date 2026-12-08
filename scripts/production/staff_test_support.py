@@ -34,6 +34,8 @@ from unittest import mock
 from uuid import NAMESPACE_URL, uuid5
 
 from scripts.lib.atomic_file import write_text_atomic
+from scripts.lib.conf_fixture import APPROVED_CLI_CHOICES
+from scripts.lib.test_models_registry import write_registry
 from scripts.accounts import worker_names
 from scripts.production import staff
 from scripts.herdr import pane_launch
@@ -589,7 +591,7 @@ def private_publication_peer(root: Path) -> Generator[None]:
 
 
 @contextmanager
-def isolated_staff_file(path: Path, environment: dict[str, str]) -> Generator[None]:
+def isolated_staff_file(path: Path, environment: dict[str, str], *, private_model_config: bool = False) -> Generator[None]:
     """Use private staff and registry paths in this process and its fixture children."""
     environment["STAFF_FILE"] = str(path)
     if "XDG_CONFIG_HOME" not in environment or environment["XDG_CONFIG_HOME"] == os.environ.get("XDG_CONFIG_HOME"):
@@ -608,9 +610,15 @@ def isolated_staff_file(path: Path, environment: dict[str, str]) -> Generator[No
     _ = environment.setdefault("SHUTDOWN_STATE_DIR", os.environ.get("SHUTDOWN_STATE_DIR", str(path.parent / "shutdown")))
     with ExitStack() as contexts:
         configured = environment.get("CONF_DIR") or os.environ.get("CONF_DIR")
-        if configured is None:
+        if private_model_config or configured is None:
             configured = contexts.enter_context(tempfile.TemporaryDirectory(prefix="staff-config-", dir="/tmp"))
-            _ = config_environment(Path(configured))
+            folder = Path(configured)
+            if private_model_config:
+                _ = write_registry(folder / "models.conf")
+                _ = (folder / "cli.conf").write_text(APPROVED_CLI_CHOICES, encoding="utf-8")
+                _ = contexts.enter_context(cast(AbstractContextManager[object], mock.patch.dict(
+                    os.environ, {"MODELS_CONFIG_FILE": str(folder / "models.conf")})))
+            _ = config_environment(folder)
         configuration = Path(configured) / "staff.conf"
         if not configuration.exists():
             _ = write_config_fixture(configuration, "producer_workspace=producers\n")
@@ -1131,6 +1139,7 @@ class SharedStaffOwner:
 
 
 class StaffTestCase(unittest.TestCase):
+    private_model_config: bool = False
     root: Path = Path()
     staff_file: Path = Path()
     mac_file: Path = Path()
@@ -1188,7 +1197,7 @@ class StaffTestCase(unittest.TestCase):
             "PYTHONDONTWRITEBYTECODE": "1",
         }, clear=True)))
         _ = os.environ.pop("CLAUDE_PYTHON", None)
-        _ = self.enterContext(isolated_staff_file(self.staff_file, {}))
+        _ = self.enterContext(isolated_staff_file(self.staff_file, {}, private_model_config=self.private_model_config))
         _ = self.enterContext(self.machine("natedev"))
         _ = self.enterContext(mock.patch.object(subprocess, "run", owner_ssh_in_process(ssh, subprocess.run)))
 
