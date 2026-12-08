@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from scripts.lint.memory_test_support import copy_config_file_fixture
-from scripts.production import checkpoint_gate
+from scripts.production import checkpoint_gate, gate
 
 from scripts.agents import remote
 from scripts.agents.remote import local_machine
@@ -255,6 +255,82 @@ class DeploymentRevertTests(unittest.TestCase):
                         merge_checkpoint.wait_for_revert_health('reverted', 23.0, restarted_aws=True)
                 else:
                     merge_checkpoint.wait_for_revert_health('reverted', 23.0, restarted_aws=True)
+
+
+class PromotionEditConflictTests(unittest.TestCase):
+    def test_promotion_compares_cleaned_worktree_and_index_to_target(self) -> None:
+        with tempfile.TemporaryDirectory(dir=os.environ["ZONE_STATE"]) as temporary:
+            root = Path(temporary)
+            repo = root / "repo"
+            repo.mkdir()
+            environment = {**fixture_git_environment(root), "XDG_STATE_HOME": str(root / "state"),
+                           "CONF_DIR": str(repo / "config")}
+
+            def git(*arguments: str) -> str:
+                return subprocess.check_output(["git", *arguments], cwd=repo, env=environment, text=True).strip()
+
+            _ = git("init", "-q")
+            _ = git("config", "filter.fixture.clean", "sed '/^local:/d'")
+            _ = git("config", "filter.fixture.smudge", "cat")
+            _ = git("config", "filter.fixture.required", "true")
+            _ = (repo / ".gitattributes").write_text("*.txt filter=fixture\n")
+            files = (repo / "settings.txt", repo / "quote\" and\nnewline.txt")
+            removed = repo / "removed.txt"
+            link = repo / "link"
+            for file in (*files, removed):
+                _ = file.write_text("base\n")
+            link.symlink_to(removed.name)
+            base = commit_repository(repo, "Fixture base", env=environment)
+            for file in files:
+                _ = file.write_text("target\n")
+            files[1].chmod(0o755)
+            removed.unlink()
+            link.unlink()
+            link.symlink_to(files[0].name)
+            target = commit_repository(repo, "Fixture target", env=environment)
+            _ = git("reset", "--hard", base)
+
+            for file in files:
+                _ = file.write_text("target\nlocal: kept by the worktree\n")
+            files[1].chmod(0o755)
+            removed.unlink()
+            link.unlink()
+            link.symlink_to(files[0].name)
+            with mock.patch.dict(os.environ, environment, clear=True):
+                self.assertEqual(gate.promotion_edit_conflict(repo, target), "")
+                _ = git("add", "-u")
+                index = (repo / ".git/index").read_bytes()
+                self.assertEqual(gate.promotion_edit_conflict(repo, target), "")
+                self.assertEqual((repo / ".git/index").read_bytes(), index)
+
+                _ = files[0].write_text("different\nlocal: kept by the worktree\n")
+                refusal = 'promotion refused: tracked edits overlap promotion: "settings.txt"'
+                self.assertEqual(gate.promotion_edit_conflict(repo, target), refusal)
+                _ = git("add", "settings.txt")
+                _ = files[0].write_text("target\nlocal: kept by the worktree\n")
+                self.assertEqual(gate.promotion_edit_conflict(repo, target), refusal)
+
+                _ = git("reset", "--mixed", base)
+                files[0].chmod(0o755)
+                self.assertEqual(gate.promotion_edit_conflict(repo, target), refusal)
+                files[0].chmod(0o644)
+                _ = files[0].write_text("different\nlocal: kept by the worktree\n")
+                with self.assertRaisesRegex(OSError, "settings.txt.*not uptodate"):
+                    main_publish.install_live_checkout(repo, target, fast_forward=True, expected_head=base)
+                self.assertEqual(git("rev-parse", "HEAD"), base)
+                self.assertEqual(git("diff", "--cached", "--name-only"), "")
+                self.assertEqual(files[0].read_text(), "different\nlocal: kept by the worktree\n")
+
+                _ = files[0].write_text("target\nlocal: kept by the worktree\n")
+                _ = git("update-index", "--assume-unchanged", "--", files[1].name)
+                _ = git("update-index", "--skip-worktree", "--", link.name)
+                versions = [file.stat().st_ctime_ns for file in files]
+                main_publish.install_live_checkout(repo, target, fast_forward=True, expected_head=base)
+                self.assertEqual(git("rev-parse", "HEAD"), target)
+                self.assertEqual(git("status", "--porcelain"), "")
+                self.assertEqual([file.read_text() for file in files],
+                                 ["target\nlocal: kept by the worktree\n"] * len(files))
+                self.assertEqual([file.stat().st_ctime_ns for file in files], versions)
 
 
 class CheckpointTestFolderTests(unittest.TestCase):

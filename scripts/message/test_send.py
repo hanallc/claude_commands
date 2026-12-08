@@ -4782,9 +4782,11 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
                 raise TimeoutError(errno.ETIMEDOUT, "Fixture project folder read timed out")
             return scandir(path)
 
+        # A fixture timer: a real systemctl call cannot finish inside the 0.1 s deadline on a slow host.
         with (mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": ""}),
               mock.patch.object(send, "now", side_effect=lambda: at + timedelta(seconds=elapsed)),
               mock.patch.object(time, "monotonic", side_effect=lambda: elapsed),
+              mock.patch.object(review_hold, "_run_timer", return_value=True),
               redirect_stderr(io.StringIO()) as errors):
             with (operation_deadline.within(80.1),
                   mock.patch.object(os, "scandir", side_effect=list_projects)):
