@@ -12930,8 +12930,8 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertEqual(list(case.root.glob('.review-link-scratch-*')), [])
         self.assertEqual(len(alerts), 2)
         assert isinstance(case.fixture.unit.parent, staff.ReportsTo)
-        for row, reason in (('C2', 'old note old moves is not live'), ('C3', 'already dropped')):
-            matching = [(owner, message) for owner, message in alerts if row in message]
+        for reason in ('old note old moves is not live', 'already dropped'):
+            matching = [(owner, message) for owner, message in alerts if reason in message]
             self.assertEqual(len(matching), 1)
             self.assertEqual(matching[0][0], case.fixture.unit.parent.id)
             self.assertIn(reason, matching[0][1])

@@ -2567,7 +2567,7 @@ class ChangePageTests(unittest.TestCase):
         with started_review_server(("127.0.0.1", 0), self.root):
             self.assertTrue(self.delivery_done.is_set())
         self.assertEqual([target for target, _, _ in self.messages], ["page-owner"])
-        self.assertIn("C1: works", self.messages[0][2])
+        self.assertIn("Change review: works", self.messages[0][2])
         self.assert_record_cleared()
 
     def test_restart_finds_pending_records_without_page_context_and_reads_each_list_once(self) -> None:
@@ -4244,7 +4244,7 @@ class ChangePageTests(unittest.TestCase):
         self.assertEqual(fresh.outcomes["page-owner/C1"], [])
         self.assertNotIn("page-owner/C1", fresh.save_urls)
         self.assertIn("With the showrunner for validation", content)
-        self.assertIn("C1: the user asks you to validate this", self.messages[0][2])
+        self.assertIn("Change review: the user asks you to validate this", self.messages[0][2])
         queue = next_item.change_queue(self.production)
         self.assertNotIn("C1", [entry.key for entry in urgency.queue_order(queue.entries, queue.name)])
 
@@ -4344,7 +4344,7 @@ class ChangePageTests(unittest.TestCase):
         self.assertEqual([entry.words for entry in log],
                          ["feedback: Make <this> proof clearer", f"moved to List item {report.number}"])
         self.assertEqual([recipient for recipient, _, _ in self.messages], ["page-owner"])
-        for line in ("C1: the user sends feedback to act on", f"Feedback id: {feedback.question_id}",
+        for line in ("Change review: the user sends feedback to act on", f"Feedback id: {feedback.question_id}",
                      "Feedback: Make <this> proof clearer"):
             self.assertIn(line, self.messages[0][2])
         self.assertNotIn("Question id:", self.messages[0][2])
@@ -4415,7 +4415,7 @@ class ChangePageTests(unittest.TestCase):
         self.assertIn("The showrunner will answer this", content)
         self.assertEqual([recipient for recipient, _, _ in self.messages], ["page-owner"])
         message = self.messages[0][2]
-        for text in ("C1: the user asks a question", f"List: {self.review_list}", "Production: page-owner",
+        for text in ("Change review: the user asks a question", f"List: {self.review_list}", "Production: page-owner",
                      "Change: Numbered moves", "Question: What does <this> change?"):
             self.assertIn(text, message)
         question = change_page.DeliveryStatus(self.root).slots(self.page, "C1").question
@@ -5566,7 +5566,7 @@ class ChangePageTests(unittest.TestCase):
         queue = next_item.change_queue(self.production)
         self.assertEqual([entry.key for entry in urgency.queue_order(queue.entries, queue.name)], ["C2", "C3"])
         self.assertEqual([recipient for recipient, _, _ in self.messages], ["page-owner"])
-        self.assertIn("C1: the user asks you to validate this", self.messages[0][2])
+        self.assertIn("Change review: the user asks you to validate this", self.messages[0][2])
         self.assertIn(words, self.messages[0][2])
         validation = change_page.DeliveryStatus(self.root).slots(self.page, "C1").validation
         assert isinstance(validation, change_page.ValidationRequested)
@@ -5858,7 +5858,7 @@ class ChangePageTests(unittest.TestCase):
         self.assertIn("Not saved: The feature log could not be updated.", reply.body)
         self.assertEqual(self.review_list.read_bytes(), before)
         self.assertEqual([target for target, _, _ in self.messages], ["page-owner"])
-        self.assertIn("C1 stays open", self.messages[0][2])
+        self.assertIn("Change review stays open", self.messages[0][2])
         self.assertIn("cannot read proposal", self.messages[0][2])
 
     def test_a_saved_answer_needs_no_delivery_control_or_feature_log_proposal(self) -> None:
