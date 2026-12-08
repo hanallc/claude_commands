@@ -60,6 +60,8 @@ The card title asks one question. The first paragraph gives the action and why t
 The second paragraph gives the permission check reason.
 Each answer button sends its label to the unit. The text below the button gives the effect.
 Open Refused command to see the tool and command. Copy copies the command.
+Below the card, For you shows the time of the request and the Close item.
+When a send fails, the card stays and shows the delivery warning after each load.
 Ask question and Later open the right control on the Studio card.
 Escape closes the dialog and restores focus to the control in For you.
 The `owner.default` setting in `config/console.conf` assigns standalone questions to `sdlc`.
