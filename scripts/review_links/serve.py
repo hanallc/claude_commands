@@ -44,6 +44,7 @@ from scripts.accounts import moves
 from scripts.disks import disks_page, sessions
 from scripts.aws_target import aws_page, machines_page, quota_amounts
 from scripts.build_queue import admission_client, admission_protocol as admission, kill_action, memory_feed, memory_files
+from scripts.build_queue import scheduled_runs
 from scripts.lib import atomic_file, conf, models_registry, scratch, session_folder, tailscale
 from scripts.lib.file_lock import exclusive
 from scripts.lib.process_group import run_process_group
@@ -1922,6 +1923,9 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         if route.path == kill_action.PATH:
             self.build_kill_options(route.query)
             return None
+        if route.path == scheduled_runs.LOG_PATH:
+            self.scheduled_run_logs(route.query)
+            return None
         if route.path == pasted_image.PATH:
             self.pasted_image_read(route.query)
             return None
@@ -2287,6 +2291,9 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             return
         if route.path == QUEUE_MOVE_PATH:
             self.queue_move_post(route.query)
+            return
+        if route.path == scheduled_runs.LOG_PATH:
+            self.scheduled_run_logs(route.query)
             return
         if route.path == kill_action.PATH:
             if self.headers.get(send_hold.HOLD_HEADER) == "1":
@@ -2656,6 +2663,23 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             self.json_response(503, {"reason": "The clear could not save."}, hold=send_hold.HoldHeader.REFUSED)
         else:
             self.json_response(200, {})
+
+    def scheduled_run_logs(self, query: str) -> None:
+        if self.command != "GET":
+            self.send_error(405)
+            return
+        if self.tailscale_refusal() or not self.same_origin():
+            self.send_error(403)
+            return
+        try:
+            page = scheduled_runs.log_page(query, datetime.now(UTC))
+        except scheduled_runs.InvalidLogPage as error:
+            self.json_response(400, {"error": str(error)})
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+            print(f"review-links Scheduled runs: {error}", file=sys.stderr)
+            self.json_response(503, {"error": "Scheduled run logs are unavailable."})
+        else:
+            self.json_response(200, page)
 
     def build_kill_options(self, query: str) -> None:
         if query or self.command != "GET":

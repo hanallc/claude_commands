@@ -3733,10 +3733,14 @@ If a timer has no description, the page names that timer and shows the other job
 
 The existing report refresh publishes the timeline in `report.json`.
 It uses two systemctl calls for all timers and one journal read for invocation boundaries.
-The first refresh reads seven days. Each later refresh reads from the previous refresh with a two-second overlap.
+The first refresh and each change to the service set read seven days.
+Other refreshes read from the previous refresh with a two-second overlap.
+The report refresh runs every 300 seconds by default.
 The background task updates the marks for both time windows. The live memory refresh does not wait for it.
 
 A row selection requests the two newest excerpts from `/console/builds/scheduled-runs`.
+The route accepts same-origin GET requests on the Tailscale address.
+It rejects unknown timers and cursors outside the report's seven-day window.
 Each Load 10 more click requests up to ten older excerpts.
 The browser requests updated excerpts for the visible logs when the timeline refreshes.
 The log reader reads service output for each selected invocation.

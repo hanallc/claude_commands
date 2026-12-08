@@ -86,6 +86,10 @@ class LogPage(TypedDict):
     before: int | None
 
 
+class InvalidLogPage(ValueError):
+    """The request does not identify a page of logs for a known timer."""
+
+
 @dataclass(frozen=True)
 class Timer:
     name: str
@@ -402,7 +406,9 @@ def service_output(service: str, identity: str, start: float, end: float, zone: 
 
 
 def read_log_page(timer: str, at: int, before: int, limit: int) -> LogPage:
-    timer_row = timer_inventory().get(timer, {})
+    timer_row = timer_inventory().get(timer)
+    if timer_row is None:
+        raise InvalidLogPage("Unknown scheduled timer.")
     service = text(timer_row, "activates")
     if not service.endswith(".service"):
         return {"runs": [], "before": None}
@@ -457,18 +463,26 @@ def read_log_page(timer: str, at: int, before: int, limit: int) -> LogPage:
                 result["assigned_at"] = record.assigned
                 result["fixed_at"] = closed.get(record.id)
         logs.append(result)
-    cursor = min(time for time, _, _ in results.values()) - 1 if len(results) == limit else None
-    return {"runs": logs, "before": cursor}
+    cursor = min(time for time, _, _ in results.values()) - 1
+    return {"runs": logs, "before": cursor if len(results) == limit and cursor >= since else None}
 
 
 def log_page(query: str, now: datetime) -> LogPage:
-    fields = parse_qs(query, keep_blank_values=True, max_num_fields=4, strict_parsing=True)
+    try:
+        fields = parse_qs(query, keep_blank_values=True, max_num_fields=4, strict_parsing=True)
+    except ValueError as error:
+        raise InvalidLogPage("Expected one timer and one page of scheduled runs.") from error
     if set(fields) != {"timer", "at", "before", "limit"} or any(len(values) != 1 for values in fields.values()):
-        raise ValueError("Expected one timer and one page of scheduled runs.")
+        raise InvalidLogPage("Expected one timer and one page of scheduled runs.")
     timer = fields["timer"][0]
-    at, before, limit = (int(fields[key][0]) for key in ("at", "before", "limit"))
+    if timer not in TIMER_TEXT:
+        raise InvalidLogPage("Unknown scheduled timer.")
+    numbers = [fields[key][0] for key in ("at", "before", "limit")]
+    if any(re.fullmatch(r"[0-9]{1,17}", number) is None for number in numbers):
+        raise InvalidLogPage("Invalid scheduled run log page.")
+    at, before, limit = map(int, numbers)
     wall = now.timestamp() * 1_000_000
-    if (timer not in TIMER_TEXT or not 1 <= limit <= 10 or not 0 <= wall - at <= HISTORY_SECONDS * 1_000_000
+    if (not 1 <= limit <= 10 or not 0 <= wall - at <= HISTORY_SECONDS * 1_000_000
             or not at - HISTORY_SECONDS * 1_000_000 <= before <= at):
-        raise ValueError("Invalid scheduled run log page.")
+        raise InvalidLogPage("Invalid scheduled run log page.")
     return read_log_page(timer, at, before, limit)
