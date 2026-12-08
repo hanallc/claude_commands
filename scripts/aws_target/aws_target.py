@@ -448,7 +448,7 @@ def cpu_gate_image_check(configuration: conf.ConfigRead, *, directory: Path | No
 
 def cpu_gate_image_alert_text(failures: dict[str, str]) -> str:
     return '\n'.join(('RED ALERT: CPU gate images are unavailable.',
-                      *(f'{region}: {reason}' for region, reason in failures.items()),
+                      *(f'{region}: {reason}.' for region, reason in failures.items()),
                       f'Gate boxes download their tools at each start. {CPU_GATE_IMAGE_ACTION}'))
 
 

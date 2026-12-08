@@ -353,7 +353,7 @@ class CpuGateImageAlertTests(AwsSettingsFixture):
     def test_missing_image_alert_waits_for_configured_check_and_repeat_intervals(self) -> None:
         self.tick()
         message = ('RED ALERT: CPU gate images are unavailable.\n'
-                   'eu-west-1: no available image for the live package list\n'
+                   'eu-west-1: no available image for the live package list.\n'
                    'Gate boxes download their tools at each start. Run the CPU gate image step.')
         notice = ('AWS CPU gate image check', message, 120, True)
         self.assertCountEqual(self.reads, self.images)
@@ -410,6 +410,7 @@ class CpuGateImageAlertTests(AwsSettingsFixture):
         _, message, _, urgent = self.notices[0]
         self.assertTrue(urgent)
         self.assertIn('eu-west-1: read failed (An error occurred (UnauthorizedOperation)', message)
+        self.assertTrue(message.splitlines()[1].endswith(').'))
         self.assertNotIn('ami-deadbeef', message)
         self.assertNotIn('123456789012', message)
         self.assertEqual(active.active()[aws_target.CPU_GATE_IMAGE_ALERT].notice, message)
