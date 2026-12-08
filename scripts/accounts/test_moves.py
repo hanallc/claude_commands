@@ -1989,6 +1989,49 @@ class WorkerGroupAdmissionTests(unittest.TestCase):
 
         return serve
 
+    def check_console_workers_move(self, target: str) -> None:
+        log = Path(self.enterContext(tempfile.TemporaryDirectory())) / "workers-move.log"
+        with patch("scripts.whoami.quota_alert.move_workers_now", autospec=True) as move_now:
+            code = accounts.main(["console-group-move", "--log", str(log), "--requester", "", "workers", target])
+
+        self.assertEqual(code, 0, log.read_text(encoding="utf-8"))
+        move_now.assert_called_once_with(target, initiator="nate: console page")
+
+    def test_console_workers_move_dispatches_a_claude_target(self) -> None:
+        self.check_console_workers_move("claude2")
+
+    def test_console_workers_move_dispatches_a_codex_target(self) -> None:
+        self.check_console_workers_move("codex2")
+
+    def test_status_selects_the_account_on_the_active_workers_route(self) -> None:
+        from scripts.accounts.test_accounts import AccountsTests
+
+        fixture = set_up_fixture(self.addCleanup, AccountsTests())
+        fixture.login_directory("claude2", "claude@example.invalid", default=True)
+        fixture.write_note("codex1", "codex@example.invalid")
+        fixture.codex_login("codex@example.invalid", fixture.home / ".codex1")
+        at = datetime.now(timezone.utc)
+        role_map.write_role_map(role_map.RoleMapChange("workers", "codex1", "Fixture selection.", at.isoformat()))
+
+        def selected_workers() -> list[str]:
+            reading = accounts.read_status(source=accounts.StoredUsageOnly())
+            return [row.label for row in reading.rows if "workers" in row.selected_roles]
+
+        self.assertEqual(selected_workers(), ["codex1"])
+        role_map.write_role_map(role_map.WorkersClaudeRouteChange(
+            role_map.NamedWorkersClaudeAccount("claude2", at + timedelta(days=1)),
+            "Fixture selection.", at.isoformat()))
+        self.assertEqual(selected_workers(), ["claude2"])
+
+        role_map.write_role_map(role_map.WorkersClaudeRouteChange(
+            role_map.NamedWorkersClaudeAccount("claude9", at + timedelta(days=1)),
+            "Fixture selection.", at.isoformat()))
+        reading = accounts.read_status(source=accounts.StoredUsageOnly())
+        self.assertNotIn("claude9", [row.label for row in reading.rows])
+        self.assertEqual([line["group"] for line in accounts.status_board(reading)["rows"]
+                          if "group" in line and line["group"]["group"] == "workers"],
+                         [{"account": "codex1", "group": "workers"}])
+
     def test_live_worker_sends_the_base_pane_move_requests(self) -> None:
         self.exercise_old_authority_worker("implementer", development=False)
 
