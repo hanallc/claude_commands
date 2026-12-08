@@ -99,14 +99,14 @@ def form(path: str, token: str) -> str:
         "Time zone", picker, filter_key="time-zone",
         label_html='<strong>Time zone</strong><span id="time-zone-help">'
                    + 'Sets the time zone for pages, reports, and messages.</span>')
-    return (f'<form method="post" action="{path}" class="card" id="time-zone">'
+    return (f'<form method="post" action="{path}" class="settings-row" id="time-zone">'
             + f'<input type="hidden" name="token" value="{html.escape(token, quote=True)}">'
             + control + page_frame.action_failure("time-zone-error") + '</form>')
 
 
 STYLE = '''
 [data-filter-row=time-zone]>div{position:relative}
-#time-zone-picker{gap:10px;white-space:nowrap;background:var(--card)}
+#time-zone-picker{gap:10px;min-height:26px;padding:0 10px;white-space:nowrap;background:var(--card)}
 #time-zone time,#time-zone small{color:var(--ink-2);white-space:nowrap}
 #time-zone-menu{position:absolute;right:0;top:calc(100% + 5px);z-index:3;
 width:min(24rem,calc(100vw - 72px));padding:6px;border:1px solid var(--line);
@@ -120,7 +120,7 @@ width:100%;padding:6px 10px;text-align:left;border:0;border-radius:5px;backgroun
 #time-zone-cities button[aria-selected=true]{background:var(--filter-selected-bg);color:var(--filter-selected-ink)}
 #time-zone-cities button[aria-selected=true] :is(time,small){color:inherit}
 #time-zone-empty{margin:4px 10px;color:var(--ink-2)}
-@media(max-width:650px){#time-zone-menu{left:0;right:auto}}
+@media(max-width:470px){#time-zone-menu{left:0;right:auto}}
 '''
 
 

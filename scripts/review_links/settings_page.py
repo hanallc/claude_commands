@@ -394,7 +394,7 @@ def _studio_closed_form(shown: bool, token: str) -> str:
         "Show closed items in The Studio", switch, filter_key="studio-closed",
         label_html='<strong>Show closed items in The Studio</strong><span id="studio-closed-help">'
         + 'When off, the Studio hides closed items. A link to a closed item in an open item still opens it.</span>')
-    return (f'<form method="post" action="{PAGE_PATH}" class="card" id="studio-closed">'
+    return (f'<form method="post" action="{PAGE_PATH}" class="settings-row" id="studio-closed">'
             + f'<input type="hidden" name="token" value="{html.escape(token, quote=True)}">'
             + control + page_frame.action_failure("studio-closed-error") + '</form>')
 
@@ -407,7 +407,7 @@ def _theme_form(choice: ThemeChoice, token: str) -> str:
         "Theme", buttons, filter_key="theme",
         label_html='<strong>Theme</strong><span id="theme-help">Colors for every console page.</span>')
     control = control.replace('role="group"', 'role="group" aria-describedby="theme-help"', 1)
-    return (f'<form method="post" action="{PAGE_PATH}" class="card" id="theme">'
+    return (f'<form method="post" action="{PAGE_PATH}" class="settings-row" id="theme">'
             + f'<input type="hidden" name="token" value="{html.escape(token, quote=True)}">'
             + control + page_frame.action_failure("theme-error") + '</form>')
 
@@ -430,26 +430,31 @@ def unlock_card() -> str:
     try:
         live = Decimal(conf.read(setting.document).whole(github_unlock.UNLOCK_DAYS_KEY))
     except (OSError, ValueError) as error:
-        return ('<section class="card" id="github-unlock"><strong class="card-title">GitHub unlock</strong>'
+        return ('<section class="settings-group settings-row" id="github-unlock">'
+                + '<strong class="setting-title">GitHub unlock</strong>'
                 + f'<p class="action-failure" role="alert">{html.escape(str(error))}</p></section>')
     now = datetime.now(timezone.utc)
     machines = "".join(f'<li><b>{html.escape(reading.machine)}</b>'
                        + f'<span>{_unlock_state(reading.state, reading.machine, now)}</span></li>'
                        for reading in github_unlock.read_all(now))
-    return ('<section class="card" id="github-unlock"><strong class="card-title">GitHub unlock</strong>'
-            + '<span class="card-help">How long one github-warmup keeps GitHub unlocked on each machine.</span>'
+    return ('<section class="settings-group" id="github-unlock"><div class="settings-row settings-columns">'
+            + '<div><strong class="setting-title">GitHub unlock</strong>'
+            + '<p id="github-unlock-help" class="setting-help">How long one github-warmup keeps GitHub unlocked on each machine.</p></div>'
             + '<div class="unlock-control">'
             + setting_controls.slider("github-unlock-days", "Days", minimum=setting.minimum, maximum=setting.maximum,
-                                      step=setting.step, value=live, live=live, decimals=0)
+                                      step=setting.step, value=live, live=live, decimals=0).replace(
+                                          'aria-describedby="github-unlock-days-now"',
+                                          'aria-describedby="github-unlock-help github-unlock-days-now"', 1)
             + setting_controls.go_button("github-unlock-go", "Go", page=console_tune.SETTINGS_PAGE,
                                          key=github_unlock.UNLOCK_DAYS_KEY)
-            + f'</div><ul class="unlock-machines">{machines}</ul>'
+            + f'</div></div><ul class="unlock-machines">{machines}</ul>'
+            + '<div class="unlock-notes">'
             + '<p class="unlock-note">Each machine uses the new time at its next relock check, '
             + 'a few minutes later. A Go does not need github-warmup. '
             + 'A machine that is locked stays locked until you run github-warmup on it.</p>'
             + '<p class="unlock-note">One day before a machine locks, the Accounts page shows a warning on its '
             + 'GitHub unlock row. When a machine locks, your phone gets a message that names the machine '
-            + 'and tells you to run github-warmup in a terminal there.</p></section>')
+            + 'and tells you to run github-warmup in a terminal there.</p></div></section>')
 
 
 def render(root: Path, config: conf.ConfigRead, token: str) -> bytes:
@@ -465,13 +470,16 @@ def render(root: Path, config: conf.ConfigRead, token: str) -> bytes:
         live=Decimal(selected), decimals=0, unit="s")
     control = (control.replace('aria-describedby="undo-seconds-now"',
                                'aria-describedby="undo-time-help undo-seconds-now"', 1)
+               .replace('<label for="undo-seconds-value">',
+                        '<div class="setting-description"><label for="undo-seconds-value" class="setting-title">', 1)
                .replace('</label>', '</label><p id="undo-time-help" class="setting-help">'
-                        + 'How long the Undo message stays after you save or send.</p>', 1))
-    form = (f'<form method="post" action="{PAGE_PATH}" class="card" id="undo-time">'
+                        + 'How long the Undo message stays after you save or send.</p></div>', 1))
+    form = (f'<form method="post" action="{PAGE_PATH}" class="settings-row" id="undo-time">'
             + f'<input type="hidden" name="token" value="{html.escape(token, quote=True)}">'
             + control + page_frame.action_failure("settings-error") + '</form>')
-    return _document(_theme_form(theme(root), token) + settings_zone.form(PAGE_PATH, token)
-                     + form + _studio_closed_form(studio_shows_closed(root), token) + unlock_card(),
+    return _document('<div class="settings-group">' + _theme_form(theme(root), token)
+                     + settings_zone.form(PAGE_PATH, token) + form
+                     + _studio_closed_form(studio_shows_closed(root), token) + '</div>' + unlock_card(),
                      page_frame.HELD_SEND_SCRIPT + page_frame.ACTION_STATUS_SCRIPT + THEME_SCRIPT
                      + settings_zone.SCRIPT + setting_controls.SCRIPT + SCRIPT + STUDIO_CLOSED_SCRIPT + UNLOCK_SCRIPT)
 
@@ -488,33 +496,47 @@ def _document(content: str, script: str = "") -> bytes:
 
 STYLE = '''
 :root{scrollbar-gutter:auto}
-main{max-width:1124px}
-.page-title{margin-bottom:16px}
-.card{padding:20px 24px}
-.card .record-filter-row{grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:16px;margin:0}
-.card .record-filter-row>span{font-size:15px}
-.card .record-filter-row strong{display:block;color:var(--ink);font-size:16px;margin-bottom:4px}
-.card .record-filter-row>div{padding:4px;border:1px solid var(--line);border-radius:9px;background:var(--bg);gap:3px}
-[data-filter-row=theme] button{justify-content:center;min-width:56px;padding:0 12px;border:0;border-radius:5px;
-background:none}
+main{max-width:920px}
+.page-title{font-size:24px;margin-bottom:16px}
+.settings-group{background:var(--card);border:1px solid var(--line);border-radius:12px;margin-bottom:14px}
+.settings-row{padding:13px 16px}
+.settings-row+.settings-row{border-top:1px solid var(--line)}
+.settings-row .action-failure{margin:8px 0 0;font-size:13px}
+.settings-row .record-filter-row{grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:8px 20px;margin:0}
+.setting-title,.settings-row .record-filter-row strong{display:block;color:var(--ink);font-size:15px;font-weight:600}
+.setting-help,.settings-row .record-filter-row>span{color:var(--ink-2);font-size:13px;line-height:1.4}
+.setting-help{margin:3px 0 0}
+.settings-row .record-filter-row strong{margin-bottom:3px}
+[data-filter-row=theme]>div{padding:3px;border:1px solid var(--line);border-radius:8px;background:var(--bg);gap:2px}
+[data-filter-row=theme] button{justify-content:center;min-height:26px;padding:0 10px;border:0;border-radius:5px;background:none}
 [data-filter-row=theme] button[aria-pressed=true]{background:var(--filter-selected-bg)}
-#undo-time .setting-slider{max-width:520px}
-#undo-time .setting-slider>label{color:var(--ink);font-size:16px;font-weight:700}
-.setting-help{margin:4px 0 0;color:var(--ink-2);font-size:15px}
-@media(max-width:650px){.card .record-filter-row{grid-template-columns:minmax(0,1fr)}
-.card .record-filter-row>div{width:fit-content}}
-#github-unlock{display:flex;flex-direction:column;gap:4px}
-#github-unlock .card-title{color:var(--ink);font-size:16px}
-#github-unlock .card-help{color:var(--ink-2);font-size:15px}
-.unlock-control{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:end;gap:16px;margin-top:14px}
-.unlock-machines{list-style:none;margin:14px 0 0;padding:0;border-top:1px solid var(--line)}
+.settings-columns,#undo-time .setting-slider{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,340px);
+align-items:center;gap:0 20px}
+.setting-description{grid-row:span 2}
+.settings-group .setting-slider>output{margin:0;font-size:14px;line-height:20px;font-weight:600;text-align:right}
+.settings-group .setting-slider-marks{height:15px;font-size:11px;font-weight:500}
+.settings-group .setting-slider-now{top:1px}
+#github-unlock-days{display:grid;grid-template-columns:1fr auto}
+#github-unlock-days>label{font-size:13px}
+#github-unlock-days .setting-slider-scale{grid-column:1/-1}
+.unlock-control{display:grid;grid-template-columns:minmax(0,1fr) auto;column-gap:12px;align-items:center}
+.unlock-control .setting-go{display:contents}
+.unlock-control .setting-go button{padding:4px 12px;font-size:13px}
+.unlock-control :is(.setting-confirm,.setting-error){grid-column:1/-1;font-size:13px}
+.unlock-control .setting-error:empty{display:none}
+.unlock-machines{list-style:none;margin:0;padding:0 16px}
 .unlock-machines:empty{display:none}
-.unlock-machines li{display:grid;grid-template-columns:96px minmax(0,1fr);gap:12px;padding:8px 0;
-border-bottom:1px solid var(--line);font-size:15px}
-.unlock-machines span{color:var(--ink-2)}
-.unlock-note{margin:10px 0 0;color:var(--ink-2);font-size:15px}
-@media(max-width:650px){.unlock-control{grid-template-columns:minmax(0,1fr)}}
-.card [data-filter-row=studio-closed]>div{padding:0;border:0;background:none}
+.unlock-machines li{display:grid;grid-template-columns:84px minmax(0,1fr);gap:12px;padding:7px 0;
+border-top:1px solid var(--line);font-size:13px}
+.unlock-machines b{font-weight:600}
+.unlock-machines span,.unlock-note{color:var(--ink-2)}
+.unlock-notes{padding:10px 16px 12px;border-top:1px solid var(--line)}
+.unlock-note{margin:0;font-size:12px;line-height:1.45}
+.unlock-note+.unlock-note{margin-top:4px}
+@media(max-width:680px){.settings-columns,#undo-time .setting-slider{grid-template-columns:minmax(0,1fr);row-gap:4px}}
+@media(max-width:470px){:is([data-filter-row=theme],[data-filter-row=time-zone]).record-filter-row{
+grid-template-columns:minmax(0,1fr)}
+:is([data-filter-row=theme],[data-filter-row=time-zone])>div{width:fit-content}}
 '''
 
 STUDIO_CLOSED_SCRIPT = r'''
