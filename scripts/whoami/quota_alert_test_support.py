@@ -71,6 +71,9 @@ def save_claude_move_target(label: str, left: float | None, at: datetime, *, fab
                             reset: datetime | None = None, five_hour: usage_store.StoredWindow | None = None) -> None:
     login = f"{label}@example.invalid"
     if not accounts.account_dir(label).is_dir():
+        seed = Path.home() / ".claude.json"
+        if not seed.exists():
+            _ = seed.write_text("{}")
         create_claude_account(label, login)
     credentials = accounts.account_dir(label) / ".credentials.json"
     _ = credentials.write_text(json.dumps({"claudeAiOauth": {

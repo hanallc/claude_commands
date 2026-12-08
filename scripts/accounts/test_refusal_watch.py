@@ -34,7 +34,7 @@ from importlib import import_module
 from typing import TYPE_CHECKING, Literal, Self, cast, final, override
 from unittest.mock import ANY, Mock, call, patch
 
-from scripts.lib import conf, transcripts
+from scripts.lib import conf, models_registry, transcripts
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.transcript_test_support import compressed_copy
 from scripts.accounts.home_test_support import scratch_account_home
@@ -125,6 +125,7 @@ FIVE_HOUR_RESET = NOW + timedelta(hours=3)
 FABLE_RESETS_AT = 1795539600
 FABLE_LIMIT_TEXT = "You've reached your Fable limit. Run /usage-credits to continue or switch models with /model."
 CLAUDE_FAMILIES = frozenset({"fable", "opus", "sonnet", "haiku"})
+FABLE_PRODUCER = models_registry.LaunchSettings("claude", "fable", "high", "")
 
 
 def whole_hold_rate(points: float) -> run_out.WholeWindowRate:
@@ -3209,6 +3210,7 @@ class RefusalWatchTests(unittest.TestCase):
 
     def test_producers_next_move_skips_a_fable_refused_account_and_showrunners_next_move_uses_it(self) -> None:
         self.write_models()
+        _ = self.enterContext(patch.object(models_registry, "producer_launch_settings", return_value=FABLE_PRODUCER))
         path = self.home / ".local/state/accounts/groups.json"
         path.parent.mkdir(parents=True, exist_ok=True)
         _ = path.write_text(json.dumps({"units": "claude1", "showrunners": "claude1", "producers": "claude1"}))
@@ -3396,6 +3398,7 @@ class RefusalWatchTests(unittest.TestCase):
 
     def test_fable_next_move_uses_the_next_target_with_fable_room(self) -> None:
         self.write_models()
+        _ = self.enterContext(patch.object(models_registry, "producer_launch_settings", return_value=FABLE_PRODUCER))
         self.reading(TARGET_LOGIN, 50, fable_left=50)
         rule = refusal_watch.AutoMoveRule("fable-move", "producers", "claude2",
                                         refusal_watch.LeftAtMost(1), ("claude3",))
@@ -3524,6 +3527,7 @@ class RefusalWatchTests(unittest.TestCase):
 
     def test_due_fable_move_reads_the_target_after_only_the_fable_reset(self) -> None:
         self.write_models()
+        _ = self.enterContext(patch.object(models_registry, "producer_launch_settings", return_value=FABLE_PRODUCER))
         path = self.groups()
         _ = path.write_text(json.dumps({"units": "claude1", "showrunners": "claude3", "producers": "claude1"}))
         self.next_entries(self.low_rule("producers-low", group="producers"))

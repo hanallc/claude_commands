@@ -1631,12 +1631,11 @@ def claude_move_model_families(group: accounts.ClaudeGroup) -> frozenset[refusal
         return accounts.group_model_families(group)
     try:
         members = accounts.live_group_members()[group]
-        if not members:
-            return frozenset()
         configuration = models_registry.launch_snapshot()
         known = refusals.registry_families(models_registry.parse_registry(configuration.text))
+        names = tuple(dict.fromkeys(member.name for member in members)) or ("",)
         settings = (models_registry.producer_launch_settings(name=name, configuration=configuration)
-                    for name in dict.fromkeys(member.name for member in members))
+                    for name in names)
         return frozenset(refusals.model_family(profile.model, known) for profile in settings if profile.kind == "claude")
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         print(f"quota-alert: cannot resolve producer move models: {error}", file=sys.stderr)
