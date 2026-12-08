@@ -37,18 +37,20 @@ class FailedLookupTests(unittest.TestCase):
             "CLAUDE_PID": "",
         }))
         _ = (config / "send.conf").write_text(
-            "failed_lookup_owners=aws-spending-guard=configured-builds\n"
+            "failed_lookup_owners=aws-spending-guard=aws-spending-guard-alerts\n"
             + "# range: 0.001..\ndelivery_timeout=5\n"
             + "".join(f"# range: 0.001..\n{key}=1\n" for key in (
                 "kill_grace", "remote_transport_seconds", "waits_review_seconds", "caller_margin_seconds")))
         _ = (config / "postmaster.conf").write_text(
             "# range: 0.001..\nwait_seconds=1\n# range: 0.001..\nclaim_grace_seconds=1\n")
         _ = (config / "codex_daemon.conf").write_text("# range: 0.001..\ntimeout_seconds=1\n")
-        _ = (config / "production.conf").write_text("unit_anomalies_to=fallback-owner\n")
+        _ = (config / "production.conf").write_text("unit_anomalies_to=unit-anomalies\n")
         top = staff.StaffRow(staff.StaffId(fixture_runtime_id("top-id")), "showrunner", "top", staff.StaffRoot(),
-                            current_session=staff.StaffId(fixture_runtime_id("top-current")))
+                            current_session=staff.StaffId(fixture_runtime_id("top-current")),
+                            duties=(staff.Duty.UNIT_ANOMALIES,))
         runner = staff.StaffRow(staff.StaffId(fixture_runtime_id("builds-id")), "showrunner", "builds", staff.ReportsTo(top.id),
-                               current_session=staff.StaffId(fixture_runtime_id("builds-current")))
+                               current_session=staff.StaffId(fixture_runtime_id("builds-current")),
+                               duties=(staff.Duty.AWS_SPENDING_GUARD_ALERTS,))
         unit = staff.StaffRow(staff.StaffId(fixture_runtime_id("queue-id")), "unit", "queue", staff.ReportsTo(runner.id),
                              current_session=staff.StaffId(fixture_runtime_id("queue-current")), unit_type=staff.UnitDetails("direct"))
         worker = staff.StaffRow(staff.StaffId(fixture_runtime_id("test-id")), "worker", "test", staff.ReportsTo(unit.id),
@@ -81,10 +83,10 @@ class FailedLookupTests(unittest.TestCase):
             ("other-test", "other-queue"),
             ("queue", "builds"),
             ("builds", "top"),
-            ("analyst", "fallback-owner"),
-            ("top", "fallback-owner"),
-            ("aws-spending-guard", "configured-builds"),
-            ("unknown-sender", "fallback-owner"),
+            ("analyst", "top"),
+            ("top", "top"),
+            ("aws-spending-guard", "builds"),
+            ("unknown-sender", "top"),
         ):
             with (self.subTest(sender=sender),
                   mock.patch.dict(os.environ, {"CODEX_THREAD_ID": fixture_runtime_id(f"{sender}-current")})):

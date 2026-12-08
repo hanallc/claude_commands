@@ -485,7 +485,7 @@ Each detached `stay` command holds a session lock from the start of its check un
 A second `stay` command for the same session writes one line and exits with status zero without checking the session.
 
 Retirement, checkout moves, running-session attach, and nix-shell healing use this API.
-Each staff member can hold a set of duties. The only duty today is `scratch-folder-cleaner`.
+Each staff member can hold a set of duties. See `staff-accessors.md` for the duty names.
 `agents duty list` prints the holder's name and staff ID for each duty. It prints `no holder` for an unassigned duty.
 `agents duty move DUTY --to STAFF` moves the selected duty in one staff write.
 Supply the staff ID or unique name of an active unit, showrunner, or producer. An exited member cannot receive duties.

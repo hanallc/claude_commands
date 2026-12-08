@@ -2820,6 +2820,8 @@ class UnitPhasesTests(unittest.TestCase):
     def test_anomaly_keys_follow_the_joined_text_and_use_the_configured_window(self) -> None:
         config = self.root / "table-conf/production.conf"
         _ = write_config_fixture(config, "units_anomaly_repeat_minutes=2.5\n")
+        holder = fixture_member("producer", name="anomaly-recipient")
+        _ = staff.move_duty(staff.Duty.UNIT_ANOMALIES, holder.id)
         messages = (("anomaly: census took longer than 10 s", "anomaly: café unreadable"),
                     ("anomaly: census took longer than 10 s", "anomaly: café unreadable"),
                     ("anomaly: census took longer than 11 s", "anomaly: café unreadable"))
@@ -2860,11 +2862,12 @@ class UnitPhasesTests(unittest.TestCase):
         doc = self.root / "production.md"
         _ = doc.write_text("# Production\n- **Merge branch:** main\n")
         owner = fixture_member("showrunner", name="anomaly-owner", doc=staff.LiveDoc("natedev", doc))
+        _ = staff.move_duty(staff.Duty.UNIT_ANOMALIES, owner.id)
         member = fixture_member("unit", name="member", parent=owner.id)
         config = self.root / "config"
         config.mkdir()
         _ = write_config_fixture(config / "production.conf",
-                                 "unit_anomalies_to=fixture-director\nunits_anomaly_repeat_minutes=60\n")
+                                 "unit_anomalies_to=unit-anomalies\nunits_anomaly_repeat_minutes=60\n")
         _ = write_config_fixture(config / "user_zone.conf")
         def observed(*, record: staff.StaffSnapshot, running: object = None) -> tuple[session_staff.LabeledSession, ...]:
             self.assertEqual(record.by_id(member.id), member)
@@ -2906,7 +2909,7 @@ class UnitPhasesTests(unittest.TestCase):
         call = sender.call_args
         assert call is not None
         command = cast(list[str], call.args[0])
-        self.assertEqual(command[command.index("--to") + 1], "fixture-director")
+        self.assertEqual(command[command.index("--to") + 1], f"staff:{owner.id}")
         self.assertRegex(command[command.index("--key") + 1], r"^unit-anomalies:[0-9a-f]{12}$")
         self.assertEqual(command[command.index("--repeat-minutes") + 1], "60")
         message = command[command.index("--text") + 1]
@@ -2916,7 +2919,7 @@ class UnitPhasesTests(unittest.TestCase):
         self.assertEqual(len(extra), 1 if send_code else 0, output.getvalue())
         if send_code:
             self.assertEqual(extra, [
-                "anomaly: could not send unit anomalies to fixture-director: "
+                f"anomaly: could not send unit anomalies to staff:{owner.id}: "
                 + "stderr: fixture send failed fixture failure detail stdout: fixture delivery detail"
             ])
         self.assertEqual(staff.by_id(member.id), member)

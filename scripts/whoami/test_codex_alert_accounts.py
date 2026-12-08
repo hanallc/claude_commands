@@ -96,7 +96,7 @@ class CodexAccountAlertTests(unittest.TestCase):
 threshold_percent=1
 # range: 0..
 stall_minutes=5
-faults_to=director
+faults_to=showrunner-faults
 always=director
 """))
         registry = conf.path("models")

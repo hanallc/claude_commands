@@ -18,7 +18,7 @@ from typing import cast
 
 from scripts.agents import remote
 from scripts.lib import conf
-from scripts.production import delivery_state, record_store, staff, unrouted_alert
+from scripts.production import delivery_state, duty_alert, record_store, staff, unrouted_alert
 from scripts.production.issues import source_paths
 from scripts.production.production_doc import Refusal, production_field
 
@@ -309,8 +309,16 @@ class StaffRouting:
 
     @cached_property
     def _root(self) -> staff.StaffRow | None:
-        name = routing_setting("review_links", "unrouted_alert_recipient", sources=self.sources)
-        return self.runners_by_name.get(name)
+        key = "unrouted_alert_recipient"
+        duty = duty_alert.parse(key, routing_setting("review_links", key, sources=self.sources))
+        try:
+            recipient = duty_alert.recipient(duty, self.record)
+        except conf.Unusable as error:
+            print(f"staff: {error}", file=sys.stderr)
+            return None
+        if recipient.missing_duty is not None and self.sources is not None:
+            self.sources.append(conf.path("console"))
+        return self.runners.get(recipient.staff_id)
 
     @cached_property
     def document_lines(self) -> dict[Path, list[str]]:

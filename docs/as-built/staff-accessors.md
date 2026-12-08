@@ -20,12 +20,31 @@ The fixed `id` identifies a member across session changes.
 `set_run` stores the open run path.
 `clear_run` clears pointers that match the supplied run path.
 
-`StaffRow.duties` stores a set of duties as a tuple of `Duty` values. The one value is `scratch-folder-cleaner`.
+`StaffRow.duties` stores a set of duties as a tuple of `Duty` values.
 The JSON row stores the duty names in `duties`. The writer omits the key for an empty set.
 The reader refuses an unknown duty name.
 The staff writer permits one current row per duty. `staff.duty_holder` finds that row or returns `NoDutyHolder`.
 `agents duty list` uses this lookup for each `Duty` value.
 An exit keeps the duties on their current row. An exited row cannot receive duties.
+
+Alert settings name duties. An unknown name causes a refusal that names the key and value.
+If a duty has no holder, the alert goes to the staff row in `console.conf` under `owner.default`.
+The first line names the missing duty and gives the `agents duty move` command.
+
+| Duty | Setting or use |
+| --- | --- |
+| `scratch-folder-cleaner` | Scratch folder cleanup |
+| `simplify-reports` | `adhoc_review.conf` `simplify_report_recipient` |
+| `aws-cost-changes` | `aws_target.conf` `cost_explorer_change_recipient` |
+| `aws-notices` | `aws_target.conf` `notification_recipient` |
+| `backup-alerts` | `production_backup.conf` `failure_alert_recipient` |
+| `prompt-ledger-alerts` | `prompt_ledger.conf` `alert_to` |
+| `unrouted-alerts` | `review_links.conf` `unrouted_alert_recipient` |
+| `unit-anomalies` | `production.conf` `unit_anomalies_to` |
+| `showrunner-faults` | `showrunners.conf` `faults_to` |
+| `settings-key-notices` | `settings.conf` `local_key_notice_to` |
+| `aws-spending-guard-alerts` | `send.conf` `failed_lookup_owners` entry for `aws-spending-guard` |
+| `vault-save-alerts` | Available for vault save alerts |
 
 `Kind` is `Literal["showrunner", "unit", "worker", "producer", "session"]`.
 A session has `StaffRoot` as its parent.

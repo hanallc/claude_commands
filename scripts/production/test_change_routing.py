@@ -100,6 +100,8 @@ class StaffRoutingTests(unittest.TestCase):
         self.enterContext(routing_fixture_environment(self.root))
         self.alert = cast(mock.Mock, self.enterContext(mock.patch.object(unrouted_alert, "notify")))
         self.top = fixture_member("showrunner", name="top")
+        _ = staff.move_duty(staff.Duty.UNROUTED_ALERTS, self.top.id)
+        self.top = staff.snapshot().by_id(self.top.id) or self.top
         self.child = fixture_member("showrunner", name="child", parent=self.top.id)
         self.unit = fixture_member("unit", name="builder", parent=self.child.id,
             worktree=staff.PresentWorktree(remote.local_machine(), self.root / "builder"))
@@ -111,7 +113,7 @@ class StaffRoutingTests(unittest.TestCase):
         doc = self.root / "top-production.md"
         _ = doc.write_text("# Top")
         _ = staff.set_doc(self.top.id, staff.LiveDoc(remote.local_machine(), doc))
-        _ = write_config_fixture(self.root / "fixture-config/review_links.conf", "unrouted_alert_recipient=top\n")
+        _ = write_config_fixture(self.root / "fixture-config/review_links.conf", "unrouted_alert_recipient=unrouted-alerts\n")
         return doc
 
     def test_a_stored_unit_id_routes_without_history_and_ignores_production_and_merge(self) -> None:
@@ -330,7 +332,7 @@ class StaffRoutingTests(unittest.TestCase):
         _ = staff.set_doc(self.top.id, staff.LiveDoc(remote.local_machine(), doc))
         config = self.root / "config"
         config.mkdir()
-        _ = (config / "review_links.conf").write_text("unrouted_alert_recipient=top\npage_typing_quiet_seconds=2\n")
+        _ = (config / "review_links.conf").write_text("unrouted_alert_recipient=unrouted-alerts\npage_typing_quiet_seconds=2\n")
         self.enterContext(mock.patch.dict(os.environ, {"CONF_DIR": str(config)}))
         row = {"#": "C1", "Producer": self.unit.id}
         stale = self.root / "stale-child.md"
@@ -368,7 +370,7 @@ class StaffRoutingTests(unittest.TestCase):
         config = self.root / "config"
         config.mkdir()
         setting = config / "review_links.conf"
-        _ = setting.write_text("unrouted_alert_recipient=top\npage_typing_quiet_seconds=2\n")
+        _ = setting.write_text("unrouted_alert_recipient=unrouted-alerts\npage_typing_quiet_seconds=2\n")
         self.enterContext(mock.patch.dict(os.environ, {"CONF_DIR": str(config)}))
         router = self.router()
         row = {"#": "C1"}
@@ -395,11 +397,11 @@ class StaffRoutingTests(unittest.TestCase):
         assignment = stamped.owner_and_production(listing, row)
         self.assertEqual(assignment, change_routing.ChangeAssignment(expected, doc))
         self.assertEqual(stamped.owner(row, listing), assignment.owner)
-        _ = setting.write_text("unrouted_alert_recipient=missing\npage_typing_quiet_seconds=2\n")
+        _ = setting.write_text("unrouted_alert_recipient=backup-alerts\npage_typing_quiet_seconds=2\n")
         self.assertEqual(router.owner_and_production(listing, row).owner, expected)
         assignment = self.router().owner_and_production(listing, row)
         self.assertEqual(assignment, change_routing.ChangeAssignment(original, change_routing.UnavailableProduction(listing)))
-        _ = setting.write_text("unrouted_alert_recipient=top\npage_typing_quiet_seconds=2\n")
+        _ = setting.write_text("unrouted_alert_recipient=unrouted-alerts\npage_typing_quiet_seconds=2\n")
         doc.unlink()
         assignment = self.router().owner_and_production(listing, row)
         self.assertEqual(assignment, change_routing.ChangeAssignment(original, change_routing.UnavailableProduction(listing)))

@@ -13,6 +13,7 @@ from typing import cast
 from scripts.alerts import switch
 from scripts.lib import atomic_file, conf, file_lock
 from scripts.message import send_result, session_send
+from scripts.production import duty_alert
 
 
 def send_message(recipient: str, sender: str, message: str) -> None:
@@ -89,8 +90,6 @@ def _notify(root: Path, listing: str, row: dict[str, str], reason: str, candidat
                               "Candidates: " + ", ".join(candidates)))
         if instruction:
             message += "\n" + instruction
-        recipient = settings.origin("unrouted_alert_recipient", str)
-        if isinstance(recipient, conf.UnavailableValue):
-            raise conf.Unusable(recipient.reason)
-        send_message(recipient.value, Path(__file__).stem, message)
+        recipient = duty_alert.configured(settings, "unrouted_alert_recipient")
+        send_message(recipient.address, Path(__file__).stem, recipient.message(message))
         atomic_file.write_text_atomic(path, json.dumps({"last_try": now, "sent": True}) + "\n")

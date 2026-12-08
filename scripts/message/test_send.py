@@ -1695,13 +1695,14 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         identity = staff.StaffId("sdlc")
         paused = staff.Paused("2026-11-29T21:59:00-05:00", "operator", "maintenance")
         self.staff_rows[identity] = staff.StaffRow(
-            identity, "showrunner", "sdlc", staff.StaffRoot(), paused=paused, current_session=identity)
+            identity, "showrunner", "sdlc", staff.StaffRoot(), paused=paused, current_session=identity,
+            duties=(staff.Duty.SHOWRUNNER_FAULTS,))
         observed = roster.Roster([roster.RosterEntry(
             send.machine(), "claude", "showrunner", "sdlc", "running",
             roster.CannotReceiveMessages("no messaging socket"), "/work", roster.NoShowrunner(),
             roster.NoDirector(), roster.NotAWorker(), session=roster.ClaudeSession(identity),
         )], [])
-        _ = write_send_config(self.root / "config/send.conf", "failed_lookup_owners=shutdown=sdlc")
+        _ = write_send_config(self.root / "config/send.conf", "failed_lookup_owners=shutdown=showrunner-faults")
         notices: list[tuple[str, str]] = []
 
         def receive_notice(owner: str, text: str) -> None:
@@ -1714,7 +1715,7 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
             result = send.send(local_options(["--to", f"session:{identity}", "--from", "shutdown",
                 "--summary", "agents lifecycle", "--text", review_hold.PAUSE_NOTICE]))
         self.assertEqual(result, send.Result("failed", "no messaging socket"))
-        self.assertEqual([owner for owner, _ in notices], ["sdlc"])
+        self.assertEqual([owner for owner, _ in notices], ["staff:sdlc"])
         self.assertIn("Reason: FAILED: no messaging socket", notices[0][1])
 
     def test_continuation_takes_the_queue_without_a_prior_drain(self) -> None:
@@ -9428,7 +9429,10 @@ with open(sys.argv[1], "a") as lock:
         from scripts.settings import local_key_notices as notices
 
         self.session("recipient", "recipient")
-        _ = (self.root / "config/settings.conf").write_text("local_key_notice_to=recipient\n")
+        identity = staff.StaffId("recipient")
+        self.staff_rows[identity] = staff.StaffRow(identity, "producer", "recipient", staff.StaffRoot(),
+            current_session=identity, duties=(staff.Duty.SETTINGS_KEY_NOTICES,))
+        _ = (self.root / "config/settings.conf").write_text("local_key_notice_to=settings-key-notices\n")
         notices.record(self.root, "fixture", ["firstKey"])
         outcomes: list[str] = []
         ledger = self.root / notices.LEDGER
@@ -9450,6 +9454,7 @@ with open(sys.argv[1], "a") as lock:
             return send.Result("failed", "The first delivery failed.")
 
         with (mock.patch.object(subprocess, "run", side_effect=invoke),
+              mock.patch.object(review_hold, "batch_wait", return_value=review_hold.NoBatchWait.DIRECT),
               mock.patch.object(send, "now", return_value=started), redirect_stderr(io.StringIO())):
             with mock.patch.object(send, "relay", overlap):
                 notices.deliver(self.root, "fixture")
@@ -9464,7 +9469,7 @@ with open(sys.argv[1], "a") as lock:
         key = self.relayed[0].key
         assert key is not None
         with mock.patch.object(send, "now", return_value=started + timedelta(seconds=3)):
-            self.assertEqual(self.send("--to", "recipient", "--key", key, "--repeat-minutes", "30",
+            self.assertEqual(self.send("--to", "staff:recipient", "--key", key, "--repeat-minutes", "30",
                                        "--text", "The settings notice.").outcome, "skipped")
         self.assertEqual(len(self.relayed), 1)
 

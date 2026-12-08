@@ -62,6 +62,17 @@ PAUSE_MESSAGE_KINDS: tuple[Kind, ...] = ("unit", "showrunner", "producer")
 
 class Duty(StrEnum):
     SCRATCH_FOLDER_CLEANER = "scratch-folder-cleaner"
+    SIMPLIFY_REPORTS = "simplify-reports"
+    AWS_COST_CHANGES = "aws-cost-changes"
+    AWS_NOTICES = "aws-notices"
+    BACKUP_ALERTS = "backup-alerts"
+    PROMPT_LEDGER_ALERTS = "prompt-ledger-alerts"
+    UNROUTED_ALERTS = "unrouted-alerts"
+    UNIT_ANOMALIES = "unit-anomalies"
+    SHOWRUNNER_FAULTS = "showrunner-faults"
+    SETTINGS_KEY_NOTICES = "settings-key-notices"
+    AWS_SPENDING_GUARD_ALERTS = "aws-spending-guard-alerts"
+    VAULT_SAVE_ALERTS = "vault-save-alerts"
 
 
 @dataclass(frozen=True)

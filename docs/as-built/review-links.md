@@ -4001,14 +4001,14 @@ An unrouted row offers no question control.
 The server refuses its question submissions without saving.
 The Production cell supplies no tab or message recipient.
 The console server logs each unrouted row and sends no alert: `serve.main` sets `change_routing.UnroutedAlertPolicy.LOG_ONLY` before it starts.
-A command outside the server alerts the configured showrunner about each new unrouted row and reason only within the real change-review folder.
+Commands outside the server alert the duty holder about new unrouted rows in the change-review folder.
 The list's resolved parent must equal `change_routing.configured_lists_directory().resolve()`.
 The `lists_directory` setting names this folder.
 `CHANGE_REVIEW_DIR` is a test override for the reader folder.
 This override never makes a list real.
 Lists outside this folder print the routing note without sending an alert or writing an alert record.
 It alerts only from the production staff record; a `STAFF_FILE` override never alerts.
-`unrouted_alert_recipient` starts at `natedev` in `config/review_links.conf`.
+`unrouted_alert_recipient` in `config/review_links.conf` names the duty for unrouted alerts.
 A routed change goes to this root showrunner when its list has no staff showrunner or its production document is gone.
 An unknown producer id or a broken parent chain keeps the change unrouted.
 An unrouted change uses the list's document when available.
@@ -4892,7 +4892,8 @@ The List and Review pages read the parking settings at each render.
 `later_week_day` is a full English weekday name with an initial capital. It starts at Monday.
 `later_week_time` uses the same format as `later_morning` and starts at 09:00.
 `park_time_step_minutes` is 1 to 60 minutes and starts at 15.
-`unrouted_alert_recipient` selects the alert recipient and the root showrunner for changes that nobody can take.
+The duty in `unrouted_alert_recipient` selects the recipient of routing alerts.
+A showrunner who receives those alerts also takes changes with a missing production document.
 This owner rule applies to routed changes when the list has no staff showrunner or its production document is gone.
 An unknown producer id or a broken parent chain keeps the change unrouted.
 If the list has no document, the unrouted change takes only the root showrunner's document.

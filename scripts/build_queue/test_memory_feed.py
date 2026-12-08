@@ -136,7 +136,7 @@ def write_aws_cost_fixture(root: Path, *, unknown_unit: str = "", instant: int =
     """Save a bill, three finished runs, and the latest fixed costs."""
     settings = account_fixture_path(root)
     install_cost_settings(settings)
-    text_setting(settings, "notification_recipient", PRIVATE_AWS_FIELDS["recipient"])
+    text_setting(settings, "notification_recipient", "aws-notices")
     # One read settles the fixture bill, so the feed shows it as the bill.
     numeric_settings(settings, {"cost_explorer_unchanged_reads": "1"})
     _ = (root / "build_steps.conf").write_text(
