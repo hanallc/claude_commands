@@ -14,6 +14,7 @@ except FileNotFoundError:
 import argparse
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor, wait
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -21,20 +22,23 @@ import fcntl
 from functools import partial
 from importlib import import_module
 import json
+from math import inf, isfinite
 from pathlib import Path
 import re
 import os
 import subprocess
 import sys
 from time import monotonic
-from typing import TypedDict, cast, final
+from typing import Literal, TypedDict, cast, final
 from uuid import uuid4
 
 from scripts.alerts import active, switch
-from scripts.aws_target import key_refusal, ledger, machines, measurement, price_days, quota_requests, run_cost
+from scripts.aws_target import key_refusal, ledger, machines, paid_calls, price_days, quota_requests, run_cost
 from scripts.aws_target.aws_cli import KEY_REFUSED_CODES, aws_error_code
 from scripts.aws_target.aws_cli import AwsCli as AwsCli, AwsExecutor as AwsExecutor, AwsUnavailable as AwsUnavailable, execute_command as execute_command
-from scripts.aws_target.config import AwsOff, AwsOn, aws_switch, default_gate_types, read_settings
+from scripts.aws_target.config import (
+    AwsOff, AwsOn, MeasurementUnavailable, aws_switch, default_gate_types, read_settings,
+)
 from scripts.aws_target.controller_lock import control_lock as control_lock
 from scripts.build_targets.target_config import ssh_target_state_directory
 from scripts.for_you.action import ActionStore, ActionStoreError, PRICE_READ_REQUESTER, action_id
@@ -890,10 +894,27 @@ def start_cpu_gate_image_check(settings_path: Path, directory: Path, now: int) -
                              stdin=subprocess.DEVNULL, start_new_session=True)
 
 
+_TICK_DEADLINE_ENV = 'AWS_TARGET_TICK_DEADLINE'
+_ACCOUNT_REFRESH_CLOCK: ContextVar[Callable[[], float]] = ContextVar('account_refresh_clock', default=time.time)
+_ACCOUNT_REFRESH_DEADLINE: ContextVar[float] = ContextVar('account_refresh_deadline', default=inf)
+
+
+def _account_refresh_time() -> float:
+    return _ACCOUNT_REFRESH_CLOCK.get()()
+
+
+def _account_refresh_seconds_left() -> float:
+    return _ACCOUNT_REFRESH_DEADLINE.get() - monotonic()
+
+
+class _CostReadNotStarted(subprocess.TimeoutExpired):
+    """The tick has no time to start this Cost Explorer command."""
+
+
 @final
 class AccountRefresh:
     def __init__(self, settings_path: Path, directory: Path, *,
-                 execute: AwsExecutor = execute_command, clock: Callable[[], float] = time.time,
+                 execute: AwsExecutor = execute_command, clock: Callable[[], float] = _account_refresh_time,
                  start_read: Callable[[Path, Path], None] | None = None) -> None:
         self.settings_path = settings_path
         self.directory = directory
@@ -909,22 +930,59 @@ class AccountRefresh:
         if price_read_due(self.directory, configuration, now):
             (start_price_read if self.start_read is None else self.start_read)(self.settings_path, self.directory)
         api = AwsCli(configuration.text('credentials_profile'), configuration.text('region'),
-                     configuration.number('aws_timeout_s'), self.execute)
-        _ = self.refresh_charges(api, now)
+                     configuration.number('aws_timeout_s'), self._execute_cost_read)
+        _ = self.refresh_charges(api, now, request_clock=self.clock)
 
-    def refresh_charges(self, api: AwsCli, now: int) -> measurement.ChargeRead | measurement.MeasurementUnavailable:
+    def _execute_cost_read(self, arguments: Sequence[str], *, capture_output: bool, text: bool,
+                           timeout: float, check: bool, env: dict[str, str] | None = None
+                           ) -> subprocess.CompletedProcess[str]:
+        remaining = min(timeout, _account_refresh_seconds_left())
+        if remaining <= 0:
+            attempts = paid_calls.cost_explorer_attempts.get()
+            if attempts is not None:
+                attempts.count -= 1
+            raise _CostReadNotStarted(arguments, timeout)
+        return self.execute(arguments, capture_output=capture_output, text=text, timeout=remaining, check=check, env=env)
 
-        def fetch(start: int, end: int) -> tuple[ledger.ChargeRead, ...]:
-            settings = read_settings(self.settings_path)
-            return fetch_account_charges(api, start, end, now, settings.cost_explorer_read_usd)
+    def refresh_charges(self, api: AwsCli, now: int, *,
+                        request_clock: Callable[[], float] | Literal['use supplied time'] = 'use supplied time'
+                        ) -> ledger.ChargeRead | MeasurementUnavailable:
+        """Use the request clock when the caller supplies one."""
+        settings = read_settings(self.settings_path)
 
-        return measurement.read_charges(self.settings_path, self.directory, now, fetch)
+        def fetch(start: int, end: int, request_at: int, read_usd: Decimal) -> tuple[ledger.ChargeRead, ...] | None:
+            try:
+                return fetch_account_charges(api, start, end, request_at, read_usd)
+            except _CostReadNotStarted:
+                attempts = paid_calls.cost_explorer_attempts.get()
+                if attempts is not None and attempts.count:
+                    raise
+                return None
+            except Exception as error:
+                code = refused_key_code(error)
+                if code:
+                    _save_key_refusal(self.directory, code, int(self.clock()))
+                raise
+
+        clock = request_clock if callable(request_clock) else lambda: now
+        return ledger.CostLedger(self.directory).refresh_account_charges(self.settings_path, now,
+            clock=clock, fetch=fetch, seconds_left=_account_refresh_seconds_left,
+            settings=settings, request_clock=request_clock if callable(request_clock) else self.clock)
 
 
 def refused_key_code(error: Exception) -> str:
     """Name the AWS code when AWS refused the key itself; empty for every other failure."""
+    if isinstance(error, ledger.ChargeReadError) and isinstance(error.__cause__, AwsUnavailable):
+        error = error.__cause__
     code = aws_error_code(error) if isinstance(error, AwsUnavailable) else ''
     return code if code in KEY_REFUSED_CODES else ''
+
+
+def _save_key_refusal(directory: Path, code: str, at: int) -> None:
+    try:
+        key_refusal.write(directory, key_refusal.KeyRefused(code, at, off_seen=False))
+    except OSError as error:
+        print(f'aws_target: cannot save the AWS key hold: {error}', file=sys.stderr)
 
 
 def key_refusal_holds(directory: Path) -> bool:
@@ -946,8 +1004,9 @@ def key_refusal_holds(directory: Path) -> bool:
 
 
 def controller_tick(settings_path: Path, directory: Path, *, refresh: Callable[[], object] | None = None,
-                    clock: Callable[[], float] = time.time) -> int:
-    """Refresh the account charges; make no call after a refused key."""
+                    clock: Callable[[], float] = time.time, deadline: float | None = None) -> int:
+    """Refresh account charges within the tick deadline."""
+    started = monotonic()
     if key_refusal_holds(directory):
         return 0
     status = 0
@@ -958,12 +1017,23 @@ def controller_tick(settings_path: Path, directory: Path, *, refresh: Callable[[
             print(f'aws_target: could not start the CPU gate image check ({type(error).__name__})', file=sys.stderr)
             status = 1
     try:
-        _ = (AccountRefresh(settings_path, directory).tick if refresh is None else refresh)()
+        tick_deadline = started + conf.read(settings_path).whole('refresh_timeout_s')
+        if deadline is not None and isfinite(deadline):
+            tick_deadline = min(tick_deadline, deadline)
+        # Keep one second to save the result and stop a timed-out command.
+        limit = _ACCOUNT_REFRESH_DEADLINE.set(tick_deadline - 1)
+        token = _ACCOUNT_REFRESH_CLOCK.set(clock)
+        try:
+            _ = (AccountRefresh(settings_path, directory).tick if refresh is None else refresh)()
+        finally:
+            _ACCOUNT_REFRESH_CLOCK.reset(token)
+            _ACCOUNT_REFRESH_DEADLINE.reset(limit)
     except (OSError, ValueError, RuntimeError, ArithmeticError, subprocess.SubprocessError) as error:
         print(f'aws_target: account refresh unavailable: {type(error).__name__}', file=sys.stderr)
         code = refused_key_code(error)
         if code:
-            key_refusal.write(directory, key_refusal.KeyRefused(code, int(clock()), off_seen=False))
+            if isinstance(key_refusal.read(directory), key_refusal.NoKeyRefusal):
+                _save_key_refusal(directory, code, int(clock()))
             print(f'aws_target: {key_refusal.REFUSED_REASON} ({code})', file=sys.stderr)
             return 1
         status = 1
@@ -989,11 +1059,19 @@ def serve(settings_path: Path, directory: Path, *,
             print('aws_target: the installed code changed; exiting so systemd restarts the service', file=sys.stderr)
             return 1
         settings = conf.read(settings_path)
+        timeout = settings.whole('refresh_timeout_s')
+        previous_deadline = os.environ.get(_TICK_DEADLINE_ENV)
+        os.environ[_TICK_DEADLINE_ENV] = str(monotonic() + timeout)
         try:
             _ = run([sys.executable, str(Path(__file__).resolve()), 'tick', '--settings', str(settings_path),
-                '--directory', str(directory)], timeout=settings.whole('refresh_timeout_s'), check=False, text=True)
+                '--directory', str(directory)], timeout=timeout, check=False, text=True)
         except (OSError, subprocess.SubprocessError) as error:
             print(f'aws_target: bounded tick failed: {type(error).__name__}', file=sys.stderr)
+        finally:
+            if previous_deadline is None:
+                del os.environ[_TICK_DEADLINE_ENV]
+            else:
+                os.environ[_TICK_DEADLINE_ENV] = previous_deadline
         pause(settings.whole('refresh_interval_s'))
     return 0
 
@@ -1032,6 +1110,7 @@ def main() -> int:
                                                 'cpu-gate-image-check', 'cpu-gate-image-preview'))
     _ = parser.add_argument('--settings', type=Path)
     _ = parser.add_argument('--directory', type=Path)
+    _ = parser.add_argument('--tick-deadline', type=float, help=argparse.SUPPRESS)
     args = parser.parse_args(namespace=RefreshArguments())
     if args.command == 'open-gates':
         from scripts.aws_target.open_gates import report
@@ -1049,7 +1128,13 @@ def main() -> int:
         count, failures = cpu_gate_image_check(conf.read(args.settings))
         print(cpu_gate_image_alert_text(failures) if failures else f'CPU gate images are in all {count} gate regions.')
         return 0
-    return controller_tick(args.settings, args.directory)
+    deadline = args.tick_deadline
+    if deadline is None and (inherited := os.environ.get(_TICK_DEADLINE_ENV)) is not None:
+        try:
+            deadline = float(inherited)
+        except ValueError:
+            parser.error(f'{_TICK_DEADLINE_ENV} must be a number')
+    return controller_tick(args.settings, args.directory, deadline=deadline)
 
 
 class RefreshArguments(argparse.Namespace):
@@ -1058,6 +1143,7 @@ class RefreshArguments(argparse.Namespace):
         self.command: str = ''
         self.settings: Path = conf.path('aws_target')
         self.directory: Path = ssh_target_state_directory('aws')
+        self.tick_deadline: float | None = None
 
 
 if __name__ == '__main__':

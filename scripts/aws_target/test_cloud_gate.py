@@ -49,7 +49,7 @@ from scripts.aws_target.controller_lock import control_lock
 from scripts.aws_target.daily_limit import OUTSIDE_DAILY_LIMIT, OutsideDailyLimit
 from scripts.aws_target.gate_pin import BOX_TYPE_PIN, REGION_PIN, gate_pin
 from scripts.aws_target.ledger_test_support import (
-    CostFixture, account_fixture_path, account_reply, install_aws_fixture_settings, install_cost_settings, instant,
+    CostFixture, account_fixture_path, account_reply, charge_readings, install_aws_fixture_settings, install_cost_settings, instant,
     numeric_settings, override_fixture_settings, text_setting,
 )
 from scripts.build_queue import admission_client, admission_wire, admission_protocol as wire, cloud_progress, execution_identity, placement, progress_profile, queue_place
@@ -438,13 +438,18 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
 
         worker = cloud_gate.GateWorker(AwsCli('build-scaler', 'fixture-region', 1, execute=transport),
             self.book, self.settings, self.folder / 'reservation.cgroup', clock=lambda: self.now, pause=self.advance)
-        self.assertEqual(worker.execute(self.folder, self.request, self.deployment),
-                         {'status': 'fallback', 'reason': 'daily_limit'})
+        with mock.patch.object(self.book, 'start_limit_notice_delivery') as dispatch:
+            self.assertEqual(worker.execute(self.folder, self.request, self.deployment),
+                             {'status': 'fallback', 'reason': 'daily_limit'})
+        dispatch.assert_called_once()
         self.assertTrue(any('put-object' in command for command in self.fake.commands))
         self.assertEqual(self.fake.launches, [])
         self.assertNotIn('arguments', cloud_gate.read(self.folder / 'launch.json'))
         booking, = self.book.gate_claim_reservations(attempt)
         self.assertIsInstance(booking.state, ledger.GateAbsent)
+        self.assertEqual(self.limit_notices, [])
+        self.book.deliver_limit_notices(self.settings, self.now)
+        self.assertEqual([notice.event_id for notice in self.limit_notices], ['daily:2026-01-15'])
 
     def test_confirmed_scaler_decline_closes_the_booking_without_a_terminal_report(self) -> None:
         assignment = aws_gate_assignment().assignment
@@ -640,7 +645,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                 unrelated = replace(booking, attempt='unrelated', placement_claim='', at=now - 120, expires=now - 1)
                 state.gate_reservations.extend((booking, retry, unrelated))
             before = self.book.path.read_bytes()
-            with mock.patch.object(ledger.CostLedger, 'locked_snapshot') as lock:
+            with mock.patch.object(ledger.CostLedger, '_locked') as lock:
                 self.assertIsInstance(cloud_gate.settlement(episode, 10), placement.Pending)
             lock.assert_not_called()
             self.assertEqual(self.book.path.read_bytes(), before)
@@ -678,7 +683,11 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
             self.assertIn('quota', self.unavailable_reason())
             cloud_gate.save(quotas, {'regions': [row]})
             numeric_settings(self.settings, {'daily_limit_usd': '0.01'})
-            self.assertIn('daily_limit', self.unavailable_reason())
+            before_refusal = self.book.read_snapshot()
+            self.assertEqual(self.unavailable_reason(), 'daily_limit')
+            after_refusal = self.book.read_snapshot()
+            self.assertEqual(replace(after_refusal, events=before_refusal.events), before_refusal)
+            self.assertEqual(self.limit_notices, [])
             outside = OutsideDailyLimit('run the ten box trials')
             self.assertIsInstance(cloud_gate.availability(daily_limit=outside), cloud_gate.Available)
             numeric_settings(self.settings, {'daily_limit_usd': '100', 'monthly_limit_usd': '0.01'})
@@ -686,6 +695,17 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
             outside_monthly = cloud_gate.availability(daily_limit=outside)
             assert isinstance(outside_monthly, cloud_gate.Unavailable)
             self.assertIn('monthly_limit', outside_monthly.reason)
+            events = self.book.read_snapshot().events
+            self.assertEqual([(event.event_id, event.delivery) for event in events], [
+                ('daily:2026-01-15', ledger.DeliveryState.PENDING),
+                ('monthly:2026-01', ledger.DeliveryState.PENDING),
+            ])
+            self.assertEqual(self.limit_notices, [])
+            _ = self.book.refresh_charges(self.settings, int(self.now),
+                                          lambda start, end: charge_readings(start, end, Decimal(0), Decimal(0)))
+            self.assertEqual([event.delivery for event in self.book.read_snapshot().events],
+                             [ledger.DeliveryState.DELIVERED, ledger.DeliveryState.DELIVERED])
+            self.assertEqual([notice.event_id for notice in self.limit_notices], ['daily:2026-01-15', 'monthly:2026-01'])
             numeric_settings(self.settings, {'monthly_limit_usd': '500'})
             with self.book.transaction() as state:
                 state.observations.clear()

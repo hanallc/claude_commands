@@ -185,8 +185,11 @@ class ScalerProbePassed:
 class ScalerProbeFailure:
     operation: str
     code: str
+    advice: str = ''
 
     def next_step(self) -> str:
+        if self.advice:
+            return self.advice
         if self.code in PROBE_DENIED_CODES or self.code in ('AuthFailure', 'TerminationGrantDenied'):
             return 'Check the gate scaler permissions and repeat approved setup.'
         if ((self.operation, self.code) == ('get-cost-and-usage', 'LimitExceededException')
@@ -218,11 +221,19 @@ def run_scaler_probes(label: str, api: AwsCli, probes: Iterable[ScalerProbe], *,
     failures: list[ScalerProbeFailure] = []
     for probe in probes:
         code = ''
+        advice = ''
         try:
             result = probe.call(api)
         except (KeyError, OSError, ValueError, AwsUnavailable, subprocess.SubprocessError) as error:
-            code = aws_error_code(error, allow_status=show_codes) if isinstance(error, AwsUnavailable) else ''
-            code = code or (type(error).__name__ if show_codes else '')
+            cause = error.__cause__ if isinstance(error, ledger.ChargeReadError) else error
+            if isinstance(cause, ledger.CostExplorerDailyLimit):
+                code = 'The Cost Explorer daily read limit is reached'
+                if not isinstance(cause, ledger.CostExplorerReadStoppedAtLimit):
+                    code = 'not run. ' + code
+                advice = str(cause)
+            else:
+                code = aws_error_code(cause, allow_status=show_codes) if isinstance(cause, AwsUnavailable) else ''
+                code = code or (type(error).__name__ if show_codes else '')
             verdict = gate_probe.ProbeVerdict.FAIL
             reason = (gate_probe.ProbeReason.SCALER_IDENTITY_MISMATCH if isinstance(error, ScalerIdentityMismatch)
                       else gate_probe.ProbeReason.CHECK_FAILED)
@@ -238,7 +249,7 @@ def run_scaler_probes(label: str, api: AwsCli, probes: Iterable[ScalerProbe], *,
             checks.append(gate_probe.ProbeCheck(operation, verdict, reason))
             operation = operation.operation
         if verdict is gate_probe.ProbeVerdict.FAIL:
-            failures.append(ScalerProbeFailure(operation, code))
+            failures.append(ScalerProbeFailure(operation, code, advice))
         report = gate_probe.format_verdict(operation, verdict, reason, failure_code=code, show_success_code=show_codes)
         print(f'{label}: {report}', flush=True)
     return ScalerProbeRun(tuple(checks), tuple(failures))
@@ -2274,7 +2285,6 @@ class Deployment:
         deployment_id = ledger.text(manifest, 'deployment_id')
         now = int(self.clock())
         started = datetime.fromtimestamp(now, UTC).isoformat()
-        utc_day = now - now % 86400
         nonce = uuid4().hex
         key = gpu_size_trial.GPU_TRIAL_ARTIFACT_PREFIX + 'setup-probe.json'
         input_key = gpu_size_trial.GPU_TRIAL_REQUEST_PREFIX + 'setup-probe.json'
@@ -2383,6 +2393,11 @@ class Deployment:
             reply = api.call('create-multipart-upload', *location, service='s3api')
             _ = api.call('abort-multipart-upload', *location, '--upload-id', ledger.text(reply, 'UploadId'), service='s3api')
 
+        def account_charges(api: AwsCli) -> None:
+            ledger.CostLedger(self.directory).probe_charges(
+                self.settings_path, self.clock,
+                lambda start, end, now, fee: fetch_account_charges(api, start, end, now, fee))
+
         def probes() -> Iterable[ScalerProbe]:
             regional = gate_probe.RegionalCheck
             name = gate_probe.RegionalCheckName
@@ -2391,8 +2406,7 @@ class Deployment:
             yield ScalerProbe(regional(name.SPOT_PRICES, api.region), lambda api: api.call('describe-spot-price-history',
                 '--instance-types', *types, '--product-descriptions', 'Linux/UNIX', '--start-time', started))
             yield ScalerProbe(regional(name.SPOT_QUOTA, api.region), lambda api: spot_quota(api, 'L-3819A6DF'))
-            yield ScalerProbe(gate_probe.AccountCheck(gate_probe.AccountCheckName.ACCOUNT_CHARGES),
-                lambda api: fetch_account_charges(api, utc_day - 86400, utc_day, now, spending.cost_explorer_read_usd))
+            yield ScalerProbe(gate_probe.AccountCheck(gate_probe.AccountCheckName.ACCOUNT_CHARGES), account_charges)
             deadline = time.monotonic() + values.whole('gpu_setup_dry_run_retry_timeout_s')
             for size in types:
                 yield ScalerProbe(gate_probe.GpuLaunchCheck(api.region, size),

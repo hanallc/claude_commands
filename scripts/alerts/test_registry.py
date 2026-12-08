@@ -59,6 +59,19 @@ class RegistryTests(unittest.TestCase):
         self.assertEqual(registry.setting_text(registry.Setting("holds", "absent_key", registry.Unit.COUNT), configs), "—")
         self.assertEqual(registry.setting_text(registry.Setting("absent_file", "key", registry.Unit.COUNT), configs), "—")
 
+    def test_cost_read_rows_show_their_threshold_and_repeat(self) -> None:
+        config = Path(os.environ["CONF_DIR"])
+        _ = write_config_fixture(config / "aws_target.conf", "cost_explorer_interval_seconds=60\nrefresh_interval_s=45\n")
+        configs = registry.Configs()
+        cases = ((70, "1 min + 90 s", "aws_target.conf cost_explorer_interval_seconds + 2 × aws_target.conf refresh_interval_s"),
+                 (69, "—", ""))
+        for number, threshold, source in cases:
+            with self.subTest(alert=number):
+                alert = next(alert for alert in registry.alerts() if alert.number == number)
+                self.assertEqual(registry.parts_text(alert.threshold, configs), threshold)
+                self.assertEqual(registry.parts_source(alert.threshold), source)
+                self.assertEqual(registry.parts_text(alert.repeats, configs), "Per streak")
+
     def test_a_value_shows_in_its_largest_whole_unit(self) -> None:
         cases = ((registry.Unit.SECONDS, 90, "90 s"), (registry.Unit.SECONDS, 600, "10 min"),
                  (registry.Unit.SECONDS, 86400, "24 h"), (registry.Unit.MINUTES, 60, "60 min"),

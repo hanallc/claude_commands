@@ -8491,7 +8491,10 @@ class CloudAdmissionTests(unittest.TestCase):
                 directory = fixture.root / "queue-target-state"
                 book = ledger.CostLedger(directory / "aws")
                 saved = book.path.read_bytes()
-                with mock.patch.dict(os.environ, {"BUILD_TARGETS_STATE_DIR": str(directory)}):
+                # Complete notice delivery before the test reads the ledger.
+                with (mock.patch.dict(os.environ, {"BUILD_TARGETS_STATE_DIR": str(directory)}),
+                      mock.patch.object(ledger.CostLedger, "start_limit_notice_delivery",
+                                        ledger.CostLedger.deliver_limit_notices)):
                     _ = read_aws_gate_evidence(fixture, request)
                     reply, = fixture.server.handle_request(request)
                     if cause == "ready":
@@ -8508,7 +8511,14 @@ class CloudAdmissionTests(unittest.TestCase):
                         self.assertNotIn(request.episode, fixture.server.current_assignments)
                         candidate, = fixture.server.placement_eligibility[request.episode]
                         self.assertNotIsInstance(candidate.eligibility, placement.AllowedHost)
-                self.assertEqual(book.path.read_bytes(), saved)
+                after = cast(dict[str, object], json.loads(book.path.read_bytes()))
+                before = cast(dict[str, object], json.loads(saved))
+                # List 1025: a refusal by the daily limit saves its one limit notice and nothing else.
+                events = cast(list[dict[str, str]], after.pop("events", []))
+                notices = [(event["event_id"].partition(":")[0], event["delivery"]) for event in events]
+                self.assertEqual(notices, [("daily", "delivered")] if cause == "daily" else [])
+                _ = before.pop("events", None)
+                self.assertEqual(after, before)
 
     def test_aws_grants_count_against_daily_room_until_the_worker_books(self) -> None:
         from decimal import Decimal

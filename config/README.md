@@ -560,12 +560,23 @@ AWS charges USD 0.01 for each page of the answer.
 The 45-day answer can take more than one page.
 The ledger records the actual fee for each read.
 `paid_calls.cost_explorer.daily_limit=24` caps the Cost Explorer reads in one UTC day, good or failed.
-A read past the cap is refused, and gate starts use the last good costs.
+The setup probe counts in the same cap.
+The cap prevents more reads until 00:00 UTC on the next day.
+Gate starts use the last good costs.
 The read that reaches the cap sends one notice to `cost_explorer_change_recipient`.
+A failed read starts a failure streak and sends one notice to the same session.
+If delivery fails, the next failed read retries the same notice.
+A good read ends the failure streak.
+`python3 -m scripts.aws_target.paid_calls` reports natedev's paid S3 requests by UTC day.
+Each page and retry counts separately.
+The count excludes S3 writes from the box.
+The count has no limit or notice.
 `cost_explorer_change_recipient=bob` names the session that receives notices of changes to settled amounts.
 
-Only the hourly account refresh reads Cost Explorer. A gate start and a trial use the saved bills and make no paid read.
-It requests daily `UnblendedCost` and `UsageQuantity` for the account, grouped by `USAGE_TYPE`, and reads every page.
+The hourly account refresh and the setup probe read Cost Explorer.
+A gate start and a trial use the saved bills.
+The reader requests daily `UnblendedCost` and `UsageQuantity` for the account, grouped by `USAGE_TYPE`.
+It reads every page.
 It excludes `Credit` and `Refund` records, so the amounts show usage before credits.
 It uses no tag filter and needs no tag activation or deployment change.
 `cost_explorer_tag_key=BuildTarget` and `cost_explorer_tag_value=aws-build` still supply the deployment tags.

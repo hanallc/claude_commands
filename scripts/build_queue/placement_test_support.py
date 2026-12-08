@@ -326,6 +326,8 @@ def scoped_cargo_request(fixture: PlacementFixture, folder: placement.CargoFolde
 def aws_gate_request(fixture: PlacementFixture, *, enabled: bool = True, daily_room: bool = True
                      ) -> wire.PlacementRequest:
     """Prepare an AWS request and read the scaler's local evidence."""
+    # A spending limit refusal sends its notice at once; the fixture keeps the real sender from running.
+    _ = fixture.enter_context(mock.patch.object(aws_ledger, "send_limit_event", return_value=True))
     install_aws_fixture_settings(fixture.root)
     _ = write_config_fixture(fixture.root / "build_targets.conf",
         "targets=natedev,claude-aws\nkind.claude-aws=scaler\nsettings.claude-aws=cloud_gate.conf\n"

@@ -639,7 +639,10 @@ def watch_machine(target: RegisteredTarget, paths: WatchPaths, now: float, setti
 
 
 def watch_once(paths: WatchPaths, now: float) -> None:
-    """Run the Mac idle watch, then the one rule for each machine."""
+    """Run the Mac idle watch, each machine check, and the AWS cost read check."""
+    from scripts.aws_target.ledger import CostLedger
+    from scripts.build_targets.target_config import ssh_target_state_directory
+
     try:
         mac_idle.watch_once(paths.mac, now)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
@@ -656,6 +659,10 @@ def watch_once(paths: WatchPaths, now: float) -> None:
                 watch_machine(target, paths, now, settings)
             except (OSError, ValueError, subprocess.SubprocessError) as error:
                 print(f"Machine watch: {target.name} check failed: {error}", file=sys.stderr)
+    try:
+        _ = CostLedger(ssh_target_state_directory('aws')).check_cost_read_overdue(conf.path('aws_target'), int(now))
+    except (OSError, ValueError, ArithmeticError, subprocess.SubprocessError) as error:
+        print(f"Machine watch: AWS cost read check failed: {error}", file=sys.stderr)
 
 
 def cleared(machine: str, since: float) -> bool:

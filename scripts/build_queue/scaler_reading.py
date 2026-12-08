@@ -16,6 +16,7 @@ import pickle
 import subprocess
 import sys
 import threading
+import time
 from typing import IO, TYPE_CHECKING, Protocol, cast
 
 from scripts.aws_target.daily_limit import COUNTED_IN_DAILY_LIMIT, DailyLimitScope
@@ -114,6 +115,19 @@ def aws_gate_spending(bindings: tuple[GateDispatchBinding, ...], now: int, *,
     return placement.TemporaryExclusion(reason) if reason else placement.AllowedHost()
 
 
+def _start_limit_notice_delivery(answer: Eligibility) -> None:
+    if not isinstance(answer, placement.TemporaryExclusion):
+        return
+    from scripts.aws_target.ledger import LIMIT_REASONS, CostLedger
+
+    if answer.reason in LIMIT_REASONS:
+        from scripts.aws_target.config import account_settings_path
+        from scripts.build_targets import target_config
+
+        book = CostLedger(target_config.ssh_target_state_directory("aws"))
+        book.start_limit_notice_delivery(account_settings_path(), time.time())
+
+
 class _Child:
     """Keep one child process that answers one request at a time, each within the time limit of one AWS call."""
 
@@ -186,13 +200,20 @@ class ScalerChild:
     def read(self, mode: SuiteMode, daily_limit: DailyLimitScope = COUNTED_IN_DAILY_LIMIT,
              pin: GatePin = NO_PIN) -> Eligibility:
         """Read AWS availability on the calling evidence worker."""
-        return self.availability.ask(_AvailabilityRequest(mode, daily_limit, pin))
+        answer = self.availability.ask(_AvailabilityRequest(mode, daily_limit, pin))
+        _start_limit_notice_delivery(answer)
+        return answer
 
     def spending(self, bindings: tuple[GateDispatchBinding, ...], now: int,
                  wake: Callable[[], None], daily_limit: DailyLimitScope = COUNTED_IN_DAILY_LIMIT) -> Future[Eligibility]:
         """Start one spending check and return at once; wake runs when the answer is ready."""
+        def answer_ready(done: Future[Eligibility]) -> None:
+            wake()
+            if not done.cancelled():
+                _start_limit_notice_delivery(done.result())
+
         future = self.spending_thread.submit(self._spending, bindings, now, daily_limit)
-        future.add_done_callback(lambda _done: wake())
+        future.add_done_callback(answer_ready)
         return future
 
     def _spending(self, bindings: tuple[GateDispatchBinding, ...], now: int, daily_limit: DailyLimitScope) -> Eligibility:
