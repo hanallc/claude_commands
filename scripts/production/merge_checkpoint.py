@@ -33,7 +33,7 @@ from contextlib import ExitStack, contextmanager, nullcontext, redirect_stdout, 
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import datetime
-from functools import lru_cache, partial
+from functools import partial
 from pathlib import Path, PurePath, PurePosixPath
 from types import FrameType
 from typing import IO, NamedTuple, Never, cast, override
@@ -1396,7 +1396,15 @@ raise SystemExit(not (result.wasSuccessful() and result.testsRun == len(sys.argv
 """
 
 
-@lru_cache(maxsize=8)
+def export_service_start_tree(checkout: Path, tip: str, tree: Path) -> None:
+    tree.mkdir()
+    archive = tree.parent / "tip.tar"
+    _ = subprocess.run(["git", "archive", f"--output={archive}", tip, "scripts", "config"],
+                       cwd=checkout, capture_output=True, text=True, check=True, timeout=30)
+    with tarfile.open(archive) as files:
+        files.extractall(tree, filter="data")
+
+
 def require_service_starts(checkout: Path, tip: str) -> None:
     """Start both services from a private export of the tested revision."""
     code_paths = ("scripts/aws_target/aws_target.py", "scripts/build_queue/admission_service.py")
@@ -1407,12 +1415,7 @@ def require_service_starts(checkout: Path, tip: str) -> None:
         with tempfile.TemporaryDirectory(prefix="merge-start-") as temporary:
             root = Path(temporary)
             tree = root / "tip"
-            tree.mkdir()
-            archive = root / "tip.tar"
-            _ = subprocess.run(["git", "archive", f"--output={archive}", tip, "scripts", "config"],
-                               cwd=checkout, capture_output=True, text=True, check=True, timeout=30)
-            with tarfile.open(archive) as files:
-                files.extractall(tree, filter="data")
+            export_service_start_tree(checkout, tip, tree)
             result = subprocess.run([sys.executable, "-I", "-B", "-c", START_TEST_PROGRAM, str(tree),
                                      AWS_START_TEST, ADMISSION_START_TEST], cwd=tree, capture_output=True,
                                     text=True, check=False, timeout=30,
@@ -1436,7 +1439,8 @@ def run_checkpoint_tests(production: ProductionDocument, paths: tuple[str, ...],
     With a base tip, check a red on that tip with the tested main merge.
     """
     try:
-        require_service_starts(production.checkout, merge_head)
+        if isinstance(production, GateProduction):
+            require_service_starts(production.checkout, merge_head)
         return checkpoint_gate.run_checkpoint_test_steps(production, paths, merge_tests, flakes, flaky_tests, log,
                                                          ledger=ledger, merge_head=merge_head)
     except checkpoint_gate.RedCheckpointTests as error:
@@ -4323,11 +4327,12 @@ def revert_on_main(checkout: Path, bad_commit: str, actor: str) -> None:
         require_revert_admission()
         require_service_starts(candidate, tip)
         revert_gate(candidate)
-        with main_push_lock.main_push_lock(checkout, "merge_checkpoint.revert"):
+
+        def publish(approved: promotion.ApprovedPromotion) -> None:
             if land_main.remote_branch_commit(candidate, "origin", "main") != base:
                 raise Refusal("Main moved during the revert gate. Run the revert again.")
             require_live_files_clear(checkout, tip, "revert")
-            landed = land_main.land(candidate, tip, retry_source=checkout)
+            landed = approved.land(checkout)
             checkpoint_gate.report("revert push", "ok", f"main pushed at {tip}")
             try:
                 installed = main_sync.sync(checkout)
@@ -4339,6 +4344,8 @@ def revert_on_main(checkout: Path, bad_commit: str, actor: str) -> None:
                                            "inspect the installed revision and service health") from error
             if isinstance(landed.hook, land_main.HookFailed):
                 checkpoint_gate.report("post-push", "warning", land_main.hook_report(landed.hook))
+
+        _ = promotion.publish_legacy_main(checkout, tip, publish)
     checkpoint_gate.report("revert recovery", "ok", "AWS completed a fresh tick and admission completed a fresh pass.")
 
 

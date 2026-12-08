@@ -75,6 +75,29 @@ class ParentProductionTests(unittest.TestCase):
             _ = request.parent_production
 
 
+class ServiceStartTests(unittest.TestCase):
+    def test_service_start_refuses_the_aws_timer_reader_fault(self) -> None:
+        checkout = Path(__file__).resolve().parents[2]
+        tip = merge_checkpoint.good(merge_checkpoint.local_git(checkout, "rev-parse", "HEAD"), "test")
+        export = merge_checkpoint.export_service_start_tree
+
+        def export_with_fault(source: Path, revision: str, tree: Path) -> None:
+            export(source, revision, tree)
+            timer = tree / "scripts/aws_target/aws_target.py"
+            code = timer.read_text(encoding="utf-8")
+            original = "settings.whole('refresh_interval_s')"
+            self.assertEqual(code.count(original), 1)
+            _ = timer.write_text(code.replace(original, "settings.number('refresh_interval_s')"), encoding="utf-8")
+
+        merge_checkpoint.require_service_starts(checkout, tip)
+        with (mock.patch.object(merge_checkpoint, "export_service_start_tree", side_effect=export_with_fault),
+              self.assertRaises(checkpoint_gate.Stop) as stopped):
+            merge_checkpoint.require_service_starts(checkout, tip)
+        self.assertEqual(stopped.exception.step, "service start")
+        self.assertEqual(stopped.exception.state, "failed")
+        self.assertRegex(stopped.exception.detail, r"refresh_interval_s=.*expected a # range: limit")
+
+
 class CheckpointTestFolderTests(unittest.TestCase):
     def test_package_step_uses_the_manifest_name_and_package_folder(self) -> None:
         with tempfile.TemporaryDirectory(dir=os.environ["ZONE_STATE"]) as temporary:
