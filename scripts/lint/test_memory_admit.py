@@ -7054,7 +7054,11 @@ class ConfiguredAdmissionPolicyTests(MemoryQueueFixture):
                              admission_records.RepositoryRunLimit(limit))
             self.assertEqual(runs.for_repository("natedev", "claude_commands"),
                              admission_records.RepositoryRunLimit(limit))
-            self.assertEqual(runs.for_repository("natedev", "hana"), admission_records.NoRepositoryRunLimit())
+            self.assertEqual(runs.for_repository("natedev", "hana"), admission_records.RepositoryRunLimit(99))
+            # A repository with no lane row counts as 0, never as unlimited: each step waits.
+            for step in ("gate", "check", "build"):
+                self.assertEqual(runs.for_step("natedev", "no-row", step), admission_records.RepositoryRunLimit(0))
+            self.assertTrue(runs.missing_local_lane("no-row"))
             self.assertEqual(runs.for_step("natedev", "claude_commands", "check"),
                              admission_records.RepositoryRunLimit(0) if limit == 0 else admission_records.NoRepositoryRunLimit())
             self.assertEqual(runs.exempt_unit, "natemerge")
