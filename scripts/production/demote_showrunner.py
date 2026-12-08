@@ -15,6 +15,7 @@ from enum import IntEnum
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import cast
+from uuid import uuid4
 
 from scripts.accounts import accounts
 from scripts.herdr import herdr_types
@@ -181,8 +182,12 @@ def move_questions(request: Demotion) -> None:
 
 
 def launch(request: Demotion) -> int:
-    session = request.claude.session_id
-    match live_session(session, staff.snapshot()):
+    from scripts.production.development_roles import is_test_role
+
+    record = staff.snapshot()
+    row = record.by_id(request.child.owner.id) if is_test_role(request.child.name) else None
+    session = row.current_session if row is not None else request.claude.session_id
+    match live_session(session, record):
         case unit_lookup.ProvedAbsentUnit():
             flag = "--resume"
         case unit_lookup.ProvedLiveUnit(owner=unit_lookup.LabeledSession(claude=unit_lookup.LiveClaude())):
@@ -214,6 +219,8 @@ def restore(path: Path) -> int:
     fields = cast(dict[str, object], json.loads(path.read_text(encoding="utf-8")))
     source = staff.StaffRow.from_json(fields["source"])
     assert isinstance(source.parent, staff.ReportsTo) and isinstance(source.doc, staff.LiveDoc)
+    children = tuple(staff.StaffId(identity) for identity in cast(list[str], fields["directors"]))
+    profile_operation = cast(str, fields.get("profile_operation", ""))
     current = staff.initial_snapshot().by_id(source.id)
     recorded = fields.get("worktree")
     previous = (current.worktree if current is not None and isinstance(current.worktree, staff.PresentWorktree)
@@ -223,14 +230,31 @@ def restore(path: Path) -> int:
     with build_folders.hold_checkout_publication(*paths), staff.operation():
         if staff.initial_snapshot().by_id(source.id) != current:
             raise ValueError(f"{source.name}: the director changed before restore")
-        result = stop_resume.stop(source.current_session)
+        from scripts.production.development_roles import is_test_role
+
+        test_group = bool(profile_operation) or is_test_role(source.name) and staff.test_director_group(
+            staff.authority_snapshot(), source, source.parent.id, children)
+        session = source.current_session
+        if test_group:
+            _ = staff.restore_profile_directors(profile_operation, source, children, validate_only=True)
+            member = staff.authority_snapshot().by_id(source.id)
+            if member is not None:
+                session = member.current_session
+        result = stop_resume.stop(session)
         if not isinstance(result, (stop_resume.Stopped, stop_resume.NotRunning)):
             return 1
-        _ = staff.change_director(source.id, staff.ShowrunnerRole(source.name, source.parent.id, source.doc,
-                                                                 source.showrunner_log), previous=previous)
-        for identity in cast(list[str], fields["directors"]):
-            _ = staff.move(staff.StaffId(identity), staff.ReportsTo(source.id))
+        if test_group:
+            fields["profile_restore_started"] = True
+            save(path, fields, saved_step(fields))
+            session = staff.restore_profile_directors(profile_operation, source, children).current_session
+        else:
+            _ = staff.change_director(source.id, staff.ShowrunnerRole(source.name, source.parent.id, source.doc,
+                                                                     source.showrunner_log), previous=previous)
+            for identity in children:
+                _ = staff.move(identity, staff.ReportsTo(source.id))
         entry = pane_record.resume_launch(cast(pane_launch.PaneLaunch, fields["launch"]))
+        if test_group:
+            entry["session_id"] = session
         from scripts.agents import member_launch
 
         configured = member_launch.configured_launch(source.id)
@@ -267,12 +291,12 @@ def finish_demotion(child: Production, parent: Production, plan: Path) -> None:
     update_registration.remove_updates(child.owner)
 
 
-def apply(request: Demotion, path: Path, fields: dict[str, object]) -> int:
+def apply(request: Demotion, path: Path, fields: dict[str, object], record: staff.StaffSnapshot) -> int:
     with build_folders.hold_checkout_publication(request.worktree):
-        return _apply_demotion(request, path, fields)
+        return _apply_demotion(request, path, fields, record)
 
 
-def _apply_demotion(request: Demotion, path: Path, fields: dict[str, object]) -> int:
+def _apply_demotion(request: Demotion, path: Path, fields: dict[str, object], record: staff.StaffSnapshot) -> int:
     completed = saved_step(fields)
     if completed < Step.DETACHED:
         if showrunners.main(["detach", request.child.name]) != 0:
@@ -295,10 +319,19 @@ def _apply_demotion(request: Demotion, path: Path, fields: dict[str, object]) ->
             return 1
         save(path, fields, Step.STOPPED)
     if completed < Step.CONVERTED:
-        _ = staff.change_director(request.child.owner.id, staff.UnitRole(request.child.name, request.parent.owner.id,
-                                 staff.PresentWorktree(remote.local_machine(), request.worktree), request.unit_type),
-                                 prepare=lambda: add_unit.git(replace(request.child, checkout=request.worktree),
-                                                              "switch", request.branch))
+        profile_operation = cast(str, fields.get("profile_operation", ""))
+        children = tuple(staff.StaffId(identity) for identity in cast(list[str], fields["directors"]))
+        if not profile_operation and staff.test_director_group(
+                record, request.child.owner, request.parent.owner.id, children):
+            profile_operation = uuid4().hex
+            fields["profile_operation"] = profile_operation
+            save(path, fields, Step.STOPPED)
+        role = staff.UnitRole(request.child.name, request.parent.owner.id,
+                              staff.PresentWorktree(remote.local_machine(), request.worktree), request.unit_type)
+        _ = staff.change_director(request.child.owner.id, role,
+                                  prepare=lambda: add_unit.git(replace(request.child, checkout=request.worktree),
+                                                               "switch", request.branch),
+                                  profile_operation=profile_operation, profile_children=children)
         save(path, fields, Step.CONVERTED)
     if completed < Step.STARTED:
         try:
@@ -344,6 +377,8 @@ def _main(argv: list[str]) -> int:
     if path.exists():
         add_unit.require_merge_branch(parent)
         fields = cast(dict[str, object], json.loads(path.read_text(encoding="utf-8")))
+        if fields.get("profile_restore_started"):
+            raise Refusal(f"{name}: restore is pending. Run {restore_line(path)}")
         if saved_step(fields) == Step.PLACED:
             source = staff.StaffRow.from_json(fields["source"])
             row = record.by_id(source.id)
@@ -379,7 +414,7 @@ def _main(argv: list[str]) -> int:
                   "launch": retained, "directors": [row.id for row in record.rows
                       if row.parent == staff.ReportsTo(request.child.owner.id) and row.kind in {"unit", "showrunner"}]}
         save(path, fields, Step.PREPARED)
-    return apply(request, path, fields)
+    return apply(request, path, fields, record)
 
 
 def main(argv: list[str]) -> int:

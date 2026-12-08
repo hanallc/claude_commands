@@ -155,6 +155,10 @@ Use a staff id, a staff path, or a unique name for rename.
 A bare name first selects the calling showrunner or unit and its direct children.
 A unit rename changes matching folder and branch suffixes.
 A unit or showrunner rename updates its worker agent names and pane labels to `<new>-<worker>`.
+For `i1716-` test roles, rename moves the named profile to the new encoded key.
+A test showrunner rename also moves qualified unit profiles in the same registry publication.
+The profile move requires test names for all affected members.
+A worker profile uses its staff ID, so rename keeps its key.
 Use `--to-branch NAME` for an explicit unit branch.
 Keep OLD and NEW equal to change that branch and migrate old qualified worker names.
 A showrunner document move requires both `--to-doc PATH` and `--to-branch NAME`.
@@ -175,7 +179,7 @@ A retirement refusal keeps both rows and prints the refusal text.
 The migration then continues with the next worker.
 An undecided prefix prints `/agents rename <id> <bare>`.
 A repeated run keeps completed changes and reports only unresolved rows.
-Repeat an interrupted rename to complete its saved move.
+Retry the same command to complete an interrupted rename.
 Show each anomaly and the final output.
 See `docs/as-built/production-rename.md` and `docs/as-built/unit-rename.md`.
 
