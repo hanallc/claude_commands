@@ -5135,58 +5135,47 @@ class MachineOffOnPurposeTests(unittest.TestCase):
             "hana", "nate closes the Mac", since, since + timedelta(hours=1), mac_test.HolderQueue("hana"),
             mac_test.NO_SHOWRUNNER, "off_before", mac_test.FREE_MESSAGE_NOT_NEEDED))
 
-    def test_the_mac_block_and_offload_turn_off_only_the_mac(self) -> None:
-        self.assertIsInstance(mac_test.machine_off_on_purpose("mac"), mac_test.OffOnPurpose)
+    def test_the_switch_turns_off_only_its_machine(self) -> None:
+        self.assertTrue(mac_test.machine_switched_off("mac"))
         _ = write_config_fixture(self.root / "mac_linux.conf")
         with self.subTest(target="mac-linux"), redirect_stderr(io.StringIO()) as warnings:
-            self.assertIs(mac_test.machine_off_on_purpose("mac-linux"), mac_test.MACHINE_IN_USE)
+            self.assertFalse(mac_test.machine_switched_off("mac-linux"))
             self.assertEqual(warnings.getvalue(), "")
         for target in ("natedev", "hana-gpu"):
             with self.subTest(target=target):
-                self.assertIs(mac_test.machine_off_on_purpose(target), mac_test.MACHINE_IN_USE)
+                self.assertFalse(mac_test.machine_switched_off(target))
                 _ = write_config_fixture(self.root / "build_targets.conf", f"enabled.{target}=off\n")
-                self.assertEqual(mac_test.machine_off_on_purpose(target),
-                                 mac_test.OffOnPurpose(f"enabled.{target}=off"))
+                self.assertTrue(mac_test.machine_switched_off(target))
 
-    def test_a_natedev_hold_in_force_turns_off_only_the_local_target(self) -> None:
+    def test_a_block_or_a_hold_does_not_turn_a_machine_off(self) -> None:
+        # A block and a hold stop work, not messages: the switch alone stops messages (List 2531).
+        _ = write_config_fixture(self.root / "build_targets.conf", "enabled.mac=on\n")
         holds = self.root / "holds"
         holds.mkdir()
         _ = (holds / "research").write_text("2026-11-23T00:00:00Z image work\n")
-        self.assertEqual(mac_test.machine_off_on_purpose("natedev"),
-                         mac_test.OffOnPurpose("research holds it: image work"))
-        self.assertIs(mac_test.machine_off_on_purpose("hana-gpu"), mac_test.MACHINE_IN_USE)
-        (holds / "research").unlink()
-        self.assertIs(mac_test.machine_off_on_purpose("natedev"), mac_test.MACHINE_IN_USE)
-        holds.rmdir()
-        _ = holds.write_text("not a folder\n")
-        # An unreadable hold state counts as in use.
-        self.assertIs(mac_test.machine_off_on_purpose("natedev"), mac_test.MACHINE_IN_USE)
+        self.assertFalse(mac_test.machine_switched_off("mac"))
+        self.assertFalse(mac_test.machine_switched_off("natedev"))
 
     def test_the_gpu_route_switch_turns_off_only_the_gpu_target(self) -> None:
         registry = self.root / "build_targets.conf"
-        for value, expected in (("on", mac_test.MACHINE_IN_USE), ("bad", mac_test.MACHINE_IN_USE),
-                                ("off", mac_test.OffOnPurpose("enabled.hana-gpu=off"))):
+        for value, expected in (("on", False), ("bad", False), ("off", True)):
             _ = write_config_fixture(registry, f"enabled.hana-gpu={value}\n")
             with self.subTest(value=value):
-                self.assertEqual(mac_test.machine_off_on_purpose("hana-gpu"), expected)
-                self.assertIs(mac_test.machine_off_on_purpose("natedev"), mac_test.MACHINE_IN_USE)
+                self.assertIs(mac_test.machine_switched_off("hana-gpu"), expected)
+                self.assertFalse(mac_test.machine_switched_off("natedev"))
 
     def off_on_purpose(self, *arguments: str) -> int:
         with mock.patch.object(sys, "argv", ["mac_test.py", "off-on-purpose", *arguments]):
             return mac_test.main()
 
-    def test_off_on_purpose_exits_0_for_each_off_signal_and_1_in_use(self) -> None:
+    def test_off_on_purpose_exits_0_only_when_the_mac_switch_is_off(self) -> None:
         registry = self.root / "build_targets.conf"
-        _ = write_config_fixture(registry, "enabled.mac=on\n")
         self.assertEqual(self.off_on_purpose(), 0)
-        self.assertEqual(self.off_on_purpose("--asking", "nate"), 0)
-        self.assertEqual(self.off_on_purpose("--asking", "hana"), 1)
-        (self.root / "mac-state/block.json").unlink()
-        self.assertEqual(self.off_on_purpose(), 1)
-        _ = write_config_fixture(registry, "enabled.mac=off\n")
+        # A clear check stored before List 2531 passes --asking. The switch alone decides.
         self.assertEqual(self.off_on_purpose("--asking", "hana"), 0)
         _ = write_config_fixture(registry, "enabled.mac=on\n")
-        self.assertEqual(self.off_on_purpose("--asking", "hana"), 1)
+        self.assertEqual(self.off_on_purpose(), 1)
+        self.assertEqual(self.off_on_purpose("--asking", "nate"), 1)
 
 
 if __name__ == "__main__":

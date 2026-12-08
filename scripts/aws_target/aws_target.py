@@ -798,10 +798,10 @@ def serve(settings_path: Path, directory: Path, *,
         settings = conf.read(settings_path)
         try:
             _ = run([sys.executable, str(Path(__file__).resolve()), 'tick', '--settings', str(settings_path),
-                '--directory', str(directory)], timeout=settings.number('refresh_timeout_s'), check=False, text=True)
+                '--directory', str(directory)], timeout=settings.whole('refresh_timeout_s'), check=False, text=True)
         except (OSError, subprocess.SubprocessError) as error:
             print(f'aws_target: bounded tick failed: {type(error).__name__}', file=sys.stderr)
-        pause(settings.number('refresh_interval_s'))
+        pause(settings.whole('refresh_interval_s'))
     return 0
 
 

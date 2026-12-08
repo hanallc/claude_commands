@@ -11,6 +11,7 @@ import json
 import io
 import math
 import os
+import runpy
 import shutil
 import subprocess
 import sys
@@ -410,6 +411,43 @@ class TurnEndTests(unittest.TestCase):
             self.assertEqual(self.stop_closed_worker(row), f"{row.name}: ended 1 open pass as canceled\n")
             self.assertEqual(status.read_text(), "running\n")
             self.assertEqual(worker_panes.worker_pass(row, run)["status"], "canceled")
+
+    def phase_command(self, *arguments: str) -> None:
+        with patch.object(sys, "argv", ["progress_history.py", *arguments, "--session-dir", str(self.case.run_dir)]):
+            progress_history.main()
+
+    def test_phase_interruption_releases_status_and_permits_reassignment(self) -> None:
+        row, status, instance = self.closed_assignment_with_running_status(completed=False)
+        run = self.case.run_dir
+        self.phase_command("finish-phase", "--phase-id", "8", "--status", "stopped")
+        self.assertEqual(progress_history.pass_for_finalization(run, instance)["status"], "interrupted")
+        self.assertEqual(status.read_text(), "error\n")
+
+        self.phase_command("start-phase", "--phase-id", "9", "--phase-title", "Next phase")
+        following = run / "next-prompt.md"
+        atomic_file.write_text_atomic(following, "Read the next assignment.\n")
+        code, output, errors = self.case.command("assign", "impl", str(following), "--slot", "impl",
+            "--phase", "9", "--kind", "assign", "--session-dir", str(run), "--launcher-command", '["assign.sh"]')
+        self.assertEqual((code, output), (0, "submitted\n"), errors)
+        self.assertEqual(len(self.case.agent.submitted), 2)
+        self.assertEqual(self.case.agent.row(self.case.agent.submitted[-1][0]).id, row.id)
+
+    def test_phase_interruption_keeps_the_status_owned_by_a_newer_pass(self) -> None:
+        _, status, instance = self.closed_assignment_with_running_status(completed=False)
+        sibling = self.sibling_run()
+        newer = self.case.fixture.worker("impl2")
+        with patch.dict(os.environ, {progress_history.ASSIGN_STATUS_FILE_ENV: str(status),
+                                      "ROSTER_RUN_ROOT": str(sibling.parent)}):
+            newer_instance = progress_history.begin_dispatch(sibling, slot="impl", phase="8", role="impl",
+                worker_name=newer.name, worker_id=newer.id, launcher_command=["assign.sh"],
+                prompt=self.case.prompt, kind="assign", lens="")
+            newer_pass = progress_history.pass_for_finalization(sibling, newer_instance)
+            self.assertEqual(pass_recorder.assignment_status_file(newer_pass), str(status))
+            self.phase_command("finish-phase", "--phase-id", "8", "--status", "stopped")
+
+        self.assertEqual(progress_history.pass_for_finalization(self.case.run_dir, instance)["status"], "interrupted")
+        self.assertEqual(progress_history.pass_for_finalization(sibling, newer_instance)["status"], "active")
+        self.assertEqual(status.read_text(), "running\n")
 
     def test_result_for_a_canceled_parked_pass_does_not_restore_the_worker(self) -> None:
         row, path, record = self.parked_worker_with_run()
@@ -1135,6 +1173,46 @@ class TurnEndTests(unittest.TestCase):
         self.assertIn(reason, errors.getvalue())
         self.assertIn(worker.CompletionRecovery.PENDING_CLOSE.value, errors.getvalue())
         self.assertEqual(self.case.agent.submitted, before)
+
+    def test_worker_main_finishes_pending_pane_cleanup_and_submits_once(self) -> None:
+        self.assertIs(self.case.dispatch(), worker.DispatchSubmission.SUBMITTED)
+        (pane, _), = self.case.agent.submitted
+        row = self.case.agent.row(pane)
+        run = self.case.run_dir
+        with patch.object(self.case.fixture.world, "close_terminal_pane", return_value=False):
+            self.assertIs(self.case.finish(), turn_end.TurnOutcome.DONE)
+        passed = worker_panes.worker_pass(row, run)
+        instance = str(passed["instance_id"])
+        completion = progress_history.hook_completion(passed)
+        assert isinstance(completion, progress_history.HookCompletion)
+        self.assertEqual(passed["status"], "completed")
+        self.assertFalse(completion.finished)
+        self.assertFalse(completion.pane_closed)
+        self.assertFalse(completion.role_released)
+
+        following = run / "next-prompt.md"
+        atomic_file.write_text_atomic(following, "Read the next assignment.\n")
+        script = Path(__file__).resolve().parents[1] / "production" / "worker.py"
+        arguments = [str(script), "assign", "impl", str(following), "--name", row.name, "--slot", "impl",
+                     "--phase", "8", "--kind", "assign", "--session-dir", str(run), "--launcher-command", '["assign.sh"]']
+        begin_dispatch = cast(Callable[..., str], progress_history.begin_dispatch)
+
+        def begin_after_cleanup(*args: object, **kwargs: object) -> str:
+            saved = progress_history.hook_completion(progress_history.pass_for_finalization(run, instance))
+            assert isinstance(saved, progress_history.HookCompletion)
+            self.assertTrue(saved.finished)
+            self.assertTrue(saved.pane_closed)
+            self.assertTrue(saved.role_released)
+            return begin_dispatch(*args, **kwargs)
+
+        with (patch.object(progress_history, "begin_dispatch", side_effect=begin_after_cleanup) as begin,
+              patch.object(sys, "argv", arguments), redirect_stdout(io.StringIO()) as output,
+              redirect_stderr(io.StringIO()) as errors, self.assertRaises(SystemExit) as terminated):
+            _ = runpy.run_path(str(script), run_name="__main__")
+        self.assertEqual(terminated.exception.code, 0, errors.getvalue())
+        self.assertEqual(output.getvalue(), "submitted\n")
+        begin.assert_called_once()
+        self.assertEqual(len(self.case.agent.submitted), 2)
 
     def test_completion_retries_check_saved_scratch_paths(self) -> None:
         for attempt in ("hook", "resend", "reap"):
@@ -2731,7 +2809,7 @@ class TurnEndTests(unittest.TestCase):
         with worker_panes.worker_lock(parent.id, staff.WorkerName.parse(row.name)) as hold:
             assert isinstance(hold, worker_panes.WorkerLockHold)
             self.assertIs(turn_end.recover_completion(row, parent, run, hold, record=staff.snapshot(),
-                                                      pane=worker.KeepCompletedPane.KEEP),
+                                                      pane=worker_panes.KeepCompletedPane.KEEP),
                           worker.CompletionRecovery.NO_PENDING_NOTICE)
         with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
             self.assertIs(worker.restore(parent.id, only=frozenset({row.id})), worker.ExitCode.OK)

@@ -10,7 +10,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
-from typing import Literal
+from typing import Literal, override
 from unittest import mock
 
 import sys
@@ -23,10 +23,14 @@ from scripts.build_queue import placement, admission_protocol as wire
 from scripts.build_queue.placement_test_support import (
     PlacementFixture, placement_request, publish_candidate, assignment_for, coordinator_holder,
 )
-from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE, write_config_fixture
+from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE, mac_on_configuration, write_config_fixture
 
 
 class ClaimProcessStartTests(unittest.TestCase):
+    @override
+    def setUp(self) -> None:
+        _ = self.enterContext(mac_on_configuration())
+
     def test_claim_from_a_long_wait_uses_the_same_worktree_as_the_runner(self) -> None:
         with PlacementFixture() as fixture:
             root = fixture.root

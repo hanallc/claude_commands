@@ -62,7 +62,7 @@ from typing import Literal, TypedDict, NamedTuple, NotRequired, cast
 from uuid import uuid4
 from urllib.parse import unquote, urlsplit
 
-from scripts.accounts import accounts, role_map, session_state
+from scripts.accounts import accounts, role_map
 from scripts.build_hold import override_guard
 from scripts.buildlog import repository as build_repository
 from scripts.herdr import herdr_types
@@ -247,16 +247,7 @@ def _cancel_closed_worker_passes(row: staff.StaffRow, stopped: stop_resume.NotRu
                 return _result_code(stop_resume.StopUnproved(stopped.session_id, observed.reason))
             if isinstance(observed, herdr.LiveConversation):
                 return _result_code(stop_resume.StopFailed(stopped.session_id, "the worker resumed before pass cancellation"))
-            directories = worker_panes.worker_run_directories(record, scanned=scanned)
-            known_runs = {run.resolve() for run in runs}
-            known_runs.update(Path(run).resolve() for folders in scanned.values() for run in folders)
-            known_runs.update(run.resolve() for folders in directories.by_worker.values() for run in folders)
-            known_runs.update(member.run.path.resolve() for member in record.rows if isinstance(member.run, staff.OpenRun))
-            status_runs = tuple(sorted(known_runs))
-            detached_directories = unit_runs.LauncherRunDirectories({**directories.by_worker, current.id: status_runs}, scanned)
-            detached = session_state.running_detached_work(record, worker_runs=detached_directories)
-            ownership = progress_history.VerifyAssignmentStatusOwnership(
-                status_runs, detached.staff_ids | detached.unreadable_workers)
+            detached, ownership = worker_panes.assignment_status_evidence(record, current.id, runs, scanned=scanned)
             ended = (sum(cancellation.count for cancellation in progress_history.cancel_worker_passes_in_runs(
                 runs, current.id, status_ownership=ownership))
                      if has_open else 0)
