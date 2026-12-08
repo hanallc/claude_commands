@@ -188,6 +188,15 @@ def _takeover_arguments(arguments: Sequence[str]) -> tuple[list[str], str]:
     return code_mode.fresh_arguments(options), " ".join(prompt)
 
 
+def _require_saved_takeover_options(name: str, pending: code_mode.PendingDirectorOpening,
+                                    options: list[str]) -> None:
+    if options:
+        saved = pending.saved_launch()
+        if saved is None or saved.options != options:
+            raise OSError(f"{name}: launch options differ from the pending takeover. "
+                          "To use the saved options, retry without launch options.")
+
+
 def director_command(row: staff.StaffRow, record: staff.StaffSnapshot, arguments: list[str],
                      environment: dict[str, str], folder: Path
                      ) -> tuple[list[str], dict[str, str]] | code_mode.DirectorTakeoverStarted:
@@ -254,6 +263,7 @@ def _launch_direct_takeover(row: staff.StaffRow, record: staff.StaffSnapshot, co
         if isinstance(pending, code_mode.PendingDirectorOpening):
             if prompt and not pending.text.endswith("\n\n" + prompt):
                 raise OSError(f"{row.name}: the pending takeover has different opening text")
+            _require_saved_takeover_options(row.name, pending, options)
             resumed = stop_resume.resume(row.id, keep_workers=True)
             current = staff.by_id(row.id)
             if (isinstance(resumed, stop_resume.ClaudeUp) and current is not None
@@ -389,6 +399,7 @@ def _launch(verb: str, arguments: list[str]) -> int:
         herdr.generated_session_name(folder.name, str(suffix)) for suffix in itertools.count(1))
         if candidate not in taken)
     if verb == "resume":
+        supplied_arguments = len(claude_arguments)
         prepared = herdr.prepare_session_environment(options.session_id, str(folder), pane_environment,
                                                      frozenset(unset_variables))
         if isinstance(prepared, herdr.nix_env.Refused):
@@ -421,6 +432,8 @@ def _launch(verb: str, arguments: list[str]) -> int:
                     if (isinstance(opening, herdr.OpeningPrompt) and opening.text
                             and not pending.text.endswith("\n\n" + opening.text)):
                         raise OSError(f"{owner.name}: the pending takeover has different opening text")
+                    if code_mode.fresh_arguments(claude_arguments[:supplied_arguments]):
+                        _require_saved_takeover_options(owner.name, pending, code_mode.fresh_arguments(claude_arguments))
                     resumed = stop_resume.resume(owner.id, client=herdr.Herdr(shared))
                     current = staff.by_id(owner.id)
                     if (not isinstance(resumed, stop_resume.ClaudeUp) or current is None

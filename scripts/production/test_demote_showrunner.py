@@ -1068,6 +1068,12 @@ class ProfileDemotionTests(unittest.TestCase):
             case.doCleanups()
 
     def test_demotion_retry_locks_the_bound_replacement_owner(self) -> None:
+        self.check_demotion_retry(live=False)
+
+    def test_demotion_retry_resumes_a_live_replacement_without_an_add_unit_receipt(self) -> None:
+        self.check_demotion_retry(live=True)
+
+    def check_demotion_retry(self, *, live: bool) -> None:
         from scripts.agents import code_mode
         from scripts.direct import phase_reservation
         from scripts.production.staff_test_support import fixture_runtime_id
@@ -1087,9 +1093,18 @@ class ProfileDemotionTests(unittest.TestCase):
             home = case.root / "units-account"
             opening = stop_resume.code_mode_opening(current, staff.snapshot(), case.child_tree, home,
                 code_mode.CodeModeSwitch(home / "source.jsonl"))
+            receipt = add_unit.opening_record(read_production(case.parent), case.child_name)
+            opening = code_mode.record_takeover_launch(opening, current, case.child_tree, [], unit_opening=receipt)
             _ = opening.before_prompt(herdr.SessionTranscript(home, replacement))
+            self.assertFalse(receipt.exists())
+            if live:
+                marked = replace(case.marked, claude=case.claude._replace(session_id=replacement),
+                                 identity=unit_lookup.LiveSession(replacement))
+                case.observed.side_effect = None
+                case.observed.return_value = session_staff.SessionLabelObservations((marked,))
 
             def resume(arguments: list[str]) -> int:
+                self.assertNotIn("--attach", arguments)
                 self.assertEqual(arguments[arguments.index("--resume") + 1], replacement)
                 row = staff.by_id(current.id)
                 assert row is not None

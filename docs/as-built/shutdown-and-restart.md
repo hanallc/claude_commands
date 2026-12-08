@@ -1187,8 +1187,10 @@ The record holds only rows that a restart starts:
 - Herdr resume and add-unit resume accept the original ID while a takeover opening is pending.
   A stopped replacement keeps its saved prompt and the link to its source session.
   A stopped replacement uses the saved launch directory and options when available.
+  Terminal relaunch and Herdr resume refuse options that differ from the saved launch options.
   Promotion and add-unit recover their saved openings when the replacement did not bind.
   Add-unit requires its own opening to confirm a launch.
+  Demotion resumes a live replacement when its takeover receipt identifies the add-unit opening.
   Herdr uses the saved opening when it cannot read the prompt file.
   A direct takeover checks whether it can retire the source pane before it clears the opening.
 - The report names the removed entry and gives the reason.

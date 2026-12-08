@@ -208,7 +208,9 @@ def launch(request: Demotion) -> int:
         case unit_lookup.ProvedAbsentUnit():
             flag = "--resume"
         case unit_lookup.ProvedLiveUnit(owner=unit_lookup.LabeledSession(claude=unit_lookup.LiveClaude())):
-            flag = "--resume" if add_unit.pending_opening(request.parent, request.child.name, session) else "--attach"
+            pending = (add_unit.pending_opening(request.parent, row.name, session)
+                       or add_unit.pending_unit_takeover(request.parent, row.name, session, record) is not None)
+            flag = "--resume" if pending else "--attach"
         case unit_lookup.ProvedLiveUnit(owner=unit_lookup.LabeledSession() as pane) if codex:
             native = promote_showrunner.proved_director(pane, row, request.parent.owner, request.child.name)
             if not isinstance(native, promote_showrunner.BoundCodexDirector):

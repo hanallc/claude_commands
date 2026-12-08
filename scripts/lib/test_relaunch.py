@@ -6,6 +6,8 @@ from scripts.lib.process_supervisor import ManagedProcess, launch as launch_proc
 
 import json
 import os
+from contextlib import redirect_stderr
+from io import StringIO
 from pathlib import Path
 import selectors
 import signal
@@ -76,6 +78,40 @@ class UnitResumeCommandTests(StaffTestCase):
                     self.assertEqual(arguments[-1], flag)
                     self.assertNotIn(row.current_session, arguments)
         commands.assert_not_called()
+
+    def test_terminal_takeover_retry_refuses_different_launch_options(self) -> None:
+        from scripts.agents import code_mode, remote, stop_resume
+        from scripts.herdr import herdr
+        from scripts.lib.test_models_registry import write_registry
+
+        document = self.root / "production.md"
+        _ = document.write_text("# Production\n")
+        row = fixture_member("showrunner", name="runner", doc=staff.LiveDoc(remote.local_machine(), document))
+        home = self.root / "director-account"
+        registry = write_registry(self.root / "models.conf")
+        replacement = fixture_runtime_id("terminal-pending-replacement")
+        saved_options = ["--permission-mode", "default"]
+        command = ["run", "--", "claude", "--resume", row.current_session]
+        with (patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry), "SHUTDOWN_STATE_DIR": str(self.root / "shutdown"),
+                                     "RELAUNCH_AGENT_TOOL": "claude", "RELAUNCH_PROMPT_DELIVERY": ""}),
+              patch.object(stop_resume, "resume", return_value=stop_resume.ClaudeUp(replacement, "w1:p1", "claude2")) as resume,
+              patch.object(relaunch, "child_launch") as child, redirect_stderr(StringIO()) as errors):
+            opening = stop_resume.code_mode_opening(row, staff.snapshot(), self.root, home,
+                                                    code_mode.CodeModeSwitch(home / "source.jsonl"))
+            opening = code_mode.record_takeover_launch(opening, row, self.root, saved_options)
+            _ = opening.before_prompt(herdr.SessionTranscript(home, replacement))
+            current = staff.by_id(row.id)
+            assert current is not None
+            pending = stop_resume.pending_director_opening(current)
+            assert isinstance(pending, code_mode.PendingDirectorOpening)
+
+            self.assertEqual(relaunch.main([*command, "--permission-mode", "plan", "--disallowedTools", "Edit,Write"]), 1)
+            self.assertIn("launch options differ from the pending takeover", errors.getvalue())
+            resume.assert_not_called()
+            self.assertEqual(stop_resume.pending_director_opening(current), pending)
+            self.assertEqual(relaunch.main([*command, *saved_options]), 0)
+            resume.assert_called_once_with(row.id, keep_workers=True)
+            child.assert_not_called()
 
     def check_terminal_director_relaunch(self, *, current_selection: str = "") -> None:
         from datetime import datetime, timezone
