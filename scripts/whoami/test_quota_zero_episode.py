@@ -44,6 +44,115 @@ def setUpModule() -> None:
     unittest.enterModuleContext(foreign_hostname())
 
 
+class WorkersFamilyPolicyTests(unittest.TestCase):
+    def test_empty_codex_pool_uses_accounts_setting_and_preserves_test_isolation(self) -> None:
+        cases = (("absent", False), ("off", False), ("on", False), ("on", True))
+        for setting, marked in cases:
+            with self.subTest(setting=setting, marked=marked), ExitStack() as scope:
+                case = set_up_fixture(scope.callback, support.CodexZeroEpisodeFixture())
+                _ = scope.enter_context(mock.patch("socket.gethostname", return_value=role_map.ROLE_MAP_HOST))
+                live = fixture_member("showrunner", name="live-quota-runner")
+                if setting in ("on", "off"):
+                    support.set_workers_move_to_claude(setting)
+                else:
+                    configuration = conf.path("accounts")
+                    index, _value = conf.effective_line(configuration, "codex_workers.move_to_claude")
+                    lines = configuration.read_text().splitlines(keepends=True)
+                    self.assertEqual(lines[index - 1], "# one of: on, off\n")
+                    del lines[index - 1:index + 1]
+                    _ = configuration.write_text("".join(lines))
+                self.assertEqual(quota_alert.workers_move_to_claude(), setting == "on")
+                role = support.manual_role_name("runner") if marked else ""
+                _ = cast(object, scope.enter_context(mock.patch.dict(os.environ, {"QUOTA_TEST_ROLE": role})))
+                self.assertEqual(quota_alert.quota_test_role(), role)
+                case.select_units("claude3")
+                _ = case.note(1, "off")
+                models = conf.path("models")
+                before = models.read_bytes()
+
+                _ = case.alert()
+
+                push, = case.zero_pushes()
+                self.assertEqual(push.id, "quota.codex_workers_stay")
+                with quota_alert.state_file() as state:
+                    self.assertTrue(state.get("no_worker_mode", False))
+                    saved = state.get("codex_zero", {})["codex1"]["notice"]
+                routed = [entry for entry in moves.read_journal() if entry["kind"] == "routed to claude"]
+                if setting != "on" or marked:
+                    self.assertEqual(models.read_bytes(), before)
+                    self.assertEqual(routed, [])
+                    self.assertEqual(saved["values"], {"account": "codex1", "wait_until":
+                        (case.now + timedelta(days=2)).isoformat()})
+                    self.assertEqual(push.values["outcome"], "Codex workers are paused.")
+                else:
+                    self.assertEqual(quota_alert.registry_assignments()["direct"], "claude")
+                    self.assertEqual(len(routed), 1)
+                    self.assertEqual(push.values, {"account": "codex1",
+                        "outcome": "we're in self-actualize mode; worker work moves to claude3"})
+                if marked:
+                    test_runner = fixture_member("showrunner", name=role)
+                    config = quota_alert.load_config()
+                    config["always"] = [live.name, test_runner.name]
+                    self.assertEqual(quota_alert.recipients(config), [str(test_runner.id)])
+                    with quota_alert.state_file() as state:
+                        state["no_worker_stop_at"] = (case.now - timedelta(days=1)).isoformat()
+                    broadcast, stop = case.broadcasts.commands
+                    self.assertIn("--here", broadcast)
+                    self.assertTrue(any(arg.startswith(f"--unit={quota_alert.WORKER_STOP_UNIT}-test-") for arg in stop))
+                    for command in (broadcast, stop):
+                        self.assertIn(f"--setenv=HOME={case.root}", command)
+                        self.assertIn(f"--setenv=CONF_DIR={conf.path('accounts').parent}", command)
+                        self.assertIn(f"--setenv=QUOTA_TEST_ROLE={role}", command)
+
+    def test_invalid_value_warns_and_keeps_default_without_recovery(self) -> None:
+        with ExitStack() as scope:
+            _ = set_up_fixture(scope.callback, support.CodexZeroEpisodeFixture())
+            _ = write_config_fixture(conf.path("accounts"), "codex_workers.move_to_claude=invalid\n")
+            with conf.diagnostics(report=False) as warnings:
+                self.assertFalse(quota_alert.workers_move_to_claude())
+            warning, = warnings
+            self.assertIn("expected on or off", warning)
+
+    def test_off_still_selects_another_codex_account_with_room(self) -> None:
+        with ExitStack() as scope:
+            case = set_up_fixture(scope.callback, support.CodexZeroEpisodeFixture())
+            support.set_workers_move_to_claude("off")
+            _ = case.note(1, "off")
+            registry = conf.path("models")
+            before = registry.read_bytes()
+
+            _ = case.alert(spare_left=50)
+
+            case.swap.assert_called_once_with("workers", "codex2", why="codex1 weekly usage used; credits off",
+                                              cause="credits off", worker_moves="detach")
+            self.assertEqual(registry.read_bytes(), before)
+            push, = case.zero_pushes()
+            self.assertEqual(push.id, "quota.codex_workers_moved")
+
+    def test_off_keeps_and_runs_a_queued_workers_move_to_claude(self) -> None:
+        with ExitStack() as scope:
+            case = set_up_fixture(scope.callback, support.CodexZeroEpisodeFixture())
+            _ = scope.enter_context(mock.patch("socket.gethostname", return_value=role_map.ROLE_MAP_HOST))
+            _ = cast(object, scope.enter_context(mock.patch.dict(os.environ, {"QUOTA_TEST_ROLE": ""})))
+            support.set_workers_move_to_claude("off")
+            entry = next_moves.add_next_move("workers", 1, "claude")
+            note = case.note(1, "off", left=2)
+
+            self.assertTrue(quota_alert.workers_entry_pending())
+            self.assertEqual(quota_alert.codex_next_move_push(note, now=case.now),
+                             quota_alert.QuotaStatusNote("codex1", "what happens next is set up"))
+            _ = quota_alert.run_workers_next_moves(case.readings(case.now, left=2), case.now)
+            self.assertEqual(next_moves.read_next_moves(), (entry,))
+            self.assertEqual(quota_alert.registry_assignments()["direct"], "codex")
+
+            _ = quota_alert.run_workers_next_moves(case.readings(case.now, left=1), case.now)
+
+            self.assertEqual(quota_alert.registry_assignments()["direct"], "claude")
+            self.assertEqual(next_moves.read_next_moves(), ())
+            routed, = (row for row in moves.read_journal() if row["kind"] == "routed to claude")
+            self.assertEqual(routed["why"], f"auto: {entry.id}")
+
+
 class ManualQuotaNoticeTests(unittest.TestCase):
     def test_forecast_and_saved_retry_report_credits_and_codex_capacity(self) -> None:
         for host in ("natedev", "mac"):
@@ -234,7 +343,8 @@ class ManualQuotaRecoveryTests(support.CodexZeroEpisodeFixture):
         working = f"--working-directory={scripts.parent}"
         python = str(scripts / "lib/py")
 
-        with (mock.patch("socket.gethostname", return_value=role_map.ROLE_MAP_HOST),
+        with (support.manual_quota_role(role),
+              mock.patch("socket.gethostname", return_value=role_map.ROLE_MAP_HOST),
               mock.patch.dict(os.environ, {**paths, "SHUTDOWN_SYSTEMD_RUN": systemd}, clear=True)):
             readings = self.readings(self.now)
             owner = readings.selected_account
@@ -295,7 +405,7 @@ class ManualQuotaRecoveryTests(support.CodexZeroEpisodeFixture):
         before = registry.read_bytes(), registry.stat().st_mtime_ns
 
         with (mock.patch("socket.gethostname", return_value=role_map.ROLE_MAP_HOST),
-              mock.patch.dict(os.environ, {"QUOTA_TEST_ROLE": support.manual_role_name("unit")})):
+              support.manual_quota_role(support.manual_role_name("unit"))):
             _ = self.alert()
             self.swap.assert_not_called()
             at = self.now + timedelta(minutes=2)
