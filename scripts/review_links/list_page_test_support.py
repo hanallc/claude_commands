@@ -7,13 +7,14 @@ import os
 import re
 import shlex
 import shutil
+import socket
 import subprocess
 import tempfile
 import threading
 import time
 import unittest
 from collections.abc import Callable, Generator, Mapping
-from contextlib import contextmanager, redirect_stdout
+from contextlib import contextmanager, redirect_stdout, suppress
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -1512,13 +1513,29 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
               patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
               patch.object(change_page, "recover_pending"), patch.object(list_page, "recover_pending"),
               started_review_server(("127.0.0.1", 0), root, initialize_review=True) as server):
+            # Request threads are daemons, and shutdown() does not wait for them. A thread that
+            # outlives the test reads the next test's state folder from the shared environment.
+            requests: list[tuple[threading.Thread, socket.socket]] = []
+            serve_request = server.process_request_thread
+
+            def tracked(request: socket.socket, client_address: tuple[str, int]) -> None:
+                requests.append((threading.current_thread(), request))
+                serve_request(request, client_address)
+
             worker = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
-            worker.start()
-            try:
-                yield f"http://127.0.0.1:{server.server_port}"
-            finally:
-                server.shutdown()
-                worker.join(5)
+            with patch.object(server, "process_request_thread", tracked):
+                worker.start()
+                try:
+                    yield f"http://127.0.0.1:{server.server_port}"
+                finally:
+                    server.shutdown()
+                    worker.join(5)
+                    for thread, request in requests:
+                        # An idle keep-alive connection reads the end and stops; a running request finishes.
+                        with suppress(OSError):
+                            request.shutdown(socket.SHUT_RD)
+                        thread.join(TEST_HANG_GUARD_SECS)
+                        self.assertFalse(thread.is_alive(), f"{thread.name} still runs after the server stopped")
 
     def open_studio_review_fixture(self, origin: str, fragment: str = "") -> None:
         browser = self.chrome()
