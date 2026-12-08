@@ -2042,7 +2042,7 @@ class LogTests(TmpSweepCase):
         payload = write(self.tmp / "idle-file")
         with (mock.patch.object(tmp_sweep, "default_roots", return_value=self.roots()),
               mock.patch.object(tmp_sweep, "process_paths", return_value=tmp_sweep.ProcessUsesKnown([])),
-              mock.patch.object(removal_guard.RemovalList, "report", side_effect=OSError("private list failure")) as report,
+              mock.patch.object(removal_guard.RemovalList, "publish", side_effect=OSError("private list failure")) as report,
               redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO())):
             self.assertEqual(tmp_sweep.run_if_due(False, self.now), tmp_sweep.CompletedSweepAssessment(1))
             self.assertTrue(payload.is_file())
