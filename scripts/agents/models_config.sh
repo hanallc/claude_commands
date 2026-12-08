@@ -104,9 +104,21 @@ _models_cli_edit() {
     if [[ "$command" == cli-check ]]; then
         catalog="${MODELS_LAUNCH_CONFIGURATION:-}"
     fi
-    MODELS_CONFIG_FILE="$MODELS_REGISTRY_PATH" MODELS_LAUNCH_CONFIGURATION="$catalog" \
-        "$MODELS_CONFIG_DIR/../lib/py" "$MODELS_CONFIG_DIR/../lib/live_settings.py" "$command" "$action" "$reason" "$@" \
-        || return $?
+    if [[ "$action" == quota ]]; then
+        local family="$1" key
+        local -a options=()
+        shift
+        [[ "$command" != cli-save ]] || options+=(--edit)
+        for key in "$@"; do
+            options+=(--quota-cli-key "$key")
+        done
+        "$MODELS_CONFIG_DIR/../lib/py" "$MODELS_CONFIG_DIR/../lib/models_registry.py" \
+            quota-cli --family "$family" --description "$reason" "${options[@]}" || return $?
+    else
+        MODELS_CONFIG_FILE="$MODELS_REGISTRY_PATH" MODELS_LAUNCH_CONFIGURATION="$catalog" \
+            "$MODELS_CONFIG_DIR/../lib/py" "$MODELS_CONFIG_DIR/../lib/live_settings.py" "$command" "$action" "$reason" "$@" \
+            || return $?
+    fi
     if [[ "$command" == cli-save ]]; then
         assignments="$(MODELS_LAUNCH_CONFIGURATION="$MODELS_LAUNCH_CONFIGURATION" \
             "$MODELS_CONFIG_DIR/../lib/py" "$MODELS_CONFIG_DIR/../lib/models_registry.py" cli-refresh)" || return 1
@@ -1224,7 +1236,7 @@ agents_set_assignment() {
 
 _agents_set_worker_assignments() {
     local family="$1" index key task current pair tmp_file edits="" saved_codex="" current_family
-    local row assignment cli_edits=""
+    local row assignment setting cli_edits=""
     local -a cli_changes=()
     shift
     for index in "${!_models_role_keys[@]}"; do
@@ -1256,7 +1268,7 @@ _agents_set_worker_assignments() {
     # Legacy recovery leaves the CLI family on Claude.
     if [[ "$family" == claude && -z "$(_agents_pinned_family cli)" ]]; then
         for task in interactive merge_branch; do
-            if { _models_registry_has_key assignments "cli.$task" || _models_cli_family "$task" --keys-only; } \
+            if { _models_registry_has_key assignments "cli.$task" || _models_registry_has_key quota_recovery "cli.$task"; } \
                 && ! _models_registry_has_key cli.claude "$task"; then
                 echo "ERROR: cannot assign 'cli.$task' to 'claude': [cli.claude] has no row '$task'." >&2
                 return 1
@@ -1267,9 +1279,12 @@ _agents_set_worker_assignments() {
             [[ "$assignment" == cli || "$assignment" == cli.* ]] || continue
             cli_edits+="$assignment=claude"$'\n'
         done < <(_models_config_section_values assignments)
-        if [[ -z "$cli_edits" ]] && _agents_cli_function_family >/dev/null; then
-            cli_changes=(family-sweep claude)
-        fi
+        for assignment in cli cli.interactive cli.merge_branch; do
+            setting="$(_models_registry_get quota_recovery "$assignment")"
+            [[ -n "$setting" ]] || continue
+            [[ ${#cli_changes[@]} -ne 0 ]] || cli_changes=("$family")
+            cli_changes+=("$setting")
+        done
     fi
     [[ -n "$edits$cli_edits${cli_changes[0]:-}" ]] || return 0
     tmp_file="$(mktemp "${MODELS_REGISTRY_PATH}.XXXXXX")"
@@ -1277,7 +1292,7 @@ _agents_set_worker_assignments() {
     _models_apply_role_edits "$tmp_file" "$edits" || return $?
     _models_apply_role_edits "$tmp_file" "$saved_codex" direct.codex || return $?
     _models_apply_role_edits "$tmp_file" "$cli_edits" assignments || return $?
-    _models_registry_store_with_cli "$tmp_file" "set worker assignments to $family" set \
+    _models_registry_store_with_cli "$tmp_file" "set worker assignments to $family" quota \
         --keep-quota-overrides "${cli_changes[@]}"
 }
 

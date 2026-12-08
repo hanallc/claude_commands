@@ -1509,8 +1509,11 @@ class WorkersRecoveryPending:
 
 def _restoration_keys(saved: tuple[str, ...], current: dict[str, str]) -> tuple[str, ...]:
     """Use worker role keys for legacy assignments that migration removed."""
+    manual_passes = {worker for task, worker in _WORKER_ASSIGNMENT_KEYS.items() if task in current}
     keys: dict[str, None] = {}
     for key in saved:
+        if key in manual_passes:
+            continue
         if key in current or key != "direct":
             keys[key] = None
             continue

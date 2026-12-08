@@ -1226,17 +1226,47 @@ def cli_family(key: str, configuration: LaunchModelConfiguration | RegistryEditB
 
 
 def quota_cli_families(configuration: LaunchModelConfiguration, tasks: tuple[str, ...]) -> dict[str, str]:
-    """Read the CLI families that the quota editor can change."""
+    """Read effective CLI families whose source was a legacy assignment."""
     keys = _cli_config(configuration).keys()
-    if not all(any(f"{task}.{family}.model" in keys for task in tasks) for family in ("claude", "codex")):
-        return {}
+    sections = parse_registry(configuration.text)
+    translated = sections.get(LEGACY_QUOTA_OVERRIDES, {})
+    assignments = sections.get("assignments", {})
     families: dict[str, str] = {}
     for task in tasks:
+        setting = next((key for key in (f"{task}.family", "family") if key in keys), "")
+        if setting:
+            if setting not in (translated.get(f"cli.{task}"), translated.get("cli")):
+                continue
+        elif f"cli.{task}" not in assignments and "cli" not in assignments:
+            continue
         try:
             families[task] = cli_family(task, configuration, host_name="")
         except ValueError:
             continue
     return families
+
+
+def _edit_quota_cli(keys: Sequence[str], family: str, reason: str, *, apply: bool) -> None:
+    """Save translated CLI assignments and preserve their host settings."""
+    from scripts.lib import live_settings, main_publish, waiting_rows
+
+    path = conf.path("cli")
+    with ExitStack() as stack:
+        pending = None
+        if apply:
+            pending = stack.enter_context(waiting_rows.locked_journal(waiting_rows.journal_path()))
+            pending.restore(main_publish.checkout_of(path), "HEAD")
+        settings = conf.settings(conf_reads.read_text(path))
+        for key in keys:
+            conf.check("cli", key, family)
+        if pending is not None:
+            for key in keys:
+                setting = settings[key]
+                if setting.value != family:
+                    change = waiting_rows.WaitingChange("cli", key, family,
+                        f"tune(cli): {key} {setting.value} -> {family}\n\n{reason}")
+                    _ = live_settings._record_save(  # pyright: ignore[reportPrivateUsage]
+                        pending, change, live_settings.ExistingSetting(setting.line, setting.value))
 
 
 def worker_registry_tier(text: str) -> str:
@@ -1676,11 +1706,12 @@ def _configuration_cli_tasks(cli: Mapping[str, conf.Setting]) -> tuple[str, ...]
 
 
 def _migrate_cli(rows: ConfigurationRows, source: str,
-                 edits: dict[tuple[str, str], str]) -> str:
+                 edits: dict[tuple[str, str], str]) -> tuple[str, list[registry_rows.RowChange]]:
     from scripts.lib import waiting_rows
 
     cli = conf.settings(source)
     candidates: dict[str, str] = {}
+    translated: list[registry_rows.RowChange] = []
     for (section, key), value in rows.items():
         if section == "assignments" and (key == "cli" or key.startswith("cli.")):
             if key == "cli":
@@ -1705,7 +1736,11 @@ def _migrate_cli(rows: ConfigurationRows, source: str,
                        else "CLI family for this task.")
         source = waiting_rows.append_setting(
             source.rstrip() + f"\n\n# {description}\n# one of: claude, codex\n", key, candidates[key])
-    return source
+        if key == "family" or key.endswith(".family"):
+            assignment = "cli" if key == "family" else f"cli.{key.removesuffix('.family')}"
+            translated.append(registry_rows.RowChange(LEGACY_QUOTA_OVERRIDES, assignment,
+                f"# Quota fallback can change this migrated CLI assignment.\n{assignment}={key}"))
+    return source, translated
 
 
 def _migration_configuration(repo: Path, pair: ConfigurationPair) -> _MigrationLaunchConfiguration:
@@ -2065,7 +2100,7 @@ def _role_migration_candidate(before: ConfigurationPair) -> ConfigurationPair:
     rows = registry_rows.values(before.models)
     canonical = registry_rows.role_values(before.models)
     edits = _migration_role_tiers(rows, canonical)
-    cli = _migrate_cli(rows, before.cli, edits)
+    cli, replacements = _migrate_cli(rows, before.cli, edits)
     for section, key in rows:
         if section == "assignments" and key.partition(".")[0] in ("direct", "production", "design_roles"):
             edits[section, key] = ""
@@ -2094,7 +2129,6 @@ def _role_migration_candidate(before: ConfigurationPair) -> ConfigurationPair:
 # Leave the effort empty to use the native effort.
 
 """ + remainder
-    replacements: list[registry_rows.RowChange] = []
     if direct_family := rows.get(("assignments", "direct")):
         replacements.append(registry_rows.RowChange(LEGACY_QUOTA_OVERRIDES, "direct",
             f"# The legacy worker group family controls a CLI-only quota switch.\ndirect={direct_family}"))
@@ -2829,20 +2863,27 @@ def save_registry(registry: Path, before: str, after: str, description: str, *,
         if role_edits and not keep_quota_overrides and roles_configured(before):
             overrides = registry_rows.values(before)
             profiles = registry_rows.role_values(after)
-            removed = [registry_rows.RowChange(LEGACY_QUOTA_OVERRIDES, task, "")
-                       for change in role_edits if change.replacement
-                       and (task := ROLE_LAUNCH_TASKS.get(change.key, "")).startswith("direct.")
-                       and not profiles.get(("roles", change.key), "").startswith("claude:")
-                       and (LEGACY_QUOTA_OVERRIDES, task) in overrides]
-            if removed:
-                after = registry_rows.replay(after, removed, False)
+            recovery_edits: list[registry_rows.RowChange] = []
+            for change in role_edits:
+                task = ROLE_LAUNCH_TASKS.get(change.key, "")
+                if not change.replacement or not task.startswith("direct."):
+                    continue
+                stored = (LEGACY_QUOTA_OVERRIDES, task) in overrides
+                claude = profiles.get(("roles", change.key), "").startswith("claude:")
+                if claude and not stored:
+                    recovery_edits.append(registry_rows.RowChange(LEGACY_QUOTA_OVERRIDES, task,
+                        f"# Keep this worker profile during quota recovery.\n{task}={change.key.removesuffix('.model')}"))
+                if not claude and stored:
+                    recovery_edits.append(registry_rows.RowChange(LEGACY_QUOTA_OVERRIDES, task, ""))
+            if recovery_edits:
+                after = registry_rows.replay(after, recovery_edits, False)
                 if edit_latest is not None:
                     edit_profile = edit_latest
 
-                    def clear_overrides(latest: str) -> str:
-                        return registry_rows.replay(edit_profile(latest), removed, False)
+                    def edit_overrides(latest: str) -> str:
+                        return registry_rows.replay(edit_profile(latest), recovery_edits, False)
 
-                    edit_latest = clear_overrides
+                    edit_latest = edit_overrides
     changes = [row for row in registry_rows.changes(before, after)
                if not additive_catalog or row.section in ("codex.agents", "codex.families")]
     profile_keys = tuple(role._replace(setting="model").encoded() for row in changes
@@ -2990,6 +3031,7 @@ class Arguments(argparse.Namespace):
     unique_name: bool = False
     value: str = ""
     keys_only: bool = False
+    quota_cli_key: list[str]
     repo: Path
     migration_base: str = ""
     migration_id: str = ""
@@ -3002,6 +3044,7 @@ class Arguments(argparse.Namespace):
         super().__init__()
         self.registry = registry_path()
         self.repo = Path.cwd()
+        self.quota_cli_key = []
 
 
 def main() -> int:
@@ -3009,7 +3052,7 @@ def main() -> int:
     _ = parser.add_argument("command", choices=(
         "store", "catalog", "shell", "worker-window", "cli-rows", "cli-tier", "cli-value", "cli-family", "cli-refresh",
         "role-store", "role-tier", "role-profile", "changed-rows", "codex-pins", "migration-preview", "migration-publish",
-        "migration-reconcile", "migration-reader-revision"))
+        "migration-reconcile", "migration-reader-revision", "quota-cli"))
     _ = parser.add_argument("--launch", action="store_true")
     _ = parser.add_argument("--launch-configuration-stdin", action="store_true")
     _ = parser.add_argument("--edit", action="store_true")
@@ -3026,6 +3069,7 @@ def main() -> int:
     _ = parser.add_argument("--unique-name", action="store_true")
     _ = parser.add_argument("--value", default="")
     _ = parser.add_argument("--keys-only", action="store_true")
+    _ = parser.add_argument("--quota-cli-key", action="append", default=[])
     _ = parser.add_argument("--repo", type=Path, default=Path.cwd())
     _ = parser.add_argument("--migration-base", default="")
     _ = parser.add_argument("--migration-id", default="")
@@ -3035,6 +3079,9 @@ def main() -> int:
     _ = parser.add_argument("--hosts", help="comma-separated host names to prove before publication")
     arguments = parser.parse_args(namespace=Arguments())
     try:
+        if arguments.command == "quota-cli":
+            _edit_quota_cli(arguments.quota_cli_key, arguments.family, arguments.description, apply=arguments.edit)
+            return 0
         if arguments.command == "migration-reader-revision":
             print(deployed_reader_revision())
             return 0

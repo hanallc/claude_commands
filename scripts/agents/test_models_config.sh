@@ -1560,6 +1560,8 @@ PYTHON
     check_write '# updated roles.worker.test.model' direct.test claude:sonnet:high '' direct.test sonnet:high
     grep -Fxq '[roles] worker.test.model=claude:sonnet:high' < <(registry_records < "$fixture_dir/models.conf") \
         || fail "the mixed registry missed the role-first model row"
+    [[ "$(_models_registry_get quota_recovery direct.test)" == worker.test ]] \
+        || fail "quota recovery did not retain the manual Claude profile"
     [[ "$(_models_registry_get direct.claude test)" == opus:high ]] || fail "the mixed edit changed the legacy model row"
 
     write_test_registry "$fixture_dir/models.conf" --update --replace-section assignments \
@@ -1606,7 +1608,8 @@ PYTHON
     )
     diff -u <(
         {
-            registry_records < "$fixture_dir/before-inherited-sweep.conf"
+            registry_records < "$fixture_dir/before-inherited-sweep.conf" \
+                | grep -Fvx '[quota_recovery] direct.test=worker.test'
             printf '[roles] worker.%s.model=codex:astra:high\n' implement test fix review
         } | LC_ALL=C sort
     ) <(registry_records < "$fixture_dir/models.conf") || fail "the inherited model sweep changed another row"

@@ -1030,7 +1030,7 @@ always=always-there
 
 class QuotaAlertRerunTests(support.CodexRerunFixture):
     def test_empty_codex_pool_switches_and_restores_the_same_work_across_migration(self) -> None:
-        checkout = Path(__file__).resolve().parents[2]
+        fixtures = Path(models_registry.__file__).with_name("fixtures") / "role_migration"
         registry = self.root / "config" / "models.conf"
         cli_path = registry.with_name("cli.conf")
         cache = self.root / "models_cache.json"
@@ -1055,9 +1055,8 @@ class QuotaAlertRerunTests(support.CodexRerunFixture):
             _ = subprocess.run(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", *arguments],
                                cwd=self.root, check=True, capture_output=True, timeout=TEST_HANG_GUARD_SECS)
 
-        def historical(revision: str) -> models_registry.ConfigurationPair:
-            models, cli = (subprocess.check_output(["git", "show", f"{revision}:config/{path.name}"],
-                                                   cwd=checkout, text=True, timeout=TEST_HANG_GUARD_SECS)
+        def fixture(form: str) -> models_registry.ConfigurationPair:
+            models, cli = ((fixtures / form / f"{path.name}.fixture").read_text(encoding="utf-8")
                            for path in (registry, cli_path))
             return models_registry.ConfigurationPair(models, cli)
 
@@ -1069,8 +1068,7 @@ class QuotaAlertRerunTests(support.CodexRerunFixture):
             _ = cli_path.write_text(pair.cli)
 
         git("init", "-q")
-        legacy = historical("93d06844f6^")
-        historical_migration = historical("93d06844f6")
+        legacy = fixture("legacy")
         journal = waiting_rows.journal_path()
         self.assertTrue(journal.is_relative_to(self.root))
         catalog = registry_rows.parse_registry(legacy.models)["codex.agents"]
@@ -1089,9 +1087,13 @@ class QuotaAlertRerunTests(support.CodexRerunFixture):
         no_worker_group = "No group with all passes on Claude"
         host_override = "Host CLI family on Codex"
         manual_edit = "Manual Claude edit of an exact pass"
+        inherited_edit = "Manual Claude edit of an inherited pass"
+        cli_only = "Task families in cli.conf only"
+        cli_shadowed = "CLI group in both files"
+        mixed_cli = "Native CLI task and legacy CLI group"
         cases = (
             ("inherited worker defaults", "direct=codex", "cli=codex", all_codex, (),
-             ("named producer", "historical", "migrated", "migrate after switch", "migrated CLI save failure")),
+             ("named producer", "checked-in migration", "migrated", "migrate after switch", "migrated CLI save failure")),
             ("Claude override", "direct=codex\ndirect.test=claude", "cli=claude\ncli.merge_branch=codex", except_test, (),
              ("partial roles", "migrated", "migrate after switch", "legacy pending", "migrate with pending switch")),
             ("CLI task assignments", "direct=codex\ndirect.test=claude", "cli.interactive=codex\ncli.merge_branch=claude",
@@ -1109,6 +1111,11 @@ class QuotaAlertRerunTests(support.CodexRerunFixture):
             (host_override, "direct=codex", "cli=codex", all_codex, (), ("migrated", "migrate after switch")),
             (manual_edit, "direct=codex\ndirect.test=claude", "cli=codex", except_test, (),
              ("migrated", "migrate after switch")),
+            (inherited_edit, "direct=codex", "cli=codex", except_test, (),
+             ("partial roles", "migrated", "migrate after switch")),
+            (cli_only, "direct=codex", "", all_codex, (), ("partial roles", "migrated")),
+            (cli_shadowed, "direct=codex", "cli=codex", all_codex, (), ("partial roles", "migrated")),
+            (mixed_cli, "direct=codex", "cli=codex", all_codex, (), ("partial roles", "migrated")),
             (missing_cli, all_claude_overrides, codex_cli_tasks, (), (), ("partial roles", "migrated")),
         )
         at = self.now
@@ -1118,6 +1125,9 @@ class QuotaAlertRerunTests(support.CodexRerunFixture):
               mock.patch.object(quota_alert, "quota_test_role", return_value=""),
               mock.patch.object(accounts, "pick", return_value=accounts.NoAccountWithRoom(accounts.NoResetKnown(), ()))):
             for label, worker_rows, cli_rows, restored, owed, variants in cases:
+                native_tasks = (cli_tasks if label in (cli_only, cli_shadowed) else
+                                ("interactive",) if label == mixed_cli else ())
+                expected_switch = after_switch | {f"cli.{task}": "codex" for task in native_tasks}
                 legacy_models = legacy.models.replace("\ndirect=codex\n", f"\n{worker_rows}\n").replace(
                     "\ncli=codex\n", f"\n{cli_rows}\n")
                 baseline = None
@@ -1131,19 +1141,22 @@ class QuotaAlertRerunTests(support.CodexRerunFixture):
                         if label == missing_cli:
                             cli_text = "".join(line for line in cli_text.splitlines(keepends=True)
                                                if not line.startswith("merge_branch.claude.model="))
-                        if label == no_worker_group:
+                        if label in (no_worker_group, cli_shadowed):
                             cli_text += "\n# one of: claude, codex\nfamily=codex\n"
+                        if label in (cli_only, mixed_cli):
+                            for task in native_tasks:
+                                cli_text += f"\n# one of: claude, codex\n{task}.family=codex\n"
                         if label == host_override:
                             cli_text += f"\n# one of: claude, codex\nfamily.{role_map.ROLE_MAP_HOST}=codex\n"
                         pair = models_registry.ConfigurationPair(legacy_models, cli_text)
                         cli_failed = variant == "migrated CLI save failure"
-                        if variant == "historical":
-                            pair = historical_migration
+                        if variant == "checked-in migration":
+                            pair = fixture("migrated")
                         elif variant == "migrated" or cli_failed:
                             pair = migrate(pair)
                         elif variant == "partial roles":
                             rows = registry_rows.parse_registry(pair.models)
-                            family = rows["assignments"]["direct.test"]
+                            family = rows["assignments"].get("direct.test") or rows["assignments"]["direct"]
                             model = rows[f"direct.{family}"]["test"]
                             pair = pair._replace(models=pair.models + f"\n[roles]\nworker.test.model={family}:{model}\n")
                         elif variant == "named producer":
@@ -1196,7 +1209,7 @@ _models_cli_edit() {{
                                             refused.lines)
                         switched = selections()
                         if not cli_failed:
-                            self.assertEqual(switched, after_switch)
+                            self.assertEqual(switched, expected_switch)
                         if label == "Claude override" and variant == "partial roles":
                             repeat = at + timedelta(minutes=1)
                             refused = quota_alert.blocked([self.note(1)], owner, repeat, selection=self.readings(repeat),
@@ -1216,9 +1229,14 @@ _models_cli_edit() {{
                                 _ = quota_alert.STATE.write_text(json.dumps(saved))
                             install(migrate(models_registry.ConfigurationPair(registry.read_text(), cli_path.read_text())))
                             self.assertEqual(selections(), switched)
-                        if label == manual_edit:
+                        if label in (manual_edit, inherited_edit):
                             if variant == "legacy":
                                 error = quota_alert.edit_registry("agents_set_row", "direct.test", "sonnet:medium")
+                                if label == inherited_edit:
+                                    updated = registry_rows.replay(registry.read_text(), [
+                                        registry_rows.RowChange("assignments", "direct.test", "direct.test=claude"),
+                                    ], False)
+                                    _ = registry.write_text(updated)
                             else:
                                 error = quota_alert.edit_registry("agents_set_role_profile", "worker.test.model",
                                                                   "claude:sonnet:medium")
@@ -1239,11 +1257,11 @@ _models_cli_edit() {{
                             else:
                                 self.assertIsInstance(fallback, quota_alert.NoCodexQuotaFallback)
                         recovered = selections()
-                        self.assertEqual(recovered, after_switch | dict.fromkeys(restored, "codex"))
+                        self.assertEqual(recovered, expected_switch | dict.fromkeys(restored, "codex"))
                         if label == host_override:
                             self.assertEqual(selections(cli_host=role_map.ROLE_MAP_HOST),
                                              recovered | {f"cli.{task}": "codex" for task in cli_tasks})
-                        if label == manual_edit:
+                        if label in (manual_edit, inherited_edit):
                             settings = models_registry.worker_launch_settings("test", configuration=models_registry.launch_snapshot())
                             self.assertEqual((settings.kind, settings.model, settings.effort), ("claude", "sonnet", "medium"))
                         if not owed:
@@ -1258,7 +1276,7 @@ _models_cli_edit() {{
                             self.assertEqual((before, recovered), (baseline[0], baseline[2]))
                         else:
                             self.assertEqual(result, baseline)
-                        if label == "inherited worker defaults" and variant in ("legacy", "historical"):
+                        if label == "inherited worker defaults" and variant in ("legacy", "checked-in migration"):
                             expected_models = pair.models.replace("\ncli=codex\n", "\ncli=claude\n")
                             expected_cli = pair.cli.replace("\nfamily=codex\n", "\nfamily=claude\n")
                             self.assertEqual(registry.read_text(), expected_models)

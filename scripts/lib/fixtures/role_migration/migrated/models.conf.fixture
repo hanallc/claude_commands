@@ -22,6 +22,13 @@ producer.compact_window=383000
 showrunner.compact_window=283800
 unit.compact_window=283800
 
+[quota_recovery]
+# Quota fallback can change this migrated CLI assignment.
+cli=family
+
+# The legacy worker group family controls a CLI-only quota switch.
+direct=codex
+
 [direct.codex]
 # Use these rows when a caller requests Codex for a pass with a Claude role profile.
 # impl implements changes. test checks changes. fix repairs findings. review finds issues.
