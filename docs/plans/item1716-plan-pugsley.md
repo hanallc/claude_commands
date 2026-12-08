@@ -166,7 +166,9 @@ On December 4, 33 account moves succeeded, with a 31.9-second median and a 116.1
 - `scripts/review_links/` (`change_page.py`, `new_item.py`, `list_page.py`, `review_submissions.py`, `serve.py`, `page_frame.py`, `studio_page.py`, `org_chart.py`, `review_page.py`, `branch_page.py`): owner and reach come from the staff resolver at action time for a test-role owner. One action keeps one saved delivery ID across retries; each explicit `resend-reply` takes a new one. A missing receipt is pending, never failed, and the redirected page shows pending, fenced, stopped and unproved results. A cached fence gives way to the active owner. A lost New item reply returns the first filing; the draft survives a 409. Mac forwarding keeps the Codex thread and generation; a named live caller does no staff read, and an unnamed live Codex caller does one silent local read, starts no new process, and keeps main's command, output and exit. A missing staff row and a failed staff read keep main's alert and notice paths.
 - `scripts/usage/collect.py`, `agents_log.py`, `usage_report.py`: a job-keyed receipt writer and local and Mac imports attribute each native turn to its role, family and job at event time. Turn keys stay stable across hard links, path replacement and inode reuse. Receipts supply token counts and transcripts supply model, effort and first-edit data, so both import orders agree. A saved unmeasured gap is never narrowed. Live transcripts keep main's path and cursor rules, and backfill keeps main's lens rule: on a copy of the live store and transcripts, all 13 usage reports from main and the tip are equal. The ledger adds `producer`, `designer`, `reviewer` and the `rerun` lens and keeps missing, `simplify` and named lenses distinct. The report adds the `family` and `job` dimensions and five raw token metrics.
 
-### Phase 5 — Replace persistent design sessions with ad hoc jobs  · status: todo
+### Phase 5a — Replace persistent design sessions with ad hoc jobs (specs 1–9)  · status: todo
+
+**Split:** Phase 5a builds specs 1–9, the private test-role job path, on `pugsley-w5` (Phase 3b merged with Phase 4). Phase 5b builds specs 10–15. The Work Order below covers both. In Phase 5a, `scripts/lib/models_registry.py`, `scripts/herdr/worker_panes.py`, `scripts/agents/stop_resume.py` and `scripts/agents/set_model.py` stay with their owners.
 
 **Depends on:** Phase 3, Phase 4
 **Waits for:** wednesday phases 5 and 6 on `familyplan-worktree`.
@@ -335,3 +337,10 @@ On both families, test one completed job and one interrupted job. Inspect the ac
 Start jobs from producer, showrunner and unit callers on both families. Include a recorded caller that transfers and a legacy caller that keeps its existing route. Test a stale job binding. Fail settlement once, deliver a duplicate hook, and transfer the caller after the native store and temporary row are gone. Require the saved outcome and no second job or notice. Run the completion test of each delivery case in `docs/plans/item1716-plan-pugsley-next.md`.
 
 Run the four added suites for the direct command, showrunner guard, side pane and kill action. Run `scripts.direct.test_verify_python_starts` and `scripts.direct.test_verify_wait_holder`. Check both registered showrunner hooks and the native read-only launch arguments. Check the board guide’s `designer` and `verification` mappings. Run `scripts.agents.test_restart` with an ordinary `review` dispatch as the successful Codex control. Keep the separate invalid `impl` profile and its refusal. Check the accepted review worker restarts exactly once. Run the Astra work, Astra review, worker admission, Berth hook and behavior review suites. Run the affected gate. Require the owner’s live guide receipt, both host cutover receipts and zero active callers of retired entries across tracked files, installed skills and the package manifest.
+
+### Phase 5b — Live cutover and removal of the old design roles (specs 10–15)  · status: todo
+
+**Depends on:** Phase 5a, and nate's authorized live cutover.
+
+Build specs 10–15 of the Phase 5a Work Order and the acceptance rows that need the live cutover: matching receipts from both hosts, the owner's live guide receipt, and zero active callers of retired entries.
+
