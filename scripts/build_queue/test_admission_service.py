@@ -8470,6 +8470,28 @@ class AwsGateReportingTests(unittest.TestCase):
 
 
 class CloudAdmissionTests(unittest.TestCase):
+    def test_evidence_placement_uses_evidence_history(self) -> None:
+        from scripts.build_queue.placement_test_support import PlacementFixture, aws_gate_request
+        from scripts.production.gate_routes import SuiteMode
+
+        with PlacementFixture() as fixture:
+            request = aws_gate_request(fixture)
+            destination = request.constraints.candidates[0].destination
+            key = fixture.server.host_evidence_key(request, destination)
+
+            def availability(mode: SuiteMode, *_args: object) -> service.ScalerEligibility:
+                return (placement.AllowedHost() if mode is SuiteMode.EVIDENCE
+                        else placement.TemporaryExclusion('The last merge gate expired'))
+
+            with mock.patch.object(service, 'scaler_availability', side_effect=availability) as check:
+                merge = fixture.read_host_evidence(replace(key, step=SuiteMode.GATE.value))
+                evidence = fixture.read_host_evidence(replace(key, step=SuiteMode.EVIDENCE.value))
+            assert isinstance(merge, placement.FreshHostEvidence)
+            assert isinstance(evidence, placement.FreshHostEvidence)
+            self.assertIsInstance(merge.eligibility, placement.TemporaryExclusion)
+            self.assertIsInstance(evidence.eligibility, placement.AllowedHost)
+            self.assertEqual([call.args[0] for call in check.call_args_list], [SuiteMode.GATE, SuiteMode.EVIDENCE])
+
     def test_aws_grant_requires_a_registered_enabled_scaler_with_slots_and_daily_room(self) -> None:
         from scripts.aws_target import ledger
         from scripts.build_queue.placement_test_support import PlacementFixture, aws_gate_request, read_aws_gate_evidence

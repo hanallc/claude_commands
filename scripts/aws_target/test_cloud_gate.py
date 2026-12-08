@@ -7482,6 +7482,9 @@ print('200', end='')
         run = gate.GateRun((red, other), 3, 1, executions=(first, other, red), false_evidence=(proof.module,))
         commit, tree = (ledger.text(request, name) for name in ('commit', 'tree'))
         record = gate_box.completion_record(run, folder.name, commit, tree, 'fixture-guest', now, now + 3, mode.value)
+        for attempt in ledger.rows(record, 'modules'):
+            _ = attempt.pop('reuse_evidence', None)
+            _ = attempt.pop('input_key', None)
         row: dict[str, object] = {'attempt': folder.name, 'commit': commit, 'tree': tree, 'host': 'fixture-guest',
                                  'verdict': 'fail', 'gate': gate_box.encode_run(run), 'record': record}
         with self.assertRaisesRegex(ValueError, 'different saved pass'):
@@ -7489,8 +7492,16 @@ print('200', end='')
             cloud_gate.validate_result({**row, 'gate': gate_box.encode_run(altered)}, request)
         _ = (folder / 'gate.log').write_text('fixture evidence log\n')
         cloud_gate.save(folder / 'outcome.json', {'status': 'complete', 'result': row})
+
+        def check_invalidation(_alert_key: str, _message: str) -> None:
+            with closing(index.read_only()) as database:
+                self.assertEqual(database.execute('SELECT input_key FROM gate_clean_passes').fetchall(), [])
+                self.assertEqual(database.execute(
+                    "SELECT DISTINCT input_key FROM gate_modules WHERE run_id = 'gate-evidence' AND status != 0"
+                ).fetchall(), [(key,)])
+
         with (mock.patch.dict(os.environ, {'XDG_STATE_HOME': str(self.root / 'state')}),
-              mock.patch.object(cloud_gate, 'alert_gate_fault') as alert):
+              mock.patch.object(cloud_gate, 'alert_gate_fault', side_effect=check_invalidation) as alert):
             outcome = cloud_gate.run_service(self.repo, folder, request, (), lambda _: 0, ledger.CostLedger(self.state))
             self.assertIsInstance(outcome, cloud_gate.CloudCompleted, outcome)
             found = active.active()[registry.EVIDENCE_RUN_ALERT]
@@ -7504,6 +7515,102 @@ print('200', end='')
             self.assertEqual(database.execute('SELECT input_key FROM gate_clean_passes').fetchall(), [])
             self.assertEqual(database.execute("SELECT step, status FROM gate_runs WHERE id = 'gate-evidence'").fetchall(),
                              [(mode.value, 1)])
+
+    def test_evidence_deadline_names_unstarted_modules_without_saving_a_pass(self) -> None:
+        mode = gate.SuiteMode.EVIDENCE
+        cloud_gate.save(self.state / 'gate-deployment.json', {'image': 'fixture-image', 'template': 'fixture-template'})
+        (suite, module), (other_suite, second) = self.modules
+        report = f'time limit: limit 1 s; elapsed 1 s; running modules: {suite}/{module.name}'
+        stopped = gate.GateJobResult(suite, module.name, 124, 1, '', killed_for=report)
+        waiting = ModuleDidNotRun(f'{other_suite}/{second.name}')
+        run = gate.GateRun((stopped,), 1, 0, executions=(stopped,), time_limit_report=report, deadline_waiting=(waiting,))
+
+        def worker(command: Sequence[str]) -> int:
+            folder = Path(command[command.index('--worker') + 1])
+            request = cloud_gate.read(folder / 'request.json')
+            commit, tree = (ledger.text(request, name) for name in ('commit', 'tree'))
+            now = time.time()
+            record = gate_box.completion_record(run, folder.name, commit, tree, 'fixture-guest', now, now + 1, mode.value)
+            _ = (folder / 'gate.log').write_text('fixture evidence log\n')
+            cloud_gate.save(folder / 'outcome.json', {'status': 'complete', 'result': {
+                'attempt': folder.name, 'commit': commit, 'tree': tree, 'host': 'fixture-guest',
+                'verdict': 'fail', 'gate': gate_box.encode_run(run), 'record': record}})
+            return 0
+
+        start = mock.Mock(side_effect=worker)
+        with redirect_stdout(StringIO()) as output:
+            outcome = cloud_gate.run(self.repo, mode=mode, full=True, module_time_limit_s=1800, service=start)
+        assert isinstance(outcome, cloud_gate.CloudCompleted), outcome
+        self.assertFalse(outcome.run.passed)
+        self.assertEqual(outcome.run.unstarted_modules, (waiting,))
+        self.assertIn(f'The evidence run is incomplete.\nModules that did not run\n{waiting.name}', output.getvalue())
+        start.assert_called_once()
+        _ = index.update()
+        with closing(index.read_only()) as database:
+            self.assertEqual(database.execute('SELECT module, status FROM gate_modules').fetchall(), [(module.name, 124)])
+            self.assertEqual(database.execute('SELECT input_key FROM gate_clean_passes').fetchall(), [])
+
+    def test_evidence_spot_replacement_compares_with_the_original_saved_key(self) -> None:
+        mode = gate.SuiteMode.EVIDENCE
+        (suite, module), (other_suite, second) = self.modules
+        path = str(module.relative_to(self.repo))
+        now = time.time()
+        key = '6:' + 'a' * 64
+        times: gate_record.ModuleTimes = {'wall_s': 1, 'cpu_s': 1, 'tests_s': 0, 'tests_run': 0, 'failures': 0,
+            'errors': 0, 'skipped': 0, 'tests': [], 'used_reads': [path], 'config_reads': [], 'input_key': key}
+        passed = gate.GateJobResult(suite, module.name, 0, 1, '', times=times,
+                                    wall_clock=gate_record.WallClockSpan(now - 10, now - 9))
+        earlier = gate_box.completion_record(gate.GateRun((passed,), 1, 0), 'earlier', 'commit', 'tree',
+                                            'fixture-guest', now - 10, now - 9, 'gate')
+        store.append_line(store.host_file(store.CLOUD_GATE_PLACE, now - 10), earlier)
+        cloud_gate.save(self.state / 'gate-deployment.json', {'image': 'fixture-image', 'template': 'fixture-template'})
+        original = gate_record.ReusedModule(suite, module.name, 'gate-earlier', key)
+        folders: list[Path] = []
+
+        def worker(command: Sequence[str]) -> int:
+            folder = Path(command[command.index('--worker') + 1])
+            request = cloud_gate.read(folder / 'request.json')
+            self.assertEqual(tuple(proof.module for proof in gate_box.requested_module_passes(request)), (original,))
+            self.assertEqual(request['modules'], [path, str(second.relative_to(self.repo))])
+            folders.append(folder)
+            if len(folders) == 1:
+                cloud_gate.save(folder / 'launch.json', {'variant': 0, 'variants': [{}, {}],
+                                'arguments': {'ClientToken': f'{folder.name}-0'}})
+                _ = (folder / 'gate.log').write_text(f'{passed.name} exit=1 seconds=1.00\n')
+                cloud_gate.save(folder / 'outcome.json', {'status': 'interrupted',
+                                'interruption_code': 'Server.SpotInstanceTermination', 'reason': 'fixture interruption'})
+            else:
+                _ = index.update()
+                self.assertEqual(gate.recorded_module_passes([path], store.CLOUD_GATE_PLACE, refresh=False), ())
+                red = replace(passed, returncode=1, output='fixture failure')
+                other = gate.GateJobResult(other_suite, second.name, 0, 1, '')
+                run = gate.GateRun((red, other), 3, 1, executions=(red, other, red), false_evidence=(original,))
+                commit, tree = (ledger.text(request, name) for name in ('commit', 'tree'))
+                record = gate_box.completion_record(run, folder.name, commit, tree, 'fixture-guest', now, now + 3, mode.value)
+                _ = (folder / 'gate.log').write_text('fixture evidence log\n')
+                cloud_gate.save(folder / 'outcome.json', {'status': 'complete', 'result': {
+                    'attempt': folder.name, 'commit': commit, 'tree': tree, 'host': 'fixture-guest',
+                    'verdict': 'fail', 'gate': gate_box.encode_run(run), 'record': record}})
+            return 0
+
+        save = cloud_gate.save
+
+        def interrupt_after_save(path: Path, row: dict[str, object]) -> None:
+            save(path, row)
+            if path.name == 'current.json' and row.get('spot_interruptions') == 1:
+                raise SystemExit('fixture restart')
+
+        with (mock.patch.dict(os.environ, {'XDG_STATE_HOME': str(self.root / 'state')}),
+              mock.patch.object(cloud_gate, 'booking_terminated', return_value=True),
+              mock.patch.object(cloud_gate, 'alert_gate_fault') as alert):
+            with mock.patch.object(cloud_gate, 'save', side_effect=interrupt_after_save), self.assertRaises(SystemExit):
+                _ = cloud_gate.run(self.repo, mode=mode, full=True, module_time_limit_s=1800, service=worker)
+            outcome = cloud_gate.run(self.repo, mode=mode, full=True, module_time_limit_s=1800, service=worker)
+            self.assertEqual(len(folders), 2)
+            assert isinstance(outcome, cloud_gate.CloudCompleted), outcome
+            self.assertEqual(outcome.run.false_evidence, (original,))
+            self.assertEqual(active.active()[registry.EVIDENCE_RUN_ALERT].sent_to, 'bob')
+            alert.assert_called_once()
 
     def test_working_tree_reads_a_same_size_edit_at_the_index_mtime(self) -> None:
         _ = gate.checked_git(self.repo, 'config', 'core.trustctime', 'false')

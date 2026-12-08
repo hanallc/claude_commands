@@ -21,8 +21,6 @@ class StepNames:
     settings: Mapping[str, str]
 
     def shown(self, step: str) -> str:
-        if step == EVIDENCE_RUN_STEP:
-            return "evidence run"
         return self.settings.get(f"names.{step}", step)
 
     def queue_name(self, step: str) -> str:
@@ -351,4 +349,6 @@ RECORDED_STEP_NAMES = StepNames(MappingProxyType({}))
 
 
 def read_step_names() -> StepNames:
-    return StepNames(MappingProxyType(conf.read_or_repository("build_steps").values()))
+    settings = {f"names.{EVIDENCE_RUN_STEP}": "evidence run"}
+    settings.update(conf.read_or_repository("build_steps").values())
+    return StepNames(MappingProxyType(settings))
