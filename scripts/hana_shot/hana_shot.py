@@ -923,7 +923,11 @@ def probe_mac_console(remote: str | None, timeout: float) -> MacConsole:
 
 
 def mac_lock_cleared(pid: int, start: str, remote: str | None) -> bool:
-    """Check whether the capture process ended or the Mac console is ready."""
+    """Check whether the capture process ended, the Mac console is ready, or the Mac switch is off."""
+    from scripts.mac_test import mac_test
+
+    if mac_test.machine_switched_off("mac"):
+        return True
     identity = process_start.process_start(pid)
     if isinstance(identity, (process_start.Gone, process_start.Zombie)):
         return True
@@ -1021,10 +1025,14 @@ class Session:
         self.retire_mac_lock_alert()
 
     def send_mac_lock_alert(self) -> None:
-        """Send the first confirmed lock or login alert for this run, or mark it sent without a key if disabled."""
+        """Send the first confirmed lock or login alert for this run, or mark it sent without a key if disabled.
+
+        The Alerts switch and the machine switch enabled.mac=off both disable it.
+        """
+        from scripts.mac_test import mac_test
         from scripts.notify import review
 
-        if not switch.allowed(MAC_LOCK_ALERT):
+        if not switch.allowed(MAC_LOCK_ALERT) or mac_test.machine_switched_off("mac"):
             self.mac_lock_alert_sent = True
             return
         pid = os.getpid()

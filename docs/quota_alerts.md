@@ -287,6 +287,35 @@ Advice reads the saved store.
 
 `~/.claude/scripts/lib/py ~/.claude/scripts/accounts/accounts.py burn --since <ISO> [--until <ISO>]` reports points spent per observed day for each account and the roles it served. It reads `~/.local/state/agent-notes/readings.jsonl` and `~/.local/state/accounts/roles.jsonl`; before 2026-10-13 00:00 UTC, the login in `~/.claude`'s note label identifies historical showrunner usage. From that cutover onward, readings are labeled by account alone, with no role attribution. Historical unit directory selections resolve to the note label of that directory's login before matching readings. An unreadable historical identity refuses the report; it never picks a note label without one. Role changes split the report, including when unit directors share the account in `~/.claude`. Decreases between paired readings measure spend; an increase in remaining allowance starts a new span, so a weekly refill never becomes negative spend. Window edges and role changes within an observation interval divide its spend in proportion to elapsed time. Unobserved time and the interval across a refill contribute neither spend nor observed days. One reading alone gives no rate. `--until` defaults to now; an ISO timestamp without an offset is interpreted in the user's zone, set in `~/.claude/config/user_zone.conf`. The command reads local data and launches nothing.
 
+## Manual family selection for test roles
+
+Set `QUOTA_TEST_ROLE` to a test role name that starts with `i1716-` to use this policy.
+The marker requires a private `HOME` and a private quota state file.
+The live policy applies if `HOME` resolves to the login account's home directory.
+The live policy also applies if the quota state file resolves to the login account's default quota state file.
+An operator request changes its saved family.
+Quota refusal, credits-off exhaustion, scheduled fallback and recovery keep that family.
+The pass records and closes each pending legacy family change once.
+It keeps the current family, including an operator edit after the legacy change.
+The next worker launch reads the saved family.
+
+The account picker can still move Codex workers to another Codex account.
+Queued account moves and known reset times remain part of its advice.
+When no Codex account has room, workers wait for capacity.
+
+The phone credit forecast gives the balance and run-out information.
+The log can also name an eligible Codex account, a queued move or a known reset time.
+The refusal notice names the account that refused work and reports the current work state.
+Its action tells the user where to add credits for that account.
+
+The credits-off notice reports the observed wait or pause.
+The notice names no destination, because a receipt does not record the account.
+A retry checks the current worker and queue state before it sends the notice.
+
+`/quota_refresh` reports the observed account state without sending a notice for a test role.
+It keeps the saved family.
+The sections below describe the policy for all other roles.
+
 ## Codex weekly usage at zero
 
 `codex_credit_accounts` in `config/accounts.conf` names the Codex accounts that may spend paid credits. Every other Codex account uses only its included usage. The setting follows the account label, including a numbered account held in `~/.codex`.

@@ -23,6 +23,7 @@ except FileNotFoundError:
 
 
 import argparse
+import json
 import os
 import subprocess
 import sys
@@ -30,13 +31,16 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from hashlib import sha256
 from pathlib import Path
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, TypedDict, cast
 
-from scripts.production import completion_receipt, session_staff, staff
+from scripts.production import add_unit, completion_receipt, development_roles, session_staff, staff
 from scripts.herdr import herdr_types
 from scripts.lib import models_registry
+from scripts.lib.atomic_file import write_text_atomic
 from scripts.agents.remote import local_machine
+from scripts.agents import member_launch
 from scripts.production.staff_sources import ensure_staff_showrunner as ensure_staff_showrunner
 
 from scripts.production import showrunners
@@ -45,7 +49,7 @@ from scripts.production.production_doc import DefaultShowrunnerLog, LegacyProduc
 from scripts.herdr import herdr, pane_launch
 
 if TYPE_CHECKING:
-    from scripts.accounts.accounts import ClaudeLaunchAccount
+    from scripts.accounts.accounts import ClaudeLaunchAccount, CodexWorkersAccount
 
 WAIT_S = float(os.environ.get("ADD_SHOWRUNNER_WAIT_S") or 180)
 # The session registry has no notification interface; callers may choose its retry interval.
@@ -99,6 +103,10 @@ class NewShowrunnerLaunch:
 NEW_SHOWRUNNER_LAUNCH = NewShowrunnerLaunch()
 
 
+class ShowrunnerResumeOptions(TypedDict, total=False):
+    retained_owner: staff.StaffRow
+
+
 def finish_publication(receipt: completion_receipt.OwnedReceipt) -> completion_receipt.OwnedReceipt:
     """Complete an unknown staff home, then remove the admitted launch copies."""
     owner = receipt.owner
@@ -128,6 +136,18 @@ def launch_place(identity: ShowrunnerLaunch) -> herdr.HerdrPlace | herdr.NotInHe
         raise Refusal(place.reason)
     if isinstance(place, herdr.NotInHerdr):
         raise Refusal(f"session {identity.session_id} runs outside herdr")
+    return place
+
+
+def codex_launch_place(identity: ShowrunnerLaunch) -> herdr.HerdrPlace | herdr.NotInHerdr:
+    observed = herdr.read_conversation(identity.session_id, "codex")
+    if isinstance(observed, herdr.StoppedConversation):
+        return herdr.NotInHerdr()
+    if not isinstance(observed, herdr.LiveConversation) or len(observed.pids) != 1:
+        raise Refusal(f"{identity.session_id}: no unique Codex process")
+    place = herdr.process_placement(observed.pids[0])
+    if not isinstance(place, herdr.HerdrPlace):
+        raise Refusal(f"{identity.session_id}: the Codex pane is unavailable")
     return place
 
 
@@ -197,24 +217,99 @@ def account_for_launch(child: ProductionDocument, resume: str | None, target: st
         raise Refusal(str(error)) from error
 
 
-def launch(child: ProductionDocument, model: str, effort: str, resume: str | None, cwd: Path, selected: ClaudeLaunchAccount,
+def pending_codex_claim(child: ProductionDocument) -> Path:
+    key = sha256(str(child.doc).encode()).hexdigest()
+    return showrunners.SHOWRUNNER_STATE_DIR / "pending-codex" / f"{key}.json"
+
+
+def recover_pending_codex(child: ProductionDocument, caller: str, resume: str, home: Path,
+                          settings: models_registry.ResolvedProfile, where: Path,
+                          ) -> tuple[add_unit.VerifiedDirectorPane, datetime] | herdr.NotInHerdr:
+    path = pending_codex_claim(child)
+    fields = add_unit.read_opening(path)
+    if not fields:
+        return herdr.NotInHerdr()
+    if (fields.get("caller"), fields.get("resume"), fields.get("home"), fields.get("profile")) != (
+            caller, resume, str(home), settings.triple.value()):
+        raise Refusal(f"{child.name}: the pending Codex launch binding changed")
+    place = herdr.HerdrPlace(fields["herdr_session"], fields["pane"])
+    client = herdr.Herdr(place.session)
+    row = client.pane_row(place.pane)
+    if isinstance(row, herdr.NoPane):
+        path.unlink()
+        return herdr.NotInHerdr()
+    previous_terminal = fields.get("terminal")
+    if previous_terminal and row.get("terminal_id") != previous_terminal:
+        raise Refusal(f"{child.name}: the pending Codex terminal changed")
+    if isinstance(client.pane_activity(place.pane), herdr.PaneAtShell):
+        path.unlink()
+        return herdr.NotInHerdr()
+    if not previous_terminal:
+        raise Refusal(f"{child.name}: the pending Codex launch has no saved terminal ID")
+    pane = add_unit.verify_codex_director(place, home, where, settings.settings)
+    if resume and pane.transcript.session_id != resume:
+        raise Refusal(f"{child.name}: the Codex pane resumed another session")
+    return pane, datetime.fromisoformat(fields["started_at"])
+
+
+def launch(child: ProductionDocument, model: str, effort: str, resume: str | None, cwd: Path,
+           selected: ClaudeLaunchAccount | CodexWorkersAccount,
            *, identity: ShowrunnerLaunch | NewShowrunnerLaunch = NEW_SHOWRUNNER_LAUNCH,
            before_prompt: Callable[[herdr.SessionTranscript], object] | None = None,
-           configuration: models_registry.LaunchModelConfiguration | None = None) -> herdr.PromptSubmitOutcome:
+           configuration: models_registry.LaunchModelConfiguration | None = None,
+           profile: models_registry.ResolvedProfile | None = None,
+           retained_owner: staff.StaffRow | None = None) -> herdr.PromptSubmitOutcome:
     """Start once and prove the opening prompt reached this showrunner's transcript."""
-    from scripts.agents import member_launch
+    from scripts.accounts import accounts
     from scripts.message import sessions
     from scripts.whoami.account import named_account_environment
 
     session_id = identity.session_id if isinstance(identity, ShowrunnerLaunch) else resume or ""
+    configuration = models_registry.optional_launch_snapshot() if configuration is None else configuration
+    retained_environment: dict[str, str] = {}
+    if retained_owner is not None and retained_owner.current_session == session_id:
+        from scripts.direct import phase_reservation
+
+        retained_environment = phase_reservation.retained_phase_environment(retained_owner)
+    if isinstance(selected, accounts.CodexWorkersAccount):
+        assert profile is not None
+        settings = profile.settings
+        configured = member_launch.ConfiguredLaunch(accounts.numbered_account_label(selected.label, "codex"),
+            member_launch.ModelId(settings.model), member_launch.Effort(settings.effort), selected.home)
+        def publish(observed: herdr.SessionTranscript) -> object:
+            if before_prompt is not None:
+                return before_prompt(observed)
+            return ensure_staff_showrunner(child, runtime_id=observed.session_id)
+
+        def remember_pending(place: herdr.HerdrPlace, at: datetime) -> None:
+            path = pending_codex_claim(child)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                terminal = herdr.Herdr(place.session).command_terminal(place.pane)
+            except herdr_types.HerdrFailure:
+                terminal = ""
+            write_text_atomic(path, json.dumps({
+                "caller": showrunners.own_name(), "resume": resume or "", "home": str(selected.home),
+                "profile": profile.triple.value(), "started_at": at.isoformat(),
+                "herdr_session": place.session, "pane": place.pane,
+                "terminal": terminal,
+            }) + "\n")
+
+        return add_unit.launch_codex_director(child.name, child.name, child.name, cwd,
+            f"/showrunner:produce {child.doc}" + (" resume" if resume else ""), selected.home, settings,
+            configuration.environment(retained_environment), configured, 90_000, publish, resume=resume or "",
+            remember_pending=remember_pending if development_roles.is_test_role(child.name) else None)
     transcript = herdr.SessionTranscript(selected.dir, session_id)
     resuming = bool(resume) or (isinstance(identity, ShowrunnerLaunch)
         and sessions.latest_transcript(transcript.session_id, transcript.config_dir / "projects") is not None)
     if not resuming:
         transcript = herdr.SessionTranscript(selected.dir, "")
     prompt = f"/showrunner:produce {child.doc}" + (" resume" if resuming else "")
-    owner = staff.initial_snapshot().by_current_session(session_id)
-    configured = (member_launch.configured_launch(owner.id) if owner is not None and owner.kind == "showrunner"
+    owner = retained_owner if retained_environment else staff.initial_snapshot().by_current_session(session_id)
+    configured = (member_launch.ConfiguredLaunch(accounts.numbered_account_label(selected.label, "claude"),
+                    member_launch.ModelId(profile.settings.model), member_launch.Effort(profile.settings.effort), selected.dir)
+                  if profile is not None else
+                  member_launch.configured_launch(owner.id) if owner is not None and owner.kind == "showrunner"
                   else member_launch.director_launch("showrunner"))
     if (model and model != configured.model) or (effort and effort != configured.effort):
         print(f"{child.name}: configured {configured.account.label}, {configured.model}, {configured.effort}. "
@@ -225,12 +320,12 @@ def launch(child: ProductionDocument, model: str, effort: str, resume: str | Non
     from scripts.agents.launch_names import LaunchNames
 
     name = LaunchNames.read().name(session_id, child.name)
-    configuration = models_registry.optional_launch_snapshot() if configuration is None else configuration
     arguments.extend(["--remote-control", name, "-n", name,
                       *models_registry.compact_window_arguments("showrunner", configuration=configuration),
                       "--settings", '{"disableAgentView": true}'])
     environment = {"ENABLE_TOOL_SEARCH": "true"}
     environment.update(named_account_environment(selected.dir))
+    environment.update(retained_environment)
     host = herdr.shared_session()
     _ = herdr.start_server(host, 90_000)
     launched = herdr.launch_agent(host, child.name, name, str(cwd),
@@ -244,6 +339,20 @@ def launch(child: ProductionDocument, model: str, effort: str, resume: str | Non
     outcome = launched.outcome
     return (outcome if isinstance(outcome, (herdr.PromptSubmitted, herdr.PromptNotSubmitted))
             else herdr.PromptNotSubmitted("launcher supplied no submit proof"))
+
+
+def showrunner_profile(name: str, owner: staff.StaffRow | None, record: staff.StaffSnapshot,
+                       configuration: models_registry.LaunchModelConfiguration) -> models_registry.ResolvedProfile | None:
+    profile_name = owner.name if owner is not None else name
+    if not development_roles.is_test_role(profile_name):
+        return None
+    setting = models_registry.role_setting(configuration, "showrunner", profile_name, "model")
+    if not isinstance(setting, models_registry.RoleSettingValue) or setting.key == "showrunner.model":
+        return None
+    if owner is not None:
+        return models_registry.resolve_owned_profile(
+            models_registry.resolve_profile_owner("showrunner", owner.id, record), configuration)
+    return models_registry.resolve_profile("showrunner", name, "", "", "", configuration)
 
 
 def showrunner_appeared(production_name: str) -> bool:
@@ -291,10 +400,9 @@ def _main(argv: list[str]) -> int:
         parser.error("--model and --effort go together")
     caller = showrunners.own_name()
     try:
+        from scripts.accounts import accounts
+
         configuration = models_registry.optional_launch_snapshot() if model else models_registry.launch_snapshot()
-        if not model:
-            default = models_registry.launch_settings("production", "showrunner", "claude", configuration=configuration)
-            model, effort = default.model, default.effort
         record = staff.initial_snapshot()
         name = cast(str, args.production)
         doc = cast(Path | None, args.doc)
@@ -310,10 +418,24 @@ def _main(argv: list[str]) -> int:
             require_new_document(child)
         where = (cwd if cwd is not None and isinstance(child.enrolled_main, LegacyProduction)
                  else session_staff.production_session_directory(child.doc))
-        selected = account_for_launch(child, resume, cast(str, args.account), cast(str, args.config_dir))
-        identity = ShowrunnerLaunch(resume or "", selected.dir, datetime.now(UTC))
-        place: herdr.HerdrPlace | herdr.NotInHerdr = herdr.NotInHerdr()
         owner = record.by_doc(local_machine(), child.doc)
+        profile = showrunner_profile(child.name, owner, record, configuration)
+        family = profile.settings.kind if profile is not None else "claude"
+        if family == "codex":
+            if cast(str, args.config_dir):
+                raise Refusal("a Codex showrunner uses the numbered workers account")
+            codex_account = accounts.select_unit_codex_account(cast(str, args.account))
+            selected = accounts.CodexWorkersAccount(codex_account.label, codex_account.home)
+            home = selected.home
+        else:
+            if not model and profile is None:
+                default = models_registry.launch_settings("production", "showrunner", "claude", configuration=configuration)
+                model, effort = default.model, default.effort
+            selected = account_for_launch(child, resume, cast(str, args.account), cast(str, args.config_dir))
+            home = selected.dir
+        identity = ShowrunnerLaunch(resume or "", home, datetime.now(UTC))
+        place: herdr.HerdrPlace | herdr.NotInHerdr = herdr.NotInHerdr()
+        prompt_attempted = False
         saved: completion_receipt.OwnedReceipt | completion_receipt.UnpublishedReceipt | completion_receipt.NoReceipt = completion_receipt.NoReceipt()
         if owner is not None:
             receipt = showrunners.SHOWRUNNER_STATE_DIR / owner.id / "add_showrunner.json"
@@ -336,14 +458,17 @@ def _main(argv: list[str]) -> int:
                        else saved.owner.kind == "showrunner" and isinstance(saved.owner.doc, (staff.LiveDoc, staff.WrappedDoc))
                        and saved.owner.doc.path == child.doc)
             if matches and fields.get("caller") == caller and fields.get("resume") == resume:
+                if fields.get("family", "claude") != family:
+                    raise Refusal(f"{child.name}: the pending launch uses another backend")
                 if isinstance(saved, completion_receipt.OwnedReceipt):
                     saved = finish_publication(saved)
                 identity = ShowrunnerLaunch.from_receipt(saved)
-                if identity.config_dir != selected.dir:
+                if identity.config_dir != home:
                     raise Refusal(f"{child.name}: unfinished launch belongs to {identity.config_dir}")
-                place = launch_place(identity)
+                place = codex_launch_place(identity) if family == "codex" else launch_place(identity)
                 if isinstance(place, herdr.HerdrPlace):
-                    observed = herdr.Herdr(place.session).native_session(place.pane, "claude", 90)
+                    prompt_attempted = fields.get("prompt_attempted") is True
+                    observed = herdr.Herdr(place.session).native_session(place.pane, family, 90)
                     if observed != identity.session_id:
                         raise Refusal(f"{child.name}: pending backend {identity.session_id} differs from {observed}")
                 if running(child.name):
@@ -351,26 +476,41 @@ def _main(argv: list[str]) -> int:
                     print(f"{child.name} already started")
                     return showrunners.main(["attach", child.name, caller])
                 if (isinstance(place, herdr.HerdrPlace)
-                        and herdr.Herdr(place.session).native_session(place.pane, "claude", 90) != identity.session_id):
+                        and herdr.Herdr(place.session).native_session(place.pane, family, 90) != identity.session_id):
                     raise Refusal(f"session {identity.session_id} does not own {child.name}'s tab")
+        if (isinstance(place, herdr.NotInHerdr) and family == "codex" and profile is not None
+                and development_roles.is_test_role(child.name) and not cast(bool, args.check)):
+            pending = recover_pending_codex(child, caller, resume or "", home, profile, where)
+            if not isinstance(pending, herdr.NotInHerdr):
+                pane, started_at = pending
+                place = pane.place
+                identity = ShowrunnerLaunch(pane.transcript.session_id, pane.transcript.config_dir, started_at)
         ending = EndingUnitTab(place.pane) if isinstance(place, herdr.HerdrPlace) else NO_ENDING_TAB
-        checked(child, caller, ending=ending, start_in=cwd, config_dir=account_directory(selected))
+        checked(child, caller, ending=ending, start_in=cwd, config_dir=home)
         if resume and isinstance(place, herdr.NotInHerdr):
             from scripts.message import sessions
-            match sessions.session_liveness(resume):
-                case sessions.LiveSessionProcess():
-                    raise Refusal(f"session {resume} is still live")
-                case sessions.SessionLivenessUnknown(reason=reason):
-                    raise Refusal(reason)
-                case sessions.SessionNotLive():
-                    pass
+            if family == "codex":
+                if not isinstance(herdr.read_conversation(resume, "codex"), herdr.StoppedConversation):
+                    raise Refusal(f"session {resume} has no proof that it stopped")
+            else:
+                match sessions.session_liveness(resume):
+                    case sessions.LiveSessionProcess():
+                        raise Refusal(f"session {resume} is still live")
+                    case sessions.SessionLivenessUnknown(reason=reason):
+                        raise Refusal(reason)
+                    case sessions.SessionNotLive():
+                        pass
     except (Refusal, OSError, ValueError, herdr_types.HerdrFailure) as refusal:
         print(f"add_showrunner: {refusal}", file=sys.stderr)
         return 2
     if cast(bool, args.check):
         print(f"check: ok — would start {child.name} in {where} and attach it to {caller}")
         return 0
+    codex_receipts: list[completion_receipt.OwnedReceipt] = []
+
     def published(transcript: herdr.SessionTranscript) -> None:
+        if profile is not None and family == "claude":
+            add_unit.prove_claude_director(transcript, profile.settings, 90, bridge=True)
         native = staff.native_id(transcript.session_id)
         existing = staff.initial_snapshot().by_current_session(native)
         if existing is None and isinstance(saved, completion_receipt.OwnedReceipt):
@@ -379,7 +519,7 @@ def _main(argv: list[str]) -> int:
                 if retained.current_session != identity.session_id:
                     raise Refusal(f"{child.name}: unfinished launch owner changed")
                 if isinstance(saved.owner.ownership, staff.RecordedOwnership):
-                    start = staff.NativeOwnerStart("claude", local_machine(), datetime.now(UTC))
+                    start = staff.NativeOwnerStart(family, local_machine(), datetime.now(UTC))
                     existing = staff.update_current_session(saved.owner.current_session, native,
                                                             expected_owner=saved.owner, owner_start=start)
                 else:
@@ -387,31 +527,61 @@ def _main(argv: list[str]) -> int:
         owner = existing.id if existing is not None else native
         path = showrunners.SHOWRUNNER_STATE_DIR / owner / "add_showrunner.json"
         fields: dict[str, object] = {"caller": caller, "resume": resume, "started_at": identity.started_at.isoformat()}
+        if profile is not None:
+            fields.update({"family": family, "profile": profile.triple.value(), "revision": profile.revision})
+        if family == "codex":
+            fields["prompt_attempted"] = prompt_attempted
         fields.update({"doc": str(child.doc), "config_dir": str(transcript.config_dir),
                        "showrunner_log": child.log_binding.path.as_posix()})
         completion_receipt.write_receipt(path, owner, fields)
+        if family == "codex" and development_roles.is_test_role(child.name):
+            pending_codex_claim(child).unlink(missing_ok=True)
         try:
-            _ = ensure_staff_showrunner(child, caller, runtime_id=native)
+            admitted = ensure_staff_showrunner(child, caller, runtime_id=native)
+            if profile is not None:
+                _ = staff.publish_owner(admitted, native, family, local_machine(), started_at=identity.started_at)
         finally:
             admitted = staff.initial_snapshot().by_current_session(native)
             if admitted is not None:
-                _ = finish_publication(completion_receipt.OwnedReceipt(admitted, fields))
+                receipt = finish_publication(completion_receipt.OwnedReceipt(admitted, fields))
+                if family == "codex":
+                    codex_receipts.append(receipt)
     try:
         if isinstance(place, herdr.HerdrPlace):
             prompt = f"/showrunner:produce {child.doc}" + (" resume" if resume else "")
             transcript = herdr.SessionTranscript(identity.config_dir, identity.session_id)
-            outcome = herdr.submitted_prompt(transcript, prompt, identity.started_at)
-            published(transcript)
-            if outcome.state != "confirmed":
-                outcome = herdr.Herdr(place.session).submit_opening_prompt(
-                    place.pane, herdr.OpeningPrompt(prompt, transcript, may_type=False), identity.started_at, 90_000)
+            if family == "codex":
+                assert profile is not None
+                pane = add_unit.verify_codex_director(place, home, where, profile.settings)
+                if pane.transcript != transcript:
+                    raise Refusal(f"{child.name}: the Codex pane has another conversation")
+                published(transcript)
+                outcome = add_unit.submit_codex_director(
+                    pane, prompt, identity.started_at, 90_000, may_type=not prompt_attempted)
+            else:
+                outcome = herdr.submitted_prompt(transcript, prompt, identity.started_at)
+                published(transcript)
+                if outcome.state != "confirmed":
+                    outcome = herdr.Herdr(place.session).submit_opening_prompt(
+                        place.pane, herdr.OpeningPrompt(prompt, transcript, may_type=False), identity.started_at, 90_000)
         else:
+            resume_options: ShowrunnerResumeOptions = {}
+            if (owner is not None and development_roles.is_test_role(owner.name)
+                    and isinstance(owner.run, staff.OpenRun) and owner.current_session == identity.session_id):
+                resume_options["retained_owner"] = owner
             outcome = launch(child, model, effort, resume, where, selected,
-                             identity=identity, before_prompt=published, configuration=configuration)
+                             identity=identity, before_prompt=published, configuration=configuration, profile=profile,
+                             **resume_options)
+        if codex_receipts and not prompt_attempted and outcome.state != "not_sent":
+            receipt = codex_receipts[0]
+            path = showrunners.SHOWRUNNER_STATE_DIR / receipt.owner.id / "add_showrunner.json"
+            completion_receipt.write_receipt(path, receipt.owner.id, {**receipt.fields, "prompt_attempted": True})
     except herdr.AgentNotReady as error:
         print(f"add_showrunner: the session is not ready:\n{error.screen}", file=sys.stderr)
         return SESSION_NOT_READY
-    except (OSError, subprocess.SubprocessError, herdr_types.HerdrFailure) as error:
+    except (Refusal, OSError, ValueError, subprocess.SubprocessError, herdr_types.HerdrFailure) as error:
+        if profile is None and isinstance(error, (Refusal, ValueError)):
+            raise
         said = cast(object, error.stderr) if isinstance(error, subprocess.CalledProcessError) else None
         detail = said.strip() if isinstance(said, str) and said.strip() else str(error)
         print(f"add_showrunner: the session did not start: {detail}", file=sys.stderr)

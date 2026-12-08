@@ -116,7 +116,7 @@ Then run `deploy.py plan-identity --approve-resources` to create a new key.
 
 The policy allows setup reads, IAM simulation for users in the account, and S3 object listings in account buckets.
 The policy allows reads of applied service quotas and quota request history.
-The command prints the configured names and regions of the home, regional gate, and Hana stacks.
+The command prints the configured names and regions of the home stack and the regional gate stacks.
 The policy limits CloudFormation stack details and templates to those stacks.
 It allows creation and deletion of change sets named `aws-build-plan-*` on those stacks.
 The policy blocks the `TemplateURL` request parameter.
@@ -218,6 +218,30 @@ Systemd restarts the service with the new code.
 The supervisor continues after a failed or timed-out child.
 It releases all child-owned locks when the child exits.
 
+### CPU gate image alert
+
+While an AWS target is on, the account tick starts the image worker before it refreshes charges.
+The process uses the scaler profile to read self-owned images in each `cloud_gate.conf` gate region.
+Before each regional read, the worker checks for a refused key.
+A refused key stops queued reads and keeps the last complete result.
+Each region needs one available image with the description for the configured packages and the host's locked nixpkgs revision.
+An absent image or a failed AWS read sends one urgent `RED ALERT` to bob.
+The alert names the failed regions and tells bob to run the CPU gate image step.
+
+`cpu_gate_image_check_interval_s` sets the check interval to 300 seconds.
+`cpu_gate_image_alert_repeat_s` sets the repeat interval to 900 seconds while any region fails.
+The worker repeats the latest known failures on the first tick at or after the repeat deadline.
+When every region passes again, the worker resets the repeat deadline and sends bob one recovery message if the switch is on.
+`cpu-gate-image-alert.json` records the check and alert times, the first failure time, and the failed regions.
+The AWS section of the Alerts page shows alert 68, `CPU gate images unavailable`.
+The row shows the configured intervals and turns red while a region fails.
+Open the row to see the failed regions, their reasons, and the date and time of the first failure.
+Use the row's switch to silence messages. The row still shows the current state.
+The row returns to green when all regions pass.
+
+Run `scripts/lib/py scripts/aws_target/aws_target.py cpu-gate-image-preview` to print the current result.
+The preview sends no message and saves no alert state.
+
 Every AWS launch uses a one-time Spot request that terminates its box. `test_one_time_spot.py` checks the gate template and the launch calls.
 
 Fixtures in `scripts/aws_target/fixtures/` supply settings for `aws_target` tests.
@@ -247,6 +271,44 @@ Teardown resolves former builder claim and lock paths directly from the AWS stat
 It preserves the existing lock and live claim checks.
 The builder controller and remote agent have been removed.
 Teardown still checks retained claims before deletion.
+
+## CPU machine trials
+
+Run one set of gate modules on one named CPU Spot box.
+
+```sh
+scripts/lib/py -m scripts.aws_target.aws_trial --repo REPO --commit SHA \
+  --cpu-trial-id TRIAL --cpu-box-type c7a.large --modules SUITE/test_one.py SUITE/test_two.py
+```
+
+The trial accepts configured CPU types and the two extra types, `c7a.large` and `c7a.xlarge`.
+The type must also appear in the deployed gate manifest.
+The trial uses only US and EU subnets.
+It uses the CPU gate image selection, tags, Spot price cap, and lifetime.
+The trial uses one cloud slot for the full module list.
+Use the same trial ID, commit, and module list for each comparison.
+Each command reports the verdict, timing, estimated cost, and total cost for the trial.
+The estimate uses the live offer for the box's type and zone.
+The estimate uses the reserved Spot price cap when no offer price exists.
+The trial stops if the booked cost and the new reservation would exceed $2.
+Normal gate placement does not use CPU trial launch events.
+The trial reports an incomplete result if a box ends before it returns a verdict.
+
+Nate can add the extra types with one approved stack update.
+
+```sh
+scripts/lib/py scripts/aws_target/deploy.py up --workload gates --approve-resources \
+  --trial-instance-types-only --trial-instance-type c7a.large --trial-instance-type c7a.xlarge
+```
+
+The command changes only `GateInstanceTypes` in the home stack and `instance_types` in the manifest.
+The home scaler policy uses this parameter for the `ec2:InstanceType` condition on `ec2:RunInstances`.
+The normal gate still uses the CPU types in `cloud_gate.conf`.
+Omit both `--trial-instance-type` options to remove the temporary types.
+
+```sh
+scripts/lib/py scripts/aws_target/deploy.py up --workload gates --approve-resources --trial-instance-types-only
+```
 
 ## Paired speed trials
 
@@ -703,7 +765,7 @@ An idle day skips usage linked to runs.
 The carry excludes Cost Explorer request rows. The ledger counts each day's Cost Explorer reads.
 The page, spending guard, and admission use the same idle-day rule.
 The guard keeps any higher established charges.
-The ledger and hours table exclude a closed Hana exposure only when its START record has a valid `start_refusal_code`.
+The ledger excludes a closed Hana exposure only when its START record has a valid `start_refusal_code`.
 A possible start or an observed acceptance in any generation of the exposure keeps the full exposure.
 Legacy cancellations and stopped states retain the full exposure when the journal has no refusal code.
 Reports keep the existing reconciliation floors.
@@ -759,11 +821,6 @@ The pane displays all other counted bills as “Billed, not final”.
 The pane displays other days as “Estimate”.
 An estimate can show the newest valid AWS amount in `aws_amount_so_far` while the day remains unsettled.
 The tooltip labels this value “AWS amount so far”.
-The pane's “Time on AWS” row reads `run_cost.hana_billed_hours` for one UTC day.
-The reader returns billed Spot hours for Hana's configured region and machine types.
-The file name, day label, and bounds must match the requested full UTC day.
-A valid bill with no matching usage gives zero hours.
-A missing or damaged bill gives no record.
 Missing cost rows contribute zero.
 The configured allowance supplies the cost when no needed bill rows exist or the S3 share has no launch count.
 The spending limits do not change.
@@ -945,13 +1002,12 @@ It uses `run_cost.hours_checks` over the days with a bill in the configured wind
 When a higher bill exceeds the limit, the answer sums the displayed differences for those rows and gives their count.
 If only lower bills exceed the limit, the answer sums the displayed differences for those rows and gives their count.
 If all comparisons pass, the answer gives the total billed hours and the total recorded hours.
-If the answer is “No” and the displayed billed total is higher, a second sentence explains the limit and the Hana allowance.
+If the answer is “No” and the displayed billed total is higher, a second sentence gives the limit above each row's recorded hours.
 The visible table includes only higher bills that exceed the limit.
 The closed “All rows” control opens a table for every type and region with hours in the selected regions.
 The tables show billed hours, recorded hours and the signed difference to one decimal place.
 The difference subtracts the full values before rounding.
 If a marked difference or its sum rounds to zero, it shows as “less than 0.1 hours.”
-The Hana reserved column shows the hours set aside for Hana where the check uses them.
 If the bill for a row is due, the billed hours and the difference show a dash in “All rows.”
 The hours tables show checks for configured regions.
 
@@ -972,12 +1028,30 @@ Month to date is the sum of the day cards of the month; the monthly limit counts
 The day is the UTC day.
 The hourly buildlog run collects AWS readings and publishes the page.
 `/tune`, main synchronization, publish setup and promotion start the AWS page reader when they change its configuration.
-The reader republishes from the saved readings.
+The reader uses saved data for the price, quota and spending tables.
 The reader uses `aws_page.conf`, `aws_target.conf`, `build_steps.conf`, `cloud_gate.conf`, `console.conf` and `user_zone.conf`.
 Changes to `aws_target.conf`, `build_steps.conf` and `cloud_gate.conf` also request a Builds report refresh on its next feed cycle.
 After each push to main, `.claude/config/post_push.sh` publishes it again
 when the push changes the page code and the pushing checkout is at the pushed commit, as the promotion step's ~/.claude is.
-The Prices and quotas card follows the Spend card.
+The Image storage card follows the Spend card (List 2478).
+It shows each owned `hana` and `claude_commands` image in the configured Spot regions.
+It shows the region code, region name, snapshot size in GiB, and image age in UTC days.
+It marks a copy as Replaced when a removal record names the copy and AWS still lists it.
+The page uses the scaler to read images with the deployment tag and their Standard snapshots.
+It also reads legacy CPU gate images by their saved IDs.
+The publisher keeps each successful regional read for 24 hours and reads again when the saved image IDs change.
+The hourly buildlog and image deployment commands start the publisher.
+Last read shows the time of the image read in the user's zone.
+Read now starts the same image read and refreshes the table.
+A failed read shows an error for that region. The next publish reads that region again.
+Day, Week, Month and Year show costs by UTC period.
+The estimate divides the monthly snapshot price by the days in each month.
+The estimate counts the image's creation day through the current day.
+All periods use the same rounded daily balances. The Total sums the displayed costs.
+CPU gate deployment records monthly prices from the AWS Price List in the cost ledger.
+The table also uses saved prices for old Hana images.
+A copy with no recorded cost shows `no price` in each cost column.
+The Prices and quotas card follows the Image storage card.
 Each successful regional Spot reading saves all requested instance types in `requested_types`.
 A failed read preserves the prior regional reading and its requested types.
 The card uses the regional snapshot's `requested_types` list to classify missing prices.
@@ -1301,10 +1375,14 @@ It makes no quota request, paid API call, or local state write.
 The plan identity policy grants both read actions in `ReadSetupInputs`.
 `down` searches configured regions and regions in the saved manifest and stack records.
 It terminates boxes before it deletes their regional stacks.
-Then it deletes copied images, the Ohio CPU gate image, and their snapshots.
-`remove-images` switches the home gates to the official image and deletes the Ohio CPU image and snapshot.
-It keeps regional stacks and copied images. The next approved `up` removes those CPU copies unless it selects replacements.
-Copied image records permit cleanup after an interrupted deployment.
+Image removal requires `--image-removal-list FILE`.
+Put one approved EC2 image name on each line.
+The command prints the image name, region, and reason for each image it keeps.
+It saves the records for kept images and records the snapshots before it deregisters an image.
+Run `down` again with the list to remove a kept gate image after the stacks are gone.
+`remove-images` switches the home gates to the official image if the list names the current home image.
+It removes the named home gate and former builder images and their snapshots.
+It keeps regional stacks and reports each CPU image it keeps outside the home region.
 
 ### Deploy the CPU gate image
 
@@ -1333,14 +1411,21 @@ The source snapshot size comes from `FullSnapshotSizeInBytes`.
 The AWS Price List provides each regional rate.
 
 Approved `up` uses the existing regional image copy path for each configured region outside Ohio.
-The scaler policy permits both sets of AMIs until the regional stacks are ready and the launch record names the new AMIs.
-Then the command removes the old permissions.
-It deregisters recorded superseded CPU AMIs only in regions where the manifest names a replacement.
-The replacement is the CPU AMI if the manifest names one in that region. Otherwise, it is the official AMI.
-After home image removal, approved `up` keeps any remaining Ohio CPU image records.
-The command keeps the cost of the previous snapshots in the fixed inventory until cleanup.
+It keeps the CPU image that a region uses unless the removal list names that image.
+If the registration is missing or the packages differ, `up` checks both the launch record and the saved image records.
+It also checks pending copy requests that have a saved copy token.
+It refuses before it changes AWS resources if the removal list omits a saved CPU image.
+Run the image step or include the old image name in the removal list.
+The scaler policy permits both images until the regional stacks are ready and the launch record names the replacement.
+Then the command removes the old permissions and removes the named superseded CPU images and their snapshots.
+The fixed inventory includes the cost of every recorded snapshot until cleanup.
 Run the same approved `up` command again if a copy or deletion stops before completion.
 Running instances retain their own root volumes during this cleanup.
+Both image steps print the image status of each configured region and the total available.
+`gate-image` counts the Ohio registration and deployed copies only when EC2 reports them as available for the live packages.
+If EC2 cannot read a region's image, `gate-image` reports the region as unknown.
+It prints the total and returns the first error.
+`up` exits with status 1 when any configured region lacks a CPU image for the live packages.
 The launch templates keep the official image for paired trials, GPU trials, and CPU gates without a recorded copy.
 If the package list changes, CPU gates fetch the configured tools until the new image is deployed.
 The CPU image supplies local tool paths at boot.
@@ -1354,6 +1439,13 @@ It checks the account, saved StackIds, regional gate resources, instances, and p
 It refuses if the gate manifest still lists a region to retire.
 It deletes by StackId and checks CloudFormation for `DELETE_COMPLETE`.
 It prints storage counts before and after deletion and removes verified entries from both regional stack records.
+
+### Remove the old Hana snapshots
+
+`deploy.py remove-hana-snapshots` uses the admin passphrase to list the two old Hana snapshots in Ohio.
+It shows each snapshot's size, start time, and image references.
+With `--approve-destroy`, the command holds the account stack lock during the check and deletion.
+If either snapshot has an image reference, the command refuses both deletions.
 
 ## GPU size trial
 
@@ -1691,7 +1783,6 @@ After a failed read, the feed tries again on the next reading.
 
 A CPU gate row shows the box type pin or the only eligible configured type before selection.
 The gate's `launch.json` supplies the selected type before launch and the launched type after launch.
-The kept Hana CPU row uses the type in `hana/setup.json` for the assigned instance.
 The Machine cell shows `—` when the type is unknown.
 
 - `check`, `build` and `doc` run `cargo check`, `cargo build` and `cargo doc` on a standard Spot box.

@@ -39,7 +39,7 @@ from scripts.lib.atomic_file import atomic_sample
 from scripts.lib.copy_record import COPY_ERROR_STATUS as COPY_ERROR_STATUS, CopyError as CopyError
 from scripts.lib.proc_text import read_proc_text
 from scripts.lib.process_stat import PROC_ROOT, process_fields
-from scripts.production import staff
+from scripts.production import hold_words, staff
 from scripts.production.staff import StaffId
 from scripts.lib.test_phase import (CallRecord as CallRecord, NoCallRecord as NoCallRecord,
                                    TestPhaseChargeUse as TestPhaseChargeUse)
@@ -194,9 +194,9 @@ class PeakHold:
 @dataclass(frozen=True)
 class GpuTestSlots:
     """Limit the local test steps of GPU repositories that run at once on this host."""
-    slots: int | None
+    slots: int
     repositories: frozenset[str]
-    by_repository: Mapping[str, int | None] = field(default_factory=dict[str, int | None], kw_only=True)
+    by_repository: Mapping[str, int] = field(default_factory=dict[str, int], kw_only=True)
 
     def holds(self, repository: str, step: str) -> bool:
         return repository in self.repositories and step in TEST_BINARY_STEPS
@@ -204,7 +204,7 @@ class GpuTestSlots:
     def count_key(self, repository: str) -> str:
         return repository if self.by_repository else ""
 
-    def limit(self, repository: str) -> int | None:
+    def limit(self, repository: str) -> int:
         return self.by_repository.get(repository, self.slots)
 
 
@@ -232,7 +232,7 @@ class RepositoryRunLimit:
 @dataclass(frozen=True)
 class RepositoryRunLimits:
     """Limit concurrent local runs by machine and repository."""
-    by_machine_and_repository: Mapping[str, int | None] = field(default_factory=dict[str, int | None])
+    by_machine_and_repository: Mapping[str, int] = field(default_factory=dict[str, int])
     exempt_unit: str = ""
     configured: bool = field(default=False, kw_only=True)
     enabled: bool = field(default=True, kw_only=True)
@@ -265,8 +265,9 @@ class RepositoryRunLimits:
             return NoRepositoryRunLimit()
         key = (self.local_lane_key(repository) if self.configured
                else f"{conf.host_key_name(machine)}.{repository}")
-        maximum = self.by_machine_and_repository.get(key, 0 if self.configured else None)
-        return NoRepositoryRunLimit() if maximum is None else RepositoryRunLimit(maximum)
+        if key in self.by_machine_and_repository:
+            return RepositoryRunLimit(self.by_machine_and_repository[key])
+        return RepositoryRunLimit(0) if self.configured else NoRepositoryRunLimit()
 
 
 @dataclass(frozen=True)
@@ -1340,6 +1341,7 @@ class HomeHeld:
     """A step waits for the release of a natedev hold."""
     holder: str
     purpose: str
+    words: hold_words.HoldWords | hold_words.WordsNotRecorded = hold_words.WordsNotRecorded()
 
 HeadCause = (MemoryPressure | PressureUnavailable | ReadingUnavailable | StartSpacingWait | NeedsMemory | EstimateExpired
              | BehindHead | GpuSlotWait | RunLimitWait | ReadyForAdmission | BuildSpaceHold | placement.CargoFolderWait)
@@ -1383,6 +1385,8 @@ def gpu_slot_text(wait: GpuSlotWait) -> str:
 
 
 def run_limit_text(wait: RunLimitWait) -> str:
+    if wait.limit == 0:
+        return f"the {wait.repository} lane on {wait.machine} is 0"
     return f"{wait.used} of {wait.limit} {wait.repository} runs on {wait.machine}"
 
 
@@ -2304,7 +2308,7 @@ def read_memory_config(*, report: bool = True,
                 }
                 gpu_lanes = {name: target_config.lane_count(limit) for name, limit in
                              target_config.repository_lanes(registry, "natedev", gpu_tests=True).items()}
-                gpu_tests = GpuTestSlots(None, frozenset(gpu_lanes), by_repository=gpu_lanes)
+                gpu_tests = GpuTestSlots(0, frozenset(gpu_lanes), by_repository=gpu_lanes)
                 exempt_unit = registry.value(target_config.LANE_EXEMPT_UNIT_KEY, str, default="")
                 repository_runs = RepositoryRunLimits(run_limits, exempt_unit, configured=True,
                     enabled=target_config.target_enabled(registry, "natedev"))

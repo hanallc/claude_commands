@@ -1462,8 +1462,8 @@ def run_module(config_log: Path | NoConfigReadLog, run_root: Path, violation_log
             suite = unittest.defaultTestLoader.loadTestsFromNames(names)
             from scripts.lib import build_folders
 
-            # The guest host home is for this runner's folders. A test uses its own fixture home.
-            with build_folders.without_guest_publication_home():
+            # The guest roots and host home are for this runner's folders. A test uses its own fixture state.
+            with build_folders.without_guest_runner_state():
                 result = TimedRunner(warnings=None if cast(list[str], sys.warnoptions) else "default").run(suite)
             if used_log:
                 log_imports(roots, used_log)
