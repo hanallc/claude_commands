@@ -477,6 +477,24 @@ class ForYouTests(unittest.TestCase):
         self.assertIn("<dt>Requested</dt>", markup)
         self.assertIn('<time datetime="2026-11-19T01:00:00+00:00">Nov 18, 2026, 17:00 PST</time>', markup)
 
+    def test_stored_action_with_a_bad_creation_time_shows_not_recorded(self) -> None:
+        key = self.add_action("github-access")
+        other = self.add_action("other")
+        saved = self.store.get(key)
+        path = self.store.folder / f"{key.removeprefix('action/')}.json"
+        for value in ("bad time", "2026-11-19T01:00:00", None):
+            with self.subTest(value=value):
+                _ = path.write_text(json.dumps({**saved.record_fields(), "created_at": value}), encoding="utf-8")
+                with patch.object(github_unlock, "has_warm_observation_after") as observation:
+                    snapshot = for_you.read_for_console()
+                observation.assert_not_called()
+                self.assertEqual(snapshot.unavailable, ())
+                self.assertEqual(snapshot.open_count, for_you.KnownOpenCount(2))
+                rows = {row.key: row for row in snapshot.open_rows}
+                self.assertEqual(set(rows), {key, other})
+                self.assertIn("<dt>Requested</dt><dd>Not recorded</dd>", for_you_page.card(rows[key]))
+                self.assertIn('<dt>Requested</dt><dd><time datetime="', for_you_page.card(rows[other]))
+
     def complete_need(self, machine: need.Machine = "natedev", *, commit: str = "c" * 40,
                       reason: str = "Apply completed settings.", at: str = "2026-11-17T12:00:00Z") -> Path:
         need.add_need(machine, commit, reason, "console", "staff-a")

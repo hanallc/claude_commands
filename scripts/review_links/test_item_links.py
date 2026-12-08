@@ -2,12 +2,25 @@
 
 import re
 import unittest
+from html import escape
 from time import process_time
 
 from scripts.review_links import item_links, list_page
 
 
 class ItemLinkTests(unittest.TestCase):
+    def test_css_colors_after_quoted_values_stay_plain(self) -> None:
+        css = """background: url("hero.png") #222; border-color: 'current' #2222; color: #22222222"""
+        targets = {number: item_links.ItemLinkTarget("keeper", number, f"Item {number}", False)
+                   for number in (222, 2222, 22222222)}
+        for declaration in (css, escape(css)):
+            with self.subTest(declaration=declaration):
+                markup = f"<p>Use {declaration}. See #222.</p>"
+                self.assertEqual(tuple(item_links.reference_numbers(markup)), (222,))
+                linked = item_links.link_html(markup, targets.get, item_links.ItemLinkLocation.REVIEW_DIALOG)
+                self.assertEqual(re.findall(r'<a [^>]+>([^<]+)</a>', linked), ["#222"])
+                self.assertEqual(re.sub(r'<a [^>]+>([^<]+)</a>', r'\1', linked), markup)
+
     def test_only_the_issue_that_names_a_list_item_links(self) -> None:
         markup = ('<p>See issue #2461. Keep border: 1px solid #222, fill=&quot;#222&quot;, '
                   'bug #12 and step #2. Outline: medium solid #222. **bug** #12. '

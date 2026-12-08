@@ -9,9 +9,9 @@ import subprocess
 import tempfile
 import time
 import unittest
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator, Iterator
 from dataclasses import replace
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -390,16 +390,9 @@ class RefusedActionTests(RefusedActionFixture):
 
         paths = sorted(record.path for record in closed)
         visited: list[Path] = []
-        glob = Path.glob
         file = update_registration.file_open_refusal_in_studio
         clock = 0.0
         slow_closed = True
-
-        def closed_paths_first(folder: Path, pattern: str) -> Iterator[Path]:
-            if folder == opened.path.parent and pattern == "question-*-refusal-*.md":
-                yield from (*paths, opened.path)
-            else:
-                yield from glob(folder, pattern)
 
         def monotonic() -> float:
             return clock
@@ -411,7 +404,7 @@ class RefusedActionTests(RefusedActionFixture):
                 clock += 11
             file(record, members)
 
-        with (patch.object(Path, "glob", closed_paths_first), patch.object(time, "monotonic", monotonic),
+        with (patch.object(time, "monotonic", monotonic),
               patch.object(update_registration, "file_open_refusal_in_studio", record_filing)):
             self.scan()
             self.assertEqual(visited, [opened.path, paths[0]])
@@ -446,13 +439,6 @@ class RefusedActionTests(RefusedActionFixture):
         open_times: list[float] = []
         clock = 0.0
         read_seconds = 0.3
-        glob = Path.glob
-
-        def closed_paths_first(folder: Path, pattern: str) -> Iterator[Path]:
-            if folder == opened[0].parent and pattern == "question-*-refusal-*.md":
-                yield from (*closed, *opened)
-            else:
-                yield from glob(folder, pattern)
 
         def read_record(path: Path, owner: str = "") -> update_registration.QuestionRecord:
             nonlocal clock
@@ -463,8 +449,7 @@ class RefusedActionTests(RefusedActionFixture):
                 open_times.append(clock)
             return read(path, owner)
 
-        with (patch.object(Path, "glob", closed_paths_first),
-              patch.object(time, "monotonic", side_effect=lambda: clock),
+        with (patch.object(time, "monotonic", side_effect=lambda: clock),
               patch.object(issues, "frontmatter", wraps=issues.frontmatter) as probe_header,
               patch.object(update_registration, "read_question_record", side_effect=read_record),
               patch.object(update_registration, "file_open_refusal_in_studio")):
@@ -476,12 +461,45 @@ class RefusedActionTests(RefusedActionFixture):
             self.assertNotIn(path, probed)
         seen.clear()
         read_seconds = 0.01
-        with (patch.object(Path, "glob", closed_paths_first),
-              patch.object(time, "monotonic", side_effect=lambda: clock),
+        with (patch.object(time, "monotonic", side_effect=lambda: clock),
               patch.object(update_registration, "read_question_record", side_effect=read_record),
               patch.object(update_registration, "file_open_refusal_in_studio")):
             self.scan()
         self.assertEqual(seen, [*opened, *closed[1:]])
+
+    def test_scan_stops_a_slow_question_listing_at_the_closed_deadline(self) -> None:
+        _ = (self.root / "config/the_list.conf").write_text(
+            "# range: 0.001..\nrefusal_repair.closed_seconds=0.25\n", encoding="utf-8")
+        with patch.object(answer_sources, "file_saved_question"):
+            self.call("open", "mv old new", NOW - MINUTE)
+            self.file("open")
+        opened, = self.questions()
+        questions = opened.path.parent
+        for index in range(6):
+            _ = (questions / f"unrelated-{index}.md").touch()
+        clock = 0.0
+        listed: list[str] = []
+        scandir = os.scandir
+
+        def slow_entries(entries: Iterator[os.DirEntry[str]]) -> Iterator[os.DirEntry[str]]:
+            nonlocal clock
+            for entry in entries:
+                listed.append(entry.name)
+                clock += 0.1
+                yield entry
+
+        @contextmanager
+        def scan_directory(path: Path) -> Generator[Iterator[os.DirEntry[str]]]:
+            with scandir(path) as entries:
+                yield slow_entries(entries) if path == questions else entries
+
+        with (patch.object(os, "scandir", side_effect=scan_directory),
+              patch.object(time, "monotonic", side_effect=lambda: clock),
+              patch.object(update_registration, "file_open_refusal_in_studio") as file):
+            self.scan()
+        file.assert_called_once_with(opened, self.members)
+        self.assertEqual(len(listed), 3)
+        self.assertAlmostEqual(clock, 0.3)
 
     def test_scan_discovers_a_legacy_open_question_across_bounded_batches(self) -> None:
         _ = (self.root / "config/the_list.conf").write_text(

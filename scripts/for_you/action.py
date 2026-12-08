@@ -8,7 +8,7 @@ import os
 import re
 import sys
 from collections.abc import Callable
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import InitVar, asdict, dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from enum import Enum
 from pathlib import Path
@@ -141,8 +141,9 @@ class UserAction:
     decision: WordDecision | None = None
     tab: str = ""
     item: ActionListItem | NoActionListItem = NoActionListItem.ABSENT
+    allow_invalid_created_at: InitVar[bool] = False
 
-    def __post_init__(self) -> None:
+    def __post_init__(self, allow_invalid_created_at: bool) -> None:
         identifier = action_id(self.key)
         if self.key != f"action/{identifier}" or type(self.version) is not int or self.version != 1:
             raise ActionStoreError("Unsupported action key or version.")
@@ -160,11 +161,20 @@ class UserAction:
             raise ActionStoreError("cwd: provide an absolute path on the target machine.")
         if self.status not in ("open", "done", "withdrawn") or self.completion not in ("manual", "automatic"):
             raise ActionStoreError("Unsupported action status or completion method.")
-        created, updated = self._time(self.created_at), self._time(self.updated_at)
-        if updated < created:
+        try:
+            created = self._time(self.created_at)
+        except ValueError:
+            if not allow_invalid_created_at:
+                raise
+            created = None
+            object.__setattr__(self, "created_at", "")
+        updated = self._time(self.updated_at)
+        if created is not None and updated < created:
             raise ActionStoreError("The update time precedes the creation time.")
         if self.status == "done":
-            if self._time(self.completed_at) < created or not self.evidence.strip() or self.withdraw_reason:
+            completed = self._time(self.completed_at)
+            if ((created is not None and completed < created)
+                    or not self.evidence.strip() or self.withdraw_reason):
                 raise ActionStoreError("A done action requires a completion time and evidence.")
         elif self.completed_at or self.evidence:
             raise ActionStoreError("Only a done action can hold completion evidence.")
@@ -192,7 +202,7 @@ class UserAction:
         return parsed
 
     @classmethod
-    def decode(cls, text: str) -> UserAction:
+    def decode(cls, text: str, *, allow_invalid_created_at: bool = False) -> UserAction:
         """Validate a stored record before it enters the action model."""
         value = cast(object, json.loads(text))
         if not isinstance(value, dict):
@@ -206,6 +216,8 @@ class UserAction:
                      "dedupe_key", "status", "created_at", "updated_at", "completed_at", "completion", "evidence",
                      "withdraw_reason", "tab"):
             item = fields.get(name, "" if name == "tab" else None)
+            if name == "created_at" and allow_invalid_created_at and not isinstance(item, str):
+                item = ""
             if not isinstance(item, str):
                 raise ActionStoreError(f"{name}: expected text.")
             text_fields[name] = item
@@ -217,7 +229,7 @@ class UserAction:
                    text_fields["created_at"], text_fields["updated_at"], text_fields["completed_at"],
                    cast(ActionCompletion, text_fields["completion"]), text_fields["evidence"],
                    text_fields["withdraw_reason"], WordDecision.decode(decision) if decision is not None else None,
-                   text_fields["tab"], list_item)
+                   text_fields["tab"], list_item, allow_invalid_created_at=allow_invalid_created_at)
 
 
 @dataclass(frozen=True)
@@ -227,7 +239,8 @@ class ActionStore:
     folder: Path = field(default_factory=actions_folder)
 
     def list(self, *, watch: Callable[[Path], None] | None = None,
-             skipped: Callable[[Path, Exception], None] | None = None) -> tuple[UserAction, ...]:
+             skipped: Callable[[Path, Exception], None] | None = None,
+             allow_invalid_created_at: bool = False) -> tuple[UserAction, ...]:
         """Read every retained action or report the damaged source."""
         if watch is not None:
             watch(self.folder)
@@ -242,7 +255,8 @@ class ActionStore:
             try:
                 if watch is not None:
                     watch(path)
-                record = UserAction.decode(path.read_text(encoding="utf-8"))
+                record = UserAction.decode(path.read_text(encoding="utf-8"),
+                                           allow_invalid_created_at=allow_invalid_created_at)
                 if path.stem != action_id(record.key):
                     raise ActionStoreError("The filename does not match the action key.")
                 records.append(record)

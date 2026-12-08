@@ -580,7 +580,7 @@ def complete_github_actions(store: ActionStore, records: tuple[UserAction, ...])
     now = datetime.now(timezone.utc)
     completed: dict[str, UserAction] = {}
     for record in records:
-        if record.status != "open" or action_card_kind(record) is not GITHUB_ACCESS_CARD:
+        if record.status != "open" or not record.created_at or action_card_kind(record) is not GITHUB_ACCESS_CARD:
             continue
         filed = datetime.fromisoformat(record.created_at)
         if not github_unlock.has_warm_observation_after(record.machine, filed, now=now):
@@ -611,11 +611,9 @@ def _read_actions(watch: need.SourceWatch | None, unavailable: list[UnavailableS
     with _actions_lock:
         folder = store.folder.absolute()
         try:
-            if skipped_action is None:
-                # A caller without a skip hook needs every action: one damaged file makes the store unavailable.
-                records = store.list() if watch is None else store.list(watch=watch.watch)
-            else:
-                records = store.list(watch=watch.watch if watch is not None else None, skipped=skip_action)
+            records = store.list(watch=watch.watch if watch is not None else None,
+                                 skipped=skip_action if skipped_action is not None else None,
+                                 allow_invalid_created_at=True)
         except (OSError, ValueError, RecursionError) as error:
             unavailable.append(UnavailableSource("actions", str(error)))
             if folder in _confirmed_open_actions:

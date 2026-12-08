@@ -40,13 +40,17 @@ _NON_ITEM_HASH = re.compile(
     + _FORMATTED_SPACE + r"(?P<hash>\#[0-9]+)(?!\w)",
     re.IGNORECASE,
 )
+_CSS_QUOTED_VALUE = (
+    r"""(?:"[^"<\r\n]*+"|'[^'<\r\n]*+'"""
+    + r"|(?P<quote>&(?:quot|apos|[#](?:34|39|x22|x27));)(?:(?!(?P=quote))[^<\r\n])*+(?P=quote))"
+)
 _CSS_DECLARATION = re.compile(
     r"""
     (?<![\w#&-])(?:(?:-[a-z]+-)?(?:background(?:-image)?|color|border(?:-[\w-]+)?|outline|fill|stroke
         |column-rule|box-shadow|filter|text-(?:shadow|decoration|emphasis|stroke)|[\w-]+-color)|--[\w-]+)
     [ \t]*:\s*
     (?P<values>(?:(?!\b(?:and|or|see|read|item|list|issue)\b|\.(?:\s|$))
-        [\w#\s.,%()+/*~-]|""" + _INLINE_FORMAT + r""")*)
+        [\w#\s.,%()+/*~-]|""" + _INLINE_FORMAT + "|" + _CSS_QUOTED_VALUE + r""")*)
     """,
     re.IGNORECASE | re.VERBOSE,
 )

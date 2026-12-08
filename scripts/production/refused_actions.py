@@ -14,6 +14,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
+from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import BinaryIO, NotRequired, TypedDict, cast
 
@@ -539,6 +540,28 @@ def _repair_questions(job: RefusalScan, members: staff.StaffSnapshot) -> None:
     _repair_other_questions(job.folder, members, opened, limit, cutoff)
 
 
+def _repair_paths(root: Path, subfolder: str, pattern: str, deadline: float) -> list[Path] | None:
+    """Read the paths in order if the scan has enough time."""
+    paths: list[Path] = []
+    try:
+        with os.scandir(root) as owners:
+            for owner in owners:
+                if time.monotonic() >= deadline:
+                    return None
+                try:
+                    with os.scandir(root / owner.name / subfolder) as entries:
+                        for entry in entries:
+                            if time.monotonic() >= deadline:
+                                return None
+                            if fnmatchcase(entry.name, pattern):
+                                paths.append(Path(entry.path))
+                except OSError:
+                    continue
+    except OSError:
+        pass
+    return sorted(paths) if time.monotonic() < deadline else None
+
+
 def _repair_open_questions(folder: Path, members: staff.StaffSnapshot, deadline: float) -> set[Path]:
     """Check sources that have the same version as a known open question."""
     cursor = folder / ".next-open-refusal"
@@ -546,7 +569,9 @@ def _repair_open_questions(folder: Path, members: staff.StaffSnapshot, deadline:
         following = Path(cursor.read_text(encoding="utf-8").rstrip("\n"))
     except FileNotFoundError:
         following = Path()
-    markers = sorted((folder / "open-questions").glob("*/*.md"))
+    markers = _repair_paths(folder / "open-questions", "", "*.md", deadline)
+    if markers is None:
+        return set()
     paths = [record_store.default_question_folder(staff.StaffId(marker.parent.name)) / marker.name for marker in markers]
     start = next((index for index, path in enumerate(paths) if path >= following), 0)
     opened: set[Path] = set()
@@ -584,12 +609,10 @@ def _repair_other_questions(folder: Path, members: staff.StaffSnapshot, opened: 
         last = Path(cursor.read_text(encoding="utf-8").rstrip("\n"))
     except FileNotFoundError:
         last = Path()
-    paths: list[Path] = []
-    for questions in record_store.owner_state_paths(record_store.state_root(), "questions"):
-        if time.monotonic() >= deadline:
-            return
-        paths.extend(path for path in questions.glob("question-*-refusal-*.md") if path not in opened)
-    paths.sort()
+    listed = _repair_paths(record_store.state_root(), "questions", "question-*-refusal-*.md", deadline)
+    if listed is None:
+        return
+    paths = [path for path in listed if path not in opened]
     start = next((index for index, path in enumerate(paths) if path > last), 0)
     latest = None
     for offset in range(min(len(paths), limit)):
