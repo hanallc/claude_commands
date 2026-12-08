@@ -24,7 +24,7 @@ from uuid import uuid4
 from unittest import mock
 
 from scripts.agents import remote, stop_results
-from scripts.lib import conf
+from scripts.lib import conf, file_lock
 from scripts.lib.test_models_registry import write_registry
 from scripts.whoami import quota_alert_test_support as support
 from scripts.whoami import quota_alert, quota_state
@@ -157,10 +157,34 @@ class WeeklyZeroHardStopTests(support.CodexZeroEpisodeFixture):
         test = fixture_member("unit", name="i1716-fixture-quota-unit", parent=parent.id)
         test = staff.publish_owner(test, test.current_session, "codex", "natedev", started_at=self.now)
         signals: list[int] = []
+        require_owner = staff.require_current_owner
+        stop_account = accounts.quota_stop_account
 
-        def recover(owner: staff.StaffOwner, _record: staff.StaffSnapshot, _home: Path, _now: datetime) -> bool:
+        def assert_reads_are_unlocked() -> None:
+            self.assertEqual(signals, [7])
+            self.assert_quota_state_unlocked()
+            with accounts.hold_workers_move_for_stop() as held:
+                self.assertIs(held, file_lock.LockResult.ACQUIRED)
+            with staff.slot_operation(test.id, test.name, join=False):
+                pass
+            claim_file = moves.latest_request_path("").parent.with_name("latest-requests.lock")
+            claim_file.parent.mkdir(parents=True, exist_ok=True)
+            with claim_file.open("a") as claim:
+                fcntl.flock(claim, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+        def read_owner(owner: staff.StaffOwner) -> None:
+            assert_reads_are_unlocked()
+            require_owner(owner)
+
+        def read_stop_account(family: Literal["claude", "codex"], path: Path, now: datetime) -> str:
+            assert_reads_are_unlocked()
+            return stop_account(family, path, now)
+
+        def recover(owner: staff.StaffOwner, _record: staff.StaffSnapshot, _home: Path, _now: datetime, *,
+                    mac_zero: bool = False) -> bool:
             self.assertEqual(owner.row, test)
             self.assertEqual(signals, [7])
+            self.assertFalse(mac_zero)
             self.assert_quota_state_unlocked()
             raise subprocess.TimeoutExpired("fixture account move", 1)
 
@@ -175,12 +199,16 @@ class WeeklyZeroHardStopTests(support.CodexZeroEpisodeFixture):
               mock.patch.object(remote, "local_machine", return_value="natedev"),
               mock.patch.object(codex_hard_stop, "pin_process", side_effect=pin),
               mock.patch.object(signal, "pidfd_send_signal", create=True, side_effect=record_signal),
+              mock.patch.object(staff, "require_current_owner", side_effect=read_owner) as authority,
+              mock.patch.object(accounts, "quota_stop_account", side_effect=read_stop_account) as capacity,
               mock.patch.object(accounts, "try_quota_member_move", side_effect=recover) as recovery):
             for pid, member in ((34001, live), (34002, test)):
                 _ = write_process(proc, pid, 1, b"/opt/codex", b"CODEX_HOME=" + os.fsencode(home))
                 self.write_rollout_descriptor(proc, pid, home, member.current_session)
             _ = self.alert(left=50, spare_accounts=((3, 50, "0"),))
         recovery.assert_called_once()
+        authority.assert_called_once()
+        capacity.assert_called_once()
         self.assertEqual(signals, [7, 8])
 
     def test_mac_claude_recovery_runs_after_live_stops_and_the_group_claim(self) -> None:

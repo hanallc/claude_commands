@@ -2611,6 +2611,16 @@ class AccountsTests(unittest.TestCase):
         encoded = json.dumps(document)
         self.assertEqual(decode_session_counts(encoded, "mac"), _older_decode_session_counts(encoded, "mac"))
 
+    def test_unreadable_claude_counts_keep_valid_codex_counts(self) -> None:
+        codex = {"workers": {"busy": 1, "idle": 0, "paused": 0, "exited": 0, "total": 1}}
+        document = {"machine": "mac", "at": RoleWriteTime.now(timezone.utc).isoformat(),
+                    "claude_registry_unreadable": True,
+                    "accounts": {"claude1": {"workers": {"total": "invalid"}}, "codex1": codex},
+                    "models": {"claude1": {"designer": "unreadable"}}}
+        encoded = json.dumps(document)
+        self.assertEqual(decode_session_counts(encoded, "mac"), _older_decode_session_counts(encoded, "mac"))
+        self.assertEqual(decode_session_counts(encoded, "mac")["accounts"], {"codex1": codex})
+
     def test_session_counts_during_both_decoder_upgrade_orders(self) -> None:
         hosts = ("natedev", "mac")
         home = self.home / ".claude1"

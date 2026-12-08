@@ -493,7 +493,7 @@ if TYPE_CHECKING:
 
 class AccountStopPolicy(Protocol):
     def try_quota_member_move(self, owner: staff.StaffOwner, record: staff.StaffSnapshot,
-                              home: Path | ClaudeConfigHome, now: datetime) -> bool: ...
+                              home: Path | ClaudeConfigHome, now: datetime, *, mac_zero: bool = False) -> bool: ...
 
     def quota_stop_account(self, family: AgentKind, home: Path | ClaudeConfigHome, now: datetime) -> str: ...
 
@@ -512,12 +512,12 @@ def _owner_stop_signal(home: Path | ClaudeConfigHome, agent: AgentKind,
                        processes: tuple[AccountStopProcess, ...], kill: Callable[[AccountStopProcess], None], *,
                        verify: Callable[[AccountStopProcess], None] | None = None,
                        recovery: frozenset[ProcessLifetime] = NO_RECOVERY_LEADERS,
-                       authorize: Callable[[], None] | None = None) -> QuotaStopPlan:
+                       authorization: MacStopAuthorization | LocalStop = LocalStop.REQUESTED) -> QuotaStopPlan:
     """Select legacy stops first. Recover only the test leaders from that pass."""
     from scripts.accounts import moves
     from scripts.agents import remote
     from scripts.herdr import herdr
-    from scripts.production import staff
+    from scripts.production import development_roles, staff
 
     if not processes:
         return QuotaStopPlan((), kill)
@@ -528,10 +528,17 @@ def _owner_stop_signal(home: Path | ClaudeConfigHome, agent: AgentKind,
     except staff.StaffUnreadable:
         return QuotaStopPlan(() if recovery else processes, kill)
 
+    mac_zero = isinstance(authorization, MacStopAuthorization)
+    if mac_zero and not any(development_roles.is_test_role(row.name)
+                            and isinstance(row.ownership, staff.RecordedOwnership)
+                            and row.ownership.family == agent for row in record.rows):
+        return QuotaStopPlan(() if recovery else processes, kill)
+
     policy = cast(AccountStopPolicy, cast(object, import_module("scripts.accounts.accounts")))
     owners: dict[ProcessLifetime, staff.StaffOwner | staff.OwnerFenced | staff.OwnerStopped] = {}
     unowned: dict[ProcessLifetime, str] = {}
     recovering: set[ProcessLifetime] = set()
+    refused: dict[ProcessLifetime, str] = {}
 
     @cache
     def local_host() -> str:
@@ -546,7 +553,7 @@ def _owner_stop_signal(home: Path | ClaudeConfigHome, agent: AgentKind,
                 identity = herdr.native_process(leader.pid, "codex").current_identity
             else:
                 identity = staff.runtime_id(leader.pid)
-        except (OSError, ValueError, staff.StaffRefused, HerdrFailure):
+        except (OSError, ValueError, staff.StaffRefused, HerdrFailure, subprocess.SubprocessError):
             continue
         if not identity:
             continue
@@ -560,13 +567,21 @@ def _owner_stop_signal(home: Path | ClaudeConfigHome, agent: AgentKind,
             owners[leader] = owner
             if (recovery and isinstance(owner, staff.StaffOwner)
                     and staff.worktree_host(owner.host) == local_host()):
-                if authorize is not None:
-                    authorize()
+                if isinstance(authorization, MacStopAuthorization):
+                    authorization.verify_before_signal()
                 try:
-                    if policy.try_quota_member_move(owner, record, home, datetime.now(timezone.utc)):
+                    if policy.try_quota_member_move(owner, record, home, datetime.now(timezone.utc), mac_zero=mac_zero):
                         recovering.add(leader)
                 except (OSError, ValueError, staff.StaffRefused, HerdrFailure, subprocess.SubprocessError) as error:
                     print(f"quota-alert: {owner.row.name}: account recovery failed: {error}", file=sys.stderr)
+                if leader not in recovering:
+                    # Read authority and quota before the signal callbacks take their locks.
+                    try:
+                        staff.require_current_owner(owner)
+                        if not mac_zero and not policy.quota_stop_account(agent, home, datetime.now(timezone.utc)):
+                            refused[leader] = "the account can spend credits or has capacity"
+                    except (OSError, ValueError, staff.StaffRefused, subprocess.SubprocessError) as error:
+                        refused[leader] = str(error)
         elif not recovery:
             unowned[leader] = identity
 
@@ -582,20 +597,14 @@ def _owner_stop_signal(home: Path | ClaudeConfigHome, agent: AgentKind,
             return
         if not isinstance(owner, staff.StaffOwner) or staff.worktree_host(owner.host) != local_host():
             raise PermissionError("the current owner is unavailable on this host")
-        try:
-            with staff.slot_operation(owner.staff_id, owner.row.name):
-                staff.require_current_owner(owner)
-                stop_due = policy.quota_stop_account(agent, home, datetime.now(timezone.utc))
-                if verify is not None:
-                    verify(process)
-                with moves.claim_lock():
-                    if isinstance(moves.member_move_claim(owner.staff_id, owner.native_session), moves.MemberMoveClaim):
-                        raise PermissionError("an account move owns the session")
-                if not stop_due:
-                    raise PermissionError("the account can spend credits or has capacity")
-                kill(process)
-        except (ValueError, staff.StaffRefused, subprocess.SubprocessError) as error:
-            raise PermissionError(str(error)) from error
+        if leader in refused:
+            raise PermissionError(refused[leader])
+        if verify is not None:
+            verify(process)
+        with moves.claim_lock():
+            if isinstance(moves.member_move_claim(owner.staff_id, owner.native_session), moves.MemberMoveClaim):
+                raise PermissionError("an account move owns the session")
+        kill(process)
 
     if recovery:
         return QuotaStopPlan(tuple(process for process in processes if process.leader in owners), guarded)
@@ -1201,7 +1210,7 @@ def _stop_mac(home: Path | ClaudeConfigHome, agent: AgentKind,
             reader.kill(target)
 
         plan = (_owner_stop_signal(home, agent, tuple(checked), signal_match, recovery=frozenset(recovery),
-                                   authorize=authorization.verify_before_signal)
+                                   authorization=authorization)
                 if isinstance(authorization, MacStopAuthorization) else QuotaStopPlan(tuple(checked), signal_match))
         report = _signal_matches(plan.processes, plan.signal, before_signal, after_signals)
         pending = set(report.killed)

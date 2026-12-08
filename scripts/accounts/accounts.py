@@ -2176,7 +2176,7 @@ def quota_recovery_target(row: staff.StaffRow, record: staff.StaffSnapshot, fami
 
 
 def try_quota_member_move(owner: staff.StaffOwner, record: staff.StaffSnapshot,
-                          home: Path | agent_accounts.ClaudeConfigHome, now: datetime) -> bool:
+                          home: Path | agent_accounts.ClaudeConfigHome, now: datetime, *, mac_zero: bool = False) -> bool:
     """Try same-family recovery for the owner of a verified quota stop process."""
     from scripts.production import staff
     from scripts.whoami import quota_state
@@ -2186,7 +2186,7 @@ def try_quota_member_move(owner: staff.StaffOwner, record: staff.StaffSnapshot,
         return False
     if isinstance(moves.member_move_claim(row.id, owner.native_session), moves.MemberMoveClaim):
         return True
-    source = quota_stop_account(family, home, now)
+    source = quota_stop_account(family, home, now, mac_zero=True) if mac_zero else quota_stop_account(family, home, now)
     if not source:
         return False
     staff.require_current_owner(owner)
@@ -2214,15 +2214,17 @@ def account_quota_available(family: member_launch.Family, label: str, home: Path
 
 
 def quota_stop_account(family: member_launch.Family, home: Path | agent_accounts.ClaudeConfigHome,
-                       now: datetime) -> str:
-    """Return the numbered account when a fresh reading authorizes a stop."""
+                       now: datetime, *, mac_zero: bool = False) -> str:
+    """Return the numbered account when the quota reading or Mac request authorizes a stop."""
     if family == "claude":
         identity = account_identity(home)
-        if isinstance(identity, agent_accounts.NumberedAccount) and isinstance(refusals.claude_weekly_credit_block(
+        if isinstance(identity, agent_accounts.NumberedAccount) and (mac_zero or isinstance(refusals.claude_weekly_credit_block(
                 agent_accounts.claude_credits_setting(identity.label),
-                refusals.stored_reading("claude", identity.login, now), now), KnownReset):
+                refusals.stored_reading("claude", identity.login, now), now), KnownReset)):
             return identity.label
     elif isinstance(home, Path) and isinstance(identity := agent_accounts.codex_account(home), agent_accounts.KnownCodexAccount):
+        if mac_zero:
+            return identity.label
         reading = refusals.stored_reading("codex", identity.login, now)
         if (isinstance(agent_accounts.codex_credits_setting(identity.label), agent_accounts.CreditsOff)
                 and isinstance(reading, (FreshReading, StaleReading)) and isinstance(reading.weekly, ReadingWindow)
@@ -8983,7 +8985,8 @@ def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, inc
                 activity = session_state.LiveActivity(process.activity)
             elif not test_producer:
                 home = member.home.path if isinstance(member.home, staff.SessionHome) else agent_accounts.observe_workers_home()
-                if not isinstance(home, Path):
+                if isinstance(home, agent_accounts.NoWorkersHome):
+                    session_lines.append(f"producer {member.name}: {home.reason}")
                     continue
                 directory = home
             else:
@@ -9208,8 +9211,11 @@ def _decode_model_count(value: object, total: int, prefix: str = "") -> list[Ses
 
 
 def _validate_job_metadata(counts: Mapping[str, Mapping[str, RoleSessionCountsDocument]],
-                           models: Mapping[str, object], names: Mapping[str, object]) -> None:
+                           models: Mapping[str, object], names: Mapping[str, object], *,
+                           claude_registry_unreadable: bool) -> None:
     for label in models.keys() | names.keys():
+        if claude_registry_unreadable and label.startswith("claude"):
+            continue
         model_roles = _model_fields(models.get(label))
         name_roles = _model_fields(names.get(label))
         for role in DOCUMENT_ROLES:
@@ -9250,6 +9256,8 @@ def _decode_session_counts(text: str, machine: str) -> MachineSessionCounts:
     for label, roles in cast(dict[str, object], accounts).items():
         if not re.fullmatch(r"(?:claude|codex)[1-9][0-9]*", label) or not isinstance(roles, dict):
             raise ValueError("invalid account counts")
+        if claude_registry_unreadable and label.startswith("claude"):
+            continue
         checked[label] = {}
         for role, raw in cast(dict[str, object], roles).items():
             if role not in (*MODEL_ROLES, *DOCUMENT_ROLES, "spare") or not isinstance(raw, dict):
@@ -9266,9 +9274,7 @@ def _decode_session_counts(text: str, machine: str) -> MachineSessionCounts:
             checked[label][role] = RoleSessionCountsDocument(busy=busy + starting, idle=idle - starting, paused=paused, exited=exited, total=total)
     payload = _model_fields(fields.get("models"))
     names_payload = _model_fields(fields.get("unknown_model_names"))
-    _validate_job_metadata(checked, payload, names_payload)
-    if claude_registry_unreadable:
-        checked = {label: roles for label, roles in checked.items() if not label.startswith("claude")}
+    _validate_job_metadata(checked, payload, names_payload, claude_registry_unreadable=claude_registry_unreadable)
     document = MachineSessionCounts(machine=machine, at=stamp, accounts=checked)
     if claude_registry_unreadable:
         document["claude_registry_unreadable"] = True

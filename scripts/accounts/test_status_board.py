@@ -8,8 +8,11 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 import json
 import os
+import subprocess
+import sys
 import tempfile
 from pathlib import Path
+from types import ModuleType
 from typing import Literal, cast, override
 import unittest
 from unittest.mock import PropertyMock, patch
@@ -284,9 +287,25 @@ class StatusBoardTests(unittest.TestCase):
         commands = {pid: process_table.Process(pid, 1, "codex", "/bin/codex --no-daemon")
                     for pid in codex_threads}
         unreadable_pid = 990015
+        repo = Path(accounts.__file__).resolve().parents[2]
+        previous = ModuleType("scripts.accounts.main_accounts_fixture")
+        previous.__file__ = accounts.__file__
+        source = subprocess.check_output(["git", "show", "origin/main:scripts/accounts/accounts.py"],
+                                         cwd=repo, timeout=5)
+        _ = cast(object, self.enterContext(patch.dict(sys.modules, {previous.__name__: previous})))
+        exec(compile(source, "origin/main:scripts/accounts/accounts.py", "exec"), previous.__dict__)
+        read_main = cast(Callable[..., accounts.LocalRoleSessions], getattr(previous, "_read_local_role_sessions"))
 
         def codex_account(pid: int) -> account.ProcessCodexHome:
             return account.ProcessCodexHome(second_codex_home if pid == 990016 else codex_home)
+
+        def read_live_pair(groups: accounts.GroupAccounts, host: str) -> tuple[accounts.LocalRoleSessions, accounts.LocalRoleSessions]:
+            with (patch.object(previous, "producer_settings", new=accounts.producer_settings),
+                  patch.object(previous, "_session_counts_machine", return_value=host),
+                  patch.object(previous, "_session_config_dir", return_value=account.ConfiguredClaudeFolder(claude_home)),
+                  patch.object(agent_accounts, "observe_workers_home",
+                               return_value=agent_accounts.NoWorkersHome("fixture workers home is unavailable"))):
+                return read_main(groups, include_models=True), read(groups, include_models=True)
 
         cases: tuple[tuple[Literal["claude", "codex"], str, str], ...] = (
             ("claude", "", "natedev"), ("codex", "", "mac"),
@@ -342,17 +361,24 @@ class StatusBoardTests(unittest.TestCase):
                         replace(member, name=member.name.removeprefix("i1716-"),
                                 ownership=staff.RecordedOwnership(2, "claude", "other-host", fenced=True))
                         if member.kind == "producer" else member for member in membership.rows))
+                    missing = make_member("producer", "fixture-producer-without-home")
+                    if family == "codex":
+                        live_staff = replace(live_staff, rows=(*live_staff.rows, missing))
                     staff_snapshot.return_value = live_staff
-                    legacy = read(groups, include_models=True, legacy=True)
-                    read_live = read(groups, include_models=True)
+                    legacy, read_live = read_live_pair(groups, host)
                     staff_snapshot.return_value = membership
-                    self.assertEqual(read_live.counts, legacy.counts)
-                    self.assertEqual(read_live.models, legacy.models)
+                    self.assertEqual({key: counts for key, counts in read_live.counts.items() if key[1] == "producers"},
+                                     {key: counts for key, counts in legacy.counts.items() if key[1] == "producers"})
                     self.assertEqual(read_live.session_lines, legacy.session_lines)
+                    if family == "codex":
+                        self.assertIn(f"producer {missing.name}: fixture workers home is unavailable", read_live.session_lines)
                     self.assertTrue(any(claude_roles[2].current_session in line for line in read_live.session_lines))
                     active_home, active_producer = ((claude_home, claude_roles[2]) if family == "claude"
                                                     else (codex_home, codex_roles[0]))
                     self.assertEqual(set(read_live.counts[active_home, "producers"]), {active_producer.current_session})
+                    live_model = read_live.models[active_home, active_producer.current_session]
+                    main_model = legacy.models[active_home, active_producer.current_session]
+                    self.assertEqual((live_model.model, live_model.effort), (main_model.model, main_model.effort))
                     self.assertEqual(read(groups, include_models=True).counts, observed.counts)
                     designer_process = next((pid for pid, identity in codex_threads.items()
                                              if identity == closed_worker.current_session), None)

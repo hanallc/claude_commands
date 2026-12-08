@@ -284,41 +284,52 @@ class QualifiedRecoveryTests(StaffTestCase):
         account_home = self.root / ".codex1"
         send_signal = Mock()
         lock_checks: list[str] = []
+        held: set[str] = set()
 
         @contextmanager
-        def claim_lock() -> Generator[None]:
-            lock_checks.append("lock")
+        def lock(name: str) -> Generator[None]:
+            held.add(name)
+            lock_checks.append(name)
             try:
                 yield
             finally:
-                lock_checks.append("unlock")
+                held.remove(name)
+
+        def authority(_owner: staff.StaffOwner) -> None:
+            self.assertEqual(held, set())
+            lock_checks.append("authority")
 
         def quota(_agent: str, _home: Path, _now: datetime) -> str:
-            self.assertNotEqual(lock_checks[-1:], ["lock"])
+            self.assertEqual(held, set())
             lock_checks.append("quota")
             return "codex1"
 
         with (patch.object(remote, "local_machine", return_value="natedev"),
               patch.object(codex_hard_stop, "leader_session",
                            return_value=codex_hard_stop.RecordedCodexSession(director.current_session)),
-              patch.object(moves, "claim_lock", side_effect=claim_lock),
+              patch.object(staff, "slot_operation", return_value=lock("staff row")),
+              patch.object(staff, "require_current_owner", side_effect=authority),
+              patch.object(moves, "claim_lock", side_effect=lambda: lock("claim")),
               patch.object(accounts, "try_quota_member_move", return_value=False),
               patch.object(accounts, "quota_stop_account", side_effect=quota)):
             plan = prepare(account_home, "codex", (process,), send_signal, recovery=frozenset({lifetime}))
-            for driver in (moves.PaneWorkerMove.PANE, moves.ProfileFamilyMove.SWITCH):
-                request = moves.MemberMoveRequest("fixture", "revision", "codex2", driver)
-                claimed = moves.MemberMoveClaims(admitted=moves.MemberMoveClaim(request, 1, "codex1"))
-                with (self.subTest(driver=driver),
-                      patch.object(moves, "read_member_move_claims", return_value=claimed),
-                      self.assertRaisesRegex(PermissionError, "account move owns")):
-                    plan.signal(process)
-            with (patch.object(accounts, "quota_stop_account", return_value=""),
-                  self.assertRaisesRegex(PermissionError, "has capacity")):
+            with patch.object(accounts, "quota_stop_account", return_value=""):
+                has_capacity = prepare(account_home, "codex", (process,), send_signal, recovery=frozenset({lifetime}))
+            with lock("quota state"), lock("workers move"):
+                for driver in (moves.PaneWorkerMove.PANE, moves.ProfileFamilyMove.SWITCH):
+                    request = moves.MemberMoveRequest("fixture", "revision", "codex2", driver)
+                    claimed = moves.MemberMoveClaims(admitted=moves.MemberMoveClaim(request, 1, "codex1"))
+                    with (self.subTest(driver=driver),
+                          patch.object(moves, "read_member_move_claims", return_value=claimed),
+                          self.assertRaisesRegex(PermissionError, "account move owns")):
+                        plan.signal(process)
+                with self.assertRaisesRegex(PermissionError, "has capacity"):
+                    has_capacity.signal(process)
+                send_signal.assert_not_called()
                 plan.signal(process)
-            send_signal.assert_not_called()
-            plan.signal(process)
-            send_signal.assert_called_once_with(process)
-        self.assertEqual(lock_checks[:3], ["quota", "lock", "unlock"])
+                send_signal.assert_called_once_with(process)
+        self.assertEqual(lock_checks, ["authority", "quota", "authority", "quota state", "workers move",
+                                       "claim", "claim", "claim"])
 
     def test_quota_signal_requires_an_exact_native_claim_when_no_staff_row_matches(self) -> None:
         prefix = f"i1716-{uuid4().hex[:8]}-1"
