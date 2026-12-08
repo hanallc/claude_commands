@@ -1694,8 +1694,10 @@ def _migration_configuration(repo: Path, pair: ConfigurationPair) -> MigrationLa
                                         CliConfiguration(repo / CLI_PATH, pair.cli), True)
 
 
-def _migration_model(configuration: LaunchModelConfiguration, settings: LaunchSettings,
-                     claude_home: Callable[[], MigrationClaudeLaunchAccount | agent_accounts.ClaudeConfigHome]) -> str:
+def _migration_resolved_launch(
+    configuration: LaunchModelConfiguration, settings: LaunchSettings,
+    claude_home: Callable[[], MigrationClaudeLaunchAccount | agent_accounts.ClaudeConfigHome],
+) -> LaunchSettings:
     model = settings.model
     if settings.kind == "claude" and any(row.section == "claude.families" and row.key == model
                                          for row in configuration.rows):
@@ -1705,11 +1707,11 @@ def _migration_model(configuration: LaunchModelConfiguration, settings: LaunchSe
         directory = selected.directory if isinstance(selected, agent_accounts.ClaudeConfigHome) else selected.dir
         environment = {**os.environ, "CLAUDE_CONFIG_DIR": str(directory)}
         try:
-            return _resolve_claude_model(model, configuration, environment)
+            return settings._replace(model=_resolve_claude_model(model, configuration, environment))
         except subprocess.CalledProcessError as error:
             detail = cast(str, error.stderr).strip()
             raise ValueError(f"Claude model {model}: {detail or error}") from error
-    return model
+    return settings
 
 
 def _migration_selection(
@@ -1717,19 +1719,27 @@ def _migration_selection(
     claude_home: Callable[[], MigrationClaudeLaunchAccount | agent_accounts.ClaudeConfigHome],
     *, role: registry_rows.RoleKind | None = None,
 ) -> MigrationSelection:
-    model = _migration_model(configuration, settings, claude_home)
+    settings = _migration_resolved_launch(configuration, settings, claude_home)
     tier = stored_tier if settings.kind == "claude" or stored_tier == "pace" else settings.service_tier
     window = (role_setting(configuration, role, "", "compact_window")
               if role is not None and role in COMPACT_ROLES else RoleSettingAbsent())
-    return MigrationSelection(role_profile(settings.kind, model, settings.effort), tier,
+    return MigrationSelection(role_profile(settings.kind, settings.model, settings.effort), tier,
                               window.value if isinstance(window, RoleSettingValue) else "")
 
 
+class MigrationRoleLaunch(NamedTuple):
+    role: registry_rows.RoleKind
+    settings: LaunchSettings
+    tier: str
+
+
 def _migration_role_selections(configuration: LaunchModelConfiguration, *,
-                               canonical: bool) -> tuple[dict[str, MigrationSelection], dict[str, str]]:
+                               canonical: bool) -> tuple[dict[str, MigrationSelection], dict[str, str],
+                                                          dict[str, MigrationRoleLaunch]]:
     rows = registry_rows.values(configuration.text)
     selections: dict[str, MigrationSelection] = {}
     unavailable: dict[str, str] = {}
+    member_launches: dict[str, MigrationRoleLaunch] = {}
     for key, task in ROLE_LAUNCH_TASKS.items():
         role = registry_rows.parse_role_key(key).role
         label = key.removesuffix(".model")
@@ -1748,21 +1758,51 @@ def _migration_role_selections(configuration: LaunchModelConfiguration, *,
         tier = _role_launch_tier(configuration, task, key)
         claude_home = partial(_migration_role_claude_home, role)
         selections[label] = _migration_selection(configuration, launch, tier, claude_home, role=role)
-        if role == "worker":
-            selections[f"{label}@{launch.kind}"] = selections[label]
-            alternate = "claude" if launch.kind == "codex" else "codex"
-            label = f"{label}@{alternate}"
-            pair = rows.get((f"direct.{alternate}", name), "")
-            if not pair:
-                unavailable[label] = pair
-                continue
-            try:
-                selected = worker_launch_settings(name, alternate, configuration=configuration)
-            except ValueError:
-                unavailable[label] = pair
-            else:
-                selections[label] = _migration_selection(configuration, selected, tier, claude_home, role=role)
-    return selections, unavailable
+        if role != "worker":
+            member_launches[label] = MigrationRoleLaunch(role, launch, tier)
+            continue
+        selections[f"{label}@{launch.kind}"] = selections[label]
+        alternate = "claude" if launch.kind == "codex" else "codex"
+        label = f"{label}@{alternate}"
+        pair = rows.get((f"direct.{alternate}", name), "")
+        if not pair:
+            unavailable[label] = pair
+            continue
+        try:
+            selected = _resolve_settings(configuration, '_agents_resolve_in_family "$2" "$3"',
+                                         [task, alternate], task, role_tier=tier)
+        except ValueError:
+            unavailable[label] = pair
+        else:
+            selections[label] = _migration_selection(configuration, selected, tier, claude_home, role=role)
+            if alternate == "claude":
+                member_launches[label] = MigrationRoleLaunch(role, selected, tier)
+    return selections, unavailable, member_launches
+
+
+def _migration_pinned_selections(
+    record: staff.StaffSnapshot, current: LaunchModelConfiguration, proposed: LaunchModelConfiguration,
+    before: Mapping[str, MigrationRoleLaunch], after: Mapping[str, MigrationRoleLaunch],
+) -> tuple[dict[str, MigrationSelection], dict[str, MigrationSelection]]:
+    from scripts.production import staff
+
+    worker_panes = cast(MigrationWorkerProfileReader, cast(object, import_module("scripts.herdr.worker_panes")))
+    roles = {launch.role for launches in (before, after) for launch in launches.values() if launch.settings.kind == "claude"}
+    selections: dict[str, MigrationSelection] = {}
+    candidate: dict[str, MigrationSelection] = {}
+    for row in record.rows:
+        role = row.kind
+        if role == "worker" and isinstance(row.role, staff.KnownWorkerRole) and row.role.value.startswith("astra-"):
+            role = row.role.value.removeprefix("astra-")
+        if role not in roles or not worker_panes.claude_member_pin_for_preview(row):
+            continue
+        claude_home = partial(_migration_role_claude_home, role, row)
+        for configuration, launches, result in ((current, before, selections), (proposed, after, candidate)):
+            for label, launch in launches.items():
+                if launch.role == role:
+                    key = f"{label}@{registry_rows.encode_component(row.id)}"
+                    result[key] = _migration_selection(configuration, launch.settings, launch.tier, claude_home, role=launch.role)
+    return selections, candidate
 
 
 def _migration_cli_selections(configuration: LaunchModelConfiguration, cli: str, *,
@@ -1774,7 +1814,9 @@ def _migration_cli_selections(configuration: LaunchModelConfiguration, cli: str,
             model, separator, effort = pair.partition(":")
             if not (model and separator and effort):
                 raise ValueError("cli.hand_made.claude.model must be model:effort")
-            selections["cli.hand_made"] = MigrationSelection(role_profile("claude", model, effort), "")
+            launch = LaunchSettings("claude", model, effort, "")
+            selections["cli.hand_made"] = _migration_selection(
+                configuration, launch, "", partial(_migration_hand_made_claude_home, configuration, host_name))
             continue
         launch = _cli_launch_settings(task, "assigned", configuration, host_name=host_name)
         selections[f"cli.{task}"] = _migration_selection(
@@ -1784,7 +1826,8 @@ def _migration_cli_selections(configuration: LaunchModelConfiguration, cli: str,
 
 def _migration_cli_hosts(*sources: str) -> list[str]:
     host_setting = re.compile(
-        r"(?:family|[a-z][a-z0-9_]*\.(?:family|(?:claude|codex)\.model|codex\.service_tier))\.([a-z0-9_-]+)")
+        r"(?:family|[a-z][a-z0-9_]*\.(?:family|(?:claude|codex)\.model|codex\.service_tier)" +
+        r"|hand_made\.claude\.role)\.([a-z0-9_-]+)")
     return sorted({match[1] for source in sources for key in conf.settings(source) if (match := host_setting.fullmatch(key))})
 
 
@@ -1822,10 +1865,36 @@ class MigrationClaudeAccountReader(Protocol):
 
     def claude_workers_account(self, label: str) -> MigrationClaudeLaunchAccount: ...
 
-    def group_account(self, group: role_map.ClaudeGroup) -> MigrationClaudeLaunchAccount: ...
+    def group_accounts(self) -> Mapping[str, object]: ...
 
-    def account_for_group_launch(self, role: Literal["showrunner"], *, resume: bool,
+    def account_for_group_launch(self, role: Literal["unit", "showrunner"], *, resume: bool,
                                  prepare: bool) -> MigrationClaudeLaunchAccount: ...
+
+
+def _migration_group_claude_home(accounts: MigrationClaudeAccountReader,
+                                 group: role_map.ClaudeGroup) -> MigrationClaudeLaunchAccount:
+    from scripts.accounts import role_map
+
+    if group == "producers":
+        groups = accounts.group_accounts()
+        group = role_map.effective_claude_group(groups, group)
+        if group == "producers":
+            label = groups.get(group)
+            if isinstance(label, str):
+                return accounts.claude_workers_account(label)
+            raise ValueError("accounts: the producers group has no numbered Claude account")
+    return accounts.account_for_group_launch("unit" if group == "units" else "showrunner",
+                                             resume=False, prepare=False)
+
+
+def _migration_hand_made_claude_home(configuration: LaunchModelConfiguration,
+                                   host_name: str | None) -> MigrationClaudeLaunchAccount:
+    from scripts.accounts import role_map
+
+    group = cast(role_map.ClaudeGroup, _cli_value("hand_made.claude.role", configuration, host_name=host_name))
+    accounts = cast(MigrationClaudeAccountReader, cast(object, import_module("scripts.accounts.accounts")))
+    with role_map.stored_role_map():
+        return _migration_group_claude_home(accounts, group)
 
 
 def _migration_claude_cli_home() -> MigrationClaudeLaunchAccount | agent_accounts.ClaudeConfigHome:
@@ -1855,8 +1924,6 @@ def _migration_role_claude_home(
     from scripts.accounts import role_map
     from scripts.whoami import agent_accounts
 
-    if role in ("designer", "reviewer"):
-        return _migration_claude_cli_home()
     accounts = cast(MigrationClaudeAccountReader, cast(object, import_module("scripts.accounts.accounts")))
     with role_map.stored_role_map():
         routes = role_map.read_role_map()
@@ -1865,11 +1932,14 @@ def _migration_role_claude_home(
             if pin := worker_panes.claude_member_pin_for_preview(row):
                 return accounts.claude_workers_account(pin)
         target = routes.workers_claude
-        if role == "worker" and isinstance(target, role_map.NamedWorkersClaudeAccount) and datetime.now(timezone.utc) < target.until:
+        if (role in ("worker", "designer", "reviewer") and isinstance(target, role_map.NamedWorkersClaudeAccount)
+                and datetime.now(timezone.utc) < target.until):
             return accounts.claude_workers_account(target.label)
+        if role in ("designer", "reviewer"):
+            return accounts.account_for_group_launch("showrunner", resume=False, prepare=False)
         group = "producers" if role == "producer" else "units" if role == "unit" else "showrunners"
         if role_map.effective_claude_group(routes.groups, group) in routes.groups:
-            return accounts.group_account(group)
+            return _migration_group_claude_home(accounts, group)
         if configured := os.environ.get("CLAUDE_CONFIG_DIR"):
             return agent_accounts.ClaudeConfigHome(Path(configured).expanduser(), agent_accounts.ClaudeConfigLayout.EXPLICIT)
         return agent_accounts.ClaudeConfigHome(Path.home() / ".claude", agent_accounts.ClaudeConfigLayout.IMPLICIT)
@@ -1891,6 +1961,7 @@ def _migration_worker_hold_settings(configuration: LaunchModelConfiguration, rec
                                     canonical: bool) -> dict[str, MigrationWorkerHold]:
     from scripts.production import staff
 
+    role_keys = {row.key for row in configuration.rows if row.section == "roles"}
     pass_holds: dict[str, MigrationWorkerHold] = {}
     accounts: dict[tuple[str, str], str] = {}
 
@@ -1910,25 +1981,30 @@ def _migration_worker_hold_settings(configuration: LaunchModelConfiguration, rec
             # The pacer's decision can change during the preview.
             launch = launch._replace(service_tier="pace")
         pass_holds[role] = MigrationWorkerHold(launch, account_for(launch, None))
-    settings = {key.removesuffix(".model"): hold for key, hold in pass_holds.items()}
+    claude_home = partial(_migration_role_claude_home, "worker")
+    settings = {key.removesuffix(".model"): MigrationWorkerHold(
+        _migration_resolved_launch(configuration, hold.settings, claude_home), hold.account)
+        for key, hold in pass_holds.items()}
     for row in record.rows:
         if row.kind in ("unit", "showrunner"):
             for key, hold in pass_holds.items():
+                pass_label = key.removesuffix(".model")
                 account = hold.account
                 if not canonical and hold.settings.kind == "claude":
                     account = account_for(hold.settings, row)
-                label = f"{row.kind}.{registry_rows.encode_component(row.id)}.{key.removesuffix('.model')}"
-                settings[label] = MigrationWorkerHold(hold.settings, account)
+                label = f"{row.kind}.{registry_rows.encode_component(row.id)}.{pass_label}"
+                settings[label] = MigrationWorkerHold(settings[pass_label].settings, account)
             continue
         if row.kind != "worker" or (isinstance(row.role, staff.KnownWorkerRole) and row.role.value.startswith("astra-")):
             continue
-        member_key = registry_rows.RoleKey("worker", (row.id,), "model").encoded()
+        member = registry_rows.RoleKey("worker", (row.id,), "model")
+        member_key = member.encoded()
         member_label = member_key.removesuffix(".model")
-        member_profile = _profile_setting((member_key,), configuration) if canonical else RoleSettingAbsent()
+        has_member_settings = canonical and not role_keys.isdisjoint(member.settings())
         claude_home = partial(_migration_role_claude_home, "worker", row)
         for key, hold in pass_holds.items():
             launch = hold.settings
-            if isinstance(member_profile, RoleSettingValue):
+            if has_member_settings:
                 keys = (member_key, key)
                 launch = _resolve_profile_keys("worker", keys, configuration).settings
                 tier = _profile_launch_tier(configuration, ROLE_LAUNCH_TASKS[key], keys)
@@ -1938,7 +2014,7 @@ def _migration_worker_hold_settings(configuration: LaunchModelConfiguration, rec
             if not canonical and launch.kind == "claude":
                 # The director checks legacy holds before the worker account is selected.
                 account_owner = record.by_id(row.parent.id) if isinstance(row.parent, staff.ReportsTo) else None
-            launch = launch._replace(model=_migration_model(configuration, launch, claude_home))
+            launch = _migration_resolved_launch(configuration, launch, claude_home)
             label = f"{member_label}.{key.removeprefix('worker.').removesuffix('.model')}"
             settings[label] = MigrationWorkerHold(launch, account_for(launch, account_owner))
     return settings
@@ -1979,12 +2055,11 @@ def _migration_named_owner(key: registry_rows.RoleKey, record: staff.StaffSnapsh
 
 
 def _migration_named_selections(configuration: LaunchModelConfiguration,
-                                record: staff.StaffSnapshot) -> dict[str, MigrationSelection]:
+                                record: staff.StaffSnapshot, tier_keys: set[str]) -> dict[str, MigrationSelection]:
     selections: dict[str, MigrationSelection] = {}
-    for row in configuration.rows:
-        key = row.key
-        if row.section != "roles" or not key.endswith(".model") or key in ROLE_LAUNCH_TASKS:
-            continue
+    model_keys = {row.key for row in configuration.rows
+                  if row.section == "roles" and row.key.endswith(".model")}
+    for key in sorted((model_keys | tier_keys) - ROLE_LAUNCH_TASKS.keys()):
         address = registry_rows.parse_role_key(key)
         if not address.components:
             continue
@@ -2013,14 +2088,17 @@ def _verify_role_migration(repo: Path, before: ConfigurationPair, after: Configu
     proposed = _migration_configuration(repo, after)
     if worker_registry_tier(before.models) != worker_registry_tier(after.models):
         raise ValueError("effective migration settings changed: the pacer's worker default tier")
-    selections, legacy_unavailable = _migration_role_selections(legacy, canonical=current.approved_roles)
-    candidate, candidate_unavailable = _migration_role_selections(proposed, canonical=True)
     try:
         record = staff.local_snapshot()
     except staff.StaffAbsent:
         record = staff.StaffSnapshot(())
-    selections.update(_migration_named_selections(current, record))
-    candidate.update(_migration_named_selections(proposed, record))
+    selections, legacy_unavailable, legacy_launches = _migration_role_selections(legacy, canonical=current.approved_roles)
+    candidate, candidate_unavailable, candidate_launches = _migration_role_selections(proposed, canonical=True)
+    tier_keys = {address._replace(setting="model").encoded() for source in (current, proposed) for row in source.rows
+                 if row.section == "roles" and row.key.endswith(".service_tier")
+                 and (address := registry_rows.parse_role_key(row.key)).components}
+    selections.update(_migration_named_selections(current, record, tier_keys))
+    candidate.update(_migration_named_selections(proposed, record, tier_keys))
     # A host without an override uses the same settings as the unsuffixed keys.
     for host in ("", *_migration_cli_hosts(before.cli, after.cli)):
         suffix = f"@{host}" if host else ""
@@ -2038,6 +2116,11 @@ def _verify_role_migration(repo: Path, before: ConfigurationPair, after: Configu
         candidate_holds = _migration_worker_hold_settings(proposed, record, canonical=True)
     if differences := [key for key, settings in legacy_holds.items() if settings != candidate_holds[key]]:
         raise ValueError(f"effective migration worker hold settings changed: {', '.join(differences)}")
+    legacy_pins, candidate_pins = _migration_pinned_selections(record, legacy, proposed, legacy_launches, candidate_launches)
+    if differences := sorted(key for key in legacy_pins.keys() | candidate_pins.keys()
+                             if legacy_pins.get(key) != candidate_pins.get(key)):
+        raise ValueError(f"effective migration settings changed: {', '.join(differences)}")
+    selections.update(legacy_pins)
     return selections
 
 

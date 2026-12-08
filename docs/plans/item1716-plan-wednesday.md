@@ -260,6 +260,20 @@ Brain's preview conditions (2026-12-07 17:10) must pass before brain takes go it
 
 **Follow-up (minor).** A fresh assignment with explicit options reads the registry again after a catalog refresh.
 
+**Old readers the 6b migration removes** (brain's list from the gomez 38dde6dc7e review; line numbers at that tip). Remove them in the last 6b step, after both hosts record proof of the new pair (spec 10). The compatible reader stays until then. gomez Phase 11 already removes the setting-less `[roles]` row reader and can move some lines.
+1. `scripts/lib/registry_rows.py:113-123` `role_row_key` (old `[roles]` row, `[role_service_tiers]`, `[compact_windows]`), `:175-182` `role_write_address` with `role_first=False`, and `:213`.
+2. `scripts/lib/models_registry.py:1272-1374`, the `COMPACT_WINDOWS` code and its old writer at `:1373-1374`; `:1856`; `approved_roles` at `:62` and `:1882-1886`.
+3. `scripts/agents/models_config.sh:327`, `:865`, `:1577-1587` and `:1607`.
+4. `scripts/agents/default_models.sh:149`.
+5. `scripts/agents/set_model.py:583-604`, `:728`, `:834` and `:1160`: the branches that are not role-first.
+6. `scripts/production/staff.py:4799`.
+
+Each legacy section, removed or kept:
+- `[producer_defaults]`, `[assignments]`, `[production.*]`, `[design_roles.*]` and `_legacy_tier`: removed. The migration carries each value into role-first rows, and spec 16 moves the `/default_models` writers.
+- `[direct.options] codex_service_tier` and its task forms: removed. Spec 4 carries them into the role-first tier rows.
+- `[direct.claude]` and `[direct.codex]`: kept. They are the only place for the alternate-family worker pairs (`models_config.sh:787`).
+- `claude_account` and `claude_account.TASK` in the options sections: kept. They hold account policy, not a role profile (`models_config.sh:814`).
+
 Phase 5 supplies named launch and clone readers. morticia phase 2 protects named rows during rename and normal parent transfer. Both consume the compatibility reader from Phase 1.
 
 #### Work Order

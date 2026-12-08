@@ -333,7 +333,7 @@ class RoleMigrationPublicationTests(NixFixture):
         selection = migrated_accounts_state(self.home).file
         selection.parent.mkdir(parents=True, exist_ok=True)
         _ = selection.write_text('{"workers":"codex1"}')
-        _ = selection.with_name("groups.json").write_text('{"showrunners":"claude1"}')
+        _ = selection.with_name("groups.json").write_text('{"showrunners":"claude1","units":"claude1"}')
         claude = self.home / ".claude1"
         claude.mkdir()
         _ = (claude / ".claude.json").write_text(json.dumps({"oauthAccount": {"emailAddress": claude_login}}))

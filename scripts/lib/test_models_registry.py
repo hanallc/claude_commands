@@ -174,6 +174,14 @@ def claude_catalog_environment(directory: Path, targets: Mapping[str, str]) -> d
 
 
 class RegistryPublicationTests(ScriptRepositoryTestCase):
+    def claude_account_fixture(self, label: str) -> Path:
+        directory = self.home / f".{label}"
+        login = f"{label}@example.invalid"
+        _ = self.write(directory / ".claude.json", json.dumps({"oauthAccount": {"emailAddress": login}}))
+        _ = self.write(self.root / "notes" / f"{label}.md", f"---\nlogin: {login}\n---\n")
+        self.environment["AGENT_NOTES_DIR"] = str(self.root / "notes")
+        return directory
+
     def test_role_migration_preserves_installed_director_and_both_cli_hosts(self) -> None:
         registry = write_registry(self.repo / "config/models.conf", {
             "producer_defaults": {"model": "claude:opus:high"},
@@ -215,6 +223,8 @@ merge_branch.claude.model=opus:high
         cache = self.write(self.root / "models_cache.json", json.dumps({"models": [
             {"slug": slug, "visibility": "list"} for slug in installed["codex.agents"]]}))
         _ = self.write(self.home / ".claude.json", '{"oauthAccount":{"emailAddress":"cli@example.invalid"}}')
+        _ = self.claude_account_fixture("claude1")
+        _ = self.write(self.home / ".local/state/accounts/groups.json", '{"units":"claude1"}')
         self.seed()
         environment = {**self.environment, "CODEX_MODELS_CACHE_FILE": str(cache)}
         with (patch.dict(os.environ, environment, clear=True),
@@ -298,7 +308,11 @@ interactive.codex.model=gpt-test:high
 merge_branch.codex.model=gpt-test:high
 # agent: claude
 hand_made.claude.model=opus:high
+# one of: units, showrunners, producers
+hand_made.claude.role=units
 """)
+        _ = self.claude_account_fixture("claude1")
+        _ = self.write(self.home / ".local/state/accounts/groups.json", '{"units":"claude1"}')
         self.seed()
         before = registry.read_text()
         baseline = models_registry._role_migration_candidate(  # pyright: ignore[reportPrivateUsage]
@@ -396,6 +410,165 @@ hand_made.claude.model=opus:high
                   self.assertRaisesRegex(ValueError, r"effective migration settings changed: cli\.interactive")):
                 _ = models_registry.preview_role_migration(self.repo)
 
+    def test_role_migration_uses_the_held_role_account_for_claude_aliases(self) -> None:
+        from scripts.accounts import role_map
+
+        _ = write_registry(self.repo / "config/models.conf", {
+            "producer_defaults": {"model": "claude:opus:high"},
+            "assignments": {"cli": "claude", "design_roles": "claude"},
+            "design_roles.claude": {"designer": "opus:high", "reviewer": "opus:high"},
+        })
+        _ = self.write(self.repo / "config/cli.conf", "# agent: claude\ninteractive.claude.model=opus:high\n")
+        notes = self.root / "notes"
+        caller, held = self.home / ".claude1", self.home / ".claude2"
+        for home in (caller, held):
+            label = home.name.removeprefix(".")
+            login = f"{label}@example.invalid"
+            _ = self.write(home / ".claude.json", json.dumps({"oauthAccount": {"emailAddress": login}}))
+            _ = self.write(notes / f"{label}.md", f"---\nlogin: {login}\n---\n")
+        _ = claude_catalog_environment(held, {"opus": "opus"})
+        catalog = claude_catalog_environment(caller, {"opus": "sonnet"})
+        _ = self.write(self.home / ".local/state/accounts/groups.json", '{"showrunners":"claude2"}')
+        self.seed()
+        environment = {**self.environment, **catalog, "AGENT_NOTES_DIR": str(notes)}
+        with (patch.dict(os.environ, environment, clear=True),
+              patch.object(role_map, "ssh_role_map", side_effect=AssertionError("preview attempted SSH")),
+              patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot(())),
+              patch.object(models_registry, "_migration_worker_hold_account", return_value="fixture-account")):
+            preview = models_registry.preview_role_migration(self.repo)
+            self.assertEqual(preview.selections["cli.interactive"].profile.value(), "claude:sonnet:high")
+            for role in ("designer", "reviewer"):
+                with self.subTest(role=role):
+                    self.assertEqual(preview.selections[role].profile.value(), "claude:opus:high")
+                    key = f"{role}.model"
+                    edit = registry_rows.RowChange("roles", key, f"{key}=claude:sonnet:high")
+                    after = preview.after._replace(models=registry_rows.replay(preview.after.models, [edit], False))
+                    with (patch.object(models_registry, "_role_migration_candidate", return_value=after),
+                          self.assertRaisesRegex(ValueError, rf"effective migration settings changed: {role}")):
+                        _ = models_registry.preview_role_migration(self.repo)
+
+    def test_role_migration_uses_pinned_design_worker_accounts_for_claude_aliases(self) -> None:
+        from scripts.accounts import moves, role_map
+
+        _ = write_registry(self.repo / "config/models.conf", {
+            "producer_defaults": {"model": "claude:opus:high"},
+            "assignments": {"design_roles": "claude"},
+            "design_roles.claude": {"designer": "opus:high", "reviewer": "opus:high"},
+        })
+        group = self.claude_account_fixture("claude1")
+        pinned = self.claude_account_fixture("claude2")
+        catalog = claude_catalog_environment(group, {"opus": "sonnet"})
+        _ = claude_catalog_environment(pinned, {"opus": "opus"})
+        _ = self.write(self.home / ".local/state/accounts/groups.json", '{"showrunners":"claude1"}')
+        self.seed()
+        designer = staff.StaffId("i1716-pinned-designer")
+        reviewer = staff.StaffId("i1716-pinned-reviewer")
+        record = staff.StaffSnapshot((
+            staff.StaffRow(designer, "worker", designer, staff.StaffRoot(), current_session=designer,
+                           role=staff.KnownWorkerRole("astra-designer")),
+            staff.StaffRow(reviewer, "worker", reviewer, staff.StaffRoot(), current_session=reviewer,
+                           role=staff.KnownWorkerRole("astra-reviewer")),
+        ))
+        with (patch.dict(os.environ, {**self.environment, **catalog}, clear=True),
+              patch.object(role_map, "is_role_map_host", return_value=True),
+              patch.object(role_map, "ssh_role_map", side_effect=AssertionError("preview attempted SSH")),
+              patch.object(staff, "local_snapshot", return_value=record),
+              patch.object(models_registry, "_migration_worker_hold_account", return_value="fixture-account")):
+            for identity in (designer, reviewer):
+                self.assertTrue(moves.pin_member(identity, "showrunners", "claude2", test_pin=True))
+            preview = models_registry.preview_role_migration(self.repo)
+            for role, identity in (("designer", designer), ("reviewer", reviewer)):
+                with self.subTest(role=role):
+                    self.assertEqual(preview.selections[role].profile.value(), "claude:sonnet:high")
+                    label = f"{role}@{identity}"
+                    self.assertEqual(preview.selections[label].profile.value(), "claude:opus:high")
+                    key = f"{role}.model"
+                    edit = registry_rows.RowChange("roles", key, f"{key}=claude:sonnet:high")
+                    after = preview.after._replace(models=registry_rows.replay(preview.after.models, [edit], False))
+                    with (patch.object(models_registry, "_role_migration_candidate", return_value=after),
+                          self.assertRaisesRegex(ValueError, rf"effective migration settings changed: {label}$")):
+                        _ = models_registry.preview_role_migration(self.repo)
+
+    def test_role_migration_refuses_alias_changes_visible_on_pinned_accounts(self) -> None:
+        from scripts.accounts import moves, role_map
+
+        _ = write_registry(self.repo / "config/models.conf", {
+            "producer_defaults": {"model": "claude:opus:high"},
+            "production.claude": {"director": "unit-opus:xhigh"},
+            "direct.claude": {"test": "worker-opus:high"},
+            "claude.agents": {"unit-opus": "xhigh", "worker-opus": "high"},
+            "claude.families": {"unit-opus": "opus", "worker-opus": "opus"},
+        })
+        group = self.claude_account_fixture("claude1")
+        pinned = self.claude_account_fixture("claude2")
+        catalog = claude_catalog_environment(group, {"unit-opus": "opus", "worker-opus": "opus"})
+        _ = claude_catalog_environment(pinned, {"unit-opus": "sonnet", "worker-opus": "sonnet"})
+        _ = self.write(self.home / ".local/state/accounts/groups.json", '{"units":"claude1","showrunners":"claude1"}')
+        self.seed()
+        unit = staff.StaffId("i1716-pinned-unit")
+        worker = staff.StaffId("i1716-pinned-worker")
+        record = staff.StaffSnapshot((
+            staff.StaffRow(unit, "unit", unit, staff.StaffRoot(), current_session=unit),
+            staff.StaffRow(worker, "worker", worker, staff.ReportsTo(unit), current_session=worker,
+                           role=staff.KnownWorkerRole("test")),
+        ))
+        with (patch.dict(os.environ, {**self.environment, **catalog}, clear=True),
+              patch.object(role_map, "is_role_map_host", return_value=True),
+              patch.object(role_map, "ssh_role_map", side_effect=AssertionError("preview attempted SSH")),
+              patch.object(staff, "local_snapshot", return_value=record),
+              patch.object(models_registry, "_migration_worker_hold_account", return_value="fixture-account")):
+            self.assertTrue(moves.pin_member(unit, "units", "claude2", test_pin=True))
+            self.assertTrue(moves.pin_member(worker, "showrunners", "claude2", test_pin=True))
+            preview = models_registry.preview_role_migration(self.repo)
+            cases = (
+                ("unit", unit, registry_rows.RowChange("roles", "unit.model", "unit.model=claude:opus:xhigh")),
+                ("worker.test@claude", worker, registry_rows.RowChange("direct.claude", "test", "test=opus:high")),
+            )
+            for label, identity, edit in cases:
+                with self.subTest(label=label):
+                    member = f"{label}@{identity}"
+                    self.assertEqual(preview.selections[label].profile.model, "opus")
+                    self.assertEqual(preview.selections[member].profile.model, "sonnet")
+                    after = preview.after._replace(models=registry_rows.replay(preview.after.models, [edit], False))
+                    with (patch.object(models_registry, "_role_migration_candidate", return_value=after),
+                          self.assertRaisesRegex(ValueError, rf"effective migration settings changed: {re.escape(member)}$")):
+                        _ = models_registry.preview_role_migration(self.repo)
+
+    def test_role_migration_resolves_the_hand_made_alias_on_its_configured_account(self) -> None:
+        from scripts.accounts import role_map
+
+        _ = write_registry(self.repo / "config/models.conf", {
+            "producer_defaults": {"model": "claude:opus:high"},
+            "claude.agents": {"check-model": "high"},
+            "claude.families": {"check-model": "opus"},
+        })
+        _ = self.write(self.repo / "config/cli.conf", """\
+# agent: claude
+hand_made.claude.model=check-model:high
+# one of: units, showrunners, producers
+hand_made.claude.role=units
+hand_made.claude.role.west=producers
+""")
+        caller = self.claude_account_fixture("claude1")
+        check = self.claude_account_fixture("claude2")
+        catalog = claude_catalog_environment(caller, {"check-model": "sonnet"})
+        _ = claude_catalog_environment(check, {"opus": "opus"})
+        _ = self.write(self.home / ".local/state/accounts/groups.json",
+                       '{"units":"claude2","showrunners":"claude2","producers":"claude1"}')
+        self.seed()
+        with (patch.dict(os.environ, {**self.environment, **catalog}, clear=True),
+              patch.object(role_map, "ssh_role_map", side_effect=AssertionError("preview attempted SSH")),
+              patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot(())),
+              patch.object(models_registry, "_migration_worker_hold_account", return_value="fixture-account")):
+            preview = models_registry.preview_role_migration(self.repo)
+            self.assertEqual(preview.selections["cli.hand_made"].profile.value(), "claude:opus:high")
+            self.assertEqual(preview.selections["cli.hand_made@west"].profile.value(), "claude:sonnet:high")
+            edit = registry_rows.RowChange("claude.families", "check-model", "check-model=sonnet")
+            after = preview.after._replace(models=registry_rows.replay(preview.after.models, [edit], False))
+            with (patch.object(models_registry, "_role_migration_candidate", return_value=after),
+                  self.assertRaisesRegex(ValueError, r"effective migration settings changed: cli\.hand_made$")):
+                _ = models_registry.preview_role_migration(self.repo)
+
     def test_role_migration_refuses_a_changed_pacer_default_with_equal_pass_tiers(self) -> None:
         _ = write_registry(self.repo / "config/models.conf", {
             "producer_defaults": {"model": "claude:opus:high"},
@@ -451,6 +624,25 @@ hand_made.claude.model=opus:high
                   self.assertRaisesRegex(ValueError, r"effective migration settings changed: worker\.test@claude")):
                 _ = models_registry.preview_role_migration(self.repo)
 
+    def test_role_migration_resolves_a_worker_alternate_with_native_effort(self) -> None:
+        _ = write_registry(self.repo / "config/models.conf", {
+            "producer_defaults": {"model": "claude:opus:high"},
+            "direct.claude": {"test": "opus"},
+        })
+        self.seed()
+        with (patch.dict(os.environ, self.environment, clear=True),
+              patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot(())),
+              patch.object(models_registry, "_migration_worker_hold_account", return_value="fixture-account")):
+            preview = models_registry.preview_role_migration(self.repo)
+            alternate = preview.selections["worker.test@claude"]
+            self.assertEqual(alternate.profile.value(), "claude:opus:")
+            self.assertIsInstance(alternate.profile.effort, models_registry.NativeDefaultEffort)
+            edit = registry_rows.RowChange("direct.claude", "test", "test=sonnet")
+            after = preview.after._replace(models=registry_rows.replay(preview.after.models, [edit], False))
+            with (patch.object(models_registry, "_role_migration_candidate", return_value=after),
+                  self.assertRaisesRegex(ValueError, r"effective migration settings changed: worker\.test@claude$")):
+                _ = models_registry.preview_role_migration(self.repo)
+
     def test_role_migration_preserves_the_inherited_tier_for_a_named_worker(self) -> None:
         worker_id = staff.StaffId("i1716-registry-9-tier-worker")
         unit_id = staff.StaffId("i1716-registry-9-tier-unit")
@@ -479,6 +671,73 @@ hand_made.claude.model=opus:high
                     self.assertEqual(preview.selections[f"worker.{worker_id}.{name}"].tier, tier, name)
                 self.assertIn(f"+worker.service_tier={tier}", preview.diffs[models_registry.REGISTRY_PATH])
                 self.assertEqual(registry.read_text(), preview.before.models)
+
+    def test_role_migration_refuses_a_named_worker_tier_without_a_named_model(self) -> None:
+        _ = write_registry(self.repo / "config/models.conf", {"producer_defaults": {"model": "claude:opus:high"}})
+        _ = self.write(self.home / ".codex/config.toml", 'service_tier = "flex"\n')
+        self.seed()
+        worker_id = staff.StaffId("i1716-registry-6-tier-only-worker")
+        unit_id = staff.StaffId("i1716-registry-6-tier-only-unit")
+        record = staff.StaffSnapshot((
+            staff.StaffRow(unit_id, "unit", unit_id, staff.StaffRoot(), current_session=unit_id),
+            staff.StaffRow(worker_id, "worker", worker_id, staff.ReportsTo(unit_id), current_session=worker_id,
+                           role=staff.KnownWorkerRole("impl")),
+        ))
+        with (patch.dict(os.environ, self.environment, clear=True),
+              patch.object(staff, "local_snapshot", return_value=record),
+              patch.object(models_registry, "_migration_worker_hold_account", return_value="fixture-account")):
+            preview = models_registry.preview_role_migration(self.repo)
+            self.assertEqual(preview.selections["worker.implement"].tier, "")
+            key = f"worker.{worker_id}.service_tier"
+            edit = registry_rows.RowChange("roles", key, f"{key}=fast")
+            after = preview.after._replace(models=registry_rows.replay(preview.after.models, [edit], False))
+            with (patch.object(models_registry, "_role_migration_candidate", return_value=after),
+                  self.assertRaisesRegex(ValueError, "effective migration settings changed:") as refusal):
+                _ = models_registry.preview_role_migration(self.repo)
+            for name in ("implement", "test", "fix", "review"):
+                self.assertIn(f"worker.{worker_id}.{name}", str(refusal.exception))
+
+    def test_role_migration_preserves_dormant_named_worker_tiers_with_claude_passes(self) -> None:
+        worker = staff.StaffId("i1716-dormant-worker")
+        row = staff.StaffRow(worker, "worker", worker, staff.StaffRoot(), current_session=worker,
+                             role=staff.KnownWorkerRole("impl"))
+        for saved in (None, "flex"):
+            with self.subTest(saved=saved):
+                _ = write_registry(self.repo / "config/models.conf", {
+                    "producer_defaults": {"model": "claude:opus:high"},
+                    "assignments": {"direct": "claude"},
+                    "role_service_tiers": {f"worker.{worker}": saved},
+                })
+                self.seed()
+                with (patch.dict(os.environ, self.environment, clear=True),
+                      patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot((row,))),
+                      patch.object(models_registry, "_migration_worker_hold_account", return_value="fixture-account")):
+                    preview = models_registry.preview_role_migration(self.repo)
+                    if saved:
+                        self.assertEqual(preview.selections[f"worker.{worker}.implement"].tier, saved)
+                        self.assertIn(f"+worker.{worker}.service_tier={saved}", preview.diffs[models_registry.REGISTRY_PATH])
+                    key = f"worker.{worker}.service_tier"
+                    edit = registry_rows.RowChange("roles", key, f"{key}=fast")
+                    after = preview.after._replace(models=registry_rows.replay(preview.after.models, [edit], False))
+                    with (patch.object(models_registry, "_role_migration_candidate", return_value=after),
+                          self.assertRaisesRegex(ValueError, "effective migration settings changed:") as refusal):
+                        _ = models_registry.preview_role_migration(self.repo)
+                    for name in ("implement", "test", "fix", "review"):
+                        self.assertIn(f"worker.{worker}.{name}", str(refusal.exception))
+
+    def test_role_migration_refuses_a_named_reviewer_tier_without_a_named_model(self) -> None:
+        _ = write_registry(self.repo / "config/models.conf", {"producer_defaults": {"model": "claude:opus:high"}})
+        self.seed()
+        with (patch.dict(os.environ, self.environment, clear=True),
+              patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot(())),
+              patch.object(models_registry, "_migration_worker_hold_account", return_value="fixture-account")):
+            preview = models_registry.preview_role_migration(self.repo)
+            key = "reviewer.layout.service_tier"
+            edit = registry_rows.RowChange("roles", key, f"{key}=fast")
+            after = preview.after._replace(models=registry_rows.replay(preview.after.models, [edit], False))
+            with (patch.object(models_registry, "_role_migration_candidate", return_value=after),
+                  self.assertRaisesRegex(ValueError, r"effective migration settings changed: reviewer\.layout")):
+                _ = models_registry.preview_role_migration(self.repo)
 
     def test_role_migration_refuses_a_changed_worker_hold_account(self) -> None:
         registry = write_registry(self.repo / "config/models.conf", {
