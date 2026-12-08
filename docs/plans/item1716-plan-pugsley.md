@@ -377,7 +377,7 @@ Phase 3 finishes the shared dispatcher, worker, pass recorder and turn-end hook.
 
 **Acceptance gate:** Start each role from each parent on both families. Test the default, `'layout #1'`, and concurrent requests for that name. Verify a later job cannot read a private marker from the first. Retry the unregistered fixture at `scripts/astra/test_astra_review.py:88` from its original folder after a lost acknowledgment. Require one read-only native launch and one saved reply without a caller staff row. Verify a separate folder starts a separate job. Use a live-named fixture with retained Phase 1 fields and verify the same reach, result and side effects as main.
 
-On both families, test one completed job and one interrupted job. Inspect the actual store path in each launch receipt, including any private root. Verify the store contains no session file or index entry that can restore the native ID. Invoke native resume with that exact store selection, original account and checkout. Also probe the normal account store if it differs. Require an explicit missing-session result. Exclude permission, authentication and network errors as proof. Confirm an ordinary named worker resumes through the same client. Use `scripts/herdr/worker_panes.py:1597–1603`. Verify caller access to the brief, reply or interruption notice, and final usage receipt. Repeat the group move with active jobs from the new launcher.
+On both families, test one completed job and one interrupted job. Inspect the actual store path in each launch receipt, including any private root. The job runs in the selected account home, so its session stays in the account store. Verify that cleanup removes the job's own session files and that no job state names the native ID for a later resume. Confirm an ordinary named worker resumes through the same client. Use `scripts/herdr/worker_panes.py:1597–1603`. Verify caller access to the brief, reply or interruption notice, and final usage receipt. Repeat the group move with active jobs from the new launcher.
 
 Start jobs from producer, showrunner and unit callers on both families. Include a recorded caller that transfers and a legacy caller that keeps its existing route. Test a stale job binding. Fail settlement once, deliver a duplicate hook, and transfer the caller after the native store and temporary row are gone. Require the saved outcome and no second job or notice. Run the completion test of each delivery case in `docs/plans/item1716-plan-pugsley-next.md`.
 
@@ -386,6 +386,10 @@ Run the four added suites for the direct command, showrunner guard, side pane an
 ### Phase 5r — Document job repairs  · status: todo
 
 On `pugsley-w5`. brain's review of `9282a075e1` (F1–F10): a caller with no staff row stays on the legacy review route until Phase 5b; the live `/astra_review` text stays as on main; the job uses the account home with no credential copy; `staff.runtime_id` and `_profile_edit` keep main's live cost and errors; a job has an end and keeps its reply; retry and cleanup fixes; the job code moves to its own module; names say "document job". Phase 5a has no go until this phase passes.
+
+### Phase 5s — Document job repairs, round 2  · status: todo
+
+On `pugsley-w5`. brain's round 2 on `60f4c3a592`: one staff read per `/astra_review`; the retry digest excludes plan output paths; lazy `document_job` imports; the job time limit counts from the last activity and is a config key; main's lens rule; main's `test_astra_review` setUp; dead consultation branches removed; one reason line at each job refusal.
 
 ### Phase 5b — Live cutover and removal of the old design roles (specs 10–15)  · status: todo
 
