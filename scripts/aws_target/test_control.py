@@ -805,9 +805,9 @@ region_transfer_usd={"us-west-1":0.00015}
         self.assertEqual(data['unavailable'], '')
         self.assertEqual([(tile['label'], tile['usd']) for tile in data['tiles']],
                          [('Today', '$2.00'), ('Yesterday', '$4.00'), ('Month to date', '$8.00')])
-        self.assertEqual(data['tiles'][0]['note'], 'UTC 2026-01-15, estimate of the $35.00 daily limit. 5 gate runs.')
+        self.assertEqual(data['tiles'][0]['note'], 'UTC 2026-01-15, estimate of the $35.00 daily limit. 5 runs.')
         self.assertEqual(data['tiles'][1]['note'], 'UTC 2026-01-14, AWS bill so far (it can still change), of the $35.00'
-                         + ' daily limit (the highest limit that day). 7 gate runs.')
+                         + ' daily limit (the highest limit that day). 7 runs.')
         self.assertEqual(data['tiles'][2]['note'], 'UTC 2026-01, of the $400.00 monthly limit. The monthly limit counts both amounts.')
         # The page and the buildlog report share one month calculation.
         self.assertEqual(data['forecast'], 'Month forecast: $57.00 at $3.00 a day, the average of the last 2 billed days. '
