@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import tempfile
 import unittest
 from dataclasses import dataclass
@@ -14,6 +15,7 @@ from unittest.mock import patch
 
 from scripts.aws_target import launch_watch
 from scripts.buildlog import store
+from scripts.lib.file_lock import LockResult, exclusive
 from scripts.lint.memory_test_support import write_config_fixture
 
 
@@ -86,6 +88,8 @@ class LaunchWatchTests(unittest.TestCase):
             {"time": 129, "result": "refused", "error_code": "InsufficientSpotCapacity"},
             {"time": 130, "result": "fallback", "reason": "Spot capacity is unavailable in every configured region"},
             {"time": 131, "result": "fallback", "reason": "Spot interruption on 1 attempts; No cloud capacity choice remains"},
+            {"time": 132, "result": "fallback",
+             "reason": "No gate variant has a live Spot offer within the cap and available capacity"},
         )
         self.journal.watch()
         (key, cause), = self.journal.causes().items()
@@ -139,7 +143,7 @@ class LaunchWatchTests(unittest.TestCase):
         self.journal.watch()
         state = launch_watch.read_state(self.journal.directory)
         cause, = state["causes"].values()
-        del state["journal"]["anchor"]
+        del state["journal"]["digest"]
         del cause["rows"]
         launch_watch.save_state(self.journal.directory, state)
 
@@ -153,33 +157,61 @@ class LaunchWatchTests(unittest.TestCase):
         self.assertEqual((updated["count"], updated["last_at"]), (2, 110))
         self.assertEqual(len(self.journal.notices), 1)
 
-    def test_notice_redacts_the_cause_and_does_not_send_its_sample(self) -> None:
+    def test_refill_changes_an_early_row_and_keeps_the_same_tail(self) -> None:
+        journal = self.journal.directory / launch_watch.JOURNAL
+        prefix = json.dumps({"time": 100, "result": "launched"}).encode().ljust(500, b" ") + b"\n"
+        tail = json.dumps({"time": 110, "result": "launched", "evidence": "x" * 5000}).encode() + b"\n"
+        _ = journal.write_bytes(prefix + tail)
+        self.journal.watch()
+        self.assertEqual(self.journal.notices, [])
+
+        refusal = json.dumps(suite_refusal("merge-gate", 100)).encode().ljust(500, b" ") + b"\n"
+        _ = journal.write_bytes(refusal + tail)
+        self.journal.watch()
+        self.journal.watch()
+        cause, = self.journal.causes().values()
+        self.assertEqual(cause["count"], 1)
+        self.assertEqual(len(self.journal.notices), 1)
+
+    def test_saved_cause_and_notice_redact_aws_identifiers(self) -> None:
         self.journal.append({"time": 100, "result": "refused", "error_code": "AuthFailure",
                              "reason": "Account 123456789012 cannot use ami-0123456789abcdef0",
-                             "account": "987654321098", "image": "ami-12345678", "sample_only": "private detail"})
+                             "sample_only": "private detail", "details": [{"account": 987654321098, "image": "ami-12345678"}]})
         self.journal.watch()
         notice, = self.journal.notices
         self.assertIn("refused · AuthFailure · Account [redacted] cannot use [redacted]", notice.text)
-        for text in ("123456789012", "ami-0123456789abcdef0", "987654321098", "ami-12345678", "private detail"):
+        saved = (self.journal.directory / launch_watch.PROBLEMS).read_text()
+        for text in ("123456789012", "ami-0123456789abcdef0", "987654321098", "ami-12345678"):
             self.assertNotIn(text, notice.text)
+            self.assertNotIn(text, saved)
+        self.assertNotIn("private detail", notice.text)
+        cause, = self.journal.causes().values()
+        self.assertEqual(cause["sample"]["details"], [{"account": "[redacted]", "image": "[redacted]"}])
 
     def test_sample_submits_the_watch_without_waiting_for_notices(self) -> None:
         self.journal.append(suite_refusal("merge-gate", 100))
+        config = self.journal.config / "launch_watch.conf"
+        _ = write_config_fixture(config, "submit_timeout_seconds=7\n")
         with patch("scripts.aws_target.launch_watch.subprocess.run") as run:
             launch_watch.start(self.journal.directory)
         run.assert_called_once()
         command = cast(list[str], run.call_args.args[0])
         self.assertEqual(command[:6], ["systemd-run", "--user", "--collect", "--no-block", "--quiet", "--"])
         self.assertEqual(command[-3:], ["-m", "scripts.aws_target.launch_watch", str(self.journal.directory)])
+        self.assertEqual(cast(object, run.call_args.kwargs["timeout"]), 7)
         self.assertEqual(self.journal.causes(), {})
 
-    def test_slow_notices_start_together(self) -> None:
+    def test_slow_notices_start_together_and_leave_state_available(self) -> None:
         self.journal.append(suite_refusal("merge-gate", 100),
                             {"time": 101, "result": "refused", "error_code": "AuthFailure"})
         both_sending = Barrier(2, timeout=5)
 
         def send(receiver: str, text: str, key: str) -> bool:
-            _ = both_sending.wait()
+            if both_sending.wait() == 0:
+                with exclusive(self.journal.directory / launch_watch.PROBLEMS_LOCK, wait=False) as lock:
+                    self.assertIs(lock, LockResult.ACQUIRED)
+                    self.assertTrue(all("pending_notice" in cause for cause in self.journal.causes().values()))
+                self.journal.watch()
             return self.journal.send(receiver, text, key)
 
         launch_watch.watch_once(self.journal.directory, send=send)
@@ -215,6 +247,19 @@ class LaunchWatchTests(unittest.TestCase):
         cause, = self.journal.causes().values()
         self.assertEqual(cause["count"], 1)
         self.assertNotIn("pending_notice", cause)
+
+    def test_send_timeout_uses_config_and_keeps_the_notice_pending(self) -> None:
+        self.journal.append(suite_refusal("merge-gate", 100))
+        config = self.journal.config / "launch_watch.conf"
+        _ = write_config_fixture(config, "delivery_timeout_seconds=7\n")
+        with (patch("scripts.aws_target.launch_watch.send_budget.seconds", return_value=9) as budget,
+              patch("scripts.aws_target.launch_watch.session_send_argv", return_value=["send.py"]),
+              patch("scripts.aws_target.launch_watch.subprocess.run", side_effect=subprocess.TimeoutExpired("send.py", 9)) as run):
+            launch_watch.watch_once(self.journal.directory)
+        budget.assert_called_once_with(7)
+        self.assertEqual(cast(object, run.call_args.kwargs["timeout"]), 9)
+        cause, = self.journal.causes().values()
+        self.assertIn("pending_notice", cause)
 
     def test_switch_off_keeps_the_cause_and_silences_its_notice(self) -> None:
         _ = write_config_fixture(self.journal.config / "alerts.conf", "off=70\n")

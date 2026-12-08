@@ -5,13 +5,16 @@ import fcntl
 import hashlib
 import json
 import math
+import mmap
 import os
 import re
 import subprocess
 import sys
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Generator, Iterator
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import contextmanager
+from functools import partial
 from pathlib import Path
 from typing import Literal, NotRequired, TypedDict, cast
 from uuid import uuid4
@@ -34,17 +37,20 @@ RECEIVER = "receiver"
 JOURNAL = "cloud-gate-launches.jsonl"
 PROBLEMS = "aws-launch-problems.json"
 PROBLEMS_LOCK = "aws-launch-problems.lock"
-ANCHOR_BYTES = 4096
-NOTICE_WORKERS = 4
+SEND_LOCK = "aws-launch-notices.lock"
+EMPTY_DIGEST = hashlib.sha256().hexdigest()
 QUOTED_VALUE = re.compile(r"""(?<!\w)'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*" """, re.VERBOSE)
 INTERRUPTIONS = re.compile(r"^Spot interruption on \d+ attempts;\s*")
+CAPACITY_FALLBACK = re.compile(
+    r"No gate variant has a live Spot offer .*available capacity|Spot capacity is unavailable in .*|No cloud capacity choice remains"
+)
 
 
 class JournalPosition(TypedDict):
     device: int
     inode: int
     offset: int
-    anchor: NotRequired[str]
+    digest: NotRequired[str]
 
 
 class Mark(TypedDict):
@@ -82,39 +88,56 @@ def read_state(directory: Path) -> WatchState:
     try:
         encoded = (directory / PROBLEMS).read_bytes()
     except FileNotFoundError:
-        return {"journal": {"device": 0, "inode": 0, "offset": 0}, "causes": {}}
+        return {"journal": {"device": 0, "inode": 0, "offset": 0, "digest": EMPTY_DIGEST}, "causes": {}}
     return cast(WatchState, snapshot_codec.parse_snapshot_value(cast(object, json.loads(encoded)), WatchState))
 
 
 def save_state(directory: Path, state: WatchState) -> None:
     """Save the journal position and one line per cause in one replacement."""
-    records = ",\n".join(f"    {json.dumps(key)}: {json.dumps(cause)}" for key, cause in state["causes"].items())
+    records = ",\n".join(f"    {json.dumps(key)}: {json.dumps(_redact(cause))}" for key, cause in state["causes"].items())
     content = ('{\n  "journal": ' + json.dumps(state["journal"]) + ',\n  "cleared": '
                + json.dumps(state.get("cleared", {})) + ',\n  "causes": {\n' + records + '\n  }\n}\n')
     write_locked_atomic(directory / PROBLEMS, content)
 
 
-def _anchor(descriptor: int, offset: int) -> str:
-    size = min(ANCHOR_BYTES, offset)
-    return hashlib.sha256(os.pread(descriptor, size, offset - size)).hexdigest()
+def _redact(value: object) -> object:
+    if isinstance(value, dict):
+        return {admin_secrets.redact(key): _redact(item) for key, item in cast(dict[str, object], value).items()}
+    if isinstance(value, list):
+        return [_redact(item) for item in cast(list[object], value)]
+    if isinstance(value, str):
+        return admin_secrets.redact(value)
+    if isinstance(value, int) and 100_000_000_000 <= value <= 999_999_999_999:
+        return admin_secrets.redact(str(value))
+    return value
 
 
-def _read_launches(path: Path, saved: JournalPosition) -> tuple[JournalPosition, list[dict[str, object]], bool]:
+@contextmanager
+def _read_launches(path: Path, saved: JournalPosition) -> Generator[tuple[JournalPosition, Iterator[dict[str, object]], bool]]:
     try:
-        with path.open("rb") as journal:
-            fcntl.flock(journal.fileno(), fcntl.LOCK_SH)
-            descriptor = journal.fileno()
-            opened = os.fstat(descriptor)
-            end = store.last_whole_row_end(journal)
-            same_file = (saved["device"], saved["inode"]) == (opened.st_dev, opened.st_ino)
-            offset, anchor = saved["offset"], saved.get("anchor")
-            current = JournalPosition(device=opened.st_dev, inode=opened.st_ino, offset=end, anchor=_anchor(descriptor, end))
-            # An older watch did not save a fingerprint or the causes it cleared.
-            start = offset if (same_file and 0 < offset <= end
-                               and (anchor is None or anchor == _anchor(descriptor, offset))) else 0
-            return current, list(store.whole_rows(journal, start)), start == 0
+        journal = path.open("rb")
     except FileNotFoundError:
-        return saved, [], False
+        yield {**saved, "digest": saved.get("digest", EMPTY_DIGEST)}, iter(()), False
+        return
+    with journal:
+        descriptor = journal.fileno()
+        fcntl.flock(descriptor, fcntl.LOCK_SH)
+        opened = os.fstat(descriptor)
+        end = store.last_whole_row_end(journal)
+        start = 0
+        digest = hashlib.sha256()
+        if end:
+            same_file = (saved["device"], saved["inode"]) == (opened.st_dev, opened.st_ino)
+            offset = saved["offset"] if same_file and saved["offset"] <= end and "digest" in saved else 0
+            with mmap.mmap(descriptor, end, access=mmap.ACCESS_READ) as contents, memoryview(contents) as view:
+                with view[:offset] as prefix:
+                    digest.update(prefix)
+                if digest.hexdigest() == saved.get("digest"):
+                    start = offset
+                with view[offset:] as tail:
+                    digest.update(tail)
+        current = JournalPosition(device=opened.st_dev, inode=opened.st_ino, offset=end, digest=digest.hexdigest())
+        yield current, store.whole_rows(journal, start), start == 0
 
 
 def _text(fields: dict[str, object], key: str) -> str:
@@ -133,7 +156,8 @@ def _record_cause(state: WatchState, row: dict[str, object], capacity_codes: fro
     if not isinstance(at, (int, float)) or isinstance(at, bool) or not math.isfinite(at):
         return
     error_code, reason = _text(row, "error_code"), _text(row, "reason")
-    if (error_code in capacity_codes or INTERRUPTIONS.sub("", reason) in capacity_codes
+    detail = INTERRUPTIONS.sub("", reason)
+    if (error_code in capacity_codes or detail in capacity_codes or CAPACITY_FALLBACK.fullmatch(detail)
             or capacity_error(f"({error_code})") or capacity_error(reason)):
         return
     reason = QUOTED_VALUE.sub("<word>", reason)
@@ -183,11 +207,11 @@ def _notice(key: str, cause: OpenCause) -> str:
             f"Cause key: {key}\nCount: {cause['count']}\nFirst: {first}\nSteps: {steps}\n{unit}")
 
 
-def send_notice(receiver: str, text: str, key: str) -> bool:
+def send_notice(receiver: str, text: str, key: str, *, timeout: float) -> bool:
     command = session_send_argv(receiver, sender="AWS launch watch", once_key=key)
     try:
         result = subprocess.run(command, input=text, text=True, capture_output=True,
-                                timeout=send_budget.seconds(), check=False)
+                                timeout=timeout, check=False)
     except (OSError, subprocess.SubprocessError) as error:
         print(f"AWS launch watch: message to {receiver} failed: {error}", file=sys.stderr)
         return False
@@ -207,48 +231,67 @@ def _has_state(directory: Path) -> bool:
 def start(directory: Path) -> None:
     """Submit one watch to the user service manager."""
     if _has_state(directory):
+        timeout = conf.read(CONFIG).value("submit_timeout_seconds", conf.positive_whole_seconds)
         python = Path(__file__).resolve().parents[1] / "lib/py"
         _ = subprocess.run(["systemd-run", "--user", "--collect", "--no-block", "--quiet", "--",
                             str(python), "-m", "scripts.aws_target.launch_watch", str(directory)],
-                           check=True, timeout=3)
+                           check=True, timeout=timeout)
 
 
-def watch_once(directory: Path, *, send: Callable[[str, str, str], bool] = send_notice) -> None:
-    """Read new rows and send the confirmed first notice for each open cause."""
+def watch_once(directory: Path, *, send: Callable[[str, str, str], bool] | None = None) -> None:
+    """Record new rows, then send pending notices outside the state lock."""
     if not _has_state(directory):
         return
+    settings = conf.read(CONFIG)
     with exclusive(directory / PROBLEMS_LOCK, wait=False) as lock:
         if lock is LockResult.BUSY:
             return
         state = read_state(directory)
-        position, rows, rewind = _read_launches(directory / JOURNAL, state["journal"])
-        if position == state["journal"] and not any("pending_notice" in cause for cause in state["causes"].values()):
-            return
-        settings = conf.read(CONFIG)
-        receiver = settings.text(RECEIVER)
         capacity_codes = settings.value("capacity_codes", lambda value: frozenset(code.strip() for code in value.split(",")))
         notify = switch.allowed(ALERT)
-        replay = Counter[str]() if rewind else None
-        for row in rows:
-            _record_cause(state, row, capacity_codes, notify, replay)
-        if position != state["journal"]:
+        with _read_launches(directory / JOURNAL, state["journal"]) as (position, rows, rewind):
+            replay = Counter[str]() if rewind else None
+            for row in rows:
+                _record_cause(state, row, capacity_codes, notify, replay)
+        pending = [cause for cause in state["causes"].values() if "pending_notice" in cause]
+        if not notify:
+            for cause in pending:
+                del cause["pending_notice"]
+        if position != state["journal"] or (pending and not notify):
             state["journal"] = position
             save_state(directory, state)
-        pending = [(key, cause, token) for key, cause in state["causes"].items()
-                   if (token := cause.get("pending_notice"))]
+    if notify and pending:
+        _send_pending(directory, settings, send)
+
+
+def _send_pending(directory: Path, settings: conf.ConfigRead, send: Callable[[str, str, str], bool] | None) -> None:
+    with exclusive(directory / SEND_LOCK, wait=False) as lock:
+        if lock is LockResult.BUSY:
+            return
+        with exclusive(directory / PROBLEMS_LOCK):
+            pending = [(key, _notice(key, cause), token) for key, cause in read_state(directory)["causes"].items()
+                       if (token := cause.get("pending_notice"))]
         if not pending:
             return
-        if notify:
-            with ThreadPoolExecutor(max_workers=NOTICE_WORKERS) as pool:
-                attempts = {pool.submit(send, receiver, _notice(key, cause), token): cause
-                            for key, cause, token in pending}
-                for attempt in as_completed(attempts):
-                    if attempt.result():
-                        del attempts[attempt]["pending_notice"]
-        else:
-            for _, cause, _ in pending:
-                del cause["pending_notice"]
-        save_state(directory, state)
+        receiver = settings.text(RECEIVER)
+        workers = settings.value("notice_workers", conf.positive_whole)
+        if send is None:
+            delivery = settings.value("delivery_timeout_seconds", conf.positive_whole_seconds)
+            send = partial(send_notice, timeout=send_budget.seconds(delivery))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            attempts = {pool.submit(send, receiver, text, token): (key, token) for key, text, token in pending}
+            for attempt in as_completed(attempts):
+                if attempt.result():
+                    _confirm_notice(directory, *attempts[attempt])
+
+
+def _confirm_notice(directory: Path, key: str, token: str) -> None:
+    with exclusive(directory / PROBLEMS_LOCK):
+        state = read_state(directory)
+        cause = state["causes"].get(key)
+        if cause is not None and cause.get("pending_notice") == token:
+            del cause["pending_notice"]
+            save_state(directory, state)
 
 
 if __name__ == "__main__":

@@ -690,13 +690,15 @@ It also skips the cloud gate capacity errors and the causes in `launch_watch.cap
 The result, error code and reason identify a cause.
 The watch replaces quoted values in the reason with `<word>`.
 
-`aws-launch-problems.json` saves the journal position, open causes and their clear times.
-The watch checks a fingerprint at the saved position before it resumes reading.
-The watch reads a changed journal from the start and uses row fingerprints to avoid counting a row twice.
+`aws-launch-problems.json` saves the journal position, open causes, clear times and pending notices.
+The watch verifies all bytes up to the saved position before it resumes reading.
+If the journal changes before the saved position, the watch reads it from the start and counts only unseen row occurrences.
 Each open cause holds the count, first and last time, steps, a sample row, its unit when available and any mark.
+The watch removes AWS identifiers before it saves the cause and its sample.
 The first row sends one notice to `launch_watch.receiver` when Alert 70 is on.
-The notice removes AWS identifiers and omits the sample row.
-The service can send several notices at the same time.
+The notice omits the sample row.
+The service releases the state lock before it sends notices.
+The next watch retries failed sends.
 Repeats increase the count.
 
 1. Run `scripts/lib/py scripts/aws_target/launch_problems.py mark <key> --bug L<N>` to record a bug.
