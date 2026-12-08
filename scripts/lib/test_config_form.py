@@ -11,7 +11,7 @@ import tempfile
 from typing import NamedTuple, cast
 import unittest
 
-from scripts.lib import conf, config_form_exceptions_test_support as exceptions
+from scripts.lib import conf, config_form_exceptions_test_support as exceptions, models_registry
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
 
@@ -919,6 +919,27 @@ class ConfigFormTests(unittest.TestCase):
     def test_repository_form(self) -> None:
         root = Path(__file__).resolve().parents[2]
         files, code_files = _tracked_form_files(root)
+        self.assert_config_form(root, files)
+        self.assertEqual(list(_code_problems(root, code_files)), [])
+
+    def test_migration_candidate_form(self) -> None:
+        legacy = Path(__file__).with_name("fixtures") / "role_migration" / "legacy"
+        files = [Path(models_registry.REGISTRY_PATH), Path(models_registry.CLI_PATH)]
+        registry, cli = files
+        before = models_registry.ConfigurationPair(
+            (legacy / f"{registry.name}.fixture").read_text(encoding="utf-8"),
+            (legacy / f"{cli.name}.fixture").read_text(encoding="utf-8"))
+        after = models_registry._role_migration_candidate(before)  # pyright: ignore[reportPrivateUsage]
+        with tempfile.TemporaryDirectory() as folder:
+            fixture = Path(folder)
+            (fixture / "config").mkdir()
+            for form, pair in (("legacy", before), ("migrated", after)):
+                with self.subTest(form=form):
+                    for path, text in ((registry, pair.models), (cli, pair.cli)):
+                        _ = (fixture / path).write_text(text, encoding="utf-8")
+                    self.assert_config_form(fixture, files, check_inventory=False)
+
+    def assert_config_form(self, root: Path, files: Sequence[Path], *, check_inventory: bool = True) -> None:
         # Collect violations before applying exceptions. This also finds stale exceptions.
         format_violations = check_format(root, files)
         suffix_violations = [violation for violation in format_violations
@@ -942,14 +963,14 @@ class ConfigFormTests(unittest.TestCase):
                 matches = [violation for violation in violations if violation.path == path]
                 if matches:
                     covered.update(matches)
-                else:
+                elif check_inventory:
                     problems.append(f"{path}: {rule}: stale file exception")
 
         for suffix in exceptions.DATA_SUFFIXES:
             matches = [violation for violation in suffix_violations if violation.path.suffix == suffix]
             if matches:
                 covered.update(matches)
-            else:
+            elif check_inventory:
                 problems.append(f"{suffix}: format: stale data suffix exception")
 
         for entry in exceptions.KEY_FORM_KEYS:
@@ -959,7 +980,7 @@ class ConfigFormTests(unittest.TestCase):
                        and row.key == entry.key]
             if matches:
                 covered.update(matches)
-            else:
+            elif check_inventory:
                 problems.append(f"{entry.path}: key form: stale key exception for {entry.key}")
 
         for pattern in exceptions.KEY_FORM_PATTERNS:
@@ -969,12 +990,11 @@ class ConfigFormTests(unittest.TestCase):
                        and re.fullmatch(pattern.pattern, row.key)]
             if matches:
                 covered.update(matches)
-            else:
+            elif check_inventory:
                 problems.append(f"{pattern.path}: key form: stale key pattern exception")
 
         problems.extend(violation.diagnostic() for _, violations, _ in all_violations
                         for violation in violations if violation not in covered)
-        problems.extend(_code_problems(root, code_files))
         if problems:
             self.fail("\n".join(problems))
 

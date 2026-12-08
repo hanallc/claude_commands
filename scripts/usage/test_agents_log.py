@@ -757,6 +757,15 @@ exec(compile(sys.stdin.read(), module.__file__, 'exec'), module.__dict__)
         self.assertEqual((result.returncode, result.stderr), (0, ""))
         self.assertEqual([row for row in self.records() if row["id"] == ARCHIVED_THREAD], [existing])
 
+    def test_backfill_omits_simplify_when_it_writes_an_assignment(self) -> None:
+        archive, _ = self.backfill_fixture()
+        retired = agents_log.Assignment(AT, "review", agents_log.HistoricalSimplifyLens(), approximate=True)
+        with patch.object(agents_log, "_run_assignments", return_value=[(ARCHIVED_THREAD, retired)]):
+            result = self.cli("backfill", "--archive", str(archive))
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        self.assertEqual(self.records(), [{"id": ARCHIVED_THREAD, "role": "review", "at": AT.isoformat(),
+                                          "approximate": True}])
+
     def test_backfill_separates_a_truncated_tail_and_remains_idempotent(self) -> None:
         archive, live = self.backfill_fixture()
         agents_log.append("exact-thread", "impl", None, AT)

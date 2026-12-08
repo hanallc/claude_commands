@@ -425,6 +425,11 @@ def worker_launch(role: staff.WorkerRole, family: Family, *,
         raise LaunchConfigurationRefused(f"{role}: {' '.join(str(error).splitlines())}") from error
 
 
+def document_job_account(settings: models_registry.LaunchSettings) -> ConfiguredLaunch:
+    """Select the worker account for the document job's saved profile."""
+    return _launch_settings(settings, role_map.read_role_map(), "showrunners", claude_worker=True)
+
+
 def producer_launch(name: str, *,
                     configuration: models_registry.LaunchModelConfiguration | models_registry.FreshLaunchConfiguration =
                     models_registry.FRESH_LAUNCH_CONFIGURATION) -> ConfiguredLaunch:

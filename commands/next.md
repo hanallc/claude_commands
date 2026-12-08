@@ -29,6 +29,9 @@ when the answer settles it or more items wait: the user asks for the next one
 when they want it (user, 2026-10-20). The user can also move the shown item to
 the end of its list (user, 2026-10-22).
 
+Show the user no I, C, Q, P or E number (List 2304). Name an item with a List
+item as `#2290`. Name any other item by its title. Commands keep their ids.
+
 Every kind is scoped to one showrunner: the items of its own production
 only, from its own unit directors. It never shows the items of the showrunner
 above it, and by default not those of the showrunners below it, which show
@@ -121,7 +124,7 @@ Record the verdict through `/change_review` → verdict.
 The next proposal waiting for the user's review: its title, then its file. Read
 the proposal in full: an issue is that file, and a plan backlog line in the
 ledger names its file. Mark: `proposal_issue.py mark-important <issue>`. Lead
-with its P number and title, then say what it changes and why in plain words,
+with its title, then say what it changes and why in plain words,
 then its proposed ranking values in one plain-text line. Record the user's
 answer through `/showrunner:proposal`.
 

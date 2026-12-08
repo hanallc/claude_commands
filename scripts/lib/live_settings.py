@@ -162,7 +162,7 @@ def stage_save(change: WaitingChange, *, describe: Callable[[str], str] | None =
         if describe is not None:
             previous = "<missing>" if current is None else current
             change = replace(change, message=describe(previous.value if isinstance(previous, InheritedCliTier) else previous))
-        return record_save(pending, change, setting)
+        return _record_save(pending, change, setting)
 
 
 def _editable_change(change: WaitingChange) -> ExistingSetting | NewModelColor | NamedRow | CliTierSetting:
@@ -241,12 +241,12 @@ def stage_credit_use(label: str, enabled: bool, *,
         check_value_line(stem, key, value)
         conf.check(stem, key, value)
         change = WaitingChange(stem, key, value, describe(current, value))
-        saved = record_save(pending, change, ExistingSetting(line, current))
+        saved = _record_save(pending, change, ExistingSetting(line, current))
         return StagedCreditUse(value, saved.order)
 
 
-def record_save(pending: LockedJournal, change: WaitingChange,
-                setting: ExistingSetting | NewModelColor | NamedRow | CliTierSetting) -> StagedSave:
+def _record_save(pending: LockedJournal, change: WaitingChange,
+                 setting: ExistingSetting | NewModelColor | NamedRow | CliTierSetting) -> StagedSave:
     """Record and apply a validated row change under the journal lock."""
     stem, key, value = change.stem, change.key, change.value
     order = pending.last_order + 1
@@ -452,7 +452,7 @@ def _edit_cli_family(family: str, reason: str, *, apply: bool, sweep: bool) -> b
                 continue
             message = f"tune(cli): {key} {setting.value} -> {family}\n\n{reason}"
             change = WaitingChange("cli", key, family, message)
-            _ = record_save(pending, change, ExistingSetting(setting.line, setting.value))
+            _ = _record_save(pending, change, ExistingSetting(setting.line, setting.value))
             changed = True
         return changed
 

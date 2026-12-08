@@ -399,7 +399,7 @@ done
             with self.subTest(arguments=arguments):
                 result = self.default_models(*arguments)
                 self.assertNotEqual(result.returncode, 0, result.stdout)
-                self.assertEqual(result.stderr, "ERROR: 'production' runs only on claude.\n")
+                self.assertEqual(result.stderr, "ERROR: units and showrunners start only on Claude until the pilot ends\n")
                 self.assertEqual(self.registry.read_text(), candidate.models)
 
     def test_default_models_sweeps_use_task_only_cli_families(self) -> None:
