@@ -152,52 +152,13 @@ On December 4, 33 account moves succeeded, with a 31.9-second median and a 116.1
 - Live paths match main (brain repair): the live worker dispatch keeps main's staff exceptions and returns a confirmed submission before any recovery read; the recovery completion check runs only for a test role, so a live pass after a rename gets the base result; phase start resolves the run owner only for a test role; `--resume-pass` and `--dispatch-id` exist only for test directors, so a live director gets main's argparse error. The test resume path in `assign.py` returns before `no_worker_mode` and `start_hold`; `worker.py assign` applies both (`test_restored_review_assign_applies_no_worker_mode_and_start_hold`).
 - `scripts/backup/state_backup_peer.py` holds the peer commands, so `state_backup.py` keeps main's imports and the hourly AWS run loads no peer code. `peer-copy` refuses every target except the test-role peer folder, whose name reads the Linux workstation alias from `machines.conf`; with no Linux workstation it refuses with one line. There is no config key for the folder; Phase 3 changes no config file. `docs/as-built/state-backup.md` lists the peer commands.
 
-### Phase 3b — Fenced restore and catch-up context  · status: todo
+### Phase 3b — Fenced restore and catch-up context  · status: done
 
-**Depends on:** Phase 3
-**Waits for:** gomez phase 2 on `familyplan-worktree`.
-
-gomez phase 2 supplies the admitted operation, frozen profile and ownership fence. Build spec 1's export under the recovery operation's fence, spec 2 and spec 7 below, with the acceptance rows that need the fence, the watchdog entry points or the catch-up reader. Specs 3–6 and the rest of spec 1 are built (Phase 3); keep their behavior. Files: `scripts/production/worker_admission.py`, `scripts/backup/state_backup.py`, `scripts/backup/state_backup_peer.py`, `scripts/backup/test_state_backup.py` and the watchdog fixtures. Add the gomez Phase 10 entry `state_backup_peer.restore_for_switch(*, destination: StaffId, native_start: str, account_home: Path) -> None`: a live role returns at once; a test role checks the claim generation, imports verified evidence and releases the fence; a failed check raises `BackupRefused` and keeps the fence.
-
-#### Work Order
-
-**Goal:** Resume an accepted or pending assignment from a verified peer backup.
-
-**Test roles.** Unit director, implementation worker and ordinary read-only `worker.review` pass on paired test hosts.
-
-**Spec:**
-
-1. Back up the four continuing roles beside the AWS selection. Exclude ad hoc native sessions and role state. Their input documents and replies stay with the caller. Export the claim, pending request, owners, frozen profiles, work order, recorder pass, stage, prompts, receipts, messages, bindings and phase mappings. Exclude account homes, credentials and private drafts. Copy revisions to the peer in order. Report verified recoverable revision and lag.
-2. Restore outside the source tree. Fence both hosts under the claim. Compare staged records with live processes, receipts and later revisions. Import without overwriting newer evidence. Missing proof keeps dispatch fenced.
-3. Key recovery by run, phase instance, staff ID, slot, pass instance_id and delivery.completion_id. Preserve original launcher arguments, delivery line, artifact paths, prompt digests and confirmed sends. Keep legacy launcher keys. Resolve retained passes under the recorder lock before starting a pane.
-4. Rebind prompt_file and its launcher arguments together. Map the stage-two prompt, reply, ready, status, completion action and final diff separately. Regenerate the pending delivery.line with the saved completion marker. Preserve original bytes and original delivery evidence. Pass the saved pass UUID through `assign.sh` (`scripts/direct/assign.sh:5`; `assign.py:828–830` allocates it) to `worker.py assign --new-pass-instance-id`. Pass the saved stage completion ID as `--dispatch-id` (`worker.py:1901–1922` checks it). Require MatchedDispatch or its stage-two form before native startup.
-5. When ready, archive the exact final diff with SHA-256, stage-one reply and ready state. Bind them to the pass and its <instance>-2 ID. Verify the relocated diff before publishing the relocated sentinel. A premature snapshot or damaged diff keeps stage two pending. An accepted stage sends zero times. A proven unsent stage sends once. Uncertain delivery stays fenced.
-6. Restore staff delivery evidence with the assignment. Use the saved delivery states at `scripts/production/staff.py:793–854` and the reservation, retention and settlement code at `staff.py:3937–4073`. Under the staff authority lock, import evidence only for a current test row. Preserve newer evidence for the same delivery and attempt. Use durable recorder proof to skip an accepted stage or fence an uncertain stage, including after staff receipt expiry (`_retain_deliveries` expires accepted receipts and old unproved starts). A prepared or rejected delivery can retry. A started delivery without proof stays pending and sends zero times. Use distinct states at the restore interface for a verified revision, no verified revision and an uncertain dispatch.
-7. Give a restored cross-family role only the catch-up context. `extract_transcript` at `scripts/production/worker_admission.py:340–360` reads the full transcript. A restored role must not get that extract.
-
-**Files:**
-
-- `scripts/direct/assign.py` — impl owns resume the original recorder pass.
-- `scripts/direct/pass_record.py` — impl owns validate saved pass and stage identity.
-- `scripts/direct/progress_history.py` — impl owns transactional recorder path relocation.
-- `scripts/production/worker.py` — impl owns restore the saved dispatch ID.
-- `scripts/production/staff.py` — impl owns import of delivery evidence under the authority lock.
-- `scripts/production/worker_admission.py` — impl owns the catch-up context for a restored cross-family role.
-- `scripts/herdr/turn_end.py` — impl owns result and stage delivery evidence.
-- `scripts/herdr/test_turn_end.py` — impl owns regression coverage for turn end.
-- `scripts/direct/test_assign_launcher.py` — impl owns restored pass identity, stage-two relocation and recorder proof through the normal launcher.
-- `config/state_backup.conf` — test owns distinct peer backup profile.
-- `scripts/backup/state_backup.py` — test owns consistent export, restore and verification.
-- `scripts/backup/test_state_backup.py` — test owns regression coverage for state backup.
-
-**Workers:** 2 writers
-
-- `impl` — hub: `scripts/direct/assign.py`. Own the files marked impl for recorder, staff import, hook and Herdr dispatch. Own the typed import under the recorder and staff locks.
-- `test` — opens as impl. Own the files marked test for backup export, restore and integration fixtures. Own the verified backup manifest and the restore entry.
-
-**Constraints from prior phases:** gomez phase 2 fences watchers and supplies one operation and owner generation. A restored role reads only the summary and the turns since its last compaction, through the restart catch-up tool. This is on `familyplan-worktree` before this phase starts: gomez phase 2. Phase 1 shipped these staff APIs in `scripts/production/staff.py`: `resolve_owner`, `update_current_session(old, new, expected_owner=, owner_start=NativeOwnerStart(...))`, delivery reservations `Prepared` and `Started`, and proof `accepted`, `rejected` or `unproved`. `progress_history.py` and `worker_admission.py` are in the verify helper import chain. Keep each new import there inside the function that needs it. Phase 2 gates each new staff route with `is_test_role` (`scripts/production/development_roles.py`) on the current row. Preserve main’s route for live and legacy rows. A live row never holds a `pending_deliveries` entry. Use morticia phase 3’s catch-up reader through the gomez phase 2 recovery operation. Export one verified revision under that operation’s fence. Run managed recovery on the role-map host. Preserve the peer’s early return in `unit_watchdog.run`.
-
-**Acceptance gate:** Restore both native families through assign.sh after removing the original phase directory from the fixture. Use distinct partial and final diffs. Have the ordinary review worker read the delivered path. Verify the final bytes, digest and unique line. Repeat import with the watchdog active. Require original IDs, one pending send, zero accepted-stage sends and zero sends for missing or changed bytes. Restore one delivery in each state and import it again. Require that newer evidence survives, accepted skips, prepared and rejected retry, and started without proof stays pending with zero sends. Check that the restored context holds the summary, where one exists, and the later turns. Put an older fixture marker before the last compaction. Require that the marker is absent from the restored context and the backup payload. Replay after the receipt cutoff and after a test row becomes live. Require zero duplicate stage sends and zero evidence imported into the live row. Interrupt the export between recorder and staff writes. Retry restore with both watchdog entry points active. Require that only a complete revision releases the fence. `impl` tests restored pass identity, stage-two relocation and recorder proof through the normal launcher. Use a live-named fixture with retained Phase 1 fields and verify the same reach, result and side effects as main. Run `./scripts/lib/py -m unittest scripts.backup.test_state_backup scripts.herdr.test_turn_end scripts.direct.test_assign_launcher scripts.direct.test_verify_python_starts scripts.direct.test_verify_wait_holder` and the affected gate.
+**As built:** on branch `pugsley-w3b` (`2e085057f8`), with phase 3 order 18 merged in. All new paths are for test roles; live backup profiles and live restore behave as on main.
+- `scripts/backup/state_backup_peer.py`: managed export runs under the recovery operation's fence and reads native transcripts; unfenced export does not. `restore_peer` and `restore_for_switch(*, destination, native_start, account_home)` check the claim generation, the destination process on both hosts and peer verification, import the work order, phase mapping and inbox, then release the fence. A failed check raises `BackupRefused` and the fence stays. A live role returns at once. The source cannot be the destination. Unfenced restore needs no peer. A missing archive revision is fetched from the peer.
+- Replay of an accepted stage keeps the recorded stage-one digest after the pass advances, accepts a cleared claim with a `WORK_CONFIRMED` journal, and skips inbox import for published members.
+- `scripts/direct/progress_history.py`, `scripts/production/worker_admission.py`: a restored cross-family role gets only the catch-up context; restored stage-two prompts drop the full-transcript instruction, and catch-up replay keeps the stage-two prompt hash.
+- Open with wednesday: `worker_panes.py:2712` must pass `CatchUpHandoff.opening()` as the startup context.
 
 ### Phase 4 — Resolve console owners and attribute usage  · status: done
 
