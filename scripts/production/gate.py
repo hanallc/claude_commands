@@ -51,7 +51,7 @@ from contextlib import AbstractContextManager, ExitStack, closing, contextmanage
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime, timedelta
-from enum import Enum, auto
+from enum import Enum, StrEnum, auto
 import compileall
 import fcntl
 from functools import cache, partial
@@ -3491,6 +3491,7 @@ def type_check_summaries(output: str) -> list[str]:
 
 
 _NIGHTLY_TESTS_INCOMPLETE = "did not finish"
+_NIGHTLY_TESTS_NOT_DUE = "not part of this check"
 
 
 def nightly_check_values(result: GateRun, *, tests_due: bool = True) -> tuple[str, str, FailedTestModules | None]:
@@ -3505,7 +3506,7 @@ def nightly_check_values(result: GateRun, *, tests_due: bool = True) -> tuple[st
     if unfinished:
         return type_summary, _NIGHTLY_TESTS_INCOMPLETE, None
     if not tests_due:
-        return type_summary, "not part of this check", None
+        return type_summary, _NIGHTLY_TESTS_NOT_DUE, None
     failed = tuple(f"{job.suite}/{job.module}" for job in result.jobs
                    if job.kind is GateJobKind.TEST_MODULE and job.returncode)
     if not failed:
@@ -3559,6 +3560,11 @@ class NightlyPushAccepted:
     at: str
 
 
+class NightlyResultOrigin(StrEnum):
+    UNRECORDED = "unrecorded"
+    NIGHTLY = "nightly"
+
+
 @dataclass(frozen=True)
 class NightlyRedResult:
     id: str
@@ -3573,6 +3579,7 @@ class NightlyRedResult:
     delivery: NightlyPushPending | NightlyPushAccepted = NightlyPushPending()
     alerted: NightlyAlertUnsent | NightlyAlertSent = NightlyAlertUnsent()
     failed_modules: FailedTestModules | None = None
+    origin: NightlyResultOrigin = NightlyResultOrigin.UNRECORDED
 
 
 @contextmanager
@@ -3596,7 +3603,10 @@ def main_red_lock(*, wait: bool = False) -> AbstractContextManager[Path]:
 
 
 def save_nightly_red(directory: Path, result: NightlyRedResult) -> None:
-    write_text_atomic(directory / f"{result.id}.json", json.dumps(asdict(result)) + "\n")
+    saved = asdict(result)
+    if result.origin is NightlyResultOrigin.UNRECORDED:
+        del saved["origin"]
+    write_text_atomic(directory / f"{result.id}.json", json.dumps(saved) + "\n")
 
 
 @dataclass(frozen=True)
@@ -3650,10 +3660,12 @@ def read_nightly_red(path: Path) -> NightlyRedResult:
     failures = record.lines(saved, "failures")
     identity = record.identity(saved)
     received, delivery = (record.table(saved.get(key)) for key in ("received", "delivery"))
-    tests = record.text(saved, "tests")
-    # A legacy type-only runner failure records the runner name before its output.
-    if tests == "not part of this check" and failures[:1] == ("runner/suite-run",):
-        tests = _NIGHTLY_TESTS_INCOMPLETE
+    if "origin" not in saved:
+        origin = NightlyResultOrigin.UNRECORDED
+    elif saved["origin"] == NightlyResultOrigin.NIGHTLY.value:
+        origin = NightlyResultOrigin.NIGHTLY
+    else:
+        raise GateRefused(f"{path}: invalid nightly result origin")
     modules = None
     if (saved_modules := saved.get("failed_modules")) is not None:
         fields = record.table(saved_modules)
@@ -3662,21 +3674,25 @@ def read_nightly_red(path: Path) -> NightlyRedResult:
             raise GateRefused(f"{path}: invalid omitted module count")
         modules = FailedTestModules(record.lines(fields, "names"), omitted)
     return NightlyRedResult(identity, record.text(saved, "branch"), record.text(saved, "tree"),
-        record.at(saved, "finished"), failures, record.text(saved, "types"), tests,
+        record.at(saved, "finished"), failures, record.text(saved, "types"), record.text(saved, "tests"),
         NightlyNoticeReceived(record.at(received, "at")) if received else NightlyNoticeUnreceived(),
         record.assignment(saved),
         NightlyPushAccepted(record.at(delivery, "at")) if delivery else NightlyPushPending(),
         # A result saved before the owner alert existed has no alert table.
-        record.alert(saved.get("alerted", {})), modules)
+        record.alert(saved.get("alerted", {})), modules, origin)
 
 
 def _read_main_nightly_red(path: Path) -> NightlyRedResult | None:
-    """Read a saved result and remove queue-tip results while the caller holds the lock."""
+    """Read a saved result and remove obsolete rows while the caller holds the lock."""
     result = read_nightly_red(path)
-    if result.branch == TYPE_CHECK_BRANCH:
+    if result.branch != TYPE_CHECK_BRANCH:
+        message = f"Removed nightly result {path} for branch {result.branch}."
+    elif result.origin is NightlyResultOrigin.UNRECORDED and result.tests == _NIGHTLY_TESTS_NOT_DUE:
+        message = f"Removed nightly result {result.id}: hand type check"
+    else:
         return result
     path.unlink()
-    print(f"Removed nightly result {path} for branch {result.branch}.", flush=True)
+    print(message, flush=True)
     return None
 
 
@@ -4331,7 +4347,8 @@ def report_nightly_red(args: GateArguments, repo: Path, commit: str, tree: str, 
     types, tests, modules = nightly_check_values(run, tests_due=not types_only)
     failures = tuple(line for job in run.jobs if job.returncode
                      for line in (f"{job.suite}/{job.module}", *job.output.splitlines()))
-    result = NightlyRedResult(identity, args.merge_branch, tree, at, failures, types, tests, failed_modules=modules)
+    result = NightlyRedResult(identity, args.merge_branch, tree, at, failures, types, tests, failed_modules=modules,
+                              origin=NightlyResultOrigin.NIGHTLY)
     with nightly_red_lock(wait=True) as directory:
         save_nightly_red(directory, result)
         notices = _notify_nightly_type_authors(repo, commit, identity, type_failures,

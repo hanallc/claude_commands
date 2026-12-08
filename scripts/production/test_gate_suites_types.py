@@ -555,23 +555,22 @@ class NightlyPushTests(unittest.TestCase):
                 sent.assert_called_once()
         self.assertEqual(len(keys), len(cases))
 
-    def test_check_sends_incomplete_for_a_legacy_type_only_runner_failure(self) -> None:
+    def test_check_removes_a_legacy_type_only_runner_failure(self) -> None:
         finished = datetime(2026, 11, 11, 8, 0, tzinfo=UTC)
         saved = gate.NightlyRedResult("legacy-runner", "main", self.tree, finished.isoformat(),
             ("runner/suite-run", "fixture runner failure"), "did not run", "not part of this check")
         with gate.nightly_red_lock() as directory:
             gate.save_nightly_red(directory, saved)
+        path = directory / f"{saved.id}.json"
 
         with (self.execution(gate.GateRun((), 0, 0)) as sent,
-              mock.patch.object(gate, "datetime", NightlyClock), redirect_stdout(io.StringIO())):
+              mock.patch.object(gate, "datetime", NightlyClock), redirect_stdout(io.StringIO()) as output):
             NightlyClock.current = finished + timedelta(minutes=1)
             self.assertEqual(gate.main(["nightly-check"]), 0)
-            sent.assert_called_once()
-            key = self.assert_incomplete_push(cast(list[str], sent.call_args.args[0]), "did not run")
-            self.assertEqual(key, "nightly-result:legacy-runner")
-            NightlyClock.current = finished + timedelta(minutes=30)
             self.assertEqual(gate.main(["nightly-check"]), 0)
-            sent.assert_called_once()
+        self.assertEqual(output.getvalue().count("Removed nightly result legacy-runner: hand type check"), 1)
+        self.assertFalse(path.exists())
+        sent.assert_not_called()
 
     def test_assignment_saves_the_unit_without_sending_a_push(self) -> None:
         run = gate.GateRun((gate.GateJobResult("production", "test_staff.py", 1, 0,
@@ -1158,27 +1157,42 @@ class NightlyPushTests(unittest.TestCase):
                     continue
                 saved = [gate.read_nightly_red(row) for row in directory.glob("*.json")]
                 self.assertEqual([row.branch for row in saved], [TYPE_CHECK_BRANCH])
+                self.assertIs(saved[0].origin, gate.NightlyResultOrigin.NIGHTLY)
                 self.assertIn(diagnostic, saved[0].failures)
                 self.assertIsInstance(saved[0].assignment, gate.NightlyFixAssigned)
 
-    def test_assignment_and_alert_remove_saved_queue_tip_results(self) -> None:
+    def test_assignment_and_alert_remove_hand_checks_and_queue_tip_results(self) -> None:
         now = datetime(2026, 11, 11, 8, 0, tzinfo=UTC)
+        older = (now - timedelta(hours=1)).isoformat()
         main = gate.NightlyRedResult("main-red", TYPE_CHECK_BRANCH, self.tree, now.isoformat(),
-                                    ("types/basedpyright",), "failed", "not part of this check")
-        other = gate.NightlyRedResult("queue-tip-red", "aws-unit-fixture", self.tree,
-                                     (now - timedelta(hours=1)).isoformat(), main.failures, main.types, main.tests)
+                                     ("types/basedpyright",), "failed", "not part of this check",
+                                     origin=gate.NightlyResultOrigin.NIGHTLY)
+        hand = gate.NightlyRedResult("hand-red", TYPE_CHECK_BRANCH, self.tree, older,
+                                     main.failures, main.types, main.tests)
+        full = gate.NightlyRedResult("full-red", TYPE_CHECK_BRANCH, self.tree, older,
+                                     main.failures, main.types, "passed",
+                                     assignment=gate.NightlyFixAssigned(str(self.fixer.id), older))
+        other = gate.NightlyRedResult("queue-tip-red", "aws-unit-fixture", self.tree, older,
+                                      main.failures, main.types, main.tests)
         for command in (["nightly-assigned", "--unit", str(self.fixer.id)], ["nightly-check"]):
             with (self.subTest(command=command[0]), self.execution(gate.GateRun((), 0, 0)) as sent,
                   mock.patch.object(gate, "datetime", NightlyClock),
                   redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors):
                 NightlyClock.current = now
                 with gate.nightly_red_lock() as directory:
-                    gate.save_nightly_red(directory, main)
-                    gate.save_nightly_red(directory, other)
+                    for row in (main, hand, full, other):
+                        gate.save_nightly_red(directory, row)
+                for row in (hand, full):
+                    saved_row = cast(dict[str, object], json.loads((directory / f"{row.id}.json").read_text()))
+                    self.assertNotIn("origin", saved_row)
                 self.assertEqual(gate.main(command), 0, errors.getvalue())
                 self.assertEqual(output.getvalue().count(f"{other.id}.json"), 1)
+                self.assertEqual(output.getvalue().count("Removed nightly result hand-red: hand type check"), 1)
                 self.assertFalse((directory / f"{other.id}.json").exists())
+                self.assertFalse((directory / f"{hand.id}.json").exists())
+                self.assertEqual(gate.read_nightly_red(directory / f"{full.id}.json"), full)
                 saved = gate.read_nightly_red(directory / f"{main.id}.json")
+                self.assertIs(saved.origin, gate.NightlyResultOrigin.NIGHTLY)
                 if command[0] == "nightly-assigned":
                     self.assertEqual(saved.assignment, gate.NightlyFixAssigned(str(self.fixer.id), now.isoformat()))
                 else:
