@@ -391,6 +391,8 @@ The same sweep lists finished worktrees. It applies the rule of `make_worktree.s
 A worktree is finished when all of these are true:
 
 1. It is not a unit home in staff, and it belongs to the unit.
+   It is not a merge checkpoint's gate checkout: its Git directory has no `checkpoint-gate-owner` file.
+   No process holds the `<worktree>.lock` file beside it.
 2. HEAD is on `origin/main`, and the worktree is clean, untracked files included.
    It holds no ignored file except `__pycache__`, `.pytest_cache` and `.direnv` folders and the `target` link.
 3. No process has its working folder in it.
