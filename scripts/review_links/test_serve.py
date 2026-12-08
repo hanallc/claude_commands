@@ -1765,6 +1765,13 @@ addEventListener('DOMContentLoaded', async () => {
         return self.held_http("POST", settings_page.PAGE_PATH, body,
                               headers={"Content-Type": "application/x-www-form-urlencoded"})
 
+    def assert_undo_time_mark_is_hidden(self, body: bytes, seconds: int) -> None:
+        self.assertIn(
+            b'<span class="setting-slider-tick" aria-hidden="true" hidden></span>'
+            + b'<span class="setting-slider-now" id="undo-seconds-now" hidden>Now %d s</span>' % seconds,
+            body,
+        )
+
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the owner action tests.")
     def test_configured_and_server_only_owner_controls_read_the_current_test_owner(self) -> None:
         settings_file = Path(serve.__file__).parents[2] / "config" / "console.conf"
@@ -1949,7 +1956,7 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertEqual(page.status, 200, page.body)
             self.assertIn(b'min="1" max="10" step="1" value="7" aria-valuetext="7 s"', page.body)
             self.assertIn(b'data-slider-value>7 s</output>', page.body)
-            self.assertIn(b'id="undo-seconds-now">Now 7 s</span>', page.body)
+            self.assert_undo_time_mark_is_hidden(page.body, 7)
             self.assertEqual(self.request("/" + settings_page.SETTINGS_FILE).status, 404)
             status, held, send = self.held_http("POST", images.PAGE_PATH, b"action=answer",
                                                headers={send_hold.HOLD_HEADER: "1"})
@@ -2167,7 +2174,7 @@ addEventListener('DOMContentLoaded', async () => {
             status, _, saved = self.post_undo_time("7", token=token)
             self.assertEqual((status, saved["seconds"], saved["previous"]), (503, 7, 10))
             sync.assert_called_once_with(self.root)
-            self.assertIn(b'>Now 7 s</span>', self.request(settings_page.PAGE_PATH).body)
+            self.assert_undo_time_mark_is_hidden(self.request(settings_page.PAGE_PATH).body, 7)
             status, _, retry = self.post_undo_time("7", token=token)
             self.assertEqual((status, retry["hold"], retry["previous"]), (503, saved["hold"], 10))
             self.assertEqual(sync.call_count, 2)
@@ -2176,7 +2183,7 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertEqual((status, reply["outcome"]), (503, "undone"))
             self.assertIn("could not confirm the save", str(reply["reason"]))
             self.assertEqual(sync.call_count, 3)
-            self.assertIn(b'>Now 10 s</span>', self.request(settings_page.PAGE_PATH).body)
+            self.assert_undo_time_mark_is_hidden(self.request(settings_page.PAGE_PATH).body, 10)
             self.assertEqual(self.held_http("POST", undo)[0], 503)
             self.assertEqual(sync.call_count, 4)
             sync.side_effect = sync_folder
@@ -2204,6 +2211,7 @@ addEventListener('DOMContentLoaded', async () => {
 (async()=>{
  const form=document.getElementById('undo-time'),error=document.getElementById('settings-error');
  const input=form.querySelector('input[type=range]'),now=form.querySelector('.setting-slider-now'),attempts=[];
+ const tick=form.querySelector('.setting-slider-tick');
  const nativeFetch=window.fetch;
  window.fetch=(...args)=>{
   const response=nativeFetch(...args);
@@ -2221,7 +2229,7 @@ addEventListener('DOMContentLoaded', async () => {
  for(let attempt=0;attempt<2;attempt++){
   await choose();
   const toast=document.querySelector('[data-send-undo]');
-  if(now.textContent!=='Now 7 s' || !error.hidden ||
+  if(now.textContent!=='Now 7 s' || !now.hidden || !tick.hidden || !error.hidden ||
      !toast?.textContent.includes('The server could not confirm the save.') ||
      toast.querySelector('button')?.textContent!=='Undo')
    throw new Error('Settings shows the active choice and the sync error.');
@@ -2251,7 +2259,9 @@ addEventListener('DOMContentLoaded', async () => {
 (async()=>{
  const form=document.getElementById('undo-time'),error=document.getElementById('settings-error');
  const input=form.querySelector('input[type=range]'),now=form.querySelector('.setting-slider-now');
- const shows=seconds=>now.textContent==='Now '+seconds+' s' && input.value===String(seconds);
+ const tick=form.querySelector('.setting-slider-tick');
+ const matchesSaved=seconds=>now.textContent==='Now '+seconds+' s' && input.value===String(seconds)
+  && now.hidden && tick.hidden;
  const message='The server could not confirm the save.';
  const removed=(target,done)=>new Promise(resolve=>{
   const observer=new MutationObserver(()=>{
@@ -2265,7 +2275,7 @@ addEventListener('DOMContentLoaded', async () => {
   input.dispatchEvent(new Event('change',{bubbles:true}));
   await saved;
   const toast=document.querySelector('[data-send-undo]');
-  if(!shows(seconds) || !error.hidden ||
+  if(!matchesSaved(seconds) || !error.hidden ||
      !toast?.querySelector('[role=alert]')?.textContent.includes(message) ||
      toast.querySelector('button')?.textContent!=='Undo' || !toast.querySelector('[data-send-undo-bar]'))
    throw new Error('The sync error and Undo appear in the same message.');
@@ -2275,7 +2285,7 @@ addEventListener('DOMContentLoaded', async () => {
  const undone=removed(first.parentElement,()=>!first.isConnected);
  first.querySelector('button').click();
  await undone;
- if(!shows(10) || !error.hidden)
+ if(!matchesSaved(10) || !error.hidden)
   throw new Error('Undo restores the previous choice and clears the error.');
  const second=await choose(5);
  const expired=removed(second.parentElement,()=>!second.isConnected);
@@ -2452,7 +2462,8 @@ addEventListener('DOMContentLoaded', async () => {
  input.dispatchEvent(new Event('change',{bubbles:true}));
  await saved;
  const toast=document.querySelector('[data-send-undo]');
- if(form.querySelector('.setting-slider-now').textContent!=='Now 5 s' || toast?.textContent!=='Saved.' ||
+ const caption=form.querySelector('.setting-slider-now'),tick=form.querySelector('.setting-slider-tick');
+ if(caption.textContent!=='Now 5 s' || !caption.hidden || !tick.hidden || toast?.textContent!=='Saved.' ||
     toast.querySelector('button,[data-send-undo-bar]'))
   throw new Error('The save shows Saved without Undo after the deadline.');
 })();
@@ -2552,17 +2563,20 @@ addEventListener('DOMContentLoaded', async () => {
  window.settingsDocument=frame.contentDocument;
  const input=settingsDocument.querySelector('#undo-time input[type=range]');
  window.settingsNow=settingsDocument.querySelector('#undo-time .setting-slider-now');
+ window.settingsTick=settingsDocument.querySelector('#undo-time .setting-slider-tick');
  settingsCheck(innerWidth===1440 && innerHeight===900 && matchMedia('(prefers-color-scheme:dark)').matches,
   'The browser uses the dark 1440 x 900 view.');
  settingsCheck(settingsDocument.querySelector('h1').textContent==='Settings' && input.min==='1' && input.max==='10'
-  && input.step==='1' && input.value==='10' && settingsNow.textContent==='Now 10 s',
-  'Settings shows the Undo time slider from 1 to 10 seconds at the saved time.');
+  && input.step==='1' && input.value==='10' && settingsNow.textContent==='Now 10 s'
+  && settingsNow.hidden && settingsTick.hidden,
+  'Settings shows the Undo time slider at the saved time and hides the tick and caption.');
  input.value='4';
  input.dispatchEvent(new Event('input',{bubbles:true}));
  settingsCheck(settingsDocument.querySelector('#undo-time output').value==='4 s','The value follows the slider.');
  input.dispatchEvent(new Event('change',{bubbles:true}));
  await settingsWhen(document.body,()=>document.querySelector('[data-send-undo] button'));
- settingsCheck(settingsNow.textContent==='Now 4 s','The Now mark shows the saved 4 s.');
+ settingsCheck(settingsNow.textContent==='Now 4 s' && settingsNow.hidden && settingsTick.hidden,
+  'The saved 4 s matches the slider, so the tick and caption stay hidden.');
  const toast=document.querySelector('[data-send-undo]');
  settingsCheck(toast.querySelector('span').textContent==='Saved.' && toast.querySelector('button').textContent==='Undo',
   'The shared Saved. message offers Undo.');
@@ -2576,6 +2590,7 @@ addEventListener('DOMContentLoaded', async () => {
 (async()=>{
  document.querySelector('[data-send-undo] button').click();
  await settingsWhen(settingsDocument.body,()=>settingsNow.textContent==='Now 10 s');
+ settingsCheck(settingsNow.hidden && settingsTick.hidden,'Undo restores the saved time and keeps the tick and caption hidden.');
  settingsCheck(!document.querySelector('[data-send-undo]'),'Undo removes the saved message.');
 })();
 """)
