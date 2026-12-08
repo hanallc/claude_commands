@@ -1173,9 +1173,11 @@ class QuotaAlertRerunTests(support.CodexRerunFixture):
         _ = next_moves.add_next_move("workers", 1, "claude")
         edited = False
 
-        def edit_then_stop_on_read(editor: str, *arguments: str, checked_rows: str = "") -> str | None:
+        def edit_then_stop_on_read(editor: str, *arguments: str, checked_rows: str = "",
+                                   checked_default_account: str = "") -> str | None:
             nonlocal edited
-            result = self.edit_assignments(editor, *arguments, checked_rows=checked_rows)
+            result = self.edit_assignments(editor, *arguments, checked_rows=checked_rows,
+                                           checked_default_account=checked_default_account)
             edited = True
             return result
 

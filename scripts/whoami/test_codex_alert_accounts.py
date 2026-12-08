@@ -580,6 +580,39 @@ always=director
         with quota_alert.state_file() as state:
             self.assertIsInstance(state["fallback"], quota_alert.NoCodexQuotaFallback)
 
+    def test_default_claude_move_rejects_an_account_change_before_the_registry_write(self) -> None:
+        save_claude_move_target("claude5", 0, self.now)
+        source = self.account(1)
+        readings = self.readings(source, self.report(source))
+        head = next_moves.add_next_move("workers", 1, "claude")
+        write_route = role_map.write_role_map
+
+        def change_showrunners(change: role_map.RoleMapChange | role_map.WorkersClaudeRouteChange) -> None:
+            write_route(change)
+            if isinstance(change, role_map.WorkersClaudeRouteChange) and change.why == f"auto: {head.id}":
+                accounts.write_role_map(role_map.RoleMapChange(
+                    "showrunners", "claude5", "fixture", self.now.isoformat(), move_id="fixture-new-showrunners"))
+
+        output = io.StringIO()
+        with (patch.object(role_map, "write_role_map", side_effect=change_showrunners), redirect_stdout(output),
+              patch.object(quota_alert, "tell_user", return_value=quota_alert.PushFailed("phone offline")) as phone):
+            _ = quota_alert.alert([self.note(1, "active", 1)], self.now, codex_readings=readings)
+        phone.assert_called_once()
+        push, = cast(tuple[RenderedPush], phone.call_args.args)
+        self.assertIn("claude5 has 0% left", push.title)
+        self.assertIn(quota_alert.WORKERS_DEFAULT_ACCOUNT_CHANGED, output.getvalue())
+        self.assertEqual(next_moves.read_next_moves(), (head,))
+        self.assertIn("direct=codex", registry_view())
+        with quota_alert.state_file() as state:
+            self.assertNotIn("pending_switch", state)
+            self.assertIsInstance(state["fallback"], quota_alert.NoCodexQuotaFallback)
+            self.assertEqual(state["episodes"]["codex1"].get("push"), "due")
+
+    def test_claude_capacity_rejects_an_empty_model_set(self) -> None:
+        result = quota_alert.check_claude_move_targets("claude4", (), "", 0, next_moves.QuotaMeasure.ALL_MODELS,
+                                                       frozenset(), self.now, timedelta(minutes=10))
+        self.assertEqual(result, (("claude4", quota_alert.TargetAccountUnavailable("the move model is unknown")),))
+
     def test_claude_move_write_rejects_a_model_change_after_the_quota_check(self) -> None:
         save_claude_move_target("claude4", 80, self.now, fable=0)
         _ = write_registry(conf.path("models"), {
@@ -626,6 +659,36 @@ always=director
         self.assertIn("later timer work", log)
         with quota_alert.state_file() as state:
             self.assertTrue(state.get("no_worker_mode"))
+
+    def test_codex_recovery_checks_refusals_again_after_the_swap(self) -> None:
+        source, target = self.account(1), self.account(2)
+        readings = self.readings(source, self.report(source, 0), self.report(target, 80))
+        reset = refusals.KnownReset(self.now + timedelta(days=2))
+        chosen = accounts.PickedAccount(target.label, target.home, 80, reset)
+        fallback = quota_alert.AccountCodexQuotaFallback(source, self.now.isoformat(), ("direct",))
+        path = refusals.store_file()
+        for unreadable in (False, True):
+            with self.subTest(unreadable=unreadable):
+                path.unlink(missing_ok=True)
+
+                def record_swap(_label: str, **_options: object) -> None:
+                    if unreadable:
+                        path.parent.mkdir(parents=True, exist_ok=True)
+                        _ = path.write_text("[]")
+                    else:
+                        refusals.write_refusal(refusals.AccountRefusal(
+                            "codex", target.login, refusals.KnownWindow("weekly"), reset, self.now))
+
+                with (patch.object(accounts, "pick", return_value=chosen),
+                      patch.object(quota_alert, "_swap_quota_workers", side_effect=record_swap) as swap,
+                      quota_alert.state_file() as state):
+                    state["fallback"] = fallback
+                    state["no_worker_mode"] = True
+                    result = quota_alert.switch_back(state, self.now, readings, journal=())
+                    swap.assert_called_once()
+                    self.assertIsInstance(result, quota_alert.NoCodexFallbackRestoration)
+                    self.assertEqual(state["fallback"], fallback)
+                    self.assertTrue(state["no_worker_mode"])
 
     def test_task_specific_workers_move_uses_the_claude_launch_resolver(self) -> None:
         _ = write_registry(conf.path("models"), {

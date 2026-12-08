@@ -30,7 +30,7 @@ import time
 import uuid
 from collections.abc import Callable, Collection, Generator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone, tzinfo
 from enum import Enum
@@ -92,6 +92,7 @@ READ_CURRENT_CODEX_READINGS = ReadCurrentCodexReadings()
 UNKNOWN_REFUSAL_WINDOW = refusals.UnknownWindow()
 QUEUED_WORKERS_OUTCOME = "workers wait for their queued move"
 WORKERS_MODELS_CHANGED = "The workers model configuration changed after the quota check."
+WORKERS_DEFAULT_ACCOUNT_CHANGED = "The default Claude workers account changed or is unavailable after the quota check."
 QUOTA_TEST_ROLE = "QUOTA_TEST_ROLE"
 
 
@@ -1263,19 +1264,24 @@ def _registry_row_digest(text: str) -> str:
     return hashlib.sha256(json.dumps((sorted(sections), rows)).encode()).hexdigest()
 
 
-def _store_checked_workers_registry(path: Path, before: str, after: str, description: str, digest: str) -> None:
+def _store_checked_workers_registry(path: Path, before: str, after: str, description: str,
+                                    digest: str, default_account: str) -> None:
     def revalidate(latest: str) -> str:
         if _registry_row_digest(latest) != digest:
             raise ValueError(WORKERS_MODELS_CHANGED)
+        if default_account and _claude_workers_target_label(DEFAULT_CLAUDE_ACCOUNT) != default_account:
+            raise ValueError(WORKERS_DEFAULT_ACCOUNT_CHANGED)
         return registry_rows.replay(latest, changes, False)
 
     if _registry_row_digest(before) != digest:
         raise ValueError(WORKERS_MODELS_CHANGED)
     changes = registry_rows.changes(before, after)
-    _ = models_registry.save_registry(path, before, after, description, edit_latest=revalidate)
+    # Keep the showrunners selection fixed until the registry save finishes.
+    with moves.group_admission_lock("showrunners") if default_account else nullcontext():
+        _ = models_registry.save_registry(path, before, after, description, edit_latest=revalidate)
 
 
-def edit_registry(editor: str, *args: str, checked_rows: str = "") -> str | None:
+def edit_registry(editor: str, *args: str, checked_rows: str = "", checked_default_account: str = "") -> str | None:
     """Run a validated registry editor and return its failure cause.
 
     The edit is live at once and never waits for main; publish_registry() pushes it later.
@@ -1288,7 +1294,7 @@ def edit_registry(editor: str, *args: str, checked_rows: str = "") -> str | None
 models_registry_store() {
     local candidate="$1" status=0
     "$QUOTA_EDITOR_PYTHON" "$QUOTA_EDITOR_SCRIPT" --store-checked-workers-registry \
-        "$MODELS_REGISTRY_PATH" "$candidate" "$2" "$QUOTA_CHECKED_ROWS" \
+        "$MODELS_REGISTRY_PATH" "$candidate" "$2" "$QUOTA_CHECKED_ROWS" "$QUOTA_CHECKED_DEFAULT_ACCOUNT" \
         < <(printf '%s' "$MODELS_REGISTRY_BASE") || status=$?
     rm -f "$candidate"
     return "$status"
@@ -1302,7 +1308,8 @@ models_registry_store() {
                                    env={**os.environ, "MODELS_CONFIG_PUBLISH": publish,
                                         "QUOTA_EDITOR_PYTHON": sys.executable,
                                         "QUOTA_EDITOR_SCRIPT": str(Path(__file__).resolve()),
-                                        "QUOTA_CHECKED_ROWS": checked_rows}, start_new_session=True)
+                                        "QUOTA_CHECKED_ROWS": checked_rows,
+                                        "QUOTA_CHECKED_DEFAULT_ACCOUNT": checked_default_account}, start_new_session=True)
     except OSError as error:
         return str(error)
     with process:
@@ -1414,10 +1421,11 @@ def switch_to_claude(state: State, note: AgentNote, stamp: str, owner: agent_acc
             _write_state(state)
         error = None
         if on_codex:
-            error = (edit_registry("agents_set_all_assignments", "claude", checked_rows=checked.registry_digest)
+            error = (edit_registry("agents_set_all_assignments", "claude", checked_rows=checked.registry_digest,
+                                   checked_default_account=checked.label if isinstance(claude_account, next_moves.DefaultClaudeAccount) else "")
                      if checked is not None else edit_registry("agents_set_all_assignments", "claude"))
         # The registry, not the exit status, says what moved: one mv writes the whole switch.
-        if error != WORKERS_MODELS_CHANGED:
+        if error not in (WORKERS_MODELS_CHANGED, WORKERS_DEFAULT_ACCOUNT_CHANGED):
             moved = [key for key, family in registry_assignments().items() if key in on_codex and family == "claude"]
         confirmed = True
     except (OSError, ValueError) as failure:
@@ -1518,6 +1526,11 @@ def _same_family_workers_recovery(readings: CodexAlertPassReadings, now: datetim
                 return WorkersRecoveryPending(readings)
             readings = CodexAlertPassReadings(accounts.CodexWorkersAccount(chosen.label, chosen.dir),
                 agent_accounts.codex_account(chosen.dir), readings.checked_homes)
+            try:
+                held_refusals = refusals.load()
+            except refusals.RefusalsError as error:
+                print(f"quota-alert: cannot check Codex recovery refusals: {error}", file=sys.stderr)
+                return WorkersRecoveryPending(readings)
     selected = readings.selected_account
     if isinstance(selected, agent_accounts.KnownCodexAccount) and _refusal_blocks_return(held_refusals, readings, selected, now):
         return WorkersRecoveryPending(readings)
@@ -1961,7 +1974,7 @@ def check_claude_move_targets(label: str, fallbacks: tuple[str, ...], current: s
     """Check targets in queue order. Only the runner supplies a refresh after a reset."""
     from scripts.accounts import accounts
 
-    if refusals.UNKNOWN_FAMILY in families:
+    if not families or refusals.UNKNOWN_FAMILY in families:
         return tuple((candidate, TargetAccountUnavailable("the move model is unknown"))
                      for candidate in (label, *fallbacks))
     try:
@@ -2044,7 +2057,7 @@ def _check_claude_move_target(label: str, minimum: float, measure: next_moves.Qu
     if target.weekly.left <= 0:
         return TargetAtOrBelowThreshold(0, 0)
     if any(refusals.blocking(held_refusals, "claude", sign_in.login, family, target, checked_at)
-           for family in families or (refusals.UNKNOWN_FAMILY,)):
+           for family in families):
         return TargetUnresolvedRefusal()
     usage = accounts.claude_move_usage_refusal(label, target, checked_at)
     if isinstance(usage, accounts.MoveRefused):
@@ -2097,6 +2110,7 @@ def _check_codex_move_target(label: str, threshold: float, readings: CodexAlertP
 
 @dataclass(frozen=True)
 class CheckedClaudeWorkersTarget:
+    label: str
     assignments: tuple[str, ...]
     registry_digest: str
 
@@ -2143,7 +2157,7 @@ def _check_claude_workers_target(label: str, now: datetime) -> CheckedClaudeWork
                                        families, now, stale_after)
     if not isinstance(checked, str):
         return checked[0][1]
-    return CheckedClaudeWorkersTarget(tuple(switched), _registry_row_digest(configuration.text))
+    return CheckedClaudeWorkersTarget(checked, tuple(switched), _registry_row_digest(configuration.text))
 
 
 def _workers_reminder_problem(head: next_moves.WorkersMove, current: str,
@@ -4554,10 +4568,11 @@ def notice(here: Callable[[], str | None] = current_session) -> str | None:
 
 
 def main() -> None:
-    if len(sys.argv) == 6 and sys.argv[1] == "--store-checked-workers-registry":
-        _, _, registry, candidate, description, digest = sys.argv
+    if len(sys.argv) == 7 and sys.argv[1] == "--store-checked-workers-registry":
+        _, _, registry, candidate, description, digest, default_account = sys.argv
         try:
-            _store_checked_workers_registry(Path(registry), sys.stdin.read(), Path(candidate).read_text(), description, digest)
+            _store_checked_workers_registry(Path(registry), sys.stdin.read(), Path(candidate).read_text(),
+                                            description, digest, default_account)
         except (OSError, ValueError) as error:
             sys.exit(str(error))
         return

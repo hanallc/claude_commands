@@ -863,8 +863,9 @@ class CodexRerunFixture(CodexZeroEpisodeFixture):
     def read_assignments(self) -> dict[str, str]:
         return cast(dict[str, str], json.loads((self.root / "rerun-assignments.json").read_text()))
 
-    def edit_assignments(self, editor: str, *arguments: str, checked_rows: str = "") -> str | None:
-        del checked_rows
+    def edit_assignments(self, editor: str, *arguments: str, checked_rows: str = "",
+                         checked_default_account: str = "") -> str | None:
+        del checked_rows, checked_default_account
         assignments = self.read_assignments()
         if editor == "agents_set_all_assignments":
             assignments = {key: arguments[0] if family in ("codex", "claude") else family

@@ -636,8 +636,10 @@ The shipped value and the absent default are `off`.
 Set the key to `on` to restore the previous automatic fallback for live roles.
 With `off`, the quota pass keeps the saved family and follows the no-worker mode rules below.
 For a queued default Claude move, the quota pass checks the showrunners account before it starts the hold.
-The registry writer checks the saved model rows again while it holds the write lock.
+The registry writer locks the showrunners selection and checks the account and the saved model rows before it writes.
+If the account changes before the write, the queued move and its reminder stay due.
 Routing returns only when the selected Codex account can work and its refusal has resolved.
+After a Codex account swap, the quota pass reads refusals again before it restores workers.
 An unreadable refusal store defers Codex recovery and lets the alert pass continue.
 An owned workers refusal checks `codex_can_work` before it selects another account or routes work to Claude.
 Remaining allowance or a positive balance with credits on keeps the current account working.

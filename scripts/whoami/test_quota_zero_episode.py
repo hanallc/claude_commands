@@ -461,7 +461,8 @@ class CodexZeroEpisodeTests(support.CodexZeroEpisodeFixture):
         _ = next_moves.add_next_move("workers", 1, "claude4")
         with mock.patch.object(quota_alert, "edit_registry", return_value="fixture switch failed") as edit:
             _ = self.alert(left=1)
-        edit.assert_called_once_with("agents_set_all_assignments", "claude", checked_rows=mock.ANY)
+        edit.assert_called_once_with("agents_set_all_assignments", "claude",
+                                     checked_rows=mock.ANY, checked_default_account="")
         self.assertEqual(quota_alert.registry_assignments()["direct"], "codex")
         self.assertIsInstance(role_map.read_role_map().workers_claude, role_map.DefaultWorkersClaudeAccount)
         self.assertEqual(len(next_moves.read_next_moves()), 1)
