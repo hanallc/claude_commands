@@ -1231,12 +1231,26 @@ def _added_review_link(added: ItemChange) -> str:
     evidence = added.what.fields.get("evidence", "").partition("\n")[0]
     try:
         url = urlsplit(evidence)
-        jumps = parse_qs(url.fragment).get("jump", [])
-        if url.path != "/console/review.html" or len(jumps) != 1:
-            return ""
-        return jumps[0]
+        if url.path == "/console/review.html":
+            keys = parse_qs(url.fragment).get("jump", [])
+            return keys[0] if len(keys) == 1 else ""
+        if url.path == "/console/":
+            fields = parse_qs(url.query)
+            places = fields.get(new_item_dialog.CONSOLE_PLACE_PREFIX + "studio", [])
+            if fields.get("page") != ["studio"] or len(places) != 1:
+                return ""
+            place = urlsplit(places[0])
+            if (place.scheme or place.netloc) and (place.scheme, place.netloc) != (url.scheme, url.netloc):
+                return ""
+            url = place
+        if url.path == new_item_dialog.STUDIO_CARD_PATH:
+            fields = parse_qs(url.query, keep_blank_values=True)
+            keys = fields.get("body", [])
+            if fields.keys() == {"body"} and len(keys) == 1:
+                return keys[0]
     except ValueError:
         return ""
+    return ""
 
 
 def original_question_link(item: ListItem) -> str:

@@ -512,7 +512,7 @@ const fetch=frame.contentWindow.fetch.bind(frame.contentWindow);
 const timer=setTimeout(()=>done(-1),10000);
 frame.contentWindow.fetch=async(url,options)=>{
  const result=await fetch(url,options);
- if(options?.method==='POST' && String(url).includes('review')){
+ if(options?.method==='POST' && new URL(url,frame.contentWindow.location.href).pathname==='/console/studio/card'){
   clearTimeout(timer);done(result.status);
  }
  return result;

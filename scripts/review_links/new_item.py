@@ -21,7 +21,6 @@ from enum import IntEnum, StrEnum
 from http.client import HTTPConnection, HTTPException
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, Protocol, cast
-from urllib.parse import urlencode
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from scripts.lib import atomic_file, conf, main_publish
@@ -29,7 +28,7 @@ from scripts.lib.file_lock import exclusive
 from scripts.lib.user_zone import user_zone
 from scripts.message import send_result
 from scripts.production import investigation, producer_map, record_store, repeat_rule, staff, the_list
-from scripts.review_links import change_page, for_you, list_draft, new_item_dialog, review_items, review_page, review_submissions
+from scripts.review_links import change_page, for_you, list_draft, new_item_dialog, review_actions, review_items, review_page, review_submissions
 from scripts.console_text import check as console_text
 
 if TYPE_CHECKING:
@@ -56,7 +55,7 @@ def file_review_save_bug(failure: review_submissions.ReviewSaveFailure) -> int:
     origin = bug.submission
     assert isinstance(origin, new_item_dialog.ReviewSubmission)
     key = review_items.investigation_record_key(bug)
-    evidence = review_page.PAGE_PATH + "?show=all#" + urlencode({"show": "open", "jump": key})
+    evidence = review_actions.studio_card_place(key)
     return the_list.add_review_item(owner.id, bug.title, owner=owner.id, producer=owner.id,
                                     unit="", words=bug.question, evidence=evidence, review_key=key,
                                     source="nate via Review", reservation=review_submissions.list_filing_reservation(origin),
