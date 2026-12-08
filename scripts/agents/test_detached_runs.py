@@ -4834,6 +4834,31 @@ class PaneRunDeliveryTests(unittest.TestCase):
             self.assertEqual(detached_runs.main(["reap", "--session-dir", str(self.run_dir)]), 0)
         self.assert_showrunner_result_relay(path, "only review and astra-reviewer can run here")
 
+    def test_reap_does_not_relay_a_showrunner_impl_result_the_worker_received(self) -> None:
+        path = self.showrunner_result("impl")
+        test_worker.DispatchAgent(self.fixture).append("w2:p1", "user", detached_result_input(path))
+
+        self.assertEqual(detached_runs.main(["reap", "--session-dir", str(self.run_dir)]), 0)
+        self.assertEqual(worker_lifecycle.read_json_object(path)["delivery"], f"already delivered: {path.stem}")
+        self.assertEqual(self.inputs, [])
+        self.assertEqual(self.notices, [])
+
+    def test_delivery_does_not_relay_a_showrunner_impl_result_covered_by_done(self) -> None:
+        path = self.showrunner_result("impl", with_pass=True)
+        record = worker_lifecycle.read_json_object(path)
+        record.update(status="finished", finished_at=datetime.now(timezone.utc).isoformat())
+        write_text_atomic(path, json.dumps(record))
+        row, = staff.snapshot().find(kind="worker", parent=self.fixture.parent.id)
+        stage = progress_history.dispatch_delivery(worker_panes.worker_pass(row, self.run_dir))
+        agent = test_worker.DispatchAgent(self.fixture)
+        agent.append("w2:p1", "user", stage.line)
+        agent.append("w2:p1", "assistant", f"DONE {stage.completion_id}")
+
+        self.assertEqual(detached_runs.main(["deliver", str(path)]), 0)
+        self.assertEqual(worker_lifecycle.read_json_object(path)["delivery"], detached_runs.COVERED_BY_DONE)
+        self.assertEqual(self.inputs, [])
+        self.assertEqual(self.notices, [])
+
     def test_result_from_an_earlier_pass_does_not_reach_the_holder(self) -> None:
         row = self.fixture.worker("impl", family="codex")
         dispatch, _ = self.begin_pane_pass(row)

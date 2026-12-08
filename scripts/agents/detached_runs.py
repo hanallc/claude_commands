@@ -3420,6 +3420,26 @@ def _prepare_result_delivery(record: RunRecord, result: CommandResult, *,
             if ownership is ResultPassOwnership.UNKNOWN:
                 raise _WorkerPassDeliveryBlocked(DEFERRED_WORKER_RESULT + ownership.value)
 
+        def check_done_coverage(selected: staff.StaffRow, passed: dict[str, object], *,
+                                allow_unreadable_transcript: bool = False) -> ResultDoneCoverage:
+            read_coverage = cast(Callable[[staff.StaffRow, dict[str, object], RunRecord],
+                ResultDoneCoverage | ResultTranscriptUnknown],
+                import_module("scripts.production.worker").result_done_coverage)
+            try:
+                coverage = read_coverage(selected, passed, record)
+            except (OSError, ValueError, subprocess.SubprocessError) as error:
+                if allow_unreadable_transcript:
+                    return ResultDoneCoverage.NO_MATCHING_DONE
+                raise _WorkerPassDeliveryBlocked(WORKER_READINESS_PENDING) from error
+            if isinstance(coverage, ResultTranscriptUnknown):
+                if allow_unreadable_transcript:
+                    return ResultDoneCoverage.NO_MATCHING_DONE
+                raise _WorkerPassDeliveryBlocked(
+                    DEFERRED_WORKER_RESULT + f"worker transcript is unavailable: {coverage.reason}")
+            if coverage == ResultDoneCoverage.COVERED:
+                raise _WorkerPassDeliveryBlocked(COVERED_BY_DONE)
+            return coverage
+
         def check_pass(selected: staff.StaffRow, ownership: ResultPassOwnership,
                        passed: dict[str, object],
                        stage: ResultSubmissionPass | ResultWithoutPass | UnknownResultStage,
@@ -3428,18 +3448,7 @@ def _prepare_result_delivery(record: RunRecord, result: CommandResult, *,
 
             if ownership is ResultPassOwnership.OUTSIDE_PASS:
                 return WorkerResultTarget.PANE, SendResultAlone.SEND
-            read_coverage = cast(Callable[[staff.StaffRow, dict[str, object], RunRecord],
-                ResultDoneCoverage | ResultTranscriptUnknown],
-                import_module("scripts.production.worker").result_done_coverage)
-            try:
-                coverage = read_coverage(selected, passed, record)
-            except (OSError, ValueError, subprocess.SubprocessError) as error:
-                raise _WorkerPassDeliveryBlocked(WORKER_READINESS_PENDING) from error
-            if isinstance(coverage, ResultTranscriptUnknown):
-                raise _WorkerPassDeliveryBlocked(
-                    DEFERRED_WORKER_RESULT + f"worker transcript is unavailable: {coverage.reason}")
-            if coverage == ResultDoneCoverage.COVERED:
-                raise _WorkerPassDeliveryBlocked(COVERED_BY_DONE)
+            coverage = check_done_coverage(selected, passed)
             if isinstance(stage, UnknownResultStage):
                 raise _WorkerPassDeliveryBlocked(DEFERRED_WORKER_RESULT + stage.value)
             if (_cancels_pass(record) and record.get("pane_dispatch_id") == passed.get("instance_id")
@@ -3481,7 +3490,7 @@ def _prepare_result_delivery(record: RunRecord, result: CommandResult, *,
             if current_stage != assignment:
                 raise _WorkerPassDeliveryBlocked(DEFERRED_WORKER_RESULT + "the worker stage changed")
             if pass_target is None:
-                # The director relay for a review refusal needs no worker transcript.
+                _ = check_done_coverage(current, current_pass, allow_unreadable_transcript=True)
                 return current_pass
             current_target, current_instruction = check_pass(current, current_ownership, current_pass, current_stage)
             if (current_target is WorkerResultTarget.DIRECTOR) != (pass_target is WorkerResultTarget.DIRECTOR):
@@ -3541,20 +3550,23 @@ def _prepare_result_delivery(record: RunRecord, result: CommandResult, *,
             if unconfirmed:
                 if _unconfirmed_result_received(record, membership, saved):
                     return save_outcome(f"already delivered: {record['run_id']}")
-            elif not review_refusal:
+            else:
                 try:
                     if _result_received(worker, membership, marker):
                         return save_outcome(f"already delivered: {record['run_id']}")
                 except (OSError, ValueError, subprocess.SubprocessError) as error:
-                    if failed_pane_attempt:
-                        return WORKER_READINESS_PENDING
-                    target, _ = check_pass(worker, ownership, passed, assignment)
-                    if target is WorkerResultTarget.PARKED and isinstance(resume_parked, ParkedWorkerDelivery):
-                        raise _WorkerPassDeliveryBlocked(PARKED_WORKER_RESULT) from error
-                    if self_stop:
-                        return save_outcome(DEFERRED_WORKER_RESULT + f"worker transcript is unavailable: {error}")
-                    return save_outcome(WORKER_READINESS_PENDING)
+                    if not review_refusal:
+                        if failed_pane_attempt:
+                            return WORKER_READINESS_PENDING
+                        target, _ = check_pass(worker, ownership, passed, assignment)
+                        if target is WorkerResultTarget.PARKED and isinstance(resume_parked, ParkedWorkerDelivery):
+                            raise _WorkerPassDeliveryBlocked(PARKED_WORKER_RESULT) from error
+                        if self_stop:
+                            return save_outcome(DEFERRED_WORKER_RESULT + f"worker transcript is unavailable: {error}")
+                        return save_outcome(WORKER_READINESS_PENDING)
             if review_refusal:
+                if ownership is ResultPassOwnership.CURRENT:
+                    _ = check_done_coverage(worker, passed, allow_unreadable_transcript=True)
                 pass_target = None
                 target, reply_instruction = WorkerResultTarget.DIRECTOR, SendResultAlone.SEND
                 reason = review_refusal
