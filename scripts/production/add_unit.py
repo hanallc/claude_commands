@@ -528,7 +528,7 @@ def director_agent(request: UnitLaunchConfiguration, *,
                    member_launch.NO_UNIT_LAUNCH_INTENT) -> DirectorAgent:
     """Resolve the unit director in this script's checkout before any writes."""
     if isinstance(intent, member_launch.UnitLaunchIntent):
-        return verify_unit_profile(request, intent)
+        return verify_unit_profile(request, intent, check_capacity=True)
     try:
         with chdir(request.production.checkout):
             configuration = models_registry.current_launch_snapshot()
@@ -856,8 +856,9 @@ def unit_profile_snapshot() -> models_registry.ReadOnlyProfileSnapshot:
     return models_registry.preview_snapshot(environment)
 
 
-def verify_unit_profile(request: UnitLaunchConfiguration, intent: member_launch.UnitLaunchIntent) -> DirectorAgent:
-    """Check the account and published profile before staff admission."""
+def verify_unit_profile(request: UnitLaunchConfiguration, intent: member_launch.UnitLaunchIntent, *,
+                        check_capacity: bool) -> DirectorAgent:
+    """Check the account and profile. Check capacity only before launch."""
     from scripts.accounts import accounts
 
     pilot = read_pilot_approval(launch_intent_path(request))
@@ -887,7 +888,7 @@ def verify_unit_profile(request: UnitLaunchConfiguration, intent: member_launch.
         raise Refusal(f"{request.unit_id}: the published profile differs from the launch intent")
     if not isinstance(pilot, NoPilotLaunch):
         accounts.validate_unit_launch_account(intent)
-        if intent.account.tool == "codex":
+        if check_capacity and intent.account.tool == "codex":
             _check_pilot_codex_capacity(intent.account.label)
     return DirectorAgent(profile.settings.model, Effort(profile.settings.effort),
                          models_registry.LaunchModelConfiguration(*snapshot))
@@ -1385,7 +1386,7 @@ def publish_unit_director(request: UnitLaunch, transcript: herdr.SessionTranscri
                           at: datetime, intent: member_launch.UnitLaunchIntent | member_launch.NoUnitLaunchIntent,
                           ) -> None:
     if isinstance(intent, member_launch.UnitLaunchIntent):
-        _ = verify_unit_profile(request, intent)
+        _ = verify_unit_profile(request, intent, check_capacity=False)
         if intent.account.tool == "claude":
             require_claude_director(request, transcript, intent.profile.settings)
     namesake_options: UnitAdmissionOptions = {"allow_namesakes": True} if request.allow_namesakes else {}
@@ -1497,7 +1498,7 @@ def launch_session(
     launched_at = None
     if isinstance(intent, member_launch.UnitLaunchIntent):
         launched_at = datetime.now(UTC)
-        _ = verify_unit_profile(request, intent)
+        _ = verify_unit_profile(request, intent, check_capacity=True)
         environment[member_launch.UNIT_LAUNCH_INTENT_ENV] = str(launch_intent_path(request))
 
     if isinstance(selected, accounts.CodexWorkersAccount):
