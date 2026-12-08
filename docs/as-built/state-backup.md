@@ -69,15 +69,15 @@ The Mac stores peer archives under `~/backups/<linux-alias>/test-role-state`. Th
 
 `peer-copy` retries the queued revisions in order. `peer-status` reports the verified revision and lag. `peer-restore` restores the selected assignment into an existing test run.
 
-Pass `--operation` to `peer-export` to stage one revision under the admitted switch claim. Pass the same ID to `peer-restore` to select that operation. A managed export includes the saved catch-up context. An unfenced export skips transcript reads.
+Pass `--operation` to `peer-export` to stage one revision under the admitted switch claim. Pass the same ID to `peer-restore` to select that operation. Workers of one test unit can export under their own claims. Their director does not need a claim. A managed export includes the saved catch-up context. An unfenced export skips transcript reads.
 
 The switch can use `state_backup_peer.restore_for_switch` after it records `DESTINATION_PROVED`. The entry takes the member's staff ID, the new native ID, the encoded `NativeOwnerStart`, and the proved account home. It returns immediately for live roles or unknown member IDs.
 
 For a test role, the entry checks the admitted claim and the switch journal. The Mac verifies the archive bytes and checksum. If the local queue is missing, the entry fetches the archive from the Mac.
 
-The test unit's open run must match the saved run ID and be outside the source run. The restore imports assignments, work orders, phase mappings, and staff inbox messages. It preserves accepted deliveries and newer inbox entries.
+The test unit's open run must match the saved run ID. A same-host switch can import into that unit's original open run. All other restores require a separate destination outside the source run. The restore imports assignments, work orders, phase mappings, and staff inbox messages. It preserves accepted deliveries and newer inbox entries.
 
-The restore checks that each fenced destination process is live before it publishes an owner. It checks a Mac process over the same SSH route as the archive. It rechecks the claim generations under the shared claim lock before each publication. The test-member row locks stay held through import and publication. A published member with a finished claim counts as restored. A failed check raises `BackupRefused` and leaves the affected destination fenced.
+For a worker-only revision, each worker can publish after its own destination proves live. The restore checks a Mac process over the same SSH route as the archive. The backup lock serializes import and publication. The restore takes the member's row lock for publication and rechecks the claim generations under the shared claim lock. A published member with a finished claim counts as restored. A failed check raises `BackupRefused` and leaves the affected destination fenced.
 
 ## NixOS user service and timer
 
