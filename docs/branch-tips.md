@@ -26,7 +26,12 @@ A held copy with the same commit keeps the tip.
 If the command cannot read the lease of a held copy, it keeps every tip.
 It skips the lock and lease files if the lock is free and the copy folder is absent.
 A numbered copy that starts after the use check still runs because deletion removes the origin branch name and the copy holds the commit locally.
-The main publication and run end will handle the other two events in a later phase.
+`tips.py landed` handles the second event. The unused-folder sweep runs it after each push to main.
+It ends each recorded tip whose commit is on origin main, a waiting tip too, by its recorded commit.
+A live worktree, a held copy, a running or queued checkpoint, or a batch record keeps the branch.
+The queue check does not apply: main holds the commit, so a queue run can still read it.
+The deletions run outside the ledger lock, so a unit push does not wait for them.
+The run end will handle the third event in a later phase.
 
 Use `tips.py name --replaced <branch>...` to record old branches for the unit's next push.
 This command records their current origin tips. Protected branches stay outside the replacement list.
