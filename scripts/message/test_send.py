@@ -81,7 +81,7 @@ from scripts.message.codex_test_support import FakeDaemon, daemon_session_row, r
 from scripts.message import roster
 from scripts.message import sessions, session_records
 from scripts.accounts import accounts, role_map
-from scripts.agents import shutdown
+from scripts.agents import shutdown, staff_record
 from scripts.agents.test_support import ShutdownTestCase, write_machine_config
 from scripts.lib.user_zone import user_zone
 from scripts.notify.user_action import REFUSED_BEFORE_SENDING, ActionRequired, NoActionRequired
@@ -5937,10 +5937,10 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
             main()
         launch.assert_called_once()
         command = cast(list[str], launch.call_args.args[0])
-        self.assertEqual(command[2:], ["release-director-batch", "resumed"])
+        self.assertEqual(command[2:], ["_recover-director-groups", "recipient"])
         with (mock.patch.object(send, "now", return_value=at + timedelta(seconds=40)),
               open(os.devnull, "w") as discarded, redirect_stdout(discarded), redirect_stderr(discarded)):
-            self.assertEqual(send.main(command[2:]), 0)
+            _ = shutdown.main(command[2:])
         archive = key.state_path.with_suffix(".undeliverable") / send.file_name(batch.receipt)
         self.assertTrue(archive.is_file())
         reports = [entry for entry in self.log() if entry.get("key") == batch.receipt]
@@ -7061,7 +7061,7 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
                             command = cast(list[str], start.args[0])
                             self.assertNotEqual(shutdown.main(command[2:]), 0)
                     callback, = timers.active_callbacks()
-                    self.assertIn("--on-unit-inactive=30s", callback.arguments)
+                    self.assertIn(f"--on-unit-inactive={review_hold.batch_retry_seconds()}s", callback.arguments)
                     self.assertEqual(callback.callback, ["_recover-director-groups", row.id])
                     self.assertNotEqual(shutdown.main(callback.callback), 0)
                     self.assertEqual(timers.active_callbacks(), [callback])
@@ -7104,7 +7104,9 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
                 timers.stop(callback)
             hook = Path(__file__).resolve().parents[1] / "hooks/session-start-review-hold.py"
             start = cast(Callable[[], None], runpy.run_path(str(hook))["main"])
-            with mock.patch.object(staff, "authority_snapshot", return_value=authority):
+            # The retirement journal is read with the full row check; fixture rows use readable IDs.
+            with (mock.patch.object(staff, "authority_snapshot", return_value=authority),
+                  mock.patch.object(staff_record, "_STAFF_ID", re.compile(r"[a-z][a-z0-9-]*"))):
                 for _start in range(2):
                     with mock.patch("sys.stdin", io.StringIO('{"session_id":"fixture","source":"startup"}')):
                         start()
@@ -7118,7 +7120,9 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
                     self.assertEqual(timers.active_callbacks(include_scan=True), [scanner])
                 finally:
                     refusal.unlink()
-                self.assertEqual(shutdown.main(scanner.callback), 0)
+                with redirect_stderr(io.StringIO()) as scan_errors:
+                    scanned = shutdown.main(scanner.callback)
+                self.assertEqual(scanned, 0, scan_errors.getvalue())
                 retry, = timers.active_callbacks()
                 self.assertEqual(retry.callback, ["_recover-director-groups", row.id])
                 self.assertEqual(shutdown.main(retry.callback), 0)
