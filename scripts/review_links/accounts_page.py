@@ -2129,12 +2129,15 @@ class NextJobProfileRevision(StrEnum):
 
 
 def _role_profiles(registry: str, revision: int | NextJobProfileRevision) -> str:
-    settings = {(row.section, row.key): row.value for row in registry_rows.records(registry)}
+    snapshot = models_registry.ConfigurationSources(
+        models_registry.registry_path(), registry, registry_rows.configuration_rows(registry))
+    settings = {(row.section, row.key): row.value for row in snapshot.rows}
     jobs: list[str] = []
     for role in DOCUMENT_ROLES:
-        profile = settings.get(("roles", role), "")
-        source = f"roles.{role}"
-        if not profile:
+        setting = models_registry.role_setting(snapshot, role, "", "model")
+        if isinstance(setting, models_registry.RoleSettingValue):
+            profile, source = setting.value, f"roles.{setting.key}"
+        else:
             family = settings.get(("assignments", "design_roles"), "codex")
             section = f"design_roles.{family}"
             pair = settings.get((section, role), "")

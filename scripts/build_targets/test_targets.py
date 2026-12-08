@@ -329,7 +329,7 @@ class EligibilityTests(IsolatedTargetTest):
         config = self.write_config(
             "targets=mac,natedev\nkind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac_test.conf\n"
             + "kind.natedev=local\nplatform.natedev=linux\n"
-            + "enabled.mac=on\nlanes.mac.hana=1\nenabled.natedev=on\nlanes.natedev.hana=unlimited\n"
+            + "enabled.mac=on\nlanes.mac.hana=1\nenabled.natedev=on\nlanes.natedev.hana=99\n"
         )
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"CONF_DIR": str(Path(config).parent)})))
         _ = self.enterContext(mock.patch.object(eligibility, "repository_identity", return_value=eligibility.KnownRepository("hana")))
@@ -426,7 +426,7 @@ class EligibilityTests(IsolatedTargetTest):
         config = self.write_config(
             "targets=natedev,mac\nkind.natedev=local\nplatform.natedev=linux\n"
             + "kind.mac=ssh\nplatform.mac=macos\nsettings.mac=alternate.conf\n"
-            + "enabled.mac=on\nlanes.mac.hana=1\nenabled.natedev=on\nlanes.natedev.hana=unlimited\n"
+            + "enabled.mac=on\nlanes.mac.hana=1\nenabled.natedev=on\nlanes.natedev.hana=99\n"
         )
         with mock.patch.dict(os.environ, {"CONF_DIR": str(Path(config).parent)}):
             results = targets.target_eligibility(self.root, "hana", targets.AnyEligibleTarget())

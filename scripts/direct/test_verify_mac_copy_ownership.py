@@ -60,7 +60,7 @@ class VerifyMacCopyOwnershipTests(VerifyMacOffloadFixture):
             assert real_git is not None
             shutil.rmtree(fixture.root / ".git")
             _ = write_config_fixture(fixture.root / "build_targets.conf",
-                                     "lanes.mac.origin=1\nlanes.natedev.origin=unlimited\n")
+                                     "lanes.mac.origin=1\nlanes.natedev.origin=99\n")
             git = fixture.bin_directory / "git"
             git.unlink()
             git.symlink_to(real_git)

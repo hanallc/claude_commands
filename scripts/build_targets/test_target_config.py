@@ -31,16 +31,18 @@ class LaneConfigurationTests(unittest.TestCase):
             path = Path(folder) / "build_targets.conf"
             _ = path.write_text(
                 "lanes.natedev.disabled=0\n"
-                + "lanes.natedev.unlimited=unlimited\n"
+                + "lanes.natedev.old_word=unlimited\n"
                 + "lanes.natedev.hana=1\n"
                 + "lanes.natedev.hana.gpu_tests=4\n"
                 + "lanes.mac.hana=2\n"
-                + "lanes.mac-linux.claude_commands=unlimited\n")
+                + "lanes.mac-linux.claude_commands=2\n")
             registry = conf.read(path)
             for repository, expected in (("missing", target_config.ClosedLane()), ("disabled", target_config.ClosedLane()),
-                                         ("unlimited", target_config.UnlimitedLane()), ("hana", target_config.CappedLane(1))):
+                                         ("hana", target_config.CappedLane(1))):
                 with self.subTest(repository=repository):
                     self.assertEqual(target_config.lane_limit(registry, "natedev", repository), expected)
+            with self.assertRaisesRegex(conf.Unusable, "expected 0 or a positive integer"):
+                _ = target_config.lane_limit(registry, "natedev", "old_word")
             self.assertEqual(target_config.lane_limit(registry, "natedev", "hana", gpu_tests=True), target_config.CappedLane(4))
             for target, repo in (("mac", "hana"), ("mac-linux", "claude_commands")):
                 with self.subTest(target=target), self.assertRaisesRegex(conf.Unusable, "expected 0 or 1"):

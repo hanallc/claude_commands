@@ -621,7 +621,7 @@ class StopMoveTests(unittest.TestCase):
         _ = self.group_members("units")
         identity = NATIVE["started"]
         moves.write_latest_request(identity, moves.LatestMoveRequest(batch, "group:units"))
-        self.assertTrue(moves.record_group_admission(batch, identity, identity, TARGET))
+        self.assertTrue(moves.save_group_member_admission(batch, identity, identity, TARGET))
         clock = Mock(wraps=time, monotonic=Mock(side_effect=count(step=1_000)), sleep=Mock(return_value=None))
         with patch.object(accounts, "time", clock):
             _ = self.stop_group("units")
@@ -691,7 +691,7 @@ class StopMoveTests(unittest.TestCase):
             self.assertEqual(moves.group_member_admissions(batch), {
                 identity: moves.GroupMemberAdmission(identity, identity, TARGET),
             })
-            self.assertFalse(moves.record_group_admission(batch, identity, identity, SOURCE))
+            self.assertFalse(moves.save_group_member_admission(batch, identity, identity, SOURCE))
             raise SystemExit("Fixture batch exit.")
 
         with (patch.dict(os.environ, {"HOME": str(mac), "XDG_STATE_HOME": str(mac / "state")}),

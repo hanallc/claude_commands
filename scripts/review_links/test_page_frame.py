@@ -31,6 +31,16 @@ PAGE_OWNER = staff.StaffRow(staff.StaffId("owner"), "showrunner", "Page owner", 
 
 
 class CodeBlockTests(unittest.TestCase):
+    def test_long_fence_closes_only_at_a_line_of_the_same_length(self) -> None:
+        for length in (4, 6):
+            for line_end in ("\n", "\r\n"):
+                with self.subTest(length=length, line_end=line_end):
+                    fence = "`" * length
+                    code = line_end.join(("```", "#222", fence + "`", "Answers"))
+                    text = line_end.join((fence + "sh", code, fence))
+                    self.assertEqual(page_frame.render_code_blocks(text, lambda prose: prose),
+                                     page_frame.copy_code_block(code))
+
     def test_fenced_code_ends_at_its_first_closing_line(self) -> None:
         for line_end in ("\n", "\r\n"):
             with self.subTest(line_end=line_end):

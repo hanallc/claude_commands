@@ -11,7 +11,7 @@ from typing import Literal, cast, final, override
 from unittest import mock
 
 from scripts.aws_target.aws_cli import AwsUnavailable
-from scripts.aws_target import admin_secrets, aws_trial, deploy, gate_source, ledger, plan_identity, plan_run, test_deploy
+from scripts.aws_target import admin_secrets, aws_trial, deploy, gate_source, ledger, plan_identity, plan_run, teardown, test_deploy
 from scripts.aws_target.config import DeploymentSettings
 from scripts.aws_target.control_test_support import TestClock
 from scripts.aws_target.controller_lock import account_stack_lock
@@ -40,29 +40,6 @@ ALLOWED = frozenset((*plan_identity.READ_ACTIONS, *plan_identity.STACK_READS, *p
                      *plan_identity.BUCKET_READS, *plan_identity.CHANGE_SET_ACTIONS))
 S3_SIMULATIONS = [('iam', 's3:PutObject'), ('iam', 's3:GetObject')]
 CONFIRM_REMOVAL = ('cloudformation', 'describe-change-set')
-PLAN_CALLS = (
-    ('sts', 'get-caller-identity'),
-    ('ec2', 'describe-instances'),
-    ('ec2', 'describe-images'),
-    ('ec2', 'describe-volumes'),
-    ('cloudformation', 'describe-stacks'),
-    ('cloudformation', 'get-template'),
-    ('sts', 'get-caller-identity'),
-    ('cloudformation', 'describe-stack-resource'),
-    ('ec2', 'describe-instances'),
-    ('iam', 'ec2:DescribeInstances'),
-    ('iam', 'ec2:DescribeSpotInstanceRequests'),
-    ('iam', 'ec2:DescribeInstanceAttribute'),
-    ('iam', 'ec2:ModifyInstanceAttribute'),
-    ('iam', 'ec2:StartInstances'),
-    ('iam', 'ec2:StopInstances'),
-)
-REPLACEMENT_SIMULATIONS = [
-    ('iam', 'ec2:DescribeImages'),
-    ('iam', 'ec2:DescribeVolumes'),
-    ('iam', 'ec2:DescribeReplaceRootVolumeTasks'),
-    *([('iam', 'ec2:CreateReplaceRootVolumeTask')] * 5),
-]
 CREATE_CHANGE = ('cloudformation', 'create-change-set')
 DELETE_CHANGE = ('cloudformation', 'delete-change-set')
 
@@ -776,16 +753,19 @@ shared_usd_per_month=1
                 reply.stdout = json.dumps(body)
             return reply
 
-        subject = deploy.Deployment(self.settings, directory, self.root / command, execute=execute, clock=clock)
+        removal = frozenset(('gate-old',)) if command == 'remove-images' else teardown.NO_IMAGE_REMOVAL
+        subject = deploy.Deployment(self.settings, directory, self.root / command, execute=execute, clock=clock,
+                                    image_removal=removal)
         credentials = admin_secrets.AdminCredentials('fixture-key', 'fixture-secret', 'fixture-id', 'fixture-oauth')
-        with (mock.patch.object(subject.admin, 'get', return_value=credentials), redirect_stdout(StringIO())):
+        with (mock.patch.object(subject.admin, 'get', return_value=credentials), redirect_stdout(StringIO()) as output):
             if command == 'gate-up':
                 with (mock.patch.object(aws_trial, 'host_nixpkgs_revision', return_value='fixture-revision'),
                       mock.patch.object(gate_source, 'prepare_tools', return_value=('/nix/store/' + 'a' * 32 + '-fixture',)),
                       mock.patch.object(deploy, 'gate_subnets', return_value=[{'id': 'subnet-fixture', 'zone': GATE_HOME + 'a'}]),
                       mock.patch.object(subject, '_fill_prices'),
                       mock.patch.object(subject, '_probe_gate_gpu', return_value=True)):
-                    self.assertTrue(subject.gate_up(approve_resources=True))
+                    self.assertFalse(subject.gate_up(approve_resources=True))
+                self.assertIn('CPU gate images: 0 of 1 regions', output.getvalue())
             else:
                 self.assertTrue(subject.remove_images(approve_destroy=True))
         self.assertLess(observed.index(first), observed.index(last))

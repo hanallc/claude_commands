@@ -19,6 +19,7 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 import fcntl
 from functools import partial
+from importlib import import_module
 import json
 from pathlib import Path
 import re
@@ -26,10 +27,10 @@ import os
 import subprocess
 import sys
 from time import monotonic
-from typing import cast, final
+from typing import TypedDict, cast, final
 from uuid import uuid4
 
-from scripts.alerts import switch
+from scripts.alerts import active, switch
 from scripts.aws_target import key_refusal, ledger, machines, measurement, price_days, quota_requests, run_cost
 from scripts.aws_target.aws_cli import KEY_REFUSED_CODES, aws_error_code
 from scripts.aws_target.aws_cli import AwsCli as AwsCli, AwsExecutor as AwsExecutor, AwsUnavailable as AwsUnavailable, execute_command as execute_command
@@ -38,6 +39,7 @@ from scripts.aws_target.controller_lock import control_lock as control_lock
 from scripts.build_targets.target_config import ssh_target_state_directory
 from scripts.for_you.action import ActionStore, ActionStoreError, PRICE_READ_REQUESTER, action_id
 from scripts.lib import conf
+from scripts.lib.file_lock import LockResult, exclusive
 from scripts.message import send_budget, send_result
 from scripts.message.session_send import send_argv
 from scripts.notify import push_texts
@@ -57,10 +59,13 @@ SNAPSHOT_ERROR_PATTERNS = (
 SNAPSHOT_DUMP_LINE = re.compile(
     r'(?i)^(?:(?:request|response|headers?)\b|'
     + r'(?:[a-z0-9]+(?:-[a-z0-9]+)+|authorization|host|date|connection|cookie)\s*:|[{\[<])')
-# The Billed hours gap and Snapshot failed rows on the Alerts page (scripts/alerts/registry.py).
+# The alert numbers match scripts/alerts/registry.py.
 HOURS_GAP_ALERT = 24
 SNAPSHOT_FAILED_ALERT = 27
-HOURS_GAP_RECIPIENT = 'staff:a898cb38-dbac-4751-b72b-d0b14ab9c38d'
+CPU_GATE_IMAGE_ALERT = 68
+BOB_RECIPIENT = 'staff:a898cb38-dbac-4751-b72b-d0b14ab9c38d'
+CPU_GATE_IMAGE_ALERT_STATE = 'cpu-gate-image-alert.json'
+CPU_GATE_IMAGE_ACTION = 'Run the CPU gate image step.'
 PRICE_READ_ACTION_KEY = 'aws-price-read'
 
 
@@ -365,8 +370,13 @@ def send_hours_gap(message: str, delivery_timeout: float) -> bool:
     A switched-off alert counts as sent."""
     if not switch.allowed(HOURS_GAP_ALERT):
         return True
-    command = send_argv('--to', HOURS_GAP_RECIPIENT, '--from', 'AWS hours check',
-                        '--timeout', f'{delivery_timeout:g}', '--text', message)
+    return send_bob('AWS hours check', message, delivery_timeout)
+
+
+def send_bob(sender: str, message: str, delivery_timeout: float, *, urgent: bool = False) -> bool:
+    flags = ('--urgent',) if urgent else ()
+    command = send_argv('--to', BOB_RECIPIENT, '--from', sender,
+                        '--timeout', f'{delivery_timeout:g}', *flags, '--text', message)
     try:
         result = subprocess.run(command, capture_output=True, text=True, check=False,
                                 timeout=send_budget.seconds(delivery_timeout))
@@ -375,6 +385,177 @@ def send_hours_gap(message: str, delivery_timeout: float) -> bool:
     outcome = send_result.send_outcome(result.returncode, result.stdout)
     return (isinstance(outcome, send_result.ConfirmedSendOutcome)
             and outcome.header.outcome in ('sent', 'kept', 'skipped', 'queued'))
+
+
+def aws_read_reason(error: Exception, limit: int) -> str:
+    from scripts.aws_target import admin_secrets
+
+    raw_lines: list[str] = []
+    for raw_line in str(error).splitlines():
+        if SNAPSHOT_DUMP_LINE.match(raw_line.lstrip()):
+            break
+        raw_lines.append(raw_line)
+    redacted = admin_secrets.redact('\n'.join(raw_lines))
+    lines = [line.strip() for line in redacted.splitlines() if line.strip()]
+    line = next((line for line in lines if any(re.match(pattern, line)
+                 for pattern in SNAPSHOT_ERROR_PATTERNS)), lines[0] if lines else '')
+    return admin_secrets.redact(' '.join(line.split()))[:limit]
+
+
+class CpuGateImageCheckHeld(RuntimeError):
+    """A refused key stopped the CPU gate image check."""
+
+
+def cpu_gate_image_check(configuration: conf.ConfigRead, *, directory: Path | None = None,
+                         execute: AwsExecutor = execute_command) -> tuple[int, dict[str, str]]:
+    """Read the current CPU gate image status in each gate region."""
+    from scripts.aws_target import admin_secrets
+
+    # The deploy and trial commands import AWS helpers from this module.
+    trial = import_module('scripts.aws_target.aws_trial')
+    deployment = import_module('scripts.aws_target.deploy')
+    host_revision = cast(Callable[[], str], trial.host_nixpkgs_revision)
+    image_description = cast(Callable[[dict[str, object]], str], deployment.cpu_gate_image_description)
+
+    gate = conf.read_or_repository('cloud_gate')
+    regions = tuple(dict.fromkeys(gate.words('regions')))
+    reason_limit = configuration.whole('snapshot_error_reason_max_chars')
+    try:
+        description = image_description({'revision': host_revision(), 'packages': list(gate.words('packages'))})
+        api = scaler_snapshot_api(configuration, admin_secrets.credentials_file(), execute, single_attempt=True)
+    except (OSError, ValueError, KeyError) as error:
+        reason = aws_read_reason(error, reason_limit) or type(error).__name__
+        return len(regions), dict.fromkeys(regions, f'read failed ({reason})')
+
+    def read_region(region: str) -> str:
+        if directory is not None and isinstance(key_refusal.read(directory), key_refusal.KeyRefused):
+            raise CpuGateImageCheckHeld
+        try:
+            reply = api.in_region(region).call('describe-images', '--owners', 'self', '--filters',
+                                               f'Name=description,Values={description}')
+            if any(image.get('Description') == description and image.get('State') == 'available'
+                   for image in ledger.rows(reply, 'Images')):
+                return ''
+            return 'no available image for the live package list'
+        except (AwsUnavailable, OSError, ValueError, subprocess.SubprocessError) as error:
+            reason = aws_read_reason(error, reason_limit) or type(error).__name__
+            return f'read failed ({reason})'
+
+    with ThreadPoolExecutor(max_workers=8) as workers:
+        return len(regions), {region: reason for region, reason in zip(regions, workers.map(read_region, regions))
+                              if reason}
+
+
+def cpu_gate_image_alert_text(failures: dict[str, str]) -> str:
+    return '\n'.join(('RED ALERT: CPU gate images are unavailable.',
+                      *(f'{region}: {reason}.' for region, reason in failures.items()),
+                      f'Gate boxes download their tools at each start. {CPU_GATE_IMAGE_ACTION}'))
+
+
+class CpuGateImageAlertState(TypedDict, total=False):
+    last_check: int
+    last_send: int
+    fault_since: int
+    failures: dict[str, str]
+    recovery_pending: bool
+
+
+def read_cpu_gate_image_alert_state(path: Path) -> CpuGateImageAlertState:
+    try:
+        values = ledger.mapping(cast(object, json.loads(path.read_text())))
+    except (FileNotFoundError, ValueError):
+        return {}
+    state: CpuGateImageAlertState = {}
+    for key in ('last_check', 'last_send', 'fault_since'):
+        value = values.get(key)
+        if type(value) is int:
+            state[key] = value
+    failures = values.get('failures')
+    if isinstance(failures, dict):
+        state['failures'] = {region: reason for region, reason in cast(dict[object, object], failures).items()
+                             if isinstance(region, str) and isinstance(reason, str)}
+    if values.get('recovery_pending') is True:
+        state['recovery_pending'] = True
+    return state
+
+
+def cpu_gate_image_check_due(configuration: conf.ConfigRead, state: CpuGateImageAlertState, now: int) -> bool:
+    last_check = state.get('last_check')
+    return (last_check is None or 'failures' not in state
+            or not 0 <= now - last_check < configuration.whole('cpu_gate_image_check_interval_s'))
+
+
+def cpu_gate_image_notice_due(configuration: conf.ConfigRead, state: CpuGateImageAlertState, now: int) -> bool:
+    if not state.get('failures'):
+        return False
+    last_send = state.get('last_send')
+    return last_send is None or not 0 <= now - last_send < configuration.whole('cpu_gate_image_alert_repeat_s')
+
+
+def cpu_gate_image_alert_tick(settings_path: Path, directory: Path, *, execute: AwsExecutor = execute_command,
+                              clock: Callable[[], float] = time.time) -> None:
+    """Check live images and send one notice when a fault starts, repeats, or clears."""
+    configuration = conf.read(settings_path)
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / CPU_GATE_IMAGE_ALERT_STATE
+    with exclusive(path.with_suffix('.lock'), wait=False) as lock:
+        if lock is LockResult.BUSY:
+            return
+        state = read_cpu_gate_image_alert_state(path)
+        now = int(clock())
+        saved_state = json.dumps(state) + '\n'
+        failures = state.get('failures', {})
+        count = 0
+        if cpu_gate_image_check_due(configuration, state, now):
+            state['last_check'] = now
+            claimed_state = json.dumps(state) + '\n'
+            write_text_atomic(path, claimed_state)
+            try:
+                count, failures = cpu_gate_image_check(configuration, directory=directory, execute=execute)
+            except CpuGateImageCheckHeld:
+                write_text_atomic(path, saved_state)
+                return
+            saved_state = claimed_state
+            state['failures'] = failures
+        elif not cpu_gate_image_notice_due(configuration, state, now):
+            return
+        if failures:
+            since = state.setdefault('fault_since', now)
+            _ = state.pop('recovery_pending', None)
+            message = cpu_gate_image_alert_text(failures)
+            if (cpu_gate_image_notice_due(configuration, state, int(clock())) and switch.allowed(CPU_GATE_IMAGE_ALERT)
+                    and send_cpu_gate_image_notice(configuration, message, urgent=True)):
+                state['last_send'] = int(clock())
+        else:
+            since = None
+            _ = state.pop('fault_since', None)
+            if state.pop('last_send', None) is not None:
+                state['recovery_pending'] = True
+            message = f'CPU gate images are in all {count} gate regions again.'
+            if state.get('recovery_pending') and (not switch.allowed(CPU_GATE_IMAGE_ALERT)
+                    or send_cpu_gate_image_notice(configuration, message, urgent=False)):
+                del state['recovery_pending']
+        updated_state = json.dumps(state) + '\n'
+        if updated_state != saved_state:
+            write_text_atomic(path, updated_state)
+        try:
+            if since is None:
+                active.clear(CPU_GATE_IMAGE_ALERT)
+            else:
+                active.record(CPU_GATE_IMAGE_ALERT, active.ActiveAlert(
+                    happened='\n'.join(f'{region}: {reason}' for region, reason in failures.items()),
+                    since=since, action=CPU_GATE_IMAGE_ACTION, notice=message,
+                    sent_to='bob' if 'last_send' in state else '—', clears='All gate regions have current images.'))
+        except OSError as error:
+            print(f'aws_target: could not update the Alerts page state ({type(error).__name__})', file=sys.stderr)
+
+
+def send_cpu_gate_image_notice(configuration: conf.ConfigRead, message: str, *, urgent: bool) -> bool:
+    if send_bob('AWS CPU gate image check', message, configuration.number('snapshot_notification_timeout_s'),
+                urgent=urgent):
+        return True
+    print('aws_target: CPU gate image notice remains pending', file=sys.stderr)
+    return False
 
 
 def hours_gap_notices(settings_path: Path, directory: Path, *, clock: Callable[[], float] = time.time) -> int:
@@ -527,16 +708,7 @@ def snapshot(settings_path: Path, directory: Path, *, execute: AwsExecutor = exe
                 read_prices.extend(regional)
                 _ = failures.pop(region, None)
             except (AwsUnavailable, OSError, ValueError, KeyError, TypeError, ArithmeticError, subprocess.SubprocessError) as error:
-                raw_lines: list[str] = []
-                for raw_line in str(error).splitlines():
-                    if SNAPSHOT_DUMP_LINE.match(raw_line.lstrip()):
-                        break
-                    raw_lines.append(raw_line)
-                redacted = admin_secrets.redact('\n'.join(raw_lines))
-                lines = [line.strip() for line in redacted.splitlines() if line.strip()]
-                error_line = next((line for line in lines if any(re.match(pattern, line)
-                    for pattern in SNAPSHOT_ERROR_PATTERNS)), lines[0] if lines else '')
-                reason = admin_secrets.redact(' '.join(error_line.split()))[:reason_limit]
+                reason = aws_read_reason(error, reason_limit)
                 print(f'aws_target: snapshot {region} {read_name} unavailable: {type(error).__name__}: {reason}', file=sys.stderr)
                 failures[region] = SnapshotFailure(region, now, read_name, type(error).__name__, reason)
                 if isinstance(error, AwsUnavailable):
@@ -705,6 +877,19 @@ def start_price_read(settings_path: Path, directory: Path) -> None:
                           '--directory', str(directory)], stdin=subprocess.DEVNULL, start_new_session=True)
 
 
+def start_cpu_gate_image_check(settings_path: Path, directory: Path, now: int) -> None:
+    """Start an image check or a due notice outside the account refresh time limit."""
+    if not isinstance(aws_switch('claude-aws', 'hana-gpu'), AwsOn):
+        return
+    state = read_cpu_gate_image_alert_state(directory / CPU_GATE_IMAGE_ALERT_STATE)
+    configuration = conf.read(settings_path)
+    if (cpu_gate_image_check_due(configuration, state, now)
+            or (cpu_gate_image_notice_due(configuration, state, now) and switch.allowed(CPU_GATE_IMAGE_ALERT))):
+        _ = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), 'cpu-gate-image-check',
+                              '--settings', str(settings_path), '--directory', str(directory)],
+                             stdin=subprocess.DEVNULL, start_new_session=True)
+
+
 @final
 class AccountRefresh:
     def __init__(self, settings_path: Path, directory: Path, *,
@@ -765,6 +950,13 @@ def controller_tick(settings_path: Path, directory: Path, *, refresh: Callable[[
     """Refresh the account charges; make no call after a refused key."""
     if key_refusal_holds(directory):
         return 0
+    status = 0
+    if refresh is None:
+        try:
+            start_cpu_gate_image_check(settings_path, directory, int(clock()))
+        except (OSError, ValueError) as error:
+            print(f'aws_target: could not start the CPU gate image check ({type(error).__name__})', file=sys.stderr)
+            status = 1
     try:
         _ = (AccountRefresh(settings_path, directory).tick if refresh is None else refresh)()
     except (OSError, ValueError, RuntimeError, ArithmeticError, subprocess.SubprocessError) as error:
@@ -773,8 +965,9 @@ def controller_tick(settings_path: Path, directory: Path, *, refresh: Callable[[
         if code:
             key_refusal.write(directory, key_refusal.KeyRefused(code, int(clock()), off_seen=False))
             print(f'aws_target: {key_refusal.REFUSED_REASON} ({code})', file=sys.stderr)
-        return 1
-    return 0
+            return 1
+        status = 1
+    return status
 
 
 def serve(settings_path: Path, directory: Path, *,
@@ -798,50 +991,15 @@ def serve(settings_path: Path, directory: Path, *,
         settings = conf.read(settings_path)
         try:
             _ = run([sys.executable, str(Path(__file__).resolve()), 'tick', '--settings', str(settings_path),
-                '--directory', str(directory)], timeout=settings.number('refresh_timeout_s'), check=False, text=True)
+                '--directory', str(directory)], timeout=settings.whole('refresh_timeout_s'), check=False, text=True)
         except (OSError, subprocess.SubprocessError) as error:
             print(f'aws_target: bounded tick failed: {type(error).__name__}', file=sys.stderr)
-        pause(settings.number('refresh_interval_s'))
-    return 0
-
-
-def hana_disk_check(settings_path: Path, directory: Path, *, execute: AwsExecutor = execute_command,
-                    clock: Callable[[], float] = time.time) -> int:
-    """Close the open Hana storage row when AWS reports the saved data disk absent.
-
-    AWS can remove the disk without a down run (List 1041). Before this check, only a down run or a setup clear closed the row.
-    The read runs only while a storage row is open and no compute row is open."""
-    from scripts.aws_target import admin_secrets
-
-    book = ledger.CostLedger(directory)
-    setup = directory / 'hana' / 'setup.json'
-    if not book.path.exists() or not setup.is_file():
-        return 0
-    evidence = book.read_snapshot()
-    if (not any(isinstance(row.state, ledger.HanaExposureOpen) for row in evidence.hana_storage)
-            or any(isinstance(row.state, ledger.HanaExposureOpen) for row in evidence.hana_compute)):
-        return 0
-    saved = ledger.mapping(cast(object, json.loads(setup.read_text())))
-    volume, region = str(saved.get('data_volume') or ''), str(saved.get('region') or '')
-    credential_file = admin_secrets.credentials_file()
-    if not volume or not region or not credential_file.is_file():
-        return 0
-    api = scaler_snapshot_api(conf.read(settings_path), credential_file, execute, single_attempt=True).in_region(region)
-    volumes: tuple[dict[str, object], ...] = ()
-    try:
-        volumes = ledger.rows(api.call('describe-volumes', '--volume-ids', volume), 'Volumes')
-    except AwsUnavailable as error:
-        if 'InvalidVolume.NotFound' not in str(error):
-            raise
-    if any(row.get('State') != 'deleted' for row in volumes):
-        return 0
-    book.close_hana_storage(int(clock()))
-    print(f'aws_target: the Hana data disk {volume} is gone; its storage cost row is closed', file=sys.stderr)
+        pause(settings.whole('refresh_interval_s'))
     return 0
 
 
 def hourly(settings_path: Path, directory: Path, *, allow_aws_unavailable: bool = False) -> int:
-    """Read prices and placement scores, check billed hours and the Hana disk, only while AWS is on."""
+    """Read prices and placement scores and check billed hours while AWS is on."""
     # With AWS off, no charge refresh runs, so a provisional bill would give false hours-gap notices.
     if not isinstance(aws_switch("claude-aws", "hana-gpu"), AwsOn):
         return 0
@@ -850,8 +1008,7 @@ def hourly(settings_path: Path, directory: Path, *, allow_aws_unavailable: bool 
         return 0
     status = 0
     read_prices = partial(snapshot, allow_aws_unavailable=True) if allow_aws_unavailable else snapshot
-    for label, operation in (('price snapshot', read_prices), ('hours-gap check', hours_gap_notices),
-                             ('Hana disk check', hana_disk_check)):
+    for label, operation in (('price snapshot', read_prices), ('hours-gap check', hours_gap_notices)):
         try:
             status = max(status, operation(settings_path, directory))
         except Exception as error:
@@ -871,7 +1028,8 @@ def hourly(settings_path: Path, directory: Path, *, allow_aws_unavailable: bool 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    _ = parser.add_argument('command', choices=('tick', 'snapshot', 'serve', 'open-gates'))
+    _ = parser.add_argument('command', choices=('tick', 'snapshot', 'serve', 'open-gates',
+                                                'cpu-gate-image-check', 'cpu-gate-image-preview'))
     _ = parser.add_argument('--settings', type=Path)
     _ = parser.add_argument('--directory', type=Path)
     args = parser.parse_args(namespace=RefreshArguments())
@@ -882,6 +1040,15 @@ def main() -> int:
         return hourly(args.settings, args.directory)
     if args.command == 'serve':
         return serve(args.settings, args.directory)
+    if args.command == 'cpu-gate-image-check':
+        if (isinstance(aws_switch('claude-aws', 'hana-gpu'), AwsOn)
+                and isinstance(key_refusal.read(args.directory), key_refusal.NoKeyRefusal)):
+            cpu_gate_image_alert_tick(args.settings, args.directory)
+        return 0
+    if args.command == 'cpu-gate-image-preview':
+        count, failures = cpu_gate_image_check(conf.read(args.settings))
+        print(cpu_gate_image_alert_text(failures) if failures else f'CPU gate images are in all {count} gate regions.')
+        return 0
     return controller_tick(args.settings, args.directory)
 
 

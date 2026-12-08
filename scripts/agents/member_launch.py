@@ -8,11 +8,12 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Literal, NewType, cast
+from typing import Literal, NewType, TypedDict, cast
 
 from scripts.accounts import moves, role_map
-from scripts.lib import claude_flags, models_registry
-from scripts.production import staff
+from scripts.lib import atomic_file, claude_flags, models_registry
+from scripts.production import development_roles, staff
+from scripts.production.development_roles import is_test_role
 from scripts.whoami.note_file import NumberedAccountLabel, parse_account_label
 
 
@@ -20,6 +21,15 @@ ModelId = NewType("ModelId", str)
 Effort = NewType("Effort", str)
 Family = Literal["claude", "codex"]
 DirectorRole = Literal["unit", "showrunner"]
+UNIT_LAUNCH_INTENT_ENV = "UNIT_LAUNCH_INTENT_FILE"
+
+
+@dataclass(frozen=True)
+class LaunchHomeFromAccount:
+    """Resolve the local home from the selected account label."""
+
+
+LAUNCH_HOME_FROM_ACCOUNT = LaunchHomeFromAccount()
 
 
 @dataclass(frozen=True)
@@ -27,15 +37,134 @@ class ConfiguredLaunch:
     account: NumberedAccountLabel
     model: ModelId
     effort: Effort
+    bound_home: Path | LaunchHomeFromAccount = LAUNCH_HOME_FROM_ACCOUNT
 
     def arguments(self) -> list[str]:
         if self.account.tool == "claude":
-            return ["--model", self.model, "--effort", self.effort]
+            effort = ["--effort", self.effort] if self.effort else []
+            return ["--model", self.model, *effort]
         return codex_command(settings=self).arguments
 
 
 class LaunchConfigurationRefused(ValueError):
     """A staff launch has no complete configuration."""
+
+
+@dataclass(frozen=True)
+class NoUnitLaunchIntent:
+    """The launch does not have a saved unit intent."""
+
+
+NO_UNIT_LAUNCH_INTENT = NoUnitLaunchIntent()
+
+
+class UnitLaunchIntentFile(TypedDict):
+    intent_id: str
+    parent_id: str
+    name: str
+    job: str
+    checkout: str
+    enrollment_revision: str
+    account: str
+    home: str
+    login: str
+    profile: str
+    key: str
+    expanded_model: str
+    revision: str
+    model: str
+    effort: str
+    service_tier: str
+
+
+@dataclass(frozen=True)
+class UnitLaunchIntent:
+    intent_id: str
+    parent_id: str
+    name: str
+    job: str
+    checkout: Path
+    enrollment_revision: str
+    account: NumberedAccountLabel
+    home: Path
+    profile: models_registry.ResolvedProfile
+    login: str
+
+    def __post_init__(self) -> None:
+        if not (self.account.tool == self.profile.triple.family == self.profile.settings.kind) or self.account.number < 1:
+            raise LaunchConfigurationRefused("unit launch intent: account does not match the profile")
+        if not self.checkout.is_absolute() or not self.home.is_absolute():
+            raise LaunchConfigurationRefused("unit launch intent: expected absolute checkout and account paths")
+        if not self.login:
+            raise LaunchConfigurationRefused("unit launch intent: missing verified login")
+
+    def launch(self) -> ConfiguredLaunch:
+        settings = self.profile.settings
+        return ConfiguredLaunch(self.account, ModelId(settings.model), Effort(settings.effort), self.home)
+
+    def to_file(self) -> UnitLaunchIntentFile:
+        profile = self.profile
+        return UnitLaunchIntentFile(intent_id=self.intent_id, parent_id=self.parent_id, name=self.name, job=self.job,
+            checkout=str(self.checkout), enrollment_revision=self.enrollment_revision, account=self.account.label,
+            home=str(self.home), login=self.login, profile=profile.triple.value(), key=profile.key,
+            expanded_model=profile.expanded_model,
+            revision=profile.revision, model=profile.settings.model, effort=profile.settings.effort,
+            service_tier=profile.settings.service_tier)
+
+
+def _intent_field(fields: Mapping[str, object], name: str) -> str:
+    value = fields.get(name)
+    if not isinstance(value, str):
+        raise LaunchConfigurationRefused(f"unit launch intent: invalid {name}")
+    return value
+
+
+def read_unit_launch_intent(path: Path) -> UnitLaunchIntent | NoUnitLaunchIntent:
+    """Read the saved unit launch binding."""
+    try:
+        raw = cast(object, json.loads(path.read_text(encoding="utf-8")))
+    except FileNotFoundError:
+        return NO_UNIT_LAUNCH_INTENT
+    if not isinstance(raw, dict):
+        raise LaunchConfigurationRefused("unit launch intent: expected an object")
+    fields = cast(dict[str, object], raw)
+    account = parse_account_label(_intent_field(fields, "account"))
+    profile = models_registry.parse_role_profile(_intent_field(fields, "profile"))
+    checkout, home = Path(_intent_field(fields, "checkout")), Path(_intent_field(fields, "home"))
+    if not isinstance(account, NumberedAccountLabel):
+        raise LaunchConfigurationRefused("unit launch intent: expected a numbered account")
+    login = _intent_field(fields, "login")
+    settings = models_registry.LaunchSettings(profile.family, _intent_field(fields, "model"),
+        _intent_field(fields, "effort"), _intent_field(fields, "service_tier"))
+    resolved = models_registry.ResolvedProfile(profile, _intent_field(fields, "key"),
+        _intent_field(fields, "expanded_model"), _intent_field(fields, "revision"), settings)
+    return UnitLaunchIntent(_intent_field(fields, "intent_id"), _intent_field(fields, "parent_id"),
+        _intent_field(fields, "name"), _intent_field(fields, "job"), checkout, _intent_field(fields, "enrollment_revision"),
+        account, home, resolved, login)
+
+
+def save_unit_launch_intent(path: Path, intent: UnitLaunchIntent) -> UnitLaunchIntent:
+    """Create the intent once and refuse changes to its saved binding."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    _ = atomic_file.create_text_atomic(path, json.dumps(intent.to_file(), sort_keys=True) + "\n")
+    saved = read_unit_launch_intent(path)
+    if saved != intent:
+        raise LaunchConfigurationRefused(f"{intent.name}: the saved unit launch binding changed")
+    return intent
+
+
+def bound_unit_launch(environment: Mapping[str, str]) -> UnitLaunchIntent | NoUnitLaunchIntent:
+    """Read the launch binding supplied by the parent operation."""
+    supplied = environment.get(UNIT_LAUNCH_INTENT_ENV)
+    if not supplied:
+        return NO_UNIT_LAUNCH_INTENT
+    path = Path(supplied)
+    if not path.is_absolute():
+        raise LaunchConfigurationRefused("unit launch intent: expected an absolute intent path")
+    intent = read_unit_launch_intent(path)
+    if isinstance(intent, NoUnitLaunchIntent):
+        raise LaunchConfigurationRefused("unit launch intent is missing")
+    return intent
 
 
 @dataclass(frozen=True)
@@ -74,11 +203,12 @@ def codex_command(arguments: Sequence[str] = (), *,
         tier = ["-c", f"service_tier={json.dumps(settings.service_tier)}"] if settings.service_tier else []
         options[:0] = [*model, *effort, *tier]
     elif isinstance(settings, ConfiguredLaunch):
-        options = ["--model", settings.model, "-c", f"model_reasoning_effort={json.dumps(settings.effort)}",
+        effort = ["-c", f"model_reasoning_effort={json.dumps(settings.effort)}"] if settings.effort else []
+        options = ["--model", settings.model, *effort,
                    *without_settings("codex", options)]
     elif isinstance(settings, models_registry.LaunchSettings):
         if sandbox:
-            effort = ["-c", f"model_reasoning_effort={json.dumps(settings.effort)}"]
+            effort = ["-c", f"model_reasoning_effort={json.dumps(settings.effort)}"] if settings.effort else []
             tier = ["-c", f"service_tier={json.dumps(settings.service_tier)}"] if settings.service_tier else []
             options[:0] = ["--model", settings.model, "--sandbox", sandbox, "--ask-for-approval", "never",
                            *effort, "-c", "notice.hide_rate_limit_model_nudge=true", *tier]
@@ -207,33 +337,62 @@ def launch_member(family: Family, arguments: Sequence[str], environment: Mapping
 
 def configured_launch(staff_id: staff.StaffId, *, worker_family: Family | Literal["assigned"] = "assigned",
                       configuration: models_registry.LaunchModelConfiguration | models_registry.FreshLaunchConfiguration =
-                      models_registry.FRESH_LAUNCH_CONFIGURATION) -> ConfiguredLaunch:
+                      models_registry.FRESH_LAUNCH_CONFIGURATION,
+                      intent: UnitLaunchIntent | NoUnitLaunchIntent = NO_UNIT_LAUNCH_INTENT) -> ConfiguredLaunch:
     """Read the member's launch settings without inspecting the current session."""
     name = str(staff_id)
     try:
-        row = staff.local_snapshot().by_id(staff_id)
+        record = staff.local_snapshot()
+        row = record.by_id(staff_id)
         if row is None:
             raise LaunchConfigurationRefused("no staff row")
         name = row.name
+        if is_test_role(row.name) and isinstance(intent, UnitLaunchIntent):
+            if (row.kind != "unit" or row.name != intent.name or row.parent != staff.ReportsTo(staff.StaffId(intent.parent_id))
+                    or not isinstance(row.worktree, staff.PresentWorktree) or row.worktree.path.resolve() != intent.checkout):
+                raise LaunchConfigurationRefused("the bound unit launch names another staff owner")
+            return intent.launch()
         if isinstance(configuration, models_registry.FreshLaunchConfiguration):
             configuration = models_registry.current_launch_snapshot()
-        if row.kind == "producer":
-            settings = models_registry.producer_launch_settings(configuration=configuration)
-        elif row.kind == "worker":
-            if not isinstance(row.role, staff.KnownWorkerRole):
-                raise LaunchConfigurationRefused("the worker role is missing")
-            settings = models_registry.worker_launch_settings(row.role.value, worker_family, configuration=configuration)
-        elif row.kind in ("unit", "showrunner"):
-            settings = _director_settings(row.kind, configuration)
-        else:
-            raise LaunchConfigurationRefused("the session has no configured role")
+        settings = staff_launch_settings(row, record, configuration, worker_family=worker_family)
         group = moves.member_group(row)
-        pin = moves.member_pin(staff_id, "workers" if settings.kind == "codex" else group)
+        pin = moves.member_pin(staff_id, "workers" if settings.kind == "codex" else group,
+                               test_pin=development_roles.is_test_role(row.name))
         if isinstance(pin, NumberedAccountLabel):
             return ConfiguredLaunch(pin, ModelId(settings.model), Effort(settings.effort))
         return _launch_settings(settings, role_map.read_role_map(), group, claude_worker=row.kind == "worker")
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         raise LaunchConfigurationRefused(f"{name}: {' '.join(str(error).splitlines())}") from error
+
+
+def staff_launch_settings(row: staff.StaffRow, record: staff.StaffSnapshot,
+                          configuration: models_registry.LaunchModelConfiguration, *,
+                          worker_family: Family | Literal["assigned"] = "assigned") -> models_registry.LaunchSettings:
+    """Resolve the current settings for a continuing staff member."""
+    if row.kind == "producer":
+        if not is_test_role(row.name):
+            return models_registry.producer_launch_settings(configuration=configuration)
+        return models_registry.producer_launch_settings(name=row.name, staff_id=row.id, configuration=configuration)
+    if row.kind in ("unit", "showrunner", "worker"):
+        if is_test_role(row.name) and any(
+                item.section == "roles" and models_registry.is_named_profile_key(item.key, row.kind)
+                for item in configuration.rows):
+            if row.kind != "worker" or (isinstance(row.role, staff.KnownWorkerRole)
+                                        and not row.role.value.startswith("astra-")):
+                owner = models_registry.resolve_profile_owner(row.kind, row.id, record)
+                if isinstance(owner, models_registry.EnrolledProfileOwner) and models_registry.has_named_profile(
+                        owner, configuration):
+                    return models_registry.resolve_owned_profile(owner, configuration).settings
+        if row.kind in ("unit", "showrunner"):
+            if is_test_role(row.name) and isinstance(
+                    models_registry.role_setting(configuration, row.kind, "", "model"), models_registry.RoleSettingValue):
+                return models_registry.resolve_owned_profile(
+                    models_registry.RoleDefaultOwner(f"{row.kind}.model", ""), configuration).settings
+            return _director_settings(row.kind, configuration)
+        if isinstance(row.role, staff.KnownWorkerRole):
+            return models_registry.worker_launch_settings(row.role.value, worker_family, configuration=configuration)
+        raise LaunchConfigurationRefused("the worker role is missing")
+    raise LaunchConfigurationRefused("the session has no configured role")
 
 
 def director_launch(role: DirectorRole) -> ConfiguredLaunch:
@@ -247,7 +406,7 @@ def director_launch(role: DirectorRole) -> ConfiguredLaunch:
 
 
 def worker_launch(role: staff.WorkerRole, family: Family, *,
-                  member: staff.StaffId | LaunchWithoutStaff = LAUNCH_WITHOUT_STAFF,
+                  member: staff.StaffRow | staff.StaffId | LaunchWithoutStaff = LAUNCH_WITHOUT_STAFF,
                   configuration: models_registry.LaunchModelConfiguration | models_registry.FreshLaunchConfiguration =
                   models_registry.FRESH_LAUNCH_CONFIGURATION) -> ConfiguredLaunch:
     """Read the worker role settings before staff admission."""
@@ -256,7 +415,9 @@ def worker_launch(role: staff.WorkerRole, family: Family, *,
             configuration = models_registry.current_launch_snapshot()
         settings = models_registry.worker_launch_settings(role, family, configuration=configuration)
         if not isinstance(member, LaunchWithoutStaff):
-            pin = moves.member_pin(member, "workers" if settings.kind == "codex" else "showrunners")
+            member_id = member.id if isinstance(member, staff.StaffRow) else member
+            test_role = isinstance(member, staff.StaffRow) and development_roles.is_test_role(member.name)
+            pin = moves.member_pin(member_id, "workers" if settings.kind == "codex" else "showrunners", test_pin=test_role)
             if isinstance(pin, NumberedAccountLabel):
                 return ConfiguredLaunch(pin, ModelId(settings.model), Effort(settings.effort))
         return _launch_settings(settings, role_map.read_role_map(), "showrunners", claude_worker=True)
@@ -271,7 +432,8 @@ def producer_launch(name: str, *,
     try:
         if isinstance(configuration, models_registry.FreshLaunchConfiguration):
             configuration = models_registry.current_launch_snapshot()
-        settings = models_registry.producer_launch_settings(configuration=configuration)
+        settings = (models_registry.producer_launch_settings(name=name, configuration=configuration) if is_test_role(name)
+                    else models_registry.producer_launch_settings(configuration=configuration))
         return _launch_settings(settings, role_map.read_role_map(), "producers")
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         raise LaunchConfigurationRefused(f"{name}: {' '.join(str(error).splitlines())}") from error

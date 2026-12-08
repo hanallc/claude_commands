@@ -4,6 +4,7 @@ from __future__ import annotations
 from contextlib import contextmanager, ExitStack, redirect_stderr, redirect_stdout
 from collections.abc import Callable, Generator
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from enum import StrEnum
 import io
 import hashlib
@@ -15,11 +16,12 @@ from enum import Enum
 from pathlib import Path
 from typing import BinaryIO, cast
 
-from scripts.agents import worker_lifecycle
+from scripts.agents import remote, worker_lifecycle
 from scripts.herdr import pane_launch
 from scripts.lib import unit_runs
 from scripts.lib.transcripts import open_transcript, transcript_paths, uncompressed_path
 from scripts.production import staff, session_staff
+from scripts.production.development_roles import is_test_role
 from scripts.agents.stop_results import ReleaseSource, SourceReleased
 
 
@@ -204,6 +206,47 @@ def admit(name: str, run: Path, *, reference: str = "") -> WorkerStartAllowed:
         raise
     except (staff.StaffRefused, staff.StaffUnreadable, staff.StaffNotFound, OSError, ValueError) as error:
         raise AdmissionRefused(f"staff: {name}: not opened: {error}".replace("\n", " ")) from error
+
+
+def admit_switch_worker(expected: staff.StaffRow, run: Path) -> WorkerStartAllowed:
+    """Check the continuing worker and its run before stopping its source."""
+    if expected.kind != "worker" or not is_test_role(expected.name):
+        raise AdmissionRefused(f"{expected.id}: the member is outside the test worker switch")
+    try:
+        record = staff.authority_snapshot()
+        row = record.by_id(expected.id)
+        if (row is None or row.kind != "worker"
+                or (row.name, row.current_session, row.ownership, row.role, row.parent, row.design_claim, row.paused, row.exited)
+                != (expected.name, expected.current_session, expected.ownership, expected.role, expected.parent,
+                    expected.design_claim, expected.paused, expected.exited)):
+            raise AdmissionRefused(f"{expected.id}: worker owner changed")
+        if (isinstance(row.design_claim, staff.DesignWorkerClaim)
+                or isinstance(row.role, staff.KnownWorkerRole) and row.role.value in ("astra-designer", "astra-reviewer")):
+            raise AdmissionRefused(f"{row.name}: document jobs keep their family")
+        if not isinstance(row.role, staff.KnownWorkerRole):
+            raise AdmissionRefused(f"{row.name}: dispatch role is unavailable")
+        if not isinstance(row.parent, staff.ReportsTo) or record.by_id(row.parent.id) is None:
+            raise AdmissionRefused(f"{row.name}: worker parent is unavailable")
+        run_owner = unit_runs.run_owner(unit_runs.read_run_fields(run, strict=True), record)
+        if isinstance(run_owner, staff.StaffRow) and run_owner.id != row.parent.id:
+            raise AdmissionRefused(f"{row.name}: the worker run belongs to another member")
+        return WorkerStartAllowed(row.name, row.parent.id, run, ExistingWorkerSlot(row))
+    except AdmissionRefused:
+        raise
+    except (OSError, ValueError) as error:
+        raise AdmissionRefused(f"{expected.name}: cannot check worker admission: {error}") from error
+
+
+def publish_switch_worker(allowed: WorkerStartAllowed, fenced: staff.StaffRow, destination: str,
+                          proof: staff.NativeOwnerStart, *, launch_home: staff.SessionHome) -> PublishedWorker:
+    """Publish the verified worker before its controller releases work."""
+    if (not isinstance(allowed.slot, ExistingWorkerSlot)
+            or (fenced.id, fenced.kind, fenced.name, fenced.parent, fenced.role, fenced.current_session)
+            != (allowed.slot.row.id, "worker", allowed.name, staff.ReportsTo(allowed.parent),
+                allowed.slot.row.role, allowed.slot.row.current_session)):
+        raise AdmissionRefused(f"{allowed.name}: the fenced worker does not match admission")
+    row = staff.publish_switch_owner(fenced, staff.native_id(destination), proof, home=launch_home)
+    return PublishedWorker(row)
 
 
 def member(run: Path, name: str, record: staff.StaffSnapshot | None = None) -> staff.StaffRow | None:
@@ -450,9 +493,14 @@ def record_dispatch(allowed: WorkerStartAllowed, request: str, state: SwitchStat
 
 
 def publish_created(allowed: WorkerStartAllowed, identity: str,
-                    cleanup: Callable[[str], CleanupOutcome], *,
-                    launch_home: staff.SessionHome | staff.HomeUnknown = UNKNOWN_LAUNCH_HOME) -> PublishedWorker:
+                    cleanup: Callable[[str], CleanupOutcome], *, family: staff.NativeFamily,
+                    launch_home: staff.SessionHome | staff.HomeUnknown = UNKNOWN_LAUNCH_HOME
+                    ) -> PublishedWorker:
     with _cleanup_on_failure(cleanup, identity):
+        if isinstance(allowed.slot, ExistingWorkerSlot) and isinstance(allowed.slot.row.ownership, staff.RecordedOwnership):
+            # The start callback returns the native ID proved by the registry or pane.
+            owner_start = staff.NativeOwnerStart(family, remote.local_machine(), datetime.now(timezone.utc))
+            return publish(allowed, identity, launch_home=launch_home, owner_start=owner_start)
         return publish(allowed, identity, launch_home=launch_home)
 
 
@@ -486,7 +534,7 @@ def worker_operation(allowed: WorkerStartAllowed) -> Generator[None]:
         raise AdmissionRefused(str(error)) from error
 
 
-def switch_worker(allowed: WorkerStartAllowed, family: str, *,
+def switch_worker(allowed: WorkerStartAllowed, family: staff.NativeFamily, *,
                   start: Callable[[FamilyHandoff], str],
                   dispatch: Callable[[PublishedWorker], SwitchState] | DispatchOwner,
                   cleanup: Callable[[str], CleanupOutcome], request: str = "",
@@ -532,7 +580,7 @@ def switch_worker(allowed: WorkerStartAllowed, family: str, *,
                 record_dispatch(allowed, request, SwitchState.CREATION_INTENT_RECORDED)
             with _cleanup_on_failure(cleanup):
                 identity = start(handoff)
-            row = publish_created(allowed, identity, cleanup, launch_home=launch_home).row
+            row = publish_created(allowed, identity, cleanup, family=family, launch_home=launch_home).row
         published = PublishedWorker(row, handoff)
         if not isinstance(dispatch, DispatchOwner):
             state = dispatch(published)
@@ -542,13 +590,26 @@ def switch_worker(allowed: WorkerStartAllowed, family: str, *,
 
 
 def publish(allowed: WorkerStartAllowed, runtime_id: str, *,
-            launch_home: staff.SessionHome | staff.HomeUnknown = UNKNOWN_LAUNCH_HOME) -> PublishedWorker:
+            launch_home: staff.SessionHome | staff.HomeUnknown = UNKNOWN_LAUNCH_HOME,
+            owner_start: staff.NativeOwnerStart | staff.UnprovedNativeStart = staff.UNPROVED_NATIVE_START
+            ) -> PublishedWorker:
     """Publish the session and its supplied launch home before dispatch."""
     try:
         identity = staff.native_id(runtime_id)
         with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
             if isinstance(allowed.slot, ExistingWorkerSlot):
-                row = staff.update_current_session(allowed.slot.row.current_session, identity)
+                source = allowed.slot.row
+                if isinstance(source.ownership, staff.RecordedOwnership):
+                    if source.current_session != identity and isinstance(owner_start, staff.UnprovedNativeStart):
+                        from scripts.herdr import herdr
+
+                        live = herdr.read_conversation(identity)
+                        if isinstance(live, herdr.LiveConversation):
+                            owner_start = staff.NativeOwnerStart(live.kind, remote.local_machine(), datetime.now(timezone.utc))
+                    row = staff.update_current_session(source.current_session, identity,
+                                                       expected_owner=source, owner_start=owner_start)
+                else:
+                    row = staff.update_current_session(source.current_session, identity)
             elif isinstance(allowed.design_claim, staff.DesignWorkerClaim):
                 row = staff.ensure_worker(identity, allowed.name, allowed.parent, design_claim=allowed.design_claim)
             else:

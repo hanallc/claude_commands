@@ -2,16 +2,26 @@
 from __future__ import annotations
 
 import unittest
+import json
+import os
+import shutil
+import subprocess
+import sys
+from collections.abc import Callable
+from contextlib import AbstractContextManager
 from dataclasses import replace
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import override
+from typing import cast, override
 from unittest import mock
+from uuid import uuid4
 
+from scripts.lib import models_registry, registry_rows
 from scripts.message import send
 from scripts.production import staff, staff_move, unit_config
 from scripts.production import stall_watch
 from scripts.production.production_names import LIVE_DOCUMENT_SUFFIX, MERGE_CHECKOUT_FIELD
-from scripts.production.staff_test_support import unit_membership
+from scripts.production.staff_test_support import fixture_member, unit_membership
 from scripts.production.transfer_unit_test_support import UnitTransferFixture
 
 
@@ -124,6 +134,295 @@ class UnitTransferTests(UnitTransferFixture):
         self.assert_ok(self.transfer("apply"))
         self.assertEqual({path: path.read_bytes() for path in before}, settled)
         self.assertEqual(self.messages(), expected)
+
+    def test_transfer_recovers_the_profile_before_notice_or_placement(self) -> None:
+        prefix = f"i1716-{self.root.parent.name}-2"
+        models = self.root / "profiles.conf"
+        self.env.update(MODELS_CONFIG_FILE=str(models), MODELS_CONFIG_TIER_ONLY="1")
+        _ = self.enterContext(cast(AbstractContextManager[object],
+                                  mock.patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(models)})))
+        source = Path(__file__).resolve().parents[2]
+        defaults = (source / "config/models.conf").read_text()
+        for stop_at in ("registry", "staff", "staff id", "notice", "failed notice", "collision",
+                        "operator edit", "inherited", "peer", "mixed"):
+            with self.subTest(stop_at=stop_at):
+                label = stop_at.replace(" ", "-")
+                giving, receiving, foreign = (f"{prefix}-{label}-{side}" for side in ("east", "west", "north"))
+                name = "fixture-live-comet" if stop_at == "mixed" else f"{prefix}-{label}-comet"
+                east_doc = self.giving / f"{giving}.md"
+                west_doc = self.receiving / f"{receiving}.md"
+                self.write(east_doc, self.production_doc("demo", self.giving))
+                self.write(west_doc, self.production_doc("other", self.receiving))
+                east = fixture_member("showrunner", name=giving, doc=staff.LiveDoc("natedev", east_doc))
+                west = fixture_member("showrunner", name=receiving, doc=staff.LiveDoc("natedev", west_doc))
+                north = fixture_member("showrunner", name=foreign)
+                row = fixture_member("unit", name=name, parent=east.id,
+                                     worktree=staff.PresentWorktree("natedev", self.root / name))
+                neighbor = fixture_member("unit", name=name, parent=north.id)
+                old, new, other = (f"unit.{parent}/{name}.model" for parent in (giving, receiving, foreign))
+                fallback, value, neighbor_value = "claude:opus:high", "claude:sonnet:medium", "claude:opus:low"
+                saved = f"{defaults}\n[roles]\nunit.model={fallback}\n{other}={neighbor_value}\n"
+                if stop_at != "inherited":
+                    saved += f"{old}={value}\n"
+                if stop_at == "collision":
+                    saved += f"{new}={value}\n"
+                self.write(models, saved)
+                notice_count = len(self.messages())
+                args = [giving, row.id if stop_at == "staff id" else name, receiving]
+                moved = replace(row, parent=staff.ReportsTo(west.id))
+                if stop_at == "collision":
+                    result = self.invoke(["apply", *args])
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(row.id, result.stderr)
+                    self.assertEqual(staff.by_id(row.id), row)
+                    self.assertEqual(models.read_text(), saved)
+                    self.assertEqual(len(self.messages()), notice_count)
+                    continue
+                if stop_at == "mixed":
+                    unreadable = self.staff_file.with_name(self.staff_file.name + "-profiles") / "invalid.json"
+                    self.write(unreadable, "invalid receipt")
+                    try:
+                        self.assert_ok(self.invoke(["apply", *args]))
+                        self.assert_ok(self.invoke(["verify", *args]))
+                    finally:
+                        unreadable.unlink()
+                    self.assertEqual(staff.by_id(row.id), replace(row, parent=staff.ReportsTo(west.id)))
+                    self.assertEqual(models.read_text(), saved)
+                    self.assertEqual(len(self.messages()[notice_count:]), 1)
+                    self.assertNotIn("--delivery-id", self.messages()[-1])
+                    continue
+                if stop_at == "operator edit":
+                    publish = models_registry.publish_profile_ownership
+                    edited = saved.replace(f"{old}={value}", f"{old}=claude:opus:medium")
+
+                    def edit_before_publication(path: Path, rows: tuple[staff.ProfileRowTransition, ...],
+                                                operation: str, members: tuple[str, ...], settled: Callable[[], bool]) -> str:
+                        self.write(models, edited)
+                        return publish(path, rows, operation, members, settled)
+
+                    with mock.patch.object(models_registry, "publish_profile_ownership", side_effect=edit_before_publication):
+                        failed = self.invoke(["apply", *args])
+                    self.assertNotEqual(failed.returncode, 0)
+                    self.assertIn(row.id, failed.stderr)
+                    self.assertEqual(staff.by_id(row.id), row)
+                    self.assertEqual(models.read_text(), edited)
+                    self.assertEqual(len(self.messages()), notice_count)
+                    resolved = models_registry.resolve_profile_owner("unit", row.id, staff.snapshot())
+                    self.assertEqual(models_registry.resolve_owned_profile(resolved, models_registry.launch_snapshot()).triple.value(),
+                                     "claude:opus:medium")
+                    _ = models_registry.save_registry(models, edited, saved, "correct the transferred profile")
+                    self.assertEqual(models.read_text(), registry_rows.space_groups(saved))
+                if stop_at in ("registry", "staff", "staff id"):
+                    target = staff.ProfilePublished if stop_at == "registry" else staff.ProfileComplete
+                    publish_stage = staff.record_profile_stage
+
+                    def interrupt(operation: str, stage: staff.ProfilePublished | staff.ProfileComplete | staff.ProfileRejected) -> None:
+                        if isinstance(stage, target):
+                            raise OSError(f"interrupt after {stop_at}")
+                        publish_stage(operation, stage)
+
+                    with mock.patch.object(staff, "record_profile_stage", side_effect=interrupt):
+                        failed = self.invoke(["apply", *args])
+                    self.assertNotEqual(failed.returncode, 0)
+                    self.assertIn(f"interrupt after {stop_at}", failed.stderr)
+                    with self.assertRaisesRegex(models_registry.ProfileChangePending, str(row.id)):
+                        _ = models_registry.resolve_profile_owner("unit", row.id, staff.snapshot())
+                    self.assertNotIn(("roles", old), registry_rows.values(models.read_text()))
+                    self.assertEqual(len(self.messages()), notice_count)
+                if stop_at == "staff id":
+                    current = staff.by_id(row.id)
+                    self.assertEqual(current, moved)
+                    assert current is not None
+                    stamp = datetime.now(timezone.utc)
+                    owned = staff.publish_owner(current, current.current_session, "claude", "natedev", started_at=stamp)
+                    session = staff.native_id(str(uuid4()))
+                    moved = staff.update_current_session(owned.current_session, session, expected_owner=owned,
+                                                         owner_start=staff.NativeOwnerStart("claude", "natedev", stamp))
+                    self.assertEqual(moved.current_session, session)
+                    self.assertIsInstance(moved.ownership, staff.RecordedOwnership)
+                    self.assertNotEqual(moved.ownership, owned.ownership)
+                    with self.assertRaisesRegex(models_registry.ProfileChangePending, str(row.id)):
+                        _ = models_registry.resolve_profile_owner("unit", row.id, staff.snapshot())
+                if stop_at == "peer":
+                    with self.machine("mac"):
+                        self.assertEqual(staff.move(row.id, staff.ReportsTo(west.id)), moved)
+                    self.assertEqual(len(self.messages()), notice_count)
+                if stop_at == "failed notice":
+                    self.env["TRANSFER_SEND_FAIL_TO"] = row.id
+                    try:
+                        failed = self.invoke(["apply", *args])
+                    finally:
+                        del self.env["TRANSFER_SEND_FAIL_TO"]
+                    self.assert_ok(failed)
+                    self.assertIn(f"could not tell {name}", failed.stdout)
+                    self.assertEqual(staff.by_id(row.id), moved)
+                    self.assert_ok(self.invoke(["apply", receiving, name, giving]))
+                    self.assertEqual(staff.by_id(row.id), row)
+                    self.assertEqual(len(self.messages()[notice_count:]), 2)
+                    notice_count += 2
+                if stop_at == "notice":
+                    record_delivery = staff.record_profile_transfer_delivery
+                    attempts = self.root / "notice-attempts"
+                    transport = self.root / "fake_send.py"
+                    newline = repr("\n")
+                    save_notice = f"write_text_atomic(path, previous + json.dumps(sys.argv[1:]) + {newline})"
+                    self.write(transport, transport.read_text().replace(save_notice, "\n".join((
+                        f"with Path({str(attempts)!r}).open('a') as log: log.write(json.dumps(sys.argv[1:]) + {newline})",
+                        "if not any(sys.argv[-1] in json.loads(line) for line in previous.splitlines()):",
+                        f"    {save_notice}",
+                    ))))
+
+                    def interrupt_notice(operation: str, state: staff.ProfileNoticeState) -> None:
+                        if state == staff.ProfileNoticeState.ACCEPTED:
+                            path = self.staff_file.with_name(self.staff_file.name + "-profiles") / f"{operation}.json"
+                            receipt = cast(dict[str, object], json.loads(path.read_text()))
+                            self.assertEqual(receipt["notice"], "unsent")
+                            self.assertEqual(len(self.messages()[notice_count:]), 1)
+                            raise OSError("interrupt after notice acceptance")
+                        record_delivery(operation, state)
+
+                    with mock.patch.object(staff, "record_profile_transfer_delivery", side_effect=interrupt_notice):
+                        failed = self.invoke(["apply", *args])
+                    self.assertNotEqual(failed.returncode, 0)
+                    self.assertIn("interrupt after notice acceptance", failed.stderr)
+                    self.assert_ok(self.invoke(["verify", *args]))
+                    first, retry = [cast(list[str], json.loads(line)) for line in attempts.read_text().splitlines()]
+                    self.assertEqual(first, retry)
+                    self.assertIn("--delivery-id", first)
+                    self.assert_ok(self.invoke(["verify", *args]))
+                    self.assertEqual(len(attempts.read_text().splitlines()), 2)
+                else:
+                    recovery = "verify" if stop_at == "staff" else "apply"
+                    retry_args = [east.id, name, west.id] if stop_at == "staff" else args
+                    retry = self.invoke([recovery, *retry_args])
+                    self.assert_ok(retry)
+                    if stop_at in ("staff id", "failed notice"):
+                        self.assertIn("done", retry.stdout.splitlines())
+                    self.assert_ok(self.invoke(["verify", *retry_args]))
+                self.assertEqual(staff.by_id(row.id), moved)
+                self.assertEqual(staff.by_id(neighbor.id), neighbor)
+                current = registry_rows.values(models.read_text())
+                self.assertNotIn(("roles", old), current)
+                self.assertEqual(current.get(("roles", new)), None if stop_at == "inherited" else value)
+                self.assertEqual(current[("roles", other)], neighbor_value)
+                notices = self.messages()[notice_count:]
+                self.assertEqual(len(notices), 1)
+                self.assertEqual(notices[0][notices[0].index("--key") + 1], f"transfer:{row.id}:{west.id}")
+                if stop_at == "failed notice":
+                    first = self.messages()[notice_count - 2]
+                    self.assertNotEqual(notices[0][notices[0].index("--delivery-id") + 1],
+                                        first[first.index("--delivery-id") + 1])
+                result = subprocess.run(
+                    [str(source / "scripts/lib/py"), "-c",
+                     "import json, sys; from scripts.lib import models_registry as m; from scripts.production import staff; "
+                     + "owner = m.resolve_profile_owner('unit', sys.argv[1], staff.snapshot()); "
+                     + "profile = m.resolve_owned_profile(owner, m.launch_snapshot()); "
+                     + "print(json.dumps([profile.key, profile.triple.value()]))", row.id],
+                    cwd=source, env=self.env, capture_output=True, text=True, check=True, timeout=15)
+                self.assertEqual(json.loads(result.stdout), ["unit.model", fallback] if stop_at == "inherited" else [new, value])
+        before = models.read_bytes()
+        self.assert_ok(self.transfer("apply"))
+        self.assertEqual(models.read_bytes(), before)
+
+    def test_live_profile_read_does_not_import_staff(self) -> None:
+        source = Path(__file__).resolve().parents[2]
+        path = self.root / "profiles.conf"
+        live = "fixture-live-profile"
+        test = f"i1716-{self.root.parent.name}-2-profile"
+        defaults = (source / "config/models.conf").read_text()
+        self.write(path, f"{defaults}\n[roles]\nshowrunner.{live}.model=claude:sonnet:medium\n"
+                   + f"showrunner.{test}.model=claude:opus:high\n")
+        result = subprocess.run(
+            [str(source / "scripts/lib/py"), "-c",
+             "import json, sys; from scripts.lib import models_registry as m; "
+             + "config = m.launch_snapshot(); loaded = lambda: 'scripts.production.staff' in sys.modules; "
+             + "before = loaded(); live = m.resolve_profile('showrunner', sys.argv[1], '', '', '', config); "
+             + "after_live = loaded(); test = m.resolve_profile('showrunner', sys.argv[2], '', '', '', config); "
+             + "print(json.dumps([before, live.triple.value(), after_live, test.triple.value(), loaded()]))",
+             live, test], cwd=source, env={**self.env, "MODELS_CONFIG_FILE": str(path)},
+            text=True, capture_output=True, check=True, timeout=15)
+        self.assertEqual(json.loads(result.stdout), [False, "claude:sonnet:medium", False, "claude:opus:high", True])
+
+    def test_shared_transfer_keeps_the_registry_unlocked_during_git_network_calls(self) -> None:
+        prefix = f"i1716-{self.root.parent.name}-2-shared"
+        giving, receiving, name = (f"{prefix}-{part}" for part in ("east", "west", "comet"))
+        east_doc = self.giving / f"{giving}.md"
+        west_doc = self.receiving / f"{receiving}.md"
+        self.write(east_doc, self.production_doc("demo", self.giving))
+        self.write(west_doc, self.production_doc("other", self.receiving))
+        east = fixture_member("showrunner", name=giving, doc=staff.LiveDoc("natedev", east_doc))
+        west = fixture_member("showrunner", name=receiving, doc=staff.LiveDoc("natedev", west_doc))
+        row = fixture_member("unit", name=name, parent=east.id)
+        old, new = (f"unit.{parent}/{name}.model" for parent in (giving, receiving))
+        path = self.giving / "config/models.conf"
+        defaults = (Path(__file__).resolve().parents[2] / "config/models.conf").read_text()
+        value = "claude:sonnet:medium"
+        self.write(path, f"{defaults}\n[roles]\n{old}={value}\n")
+        _ = self.git("add", "config/models.conf")
+        _ = self.git("commit", "-qm", "fixture profile")
+        _ = self.git("push", "-q", "origin", "demo")
+        self.env.update(MODELS_CONFIG_FILE=str(path), MODELS_CONFIG_PUBLISH="1")
+        lock_path = self.giving / ".git/models-config.publish.lock"
+
+        git = shutil.which("git")
+        assert git is not None
+        trace = self.root / "registry-network"
+        journal_lock = self.root / "state/live-settings/waiting.lock"
+        journal_trace = self.root / "registry-journal"
+        probe = self.root / "bin/git"
+        edit = f"designer.{prefix}.model=codex:astra:high\n"
+        self.write(probe, f"#!{sys.executable}\n"
+                   + "import fcntl, os, sys\nfrom pathlib import Path\n"
+                   + "args = sys.argv[1:]\n"
+                   + "if 'commit-tree' in args:\n"
+                   + f"    with open({str(journal_lock)!r}, 'a') as lock:\n"
+                   + "        try:\n"
+                   + "            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
+                   + "            status = 'free'\n"
+                   + "        except BlockingIOError:\n"
+                   + "            status = 'held'\n"
+                   + f"    with open({str(journal_trace)!r}, 'a') as log: print(status, file=log)\n"
+                   + "for operation in ('fetch', 'ls-remote', 'push'):\n"
+                   + "    if operation in args and 'origin' in args:\n"
+                   + "        if os.environ.get('TRANSFER_TEST_EDIT') == '1':\n"
+                   + f"            with open({str(lock_path)!r}, 'a') as lock:\n"
+                   + "                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
+                   + f"            with open({str(trace)!r}, 'a') as log: print(operation, file=log)\n"
+                   + "            if operation == 'push':\n"
+                   + f"                with Path({str(path)!r}).open('a') as registry: registry.write({edit!r})\n"
+                   + f"os.execv({git!r}, [{git!r}, *args])\n")
+        probe.chmod(0o755)
+        previous_path = self.env.get("PATH", os.defpath)
+        self.env["PATH"] = str(probe.parent) + os.pathsep + previous_path
+        self.env["TRANSFER_TEST_EDIT"] = "1"
+        try:
+            with mock.patch.object(models_registry, "DEFAULT_PATH", path):
+                self.assert_ok(self.invoke(["apply", giving, name, receiving]))
+        finally:
+            del self.env["TRANSFER_TEST_EDIT"]
+        self.assertEqual(trace.read_text().splitlines(), ["fetch", "ls-remote", "push"])
+        self.assertEqual(journal_trace.read_text().splitlines(), ["held"])
+        self.assertEqual(staff.by_id(row.id), replace(row, parent=staff.ReportsTo(west.id)))
+        tip = self.git("rev-parse", "origin/demo")
+        shared = registry_rows.values(self.git("show", f"{tip}:config/models.conf") + "\n")
+        self.assertEqual(shared[("roles", new)], value)
+        self.assertNotIn(("roles", old), shared)
+        self.assertEqual(registry_rows.values(path.read_text())[("roles", f"designer.{prefix}.model")], "codex:astra:high")
+        receipts = list(self.staff_file.with_name(self.staff_file.name + "-profiles").glob("*.json"))
+        receipt = cast(dict[str, object], json.loads(receipts[0].read_text()))
+        self.assertEqual(receipt["published_revision"], tip)
+        prior = path.read_text()
+        ordinary = "showrunner.fixture-live-profile.model=claude:opus:high\n"
+        try:
+            with (mock.patch.object(models_registry, "DEFAULT_PATH", path),
+                  mock.patch.dict(os.environ, self.env, clear=True)):
+                saved = models_registry.save_registry(path, prior, prior + ordinary, "fixture live profile")
+        finally:
+            self.env["PATH"] = previous_path
+        self.assertEqual(saved.publication, models_registry.RegistryPublication.SHARED, saved.detail)
+        self.assertEqual(journal_trace.read_text().splitlines(), ["held", "free"])
+        shared = registry_rows.values(self.git("show", "origin/demo:config/models.conf"))
+        self.assertEqual(shared["roles", "showrunner.fixture-live-profile.model"], "claude:opus:high")
 
     def test_tab_move_failure_keeps_one_notice_after_the_parent_changes(self) -> None:
         row = unit_membership("demo", "alpha")
