@@ -15,6 +15,8 @@ from string import Formatter
 from types import UnionType
 from typing import TYPE_CHECKING, Callable, Literal, NewType, NotRequired, TypeGuard, cast, get_args, get_origin, get_type_hints, is_typeddict, override
 
+from scripts.production import hold_words
+
 if TYPE_CHECKING:
     from scripts.message.unit_labels import UnitLabels
     from scripts.production.staff import StaffId, StaffSnapshot
@@ -98,9 +100,6 @@ def wire_record(schema: type, record: dict[str, object], *, writing: bool) -> di
             and record.get("attempt") == {"kind": "FirstAttempt"}):
         # A first attempt keeps the wire shape of the readers from before List 888.
         del record["attempt"]
-    if writing and schema.__name__ == "BetweenStepsSlot" and record.get("ended_peak") == 0:
-        # A slot without a sampled peak keeps the wire shape of the readers from before List 888.
-        del record["ended_peak"]
     if (writing and schema.__module__ == "scripts.build_queue.admission_wire" and schema.__name__ == "Identity"
             and record.get("what") == ""):
         # An identity with no caller text keeps the wire shape of the clients from before the what field.
@@ -125,8 +124,35 @@ def wire_record(schema: type, record: dict[str, object], *, writing: bool) -> di
             record = {**record, "cap": pinned_client_cap(record)}
         elif not writing and schema.__name__ == "QueueInputs":
             record = recover_slot_callers(record)
-        elif not writing and schema.__name__ == "BetweenStepsSlot":
-            record = {**record, "identity": ended_step_facts(record.get("identity", {"kind": "HoldPredatesStepFacts"}))}
+        elif writing and schema.__name__ == "HomeHeld" and record["words"] == {"kind": "WordsNotRecorded"}:
+            del record["words"]
+        elif schema.__name__ == "BetweenStepsSlot":
+            if writing:
+                lifetime = cast(dict[str, object], record.pop("lifetime"))
+                # Preserve the saved deadline field and the separate step plan field.
+                if lifetime["kind"] == "PlannedHold":
+                    record["expires_at"] = lifetime["ended_at"]
+                    record["plan"] = lifetime["plan"]
+                else:
+                    record["expires_at"] = lifetime["expires_at"]
+                if record.get("ended_peak") == 0:
+                    del record["ended_peak"]
+                if record.get("queue_place") == {"kind": "HoldQueuePlaceNotRecorded"}:
+                    del record["queue_place"]
+                if record.get("first_step_handoff") is False:
+                    del record["first_step_handoff"]
+            else:
+                plan = record.get("plan")
+                plan_fields = cast(dict[str, object], plan) if isinstance(plan, dict) else {}
+                if "expires_at" not in record:
+                    raise ValueError("between-steps slot has no expires_at")
+                saved_time = record["expires_at"]
+                if "plan" not in record or plan_fields.get("kind") == "NoStepPlan":
+                    lifetime = {"kind": "TimedHold", "expires_at": saved_time}
+                else:
+                    lifetime = {"kind": "PlannedHold", "ended_at": saved_time, "plan": record["plan"]}
+                identity = ended_step_facts(record.get("identity", {"kind": "HoldPredatesStepFacts"}))
+                record = {**record, "identity": identity, "lifetime": lifetime}
         elif schema.__name__ == "RunningStep":
             if writing and isinstance(guest := record.get("confirmed_guest"), dict):
                 # Keep the confirmation and count fields for older readers.
@@ -456,6 +482,8 @@ def snapshot_value(value: object) -> object:
             result = str(item)
         elif isinstance(item, Enum) and _mac_outage_enum(kind):
             result = item.name
+        elif isinstance(item, hold_words.HoldWords):
+            result = hold_words.words_record(item)
         # The same test as is_dataclass on an instance, with no call.
         elif hasattr(kind, "__dataclass_fields__"):
             result = legacy_wait_shape(kind, legacy_pressure_shape(wire_record(kind,
@@ -529,6 +557,8 @@ def parse_snapshot_value(value: object, schema: object) -> object:
         return None
     if schema is Path:
         return Path(cast(str, parse_snapshot_value(value, str)))
+    if schema is hold_words.HoldWords:
+        return hold_words.read_words({"words": value})
     if _mac_outage_enum(schema):
         if not isinstance(value, str) or value not in schema.__members__:
             raise ValueError("invalid Mac outage evidence")

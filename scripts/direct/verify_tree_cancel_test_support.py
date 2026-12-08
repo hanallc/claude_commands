@@ -152,6 +152,8 @@ class VerifyTreeCancelFixture(VerifyTokenOwnershipFixture):
         self.workspace = self.root / "workspace"
         self.workspace.mkdir()
         metadata = write_workspace(self.workspace)
+        with (self.root / "build_targets.conf").open("a") as settings:
+            _ = settings.write("lanes.natedev.workspace=99\n")
         self.control = self.root / "control"
         self.control.mkdir()
         self.board = self.root / "board"
@@ -335,11 +337,13 @@ with (patch.object(detached_runs, "deliver", return_value="private fixture"),
         self.write_tool(runner, MAC_RUNNER)
         self.write_tool(self.root / "stubs/ssh", 'print("free_gib=1000\\nhost=test-mac\\nrc=0")\n')
         settings = self.root / "mac-settings.conf"
-        _ = write_config_fixture(settings, f"offload=on\nlinux_only.{self.workspace.name}=\n", template="mac_test")
+        _ = write_config_fixture(settings, f"linux_only.{self.workspace.name}=\n", template="mac_test")
         targets = self.root / "build_targets.conf"
         order = "natedev,mac" if local_first else "mac,natedev"
         _ = targets.write_text(f"targets={order}\nkind.mac=ssh\nplatform.mac=macos\n"
-                               + f"settings.mac={settings.name}\nkind.natedev=local\nplatform.natedev=linux\n"
+                               + f"settings.mac={settings.name}\nenabled.mac=on\nkind.natedev=local\nplatform.natedev=linux\n"
+                               + "enabled.natedev=on\nlanes.mac.workspace=1\nlanes.natedev.workspace=99\n"
+                               + "lanes.natedev.fixture=99\n"
                                + UNREACHABLE_WAIT_FIXTURE)
         state = self.root / "mac-state"
         self.environment.update({"MAC_TEST_STATE_DIR": str(state), "CONF_DIR": str(settings.parent),

@@ -204,6 +204,14 @@ class DisksPageTests(unittest.TestCase):
         self.assertIn(tip.style, page)
         self.assertIn(tip.script, page)
         self.assertNotIn("__STEP_TIP_", page)
+        scripts = re.findall(r'<script\b[^>]*>(.*?)</script>', page, flags=re.DOTALL)
+        self.assertEqual(re.findall(r'\b__[A-Z][A-Z0-9_]*__\b', "\n".join(scripts)), [])
+        session_tip = cast(str, self.run_drive("""
+            data = {keep_bytes: KEEP};
+            sessionReport = input.sessions;
+            result = tipFor("session:fps");
+        """, extra={"sessions": SESSIONS}, page=page))
+        self.assertIn("28 GiB", [cell.text for cell in ElementTree.fromstring(session_tip).findall("dd")])
         with self.assertRaises(ValueError):
             _ = disks_page.shared_step_tip("no marked parts")
 
@@ -1194,9 +1202,14 @@ with file_lock.exclusive(folder / disks_page.COORD_FILE):
         """)
         javascript = fake + record_table.EMPTY_RESULT_SCRIPT + functions + script + "\nPromise.resolve(result).then(value => process.stdout.write(JSON.stringify(value)));\n"
         executable = shutil.which("node") or str(next(Path("/nix/store").glob("*nodejs*/bin/node")))
-        completed = subprocess.run([executable, "-e", javascript], input=json.dumps({"tree": TREE, "settings": SETTINGS, "keep": KEEP, "storage": storage,
-                                                                                **(extra or {})}),
-                                   text=True, capture_output=True, timeout=test_hang_guard.TEST_HANG_GUARD_SECS, check=False)
+        with tempfile.TemporaryDirectory() as directory:
+            node_script = Path(directory) / "drive.cjs"
+            _ = node_script.write_text(javascript, encoding="utf-8")
+            completed = subprocess.run(
+                [executable, str(node_script)],
+                input=json.dumps({"tree": TREE, "settings": SETTINGS, "keep": KEEP, "storage": storage, **(extra or {})}),
+                text=True, capture_output=True, timeout=test_hang_guard.TEST_HANG_GUARD_SECS, check=False,
+            )
         self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
         return cast(object, json.loads(completed.stdout))
 

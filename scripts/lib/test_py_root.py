@@ -417,7 +417,7 @@ class PythonRootTests(unittest.TestCase):
             environment = {
                 **os.environ, "PYTHONPATH": os.pathsep.join((str(other), str(other), str(selected))),
                 "EXPECTED_CHECKOUT": str(selected), "CONF_DIR": str(selected / "config"),
-                "XDG_CACHE_HOME": str(base / "cache"), "BUILDLOG_SCOPE": "0",
+                "XDG_CACHE_HOME": str(base / "cache"), "BUILDLOG_SCOPE": "0", "TMPDIR": str(base),
             }
             # The other copy has regular packages, which import before any namespace portion.
             # A namespace copy caught no startup break that this copy misses.

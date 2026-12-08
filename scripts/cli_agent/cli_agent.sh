@@ -2,7 +2,7 @@
 # Resolves which agent (codex|claude) the ~/.zshrc CLI aliases — merge,
 # code — should run, then runs it.
 #
-# models.conf selects the family. cli.conf supplies the model and effort.
+# Use one snapshot of models.conf and cli.conf for each command.
 #
 # Usage:
 #   cli_agent.sh                    # no skill invocation -> launch agent's interactive REPL
@@ -16,6 +16,7 @@ CLI_AGENT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$CLI_AGENT_DIR/../agents/models_config.sh"
 
 cli_agent_print_status() {
+    export MODELS_LAUNCH_CONFIGURATION
     agents_resolve_print cli.merge_branch
     agents_resolve_print cli.interactive
 }
@@ -43,18 +44,18 @@ cli_agent_run() {
         invocation="$*"
     fi
 
+    export MODELS_LAUNCH_CONFIGURATION
     agents_resolve "$task" || return 1
 
     case "$AGENT_FAMILY" in
         codex)
             workers_home="$(agents_workers_home)" || return 1
-            read -r -a agent_args <<< "$(agents_codex_args)"
             models_agent_environment
-            program="$(_agents_program codex)" || return 1
             if [[ -n "$invocation" ]]; then
                 agent_args+=("$invocation")
             fi
-            exec "$CLI_AGENT_DIR/../lib/py" "$CLI_AGENT_DIR/../lib/nix_env.py" exec /usr/bin/env "CODEX_HOME=$workers_home" "$program" "${agent_args[@]}"
+            exec "$CLI_AGENT_DIR/../lib/py" "$CLI_AGENT_DIR/../agents/member_launch.py" interactive "$workers_home" \
+                "${AGENT_MODEL:-}" "${AGENT_EFFORT:-}" "${AGENT_SERVICE_TIER:-}" ${agent_args[@]+"${agent_args[@]}"}
             ;;
         claude)
             source "$CLI_AGENT_DIR/../agents/claude_account.sh"
@@ -64,9 +65,9 @@ cli_agent_run() {
             models_agent_environment
             program="$(_agents_program claude)" || return 1
             if [[ -z "$invocation" ]]; then
-                exec "$CLI_AGENT_DIR/../lib/py" "$CLI_AGENT_DIR/../lib/nix_env.py" exec-claude "$program" "${agent_args[@]}"
+                exec "$CLI_AGENT_DIR/../lib/py" "$CLI_AGENT_DIR/../lib/nix_env.py" exec-claude "$program" ${agent_args[@]+"${agent_args[@]}"}
             fi
-            exec "$CLI_AGENT_DIR/../lib/py" "$CLI_AGENT_DIR/../lib/nix_env.py" exec-claude "$program" "${agent_args[@]}" -- "/$invocation"
+            exec "$CLI_AGENT_DIR/../lib/py" "$CLI_AGENT_DIR/../lib/nix_env.py" exec-claude "$program" ${agent_args[@]+"${agent_args[@]}"} -- "/$invocation"
             ;;
     esac
 }

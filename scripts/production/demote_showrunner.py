@@ -9,21 +9,24 @@ except FileNotFoundError:
 import argparse
 import json
 import shlex
+import subprocess
 import sys
+from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 from enum import IntEnum
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import cast
+from typing import TypedDict, cast
+from uuid import uuid4
 
 from scripts.accounts import accounts
 from scripts.herdr import herdr_types
 from scripts.herdr import herdr, pane_launch
+from scripts.lib import build_folders
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.production import add_unit, production_lifecycle, promote_showrunner, showrunners, staff, transfer_unit, unit_config, unit_lookup, update_registration
 from scripts.production.production_doc import DEMOTED, EnrolledPaths, Production, Refusal, read_production
 from scripts.agents import pane_record, remote, stop_resume
-from scripts.whoami.account import named_account_environment
 
 
 class Step(IntEnum):
@@ -43,7 +46,7 @@ class Demotion:
     parent: Production
     child: Production
     marked: unit_lookup.LabeledSession
-    claude: unit_lookup.LiveClaude
+    native: promote_showrunner.Director
     worktree: Path
     branch: str
     plan: Path
@@ -114,8 +117,8 @@ def checked(parent: Production, name: str, plan: Path | unit_config.PlanDefault,
         port = unit_config.default_port(child.checkout, saved.port if isinstance(saved, unit_config.UnitConfig) else port)
     add_unit.require_merge_branch(parent)
     match live_session(row.current_session, record):
-        case unit_lookup.ProvedLiveUnit(owner=unit_lookup.LabeledSession(claude=unit_lookup.LiveClaude() as claude) as marked):
-            pass
+        case unit_lookup.ProvedLiveUnit(owner=unit_lookup.LabeledSession() as marked):
+            native = promote_showrunner.proved_director(marked, row, parent.owner, name)
         case unit_lookup.UnknownUnit(reason=reason):
             raise Refusal(f"{name}: {reason}")
         case unit_lookup.ProvedAbsentUnit() | unit_lookup.ProvedLiveUnit():
@@ -130,17 +133,30 @@ def checked(parent: Production, name: str, plan: Path | unit_config.PlanDefault,
         branch = add_unit.git(child, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
         raise Refusal(f"plan {relative_plan} is committed only on {branch}; "
                       + f"commit it on {child.merge_branch} or keep it untracked")
-    promote_showrunner.check_director(name, marked, claude, worktree, skip_path=plan)
+    retained = promote_showrunner.retained_director_run(row, parent.owner, name, native.session_id)
+    if isinstance(retained, staff.OpenRun):
+        children = tuple(child.id for child in record.rows if child.reports_to(row.id) and child.kind in ("unit", "showrunner"))
+        if not staff.test_director_group(record, row, parent.owner.id, children):
+            if isinstance(native, promote_showrunner.BoundCodexDirector):
+                raise Refusal(f"{name}: cannot read the live pane")
+            retained = staff.NoRun()
+    promote_showrunner.check_director(name, marked, native, worktree, skip_path=plan, retained_run=retained)
     check_units(child, record)
-    return Demotion(parent, child, marked, claude, worktree, child.merge_branch, plan, port, unit_type)
+    return Demotion(parent, child, marked, native, worktree, child.merge_branch, plan, port, unit_type)
 
 
 def saved_request(parent: Production, fields: dict[str, object]) -> Demotion:
     row = staff.StaffRow.from_json(fields["source"])
     child = read_production(row)
-    claude = unit_lookup.LiveClaude(str(fields["session"]), row.current_session, str(fields["socket"]), int(str(fields["pid"])))
-    marked = unit_lookup.LabeledSession(row.name, claude, herdr.HerdrPlace(str(fields["host"]), str(fields["pane"])))
-    return Demotion(parent, child, marked, claude, Path(str(fields["worktree"])), str(fields["branch"]), Path(str(fields["plan"])),
+    place = herdr.HerdrPlace(str(fields["host"]), str(fields["pane"]))
+    pid = int(str(fields["pid"]))
+    if fields.get("family") == "codex" and isinstance(row.home, staff.SessionHome):
+        native = promote_showrunner.BoundCodexDirector(row.name, row.current_session, pid, row.home.path)
+        marked = unit_lookup.LabeledSession(row.name, unit_lookup.ClaudeNotRunning(), place)
+    else:
+        native = unit_lookup.LiveClaude(str(fields["session"]), row.current_session, str(fields["socket"]), pid)
+        marked = unit_lookup.LabeledSession(row.name, native, place)
+    return Demotion(parent, child, marked, native, Path(str(fields["worktree"])), str(fields["branch"]), Path(str(fields["plan"])),
                     unit_config.parse_port_cell(str(fields.get("port", ""))),
                     add_unit.saved_unit_type(fields))
 
@@ -181,12 +197,22 @@ def move_questions(request: Demotion) -> None:
 
 
 def launch(request: Demotion) -> int:
-    session = request.claude.session_id
-    match live_session(session, staff.snapshot()):
+    from scripts.production.development_roles import is_test_role
+
+    record = staff.snapshot()
+    row = record.by_id(request.child.owner.id) if is_test_role(request.child.name) else None
+    session = row.current_session if row is not None else request.native.session_id
+    codex = isinstance(request.native, promote_showrunner.BoundCodexDirector)
+    match live_session(session, record):
         case unit_lookup.ProvedAbsentUnit():
             flag = "--resume"
         case unit_lookup.ProvedLiveUnit(owner=unit_lookup.LabeledSession(claude=unit_lookup.LiveClaude())):
             flag = "--resume" if add_unit.pending_opening(request.parent, request.child.name, session) else "--attach"
+        case unit_lookup.ProvedLiveUnit(owner=unit_lookup.LabeledSession() as pane) if codex and row is not None:
+            native = promote_showrunner.proved_director(pane, row, request.parent.owner, request.child.name)
+            if not isinstance(native, promote_showrunner.BoundCodexDirector):
+                raise Refusal(f"{request.child.name}: cannot prove the retained Codex pane")
+            flag = "--resume"
         case unit_lookup.ProvedLiveUnit():
             raise OSError("cannot prove a live Claude pane for the retained session")
         case unit_lookup.UnknownUnit(reason=reason):
@@ -197,11 +223,15 @@ def launch(request: Demotion) -> int:
                if isinstance(config, unit_config.ConfigMissing)
                else replace(config, plan=unit_config.PlanFile(plan), port=request.port))
     _ = unit_config.write(request.worktree, desired)
-    target = accounts.account_for_group_launch("unit", resume=True)
+    if isinstance(request.native, promote_showrunner.BoundCodexDirector):
+        account_arguments = request.native.account_arguments()
+    else:
+        target = accounts.account_for_group_launch("unit", resume=True)
+        account_arguments = ["--config-dir", str(target.dir)]
     port = ["--port", str(request.port.number)] if isinstance(request.port, unit_config.AppPort) else []
     return add_unit.main(["--production", request.parent.name, request.child.name, "--plan", str(plan),
                           "--unit-type", request.unit_type,
-                          flag, session, "--cwd", str(request.worktree), "--config-dir", str(target.dir), *port])
+                          flag, session, "--cwd", str(request.worktree), *account_arguments, *port])
 
 
 def restore_line(path: Path) -> str:
@@ -209,30 +239,112 @@ def restore_line(path: Path) -> str:
     return "~/.claude/scripts/lib/py -c " + shlex.quote(code)
 
 
+class PendingCodexRestore(TypedDict):
+    host: str
+    pane: str
+    native: str
+
+
+def finish_codex_restore(path: Path, pending: PendingCodexRestore) -> int:
+    """Remove the journal after the retained pane proves its Codex session."""
+    session = pending["native"]
+    try:
+        observed = herdr.Herdr(pending["host"]).native_session(pending["pane"], "codex", herdr.PROGRAM_TIMEOUT_SECONDS)
+    except (OSError, ValueError, subprocess.SubprocessError, herdr_types.HerdrFailure) as error:
+        print(f"{session}: Codex restore pending: {error}", file=sys.stderr)
+        return 1
+    if observed != session:
+        print(f"{session}: Codex restore pending: the pane has another session", file=sys.stderr)
+        return 1
+    path.unlink()
+    return 0
+
+
 def restore(path: Path) -> int:
     """Restore the saved showrunner role and its retained launch."""
     fields = cast(dict[str, object], json.loads(path.read_text(encoding="utf-8")))
     source = staff.StaffRow.from_json(fields["source"])
     assert isinstance(source.parent, staff.ReportsTo) and isinstance(source.doc, staff.LiveDoc)
-    with staff.operation():
-        result = stop_resume.stop(source.current_session)
+    children = tuple(staff.StaffId(identity) for identity in cast(list[str], fields["directors"]))
+    profile_operation = cast(str, fields.get("profile_operation", ""))
+    record = staff.initial_snapshot()
+    current = record.by_id(source.id)
+    recorded = fields.get("worktree")
+    previous = (current.worktree if current is not None and isinstance(current.worktree, staff.PresentWorktree)
+                else staff.PresentWorktree(remote.local_machine(), Path(recorded))
+                if isinstance(recorded, str) and Path(recorded).is_absolute() else staff.WORKTREE_UNFILLED)
+    paths = (previous.path,) if isinstance(previous, staff.PresentWorktree) else ()
+    parent = record.by_id(source.parent.id)
+    native = current.current_session if current is not None else source.current_session
+    retained = (promote_showrunner.retained_director_operation(current, parent, source.name, native)
+                if parent is not None else nullcontext())
+    with build_folders.hold_checkout_publication(*paths), retained, staff.operation():
+        if staff.initial_snapshot().by_id(source.id) != current:
+            raise ValueError(f"{source.name}: the director changed before restore")
+        from scripts.production.development_roles import is_test_role
+
+        test_group = bool(profile_operation) or is_test_role(source.name) and staff.test_director_group(
+            staff.authority_snapshot(), source, source.parent.id, children)
+        session = source.current_session
+        restored = source
+        berth_environment: dict[str, str] = {}
+        if test_group:
+            _ = staff.restore_profile_directors(profile_operation, source, children, validate_only=True)
+            member = staff.authority_snapshot().by_id(source.id)
+            if member is not None:
+                session = member.current_session
+        codex = test_group and fields.get("family") == "codex"
+        if codex and "restore_pane" in fields:
+            pending = cast(PendingCodexRestore, fields["restore_pane"])
+            if pending["native"] != session:
+                raise Refusal(f"{source.name}: the director changed before restore")
+            pane = herdr.Herdr(pending["host"]).pane_row(pending["pane"])
+            if not isinstance(pane, herdr.NoPane):
+                return finish_codex_restore(path, pending)
+            del fields["restore_pane"]
+            save(path, fields, saved_step(fields))
+        result = stop_resume.stop(session, "codex") if codex else stop_resume.stop(session)
         if not isinstance(result, (stop_resume.Stopped, stop_resume.NotRunning)):
             return 1
-        _ = staff.change_director(source.id, staff.ShowrunnerRole(source.name, source.parent.id, source.doc,
-                                                                 source.showrunner_log))
-        for identity in cast(list[str], fields["directors"]):
-            _ = staff.move(staff.StaffId(identity), staff.ReportsTo(source.id))
+        if test_group:
+            fields["profile_restore_started"] = True
+            save(path, fields, saved_step(fields))
+            restored = staff.restore_profile_directors(profile_operation, source, children)
+            session = restored.current_session
+            from scripts.direct import phase_reservation
+
+            berth_environment = phase_reservation.retained_phase_environment(restored)
+        else:
+            _ = staff.change_director(source.id, staff.ShowrunnerRole(source.name, source.parent.id, source.doc,
+                                                                     source.showrunner_log), previous=previous)
+            for identity in children:
+                _ = staff.move(identity, staff.ReportsTo(source.id))
         entry = pane_record.resume_launch(cast(pane_launch.PaneLaunch, fields["launch"]))
-        environment = entry["environment"].copy()
-        if isinstance(source.home, staff.SessionHome):
-            environment.update(named_account_environment(source.home.path))
-        outcome = herdr.launch_agent(herdr.shared_session(), source.name, entry["name"] or source.name,
-                                     entry["cwd"], environment, "claude", pane_record.resume_arguments(entry),
-                                     herdr.NoOpeningPrompt(), 90_000, agent=source.name)
+        if test_group:
+            entry["session_id"] = session
+        from scripts.agents import member_launch
+
+        configured = member_launch.configured_launch(source.id)
+        if codex and isinstance(restored.home, staff.SessionHome):
+            label = accounts.numbered_account_label(accounts.codex_home_label(restored.home.path), "codex")
+            configured = replace(configured, account=label, bound_home=restored.home.path)
+        environment = {name: value for name, value in entry["environment"].items()
+                       if name not in accounts.ACCOUNT_LAUNCH_VARIABLES}
+        environment.update(accounts.configured_launch_environment(configured))
+        environment.update(berth_environment)
+        host = herdr.shared_session()
+        outcome = herdr.launch_agent(host, source.name, entry["name"] or source.name,
+                                     entry["cwd"], environment, "codex" if codex else "claude", pane_record.resume_arguments(entry),
+                                     herdr.NoOpeningPrompt(), 90_000, agent=source.name, configured=configured)
         started = outcome if isinstance(outcome, herdr.nix_env.Refused) else outcome.outcome
         if isinstance(started, (herdr.nix_env.Refused, herdr.PromptNotSubmitted)):
             print(started.reason, file=sys.stderr)
             return 1
+        if codex and isinstance(outcome, herdr.AgentLaunched):
+            pending = PendingCodexRestore(host=host, pane=outcome.pane, native=session)
+            fields["restore_pane"] = pending
+            save(path, fields, saved_step(fields))
+            return finish_codex_restore(path, pending)
         path.unlink()
     return 0
 
@@ -256,7 +368,15 @@ def finish_demotion(child: Production, parent: Production, plan: Path) -> None:
     update_registration.remove_updates(child.owner)
 
 
-def apply(request: Demotion, path: Path, fields: dict[str, object]) -> int:
+def apply(request: Demotion, path: Path, fields: dict[str, object], record: staff.StaffSnapshot) -> int:
+    current = record.by_id(request.child.owner.id)
+    with (build_folders.hold_checkout_publication(request.worktree),
+          promote_showrunner.retained_director_operation(current, request.parent.owner,
+                                                         request.child.name, request.native.session_id)):
+        return _apply_demotion(request, path, fields, record)
+
+
+def _apply_demotion(request: Demotion, path: Path, fields: dict[str, object], record: staff.StaffSnapshot) -> int:
     completed = saved_step(fields)
     if completed < Step.DETACHED:
         if showrunners.main(["detach", request.child.name]) != 0:
@@ -274,14 +394,24 @@ def apply(request: Demotion, path: Path, fields: dict[str, object]) -> int:
         move_questions(request)
         save(path, fields, Step.QUESTIONS_MOVED)
     if completed < Step.STOPPED:
-        if not promote_showrunner.stop_director(request.child.name, request.marked, request.claude):
+        if not promote_showrunner.stop_director(request.child.name, request.marked, request.native):
             print(f"{request.child.name}: stop is not proved; demotion remains pending", file=sys.stderr)
             return 1
         save(path, fields, Step.STOPPED)
     if completed < Step.CONVERTED:
-        _ = add_unit.git(replace(request.child, checkout=request.worktree), "switch", request.branch)
-        _ = staff.change_director(request.child.owner.id, staff.UnitRole(request.child.name, request.parent.owner.id,
-                                 staff.PresentWorktree(remote.local_machine(), request.worktree), request.unit_type))
+        profile_operation = cast(str, fields.get("profile_operation", ""))
+        children = tuple(staff.StaffId(identity) for identity in cast(list[str], fields["directors"]))
+        if not profile_operation and staff.test_director_group(
+                record, request.child.owner, request.parent.owner.id, children):
+            profile_operation = uuid4().hex
+            fields["profile_operation"] = profile_operation
+            save(path, fields, Step.STOPPED)
+        role = staff.UnitRole(request.child.name, request.parent.owner.id,
+                              staff.PresentWorktree(remote.local_machine(), request.worktree), request.unit_type)
+        _ = staff.change_director(request.child.owner.id, role,
+                                  prepare=lambda: add_unit.git(replace(request.child, checkout=request.worktree),
+                                                               "switch", request.branch),
+                                  profile_operation=profile_operation, profile_children=children)
         save(path, fields, Step.CONVERTED)
     if completed < Step.STARTED:
         try:
@@ -327,6 +457,8 @@ def _main(argv: list[str]) -> int:
     if path.exists():
         add_unit.require_merge_branch(parent)
         fields = cast(dict[str, object], json.loads(path.read_text(encoding="utf-8")))
+        if fields.get("profile_restore_started"):
+            raise Refusal(f"{name}: restore is pending. Run {restore_line(path)}")
         if saved_step(fields) == Step.PLACED:
             source = staff.StaffRow.from_json(fields["source"])
             row = record.by_id(source.id)
@@ -349,20 +481,22 @@ def _main(argv: list[str]) -> int:
         print(f"check: {name} can become a unit of {parent.name}")
         return 0
     if not fields:
-        entry = pane_record.publication_for_session(request.claude.session_id, record=record)
+        entry = pane_record.publication_for_session(request.native.session_id, record=record)
+        codex = isinstance(request.native, promote_showrunner.BoundCodexDirector)
         retained: pane_launch.PaneLaunch = entry.entry if entry is not None else {
-            "kind": "claude", "pane_id": request.marked.place.pane, "session_id": request.claude.session_id,
-            "cwd": str(request.worktree), "name": request.claude.name, "model": "", "remote_control": False,
+            "kind": "codex" if codex else "claude", "pane_id": request.marked.place.pane, "session_id": request.native.session_id,
+            "cwd": str(request.worktree), "name": request.native.name, "model": "", "remote_control": False,
             "environment": {}, "flags_read": False, "written_at": datetime.now(UTC).isoformat(),
         }
-        fields = {"source": request.child.owner.to_json(), "session": request.claude.name, "socket": request.claude.socket,
-                  "pid": request.claude.pid, "host": request.marked.place.session, "pane": request.marked.place.pane,
+        fields = {"source": request.child.owner.to_json(), "session": request.native.name,
+                  **({"socket": request.native.socket} if isinstance(request.native, unit_lookup.LiveClaude) else {"family": "codex"}),
+                  "pid": request.native.pid, "host": request.marked.place.session, "pane": request.marked.place.pane,
                   "worktree": str(request.worktree), "branch": request.branch, "plan": str(request.plan), "port": str(port.number) if isinstance(port, unit_config.AppPort) else "",
                   "unit_type": request.unit_type, "parent_branch": parent.merge_branch,
                   "launch": retained, "directors": [row.id for row in record.rows
                       if row.parent == staff.ReportsTo(request.child.owner.id) and row.kind in {"unit", "showrunner"}]}
         save(path, fields, Step.PREPARED)
-    return apply(request, path, fields)
+    return apply(request, path, fields, record)
 
 
 def main(argv: list[str]) -> int:

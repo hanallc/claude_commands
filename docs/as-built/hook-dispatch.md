@@ -10,9 +10,16 @@ PostToolUse, and a Stop started 4. Each interpreter pays its start-up and
 import cost again.
 
 `scripts/hooks/hook_dispatch.py <event>` starts one Python interpreter for the event.
-The events are `pre_tool_use`, `post_tool_use` and `stop`.
-The dispatcher reads stdin once and forks one child per matching hook in table order.
-The decisions, the text to Claude and the user, and the exit codes stay the same.
+Claude registers `pre_tool_use`, `post_tool_use`, and `stop`.
+Private Codex accounts also register `codex_pre_tool_use`, `codex_role_start`, `codex_role_prompt`, and `codex_stop`.
+The private Codex shell dispatcher checks Bash calls.
+The private Codex role handlers restore session context, apply pause and hold rules, and continue director runs.
+Both private clients register the PreToolUse role check through `codex_hooks.py role-tool`.
+The dispatcher reads stdin once and starts the matching hooks in table order.
+Each hook runs in a child process.
+The dispatcher reports an invalid deadline or result frame as a hook error.
+A blank line is an invalid frame. End of stream without a frame keeps the child's exit code and no output.
+A timeout counts as no result.
 
 ## The tables
 
@@ -31,7 +38,7 @@ git-guard (`scripts/hooks/git_guard.py`) has two checks:
 
 | Event | Hooks, in order | Matcher |
 | --- | --- | --- |
-| `pre_tool_use` | heredoc-guard, tool-output-read, showrunner-move-guard, change-review-gate, checkpoint-doc-gate, git-guard (10 s) | `Bash` |
+| `pre_tool_use` | heredoc-guard, tool-output-read, procfd-guard (5 s), showrunner-move-guard, change-review-gate, checkpoint-doc-gate, git-guard (10 s) | `Bash` |
 | | copy and scratch policy (`scripts/copies/copy_guard.py`, `guard_timeout_seconds` in `config/copies.conf`) | `Bash\|Write\|NotebookEdit` |
 | `post_tool_use` | basedpyright, fn-length | `Edit\|MultiEdit\|Write` |
 | | context-usage (message off in `config/context_usage.conf`) | all tools |
@@ -41,13 +48,13 @@ git-guard (`scripts/hooks/git_guard.py`) has two checks:
 
 `settings.json` has one dispatcher entry per event:
 
-- PreToolUse: matcher `Bash|Write|NotebookEdit`, timeout 3050 s.
+- PreToolUse uses `Bash|Write|NotebookEdit` and a 3050 s timeout.
 - PostToolUse: no matcher, timeout 2430 s.
 - Stop: no matcher, timeout 1850 s.
 
 Each outer timeout covers the largest sum of hook budgets that match one tool.
 It also covers 30 s of dispatcher overhead.
-The PostToolUse and Stop timeouts retain 600 s each from the retired hooks.
+The PostToolUse and Stop timeouts each retain 600 s from a retired hook.
 
 `scripts/hooks/test_hook_dispatch.py` checks that the tables match
 `settings.json`: a dispatched hook file must no longer appear as an entry of
@@ -86,7 +93,7 @@ that turns it on again.
 
 ## How a hook runs
 
-- The copy policy child calls the entry point from the module that supplies its budget.
+- The copy policy calls its entry point directly.
   Each other child loads its hook as a fresh `__main__` module through importlib's bytecode cache.
   The child has its own input, output, argv, environment, working directory, import path and signal state.
 - The child reports its exit code, stdout and stderr to the dispatcher through a pipe.
@@ -98,8 +105,7 @@ that turns it on again.
   If the worker misses the deadline, the dispatcher kills and reaps it. The dispatcher then runs the hooks without shared imports.
   The preload worker waits for approval before it starts a hook.
   The worker checks its connection before each hook. If the dispatcher exits, the worker stops scheduling hooks.
-- The copy policy child has a separate 10-second deadline to read its configured budget.
-  The dispatcher applies the hook's usual output rules to diagnostics from this read.
+- Each hook with a configured budget has 10 seconds to read its budget.
 - The preload worker pauses garbage collection during shared imports and restores the previous setting.
   The process that forks hooks freezes its objects to reduce page copying during child garbage collection.
   Imports made in one hook child end with that child.
