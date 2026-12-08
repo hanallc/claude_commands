@@ -1120,7 +1120,7 @@ def _claude_reminder_target_problem(
     if not families or refusals.UNKNOWN_FAMILY in families:
         return "the role model is unknown"
     usage = saved.get(usage_store.key("Claude", identity.login), {})
-    outcome = usage.get("read_outcome")
+    outcome = usage_store.latest_read_outcome(usage)
     if outcome is agent_accounts.UsageReadOutcome.STALE_TOKEN:
         return "the last quota read found an expired login"
     if outcome is agent_accounts.UsageReadOutcome.NO_LOGIN_TOKEN:
@@ -1144,7 +1144,8 @@ def _claude_reminder_target_problem(
         return "no weekly quota left"
     if needs_fable and fable == 0:
         return "no Fable weekly quota left"
-    if any(refusals.blocking(held, "claude", identity.login, family, reading, now) is not None for family in families):
+    family = next(iter(families)) if len(families) == 1 else refusals.UNKNOWN_FAMILY
+    if refusals.blocking(held, "claude", identity.login, family, reading, now) is not None:
         return "an unresolved quota refusal"
     five_hour = reading.five_hour
     if isinstance(five_hour, refusals.ReadingWindow):
@@ -1158,7 +1159,21 @@ def _claude_reminder_target_problem(
     return None
 
 
-def _claude_reminder_roles(account: str, roles: tuple[str, ...], now: datetime) -> str | None:
+def _claude_reminder_history() -> role_map.RecordedAutoMoves | role_map.UnreadableAutoMoveHistory:
+    """Read consumed moves when no role history recovery is pending."""
+    path = role_map.groups_file().with_name("roles.jsonl")
+    recovery = path.with_name(f".{path.name}.workers")
+    try:
+        _ = recovery.lstat()
+    except FileNotFoundError:
+        return role_map._read_recorded_auto_moves(path)  # pyright: ignore[reportPrivateUsage]
+    except OSError:
+        pass
+    return role_map.UnreadableAutoMoveHistory()
+
+
+def _claude_reminder_roles(account: str, roles: tuple[str, ...], now: datetime, *,
+                           empty_at: datetime | None = None) -> str | None:
     """Return the roles and move problems for a push, or None if all roles have capacity."""
     from scripts.accounts import accounts
 
@@ -1166,10 +1181,13 @@ def _claude_reminder_roles(account: str, roles: tuple[str, ...], now: datetime) 
     roles_text = push_roles(roles)
     if not groups:
         return roles_text
-    entries = next_moves.read_next_moves()
-    history = role_map.recorded_auto_moves(role_map.groups_file().with_name("roles.jsonl"))
+    try:
+        entries = next_moves.read_next_moves()
+    except (next_moves.NextMoveError, UnicodeError):
+        return f"{roles_text}: the move queue could not be read"
+    history = _claude_reminder_history()
     if not isinstance(history, role_map.RecordedAutoMoves):
-        return roles_text
+        return f"{roles_text}: the move history is unavailable"
     heads: dict[role_map.ClaudeGroup, next_moves.ClaudeGroupMove] = {}
     for entry in entries:
         if isinstance(entry, next_moves.ClaudeGroupMove) and entry.group in groups and entry.id not in history.entry_ids:
@@ -1184,6 +1202,9 @@ def _claude_reminder_roles(account: str, roles: tuple[str, ...], now: datetime) 
         return ", ".join(f"{group} → {head.to}: quota refusals are unavailable" for group, head in heads.items())
     problems: dict[str, str] = {}
     for group, head in heads.items():
+        if isinstance(head.at_reset, next_moves.TargetReset) and empty_at is not None and empty_at < head.at_reset.at:
+            problems[group] = f"{group} → {head.to}: the target resets after the forecast run-out time"
+            continue
         families = accounts.group_model_families(group)
         for label in (head.to, *head.fallback_targets):
             if label == account:
@@ -1212,10 +1233,7 @@ def claude_next_move_push(note: AgentNote, selection: ClaudeAccountsInUse, now: 
     roles = claude_roles(note, selection)
     if not _claude_move_groups(roles):
         return QuotaStatusNote(note.label, "no Claude group uses this account")
-    try:
-        description = _claude_reminder_roles(note.label, roles, now)
-    except next_moves.NextMoveError as error:
-        return QuotaStatusNote(note.label, str(error))
+    description = _claude_reminder_roles(note.label, roles, now)
     if description is None:
         return QuotaStatusNote(note.label, "what happens next is set up")
     return UserPush(note.label, render("quota.claude_next_move", account=note.label,
@@ -3189,10 +3207,7 @@ def _send_claude_expiry(note: AgentNote, readings: list[run_out.Reading],
         return []
     label = note.label
     roles = note.get_list("role")
-    try:
-        description = _claude_reminder_roles(label, roles, now)
-    except next_moves.NextMoveError:
-        return []
+    description = _claude_reminder_roles(label, roles, now, empty_at=forecast.empty_at)
     if description is None or silence.active() or not alert_allowed("quota.claude_expiry"):
         return []
     zone = user_zone()

@@ -15,14 +15,16 @@ from threading import Event
 from typing import Never, cast, final, override
 from unittest import mock
 
-from scripts.accounts import accounts, next_moves, role_map
+from scripts.accounts import accounts, next_moves, refusals, role_map
 from scripts.lib import conf
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.lib.test_models_registry import write_registry
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.notify import push_texts, pushover, review, silence
 from scripts.notify.user_action import ActionRequired
 from scripts.review_links import accounts_page
 from scripts.whoami import agent_accounts, note_file, quota_alert, quota_alert_test_support as support, run_out, usage_store
+from scripts.whoami.account_test_support import store_usage
 
 setUpModule = support.setUpModule
 
@@ -338,6 +340,82 @@ class ClaudeExpiryTests(support.SeededQuotaReminderFixture):
         self.assertEqual(self.noted, [])
         self.assertEqual(next_moves.read_next_moves(), queue)
         self.assertEqual(usage_store.store_file().read_bytes(), saved)
+
+    def test_mixed_family_group_keeps_both_reminders_for_an_unresolved_fable_refusal(self) -> None:
+        self.configure_reminder_models()
+        _ = write_registry(conf.path("models"), {
+            "claude.families": {"sonnet": "sonnet"},
+            "roles": {"unit.fixture.model": "claude:sonnet:high"},
+        }, update=True)
+        self.assertEqual(accounts.group_model_families("units"),
+                         frozenset({refusals.ModelFamily("opus"), refusals.ModelFamily("sonnet")}))
+        self.save_reminder_target("claude6", 80, self.now)
+        _ = next_moves.add_next_move("units", 1, "claude6")
+        refusals.write_refusal(refusals.AccountRefusal(
+            "claude", "claude6@example.invalid", refusals.FableWeeklyWindow(),
+            refusals.KnownReset(self.now + timedelta(days=1)), self.now, refusals.FABLE_FAMILY))
+
+        self.check(self.now, left=1)
+
+        self.assertCountEqual([push.id for push in self.noted], ["quota.claude_expiry", "quota.claude_next_move"])
+        for push in self.noted:
+            self.assertIn("claude6: an unresolved quota refusal", push.title)
+
+    def test_reset_after_forecast_run_out_keeps_the_expiry_reminder(self) -> None:
+        self.configure_reminder_models()
+        reset = self.now + timedelta(hours=2)
+        self.save_reminder_target("claude6", 80, self.now, reset=reset)
+        entry = next_moves.ClaudeGroupMove("fixture", "units", 0, 0, "claude6", self.now,
+                                         at_reset=next_moves.TargetReset(reset))
+        next_moves.write_next_moves((entry,))
+
+        self.check(self.now, left=1, rate=1)
+
+        self.assertEqual([push.id for push in self.noted], ["quota.claude_expiry"])
+        self.assertIn("claude6: the target resets after the forecast run-out time", self.noted[0].title)
+
+    def test_pending_role_history_recovery_keeps_both_reminders_and_leaves_files_untouched(self) -> None:
+        self.configure_reminder_models()
+        self.save_reminder_target("claude6", 80, self.now)
+        _ = next_moves.add_next_move("units", 1, "claude6")
+        journal = role_map.groups_file().with_name("roles.jsonl")
+        recovery = journal.with_name(".roles.jsonl.workers")
+        journal_bytes = b'{"role":"workers","label":"codex1"}\n'
+        recovery_bytes = b'{"role":"workers","label":"codex2"}\n'
+        _ = journal.write_bytes(journal_bytes)
+        _ = recovery.write_bytes(recovery_bytes)
+
+        self.check(self.now, left=1)
+
+        self.assertEqual(journal.read_bytes(), journal_bytes)
+        self.assertEqual(recovery.read_bytes(), recovery_bytes)
+        self.assertCountEqual([push.id for push in self.noted], ["quota.claude_expiry", "quota.claude_next_move"])
+
+    def test_legacy_stale_token_keeps_both_reminders_and_names_the_expired_login(self) -> None:
+        self.configure_reminder_models()
+        self.save_reminder_target("claude6", 80, self.now)
+        _ = next_moves.add_next_move("units", 1, "claude6")
+        login = "claude6@example.invalid"
+        usage = usage_store.load()[login]
+        self.assertNotIn("read_outcome", usage)
+        usage["weekly_read_skip"] = "stale_token"
+        store_usage("Claude", login, usage)
+
+        self.check(self.now, left=1)
+
+        self.assertCountEqual([push.id for push in self.noted], ["quota.claude_expiry", "quota.claude_next_move"])
+        for push in self.noted:
+            self.assertIn("claude6: the last quota read found an expired login", push.title)
+
+    def test_unreadable_move_queue_keeps_both_reminders_and_names_the_problem(self) -> None:
+        _ = next_moves.add_next_move("units", 1, "claude6")
+        _ = next_moves.next_moves_file().write_text("[", encoding="utf-8")
+
+        self.check(self.now, left=1)
+
+        self.assertCountEqual([push.id for push in self.noted], ["quota.claude_expiry", "quota.claude_next_move"])
+        for push in self.noted:
+            self.assertIn("units: the move queue could not be read", push.title)
 
     def test_codex_never_sends_an_expiry_push(self) -> None:
         self.save_rates(self.now, {"claude2": 2, "codex1": 2})
