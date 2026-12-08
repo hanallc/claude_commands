@@ -500,6 +500,7 @@ class PreparedDeployment:
 def deployment_parameters(path: Path, settings: DeploymentSettings,
                           notification: BudgetNotificationAddress, deployment_id: str) -> dict[str, str]:
     spending = read_settings(path)
+    gates = conf.read_or_repository('cloud_gate')
     return {
         'VpcId': settings.vpc_id, 'NotificationEmail': notification.value, 'RootDeviceName': settings.root_device_name,
         'MonthlyLimitUsd': str(spending.monthly_limit_usd),
@@ -507,6 +508,8 @@ def deployment_parameters(path: Path, settings: DeploymentSettings,
         'StopPercent': str(settings.stop_percent), 'CostTagKey': spending.cost_explorer_tag_key,
         'CostTagValue': spending.cost_explorer_tag_value, 'ScalerUserName': settings.scaler_user_name,
         'DeploymentId': deployment_id,
+        'GateExpiryMinutes': str(gates.whole('expiry_schedule_minutes')),
+        'GateLaunchStopLimit': str(gates.whole('launch_stop_machine_limit')),
     }
 
 
@@ -2031,7 +2034,7 @@ class Deployment:
             if manifest.get('instance_types') != desired.split(','):
                 cloud_gate.save(manifest_path, {**manifest, 'instance_types': desired.split(',')})
 
-    def gate_up(self, *, approve_resources: bool = False) -> bool:
+    def gate_up(self, *, approve_resources: bool = False, clear_launch_stop: bool = False) -> bool:
         """Deploy the gate resources and report CPU image coverage."""
         from scripts.aws_target import aws_trial, cloud_gate
 
@@ -2052,13 +2055,13 @@ class Deployment:
             image_status: dict[str, str] = {}
             try:
                 return self._deploy_gates(values, settings, regions, revision, packages, registered,
-                                          registration_reason, image_status)
+                                          registration_reason, image_status, clear_launch_stop=clear_launch_stop)
             finally:
                 print_cpu_gate_images(regions, image_status, absent_reason=registration_reason)
 
     def _deploy_gates(self, values: conf.ConfigRead, settings: DeploymentSettings, regions: tuple[str, ...],
                       revision: str, packages: list[str], registered: dict[str, object],
-                      registration_reason: str, image_status: dict[str, str]) -> bool:
+                      registration_reason: str, image_status: dict[str, str], *, clear_launch_stop: bool) -> bool:
         from scripts.aws_target import cloud_gate, hana_placement_adapter
 
         api = self._api(settings)
@@ -2095,7 +2098,6 @@ class Deployment:
         gpu_caps = {size: min(trial_policy.cap, hana_caps.get(size, trial_policy.cap)) for size in gpu_types}
         deployment_id = ledger.text(saved, 'deployment_id')
         parameters = gate_parameters(settings, values, partition, account, deployment_id, networks, gpu_types)
-        cpu_types = machines.listed('cpu', values)
         allow_cpu_gate_images(parameters, partition, cpu_images)
         cpu_rollout = bool(cpu_images) or any(row.get('cpu_image') for row in previous_regions)
         transition = parameters.copy()
@@ -2124,7 +2126,7 @@ class Deployment:
             'security_group': outputs['GateSecurityGroup']}
         manifest: dict[str, object] = {
             'deployment_id': deployment_id, 'revision': revision,
-            'instance_types': cpu_types,
+            'instance_types': parameters['GateInstanceTypes'].split(','),
             'gpu_instance_types': gpu_types,
             'bucket': outputs['GateBucket'], 'artifact_prefix': 'artifacts/' + outputs['GateRoleId'] + ':',
             'regions': [home],
@@ -2174,11 +2176,40 @@ class Deployment:
         images_ready = all(image_status.get(region) == '' for region in regions)
         if images_ready:
             print('cloud-gate: deployed')
+        if clear_launch_stop:
+            self._clear_launch_stop(api, outputs, parameters)
         self._fill_prices()
         scaler_arn = f"arn:{partition}:iam::{account}:user/{outputs['ScalerUserName']}"
         probe_passed = self._probe_gate_gpu(settings, values, manifest, gpu_caps, admin_api=api,
                                            scaler_arn=scaler_arn, partition=partition, account_id=account)
         return images_ready and probe_passed
+
+    def _clear_launch_stop(self, api: AwsCli, outputs: dict[str, str], parameters: dict[str, str]) -> None:
+        """Detach the count block only after the deployed function confirms room."""
+        policy = outputs['GateLaunchStopPolicyArn']
+        user = outputs['ScalerUserName']
+        reply = api.call('list-attached-user-policies', '--user-name', user, service='iam')
+        if not any(row.get('PolicyArn') == policy for row in ledger.rows(reply, 'AttachedPolicies')):
+            print('Gate launch stop is already clear.')
+            return
+        with tempfile.TemporaryDirectory(prefix='gate-launch-stop-') as folder:
+            path = Path(folder) / 'count.json'
+            result = api.call('invoke', '--function-name', outputs['GateLaunchStopFunction'],
+                              '--cli-binary-format', 'raw-in-base64-out',
+                              '--payload', '{"check_launch_stop":true}', str(path),
+                              service='lambda', timeout_s=api.timeout_s + int(parameters['GateExpiryTimeout']))
+            if result.get('StatusCode') != 200 or 'FunctionError' in result:
+                raise DeploymentRefused('The gate launch stop count failed.')
+            count = remote.read_record(path)
+        limit = int(parameters['GateLaunchStopLimit'])
+        if (count.get('unknown_regions') != [] or count.get('limit') != limit
+                or count.get('regions') != parameters['GateLaunchStopRegions'].split(',')):
+            raise DeploymentRefused('The gate launch stop count is incomplete or uses old settings.')
+        active = ledger.nonnegative_integer(count, 'count')
+        if active >= limit:
+            raise DeploymentRefused(f'The gate launch stop stays attached. Count {active}, limit {limit}.')
+        _ = api.call('detach-user-policy', '--user-name', user, '--policy-arn', policy, service='iam')
+        print(f'Gate launch stop cleared. Count {active}, limit {limit}.', flush=True)
 
     def _retain_cpu_gate_images(self, api: AwsCli, previous: tuple[dict[str, object], ...],
                                 regions: tuple[str, ...], registered: dict[str, object],
@@ -2571,6 +2602,7 @@ def _gate_image_read_regions(candidates: tuple[str, ...]) -> str:
 
 def gate_parameters(settings: DeploymentSettings, values: conf.ConfigRead, partition: str, account: str,
                     deployment_id: str, networks: list[RegionalNetwork], gpu_types: list[str]) -> dict[str, str]:
+    from scripts.aws_target.cloud_gate import CPU_TRIAL_VCPUS
     from scripts.aws_target.gpu_size_trial import GPU_TRIAL_REQUEST_PREFIX, gpu_bucket_prefix, is_gpu_bucket_region
 
     bucket_prefix = gpu_bucket_prefix(deployment_id)
@@ -2586,7 +2618,8 @@ def gate_parameters(settings: DeploymentSettings, values: conf.ConfigRead, parti
                               *(f'arn:{partition}:ec2:{network.region}:{account}:vpc/{network.vpc}' for network in networks)]),
         'GateRegionImages': ','.join(f'arn:{partition}:ec2:{network.region}::image/{network.image}' for network in networks),
         'GateImageReadRegions': _gate_image_read_regions(candidates),
-        'GateInstanceTypes': ','.join(machines.listed('cpu', values)),
+        'GateInstanceTypes': ','.join((*machines.listed('cpu', values),
+                                      *(size for size in CPU_TRIAL_VCPUS if machines.spec(size, values) is None))),
         'GateGpuInstanceTypes': ','.join(gpu_types),
         'GateGpuBucketArns': ','.join(bucket_arns),
         'GateGpuInputArns': ','.join(arn + '/' + GPU_TRIAL_REQUEST_PREFIX + '*' for arn in bucket_arns),
@@ -2595,6 +2628,8 @@ def gate_parameters(settings: DeploymentSettings, values: conf.ConfigRead, parti
         'GateSpotMaxPrice': str(gate_spot_policy(values).cap),
         'GateArtifactDays': str(values.whole('artifact_days')), 'GateLogDays': str(values.whole('log_days')),
         'GateExpiryMinutes': str(values.whole('expiry_schedule_minutes')),
+        'GateLaunchStopLimit': str(values.whole('launch_stop_machine_limit')),
+        'GateLaunchStopRegions': ','.join((settings.region, *(network.region for network in networks))),
         'GateExpiryTimeout': str(values.whole('expiry_timeout_s')),
         'GateExpiryMemory': str(values.whole('expiry_memory_mib')),
     }
@@ -2637,6 +2672,10 @@ def region_gate_template() -> dict[str, object]:
             return {key: rewrite(item) for key, item in row.items() if not (key == 'Condition' and item == 'Gates')}
         return value
     regional = {name: rewrite(resources[name]) for name in names}
+    role = ledger.mapping(ledger.mapping(regional['GateExpiryRole'])['Properties'])
+    role['Policies'] = [row for row in ledger.rows(role, 'Policies') if row.get('PolicyName') != 'GateLaunchStop']
+    function = ledger.mapping(ledger.mapping(regional['GateExpiryFunction'])['Properties'])
+    function['Environment'] = {'Variables': {'DEPLOYMENT': {'Ref': 'DeploymentId'}}}
     outputs = {key: rewrite(value) for key, value in ledger.mapping(source['Outputs']).items()
                if key in ('GateLaunchTemplate', 'GateLaunchVersion', 'GateSecurityGroup')}
     parameters = ledger.mapping(source['Parameters'])
@@ -2734,6 +2773,7 @@ class DeploymentArguments(argparse.Namespace):
         self.image_removal_list: Path | None = None
         self.trial_instance_type: list[str] = []
         self.trial_instance_types_only: bool = False
+        self.clear_launch_stop: bool = False
 
 
 def run_setup_plan(args: DeploymentArguments) -> int:
@@ -2787,11 +2827,16 @@ def main() -> int:
     _ = parser.add_argument('--directory', type=Path)
     _ = parser.add_argument('--output', type=Path)
     _ = parser.add_argument('--approve-resources', action='store_true')
+    _ = parser.add_argument('--clear-launch-stop', action='store_true',
+                            help='Clear the fleet count block after an approved gate deploy with room for launches.')
     _ = parser.add_argument('--approve-destroy', action='store_true')
     _ = parser.add_argument('--plan', action='store_true', help='Check setup with the AWS plan identity.')
     _ = parser.add_argument('--check', action='store_true', help='Verify the saved plan or test identity without a prompt.')
     _ = parser.add_argument('--dry-run', action='store_true', help='Print the CloudTrail export plan without making AWS calls.')
     args = parser.parse_args(namespace=DeploymentArguments())
+    if args.clear_launch_stop and (args.command != 'up' or args.workload != 'gates' or not args.approve_resources
+                                   or args.plan or args.trial_instance_types_only):
+        parser.error('Use --clear-launch-stop with up --workload gates --approve-resources.')
     if args.trial_instance_type and not args.trial_instance_types_only:
         parser.error('Use --trial-instance-type with --trial-instance-types-only.')
     if args.trial_instance_types_only and (args.command != 'up' or args.workload != 'gates' or args.plan):
@@ -2848,7 +2893,7 @@ def main() -> int:
             if args.trial_instance_types_only:
                 deploy.gate_trial_types(args.trial_instance_type, approve_resources=args.approve_resources)
                 return 0
-            passed = deploy.gate_up(approve_resources=args.approve_resources)
+            passed = deploy.gate_up(approve_resources=args.approve_resources, clear_launch_stop=args.clear_launch_stop)
             if args.approve_resources:
                 _refresh_image_page(args)
             return 0 if passed else 1

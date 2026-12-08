@@ -12,6 +12,8 @@ import unittest
 from pathlib import Path
 from typing import cast
 
+from scripts.aws_target import deploy
+
 ROOT = Path(__file__).resolve().parents[2]
 PACKAGE = ROOT / 'scripts/aws_target'
 TEMPLATE = ROOT / 'docs/plans/builds-aws/cloudformation.json'
@@ -123,6 +125,42 @@ class ScalerPermissionTests(unittest.TestCase):
                 with self.subTest(module=name, operation=operation):
                     for action in iam_actions(service, operation):
                         self.assertIn(action, allowed)
+
+
+class LaunchStopPermissionTests(unittest.TestCase):
+    def test_only_home_expiry_can_attach_the_count_block(self) -> None:
+        resources = cast(dict[str, dict[str, object]], json.loads(TEMPLATE.read_text())['Resources'])
+        expiry = _statements(resources['GateExpiryRole'])
+        iam = [row for row in expiry if 'iam:' in str(row['Action'])]
+        self.assertEqual(iam, [{
+            'Effect': 'Allow', 'Action': ['iam:AttachUserPolicy'],
+            'Resource': {'Fn::GetAtt': ['ScalerUser', 'Arn']},
+            'Condition': {'ArnEquals': {'iam:PolicyARN': {'Ref': 'GateLaunchStopPolicy'}}},
+        }])
+        for action in ('ec2:DescribeInstances', 'ec2:TerminateInstances'):
+            self.assertTrue(any(row.get('Effect') == 'Allow' and action in cast(list[str], row['Action'])
+                                for row in expiry))
+        for row in _statements(deploy.region_gate_template()):
+            self.assertNotIn('iam:', str(row['Action']))
+        self.assertTrue({'ec2:DescribeInstances', 'ec2:TerminateInstances'} <= scaler_allowed_actions())
+
+    def test_budget_reset_can_only_detach_its_own_block(self) -> None:
+        resources = cast(dict[str, dict[str, object]], json.loads(TEMPLATE.read_text())['Resources'])
+        roles = _statements(resources['BudgetRole'])
+        detach, = [row for row in roles if 'iam:DetachUserPolicy' in cast(list[str], row['Action'])]
+        self.assertEqual(detach['Resource'], {'Fn::GetAtt': ['ScalerUser', 'Arn']})
+        self.assertEqual(detach['Condition'], {'ArnEquals': {'iam:PolicyARN': {'Ref': 'BudgetBlockPolicy'}}})
+        budget = cast(dict[str, object], resources['BudgetEnforcement']['Properties'])
+        self.assertEqual(cast(dict[str, object], budget['Definition'])['IamActionDefinition'], {
+            'PolicyArn': {'Ref': 'BudgetBlockPolicy'}, 'Users': [{'Ref': 'ScalerUser'}],
+        })
+        launch_stop = cast(dict[str, object], resources['GateLaunchStopPolicy']['Properties'])
+        self.assertNotIn('Users', launch_stop)
+        self.assertEqual(_statements(launch_stop['PolicyDocument']), [{
+            'Effect': 'Deny', 'Action': ['ec2:StartInstances', 'ec2:RunInstances'], 'Resource': '*',
+        }])
+        self.assertTrue({('iam', 'detach-user-policy'), ('iam', 'list-attached-user-policies'), ('lambda', 'invoke')}
+                        <= aws_calls(PACKAGE / 'deploy.py'))
 
 
 if __name__ == '__main__':

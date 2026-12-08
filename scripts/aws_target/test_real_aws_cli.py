@@ -50,6 +50,8 @@ SCENARIOS = {
         'test_refusals_pause_growth_until_the_next_hour_and_keep_partial_scores',),
     'test_measurement.MeasurementTests': (
         'test_controller_schedules_one_account_charge_query_and_local_reports_never_repeat_it',),
+    'test_deploy.LaunchStopLambdaTests': (
+        'test_home_expiry_stops_at_the_limit_or_an_unknown_region',),
     'test_deploy.CloudTrailExportTests': (
         'test_cloudtrail_export_publishes_sorted_counts_after_all_pages',
         'test_cloudtrail_dry_run_checks_file_and_terminal_without_unlocking',
@@ -61,6 +63,7 @@ SCENARIOS = {
         'test_regional_stack_whose_first_create_failed_is_removed_before_the_new_deploy',
         'test_gate_setup_proves_each_saved_gpu_type_and_the_result_transfer',
         'test_gate_trial_commands_change_only_the_home_stack_type_parameter',
+        'test_only_protected_gate_deploy_clears_the_launch_stop_below_the_limit',
         'test_quota_request_uses_admin_credentials_and_continues_after_regional_failures',
         'test_down_removes_regional_stack_and_copied_image_before_snapshot',
         'test_down_removes_only_the_deployments_lazy_gpu_buckets',

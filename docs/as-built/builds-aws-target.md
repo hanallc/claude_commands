@@ -575,9 +575,26 @@ Paired trials use the same regional launch and cleanup path.
 The home stack owns the artifact bucket and the global gate role and instance profile.
 Each fallback region has a separate gate stack in its default VPC.
 The deployment generates each regional template from the home template.
-The regional template contains network, launch, scaler policy, and expiry resources.
-The regional scaler policy keeps the home tag, type, Spot, and launch-template restrictions.
+The regional template contains network, launch, and expiry resources.
+The home scaler policies enforce the tag, type, Spot, and launch-template restrictions in each region.
 The regional expiry function terminates expired boxes in that region.
+
+The home expiry function checks the fleet each time it runs.
+`expiry_schedule_minutes` sets the interval.
+The function reads all pages in every deployed gate region.
+It counts distinct pending and running instances with the deployment's `GateDeployment` tag and `Workload=cloud-claude-gate`.
+At `launch_stop_machine_limit`, or if a region read fails, it attaches the fleet count block to the scaler user.
+The block denies `ec2:RunInstances` and `ec2:StartInstances`.
+The scaler can still terminate instances.
+The expiry role can attach only the count block, and only to the scaler user.
+When the monthly Budget resets, it can detach its own block.
+
+The count block stays attached when the fleet count falls.
+Use `deploy.py up --workload gates --approve-resources --clear-launch-stop` to clear it.
+The deploy requires the administrator passphrase.
+It detaches the count block only after the deployed function reads every region and confirms a count below the limit.
+Before you remove a stack with an attached count block, stop gate routing and clear the count block through protected deployment.
+Launches can overlap the scan and IAM propagation. The fleet count block gives no daily USD maximum.
 
 Run `scripts/lib/py scripts/aws_target/gate_instances.py` to list gate boxes that AWS still shows as not terminated.
 The command is read-only and sends one `describe-instances` call per configured region, plus calls for additional pages.

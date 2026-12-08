@@ -24,6 +24,7 @@ import threading
 import time
 from types import CodeType, SimpleNamespace
 from typing import ClassVar, cast, override
+import unittest
 from unittest import mock
 
 
@@ -45,6 +46,108 @@ from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
 QUOTA_PLAN_KEY = plan_identity.PlanCredentials('AKIAFIXTUREEXAMPLE00', 'Fixture000' * 4,
                                                plan_identity.PlanAccount('aws', '123456789012'))
+
+
+class LaunchStopLambdaTests(unittest.TestCase):
+    def test_home_expiry_stops_at_the_limit_or_an_unknown_region(self) -> None:
+        home, west = 'us-east-2', 'us-west-2'
+        deployment = 'fixture-deployment'
+        policy = 'arn:aws:iam::123456789012:policy/fixture-stop'
+
+        class FixtureClientError(OSError):
+            pass
+
+        def machine(number: int, state: str = 'running', owner: str = deployment,
+                    workload: str = 'cloud-claude-gate') -> dict[str, object]:
+            return {'InstanceId': f'i-{number:017x}', 'State': {'Name': state}, 'Tags': [
+                {'Key': 'GateDeployment', 'Value': owner}, {'Key': 'Workload', 'Value': workload},
+                {'Key': 'ExpiresAt', 'Value': '0'},
+            ]}
+
+        for total, unknown, check_only, regional in (
+            (16, False, False, False), (17, False, False, False),
+            (16, True, False, False), (16, True, True, False), (17, False, False, True),
+        ):
+            with self.subTest(total=total, unknown=unknown, check_only=check_only, regional=regional):
+                commands: list[list[str]] = []
+                reads: list[str] = []
+                expired: list[str] = []
+
+                def execute(arguments: Sequence[str], **_options: object) -> subprocess.CompletedProcess[str]:
+                    commands.append(list(arguments))
+                    return subprocess.CompletedProcess(arguments, 0, '{}', '')
+
+                iam = aws_target.AwsCli('fixture', home, 1, execute)
+
+                def attach_user_policy(*, UserName: str, PolicyArn: str) -> None:
+                    _ = iam.call('attach-user-policy', '--user-name', UserName, '--policy-arn', PolicyArn,
+                                 service='iam')
+
+                def client(service: str, *, region_name: str = '', **_options: object) -> SimpleNamespace:
+                    if service == 'iam':
+                        return SimpleNamespace(attach_user_policy=attach_user_policy)
+                    self.assertEqual(service, 'ec2')
+
+                    def pages(*, Filters: list[dict[str, object]]) -> Generator[dict[str, object]]:
+                        filters = {row['Name']: row['Values'] for row in Filters}
+                        states = ['pending', 'running'] if region_name else ['pending', 'running', 'stopping', 'stopped']
+                        self.assertEqual(filters, {'tag:GateDeployment': [deployment],
+                            'tag:Workload': ['cloud-claude-gate'], 'instance-state-name': states})
+                        if region_name:
+                            reads.append(region_name)
+                        if region_name == west and unknown:
+                            raise FixtureClientError('fixture regional request failed')
+                        batches = (
+                            [machine(9), machine(10, 'pending'), machine(11)],
+                            [machine(n) for n in range(12, total + 1)],
+                        ) if region_name == west else (
+                            [machine(n) for n in range(1, 5)],
+                            [machine(n) for n in range(4, 9)] + [
+                                machine(99, owner='other'), machine(98, workload='other'), machine(97, 'stopped')],
+                        ) if region_name else ([machine(1, 'stopped')],)
+                        for rows in batches:
+                            yield {'Reservations': [{'Instances': rows}]}
+
+                    def paginator(operation: str) -> SimpleNamespace:
+                        self.assertEqual(operation, 'describe_instances')
+                        return SimpleNamespace(paginate=pages)
+
+                    def terminate_instances(*, InstanceIds: list[str]) -> None:
+                        expired.extend(InstanceIds)
+
+                    return SimpleNamespace(get_paginator=paginator, terminate_instances=terminate_instances)
+
+                def config(**options: object) -> dict[str, object]:
+                    return options
+
+                modules = {'boto3': SimpleNamespace(client=client),
+                           'botocore.config': SimpleNamespace(Config=config),
+                           'botocore.exceptions': SimpleNamespace(BotoCoreError=OSError, ClientError=FixtureClientError)}
+                environment = {'DEPLOYMENT': deployment}
+                if not regional:
+                    environment.update(LAUNCH_STOP_LIMIT='17', LAUNCH_STOP_REGIONS=f'{home},{west}',
+                                       LAUNCH_STOP_POLICY=policy, SCALER_USER='fixture-scaler')
+                template = deploy.region_gate_template() if regional else remote.read_record(deploy.TEMPLATE)
+                function = ledger.mapping(ledger.mapping(template['Resources'])['GateExpiryFunction'])
+                body = ledger.text(ledger.mapping(ledger.mapping(function['Properties'])['Code']), 'ZipFile')
+                scope: dict[str, object] = {}
+                with (mock.patch.dict(sys.modules, modules), mock.patch.dict(os.environ, environment, clear=True),
+                      redirect_stdout(StringIO())):
+                    exec(compile(body, 'expiry-fixture', 'exec'), scope)
+                    handler = cast(Callable[[dict[str, bool], None], object], scope['handler'])
+                    result = handler({'check_launch_stop': True} if check_only else {}, None)
+                self.assertCountEqual(reads, [] if regional else [home, west])
+                if check_only:
+                    self.assertEqual(result, {'count': 8, 'unknown_regions': [west],
+                                              'regions': [home, west], 'limit': 17})
+                    self.assertEqual(expired, [])
+                else:
+                    self.assertEqual(expired, [machine(1)['InstanceId']])
+                attached = not (check_only or regional) and (total == 17 or unknown)
+                self.assertEqual([args[5:] for args in commands], [
+                    ['iam', 'attach-user-policy', '--user-name', 'fixture-scaler',
+                     '--policy-arn', policy, '--output', 'json'],
+                ] if attached else [])
 
 
 FAKE_AWS = r'''import datetime, json, os, pathlib, sys
@@ -1394,7 +1497,8 @@ sys.exit(7)
                      resource_specific_simulation: bool = False,
                      scaler_arn: str = 'arn:aws:iam::fixture-account:user/fixture-scaler',
                      regional_stacks: dict[str, dict[str, str]] | None = None,
-                     cpu_images: bool = False
+                     cpu_images: bool = False,
+                     launch_stop: dict[str, object] | None = None,
                      ) -> tuple[deploy.Deployment, list[list[str]]]:
         subject = self.update_fixture()
         self.set_clock(self.now + 1)
@@ -1419,7 +1523,9 @@ sys.exit(7)
         commands: list[list[str]] = []
         outputs = {'GateBucket': 'fixture-bucket', 'GateLaunchTemplate': 'fixture-template',
                    'GateLaunchVersion': '1', 'GateSecurityGroup': 'fixture-group', 'GateRoleId': 'fixture-role',
-                   'GateProfileArn': 'fixture-profile', 'ScalerUserName': 'fixture-scaler'}
+                   'GateProfileArn': 'fixture-profile', 'ScalerUserName': 'fixture-scaler',
+                   'GateLaunchStopPolicyArn': 'arn:aws:iam::123456789012:policy/fixture-stop',
+                   'GateLaunchStopFunction': 'fixture-expiry'}
         faults = probe_faults or {}
         fault_attempts: dict[str, int] = {}
         probe_bodies: dict[str, bytes] = {}
@@ -1465,6 +1571,20 @@ sys.exit(7)
                 reply = {'Images': [{'ImageId': args[args.index('--image-ids') + 1], 'State': 'available'}]}
             elif operation == 'describe-change-set':
                 reply = {'Status': 'CREATE_COMPLETE', 'Changes': [{'ResourceChange': {'LogicalResourceId': change}}]}
+            elif launch_stop is not None and operation == 'list-attached-user-policies':
+                self.assertEqual(args[region_index + 4:][:2], ['--user-name', 'fixture-scaler'])
+                reply = {'AttachedPolicies': [
+                    {'PolicyArn': outputs['GateLaunchStopPolicyArn']},
+                    {'PolicyArn': 'arn:aws:iam::123456789012:policy/fixture-budget'},
+                ]}
+            elif launch_stop is not None and operation == 'invoke':
+                self.assertEqual(args[args.index('--function-name') + 1], 'fixture-expiry')
+                self.assertEqual(json.loads(args[args.index('--payload') + 1]), {'check_launch_stop': True})
+                _ = Path(args[args.index('--payload') + 2]).write_text(json.dumps(launch_stop))
+                reply = {'StatusCode': 200}
+            elif launch_stop is not None and operation == 'detach-user-policy':
+                self.assertEqual(args[region_index + 4:][:-2], [
+                    '--user-name', 'fixture-scaler', '--policy-arn', outputs['GateLaunchStopPolicyArn']])
             elif operation == 'simulate-principal-policy':
                 self.assertEqual(args[:7], ['aws', '--profile', 'build-admin', '--region', 'us-east-1',
                                             'iam', 'simulate-principal-policy'])
@@ -2234,7 +2354,7 @@ sys.exit(7)
         self.assertNotIn('source_tool_paths', saved)
         self.assertEqual([row['region'] for row in ledger.rows(saved, 'regions')], ['us-east-2', 'us-west-2'])
         self.assertEqual(ledger.rows(saved, 'regions')[1], west)
-        self.assertEqual(saved['instance_types'], ['m7a.8xlarge', 'm7a.4xlarge'])
+        self.assertEqual(saved['instance_types'], ['m7a.8xlarge', 'm7a.4xlarge', 'c7a.large', 'c7a.xlarge'])
 
     def test_gate_up_deploys_regions_without_digests_and_reads_live_outputs_on_skip(self) -> None:
         stacks = {region: {'StackStatus': 'UPDATE_COMPLETE'} for region in ('us-west-2', 'eu-north-1')}
@@ -3582,16 +3702,17 @@ sys.exit(7)
             return users(definition.get('IamActionDefinition', {}))
         blocks = [row for row in home.values() if ledger.text(ledger.mapping(row), 'Type') == 'AWS::Budgets::BudgetsAction'
                   and {'Ref': 'ScalerUser'} in block_users(row)]
+        launch_stop = ledger.mapping(home['GateLaunchStopPolicy'])
+        self.assertEqual(launch_stop['Type'], 'AWS::IAM::ManagedPolicy')
         regional = [row for row in ledger.mapping(deploy.region_gate_template()['Resources']).values()
                     if ledger.text(ledger.mapping(row), 'Type') in ('AWS::IAM::ManagedPolicy', 'AWS::IAM::Policy')]
-        return len(attached) + len(blocks) + len(regional) * (regions - 1)
+        return len(attached) + len(blocks) + 1 + len(regional) * (regions - 1)
 
-    def test_scaler_user_keeps_three_gate_policies_and_the_budget_block_in_every_region_count(self) -> None:
+    def test_scaler_user_has_room_for_both_blocks_in_every_region_count(self) -> None:
         gates = conf.read(self.root / 'cloud_gate.conf')
         for key in ('regions', 'spot_candidate_regions'):
             with self.subTest(regions=len(gates.words(key))):
-                # AWS attaches at most 10 managed policies to one IAM user; the budget block needs a free slot.
-                self.assertEqual(self.scaler_policy_count(len(gates.words(key))), 4)
+                self.assertEqual(self.scaler_policy_count(len(gates.words(key))), 5)
 
     def test_gate_scaler_policy_for_every_candidate_region_fits_the_managed_policy_size(self) -> None:
         gates = conf.read(self.root / 'cloud_gate.conf')
@@ -3933,9 +4054,9 @@ sys.exit(7)
         arguments = next(args for args in commands if 'create-change-set' in args)
         parameters = ledger.rows({'rows': cast(object, json.loads(arguments[arguments.index('--parameters') + 1]))}, 'rows')
         by_name = {ledger.text(row, 'ParameterKey'): row for row in parameters}
-        self.assertEqual(by_name['GateInstanceTypes']['ParameterValue'], 'm7a.8xlarge,c7a.4xlarge')
+        self.assertEqual(by_name['GateInstanceTypes']['ParameterValue'], 'm7a.8xlarge,c7a.4xlarge,c7a.large,c7a.xlarge')
         self.assertEqual(remote.read_record(self.state / 'gate-deployment.json')['instance_types'],
-                         ['m7a.8xlarge', 'c7a.4xlarge'])
+                         ['m7a.8xlarge', 'c7a.4xlarge', 'c7a.large', 'c7a.xlarge'])
 
     def test_gate_up_refuses_if_only_the_regional_image_record_lists_a_cpu_image(self) -> None:
         subject, commands = self.gate_fixture()
@@ -4144,7 +4265,10 @@ sys.exit(7)
         by_name = {ledger.text(row, 'ParameterKey'): row for row in parameters}
         for key in ('VpcId', 'NotificationEmail'):
             self.assertEqual(by_name[key], {'ParameterKey': key, 'UsePreviousValue': True})
-        self.assertEqual(by_name['GateInstanceTypes']['ParameterValue'], 'm7a.8xlarge,m7a.4xlarge')
+        self.assertEqual(by_name['GateInstanceTypes']['ParameterValue'], 'm7a.8xlarge,m7a.4xlarge,c7a.large,c7a.xlarge')
+        self.assertEqual(by_name['GateLaunchStopRegions']['ParameterValue'], 'us-east-2')
+        self.assertEqual(by_name['GateLaunchStopLimit']['ParameterValue'], '17')
+        self.assertEqual(by_name['GateExpiryMinutes']['ParameterValue'], '1')
         self.assertEqual(by_name['GateImageReadRegions']['ParameterValue'], 'us-east-2,eu-west-1')
         self.assertEqual(by_name['GateRootGiB']['ParameterValue'], '40')
         self.assertEqual(by_name['GateSpotMaxPrice']['ParameterValue'], '0.80')
@@ -4155,6 +4279,35 @@ sys.exit(7)
         after = ledger.CostLedger(self.state).read_snapshot().inventories[-1].resources
         self.assertEqual(after, before + (ledger.PricedResource('gate-shared', Decimal(1)),))
         self.assertTrue(any('execute-change-set' in args for args in commands))
+
+    def test_only_protected_gate_deploy_clears_the_launch_stop_below_the_limit(self) -> None:
+        count: dict[str, object] = {'regions': ['us-east-2'], 'limit': 17}
+        subject, commands = self.gate_fixture(launch_stop=count)
+        with self.assertRaisesRegex(deploy.DeploymentRefused, 'must pass --approve-resources'):
+            _ = subject.gate_up(clear_launch_stop=True)
+        self.assertEqual(commands, [])
+        self.assertFalse(subject.gate_up(approve_resources=True))
+        self.assertFalse(any('list-attached-user-policies' in args for args in commands))
+        for active, unknown, refusal in (
+            (17, [], 'stays attached'),
+            (16, ['us-east-2'], 'incomplete'),
+            (16, [], ''),
+        ):
+            with self.subTest(active=active, unknown=unknown):
+                commands.clear()
+                count.update(count=active, unknown_regions=unknown)
+                if refusal:
+                    with self.assertRaisesRegex(deploy.DeploymentRefused, refusal):
+                        _ = subject.gate_up(approve_resources=True, clear_launch_stop=True)
+                else:
+                    self.assertFalse(subject.gate_up(approve_resources=True, clear_launch_stop=True))
+                operations = [args[args.index('--region') + 3] for args in commands]
+                expected = ['list-attached-user-policies', 'invoke']
+                if not refusal:
+                    expected.append('detach-user-policy')
+                self.assertEqual([operation for operation in operations if operation in (
+                    'list-attached-user-policies', 'invoke', 'detach-user-policy')], expected)
+                self.assertLess(operations.index('execute-change-set'), operations.index('invoke'))
 
     def test_gate_setup_grants_the_test_machines_in_list_order(self) -> None:
         subject, commands = self.gate_fixture()

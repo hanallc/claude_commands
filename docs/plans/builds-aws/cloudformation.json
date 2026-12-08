@@ -95,7 +95,15 @@
     },
     "GateExpiryMinutes": {
       "Type": "Number",
-      "Default": 1
+      "MinValue": 1
+    },
+    "GateLaunchStopLimit": {
+      "Type": "Number",
+      "MinValue": 1
+    },
+    "GateLaunchStopRegions": {
+      "Type": "CommaDelimitedList",
+      "Default": ""
     },
     "GateExpiryTimeout": {
       "Type": "Number",
@@ -1029,6 +1037,25 @@
         }
       }
     },
+    "GateLaunchStopPolicy": {
+      "Type": "AWS::IAM::ManagedPolicy",
+      "Properties": {
+        "PolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Effect": "Deny",
+              "Action": [
+                "ec2:StartInstances",
+                "ec2:RunInstances"
+              ],
+              "Resource": "*"
+            }
+          ]
+        }
+      },
+      "Condition": "Gates"
+    },
     "GateExpiryRole": {
       "Type": "AWS::IAM::Role",
       "Condition": "Gates",
@@ -1087,6 +1114,33 @@
                 }
               ]
             }
+          },
+          {
+            "PolicyName": "GateLaunchStop",
+            "PolicyDocument": {
+              "Version": "2012-10-17",
+              "Statement": [
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "iam:AttachUserPolicy"
+                  ],
+                  "Resource": {
+                    "Fn::GetAtt": [
+                      "ScalerUser",
+                      "Arn"
+                    ]
+                  },
+                  "Condition": {
+                    "ArnEquals": {
+                      "iam:PolicyARN": {
+                        "Ref": "GateLaunchStopPolicy"
+                      }
+                    }
+                  }
+                }
+              ]
+            }
           }
         ],
         "RoleName": {
@@ -1129,11 +1183,28 @@
           "Variables": {
             "DEPLOYMENT": {
               "Ref": "DeploymentId"
+            },
+            "LAUNCH_STOP_LIMIT": {
+              "Ref": "GateLaunchStopLimit"
+            },
+            "LAUNCH_STOP_REGIONS": {
+              "Fn::Join": [
+                ",",
+                {
+                  "Ref": "GateLaunchStopRegions"
+                }
+              ]
+            },
+            "LAUNCH_STOP_POLICY": {
+              "Ref": "GateLaunchStopPolicy"
+            },
+            "SCALER_USER": {
+              "Ref": "ScalerUser"
             }
           }
         },
         "Code": {
-          "ZipFile": "import os, time, boto3\n\ndef handler(event, context):\n    ec2 = boto3.client('ec2')\n    filters = [{'Name': 'tag:GateDeployment', 'Values': [os.environ['DEPLOYMENT']]},\n               {'Name': 'tag:Workload', 'Values': ['cloud-claude-gate']},\n               {'Name': 'instance-state-name', 'Values': ['pending', 'running', 'stopping', 'stopped']}]\n    for page in ec2.get_paginator('describe_instances').paginate(Filters=filters):\n        for group in page['Reservations']:\n            for instance in group['Instances']:\n                tags = {tag['Key']: tag['Value'] for tag in instance.get('Tags', [])}\n                try:\n                    expired = int(tags['ExpiresAt']) <= time.time()\n                except (KeyError, ValueError):\n                    expired = False\n                if expired:\n                    ec2.terminate_instances(InstanceIds=[instance['InstanceId']])\n"
+          "ZipFile": "import os\nimport time\nfrom concurrent.futures import ThreadPoolExecutor\n\nimport boto3\nfrom botocore.config import Config\nfrom botocore.exceptions import BotoCoreError, ClientError\n\n\ndef matching_instances(ec2, deployment, states):\n    filters = [\n        {'Name': 'tag:GateDeployment', 'Values': [deployment]},\n        {'Name': 'tag:Workload', 'Values': ['cloud-claude-gate']},\n        {'Name': 'instance-state-name', 'Values': states},\n    ]\n    for page in ec2.get_paginator('describe_instances').paginate(Filters=filters):\n        for group in page['Reservations']:\n            for instance in group['Instances']:\n                tags = {tag['Key']: tag['Value'] for tag in instance.get('Tags', [])}\n                if (tags.get('GateDeployment') == deployment and tags.get('Workload') == 'cloud-claude-gate'\n                        and instance['State']['Name'] in states):\n                    yield instance['InstanceId'], tags\n\n\ndef terminate_expired(ec2, deployment):\n    states = ['pending', 'running', 'stopping', 'stopped']\n    for instance_id, tags in matching_instances(ec2, deployment, states):\n        try:\n            expired = int(tags['ExpiresAt']) <= time.time()\n        except (KeyError, ValueError):\n            expired = False\n        if expired:\n            ec2.terminate_instances(InstanceIds=[instance_id])\n\n\ndef count_region(region, ec2, deployment):\n    try:\n        ids = {instance_id for instance_id, _ in matching_instances(ec2, deployment, ['pending', 'running'])}\n        return {(region, instance_id) for instance_id in ids}, []\n    except (BotoCoreError, ClientError, KeyError, TypeError, ValueError):\n        return set(), [region]\n\n\ndef scan(deployment):\n    regions = os.environ['LAUNCH_STOP_REGIONS'].split(',')\n    if not all(regions):\n        return {'count': 0, 'unknown_regions': ['unconfigured'], 'regions': regions}\n    config = Config(connect_timeout=2, read_timeout=3, retries={'total_max_attempts': 1})\n    clients = [boto3.client('ec2', region_name=region, config=config) for region in regions]\n    machines, unknown = set(), []\n    with ThreadPoolExecutor(max_workers=len(regions)) as pool:\n        for ids, failed in pool.map(lambda pair: count_region(*pair, deployment), zip(regions, clients)):\n            machines.update(ids)\n            unknown.extend(failed)\n    return {'count': len(machines), 'unknown_regions': unknown, 'regions': regions}\n\n\ndef handler(event, context):\n    deployment = os.environ['DEPLOYMENT']\n    if 'LAUNCH_STOP_POLICY' not in os.environ:\n        terminate_expired(boto3.client('ec2'), deployment)\n        return\n    limit = int(os.environ['LAUNCH_STOP_LIMIT'])\n    if event == {'check_launch_stop': True}:\n        return {**scan(deployment), 'limit': limit}\n    try:\n        result = scan(deployment)\n        print(result)\n        if result['unknown_regions'] or result['count'] >= limit:\n            boto3.client('iam').attach_user_policy(\n                UserName=os.environ['SCALER_USER'], PolicyArn=os.environ['LAUNCH_STOP_POLICY'])\n    finally:\n        terminate_expired(boto3.client('ec2'), deployment)\n"
         },
         "Tags": [
           {
@@ -1469,6 +1540,18 @@
           "GateRole",
           "Arn"
         ]
+      }
+    },
+    "GateLaunchStopPolicyArn": {
+      "Condition": "Gates",
+      "Value": {
+        "Ref": "GateLaunchStopPolicy"
+      }
+    },
+    "GateLaunchStopFunction": {
+      "Condition": "Gates",
+      "Value": {
+        "Ref": "GateExpiryFunction"
       }
     }
   }
