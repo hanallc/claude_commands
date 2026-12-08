@@ -470,7 +470,6 @@ def _lock_recovery_members(members: tuple[staff.StaffId, ...]) -> Generator[None
     with ExitStack() as locks:
         for member in sorted(members):
             _ = locks.enter_context(staff.row_operation(member))
-        _ = locks.enter_context(moves.claim_lock())
         yield
 
 
@@ -479,12 +478,13 @@ def recovery_claim(operation: str, members: tuple[staff.StaffId, ...]) -> Genera
     """Hold the admitted operation while exporting its fenced rows."""
     with _lock_recovery_members(members):
         claims: dict[staff.StaffId, int] = {}
-        for member in members:
-            admitted = moves.read_member_move_claims(member).admitted
-            if (not isinstance(admitted, moves.MemberMoveClaim) or admitted.request.operation != operation
-                    or admitted.request.driver is not moves.ProfileFamilyMove.SWITCH):
-                raise BackupRefused(f"{member}: no admitted claim for the recovery operation")
-            claims[member] = admitted.generation
+        with moves.claim_lock():
+            for member in members:
+                admitted = moves.read_member_move_claims(member).admitted
+                if (not isinstance(admitted, moves.MemberMoveClaim) or admitted.request.operation != operation
+                        or admitted.request.driver is not moves.ProfileFamilyMove.SWITCH):
+                    raise BackupRefused(f"{member}: no admitted claim for the recovery operation")
+                claims[member] = admitted.generation
         yield PeerRecoveryFence(operation, claims)
 
 
@@ -933,13 +933,10 @@ def _restore_inboxes(revision: VerifiedRevision, members: tuple[staff.StaffRow, 
             raise BackupRefused(f"{row.id}: the inbox import is unproved")
 
 
-@contextmanager
-def _lock_verified_recovery(recovery: VerifiedRecovery) -> Generator[PeerRecoveryFence]:
-    generations = _operation_generations(recovery.scope, recovery.assignments)
-    operation = required_text(recovery.scope, "operation")
-    with _lock_recovery_members(tuple(generations)):
-        record = staff.authority_snapshot()
-        finished: set[staff.StaffId] = set()
+def _check_recovery_claims(operation: str, generations: Mapping[staff.StaffId, int]) -> frozenset[staff.StaffId]:
+    """Check the generations and return the members without admitted claims."""
+    no_claim: set[staff.StaffId] = set()
+    with moves.claim_lock():
         for member, generation in generations.items():
             claims = moves.read_member_move_claims(member)
             if claims.generation != generation:
@@ -950,11 +947,27 @@ def _lock_verified_recovery(recovery: VerifiedRecovery) -> Generator[PeerRecover
                         or admitted.request.driver is not moves.ProfileFamilyMove.SWITCH):
                     raise BackupRefused(f"{member}: the admitted switch claim changed")
             else:
-                row = peer_member(record, member)
-                if _switch_journal(row, operation).step is not ProfileSwitchStep.WORK_CONFIRMED:
+                no_claim.add(member)
+    return frozenset(no_claim)
+
+
+@contextmanager
+def _lock_verified_recovery(recovery: VerifiedRecovery) -> Generator[PeerRecoveryFence]:
+    generations = _operation_generations(recovery.scope, recovery.assignments)
+    operation = required_text(recovery.scope, "operation")
+    with _lock_recovery_members(tuple(generations)):
+        finished = _check_recovery_claims(operation, generations)
+        if finished:
+            record = staff.authority_snapshot()
+            for member in finished:
+                if _switch_journal(peer_member(record, member), operation).step is not ProfileSwitchStep.WORK_CONFIRMED:
                     raise BackupRefused(f"{member}: no admitted or finished switch claim")
-                finished.add(member)
-        yield PeerRecoveryFence(operation, generations, frozenset(finished))
+        yield PeerRecoveryFence(operation, generations, finished)
+
+
+def _recheck_recovery_claims(fence: PeerRecoveryFence) -> None:
+    if _check_recovery_claims(fence.operation, fence.claims) != fence.finished:
+        raise BackupRefused("an admitted switch claim changed during recovery")
 
 
 def _import_verified_recovery(recovery: VerifiedRecovery, current: tuple[staff.StaffRow, ...], run: Path,
@@ -995,6 +1008,7 @@ def _restore_under_claim(recovery: VerifiedRecovery, run: Path, paths: Mapping[P
                 journal = _switch_journal(owner.row, fence.operation)
                 if _observe_switch_home(journal.pane, owner.destination, owner.proof) != owner.home:
                     raise BackupRefused("the live destination account home changed")
+                _recheck_recovery_claims(fence)
                 _ = staff.publish_switch_owner(owner.row, owner.destination, owner.proof, home=owner.home)
         except BackupRefused as error:
             return progress_history.UncertainDispatch(str(error))
@@ -1061,25 +1075,14 @@ def _matches_switch_destination(row: staff.StaffRow, operation: str, destination
             and (proof is None or proof == staff.NativeOwnerStart(owner.family, owner.host, journal.started)))
 
 
-@dataclass(frozen=True)
-class SwitchRecoveryMember:
-    member: staff.StaffId
-    claim: moves.MemberMoveClaim
-
-
-def _switch_recovery_member(record: staff.StaffSnapshot, destination: staff.StaffId, proof: staff.NativeOwnerStart
-                            ) -> SwitchRecoveryMember:
-    matches: list[SwitchRecoveryMember] = []
-    for row in record.rows:
-        if not is_test_role(row.name):
-            continue
+def _switch_recovery_claim(row: staff.StaffRow, destination: staff.StaffId, proof: staff.NativeOwnerStart
+                           ) -> moves.MemberMoveClaim:
+    with moves.claim_lock():
         claim = moves.read_member_move_claims(row.id).admitted
-        if (isinstance(claim, moves.MemberMoveClaim) and claim.request.driver is moves.ProfileFamilyMove.SWITCH
-                and _matches_switch_destination(row, claim.request.operation, destination, proof=proof)):
-            matches.append(SwitchRecoveryMember(row.id, claim))
-    if len(matches) != 1:
-        raise BackupRefused(f"{destination}: no unique proved destination for an admitted switch")
-    return matches[0]
+    if (isinstance(claim, moves.MemberMoveClaim) and claim.request.driver is moves.ProfileFamilyMove.SWITCH
+            and _matches_switch_destination(row, claim.request.operation, destination, proof=proof)):
+        return claim
+    raise BackupRefused(f"{destination}: no proved destination for the member's admitted switch")
 
 
 def _peer_state_folder() -> Path:
@@ -1106,25 +1109,24 @@ def _switch_recovery_run(recovery: VerifiedRecovery, members: tuple[staff.StaffR
     return runs[0]
 
 
-def restore_for_switch(*, destination: staff.StaffId, native_start: str, account_home: Path) -> None:
+def restore_for_switch(*, member: staff.StaffId, destination: staff.StaffId, native_start: str, account_home: Path) -> None:
     """Import the verified peer revision before publishing the proved switch owner."""
     try:
-        record = staff.authority_snapshot()
-        current = record.by_member_reference(destination)
-        if current is not None and not is_test_role(current.name):
+        current = staff.authority_snapshot().by_id(member)
+        if current is None or not is_test_role(current.name):
             return
         _ = staff.native_id(destination)
         proof = staff.NativeOwnerStart.decode(native_start)
         if not account_home.is_absolute():
             raise BackupRefused("the proved destination account home must be absolute")
-        member = _switch_recovery_member(record, destination, proof)
-        operation = member.claim.request.operation
+        claim = _switch_recovery_claim(current, destination, proof)
+        operation = claim.request.operation
         recovery = _switch_recovery_revision(operation)
         with _lock_verified_recovery(recovery) as fence:
-            if fence.claims.get(member.member) != member.claim.generation:
+            if fence.claims.get(member) != claim.generation:
                 raise BackupRefused("the switch claim generation changed")
             members = _verified_operation_members(recovery.revision, fence)
-            row = next(row for row in members if row.id == member.member)
+            row = next(row for row in members if row.id == member)
             if not _matches_switch_destination(row, operation, destination, proof=proof):
                 raise BackupRefused("the proved destination changed")
             run = _switch_recovery_run(recovery, members)
@@ -1145,6 +1147,7 @@ def restore_for_switch(*, destination: staff.StaffId, native_start: str, account
                 journal = _switch_journal(row, operation)
                 if _observe_switch_home(journal.pane, destination, proof) != home:
                     raise BackupRefused("the live destination account home differs from the proved home")
+                _recheck_recovery_claims(fence)
                 _ = staff.publish_switch_owner(row, destination, proof, home=home)
     except (OSError, ValueError, RuntimeError, KeyError, tarfile.TarError, subprocess.TimeoutExpired,
             staff.StaffRefused) as error:

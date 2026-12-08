@@ -71,13 +71,13 @@ The Mac stores peer archives under `~/backups/<linux-alias>/test-role-state`. Th
 
 Pass `--operation` to `peer-export` to stage one revision under the admitted switch claim. Pass the same ID to `peer-restore` to select that operation. A managed export includes the saved catch-up context. An unfenced export skips transcript reads.
 
-The switch calls `state_backup_peer.restore_for_switch` after it records `DESTINATION_PROVED`. It passes the new native ID, the encoded `NativeOwnerStart`, and the proved account home. A live role returns immediately.
+The switch can use `state_backup_peer.restore_for_switch` after it records `DESTINATION_PROVED`. The entry takes the member's staff ID, the new native ID, the encoded `NativeOwnerStart`, and the proved account home. It returns immediately for live roles or unknown member IDs.
 
-For a test role, the entry finds the admitted claim from the switch journal. The Mac verifies the archive bytes and checksum. If the local queue is missing, the entry fetches the archive from the Mac.
+For a test role, the entry checks the admitted claim and the switch journal. The Mac verifies the archive bytes and checksum. If the local queue is missing, the entry fetches the archive from the Mac.
 
 The test unit's open run must match the saved run ID and be outside the source run. The restore imports assignments, work orders, phase mappings, and staff inbox messages. It preserves accepted deliveries and newer inbox entries.
 
-The restore checks that each fenced destination process is live before it publishes an owner. It checks a Mac process over the same SSH route as the archive. A published member with a finished claim counts as restored. A failed check raises `BackupRefused` and leaves the affected destination fenced.
+The restore checks that each fenced destination process is live before it publishes an owner. It checks a Mac process over the same SSH route as the archive. It rechecks the claim generations under the shared claim lock before each publication. The test-member row locks stay held through import and publication. A published member with a finished claim counts as restored. A failed check raises `BackupRefused` and leaves the affected destination fenced.
 
 ## NixOS user service and timer
 

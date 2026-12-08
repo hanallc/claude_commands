@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import chdir, redirect_stderr, redirect_stdout
 from dataclasses import asdict, replace
 from datetime import UTC, datetime, timedelta
@@ -991,11 +992,16 @@ with patch('scripts.agents.stop_resume.resume', side_effect=AssertionError('watc
             real_publish = staff.publish_switch_owner
             checkpoints: list[str] = []
 
+            def take_claim_lock() -> None:
+                with moves.claim_lock():
+                    pass
+
             def during_import(run: Path, selected: pass_record.AssignmentRecoveryKey, saved: progress_history.SavedAssignment,
                               paths: Mapping[Path, Path]) -> (progress_history.RestoredAssignment
                                                              | progress_history.NoVerifiedRevision
                                                              | progress_history.UncertainDispatch):
                 if "import" not in checkpoints:
+                    claim_worker.submit(take_claim_lock).result(timeout=2)
                     check_watchdogs("account move in progress")
                     checkpoints.append("import")
                 return real_import(run, selected, saved, paths)
@@ -1022,7 +1028,8 @@ with patch('scripts.agents.stop_resume.resume', side_effect=AssertionError('watc
                 self.assertEqual(stopped_peer.returncode, 2, stopped_peer.stderr)
                 self.assertIn("peer did not prove the destination is live", stopped_peer.stderr)
                 _ = remote_processes.write_text(json.dumps(remote_panes))
-                with (patch.object(progress_history, "restore_assignment", side_effect=during_import),
+                with (ThreadPoolExecutor(max_workers=1) as claim_worker,
+                      patch.object(progress_history, "restore_assignment", side_effect=during_import),
                       patch.object(staff, "publish_switch_owner", side_effect=before_release)):
                     restored = self.command(*restore)
             self.assertEqual(restored.returncode, 0, restored.stderr)
@@ -1072,16 +1079,21 @@ with patch('scripts.agents.stop_resume.resume', side_effect=AssertionError('watc
         self.assertEqual(delivered.count(f"DONE {key.completion_id}"), 1)
         self.assertFalse(self.send_log.exists())
 
-    def test_switch_restore_returns_for_a_live_role(self) -> None:
+    def test_switch_restore_returns_for_a_live_role_with_a_new_destination(self) -> None:
         producer, showrunner, unit, reviewer = self.staff_for_recovery("claude", phase="3b")
         live = replace(unit, name="fixture-production-unit", ownership=reviewer.ownership)
         record = self.save_recovery_staff((producer, showrunner, live))
         before = record.read_bytes()
+        destination = staff.StaffId(str(uuid4()))
 
         with (patch.dict(os.environ, self.env, clear=True),
+              patch.object(moves, "claim_lock", side_effect=AssertionError("locked a live role claim")),
               patch.object(moves, "read_member_move_claims", side_effect=AssertionError("read a live role claim")),
               patch.object(staff, "publish_switch_owner", side_effect=AssertionError("published a live role"))):
-            state_backup_peer.restore_for_switch(destination=live.current_session, native_start="", account_home=Path())
+            for member in (live.id, staff.StaffId(str(uuid4()))):
+                with self.subTest(member=member):
+                    state_backup_peer.restore_for_switch(member=member, destination=destination, native_start="",
+                                                         account_home=Path())
 
         self.assertEqual(record.read_bytes(), before)
         self.assertFalse(self.ssh_log.exists())
@@ -1167,7 +1179,7 @@ with patch('scripts.agents.stop_resume.resume', side_effect=AssertionError('watc
 
             with patch.object(moves, "read_member_move_claims", side_effect=later_claim):
                 with self.assertRaisesRegex(state_backup.BackupRefused, "earlier operation generation"):
-                    state_backup_peer.restore_for_switch(destination=destination, native_start=proof.encode(),
+                    state_backup_peer.restore_for_switch(member=reviewer.id, destination=destination, native_start=proof.encode(),
                                                          account_home=home)
             self.assertEqual(staff.authority_snapshot().by_id(reviewer.id), current)
             self.assertIsInstance(staff.resolve_owner(staff.authority_snapshot(), reviewer.id), staff.OwnerFenced)
@@ -1183,7 +1195,7 @@ with patch('scripts.agents.stop_resume.resume', side_effect=AssertionError('watc
             pass_record.write_state(target, fields)
             recorded_context.mkdir()
             with self.assertRaisesRegex(state_backup.BackupRefused, "catch-up artifact is missing or has different bytes"):
-                state_backup_peer.restore_for_switch(destination=destination, native_start=proof.encode(),
+                state_backup_peer.restore_for_switch(member=reviewer.id, destination=destination, native_start=proof.encode(),
                                                      account_home=home)
             self.assertFalse(progress_history.has_peer_revision(target, revision.digest, (key,)))
             self.assertIsInstance(staff.resolve_owner(staff.authority_snapshot(), reviewer.id), staff.OwnerFenced)
@@ -1191,13 +1203,34 @@ with patch('scripts.agents.stop_resume.resume', side_effect=AssertionError('watc
 
             observe.side_effect = state_backup.BackupRefused("stopped fixture destination")
             with self.assertRaisesRegex(state_backup.BackupRefused, "stopped fixture destination"):
-                state_backup_peer.restore_for_switch(destination=destination, native_start=proof.encode(), account_home=home)
+                state_backup_peer.restore_for_switch(member=reviewer.id, destination=destination,
+                                                     native_start=proof.encode(), account_home=home)
             self.assertIsInstance(staff.resolve_owner(staff.authority_snapshot(), reviewer.id), staff.OwnerFenced)
             self.assertTrue(progress_history.has_peer_revision(target, revision.digest, (key,)))
+
+            destination_observed = False
+
+            def observe_destination(pane: str, _destination: staff.StaffId, _family: staff.NativeFamily) -> str:
+                nonlocal destination_observed
+                if pane == journal.pane:
+                    destination_observed = True
+                return str(home)
+
+            def claims_after_observation(member: staff.StaffId) -> moves.MemberMoveClaims:
+                return later_claim(member) if destination_observed else read_claims(member)
+
+            observe.side_effect = observe_destination
+            with patch.object(moves, "read_member_move_claims", side_effect=claims_after_observation):
+                with self.assertRaisesRegex(state_backup.BackupRefused, "earlier operation generation"):
+                    state_backup_peer.restore_for_switch(member=reviewer.id, destination=destination,
+                                                         native_start=proof.encode(), account_home=home)
+            self.assertTrue(destination_observed)
+            self.assertIsInstance(staff.resolve_owner(staff.authority_snapshot(), reviewer.id), staff.OwnerFenced)
+
             observe.side_effect = None
             for _attempt in range(2):
-                state_backup_peer.restore_for_switch(destination=destination, native_start=proof.encode(),
-                                                     account_home=home)
+                state_backup_peer.restore_for_switch(member=reviewer.id, destination=destination,
+                                                     native_start=proof.encode(), account_home=home)
             recovered = staff.authority_snapshot().by_id(reviewer.id)
             assert recovered is not None
             self.assertEqual(recovered.current_session, destination)
@@ -1216,7 +1249,8 @@ with patch('scripts.agents.stop_resume.resume', side_effect=AssertionError('watc
             assert isinstance(claim, moves.MemberMoveClaim)
             self.assertTrue(moves.finish_member_move(reviewer.id, claim))
             shutil.rmtree(queue)
-            state_backup_peer.restore_for_switch(destination=unit_destination, native_start=proof.encode(), account_home=home)
+            state_backup_peer.restore_for_switch(member=unit.id, destination=unit_destination,
+                                                 native_start=proof.encode(), account_home=home)
             actual = staff.authority_snapshot().by_id(unit.id)
             assert actual is not None
             self.assertEqual(actual.current_session, unit_destination)
