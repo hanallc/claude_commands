@@ -96,6 +96,7 @@ from scripts.lib.build_steps import (
     CLAIM_FAILURE_SUFFIX, gate_job_for_command, gate_job_from_process, gate_natedev_only_flag,
     gate_target_kind, read_step_names,
 )
+from scripts.lib.waiting_rows import matching_worktree_entries
 from scripts.lint import memory_admit
 from scripts.production import affected_modules, showrunners, staff  # noqa: E402
 from scripts.production.gate_modules import GateRefused, discover_test_modules, is_test_module, test_module_name
@@ -2837,7 +2838,7 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
 
 
 def promotion_edit_conflict(repo: Path, target: str, waiting: str = "") -> str:
-    """Name local edits on paths that the promotion changes.
+    """Name overlapping edits that differ from the target.
 
     Files that the pathspec `waiting` names hold waiting rows; the move keeps them.
     """
@@ -2845,26 +2846,30 @@ def promotion_edit_conflict(repo: Path, target: str, waiting: str = "") -> str:
     _ = environment.pop("GIT_INDEX_FILE", None)
     environment["GIT_OPTIONAL_LOCKS"] = "0"
 
-    def git(*arguments: str, index: str = "") -> bytes:
-        return subprocess.run(["git", *arguments], cwd=repo,
-                              env={**environment, **({"GIT_INDEX_FILE": index} if index else {})},
-                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True).stdout
+    def paths(*arguments: str, index: str = "") -> set[str]:
+        found = subprocess.run(["git", *arguments], cwd=repo, capture_output=True, check=True,
+                               env={**environment, **({"GIT_INDEX_FILE": index} if index else {})}).stdout
+        return set(os.fsdecode(found).split("\0")) - {""}
+
+    diff = ("diff", "--no-ext-diff", "--no-renames", "--name-only", "-z")
 
     try:
-        staged = git("diff", "--cached", "--no-ext-diff", "--no-renames", "--name-only", "-z", "HEAD", "--")
+        staged = paths(*diff, "--cached", "HEAD", "--")
+        kept = paths(*diff, "HEAD", "--", waiting) if waiting else set[str]()
+        promoted = paths(*diff, "HEAD", target, "--")
         # A fresh index exposes edits hidden by the live index flags.
         with tempfile.TemporaryDirectory(prefix="promotion-index-") as temporary:
             index = str(Path(temporary) / "index")
-            _ = git("read-tree", "HEAD", index=index)
-            files = git("diff", "--no-ext-diff", "--no-renames", "--name-only", "-z", "HEAD", "--", index=index)
-        promoted = git("diff", "--no-ext-diff", "--no-renames", "--name-only", "-z", "HEAD", target, "--")
-        kept: set[bytes] = set(git("diff", "--no-ext-diff", "--no-renames", "--name-only", "-z", "HEAD", "--",
-                                   waiting).split(b"\0")) if waiting else set()
-        conflicts = sorted(set((staged + files).split(b"\0")) & set(promoted.split(b"\0")) - kept - {b""})
+            _ = paths("read-tree", "HEAD", index=index)
+            files = paths(*diff, "HEAD", "--", index=index)
+        conflicts = ((staged | files) & promoted) - kept
+        different_index = (staged & paths(*diff, "--cached", target, "--")
+                           if staged & conflicts else set[str]())
+        conflicts.difference_update(matching_worktree_entries(repo, target, conflicts - different_index))
         if conflicts:
             return "promotion refused: tracked edits overlap promotion: " + "; ".join(
-                json.dumps(os.fsdecode(path)) for path in conflicts)
-    except (OSError, subprocess.SubprocessError) as error:
+                json.dumps(path) for path in sorted(conflicts))
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         return "promotion refused: tracked edit check failed: " + str(error)
     return ""
 
@@ -2938,7 +2943,8 @@ def check_promotion(repo: Path, target: str) -> None:
 
 
 # Send the same function to a Mac without repository Python modules.
-PROMOTION_TRACKED_CHECK = ("import json, os, subprocess, sys, tempfile\nfrom pathlib import Path\n"
+PROMOTION_TRACKED_CHECK = ("import json, os, stat, subprocess, sys, tempfile\nfrom pathlib import Path\n"
+                           + inspect.getsource(matching_worktree_entries)
                            + inspect.getsource(promotion_edit_conflict)
                            + "reason = promotion_edit_conflict(Path.cwd(), *sys.argv[1:3])\n"
                            + "if reason: print(reason)\nraise SystemExit(bool(reason))\n")
@@ -3953,7 +3959,8 @@ def record_main_red(repo: Path, run: GateRun, *, owner_told: bool = False) -> No
     A run counts on an origin/main first-parent commit. A run on a main candidate, a commit whose
     first parent is on main such as a merge gate's merge commit, is kept; record_pushed_main counts
     it after the push. A team run on its own change does not count. A run stopped at its time limit
-    or by SIGTERM did not finish. A red on a newer main commit joins the open result of its module,
+    or by SIGTERM did not finish. A run of a checkout with uncommitted changes does not count: its
+    results are not those of the commit. A red on a newer main commit joins the open result of its module,
     and a pass on a later main commit closes it. With owner_told, the production owner already has
     the notice, so a red without a team gets no second one.
     """
@@ -3967,6 +3974,9 @@ def record_main_red(repo: Path, run: GateRun, *, owner_told: bool = False) -> No
         commit = checked_git(repo, "rev-parse", "HEAD")
         parent = git(repo, "rev-parse", "--verify", "-q", "HEAD^1").stdout.strip()
         if commit not in main and parent not in main:
+            return
+        if checked_git(repo, "status", "--porcelain", "--untracked-files=normal"):
+            print(f"Main red: the checkout at {commit[:10]} has uncommitted changes; its run does not count.", flush=True)
             return
         result = _main_run(repo, run, commit, parent)
         with main_red_lock(wait=True) as directory:

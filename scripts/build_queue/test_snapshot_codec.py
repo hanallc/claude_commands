@@ -21,9 +21,10 @@ from scripts.build_queue.queue_fixture import fixture_reservation, head_reading
 from scripts.lint import memory_admit
 from scripts.lint.memory_test_support import admission_policy_fixture
 from scripts.build_hold.owning_session import NoOwningSession
+from scripts.build_hold.build_hold_test_support import fixture_hold_words
 from scripts.mac_test.claim_state import RepositoryScope, WholeMacScope
 from scripts.build_queue.scope_activity import LiveBuildRun, NotServiceSlice, RunningServiceJob, WaitingServiceJob, UnmatchedServiceJob
-from scripts.production import staff
+from scripts.production import hold_words, staff
 from scripts.production.staff import StaffId
 
 
@@ -498,9 +499,16 @@ class SnapshotCodecTests(unittest.TestCase):
 
     def test_a_saved_hold_record_of_the_old_kind_reads_as_a_home_hold(self) -> None:
         saved: dict[str, object] = {"kind": "NatedevHeld", "holder": "fps", "purpose": "Phase 3 timing"}
-        self.assertEqual(codec.parse_snapshot_value(saved, records.WaitReason), records.HomeHeld("fps", "Phase 3 timing"))
-        self.assertEqual(codec.parse_snapshot_value({**saved, "kind": "HomeHeld"}, records.HomeHeld),
-                         records.HomeHeld("fps", "Phase 3 timing"))
+        legacy = records.HomeHeld("fps", "Phase 3 timing", words=hold_words.WordsNotRecorded())
+        words = fixture_hold_words()
+        for payload, schema, expected in (
+            (saved, records.WaitReason, legacy),
+            ({**saved, "kind": "HomeHeld"}, records.HomeHeld, legacy),
+            ({**saved, "kind": "HomeHeld", "words": hold_words.words_record(words)}, records.HomeHeld,
+             replace(legacy, words=words)),
+        ):
+            with self.subTest(payload=payload):
+                self.assertEqual(codec.parse_snapshot_value(payload, schema), expected)
         with self.assertRaises(ValueError):
             _ = codec.parse_snapshot_value({**saved, "kind": "NatedevHeld"}, records.BehindHead)
 
