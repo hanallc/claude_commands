@@ -54,7 +54,7 @@ from scripts.buildlog import treekey
 from scripts.build_queue.admission_records import (
     ACTIVE_GATES as ACTIVE_GATES, COPY_ERROR_STATUS as COPY_ERROR_STATUS, OWNER,
     ActiveGate, CopyAdmissionRefused as CopyAdmissionRefused, CopyError as CopyError, checked_owner,
-    copy_owner_admission, precheck_copy_owner as precheck_copy_owner, recorded_owner as recorded_owner,
+    copy_owner_admission, default_owner, precheck_copy_owner as precheck_copy_owner, recorded_owner as recorded_owner,
 )
 from scripts.production.staff import CopyOwner, RoleCopyOwner, StaffCopyOwner, StaffRow, copy_owner
 from scripts.lib.build_steps import (
@@ -5063,7 +5063,9 @@ def run_type_check(args: CopyArguments) -> int:
         commit = nightly_run.git(source, "rev-parse", f"refs/remotes/origin/{args.branch}")
         args.owner = args.owner or fallback_owner("nightly")
         command = list(type_check_command(args.branch, args.production))
-        status = run_copy(args, command, CommittedSource(commit), NO_MERGE)
+        # A timer job says no owner, so the queue refuses its steps; the run names its own owner.
+        with default_owner(args.owner):
+            status = run_copy(args, command, CommittedSource(commit), NO_MERGE)
     except GateRefused as error:
         tell(nightly_run.not_run_reason(error))
         raise CopyError(str(error)) from error

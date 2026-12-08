@@ -1,6 +1,6 @@
 """The console Accounts page draws the accounts board table."""
 from __future__ import annotations
-from scripts.lint.memory_test_support import copy_config_fixture, write_config_fixture
+from scripts.lint.memory_test_support import write_config_fixture
 
 from collections import Counter
 from collections.abc import Callable
@@ -42,7 +42,7 @@ from scripts.message import session_records
 from scripts.production import staff
 from scripts.review_links import accounts_page, console_theme, console_tune, new_item_dialog, page_frame, serve
 from scripts.review_links.server_test_support import started_review_server
-from scripts.review_links.setting_controls_test_support import assert_shared_switches
+from scripts.review_links.setting_controls_test_support import assert_shared_switches, copy_console_config_fixture
 from scripts.whoami import account, agent_accounts, github_unlock, note_file, quota_state, run_out, usage_store
 from scripts.whoami.account_test_support import create_claude_account, stored_room
 from scripts.whoami.credit_accounts_test_support import CLAUDE_CREDIT_CASES, hold_credit_accounts
@@ -61,6 +61,13 @@ LOGIN_CARD_SETTINGS = (
     "# whole: 1..\nlogin_peer_read_timeout_seconds=30\n"
     "# whole: 1..\nlogin_card.error_days=2\n"
     "# whole: 1..\nlogin_card.warning_days=6\n"
+)
+
+
+DOCUMENT_JOB_PROFILES = (
+    ("design_roles.codex.{role}", "[assignments]\ndesign_roles=codex\n"
+     + "[design_roles.codex]\ndesigner=astra:{effort}\nreviewer=astra:xhigh\n"),
+    ("roles.{role}.model", "[roles]\ndesigner.model=codex:astra:{effort}\nreviewer.model=codex:astra:xhigh\n"),
 )
 
 
@@ -753,9 +760,8 @@ class AccountsPageTests(unittest.TestCase):
         _ = self.enterContext(patch.object(usage_store, "store_file", return_value=scratch / "home" / "usage.json"))
         _ = self.enterContext(patch.object(moves, "store_file", return_value=scratch / "moves.jsonl"))
         source_config = Path(__file__).resolve().parents[2] / "config"
-        _ = copy_config_fixture(source_config, configuration)
+        _ = copy_console_config_fixture(source_config, configuration)
         registry = configuration / "models.conf"
-        _ = shutil.copyfile(source_config / registry.name, registry)
         _ = write_config_fixture(configuration / "accounts.conf", ACCOUNT_SETTINGS + LOGIN_CARD_SETTINGS)
         _ = write_config_fixture(configuration / "console.conf", PAGE_STATUS_SETTINGS)
         _ = write_config_fixture(configuration / "review_links.conf", "page_refresh_seconds=15\naccounts_page_seconds=30\n")
@@ -1979,7 +1985,7 @@ fetch('/results',{method:'POST',body:JSON.stringify(failures)});
                 + accounts_page.board(reading) + markup + probe + '</body></html>').encode()
         self.assertEqual(firefox_probe_results(page), [[]])
 
-    def test_fable_left_and_codex_reset_count_use_stored_values_and_sort_numerically(self) -> None:
+    def test_fable_left_and_both_reset_counts_use_stored_values_and_sort_numerically(self) -> None:
         make_row = cast(Callable[..., accounts.StatusRow], getattr(accounts, "_status_row"))
         reset_count = cast(Callable[[str], int | accounts.StatusUnavailable], getattr(accounts, "_codex_limit_reset_count"))
         folder = self.review_root.parent
@@ -1988,17 +1994,20 @@ fetch('/results',{method:'POST',body:JSON.stringify(failures)});
         weekly = usage_store.StoredWindow(left=60, at=AT.isoformat(), resets=(AT + timedelta(days=4)).isoformat())
         fable = usage_store.StoredWindow(left=9, at=AT.isoformat(), resets=(AT + timedelta(days=2)).isoformat())
         rows = [
-            make_row(claude, usage_store.StoredUsage(weekly=weekly, weekly_fable=fable, fable_reset_count=3), AT, ()),
+            make_row(claude, usage_store.StoredUsage(weekly=weekly, weekly_fable=fable,
+                                                    weekly_reset_count=2, fable_reset_count=12), AT, ()),
             make_row(replace(claude, label="claude2"),
-                     usage_store.StoredUsage(weekly=weekly, weekly_fable={**fable, "left": 100}), AT, ()),
+                     usage_store.StoredUsage(weekly=weekly, weekly_fable={**fable, "left": 100},
+                                             fable_reset_count=3), AT, ()),
             make_row(replace(claude, label="claude3"),
-                     usage_store.StoredUsage(weekly=weekly, weekly_fable={**fable, "resets": AT.isoformat()}), AT, ()),
+                     usage_store.StoredUsage(weekly=weekly, weekly_fable={**fable, "resets": AT.isoformat()},
+                                             fable_reset_count=0), AT, ()),
         ]
         with patch.object(note_file, "notes_dir", return_value=folder):
             for label, value in (("codex1", "12"), ("codex2", "0"), ("codex3", "-1")):
                 _ = (folder / note_file.note_name(label)).write_text(f"---\nlimit_reset_count: {value}\n---\n")
                 rows.append(replace(status_row(label), tool="codex", fable_left_percent=25,
-                                    limit_reset_count=reset_count(label)))
+                                    limit_reset_count=reset_count(label), fable_reset_count=7))
 
         markup = accounts_page.board(accounts.StatusReading(tuple(rows), (), (), timezone.utc, AT))
         table = markup.split('aria-label="Accounts"', 1)[1].split("</table>", 1)[0]
@@ -2006,13 +2015,34 @@ fetch('/results',{method:'POST',body:JSON.stringify(failures)});
         cells = [cast(list[str], re.findall(r'<td[^>]*>(.*?)</td>', line, re.S)) for line in lines]
         self.assertEqual([row[4] for row in cells[2:]], [accounts_page.DASH, "", "", ""])
         self.assertEqual([re.sub("<[^>]+>", "", row[4]) for row in cells[:2]], ["9%", "100%"])
-        self.assertEqual([re.sub("<[^>]+>", "", row[11]) for row in cells], ["3", "—", "—", "12", "0", "—"])
+        self.assertEqual([re.sub("<[^>]+>", "", row[11]) for row in cells], ["2", "—", "—", "12", "0", "—"])
         self.assertEqual(cells[1][11], accounts_page.DASH)
+        self.assertEqual([re.sub("<[^>]+>", "", row[12]) for row in cells], ["12", "3", "0", "—", "—", "—"])
         orders = rendered_sort_orders(markup, "accounts")
         self.assertEqual(orders["Fable left"], [0, 1, 2, 3, 4, 5])
         self.assertEqual(orders["Fable left-reverse"], [1, 0, 2, 3, 4, 5])
         self.assertEqual(orders["reset count"], [4, 0, 3, 1, 2, 5])
         self.assertEqual(orders["reset count-reverse"], [3, 0, 4, 1, 2, 5])
+        self.assertEqual(orders["Fable resets"], [2, 1, 0, 3, 4, 5])
+        self.assertEqual(orders["Fable resets-reverse"], [0, 1, 2, 3, 4, 5])
+
+    def test_invalid_stored_reset_counts_show_a_dash_only_in_their_column(self) -> None:
+        make_row = cast(Callable[..., accounts.StatusRow], getattr(accounts, "_status_row"))
+        folder = self.review_root.parent
+        claude = accounts.AccountStatus("~/.claude1", folder / ".claude1", True, True, True,
+                                        "claude1", "claude1@example.invalid", "", (), (), accounts.McpServerDifferences())
+        file = usage_store.store_file()
+        file.parent.mkdir(parents=True, exist_ok=True)
+        for weekly, fable, expected in ((-1, 3, [accounts_page.DASH, "3"]), (2, -1, ["2", accounts_page.DASH])):
+            with self.subTest(weekly=weekly, fable=fable):
+                _ = file.write_text(json.dumps({
+                    claude.login: {"weekly_reset_count": weekly, "fable_reset_count": fable},
+                }), encoding="utf-8")
+                row = make_row(claude, usage_store.load()[claude.login], AT, ())
+                markup = accounts_page.board(accounts.StatusReading((row,), (), (), timezone.utc, AT))
+                line = markup.split('data-account-row="claude1"', 1)[1].split("</tr>", 1)[0]
+                cells = cast(list[str], re.findall(r'<td[^>]*>(.*?)</td>', line, re.S))
+                self.assertEqual(cells[11:13], expected)
 
     def test_weekly_reset_orange_weight(self) -> None:
         for position, expected in ((0, 0), (0.125, 0.25), (0.25, 0.5), (0.5, 2 / 3), (1, 1)):
@@ -2437,7 +2467,7 @@ fetch('/results',{method:'POST',body:JSON.stringify(failures)});
                 markup = accounts_page.board(accounts.StatusReading((row,), (), (), zone, now))
                 line = markup.split('data-account-row="claude1"', 1)[1].split("</tr>", 1)[0]
                 cells = cast(list[str], re.findall(r'<td[^>]*>.*?</td>', line, re.S))
-                self.assertEqual(cells[12], f'<td class="right" title="Read Sun 11-15 10:00 EST">{case.cell}</td>')
+                self.assertEqual(cells[13], f'<td class="right" title="Read Sun 11-15 10:00 EST">{case.cell}</td>')
                 self.assertIn("The weekly quota is used up.", cells[6])
                 later = AT + stale_after + timedelta(seconds=1)
                 stale = make_row(status, recorded, later, ())
@@ -2445,7 +2475,7 @@ fetch('/results',{method:'POST',body:JSON.stringify(failures)});
                 markup = accounts_page.board(accounts.StatusReading((stale,), (), (), zone, later))
                 line = markup.split('data-account-row="claude1"', 1)[1].split("</tr>", 1)[0]
                 cells = cast(list[str], re.findall(r'<td[^>]*>.*?</td>', line, re.S))
-                self.assertEqual(cells[12], '<td class="right">—</td>')
+                self.assertEqual(cells[13], '<td class="right">—</td>')
 
     def test_the_credit_switch_shows_pending_success_and_failure(self) -> None:
         reading = sort_reading()
@@ -2508,7 +2538,7 @@ window.fetch=(url,options)=>{
         self.assertIn('data-color-text="role.unit-director">units</span>', first[7])
         self.assertIn(">producers</span>", added[7])
         self.assertIn('data-move-account="claude1" data-move-group="producers"', added[9])
-        self.assertEqual(added[:7] + added[10:], [""] * 11)
+        self.assertEqual(added[:7] + added[10:], [""] * 12)
         self.assertIn(">codex1</span>", spare[1])
         self.assertEqual(spare[7:9], ["", ""])
         self.assertNotIn("spare", markup)
@@ -2520,7 +2550,7 @@ window.fetch=(url,options)=>{
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
     def test_max_context_rounds_labels_and_keeps_the_last_saved_value(self) -> None:
         registry = Path(os.environ["CONF_DIR"]) / "models.conf"
-        _ = registry.write_text("[compact_windows]\nproducer=300000\nunit=283800\n", encoding="utf-8")
+        _ = registry.write_text("[roles]\nproducer.compact_window=300000\nunit.compact_window=283800\n", encoding="utf-8")
         with (patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry)}),
               patch.object(accounts, "read_status", return_value=sort_reading())):
             markup = accounts_page.page()
@@ -2575,7 +2605,7 @@ window.fetch=(url,options)=>{
 
     def test_max_context_keeps_the_last_render_when_the_registry_is_unreadable(self) -> None:
         registry = Path(os.environ["CONF_DIR"]) / "models.conf"
-        _ = registry.write_text("[compact_windows]\nunit=283800\n", encoding="utf-8")
+        _ = registry.write_text("[roles]\nunit.compact_window=283800\n", encoding="utf-8")
         cache = serve.AccountsPageCache()
 
         def render() -> accounts_page.AccountsRender:
@@ -2590,14 +2620,14 @@ window.fetch=(url,options)=>{
             unavailable = cache.get()
             self.assertIn(b'data-context-value="283800"', unavailable)
             self.assertIn(b'data-read-error="The Accounts render failed."', unavailable)
-            _ = registry.write_text("[compact_windows]\nunit=308000\n", encoding="utf-8")
+            _ = registry.write_text("[roles]\nunit.compact_window=308000\n", encoding="utf-8")
             recovered = cache.get()
             self.assertIn(b'data-context-value="308000"', recovered)
             self.assertNotIn(b"data-read-error=", recovered)
 
     def test_max_context_keeps_the_last_windows_when_a_section_header_is_malformed(self) -> None:
         registry = Path(os.environ["MODELS_CONFIG_FILE"])
-        _ = registry.write_text("[compact_windows]\nunit=283800\n", encoding="utf-8")
+        _ = registry.write_text("[roles]\nunit.compact_window=283800\n", encoding="utf-8")
         cache = serve.AccountsPageCache()
 
         def render() -> accounts_page.AccountsRender:
@@ -2618,8 +2648,8 @@ window.fetch=(url,options)=>{
         _ = (home / ".claude.json").write_text("{}", encoding="utf-8")
         configuration = Path(os.environ["CONF_DIR"])
         write_machine_config(configuration)
-        first = "[compact_windows]\nunit=283800\n[claude.families]\nopus=claude-opus-5-5\n"
-        newer = "[compact_windows]\nunit=308000\n[claude.families]\nsonnet=claude-sonnet-4-6\n"
+        first = "[roles]\nunit.compact_window=283800\n[claude.families]\nopus=claude-opus-5-5\n"
+        newer = "[roles]\nunit.compact_window=308000\n[claude.families]\nsonnet=claude-sonnet-4-6\n"
         registry = configuration / "models.conf"
         physical_reads = iter((first, newer))
         read_paths: list[Path] = []
@@ -2654,11 +2684,27 @@ window.fetch=(url,options)=>{
 
     def test_max_context_tooltips_distinguish_the_saved_window_from_the_next_save(self) -> None:
         registry = Path(os.environ["MODELS_CONFIG_FILE"])
-        _ = registry.write_text("[compact_windows]\nunit=283800\n", encoding="utf-8")
+        _ = registry.write_text("[roles]\nunit.compact_window=283800\n", encoding="utf-8")
         with patch.object(accounts, "read_status", return_value=sort_reading()):
             page = accounts_page.page()
         self.assertIn(b'id="context-value-units-tip" hidden>Saves 283,800 so the session compacts at 250,800</span>', page)
         self.assertIn(b'id="context-draft-units-tip" hidden>Saves 284,000 so the session compacts at 251,000</span>', page)
+
+    def test_max_context_save_uses_the_registry_format(self) -> None:
+        registry = Path(os.environ["MODELS_CONFIG_FILE"])
+        installed = "[compact_windows]\nunit=283800\nproducer=300000\n"
+        for source, expected in (
+            (installed, {"compact_windows": {"unit": "284000", "producer": "300000"}}),
+            (installed + "[roles]\nunit.model=claude:opus:high\n", {
+                "compact_windows": {"producer": "300000"},
+                "roles": {"unit.compact_window": "284000", "unit.model": "claude:opus:high"},
+            }),
+        ):
+            with self.subTest(source=source), patch.dict(os.environ, {"MODELS_CONFIG_PUBLISH": "0"}):
+                _ = registry.write_text(source, encoding="utf-8")
+                saved = accounts_page.save_context("unit", "251000")
+                self.assertEqual(saved, accounts_page.ContextWindowSaved("unit", 284000))
+                self.assertEqual(models_registry.parse_registry(registry.read_text(encoding="utf-8")), expected)
 
     def test_roles_shows_each_account_and_keeps_the_total(self) -> None:
         rows = (
@@ -3074,11 +3120,11 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
         markup = accounts_page.board(sort_reading())
         self.assertEqual(re.findall(r'data-account-sort="([^"]+)"', markup),
                          ["account", "left", "Fable left", "used / hour", "empty at", "role", "next",
-                          "resets", "reset count", "credits", "enabled"])
+                          "resets", "reset count", "Fable resets", "credits", "enabled"])
         self.assertEqual(re.findall(r'data-role-sort="([^"]+)"', markup),
                          ["role", "account", "next", "busy", "idle", "total"])
-        self.assertEqual(len(re.findall(r'<th [^>]*tabindex="0"', markup)), 17)
-        self.assertEqual(markup.count('class="sort-arrow"'), 17)
+        self.assertEqual(len(re.findall(r'<th [^>]*tabindex="0"', markup)), 18)
+        self.assertEqual(markup.count('class="sort-arrow"'), 18)
         self.assertIn('<th class="left">busy, last 24 h</th>', markup)
         self.assertIn('data-account-sort="account" tabindex="0" aria-sort="ascending"', markup)
         self.assertIn('data-role-sort="role" tabindex="0" aria-sort="ascending"', markup)
@@ -4279,7 +4325,8 @@ window.fetch=async()=>({ok:true,text:async()=>FRESH_PAGE});
   check(JSON.stringify(details(showrunners))===JSON.stringify(shown) &&
    JSON.stringify(details(units))===JSON.stringify(empty),'the account data moves to the first row of the group');
   const markup=new Map(original.map(row=>[row,next(row)?.innerHTML]));
-  for(const column of ['account','role','next','left','Fable left','used / hour','empty at','resets','reset count','credits','enabled']){
+  for(const column of ['account','role','next','left','Fable left','used / hour','empty at','resets','reset count',
+    'Fable resets','credits','enabled']){
    const header=table().querySelector('[data-account-sort="'+column+'"]');
    for(let direction=0;direction<2;direction++){
     header.click();
@@ -5052,6 +5099,11 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
     def test_shared_move_form_previews_and_submits_accounts_and_profiles(self) -> None:
+        for source, profiles in DOCUMENT_JOB_PROFILES:
+            with self.subTest(source=source):
+                self.assert_shared_move_form(source.format(role="designer"), profiles)
+
+    def assert_shared_move_form(self, source: str, profiles: str) -> None:
         prefix = f"i1716-{uuid4().hex}-4"
         registry = self.review_root.parent / "staff.json"
         _ = registry.write_text(staff.StaffSnapshot(()).encode(), encoding="utf-8")
@@ -5065,12 +5117,12 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
             next_moves.ClaudeGroupMove(f"{prefix}-saved-move", "units", 4.5, 0, "claude2", AT)))
         with (patch.dict(os.environ, {"STAFF_FILE": str(registry)}),
               patch.object(accounts, "read_status", return_value=reading)):
-            rendered = accounts_page.page(profile_revision=1)
             models = Path(os.environ["MODELS_CONFIG_FILE"])
-            defaults = models.read_text(encoding="utf-8")
-            _ = models.write_text(defaults + "\n[roles]\ndesigner=codex:astra:medium\n", encoding="utf-8")
+            _ = models.write_text(profiles.format(effort="xhigh"), encoding="utf-8")
+            rendered = accounts_page.page(profile_revision=1)
+            _ = models.write_text(profiles.format(effort="medium"), encoding="utf-8")
             saved_settings = accounts_page.page(profile_revision=2).decode()
-            _ = models.write_text(defaults, encoding="utf-8")
+            _ = models.write_text(profiles.format(effort="xhigh"), encoding="utf-8")
             later_settings = accounts_page.page(profile_revision=3).decode()
         initial = accounts_page.AccountsRender(rendered, 0.5, 200).with_recent_times((0.5,)).decode()
         setup = MENU_SETUP.replace("FRESH_PAGE", json.dumps(initial).replace("</", "<\\/"))
@@ -5091,7 +5143,7 @@ const producer={
 };
 const designer={
  id:prefix+'-design-id',name:prefix+'-design',group:'designer',profile_key:'designer',
- account:'',profile:'codex:astra:xhigh',source:'design_roles.codex.designer',override:false
+ account:'',profile:'codex:astra:xhigh',source:FIXTURE_SOURCE,override:false
 };
 const previews=[], applies=[], receiptReads=[], receipts=new Map();
 let previewRows=[], resultRows=[];
@@ -5120,7 +5172,7 @@ window.accountsMoveAdapter={
   return receipts.get(operation_id);
  }
 };
-</script>""".replace("FIXTURE_PREFIX", json.dumps(prefix))
+</script>""".replace("FIXTURE_PREFIX", json.dumps(prefix)).replace("FIXTURE_SOURCE", json.dumps(source))
         probe = r"""<script>
 (async()=>{
  const failures=[], check=(ok,message)=>{if(!ok) failures.push(message);};
@@ -5162,19 +5214,21 @@ window.accountsMoveAdapter={
   return 0.2126*channels[0]+0.7152*channels[1]+0.0722*channels[2];
  };
  const assertApply=(sent,expected)=>check(
-  sent?.preview_id===expected.preview_id && sent?.request_id===expected.request.request_id,
-  'submit uses the preview ID and request ID');
+  sent?.preview_id===expected.preview_id && sent?.request_id===expected.request.request_id &&
+  JSON.stringify(sent.scope)===JSON.stringify(expected.request.scope) &&
+  JSON.stringify(sent.target)===JSON.stringify(expected.request.target),
+  'submit uses the original scope, target, preview ID and request ID');
  try{
   for(const width of [390,900]){
    frameElement.style.width=width+'px';frameElement.style.height='600px';await flush();
-   check(addButtonsAligned(),'F018: Add override buttons align at '+width+' pixels');
+   check(addButtonsAligned(),'Add override buttons align at '+width+' pixels');
   }
   const initialPage=freshPage;
   const initialJob=jobSetting();
   freshPage=SAVED_SETTINGS;
   await refresh();
   check(!initialJob.isConnected && jobSetting().textContent==='codex:astra:medium' &&
-   jobSetting().title==='roles.designer' && !receipt(designer,'saved'),
+   jobSetting().title===designer.source && !receipt(designer,'saved'),
    'F010: the refreshed server setting changes without a receipt');
   freshPage=initialPage;await refresh();
 
@@ -5188,7 +5242,7 @@ window.accountsMoveAdapter={
   submit.click();
   check(!when('now').checked && preview.hidden && saves.length===clearsBefore+1 &&
    posted().group==='units' && posted().clear==='first',
-   'F001: No next move clears the saved move after Now');
+   'No next move clears the saved move after Now');
   if(saves.length>clearsBefore) saves.at(-1).resolve({ok:true,json:async()=>({state:'saved'})});
   await flush();if(dialog.open) cancel();
 
@@ -5200,13 +5254,13 @@ window.accountsMoveAdapter={
    if(kind==='submit'){
     when('percent').checked=true;
     submit.click();
-    check(saves.length===count,'F007: Submit refuses a stale Now preview');
+    check(saves.length===count,'Submit refuses a stale Now preview');
    }
    await flush();
-   check(when('percent').checked && preview.hidden,'F007: '+kind+' removes the stale Now preview');
+   check(when('percent').checked && preview.hidden,kind+' removes the stale Now preview');
    submit.click();
    check(saves.length===count+1 && posted().to==='claude2' && posted().percent==='4.5',
-    'F007: '+kind+' permits the percent schedule after the Now preview clears');
+    kind+' permits the percent schedule after the Now preview clears');
    for(const save of saves.slice(count)) save.resolve({ok:true,json:async()=>({state:'saved'})});
    await flush();if(dialog.open) cancel();
   }
@@ -5226,7 +5280,7 @@ window.accountsMoveAdapter={
    'preview shows the targets, eligibility count and refusal reasons');
   check(visible(field('[data-move-add-override]')) && !visible(member()) && !visible(profile()) &&
    !visible(field('[data-move-remove]')) && field('[data-move-hint]').innerText==='Move the units to claude2 now.' &&
-   submit.innerText==='Move','F012: the account preview hides the override fields and uses Move in the hint');
+   submit.innerText==='Move','the account preview hides the override fields and uses Move in the hint');
   const priorTheme=document.documentElement.dataset.theme;
   field('[data-move-cancel]').focus({preventScroll:true});
   for(const name of ['light','dark','contrast']){
@@ -5235,7 +5289,7 @@ window.accountsMoveAdapter={
    for(const button of [field('[data-move-add-override]'),submit]){
     const style=getComputedStyle(button), edge=luminance(style.borderTopColor);
     check(parseFloat(style.borderTopWidth)>0 && (Math.max(edge,card)+0.05)/(Math.min(edge,card)+0.05)>=3,
-     'F019: the unfocused '+button.innerText+' edge meets 3:1 contrast in the '+name+' theme');
+     'the unfocused '+button.innerText+' edge meets 3:1 contrast in the '+name+' theme');
    }
   }
   if(priorTheme===undefined) delete document.documentElement.dataset.theme;
@@ -5254,7 +5308,7 @@ window.accountsMoveAdapter={
    visible(cue) && cue.innerText==='Scroll for more members' &&
    scroll?.getBoundingClientRect().bottom<=submit.getBoundingClientRect().top &&
    submit.getBoundingClientRect().bottom<=innerHeight,
-   'F011: on mobile the title and current account stay visible while the preview list scrolls');
+   'on mobile the title and current account stay visible while the preview list scrolls');
   frameElement.style.width='900px';frameElement.style.height='600px';await flush();
   const first=previewRows[0], failed=previewRows[3];
   const pending={...first,operation_id:prefix+'-account-op',state:'pending'};
@@ -5273,10 +5327,10 @@ window.accountsMoveAdapter={
   const resultRowsFor=state=>[...document.querySelectorAll('[data-move-result-rows] > li')]
    .filter(row=>row.querySelector('strong + span').innerText.trim()==='· '+state && visible(row));
   check(counts()==='1 pending · 1 failed' && resultRowsFor('pending').length===1 && resultRowsFor('failed').length===1,
-   'F015: failed rows do not increase the pending count');
+   'failed rows do not increase the pending count');
   check(profileMark('units')===counts() && profileStatus(unitMembers[0])==='pending' &&
-   profileStatus(unitMembers[3])==='failed','F015: Role profiles shows the same pending and failed states as Move results');
-  check(addButtonsAligned(),'F018: group counts do not shift the Add override buttons');
+   profileStatus(unitMembers[3])==='failed','Role profiles shows the same pending and failed states as Move results');
+  check(addButtonsAligned(),'group counts do not shift the Add override buttons');
   const recovered={...failedResult,state:'proved',reason:'',
    proof:{profile:failed.desired_profile,account:failed.desired_account,revision:failed.revision}};
   const staleRetry={...pending,desired_account:first.actual_account,state:'proved',
@@ -5290,22 +5344,22 @@ window.accountsMoveAdapter={
   assertApply(applies[1],accountPreview);
   check(previews.length===previewsBeforeRetry &&
    applies[1]?.preview_id===accountPreview.preview_id && applies[1]?.request_id===accountPreview.request.request_id,
-   'F006: reopening a retry uses both original IDs');
+   'reopening a retry uses both original IDs');
   check(receipt(unitMembers[0],'pending')?.textContent.includes(first.desired_account) &&
-   !receipt(unitMembers[0],'proved'),'F002: retry proof for another target cannot replace the published target');
+   !receipt(unitMembers[0],'proved'),'retry proof for another target cannot replace the published target');
   check(!dialog.open && receipt(unitMembers[3],'proved')?.textContent.includes(failedResult.operation_id),
    'retry keeps the operation ID and updates the same result');
   check(counts()==='1 pending · 1 proved' && resultRowsFor('pending').length===1 && resultRowsFor('proved').length===1,
-   'F015: the result count and rows use the same status words');
+   'the result count and rows use the same status words');
   check(profileMark('units')===counts() && profileStatus(unitMembers[0])==='pending' &&
-   profileStatus(unitMembers[3])==='proved','F015: Role profiles shows the same pending and proved states as Move results');
+   profileStatus(unitMembers[3])==='proved','Role profiles shows the same pending and proved states as Move results');
   const provedRow=receipt(unitMembers[3],'proved');
   const resultDetails=provedRow?.querySelector('details');
   check(resultDetails && !resultDetails.open && !provedRow.innerText.includes(failedResult.operation_id) &&
-   !provedRow.innerText.includes(failedResult.revision),'F016: the result hides the operation ID and revision');
+   !provedRow.innerText.includes(failedResult.revision),'the result hides the operation ID and revision');
   resultDetails?.querySelector('summary').click();
   check(resultDetails?.open && textIncludes(resultDetails.innerText,failedResult.operation_id,failedResult.revision),
-   'F016: the result exposes the operation ID and revision when its details open');
+   'the result exposes the operation ID and revision when its details open');
 
   frameElement.style.width='390px';frameElement.style.height='580px';await flush();
   const added=row(producer,desired,producer.account,'producer.'+producer.id,'add-rev');
@@ -5323,7 +5377,7 @@ window.accountsMoveAdapter={
   check(textIncludes(preview.textContent,actual,desired,producer.name),'the profile preview shows actual and desired profiles');
   const profileHeading=field('[data-move-fields] legend');
   check(profileHeading.innerText==='Role profile' && getComputedStyle(profileHeading).textTransform==='none',
-   'F020: the profile heading uses sentence case');
+   'the profile heading uses sentence case');
   const producerName=field('[data-move-member-text]');
   for(const width of [390,900]){
    frameElement.style.width=width+'px';await flush();
@@ -5332,7 +5386,7 @@ window.accountsMoveAdapter={
    const lines=[...text.getClientRects()];
    check(producerName?.innerText===producer.name+' · producer' && lines.length>0 && lines.every(line=>
     line.left>=picker.left && line.right<=picker.right && line.top>=picker.top && line.bottom<=picker.bottom),
-    'F013: the member picker displays the full name and role at '+width+' pixels');
+    'the member picker displays the full name and role at '+width+' pixels');
   }
   frameElement.style.width='390px';await flush();
   const theme=document.documentElement.dataset.theme;
@@ -5342,7 +5396,7 @@ window.accountsMoveAdapter={
    for(const control of [member(),profile()]){
     const style=getComputedStyle(control), edge=luminance(style.borderTopColor), fill=luminance(style.backgroundColor);
     check(parseFloat(style.borderTopWidth)>0 && (Math.max(edge,fill)+0.05)/(Math.min(edge,fill)+0.05)>=3,
-     'F017: the unfocused dropdown outline has at least 3:1 contrast in the '+name+' theme');
+     'the unfocused dropdown outline has at least 3:1 contrast in the '+name+' theme');
    }
   }
   if(theme===undefined) delete document.documentElement.dataset.theme;
@@ -5350,7 +5404,7 @@ window.accountsMoveAdapter={
   const addDetails=preview.querySelector('details');
   check(preview.innerText.includes('Member override') && !preview.innerText.includes(added.source) &&
    !preview.innerText.includes(added.revision) && addDetails?.textContent.includes(added.revision),
-   'F016: the preview shows a plain source and puts the revision in details');
+   'the preview shows a plain source and puts the revision in details');
   const producerPending={...added,operation_id:prefix+'-producer-op',state:'pending'};
   resultRows=[producerPending];
   receipts.set(producerPending.operation_id,producerPending);
@@ -5375,10 +5429,14 @@ window.accountsMoveAdapter={
   receipts.set(producerPending.operation_id,{...producerPending,state:'proved',
    proof:{profile:added.desired_profile,account:added.desired_account,revision:added.revision}});
   await refresh();
+  check(receipt(producer,'proved') && !entry('change','producers'),
+   'a receipt for a different revision stays in history and leaves the current profile alone');
+  Object.assign(producer,{override:true,profile:added.desired_profile,revision:added.revision});
+  await refresh();
   check(entry('change','producers')?.dataset.moveSelectedMember===producer.id &&
    entry('remove','producers')?.dataset.moveSelectedMember===producer.id &&
    entry('change','producers')?.parentElement.textContent.includes(added.desired_profile),
-   'F003: a proved Add shows the new profile with Change and Remove');
+   'a proved Add shows the new profile with Change and Remove');
 
   const unit=unitMembers[4], combined=row(unit,desired,'claude2','unit.'+unit.id,'combined-rev');
   previewRows=[combined];
@@ -5386,7 +5444,7 @@ window.accountsMoveAdapter={
   const addOverride=field('[data-move-add-override]');
   addOverride?.click();
   check(!visible(addOverride) && visible(member()) && visible(profile()),
-   'F012: Add override reveals the member and profile fields in the same form');
+   'Add override reveals the member and profile fields in the same form');
   choose(member(),unit.id);
   choose(profile(),desired);
   target('claude2').click();
@@ -5394,11 +5452,13 @@ window.accountsMoveAdapter={
   const combinedPreview=previews.at(-1);
   check(combinedPreview?.request.scope.member===unit.id && combinedPreview.request.target.profile===desired &&
    combinedPreview.request.target.account==='claude2','the same preview sends both changes for one member');
-  const combinedPending={...combined,operation_id:prefix+'-combined-op',state:'pending'};
-  resultRows=[combinedPending];
-  receipts.set(combinedPending.operation_id,combinedPending);
+  const combinedScheduled={...combined,operation_id:prefix+'-combined-op',state:'saved'};
+  resultRows=[combinedScheduled];
+  receipts.set(combinedScheduled.operation_id,combinedScheduled);
   submit.click();await flush();
   assertApply(applies[3],combinedPreview);
+  check(receipt(unit,'saved') && profileStatus(unit)==='saved' && !receipt(unit,'pending'),
+   'a scheduled member move shows as saved');
 
   const workerDefault='codex:sol:high';
   const removed=row(worker,workerDefault,worker.account,'worker.review',10);
@@ -5413,13 +5473,13 @@ window.accountsMoveAdapter={
   check(textIncludes(preview.textContent,removed.source,workerDefault),'removal names the inherited row and profile');
   check(dialog.innerText.includes('Use inherited profile') && !dialog.innerText.includes('Keep current profile') &&
    preview.innerText.includes('Reviewer default') && !preview.innerText.includes(removed.source),
-   'F014: removal shows the inherited profile and names the reviewer default');
+   'removal shows the inherited profile and names the reviewer default');
   frameElement.style.width='900px';await flush();
   const remove=field('[data-move-remove]'), removeBounds=remove.closest('label').getBoundingClientRect();
   const inheritedBounds=field('[data-move-inherited]').getBoundingClientRect();
   check(remove.checked && inheritedBounds.left>=removeBounds.right && inheritedBounds.left-removeBounds.right<=16 &&
    inheritedBounds.top<removeBounds.bottom && inheritedBounds.bottom>removeBounds.top,
-   'F021: Use inherited profile sits beside the checked Remove override control');
+   'Use inherited profile sits beside the checked Remove override control');
   frameElement.style.width='390px';await flush();
   const workerPending={...removed,operation_id:prefix+'-remove-op',state:'pending'};
   resultRows=[workerPending];
@@ -5442,7 +5502,7 @@ window.accountsMoveAdapter={
    previews.at(-1)?.request.scope.member===worker.id,'the next preview follows the new inherited default');
   cancel();
 
-  const nextJob={...row(designer,updatedDefault,'','roles.designer',2),next_job:true};
+  const nextJob={...row(designer,updatedDefault,'',designer.source,2),next_job:true};
   previewRows=[nextJob];
   document.querySelector('[data-move-profile-key="designer"]').click();
   choose(profile(),updatedDefault);await flush();
@@ -5454,14 +5514,14 @@ window.accountsMoveAdapter={
   resultRows=[{...nextJob,operation_id:prefix+'-job-op',state:'saved'}];
   submit.click();await flush();
   assertApply(applies[5],jobPreview);
-  check(!dialog.open && receipt(designer,'saved') && jobSetting().textContent===updatedDefault &&
-   jobSetting().title===nextJob.source,'the saved profile fills the gap before the server revision arrives');
+  check(!dialog.open && receipt(designer,'saved') && jobSetting().textContent===designer.profile &&
+   jobSetting().title===designer.source,'the current job profile comes from the server snapshot');
   freshPage=SAVED_SETTINGS;await refresh();
   check(jobSetting().textContent===updatedDefault && jobSetting().title===nextJob.source,
    'the saved next job profile survives the refresh');
   freshPage=LATER_SETTINGS;await refresh();
   check(receipt(designer,'saved') && jobSetting().textContent===designer.profile &&
-   jobSetting().title===designer.source,'F008: a newer server setting supersedes the saved receipt');
+   jobSetting().title===designer.source,'a newer server setting supersedes the saved receipt');
 
   const movedUnit=unitMembers[0];
   movedUnit.account=first.desired_account;
@@ -5478,10 +5538,10 @@ window.accountsMoveAdapter={
   check(!dialog.open && currentRows.length===1 && currentRows[0].dataset.moveState===profileStatus(movedUnit) &&
    profileStatus(movedUnit)==='pending' && history?.querySelector('summary').innerText==='Earlier moves for this member' &&
    !history.open && !currentRows[0].innerText.includes('· proved'),
-   'F015: both views show one current status and keep the earlier result in history');
+   'both views show one current status and keep the earlier result in history');
   history?.querySelector('summary').click();
   check(visible(earlierMove) && earlierMove.textContent.includes(pending.operation_id),
-   'F015: the earlier result keeps its original operation ID');
+   'the earlier result keeps its original operation ID');
 
   openUnits();when('now').click();await flush();
   resultRows=null;
@@ -5496,6 +5556,14 @@ window.accountsMoveAdapter={
    check(dialog.open && !submit.disabled && alert.textContent===expected && alert.hidden===!expected,
     'the submit alert shows only the supplied reason for '+(responseReason || rejection?.message || rejection?.reason || 'an empty reply'));
   }
+  const refusedRequest=applies.at(-1).request_id;
+  applyError={reason:'The preview is stale.',refused:true};
+  submit.click();await flush();
+  check(preview.hidden && submit.disabled && alert.textContent==='The preview is stale.',
+   'a refused preview cannot be submitted again');
+  when('percent').click();when('now').click();await flush();
+  check(previews.at(-1).request.request_id!==refusedRequest && !preview.hidden,
+   'a fresh preview uses a new request ID after refusal');
   cancel();
  }catch(error){failures.push(String(error));}
  await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
@@ -5507,6 +5575,13 @@ window.accountsMoveAdapter={
         self.assertEqual(results, [[]], str(results))
 
     def test_document_jobs_show_local_counts_and_names_independently_of_the_peer(self) -> None:
+        models = Path(os.environ["MODELS_CONFIG_FILE"])
+        for source, profiles in DOCUMENT_JOB_PROFILES:
+            with self.subTest(source=source):
+                _ = models.write_text(profiles.format(effort="xhigh"), encoding="utf-8")
+                self.assert_document_job_counts_and_names(source)
+
+    def assert_document_job_counts_and_names(self, source: str) -> None:
         prefix = f"i1716-{uuid4().hex}-4"
         showrunner = staff.StaffRow(staff.StaffId(str(uuid4())), "showrunner", f"{prefix}-showrunner", staff.StaffRoot(),
                                     current_session=staff.StaffId(str(uuid4())))
@@ -5629,8 +5704,9 @@ window.accountsMoveAdapter={
         self.assertNotIn("held", markup.casefold())
         self.assertIn(f"1 paused ({reviewer.name})", available)
         for role in ("designer", "reviewer"):
+            setting = source.format(role=role)
             self.assertIn(f'<li data-job-profile="{role}"><strong>{role}</strong> '
-                          + f'<span data-job-setting title="design_roles.codex.{role}">codex:astra:xhigh</span>', available)
+                          + f'<span data-job-setting title="{setting}">codex:astra:xhigh</span>', available)
         roles = no_capacity.split('aria-label="Roles"', 1)[1].split("</table>", 1)[0]
         for role in ("workers", "designer", "reviewer"):
             with self.subTest(finding="F005", role=role):
@@ -5843,7 +5919,7 @@ window.fetch=async()=>{calls++;return {ok:true,text:async()=>FRESH_PAGE};};
   const heads=headings('Accounts'), roleHeads=headings('Roles');
   check(cell===row.cells[2] && row.cells[1].contains(label()) && heads[1]==='account' && heads[2]==='' && heads[3]==='left',
    'the swatch column without a heading sits between account and left');
-  check(heads.slice(4,12).join(',')==='Fable left,used / hour,empty at,role,,next,weekly reset,resets',
+  check(heads.slice(4,13).join(',')==='Fable left,used / hour,empty at,role,,next,weekly reset,resets,Fable resets',
    'Accounts keeps the quota, role, and reset columns in order');
   check(roleHeads.map(head=>head.trim()).join(',')==='role,,max context,busy, last 24 h,account,next,busy,idle,total',
    'Roles shows the role, max context, its busy line, account, next and counts');

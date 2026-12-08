@@ -26,7 +26,7 @@ from scripts.buildlog import record, store
 from scripts.buildlog.store import host_name
 from scripts.copies import copies
 from scripts.copies.workspace_test_support import registered_workspace
-from scripts.build_queue import admission_client, first_step, placement, queue_wait
+from scripts.build_queue import admission_client, admission_records as records, first_step, placement, queue_wait
 from scripts.build_queue.admission_wire import RunIdentity
 from scripts.lib.build_steps import GATE_RESULT_UNKNOWN_STATUS, MAC_LINUX_PRELAUNCH_REFUSED_STATUS
 from scripts.lib.git_test_support import NO_DETACHED_MAINTENANCE
@@ -1093,6 +1093,22 @@ class TypeCheckVerbTests(unittest.TestCase):
         self.assertIs(merge, copies.NO_MERGE)
         self.assertEqual(args.owner, copies.fallback_owner("nightly"))
         self.notice().assert_not_called()
+
+    def test_the_queue_steps_name_the_nightly_owner(self) -> None:
+        # A timer job sets no owner variable; the queue refuses a step that does not say who started it.
+        named: list[records.QueueCaller | records.OwnerNotGiven] = []
+
+        def run_copy(*_: object) -> int:
+            named.append(records.request_owner(str(self.source)))
+            return 0
+
+        with (mock.patch.object(copies, "run_copy", side_effect=run_copy),
+              mock.patch.dict(os.environ, dict.fromkeys(records.OWNER_VARIABLES, "")),
+              mock.patch.object(records, "family_owner",
+                                return_value=records.OwnerNotGiven("systemd · claude-nightly.service"))):
+            self.assertEqual(self.type_check(), 0)
+            self.assertEqual(os.environ["CLAUDE_SESSION_NAME"], "")
+        self.assertEqual(named, [records.QueueCaller("", copies.fallback_owner("nightly"), "")])
 
     def test_a_red_result_sends_no_second_notice(self) -> None:
         with mock.patch.object(copies, "run_copy", return_value=1):

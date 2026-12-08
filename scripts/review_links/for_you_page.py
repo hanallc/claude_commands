@@ -7,12 +7,14 @@ import re
 import time
 from collections.abc import Mapping
 from dataclasses import replace
+from datetime import tzinfo
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 from scripts.for_you.action import SERVICE_REQUESTER_KEYS, ActionListItem
 from scripts.lib import conf
-from scripts.production import producer_map, staff, the_list
+from scripts.lib.user_zone import shown_time, user_zone
+from scripts.production import producer_map, refused_actions, staff, the_list
 from scripts.review_links import change_browser, change_page, for_you, item_links, page_frame, page_version, staff_names
 
 PAGE_PATH = "/console/for-you.html"
@@ -29,12 +31,11 @@ def requester_fields(row: for_you.ForYouRow, names: staff_names.StaffNames,
     if not fields:
         fields.append(('Requester', html.escape(row.requested_by or 'Not recorded')))
     if isinstance(row.item, ActionListItem):
-        label = f'item {row.item.number}'
+        label = f'#{row.item.number}'
         target = targets.get(row.item.number)
         if target is not None:
             href = page_frame.STUDIO_PAGE_PATH + target.fragment(only_item=True)
-            label = (f'<a class="list-number-reference" data-review-item-link="" aria-haspopup="dialog"'
-                     f' href="{html.escape(href)}">{label}</a>')
+            label = item_links.studio_dialog_link(href, label, style=' class="list-number-reference"', review_overlay=True)
         fields.append(('Item', label))
     return fields
 
@@ -42,7 +43,10 @@ def requester_fields(row: for_you.ForYouRow, names: staff_names.StaffNames,
 def _item_targets(rows: tuple[for_you.ForYouRow, ...],
                   members: staff.StaffSnapshot) -> Mapping[int, item_links.ItemLinkTarget]:
     """Read only the List items that the open actions name."""
-    identities = frozenset(f"L{row.item.number}" for row in rows if isinstance(row.item, ActionListItem))
+    numbers = {row.item.number for row in rows if isinstance(row.item, ActionListItem)}
+    numbers.update(number for row in rows if row.key.startswith("question/")
+                   for number in item_links.reference_numbers(_refusal_body(row.reason)))
+    identities = frozenset(f"L{number}" for number in numbers)
     if not identities:
         return item_links.NO_ITEM_TARGETS
     aliases: dict[Path, list[staff.StaffId]] = {}
@@ -52,7 +56,16 @@ def _item_targets(rows: tuple[for_you.ForYouRow, ...],
 
 def question_link(row: for_you.ForYouRow) -> str:
     if not row.question_href and row.key.startswith("question/"):
-        return '<p role="status">The Studio question is not ready.</p>'
+        minutes = refused_actions.retry_minutes()
+        off = "The retry is off." if minutes is refused_actions.RetryState.OFF else ""
+        if row.filing_failures >= refused_actions.filing_failure_limit():
+            state = " " + off if off else ""
+            return ('<p role="status">This question cannot be filed in Studio. '
+                    f'Ask the showrunner to check the refusal scan, or close this item.{state}</p>')
+        retry = off or ("It is tried again each minute." if minutes == 1 else
+                 f"It is tried again every {minutes} minutes." if isinstance(minutes, int) else
+                 "Ask the showrunner to check the refusal scan.")
+        return f'<p role="status">This question is not ready to answer yet. {retry}</p>'
     address = urlsplit(row.question_href)
     if not (address.netloc or address.scheme) and address.path in ("/console/list.html", page_frame.STUDIO_PAGE_PATH):
         item = parse_qs(address.fragment).get("item", [""])[0]
@@ -73,22 +86,26 @@ def question_link(row: for_you.ForYouRow) -> str:
 
 def _refusal_body(text: str) -> str:
     """Render the stored command with the shared question renderer and code block."""
+    def prose(part: str) -> str:
+        return change_browser.paragraph_text_html(REFUSAL_HEADING.sub(r"### \1", part))
+
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
     lead, _, following = text.partition("\n\n")
     command, _, context = following.partition("\n\n")
     lines = command.splitlines()
-    content = ""
+    content: list[str] = []
     if lines and all(line.startswith("    ") for line in lines):
-        content = change_browser.question_paragraphs(lead)
-        content += page_frame.copy_code_block("\n".join(line[4:] for line in lines))
+        content.append(change_browser.question_paragraphs(lead))
+        content.append(page_frame.copy_code_block("\n".join(line[4:] for line in lines)))
         text = context
-    body = change_browser.question_paragraphs(REFUSAL_HEADING.sub(r"### \1", text))
-    return f'<div class="for-you-question">{content}{body}</div>'
+    content.append(page_frame.render_code_blocks(text, prose))
+    return '<div class="for-you-question">' + "".join(content) + '</div>'
 
 
 def card(row: for_you.ForYouRow, *,
          names: staff_names.StaffNames | staff_names.NameReading = staff_names.NameReading.CURRENT,
          targets: Mapping[int, item_links.ItemLinkTarget] = item_links.NO_ITEM_TARGETS,
-         producers: producer_map.ProducerMapSnapshot | None = None) -> str:
+         producers: producer_map.ProducerMapSnapshot | None = None, zone: tzinfo | None = None) -> str:
     """Show the action details and the command in two columns."""
     if (decision := row.decision) is not None:
         sentences = (("You approve:", decision.approves), ("After you say go:", decision.after_go),
@@ -97,14 +114,14 @@ def card(row: for_you.ForYouRow, *,
                         for label, sentence in sentences)
         details = f'<div class="for-you-facts">{lines}</div>'
     elif row.key.startswith("question/"):
-        details = _refusal_body(row.reason)
+        details = item_links.link_html(_refusal_body(row.reason), targets.get, item_links.ItemLinkLocation.REVIEW_DIALOG)
     else:
         reasons = dict.fromkeys(request.reason for request in row.requests if request.reason)
         reason = "\n".join(reasons) or row.reason
         details = f'<p>{html.escape(reason)}</p>'
     body = f'<div><h2>{html.escape(row.title)}</h2>{details}'
     clear_attr = ""
-    metadata = ""
+    fields: list[tuple[str, str]] = []
     if row.kind == "action":
         names = staff_names.for_page(names, staff.StaffSnapshot(()))
         reference = row.requester_reference or row.requested_by
@@ -114,13 +131,30 @@ def card(row: for_you.ForYouRow, *,
                 chain = for_you.requester_chain(member, names.members, producers=producers)
                 row = replace(row, requester_chain=chain)
         fields = requester_fields(row, names, targets)
-        if fields:
-            metadata = '<dl class="for-you-requesters">' + "".join(
-                f"<dt>{label}</dt><dd>{value}</dd>" for label, value in fields) + "</dl>"
+    requested = "Not recorded"
+    if row.created_at:
+        zone = zone or user_zone()
+        if (moment := row.request_time(zone)) is not None:
+            try:
+                label = shown_time(moment, zone, labeled=True)
+            except OverflowError:
+                pass
+            else:
+                requested = f'<time datetime="{moment.isoformat()}">{html.escape(label)}</time>'
+    fields.append(("Requested", requested))
+    metadata = '<dl class="for-you-requesters">' + "".join(
+        f"<dt>{label}</dt><dd>{value}</dd>" for label, value in fields) + "</dl>"
     focus_attr = (f' data-list-item-focus="{html.escape(row.key, quote=True)}" tabindex="-1"'
                   if row.is_question_card or isinstance(row.item, ActionListItem) else "")
+    card_id = row.clear_id
     if row.is_question_card:
-        body += f'</div><div>{question_link(row)}{metadata}</div>'
+        close = ""
+        if close_id := row.refusal_close_id:
+            card_id = close_id
+            clear_attr = f' data-clear-id="{html.escape(card_id, quote=True)}"'
+            close = ('<div class="for-you-close"><button type="button" class="button-outline" '
+                     'data-for-you-clear data-for-you-close>Close item</button></div>')
+        body += f'</div><div>{question_link(row)}{metadata}{close}</div>'
     else:
         where = (f"Type this in the {row.tab} tab." if row.tab else row.card_kind.direction
                  or ("Run " + for_you.machine_location(row.machine) + (f" in {row.cwd}." if row.cwd else ".")))
@@ -130,7 +164,7 @@ def card(row: for_you.ForYouRow, *,
                  + f'<div><p class="for-you-instruction">{html.escape(where)}</p>'
                  + page_frame.copy_code_block(row.command) + metadata + '</div>')
         clear_attr = f' data-clear-id="{html.escape(row.clear_id, quote=True)}"'
-    revision = hashlib.sha256((row.clear_id + "\0" + body).encode()).hexdigest()
+    revision = hashlib.sha256((card_id + "\0" + body).encode()).hexdigest()
     return (f'<article class="for-you-card" data-action="{html.escape(row.key, quote=True)}"'
             + clear_attr + focus_attr
             + f' data-card-revision="{revision}">{body}</article>')
@@ -182,7 +216,8 @@ def _render(snapshot: for_you.ForYouSnapshot | None, started: float, read_at: fl
                 producers = producer_map.read_rows()
             except (OSError, conf.Unusable):
                 producers = producer_map.ProducerMapSnapshot({})
-            cards = ''.join(card(row, names=names, targets=targets, producers=producers) for row in rows)
+            zone = user_zone() if any(row.created_at for row in rows) else None
+            cards = ''.join(card(row, names=names, targets=targets, producers=producers, zone=zone) for row in rows)
         show_empty = count.value == 0 and not show_partial
     else:
         heading = heading.replace('data-page-facts', f'data-page-facts data-read-error="{READ_ERROR}"', 1)
@@ -227,6 +262,7 @@ padding:20px 22px;border-radius:12px;border:1px solid var(--line);background:var
  margin:12px 0;color:var(--ink);font-size:13px}
 .for-you-requesters dt{color:var(--ink-3)}
 .for-you-requesters dd{margin:0;overflow-wrap:anywhere}
+.for-you-requesters dd:last-child{color:var(--ink-3);white-space:nowrap}
 .for-you-notice{margin:16px 0 0;color:var(--warn,var(--ink))}
 .for-you-close{display:flex;flex-wrap:wrap;align-items:center;gap:9px;margin-top:5px;color:var(--ink-2);font-size:13px}
 .for-you-close button{min-height:0;margin:0;padding:3px 9px;border-radius:9px;line-height:18px;font-family:inherit;font-size:inherit;
@@ -296,22 +332,23 @@ SCRIPT = r'''(() => {
   const card=button.closest('[data-clear-id]'),id=card.dataset.clearId;
   if(pending.has(id) || cleared.has(id)) return;
   const title=card.querySelector('h2').textContent;
+  const closing=button.hasAttribute('data-for-you-close');
   notice.hidden=true;notice.textContent='';
   pending.add(id);drawCards();
   try{
    const response=await heldFetch('/console/for-you-clear',{
     method:'POST',body:new URLSearchParams({token:cards.dataset.clearToken,card:id}),
-    requestTimeoutSeconds:pageRequestSeconds(),undoText:'Cleared.',
+    requestTimeoutSeconds:pageRequestSeconds(),undoText:closing ? 'Closed.' : 'Cleared.',
    },null);
    if(!response.ok){
     const reply=await response.json().catch(()=>null);
-    throw new Error(reply?.reason || 'The clear failed.');
+    throw new Error(reply?.reason || (closing ? 'The close failed.' : 'The clear failed.'));
    }
    cleared.add(id);
    void live.refresh(true);
   }catch(error){
    if(!(error instanceof SendUndone)){
-    notice.textContent='Could not clear '+title+'. '+(error.message || 'Try again.');
+    notice.textContent=(closing ? 'Could not close ' : 'Could not clear ')+title+'. '+(error.message || 'Try again.');
     notice.hidden=false;
    }
   }finally{

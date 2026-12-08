@@ -205,23 +205,16 @@ class CappedLane:
     count: int
 
 
-@dataclass(frozen=True)
-class UnlimitedLane:
-    pass
+type LaneLimit = ClosedLane | CappedLane
 
 
-type LaneLimit = ClosedLane | CappedLane | UnlimitedLane
-
-
-def lane_count(limit: LaneLimit) -> int | None:
+def lane_count(limit: LaneLimit) -> int:
     """Convert a lane to the count used in existing queue records and page data."""
     match limit:
         case ClosedLane():
             return 0
         case CappedLane(count):
             return count
-        case UnlimitedLane():
-            return None
 
 
 def lane_key(target: str, repository: str, *, gpu_tests: bool = False) -> str:
@@ -244,10 +237,8 @@ def lane_limit(registry: conf.ConfigRead, target: str, repository: str, *, gpu_t
         if raw not in {"0", "1"} and (target == "mac"
                 or registered_gate_guest(registry, target, repository)):
             raise ValueError("expected 0 or 1")
-        if raw == "unlimited":
-            return UnlimitedLane()
         if not raw.isascii() or not raw.isdecimal():
-            raise ValueError("expected 0, a positive integer, or unlimited")
+            raise ValueError("expected 0 or a positive integer")
         count = int(raw)
         return CappedLane(count) if count else ClosedLane()
 

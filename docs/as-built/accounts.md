@@ -260,8 +260,10 @@ Claude groups can share an account.
 Codex producers use the workers account.
 Claude producers use the producers account when it has a selection.
 They use the showrunners account until the first producers selection.
-`producer_defaults.model` in `config/models.conf` selects the family, model, and effort of all producers.
-`[compact_windows]` sets the Claude auto-compact window by role when an account move starts a session.
+Until the 6b publication, `[producer_defaults] model` selects the producer default.
+After publication, `[roles] producer.model` selects the producer default.
+When an account move starts a Claude session, it uses the role window from `[compact_windows]` until publication.
+After publication, it uses the role's `.compact_window` setting in `[roles]`.
 The Roles table shows each role's compaction point in whole thousands of tokens.
 The tooltip shows the exact window and compaction point.
 The pencil opens the max context editor.
@@ -325,8 +327,10 @@ Recorded provider refusals block a destination until the refusal resolves.
 A refusal for one model family blocks only work of that family.
 When the family is not known, any unresolved family refusal blocks the destination.
 `group_family()` reads a group's family from the staff model setting in `config/models.conf`.
-The producers use `producer_defaults.model`.
-Unit directors and showrunners use `director` and `showrunner` in `[production.claude]`.
+Until the 6b publication, it reads `[producer_defaults] model` for producers.
+It reads `[production.claude] director` for units and `[production.claude] showrunner` for showrunners.
+After publication, it reads `producer.model`, `unit.model`, and `showrunner.model` in `[roles]`.
+A named model row in `[roles]` uses `role.instance.model`.
 An unreadable setting gives an unknown family.
 Fable work needs room in the all-model weekly window and the Fable weekly window.
 This rule also applies to a group that launches Fable and other models.
@@ -605,6 +609,10 @@ The Mac forwards edits instead of maintaining a second queue.
 Without a queued workers move, a quota refusal can select another Codex account when the workers account cannot work.
 Credit policy determines whether an exhausted account can continue.
 Worker assignment fallback to Claude remains separate from the selected Codex account.
+`codex_workers.move_to_claude` in `config/accounts.conf` controls that fallback.
+The shipped value and the absent default are `off`.
+Set the key to `on` to restore the previous automatic fallback for live roles.
+With `off`, the quota pass keeps the saved family and follows the no-worker mode rules below.
 Routing returns only when the selected Codex account can work and its refusal has resolved.
 An owned workers refusal checks `codex_can_work` before it selects another account or routes work to Claude.
 Remaining allowance or a positive balance with credits on keeps the current account working.
@@ -868,11 +876,18 @@ If a reading has no reset time, Clear keeps the last reset time in the account's
 The server keeps the clear records in `console/.accounts-quota-cleared.json` under the review root.
 If the file is malformed, the table shows the problem, the sidebar hides the icon and Clear refuses to write.
 The Accounts table shows the account, quota, usage rate, run-out time, role, next move, weekly reset, available resets, and credit settings.
-The **resets** column shows the saved Fable reset count for Claude and the available reset credits for Codex.
-A dash means the count is unknown.
+The **resets** column shows the saved normal reset count for Claude and the available reset credits for Codex.
+The **Fable resets** column shows the saved Fable reset count for Claude and a dash for Codex.
+Both columns align the counts to the right and sort them as numbers.
+A dash indicates an unavailable count. A zero indicates a known count of zero.
 The Claude usage request includes `cedar_ember=1`.
-The reader sums `resets_left` for grants with `gives_back_weekly` set to `true`.
-It saves the count with the usage reading.
+The reader sums `resets_left` for grants of type `weekly` to get the normal count.
+It sums `resets_left` for grants of type `full` to get the Fable count.
+A grant without a recognized type makes both counts unavailable.
+An empty grant list gives two zero counts.
+An invalid count for a recognized type makes only that count unavailable.
+The usage report carries both counts. The store omits each unavailable count.
+Older readings contain only the Fable count.
 The Enabled column has a switch for each numbered Claude or Codex account.
 The Claude switch changes `claude_credit_accounts` in `config/accounts.conf`.
 At current weekly zero with credits off, the quota pass checks prepared group moves before it stops Claude.
@@ -1132,6 +1147,9 @@ The Claude Stop dispatcher repeats the check if startup ran before staff bound t
 `staff.record_start()` checks the process generation and clears an older exit for the current session under the row lock.
 A resume in the current pane clears the exit before exec and restores it if exec fails.
 A confirmed producer resume or bulk restart also clears the producer's exit.
+An active producer records a dated start from a native hook only when its staff name starts with `i1716-`.
+The Claude takeover checks the saved owner generation only for a test director.
+For a live director, confirmation updates the staff row only when the current session changes.
 
 A live member has one flat account pin in `groups.json` under `member_pins`.
 The pin uses the staff ID and the current group selection.
