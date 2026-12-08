@@ -1379,7 +1379,7 @@ def refuse_live_role_home(destination: Path) -> None:
                 parts = candidate.relative_to(base).parts
                 if parts and re.fullmatch(r"\.(claude|codex)[0-9]*", parts[0]):
                     raise HookError(f"{destination}: private role settings cannot use a live account home")
-    fixture_root = os.environ.get("HELD_DESIGN_TEST_ROOT")
+    fixture_root = os.environ.get("HELD_DESIGN_FIXTURE_STATE_ROOT")
     root = Path(fixture_root).resolve() if fixture_root else home
     fixture = root in home.parents and resolved.is_relative_to(root)
 
