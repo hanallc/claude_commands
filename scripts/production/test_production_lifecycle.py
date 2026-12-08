@@ -51,7 +51,7 @@ from scripts.production.staff_test_support import StaffTestCase, unit_membership
 from scripts.production.production_lifecycle_test_support import LifecycleFixture
 from scripts.production.merge_checkpoint_test_support import save_promotion_verdict
 from scripts.production.cli_fixture import invoke_cli, production_paths
-from scripts.lib import build_folders, conf, finished_output, land_main, origin_deletion
+from scripts.lib import build_folders, conf, finished_output, land_main, machines, origin_deletion
 from scripts.lib.atomic_file import prepared_replacement
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lib.socket_test_support import short_socket_directory
@@ -160,7 +160,9 @@ class LifecycleTests(LifecycleFixture):
         self.env["CLAUDE_CODE_SESSION_ID"] = executor.current_session
         from_agent = self.run_lifecycle("approve-move", *approval_args)
         self.assertNotEqual(from_agent.returncode, 0, from_agent.stdout)
-        self.assertIn("approve-move: Run it in a Ghostty window that you open, or in your ssh login to natedev. "
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            home = next(host.alias for host in machines.workstations() if host.platform == "linux")
+        self.assertIn(f"approve-move: Run it in a Ghostty window that you open, or in your ssh login to {home}. "
                       + "A herdr or tmux pane is refused.", from_agent.stdout + from_agent.stderr)
         self.assertEqual(approval_path.read_bytes(), original_approval)
         for caller, changes, diagnostic in (

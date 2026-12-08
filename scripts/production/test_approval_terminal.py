@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from typing import final, override
 from unittest import mock
 
+from scripts.lib import machines
 from scripts.production import approval_terminal, production_lifecycle
 from scripts.production.production_doc import Refusal
 
@@ -21,7 +22,8 @@ _GHOSTTY = f"{_APP}/app-com.mitchellh.ghostty.service"
 _SURFACE = f"{_APP}/app-ghostty-surface-transient-30.scope"
 _LOGIN = f"{_USER}/session-188.scope"
 _TTY = os.makedev(136, 31)
-_REFUSAL = r"Run it in a Ghostty window that you open, or in your ssh login to natedev\. A herdr or tmux pane is refused\."
+_HOME_MACHINE = "fixture-linux"
+_REFUSAL = rf"Run it in a Ghostty window that you open, or in your ssh login to {_HOME_MACHINE}\. A herdr or tmux pane is refused\."
 
 
 @final
@@ -30,6 +32,9 @@ class ApprovalTerminalTests(unittest.TestCase):
 
     @override
     def setUp(self) -> None:
+        _ = self.enterContext(mock.patch.object(machines, "workstations", return_value=(
+            machines.Workstation("fixture-laptop", "darwin", ()), machines.Workstation(_HOME_MACHINE, "linux", ()),
+        )))
         self.proc = Path(self.enterContext(tempfile.TemporaryDirectory())) / "proc"
         self.proc.mkdir()
         self._process(40, 30, 30, _SURFACE, "python3")

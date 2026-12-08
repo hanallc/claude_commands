@@ -47,7 +47,7 @@ from scripts.production.production_names import (
 )
 from scripts.lib.atomic_file import prepared_replacement, sync_folder, write_text_atomic
 from scripts.lib.process_failure import failure_detail
-from scripts.lib import berth_board
+from scripts.lib import berth_board, machines
 from scripts.worktree import worktree_records, worktrees
 from scripts.worktree.worktrees import main_checkout, release_worktree_pair
 
@@ -281,7 +281,11 @@ def locked_move(owner: staff.StaffRow) -> Generator[Path]:
 
 def require_approval_terminal(action: str = "approve-move") -> None:
     if staff.caller_identity() or os.environ.get("CLAUDECODE") or not approval_terminal.is_user_terminal():
-        raise Refusal(f"{action}: Run it in a Ghostty window that you open, or in your ssh login to natedev. "
+        try:
+            home = next((host.alias for host in machines.workstations() if host.platform == "linux"), "the home machine")
+        except conf.Unusable:
+            home = "the home machine"
+        raise Refusal(f"{action}: Run it in a Ghostty window that you open, or in your ssh login to {home}. "
                       + "A herdr or tmux pane is refused.")
 
 
