@@ -40,7 +40,7 @@ from urllib.parse import SplitResult, parse_qs, parse_qsl, unquote, urlencode, u
 # Detect file changes before the first stamp, including changes during imports.
 STARTED_NS = time.time_ns()
 
-from scripts.accounts import moves
+from scripts.accounts import accounts, moves
 from scripts.disks import disks_page, sessions
 from scripts.aws_target import aws_page, machines_page, quota_amounts
 from scripts.build_queue import admission_client, admission_protocol as admission, kill_action, memory_feed, memory_files
@@ -1898,8 +1898,24 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 self.json_response(200, {**payload, **extra})
             return None
         if route.path == accounts_page.PAGE_PATH:
+            if route.query == "view=move-data":
+                self.accounts_move_data()
+                return None
             try:
-                content = cast(ReviewLinksServer, self.server).accounts_cache.get()
+                if route.query == "view=move-form":
+                    with server.staff_read_scope():
+                        record = staff.initial_snapshot()
+                        jobs = accounts_page.DocumentJobSessions(record, console.accounts_document_observations(record))
+                        content = accounts_page.page(document_jobs=jobs,
+                                                     profile_revision=accounts_page.NextJobProfileRevision.UNVERSIONED)
+                else:
+                    content = server.accounts_cache.get()
+                notes = console.accounts_move_notes()
+                if notes:
+                    warning = '<section class="card" aria-label="Accounts warnings">' + "".join(
+                        f'<p class="warning">{html.escape(note)}</p>' for note in notes) + '</section>'
+                    marker = b'<div data-accounts>'
+                    content = content.replace(marker, marker + warning.encode(), 1)
             except (OSError, ValueError) as error:
                 print(f"review-links accounts: {error}", file=sys.stderr)
                 self.html_response(503, change_page.document("<p>The Accounts page is not available.</p>"))
@@ -4294,8 +4310,64 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         print(f"review-links accounts POST: {reason}", file=sys.stderr)
         self.json_response(status, response)
 
+    def accounts_move_data(self) -> None:
+        server = cast(ReviewLinksServer, self.server)
+        try:
+            with server.staff_read_scope():
+                payload = console.accounts_move_data()
+        except (OSError, ValueError, staff.StaffRefused) as error:
+            print(f"review-links Accounts move data: {error}", file=sys.stderr)
+            self.json_response(503, {"reason": "The Accounts move data could not be read."})
+        else:
+            self.json_response(200, payload)
+
+    def accounts_profile_post(self, query: str) -> None:
+        if not self.same_origin(required=True):
+            self.accounts_post_failure(403, "Invalid Accounts form origin.", {"state": "refused"})
+            return
+
+        def unique_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
+            fields = dict(pairs)
+            if len(fields) != len(pairs):
+                raise ValueError("Send each Accounts move field once.")
+            return fields
+
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            if query or not 0 < length <= 4096:
+                raise ValueError("Use the Accounts move form without a query.")
+            request = console.accounts_move_request(cast(object, json.loads(
+                self.rfile.read(length).decode("utf-8"), object_pairs_hook=unique_fields)))
+        except (ValueError, RecursionError) as error:
+            self.accounts_post_failure(400, str(error), {"state": "refused", "reason": str(error)})
+            return
+
+        server = cast(ReviewLinksServer, self.server)
+        try:
+            payload = console.accounts_move(request)
+        except (ValueError, OSError, accounts.AccountsError, staff.StaffRefused, subprocess.SubprocessError) as error:
+            reason = str(error)
+            try:
+                pending = console.pending_accounts_move(request, reason)
+            except OSError as read_error:
+                self.accounts_post_failure(503, str(read_error), {"state": "unknown", "reason": reason})
+                return
+            if pending is None:
+                refusal = isinstance(error, (ValueError, staff.StaffRefused, accounts.AccountsError))
+                status = (409 if request.action is console.AccountsMoveAction.SUBMIT else 400) if refusal else 503
+                self.accounts_post_failure(status, reason, {"state": "refused", "reason": reason})
+                return
+            payload = pending
+        if request.action is console.AccountsMoveAction.SUBMIT:
+            server.accounts_cache = AccountsPageCache()
+            server.clear_staff_snapshot()
+        self.json_response(200, payload)
+
     def accounts_post(self, query: str) -> None:
         """Apply one Accounts page action."""
+        if self.headers.get_content_type() == "application/json":
+            self.accounts_profile_post(query)
+            return
         color_fields = {"key", "value"}
         quota_fields = {"quota_account", "quota_level", "quota_reset"}
         retry_fields = {"retry_move", "member"}
