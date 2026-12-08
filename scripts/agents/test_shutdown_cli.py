@@ -409,6 +409,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
               mock.patch.object(stop_resume, "stop", return_value=stop_resume.Stopped(member.current_session, 123)) as stop,
               mock.patch.object(herdr, "read_conversation", return_value=herdr.StoppedConversation()),
               mock.patch.object(restart, "profile_switch_pane", return_value=pane) as reserve,
+              mock.patch.object(fixture.client, "command_terminal", return_value="terminal-w1:p6"),
               mock.patch.object(restart, "start_profile_destination", side_effect=start),
               mock.patch.object(restart, "resume_profile_work", return_value=herdr.PromptSubmitted(datetime.now(timezone.utc)))):
             code, output, errors = self.invoke(arguments)
@@ -507,7 +508,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
 
     def check_combined_director_submission(self, kind: staff.Kind) -> None:
         from scripts.accounts import moves, role_map
-        from scripts.agents.test_set_model import SetModelTests
+        from scripts.agents.test_set_model import FakeHerdr, SetModelTests
         from scripts.lib import conf_fixture
         from scripts.lib.fixture_test_support import set_up_fixture
 
@@ -586,6 +587,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
               mock.patch.object(herdr, "read_conversation", return_value=herdr.StoppedConversation()),
               mock.patch.object(stop_resume, "stop", side_effect=stop_source),
               mock.patch.object(restart, "profile_switch_pane", return_value="fixture:p2"),
+              mock.patch.object(FakeHerdr, "command_terminal", return_value="terminal-fixture:p2"),
               mock.patch.object(restart, "start_profile_destination", side_effect=start_destination),
               mock.patch.object(restart, "resume_profile_work", side_effect=accept_work),
               mock.patch.object(pane_launch, "staff_admitted", return_value=director),

@@ -2442,6 +2442,7 @@ class HeldForTicketTests(unittest.TestCase):
               mock.patch.object(accounts, "check_profile_switch_account", return_value=account),
               mock.patch.object(restart, "prepare_profile_switch", return_value=launch),
               mock.patch.object(restart, "profile_switch_pane", return_value="fixture:p1"),
+              mock.patch.object(herdr.Herdr, "command_terminal", return_value="terminal-fixture:p1"),
               mock.patch.object(restart, "start_profile_destination", side_effect=prove_destination),
               mock.patch.object(restart, "resume_profile_work", side_effect=accept_work),
               mock.patch.object(phase_reservation, "create_text_atomic", side_effect=bind_then_exit),

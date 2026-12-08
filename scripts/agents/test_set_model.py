@@ -1158,6 +1158,7 @@ class SetModelTests(unittest.TestCase):
               patch.object(state_backup_peer, "preflight_for_switch", return_value=None),
               patch.object(state_backup_peer, "export_for_switch", return_value=None),
               patch.object(restart, "profile_switch_pane", side_effect=["w1:p6", "w1:p2"]),
+              patch.object(fixture.client, "command_terminal", side_effect={"w1:p6": "terminal-w1:p6", "w1:p2": "terminal-w1:p2"}.get),
               patch.object(restart, "start_profile_destination", new=start),
               patch.object(restart, "resume_profile_work", return_value=herdr.PromptSubmitted(datetime.now(timezone.utc)))):
             preview = accounts.preview_move(scope, target, request)
@@ -1222,6 +1223,7 @@ class SetModelTests(unittest.TestCase):
         with (patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry)}),
               patch.object(stop_resume, "stop", side_effect=stop),
               patch.object(restart, "profile_switch_pane", return_value="w1:p2"),
+              patch.object(fixture.world, "command_terminal", return_value="terminal-w1:p2"),
               patch.object(restart, "start_profile_destination", side_effect=start),
               patch.object(restart, "resume_profile_work", return_value=herdr.PromptSubmitted(at)) as resume,
               patch.object(state_backup_peer, "preflight_for_switch", return_value=None),
@@ -1622,9 +1624,13 @@ class SetModelTests(unittest.TestCase):
         def reserve(launch: restart.ProfileSwitchLaunch, _client: herdr.Herdr) -> str:
             return f"pane-{launch.member.name}"
 
+        def fixture_terminal(pane: str) -> str:
+            return f"terminal-{pane}"
+
         with (patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry)}),
               patch.object(stop_resume, "stop", side_effect=stop) as signal,
               patch.object(restart, "profile_switch_pane", side_effect=reserve),
+              patch.object(fixture.world, "command_terminal", side_effect=fixture_terminal),
               patch.object(restart, "start_profile_destination", side_effect=start),
               patch.object(fixture.world, "pane_activity", return_value=herdr.PaneRunning(("codex",))),
               patch.object(restart, "resume_profile_work", side_effect=resume),
