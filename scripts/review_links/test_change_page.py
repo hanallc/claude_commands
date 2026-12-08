@@ -1752,7 +1752,7 @@ class ChangePageTests(unittest.TestCase):
                 self.assertFalse(second.exists())
                 self.assertEqual(review_link.review_root(), second)
 
-    def test_bare_command_prints_the_console_link_with_changes_selected(self) -> None:
+    def test_bare_command_prints_the_console_link_and_old_changes_address_redirects(self) -> None:
         configuration = self.temporary / "config"
         _ = write_config_fixture(configuration / "console.conf",
             "page.review.title=Review\npage.review.url=python:scripts.review_links.review_page:page_url\n"
@@ -1771,7 +1771,7 @@ class ChangePageTests(unittest.TestCase):
         token = manifest.read_bytes()
         self.assertEqual(manifest.stat().st_mode & 0o777, 0o600)
         redirect = self.http_request("/console/changes.html", {})
-        self.assertEqual((redirect.status, redirect.location), (303, "/console/review.html?type=change"))
+        self.assertEqual((redirect.status, redirect.location), (303, "/console/review.html"))
         changes = self.legacy_browser_reply("/console/changes.html")
         self.assertIn("if(parent!==window) parent.postMessage('console-place',location.origin);", changes.body)
         self.assertIn("const hidden=()=>document.visibilityState!=='visible' || window.frameElement?.hidden===true;", changes.body)
