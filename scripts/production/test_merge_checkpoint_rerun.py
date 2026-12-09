@@ -8,6 +8,7 @@ import json
 from collections.abc import Callable
 from contextlib import AbstractContextManager, redirect_stdout
 from dataclasses import replace
+from datetime import datetime
 from io import StringIO
 from pathlib import Path
 import runpy
@@ -149,7 +150,10 @@ from scripts.production import change_review, merge_checkpoint, staff
     def assert_review_recovered(self, stop: str) -> None:
         review, checkpoint = self.review_checkpoint("First change | Open first | First result", "Second change | Open second | Second result")
         snapshot = self.save_case()
-        # Use the same review timestamp after the interruption.
+        # One clock for every row time: the rows added before the push (this process) and the
+        # publisher (its own process) both read GIT_COMMITTER_DATE, so a minute boundary changes no row.
+        _ = self.enterContext(patch.object(change_review, "now",
+                                           return_value=datetime.fromisoformat(self.env["GIT_COMMITTER_DATE"])))
         _ = self.enterContext(self.review_publisher("""\
 with patch.object(change_review, "now", return_value=datetime.fromisoformat(os.environ["GIT_COMMITTER_DATE"])):
     raise SystemExit(merge_checkpoint._publish_review_command(sys.argv[2:]))
