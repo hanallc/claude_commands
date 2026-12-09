@@ -3622,6 +3622,31 @@ class LaunchDestinationTests(StaffTestCase):
                 self.assertEqual(prepared.env, expected)
                 self.assertEqual(prepared.unset_environment & removed, removals)
 
+    def test_a_long_environment_with_a_quote_reaches_the_pane_shell(self) -> None:
+        value = "it's " + "x" * 20_000
+        environment = {"PATH": os.defpath, "LONG_FIXTURE": value}
+        client = Mock(spec=herdr.Herdr)
+        cast(Mock, client.panes).return_value = [{"pane_id": "launched-pane", "terminal_id": "terminal"}]
+        typed: list[str] = []
+        sourced: list[str] = []
+
+        def run_in_pane(_pane: str, command: list[str], **_options: str) -> None:
+            typed.append(shlex.join(command))
+            sourced.append(Path(command[1]).read_text(encoding="utf-8"))
+
+        cast(Mock, client.run_in_pane).side_effect = run_in_pane
+        with (patch.object(herdr, "Herdr", return_value=client),
+              patch.object(herdr, "start_agent", return_value=herdr.PromptSubmissionNotRequired())):
+            _ = herdr.launch_prepared_agent("agents", herdr.ExistingPane("launched-pane", "terminal"),
+                herdr.PreparedAgentEnvironment(self.root, environment), "codex", [],
+                herdr.NoOpeningPrompt(), 5000, agent="existing")
+        self.assertLess(len(typed[0]), 512)
+        self.assertFalse(Path(shlex.split(typed[0])[1]).exists())
+        shell = subprocess.run([shutil.which("zsh") or "/bin/zsh", "-dfi"],
+            input=f'{sourced[0]}\nprint -r -- "$LONG_FIXTURE"\n', cwd=self.root,
+            env={**environment, **fixture_zsh_environment()}, capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
+        self.assertIn(value, shell.stdout.splitlines(), shell.stderr)
+
     def test_every_launch_keeps_the_shell_after_the_agent_returns(self) -> None:
         for kind in ("claude", "codex"):
             purposes = ("worker", "unit", "side", "existing") if kind == "codex" else ("worker", "unit", "side")
@@ -3645,6 +3670,12 @@ class LaunchDestinationTests(StaffTestCase):
                         client = Mock(spec=herdr.Herdr)
                         cast(Mock, client.result).return_value = {"pane": {"pane_id": "launched-pane"}}
                         cast(Mock, client.panes).return_value = [{"pane_id": "launched-pane", "terminal_id": "terminal"}]
+                        sourced: list[str] = []
+
+                        def source(_pane: str, command: list[str], **_options: str) -> None:
+                            sourced.append(Path(command[1]).read_text(encoding="utf-8"))
+
+                        cast(Mock, client.run_in_pane).side_effect = source
                         with (patch.dict(os.environ, inherited if purpose == "side" else {}),
                               patch.object(herdr, "Herdr", return_value=client),
                               patch.object(herdr, "open_tab", return_value="launched-pane") as opened,
@@ -3658,9 +3689,7 @@ class LaunchDestinationTests(StaffTestCase):
                         if kind == "codex" and isinstance(destination, herdr.SplitPane):
                             options = cast(tuple[str, ...], cast(Mock, client.result).call_args.args)
                             self.assertFalse(any(option.startswith(("TMPDIR=", "CLAUDE_SESSION_FOLDER=")) for option in options))
-                        script = cast(list[str], cast(Mock, client.run_in_pane).call_args.args[1])[1]
-                        command = shlex.join(["eval", script])
-                        setup = (command + "\n") * setups
+                        setup = (sourced[-1] + "\n") * setups
                         shell = subprocess.run([shutil.which("zsh") or "/bin/zsh", "-dfi"],
                             input=(f'{kind}() {{ print agent-returned; '
                                    'print -r -- "$TMPDIR $CLAUDE_SESSION_FOLDER"; return 23; }\n'
