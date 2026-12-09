@@ -310,6 +310,10 @@ Cost of a red group of n changes (n ≥ 2) with k bad changes, assuming each bad
 
 **Constraints from prior phases:** List 2607: `change_review.add_change(record)` writes one text entry per item, keyed by item and merge hash; `tested_main_push` calls it for every record in `origin/main..tip`, then pushes; a failed add stops the merge; resume calls it again; `undo_unpushed_merge` removes the entries it added. Phase 1: `merge_bisect` with `Run(purpose, base_commit, rows)`, `GateResult`, `Publish`, `next_action`, `observe`, `published`, `results`. Phase 2: `merge_group_record` with `Step`, `Evidence` and the resume rules. Phase 3: `run_tree` and the run-to-end option. Phase 4: `file_blocking`, `held_on`.
 
+**Known limits (dwight, Dec 10):**
+- The group holds the main push lock through promotion and the review updates. A slow Mac pull can delay other main pushes.
+- A line row that cleanup leaves with only a branch revision shows "no commit" and is not in the position lookup.
+
 **Acceptance gate:** `test_merge_checkpoint_batch.py`, `test_merge_checkpoint_rerun.py`, `test_merge_checkpoint_base_red.py`, `test_merge_bisect.py` and `test_merge_group_record.py` pass through the queued test command; `basedpyright` reports 0/0/0.
 
 ### Phase 6 — Admission: approved rows join a group by an atomic claim  · status: todo

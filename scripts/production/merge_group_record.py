@@ -158,6 +158,12 @@ class Hold:
 
 
 @dataclass(frozen=True)
+class IntentInputs:
+    main: str
+    rows: tuple[Row, ...]
+
+
+@dataclass(frozen=True)
 class ReturnEntry:
     row: Row
     item: str
@@ -166,6 +172,7 @@ class ReturnEntry:
     time: str
     detail: str = ""
     receipt: str = ""
+    inputs: IntentInputs | None = None
 
 
 @dataclass(frozen=True)
@@ -325,6 +332,11 @@ class GroupRecord:
     def row(self) -> Row | None:
         return self.progress.row if isinstance(self.progress, Returning) else None
 
+    def intent_inputs(self, *, main: str | None = None, rows: tuple[Row, ...] | None = None) -> IntentInputs:
+        """Identify the main commit and ordered rows for a saved action."""
+        return IntentInputs(self.pinned.main_commit if main is None else main,
+                            tuple(member.row for member in self.members) if rows is None else rows)
+
     @property
     def counts(self) -> Counts:
         return Counts(
@@ -347,6 +359,17 @@ class GroupRecord:
     def evidence_id(self, planner_id: str) -> str:
         """Give the saved evidence ID for a run in the current plan."""
         return f"{self.group_id}/s{self.plan_offset + int(planner_id.rsplit('/s', 1)[1])}"
+
+    def conflict_run_id(self, conflict: bisect.MergeConflict) -> str:
+        """Find the saved run that recorded the conflict."""
+        plan = self.plan
+        assert plan is not None
+        # Conflicts use the run numbers that have no gate observation.
+        gate_numbers = {int(gate.run_id.rsplit("/s", 1)[1]) for gate in plan.gates}
+        conflict_numbers = (number for number in range(1, len(plan.gates) + len(plan.conflicts) + 1)
+                            if number not in gate_numbers)
+        runs = dict(zip(plan.conflicts, conflict_numbers, strict=True))
+        return f"{self.group_id}/s{self.plan_offset + runs[conflict]}"
 
     def _planner_ledger(self, plan: bisect.Plan, ledger: Sequence[bisect.LedgerEntry]
                         ) -> tuple[bisect.LedgerEntry, ...]:
@@ -477,7 +500,8 @@ class GroupRecord:
             raise ValueError("Each row can have one return entry.")
         for entry in self.returns:
             saved = by_row.get(entry.row)
-            if saved is None or replace(entry, receipt=entry.receipt or saved.receipt) != saved:
+            if saved is None or replace(entry, receipt=entry.receipt or saved.receipt,
+                                        log=entry.log if entry.receipt else saved.log) != saved:
                 raise ValueError("An update must keep each saved return entry and its receipt.")
         if self.plan is not None and "plan" in changes and plan is None:
             raise ValueError("An update must keep the planner state.")
@@ -673,7 +697,13 @@ class GroupRecord:
             pending = replace(pending, decided=decided)
             plan = bisect.main_moved(pending, main_commit, scope, base_commit=base_commit)
         step = Step.GATING if isinstance(bisect.next_action(plan), bisect.Run) else Step.PLANNING
-        return self.begin(step, plan=plan, hold=None, upstream_commit=upstream_commit or self.upstream_commit)
+        def resume(current: GroupRecord) -> GroupRecord:
+            returns = tuple(entry for entry in current.returns if entry.row != current.row or entry.receipt)
+            resumed = current._with_changes({"plan": plan, "hold": None,
+                                             "upstream_commit": upstream_commit or current.upstream_commit})._begin(step)
+            return replace(resumed, returns=returns)
+
+        return self._save(resume)
 
     def _with_member_inputs(self, inputs: Mapping[Row, tuple[str, str]]) -> GroupRecord:
         members = tuple(replace(member, line=inputs[member.row][0], item=inputs[member.row][1])
@@ -971,6 +1001,12 @@ class _ReturnJSON(TypedDict):
     time: str
     detail: str
     receipt: str
+    inputs: NotRequired[_IntentInputsJSON | None]
+
+
+class _IntentInputsJSON(TypedDict):
+    main: str
+    rows: list[tuple[str, str, str]]
 
 
 class _RunJSON(TypedDict):
@@ -1081,8 +1117,10 @@ def _hold(data: _HoldJSON) -> Hold:
 
 
 def _return_entry(data: _ReturnJSON) -> ReturnEntry:
+    inputs = data.get("inputs")
+    saved = IntentInputs(inputs["main"], tuple(Row(*row) for row in inputs["rows"])) if inputs is not None else None
     return ReturnEntry(Row(*data["row"]), data["item"], tuple(data["failures"]), data["log"], data["time"],
-                       data["detail"], data["receipt"])
+                       data["detail"], data["receipt"], saved)
 
 
 def _read(path: Path) -> GroupRecord:

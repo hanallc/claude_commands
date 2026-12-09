@@ -18,6 +18,7 @@ import argparse
 import bisect
 import fcntl
 import hashlib
+import json
 import os
 import re
 import shlex
@@ -129,7 +130,7 @@ if __name__ == "__main__" and sys.argv[1:2] == ["--publish-review"]:
 
 
 from scripts.aws_target.daily_limit import (OUTSIDE_DAILY_LIMIT_FLAG, CountedInDailyLimit, DailyLimitScope,
-                                           daily_limit_scope)
+                                           OutsideDailyLimit, command_daily_limit, daily_limit_scope)
 from scripts.copies import copies
 from scripts.build_queue.admission_records import ItemRecord
 from scripts.lib import build_folders, cancellation, code_pin, git_files, git_merge_tree, merged_branch
@@ -4078,12 +4079,15 @@ class _ValidationChangedTree(Exception):
         self.tip: str = tip
 
 
-def _matching_group(batch: _GroupBatch, upstream: str) -> merge_group_record.GroupRecord | None:
+def _matching_group(batch: _GroupBatch) -> merge_group_record.GroupRecord | None:
     folder = land_runs.state_dir() / "groups"
     first = next(iter(batch.requests)).commit[:8]
     active = sorted(folder.glob("g-*.json"), reverse=True)
     archived = sorted((folder / "done").glob(f"g-*-{first}.json"), reverse=True)
+    rows = tuple(batch.requests)
     for paths in (active, archived):
+        matches: list[merge_group_record.GroupRecord] = []
+        completed = None
         for path in paths:
             try:
                 group = merge_group_record.load(path.stem)
@@ -4091,17 +4095,19 @@ def _matching_group(batch: _GroupBatch, upstream: str) -> merge_group_record.Gro
                 continue
             if (group.pinned.production, group.pinned.merge_branch) != (batch.production.name, batch.production.merge_branch):
                 continue
-            if tuple(member.row for member in group.members) == tuple(batch.requests):
-                return group
-            pending_overlap = any(member.row in batch.requests and member.outcome is merge_bisect.Outcome.PENDING
-                                  for member in group.members)
-            if (group.step is not merge_group_record.Step.DONE and pending_overlap
-                    and group.hold is not None):
-                return group
-            if (group.step is not merge_group_record.Step.DONE and pending_overlap
-                    and (any(member.published_tip for member in group.members)
-                         or group.tip and batch_ancestor(batch.production.checkout, group.tip, upstream))):
-                raise Refusal(f"Resend all rows of group {group.group_id} before you reuse its pending checkpoints.")
+            same_rows = group.intent_inputs().rows == rows
+            if group.step is merge_group_record.Step.DONE:
+                if same_rows and completed is None:
+                    completed = group
+            elif same_rows or batch.pending(group):
+                matches.append(group)
+        if len(matches) > 1:
+            ids = ", ".join(group.group_id for group in matches)
+            raise Refusal(f"The batch overlaps groups {ids}. Resume each saved group separately.")
+        if matches:
+            return matches[0]
+        if completed is not None:
+            return completed
     return None
 
 
@@ -4261,8 +4267,27 @@ def _save_group_failure_receipts(batch: _GroupBatch, group: merge_group_record.G
     return group
 
 
-def _group_validation_ref(run_id: str) -> str:
-    return f"refs/checkpoint-groups/{run_id}-validation"
+def _group_validation_ref(group: merge_group_record.GroupRecord, run_id: str, run: merge_bisect.Run) -> str:
+    rows = tuple(member.row for member in group.members_for_run_rows(run.rows))
+    inputs = group.intent_inputs(rows=rows)
+    identity = json.dumps((inputs.main, inputs.rows, run.base_commit, run.rows, run.purpose), separators=(",", ":"))
+    digest = hashlib.sha256(identity.encode()).hexdigest()
+    return f"refs/checkpoint-groups/{group.group_id}/validation/{run_id.rsplit('/', 1)[1]}/{digest}"
+
+
+def _group_validation_tip(checkout: Path, group: merge_group_record.GroupRecord, run_id: str,
+                          run: merge_bisect.Run) -> str:
+    expected = _group_validation_ref(group, run_id, run)
+    refs = good(git(checkout, "for-each-ref", "--format=%(refname) %(objectname)", expected.rsplit("/", 1)[0],
+                    f"refs/checkpoint-groups/{run_id}-validation"), "batch")
+    tip = ""
+    for line in refs.splitlines():
+        ref, commit = line.split()
+        if ref == expected:
+            tip = commit
+        else:
+            _ = good(git(checkout, "update-ref", "-d", ref, commit), "batch")
+    return tip
 
 
 def _group_gate_ref(run_id: str) -> str:
@@ -4279,7 +4304,7 @@ def _run_group_gate(batch: _GroupBatch, group: merge_group_record.GroupRecord) -
     checkout = production.checkout
     plan = group.plan
     saved = next((evidence.result for evidence in group.evidence if evidence.subset_id == run_id), None)
-    formatted = good(git(checkout, "for-each-ref", "--format=%(objectname)", _group_validation_ref(run_id)), "batch")
+    formatted = _group_validation_tip(checkout, group, run_id, run)
     authorization: list[merge_bisect.GateToRun | merge_bisect.Plan] = []
     if saved is not None and group.resume_action() is merge_group_record.ResumeAction.USE_GATE_RESULT:
         if plan is not None and group.evidence_id(merge_bisect.next_run_id(plan)) != run_id:
@@ -4381,7 +4406,7 @@ def _regate_group_part(batch: _GroupBatch, group: merge_group_record.GroupRecord
     run = next(gate.run for gate in reversed(plan.gates) if gate.gate.commit == action.commit and gate.gate.green)
     pending = replace(plan, action=run)
     run_id = group.evidence_id(merge_bisect.next_run_id(pending))
-    _ = good(git(batch.production.checkout, "update-ref", _group_validation_ref(run_id), tip), "batch")
+    _ = good(git(batch.production.checkout, "update-ref", _group_validation_ref(group, run_id, run), tip), "batch")
     if validated:
         _ = good(git(batch.production.checkout, "update-ref", f"refs/checkpoint-groups/{group.group_id}/validated/{tip}",
                      tip), "batch")
@@ -4730,6 +4755,33 @@ def _remove_queued_checkpoint(request: MergeRequest) -> None:
         items[:] = remaining
 
 
+def _group_return_log(group: merge_group_record.GroupRecord, plan: merge_bisect.Plan,
+                      decision: merge_bisect.RowResult) -> str:
+    if decision.conflict is not None:
+        return str(_group_log(group, group.conflict_run_id(decision.conflict)))
+
+    main_run = merge_bisect._run(  # pyright: ignore[reportPrivateUsage]
+        plan, merge_bisect.Purpose.CONFIRM_MAIN, (decision.row,), on_main=True)
+    history = merge_bisect._History(plan)  # pyright: ignore[reportPrivateUsage]
+    isolated = history.complete[plan.main_commit, main_run.rows, plan.scope]
+    if decision.outcome is merge_bisect.Outcome.NEEDS_REBASE:
+        return str(_group_log(group, group.evidence_id(isolated.run_id)))
+
+    tested = isolated.gate
+    if not decision.evidence <= merge_bisect._stable(history, tested):  # pyright: ignore[reportPrivateUsage]
+        # The planner also accepts a failure on the tip that adds only the row's ancestors to pinned main.
+        ancestors = tuple(row for row in main_run.rows if row != decision.row)
+        base = history.complete[plan.main_commit, ancestors, plan.scope].gate.commit
+        tested = next(observation.gate for (tip, rows, scope), observation in history.complete.items()
+                      if tip == base and scope == plan.scope and decision.row in rows
+                      and all(row in main_run.rows for row in rows)
+                      and decision.evidence <= merge_bisect._stable(history, observation.gate))  # pyright: ignore[reportPrivateUsage]
+    run_id = next(entry.run_id for entry in reversed(group.ledger)
+                  if entry.tree == tested.tree and isinstance(entry.result, merge_bisect.Failed)
+                  and any(entry.command == command and name in entry.result.names for command, name in decision.evidence))
+    return str(_group_log(group, run_id))
+
+
 def _return_group_decisions(batch: _GroupBatch, group: merge_group_record.GroupRecord) -> merge_group_record.GroupRecord:
     plan = group.plan
     assert plan is not None
@@ -4746,9 +4798,11 @@ def _return_group_decisions(batch: _GroupBatch, group: merge_group_record.GroupR
             continue
         request = batch.requests[member.row]
         saved = returned.get(member.row)
+        return_inputs = None
         if saved is None or not saved.receipt:
             upstream = fetch_gate_base(production, "return")
             main = _group_main(production)
+            return_inputs = group.intent_inputs(main=main, rows=tuple(batch.requests))
             if saved is not None and batch_ancestor(production.checkout, request.commit, main):
                 _group_land_receipt(request, landed=True, step="", state="", detail="")
                 _remove_queued_checkpoint(request)
@@ -4758,7 +4812,8 @@ def _return_group_decisions(batch: _GroupBatch, group: merge_group_record.GroupR
                 return group
             if any(batch_ancestor(production.checkout, request.commit, tip) for tip in (*published, upstream, main)):
                 raise Refusal(f"The published history contains checkpoint {request.commit}. The group cannot return it.")
-            if saved is None and _group_base_changed(production, group, upstream, main):
+            if (_group_base_changed(production, group, upstream, main)
+                    or saved is not None and saved.inputs is not None and saved.inputs != return_inputs):
                 raise _GroupBaseMoved()
         if decision.outcome is merge_bisect.Outcome.HELD_WITH_ANCESTOR:
             ancestor, = decision.with_rows
@@ -4771,12 +4826,8 @@ def _return_group_decisions(batch: _GroupBatch, group: merge_group_record.GroupR
             print(f"send {request.unit.name}: {detail}", flush=True)
             group = group.set_outcome(member.row, decision.outcome)
             continue
+        log = saved.log if saved is not None and saved.receipt else _group_return_log(group, plan, decision)
         if saved is None:
-            relevant = [entry.run_id for entry in group.ledger if decision.row in entry.rows
-                        and isinstance(entry.result, merge_bisect.Failed)
-                        and not entry.result.names.isdisjoint(decision.failures)]
-            run_id = relevant[-1] if relevant else f"{group.group_id}/s{group.run_count}"
-            log = str(_group_log(group, run_id))
             failures = tuple(sorted(decision.failures))
             if decision.outcome is merge_bisect.Outcome.SENT_BACK:
                 detail = f"Red tests {', '.join(failures)}. Repair the tests and send a new checkpoint."
@@ -4786,8 +4837,12 @@ def _return_group_decisions(batch: _GroupBatch, group: merge_group_record.GroupR
                           if decision.conflict is not None else
                           f"Passes on main. Fails with {with_rows} now on main. Rebase on main and send again.")
             saved = merge_group_record.ReturnEntry(member.row, member.item, failures, log,
-                                                   datetime.now(timezone.utc).isoformat(timespec="seconds"), detail)
+                                                   datetime.now(timezone.utc).isoformat(timespec="seconds"), detail,
+                                                   inputs=return_inputs)
             group = group.begin(merge_group_record.Step.RETURNING, row=member.row, returns=(*group.returns, saved))
+        elif saved.log != log:
+            saved = replace(saved, log=log)
+            group = group.update(returns=tuple(saved if entry.row == saved.row else entry for entry in group.returns))
         with cancellation.defer_cleanup_signals():
             if not saved.receipt:
                 detail = f"{saved.detail} Test log {saved.log}."
@@ -4886,16 +4941,14 @@ def _abort_group_merge(batch: _GroupBatch, group: merge_group_record.GroupRecord
 def _run_group(batch: _GroupBatch, group: merge_group_record.GroupRecord, upstream: str) -> int:
     if group.step is merge_group_record.Step.DONE:
         return int(any(member.outcome is not merge_bisect.Outcome.MERGED for member in group.members))
-    if tuple(batch.requests) != tuple(member.row for member in group.members):
-        hold = group.hold
-        assert hold is not None
-        if hold.items and _group_hold_open(hold) and (labels := _group_line_labels(batch.pending(group))):
-            land_queue.hold_rows(labels, map(_group_list_destination, hold.items))
-        return _report_group_hold(batch, group, hold)
+    if tuple(batch.requests) != group.intent_inputs().rows:
+        raise Refusal(f"Group {group.group_id} needs its saved checkpoints in order.")
     final = group.plan is not None and group.plan.stop is merge_bisect.Hold.DONE
     group = _save_group_failure_receipts(batch, group, final=final)
     _abort_group_merge(batch, group)
     if group.hold is not None and _group_hold_open(group.hold):
+        if labels := _group_line_labels(batch.pending(group)):
+            land_queue.hold_rows(labels, map(_group_list_destination, group.hold.items))
         return _report_group_hold(batch, group, group.hold)
     if group.hold is not None:
         if group.hold.reason is merge_group_record.HoldReason.FILING_FAILED:
@@ -4963,8 +5016,38 @@ def _run_group(batch: _GroupBatch, group: merge_group_record.GroupRecord, upstre
         group = _run_group_gate(batch, group)
 
 
-def run_batch(requests: tuple[MergeRequest, ...]) -> int:
+def _group_batch(production: GateProduction, requests: tuple[MergeRequest, ...]) -> _GroupBatch:
     cancel_prior = any(request.cancel_prior for request in requests)
+    adjusted = tuple(request._replace(production=production, cancel_prior=cancel_prior,
+                                     merge_tests=gate_merge_tests(production, request.merge_tests))
+                     for request in requests)
+    rows = {land_queue.BatchCommit(request.unit.name, request.phase, request.commit): request for request in adjusted}
+    if len(rows) != len(adjusted):
+        raise Refusal("A batch must name distinct checkpoints.")
+    return _GroupBatch(production, rows)
+
+
+def _restore_group_batch(batch: _GroupBatch, group: merge_group_record.GroupRecord) -> _GroupBatch:
+    saved = group.intent_inputs()
+    if saved == group.intent_inputs(rows=tuple(batch.requests)):
+        return batch
+    daily_words = next((scope.words for request in batch.requests.values() for command in request.merge_tests
+                        if isinstance(scope := command_daily_limit(command), OutsideDailyLimit)), "")
+    requests = tuple(_batch_request(member.line, group.group_id, group.pinned.production, daily_words,
+                                    saved_commit=member.row.commit) for member in group.members)
+    restored = _group_batch(batch.production, resolve_batch_checkpoints(requests))
+    if tuple(restored.requests) != saved.rows:
+        raise Refusal(f"The saved arguments do not match the checkpoints of group {group.group_id}.")
+    extra = batch.requests.keys() - restored.requests.keys()
+    if extra:
+        names = ", ".join(f"{row.unit} {row.phase}" for row in batch.requests if row in extra)
+        checkpoint_gate.report("batch", "held", f"Resuming group {group.group_id}. Submit {names} separately.")
+    land_runs.update_landing([row.commit for row in restored.requests],
+                             [f"{row.unit} {row.phase}" for row in restored.requests])
+    return restored
+
+
+def run_batch(requests: tuple[MergeRequest, ...]) -> int:
     try:
         published = fetch_gate_base(requests[0].production, "batch")
     except (OSError, checkpoint_gate.Stop) as error:
@@ -4973,14 +5056,9 @@ def run_batch(requests: tuple[MergeRequest, ...]) -> int:
         return finish_batch_stop(stop, batch_stop_notices(requests, stop), record_results=False)
     requests = resolve_batch_checkpoints(requests)
     production = open_gate_checkout(requests[0].production, requests[0].staff_record)
-    requests = tuple(request._replace(production=production, cancel_prior=cancel_prior,
-                                     merge_tests=gate_merge_tests(production, request.merge_tests))
-                     for request in requests)
-    batch = _GroupBatch(production, {land_queue.BatchCommit(request.unit.name, request.phase, request.commit): request
-                                    for request in requests})
-    if len(batch.requests) != len(requests):
-        raise Refusal("A batch must name distinct checkpoints.")
-    group = _matching_group(batch, published)
+    batch = _group_batch(production, requests)
+    requests = tuple(batch.requests.values())
+    group = _matching_group(batch)
     if group is None:
         path = batch_resume_path(production)
         try:
@@ -4994,6 +5072,7 @@ def run_batch(requests: tuple[MergeRequest, ...]) -> int:
                 return _resume_legacy_batch(requests, production, published)
         group = _create_group(batch, published)
     try:
+        batch = _restore_group_batch(batch, group)
         return _run_group(batch, group, published)
     except (BatchStopped, OSError, ValueError, Refusal, checkpoint_gate.Stop) as error:
         latest = merge_group_record.load(group.group_id)
@@ -5384,26 +5463,30 @@ def require_unit_arguments(parser: argparse.ArgumentParser, args: argparse.Names
         parser.error("unit, phase and hash are required for a unit checkpoint")
 
 
+def _batch_request(line: str, source: str, production: str, daily_limit_words: str, *,
+                   saved_commit: str | None = None) -> MergeRequest:
+    words = shlex.split(line)
+    parser = checkpoint_parser(batch_item=True, saved_item=saved_commit is not None)
+    args = parser.parse_args(words)
+    if cast(bool, args.bump) or cast(str | None, args.from_child) is not None or cast(str | None, args.checkpoint) is not None:
+        raise Refusal(f"{source}: --bump, --from-child and --checkpoint are not batch items")
+    args.production = production
+    args.daily_limit_words = daily_limit_words
+    require_unit_arguments(parser, args)
+    if saved_commit is not None:
+        args.hash = saved_commit
+    return request_from(args)._replace(batch_argument_line=shlex.join(words))
+
+
 def batch_requests(path: Path, production: str, daily_limit_words: str) -> tuple[MergeRequest, ...]:
     """Read all item arguments before any batch merge starts."""
-    requests: list[MergeRequest] = []
-    for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
-        if not line.strip():
-            continue
-        words = shlex.split(line)
-        parser = checkpoint_parser(batch_item=True)
-        args = parser.parse_args(words)
-        if cast(bool, args.bump) or cast(str | None, args.from_child) is not None or cast(str | None, args.checkpoint) is not None:
-            raise Refusal(f"{path}:{number}: --bump, --from-child and --checkpoint are not batch items")
-        args.production = production
-        args.daily_limit_words = daily_limit_words
-        require_unit_arguments(parser, args)
-        requests.append(request_from(args)._replace(batch_argument_line=shlex.join(words)))
+    requests = tuple(_batch_request(line, f"{path}:{number}", production, daily_limit_words)
+                     for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1) if line.strip())
     if not requests:
         raise Refusal("the batch file has no items")
     if any(request.production.checkout != requests[0].production.checkout for request in requests):
         raise Refusal("batch items use different merge checkouts; submit a batch for each checkout")
-    return tuple(requests)
+    return requests
 
 
 def main() -> int:

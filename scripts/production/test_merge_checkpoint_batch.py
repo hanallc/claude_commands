@@ -110,7 +110,9 @@ class MergeCheckpointBatchTests(MergeCheckpointFixture):
         self.executable(self.origin / "hooks/post-receive", f"#!/bin/sh\nexec cat >> {pushed}\n")
         run_batch = merge_checkpoint.run_batch
 
-        def resume(batch: merge_checkpoint._GroupBatch, upstream: str) -> None:  # pyright: ignore[reportPrivateUsage]
+        def resume(batch: merge_checkpoint._GroupBatch) -> None:  # pyright: ignore[reportPrivateUsage]
+            upstream = self.git("rev-parse", f"refs/remotes/origin/{batch.production.merge_branch}",
+                                cwd=batch.production.checkout)
             status = merge_checkpoint._resume_legacy_batch(  # pyright: ignore[reportPrivateUsage]
                 tuple(batch.requests.values()), batch.production, upstream)
             raise LegacyBatchFinished(status)
@@ -2760,6 +2762,31 @@ if not changed.exists():
         self.assertEqual(returned.row.commit, beta.commit)
         self.assertIn("passes on main", returned.detail.lower())
         self.assertIn("rebase on main", returned.detail.lower())
+        log = Path(returned.log).read_text(encoding="utf-8")
+        self.assertIn(f" on {self.start}\n", log)
+        self.assertIn(f"Merge check {beta.commit} exit=0\n", log)
+        self.assertNotIn(f"Merge check {alpha.commit} ", log)
+
+    def test_conflict_return_cites_the_run_that_found_the_conflict(self) -> None:
+        alpha = self.row("alpha", 1, path="src/shared.txt", content="Alpha\n")
+        beta = self.row("beta", 2, path=alpha.path, content="Beta\n")
+        delta = self.row("delta", 3)
+
+        with self.gate(lambda call: self.red(GROUP_X) if "delta" in call.present else self.red()):
+            _ = self.batch(alpha, beta, delta)
+
+        self.outcomes(alpha=merge_bisect.Outcome.MERGED, beta=merge_bisect.Outcome.NEEDS_REBASE,
+                      delta=merge_bisect.Outcome.SENT_BACK)
+        group = self.group()
+        returned = next(entry for entry in group.returns if entry.row.commit == beta.commit)
+        log = Path(returned.log).read_text(encoding="utf-8")
+        conflict_base = group.members[0].published_tip
+        self.assertIn(f" on {conflict_base}\n", log)
+        self.assertIn(f"Merge check {beta.commit} exit=1\n", log)
+        self.assertEqual(group.members[1].log, returned.log)
+        self.assertIn(f"List item {beta.item}. {returned.detail} Test log {returned.log}.", self.last_batch_output)
+        failed = next(entry for entry in group.returns if entry.row.commit == delta.commit)
+        self.assertIn(f"--- {GROUP_X} exit=1 ---", Path(failed.log).read_text(encoding="utf-8"))
 
     def test_row_that_needs_a_row_in_the_other_half_can_merge(self) -> None:
         alpha = self.row("alpha", 1)
