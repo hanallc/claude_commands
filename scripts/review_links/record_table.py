@@ -1597,14 +1597,16 @@ function jump(key,{pushPlace=true,focusTarget=true,keepMatchingFilters=false,pre
   notice?.scrollIntoView({block:'nearest',behavior:'instant'});
   return;
  }
- const row=mountedTarget.querySelector('.list-row');
  if(mountedTarget.hidden) return;
  if(!focusTarget){
   if(revealInView && !options.mount){
    const session=openSession;
    // The Console shows Studio after it sends the destination.
    requestAnimationFrame(()=>{
-    if(openSession!==session || openItem!==mountedTarget) return;
+    if(openSession!==session || openItem?.dataset.key!==key) return;
+    // A refresh can replace the row before this frame.
+    const row=visibleRecordRow(openItem);
+    if(!row) return;
     const inset=typeof stuckPageActionsBottom==='function' ? stuckPageActionsBottom() : 0;
     const box=row.getBoundingClientRect();
     if(box.height>0 && (box.top<inset || box.bottom>innerHeight))
@@ -1613,6 +1615,7 @@ function jump(key,{pushPlace=true,focusTarget=true,keepMatchingFilters=false,pre
   }
   return;
  }
+ const row=mountedTarget.querySelector('.list-row');
  highlightedRow?.removeAttribute('data-record-highlight');
  clearTimeout(highlightTimer);
  // The frozen top can change size after its last measure, so measure it before the scroll.
