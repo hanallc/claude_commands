@@ -635,7 +635,7 @@ The result also records `result_summary`, `log_collection`, and `log_put` start 
 Each pair uses the suffixes `_started_at` and `_finished_at`.
 The guest sets `result_put_started_at` after it encodes and filters the result and before it starts the PUT.
 The controller checks for the final result before the periodic EC2 status checks.
-It checks for a late result again if a status check reports a stop without a verdict.
+It checks S3 again before it ends a silent box or reports a stop without a verdict.
 The controller saves `result_received_at` in the local result after it validates the result and downloads the final log.
 If this write fails, the controller completes the gate with the downloaded result.
 The controller reports the write error when stderr is available.
@@ -1220,10 +1220,11 @@ Failed or slow regions retain their hourly rows.
 The live read never writes `spot-prices.json`.
 `launch.json` saves `spot_price_reads`, with `region`, `seconds`, and `used` for each regional call.
 Launch and refusal rows copy this evidence into `cloud-gate-launches.jsonl`.
-When no live offer qualifies, the fallback row also includes `spot_price_reads`.
-It includes one `dropped_offers` entry per offer with its region, type, zone, and reason.
-Reasons include a recent expiry, a slow median, a Spot interruption, quota, a missing price, and the price cap.
-An entry also records an active zone refusal cooldown when it applies.
+Every fallback row includes `spot_price_reads` and `dropped_offers`.
+An empty list means the worker supplied no evidence for that field.
+Each dropped offer has one entry with its region, type, zone, and reason.
+The reason can come from the offer ranking or an EC2 refusal.
+A ranking entry records an active zone refusal cooldown when it applies.
 Every launch, refusal, fallback, and finish row in this file includes `gate_job`.
 It uses the queue's tagged `StepJob` record with `step`, `unit`, `branch`, and `modules`.
 When the job is unknown, the field contains `{"kind":"GateJobNotRecorded"}`.
