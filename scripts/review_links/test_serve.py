@@ -420,7 +420,11 @@ class ReviewLinksServerTests(unittest.TestCase):
             self.test_accounts_http_retries_one_account_move_and_reloads_native_proof.__name__,
             self.test_accounts_http_waits_for_combined_worker_move_authority.__name__,
         )
-        if worker_move or self._testMethodName == self.test_accounts_http_profile_actions_use_current_registry_after_reload.__name__:
+        if worker_move or self._testMethodName in (
+            self.test_accounts_post_saves_and_clears_a_producers_next_move.__name__,
+            self.test_accounts_http_profile_actions_use_current_registry_after_reload.__name__,
+            self.test_accounts_retries_a_published_switch_before_fencing.__name__,
+        ):
             _ = write_accounts_console_config(configuration)
             if worker_move:
                 self.accounts_form_config(configuration)

@@ -3759,32 +3759,6 @@ def _routing_owner(value: object) -> str | UnknownFallbackOwner:
     return UnknownFallbackOwner()
 
 
-def append_routing(entry: RoutingEntry) -> None:
-    """Append a routing outcome once, under the account journal's writer lock."""
-    if entry["owner"] == "default":
-        raise ValueError("name the account by number")
-    owner = _routing_owner(entry["owner"])
-    saved: dict[str, object] = dict(entry)
-    saved["owner"] = owner if isinstance(owner, str) else "unknown"
-    path = store_file()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with os.fdopen(os.open(path, os.O_RDWR | os.O_CREAT, 0o600), "r+", encoding="utf-8", errors="replace") as output:
-        fcntl.flock(output.fileno(), fcntl.LOCK_EX)
-        _ = worker_names.migrate_locked_journal(output, path)
-        _ = output.seek(0)
-        for line in output:
-            try:
-                previous = cast(object, json.loads(line))
-            except ValueError:
-                continue
-            if _valid(previous):
-                held = cast(dict[str, object], previous)
-                if held.get("kind") == entry["kind"] and held.get("fallback_at") == entry["fallback_at"]:
-                    return
-        _ = output.seek(0, os.SEEK_END)
-        append_journal_line(output.fileno(), json.dumps(saved, sort_keys=True))
-
-
 @dataclass(frozen=True)
 class HomeAccountEvidence:
     at: datetime

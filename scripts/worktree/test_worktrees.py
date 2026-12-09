@@ -6268,6 +6268,33 @@ raise SystemExit(2)
         self.assertFalse(os.path.lexists(tree))
         self.assert_ended(tree, branch)
 
+    def test_finish_keeps_a_gate_checkout_and_a_checkout_whose_lock_is_held(self) -> None:
+        for case in ("gate", "locked"):
+            with self.subTest(case=case):
+                if case != "gate":
+                    self.setUp()
+                _ = write_config_fixture(Path(self.environment["CONF_DIR"]) / "build_folders.conf",
+                                         f"roots.workspace={self.trees}\n")
+                tree = self.trees / case
+                self.make(tree, case)
+                _ = self.on_main(tree, case)
+                with ExitStack() as held:
+                    if case == "gate":
+                        git_dir = Path(self.git(tree, "rev-parse", "--absolute-git-dir"))
+                        _ = (git_dir / worktrees.CHECKPOINT_GATE_OWNER).write_text("owner\n")
+                        reason = finished_worktrees.WorktreeKeepReason.MERGE_GATE.value
+                    else:
+                        lock = held.enter_context((tree.parent / f"{case}.lock").open("a"))
+                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        reason = finished_worktrees.WorktreeKeepReason.LOCK_HELD.value
+                    before = self.repository_state()
+
+                    result = self.finish_worktree(tree)
+
+                self.assertEqual((result.returncode, result.stdout), (1, f"{tree} kept: {reason}\n"), result.stderr)
+                self.assertEqual(self.repository_state(), before)
+                self.assertTrue(tree.is_dir())
+
     def test_finish_keeps_a_worktree_that_is_not_finished(self) -> None:
         for case in ("uncommitted", "pushed", "local", "in-use"):
             with self.subTest(case=case):

@@ -21,7 +21,7 @@ from typing import ClassVar, cast, override
 from unittest.mock import patch
 from uuid import uuid4
 
-from scripts.accounts import accounts, moves, role_map, unit_watchdog, worker_names
+from scripts.accounts import accounts, moves, role_map, test_accounts, unit_watchdog, worker_names
 from scripts.backup import state_backup, state_backup_peer
 from scripts.agents import member_launch, pane_record, remote, restart, set_model, shutdown, stop_resume, test_stop_resume, worker_lifecycle
 from scripts.agents.stop_results import shutdown_state_root
@@ -29,7 +29,7 @@ from scripts.herdr import herdr, herdr_types
 from scripts.lib import conf_fixture, models_registry, registry_rows
 from scripts.lib.fixture_test_support import set_up_fixture
 from scripts.lib.test_models_registry import write_registry
-from scripts.lint.memory_test_support import write_config_fixture
+from scripts.lint import memory_test_support
 from scripts.message import codex_daemon, sessions
 from scripts.production import session_staff, staff, unit_lookup
 from scripts.production.staff_test_support import fixture_member, fixture_runtime_id
@@ -187,6 +187,22 @@ def absent_peer(arguments: list[str], *, limit: remote.RemoteCallLimit) -> tuple
     return 0, json.dumps({identity: ["absent", ""] for identity in arguments[2::2]})
 
 
+def set_up_pane_move(test: unittest.TestCase, template: Path) -> test_accounts.PaneWorkerMoveTests:
+    """Give the shared pane fixture private settings."""
+    test_stop_resume.profile_switch_configuration().copy_to(template)
+    with (template / "accounts.conf").open("a") as settings:
+        _ = settings.write("# whole: 1..\ntranscript_chunk_bytes=65536\n")
+
+    def copy_private_accounts(_source: Path, destination: Path) -> Path:
+        return memory_test_support.copy_config_file_fixture(template / "accounts.conf", destination)
+
+    with (patch.object(memory_test_support, "_CONFIG_ROOT", template),
+          patch.object(test_accounts, "copy_config_file_fixture", side_effect=copy_private_accounts)):
+        fixture = set_up_fixture(test.addCleanup, test_accounts.PaneWorkerMoveTests())
+    return fixture
+
+
+
 class SetModelTests(unittest.TestCase):
     root: Path = Path()
     registry: Path = Path()
@@ -205,9 +221,8 @@ class SetModelTests(unittest.TestCase):
         _ = (self.root / "codex.toml").write_text('model = "gpt-6.2-sol"\n')
         (self.root / "last_success").touch()
         config = self.root / "config"
-        source = Path(__file__).resolve().parents[2] / "config"
-        (config / "machines.conf").symlink_to(source / "machines.conf")
-        (config / "script_prompts.conf").symlink_to(source / "script_prompts.conf")
+        _ = (config / "machines.conf").write_text(conf_fixture.TEST_CONFIG_DEFAULTS["machines.conf"])
+        _ = (config / "script_prompts.conf").write_text("# whole: 1..\nmax_records=4096\n")
         _ = (config / "set_model.conf").write_text(
             "default_effort=high\n"
             + "# range: 0..10\nscreen_wait_seconds=0\n"
@@ -231,6 +246,11 @@ class SetModelTests(unittest.TestCase):
         _ = self.enterContext(patch.object(remote, "other_machine", return_value="mac"))
         _ = self.enterContext(patch.object(remote, "run_remote", side_effect=absent_peer))
         _ = self.enterContext(patch.object(moves, "store_file", return_value=self.root / "moves.jsonl"))
+
+    def pane_move_fixture(self) -> test_accounts.PaneWorkerMoveTests:
+        fixture = set_up_pane_move(self, self.root / "move-templates")
+        _ = (fixture.root / "conf/set_model.conf").write_bytes((self.registry.parent / "set_model.conf").read_bytes())
+        return fixture
 
     def native_pane_process(self, pane: str, kind: str, timeout: float, *,
                             pane_row: object = None) -> herdr.NativeAgentProcess:
@@ -666,7 +686,7 @@ class SetModelTests(unittest.TestCase):
         for save_first, model, effort in ((True, "opus", "high"), (False, "fable", "medium")):
             with self.subTest(save_first=save_first), ExitStack() as scope:
                 _ = self.registry.write_text(registry)
-                case = test_stop_resume.StopResumeTests()
+                case = test_stop_resume.StopResumeTests(configuration=test_stop_resume.profile_switch_configuration())
                 _ = scope.enter_context(patch.object(moves, "store_file", return_value=case.root / "moves.jsonl"))
                 _ = set_up_fixture(scope.callback, case)
                 config = Path(os.environ["CONF_DIR"])
@@ -1135,7 +1155,7 @@ class SetModelTests(unittest.TestCase):
         self.assertEqual((profile.key, profile.settings.model, profile.settings.effort), (key, "fable", "high"))
 
     def test_i1716_rollback_resumes_the_saved_source_when_its_account_refuses(self) -> None:
-        fixture = test_stop_resume.StopResumeTests()
+        fixture = test_stop_resume.StopResumeTests(configuration=test_stop_resume.profile_switch_configuration())
         _ = self.enterContext(patch.object(moves, "store_file", return_value=fixture.root / "moves.jsonl"))
         _ = set_up_fixture(self.addCleanup, fixture)
         machine = remote.local_machine()
@@ -1175,6 +1195,7 @@ class SetModelTests(unittest.TestCase):
               patch.object(state_backup_peer, "preflight_for_switch", return_value=None),
               patch.object(state_backup_peer, "export_for_switch", return_value=None),
               patch.object(restart, "profile_switch_pane", side_effect=["w1:p6", "w1:p2"]),
+              patch.object(fixture.client, "command_terminal", side_effect={"w1:p6": "terminal-w1:p6", "w1:p2": "terminal-w1:p2"}.get),
               patch.object(restart, "start_profile_destination", new=start),
               patch.object(restart, "resume_profile_work", return_value=herdr.PromptSubmitted(datetime.now(timezone.utc)))):
             preview = accounts.preview_move(scope, target, request)
@@ -1188,7 +1209,7 @@ class SetModelTests(unittest.TestCase):
         self.assertEqual(registry_rows.values(self.registry.read_text())[("roles", key)], "claude:fable:high")
 
     def test_next_set_model_completes_the_switch_claim_after_host_loss(self) -> None:
-        fixture = test_stop_resume.StopResumeTests()
+        fixture = test_stop_resume.StopResumeTests(configuration=test_stop_resume.profile_switch_configuration())
         _ = self.enterContext(patch.object(moves, "store_file", return_value=fixture.root / "moves.jsonl"))
         _ = set_up_fixture(self.addCleanup, fixture)
         machine = remote.local_machine()
@@ -1221,6 +1242,7 @@ class SetModelTests(unittest.TestCase):
               patch.object(state_backup_peer, "export_for_switch", return_value=None),
               patch.object(state_backup_peer, "restore_for_switch", return_value=None),
               patch.object(restart, "profile_switch_pane", return_value="w1:p6"),
+              patch.object(fixture.client, "command_terminal", return_value="terminal-w1:p6"),
               patch.object(restart, "start_profile_destination", side_effect=proved_start) as start,
               patch.object(restart, "resume_profile_work", return_value=herdr.PromptSubmitted(started)) as resume_work,
               redirect_stdout(output)):
@@ -1269,9 +1291,7 @@ class SetModelTests(unittest.TestCase):
         self.check_worker_group_switch_claims(roll_back=False, legacy_progress=True)
 
     def test_worker_switch_retries_after_a_pause_between_stop_and_export(self) -> None:
-        from scripts.accounts.test_accounts import PaneWorkerMoveTests
-
-        fixture = set_up_fixture(self.addCleanup, PaneWorkerMoveTests())
+        fixture = self.pane_move_fixture()
         machine = remote.local_machine()
         at = datetime.now(timezone.utc)
         worker = fixture.worker("i1716-gomez-14-pause-before-export", live=False)
@@ -1282,7 +1302,6 @@ class SetModelTests(unittest.TestCase):
         _ = write_registry(registry, {"roles": {"worker.implement.model": "claude:opus:high"}},
                            base_text=registry.read_text() + conf_fixture.APPROVED_MODEL_PROFILES)
         self.write_cache("gpt-test")
-        _ = write_config_fixture(fixture.root / "conf/set_model.conf")
         role_map.write_role_map(role_map.RoleMapChange("workers", "codex2", "Fixture pool.", at.isoformat()))
         role_map.write_role_map(role_map.RoleMapChange("showrunners", "claude1", "Fixture pool.", at.isoformat()))
         scope = set_model.ProfileMoveScope("workers")
@@ -1308,6 +1327,7 @@ class SetModelTests(unittest.TestCase):
         with (patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry)}),
               patch.object(stop_resume, "stop", side_effect=stop),
               patch.object(restart, "profile_switch_pane", return_value="w1:p2"),
+              patch.object(fixture.world, "command_terminal", return_value="terminal-w1:p2"),
               patch.object(restart, "start_profile_destination", side_effect=start),
               patch.object(restart, "resume_profile_work", return_value=herdr.PromptSubmitted(at)) as resume,
               patch.object(state_backup_peer, "preflight_for_switch", return_value=None),
@@ -1399,10 +1419,9 @@ class SetModelTests(unittest.TestCase):
     def check_worker_group_peer_revisions(self, *, director_count: int, refuse_export: bool = False,
                                           refuse_stop: bool = False, refuse_preflight: bool = False,
                                           interrupt_before_export: bool = False) -> None:
-        from scripts.accounts.test_accounts import PaneWorkerMoveTests
         from scripts.direct import pass_record, phase_reservation, progress_history
 
-        fixture = set_up_fixture(self.addCleanup, PaneWorkerMoveTests())
+        fixture = self.pane_move_fixture()
         director = staff.rename(fixture.owner_id, "i1716-gomez-13-peer-worker-director")
         machine = remote.local_machine()
         at = datetime.now(timezone.utc)
@@ -1439,7 +1458,6 @@ class SetModelTests(unittest.TestCase):
         _ = write_registry(registry, {"roles": {"worker.implement.model": "claude:opus:high", "worker.review.model": "claude:opus:high"}},
                            base_text=registry.read_text() + conf_fixture.APPROVED_MODEL_PROFILES)
         self.write_cache("gpt-test")
-        _ = write_config_fixture(fixture.root / "conf/set_model.conf")
         role_map.write_role_map(role_map.RoleMapChange("workers", "codex2", "Fixture pool.", at.isoformat()))
         scope = set_model.ProfileMoveScope("workers")
         target = set_model.ProfileMoveTarget("gpt-test", "high", "codex2")
@@ -1617,11 +1635,10 @@ class SetModelTests(unittest.TestCase):
 
     def check_worker_group_switch_claims(self, *, roll_back: bool, admission_refused: bool = False,
                                          legacy_progress: bool = False) -> None:
-        from scripts.accounts.test_accounts import PaneWorkerMoveTests
         from scripts.direct import pass_record
         from scripts.lib import unit_runs
 
-        fixture = set_up_fixture(self.addCleanup, PaneWorkerMoveTests())
+        fixture = self.pane_move_fixture()
         machine = remote.local_machine()
         at = datetime.now(timezone.utc)
         workers: list[staff.StaffRow] = []
@@ -1645,7 +1662,6 @@ class SetModelTests(unittest.TestCase):
         _ = write_registry(registry, {"roles": {"worker.implement.model": "claude:opus:high"}},
                            base_text=registry.read_text() + conf_fixture.APPROVED_MODEL_PROFILES)
         self.write_cache("gpt-test")
-        _ = write_config_fixture(fixture.root / "conf/set_model.conf")
         role_map.write_role_map(role_map.RoleMapChange("workers", "codex2", "Fixture pool.", at.isoformat()))
         scope = set_model.ProfileMoveScope("workers")
         target = set_model.ProfileMoveTarget("gpt-test", "high", "codex2")
@@ -1708,9 +1724,13 @@ class SetModelTests(unittest.TestCase):
         def reserve(launch: restart.ProfileSwitchLaunch, _client: herdr.Herdr) -> str:
             return f"pane-{launch.member.name}"
 
+        def fixture_terminal(pane: str) -> str:
+            return f"terminal-{pane}"
+
         with (patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry)}),
               patch.object(stop_resume, "stop", side_effect=stop) as signal,
               patch.object(restart, "profile_switch_pane", side_effect=reserve),
+              patch.object(fixture.world, "command_terminal", side_effect=fixture_terminal),
               patch.object(restart, "start_profile_destination", side_effect=start),
               patch.object(fixture.world, "pane_activity", return_value=herdr.PaneRunning(("codex",))),
               patch.object(restart, "resume_profile_work", side_effect=resume),
@@ -1957,10 +1977,11 @@ class SetModelTests(unittest.TestCase):
         row = replace(member, worktree=staff.PresentWorktree(remote.local_machine(), self.root))
         record = staff.StaffSnapshot((row,))
         client = FakeHerdr("fixture")
-        _ = write_config_fixture(self.registry.with_name("shutdown.conf"))
+        settings = dict(test_stop_resume.profile_switch_configuration().files)
+        _ = self.registry.with_name("shutdown.conf").write_bytes(settings["shutdown.conf"])
         notes = self.root / "notes"
         notes.mkdir(exist_ok=True)
-        _ = write_config_fixture(self.registry.with_name("accounts.conf"), f"notes_directory={notes}\n")
+        _ = self.registry.with_name("accounts.conf").write_text(f"notes_directory={notes}\n")
         _ = (notes / f"{pin}.md").write_text("---\nlogin: fixture@example.invalid\n---\n")
 
         def prepare(_identity: str, folder: str, environment: dict[str, str],
@@ -2171,12 +2192,14 @@ class SetModelTests(unittest.TestCase):
 
 class AccountProfileRetryTests(unittest.TestCase):
     def test_retry_finishes_the_peer_claim_without_moving_the_worker_again(self) -> None:
-        from scripts.accounts.test_accounts import PaneWorkerMoveTests
         from scripts.accounts.test_moves import ProfileWorkerGroupTests, WorkerGroupAdmissionTests
         from scripts.herdr.test_worker_panes import PaneWorld
 
-        fixture = set_up_fixture(self.addCleanup, PaneWorkerMoveTests())
-        _ = self.enterContext(cast(PaneWorld, cast(object, fixture.world)).process_starts())
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        fixture = set_up_pane_move(self, folder / "move-templates")
+        world = fixture.world
+        assert isinstance(world, PaneWorld)
+        _ = cast(object, self.enterContext(world.process_starts()))
         worker = fixture.worker("i1716-gomez-2-account-peer-retry")
         fixture.dispatch(worker)
         _ = ProfileWorkerGroupTests.profile_registry(fixture, "claude")

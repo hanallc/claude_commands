@@ -608,29 +608,23 @@ The Mac forwards edits instead of maintaining a second queue.
 
 Without a queued workers move, a quota refusal can select another Codex account when the workers account cannot work.
 Credit policy determines whether an exhausted account can continue.
-Worker assignment fallback to Claude remains separate from the selected Codex account.
-`codex_workers.move_to_claude` in `config/accounts.conf` controls that fallback.
-The shipped value and the absent default are `off`.
-Set the key to `on` to restore the previous automatic fallback for live roles.
-With `off`, the quota pass keeps the saved family and follows the no-worker mode rules below.
-Routing returns only when the selected Codex account can work and its refusal has resolved.
-An owned workers refusal checks `codex_can_work` before it selects another account or routes work to Claude.
+The quota policy can move workers to another Codex account.
+An operator can change the worker family and account now or queue the move.
+The move journal records either operator action as a move by hand.
+An owned workers refusal checks `codex_can_work` before it selects another Codex account.
 Remaining allowance or a positive balance with credits on keeps the current account working.
-Login faults and refusals from other homes never route workers to Claude or start no-worker mode.
-The existing login fault notice stays unchanged.
+Login faults and refusals from other homes cannot start no-worker mode.
 No-worker mode requires exhaustion on the workers account and no alternate account from `accounts.pick`, except at weekly zero with credits off, where a failed move counts as no room.
 Unknown capacity cannot confirm exhaustion.
 The flag starts only on the workers-role host, `role_map.ROLE_MAP_HOST`.
-The refusal handler sets this flag independently of the first `NoRoomMove` entry and the Claude assignment switch.
+The refusal handler sets this flag independently of the first `NoRoomMove` entry.
 On the refusal path, a failed move does not start no-worker mode while another account has allowance or permitted credits. On the credits-off zero path, a failed move counts as no room and can start the mode.
 The saved flag triggers one broadcast to showrunners and unit directors on both machines.
 `config/accounts.conf` supplies `no_worker_mode_on` and `no_worker_mode_off`; `quota-alert` identifies the sender.
 Each producer that `no_worker_mode_fyi` names (`morty dwight`) gets one copy of each notice through `send.py`.
 The copy begins `FYI, no action:`; producers direct no workers.
 The ON notice directs directors to write code, run tests, and do reviews without assigning workers.
-Successful Codex recovery clears the flag and broadcasts OFF after the workers account and assignment restoration succeed.
-Recovery also clears the flag when no Claude assignment fallback was saved.
-An unfinished Claude switch or failed restoration retains the flag until recovery can finish.
+Codex recovery clears the flag after the workers account can accept work.
 The state context saves each flag change and releases the lock before it starts a separate broadcast unit.
 When the flag goes on after a refusal, the same step starts `scripts/production/worker_capacity.py stop` as a second transient unit.
 That command uses pane proof to stop the Codex workers of local parents.
@@ -709,7 +703,6 @@ A live detached run without the stopped account's `CODEX_HOME` can continue. The
 Its result goes to the director: `send.deliver_worker_text` sends the text for a stopped or closed worker to the holder and starts no worker.
 No command starts workers when the flag goes off; the next assign of a director starts its worker.
 
-The credits setting of the hold owner releases a credits-off hold: when `codex_credit_accounts` names the owner again, routing can return before the hold time.
 An unresolved refusal does not block the return when credits are on for the selected account and a reading taken after the refusal shows a credit balance.
 This rule is local to the return; `accounts.pick` and the next-move target check still treat that account as refused.
 The start uses `systemd-run --user --collect --quiet --no-block` with the user manager's environment.
@@ -722,7 +715,7 @@ The flag survives state reloads and suppresses repeated ON notices during the sa
 `agent-notes.timer` starts `agent-notes.service` 30 seconds after the preceding service finishes, with one-second timer accuracy.
 `scripts/maintenance/agent_notes_job.py` runs its quota part after the notes part.
 `config/agent_notes.conf` sets the quota and notes intervals to 120 seconds.
-Normal recovery takes about two to three minutes plus reading, restoration, and broadcast time.
+Normal recovery takes about two to three minutes plus reading and broadcast time.
 This interval is not a fixed reset-to-notice deadline; stale readings, failed moves, or interrupted jobs can delay OFF.
 Pane workers move under their dispatch lock with fresh pane evidence.
 A worker whose source account is the target returns `already on <target>` with exit 0; the move closes and starts nothing.

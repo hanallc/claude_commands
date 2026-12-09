@@ -701,6 +701,26 @@ class FinishedWorktreeTests(unittest.TestCase):
         self.assertEqual(status, 0, text.getvalue())
         return text.getvalue()
 
+    def test_remove_mode_keeps_a_worktree_whose_lock_is_taken_after_the_check(self) -> None:
+        landed = self.workspace / "proof/unit/landed"
+        check = finished_worktrees.finished_unit_worktrees
+        with ExitStack() as held:
+            lock = held.enter_context(landed.with_name("landed.lock").open("a"))
+
+            def check_then_take_lock(source: Path, unit_folder: Path, unit: str, snapshot: staff.StaffSnapshot, *,
+                                     keep_unstarted: bool = False) -> tuple[Path, ...]:
+                # A process takes the checkout lock after the last check and before the removal.
+                found = check(source, unit_folder, unit, snapshot, keep_unstarted=keep_unstarted)
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return found
+
+            _ = held.enter_context(mock.patch.object(finished_worktrees, "finished_unit_worktrees",
+                                                     check_then_take_lock))
+            output = self.sweep("remove")
+
+        self.assertIn(f"kept {str(landed)!r}: {finished_worktrees.WorktreeKeepReason.LOCK_HELD.value}\n", output)
+        self.assertTrue(landed.is_dir())
+
     def test_report_mode_lists_only_a_landed_worktree(self) -> None:
         printed = self.sweep("report")
         units = self.workspace / "proof/unit"

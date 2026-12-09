@@ -1168,9 +1168,10 @@ class MoveJournalTests(unittest.TestCase):
         failed_common: moves.MoveCommon = {**self.common(), "move_id": "failed"}
         moves.append_move(moves.FailedMove(**failed_common, kind="failed", reason="refused"))
         moves.append_move(unrelated)
-        moves.append_routing(moves.RoutedToClaude(kind="routed to claude", at=self.common()["at"],
-            tool="codex", fallback_at=self.common()["at"], owner="codex1", cause="auto",
-            why="auto: workers-claude", moved=["direct"]))
+        with moves.store_file().open("a", encoding="utf-8") as output:
+            _ = output.write(json.dumps(dict(kind="routed to claude", at=self.common()["at"],
+                tool="codex", fallback_at=self.common()["at"], owner="codex1", cause="auto",
+                why="auto: workers-claude", moved=["direct"])) + "\n")
         evidence = moves.recorded_auto_entries()
         self.assertIsInstance(evidence, moves.RecordedAutoEntries)
         assert isinstance(evidence, moves.RecordedAutoEntries)
@@ -1215,19 +1216,13 @@ class MoveJournalTests(unittest.TestCase):
         self.assertFalse(recovery.exists())
         self.assertTrue(any(call.args[1] == fcntl.LOCK_EX for call in flock.call_args_list))
 
-    def test_move_and_routing_appends_write_one_complete_encoded_line(self) -> None:
+    def test_move_append_writes_one_complete_encoded_line(self) -> None:
         with patch.object(os, "write", wraps=os.write) as write:
             moves.append_move(self.requested())
         write.assert_called_once()
         line = cast(bytes, write.call_args.args[1])
         self.assertTrue(line.endswith(b"\n"))
         self.assertEqual(json.loads(line)["move_id"], "transition-1")
-        with patch.object(os, "write", wraps=os.write) as write:
-            moves.append_routing(moves.RoutedToClaude(kind="routed to claude", at=self.common()["at"],
-                tool="codex", fallback_at=self.common()["at"], owner="codex1", cause="auto",
-                why="auto: route", moved=["direct"]))
-        write.assert_called_once()
-        self.assertTrue(cast(bytes, write.call_args.args[1]).endswith(b"\n"))
 
     def test_append_after_schema_invalid_torn_tail_preserves_readable_replay_history(self) -> None:
         """F003: syntactically valid JSON can still be an interrupted journal row."""
@@ -1574,23 +1569,6 @@ class MoveJournalTests(unittest.TestCase):
         self.assertIsInstance(loaded[-1].get("from"), moves.HomeAccountUnresolved)
         self.assertEqual(len(moves.read_journal()), len(raw))
         self.assertEqual(path.read_bytes(), original)
-
-    def test_routing_writes_once_per_kind_and_fallback_without_resolving_unknown_owner(self) -> None:
-        entry: moves.RoutedToClaude = {"kind": "routed to claude", "at": self.common()["at"],
-            "tool": "codex", "fallback_at": "2026-10-13T11:00:00Z", "owner": "unknown",
-            "cause": "credits off", "why": "credits off", "moved": ["direct", "fix"]}
-        moves.append_routing(entry)
-        moves.append_routing(entry)
-        recovery: moves.RoutedBack = {"kind": "routed back", "at": "2026-10-13T13:00:00Z",
-            "tool": "codex", "fallback_at": entry["fallback_at"], "owner": "unknown",
-            "restored": ["direct"], "kept": ["fix"]}
-        moves.append_routing(recovery)
-        moves.append_routing(recovery)
-        self.assertEqual(len(moves.store_file().read_text().splitlines()), 2)
-        self.assertEqual(moves.read_moves(), [])
-        self.assertEqual([entry["kind"] for entry in moves.read_journal()], ["routed to claude", "routed back"])
-        with self.assertRaises(ValueError):
-            moves.append_routing({**entry, "owner": "default"})
 
     def test_reader_skips_malformed_lines_and_keeps_later_valid_transitions(self) -> None:
         first = moves.WaitedMove(**self.common(), kind="waited", window="five_hour", reset="2026-10-13T12:19:00+00:00")
@@ -2037,6 +2015,52 @@ class WorkerGroupAdmissionTests(unittest.TestCase):
             return output.getvalue()
 
         return serve
+
+    def check_console_workers_move(self, target: str) -> None:
+        home = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        log = home / "workers-move.log"
+        with (scratch_account_home(home, {"XDG_STATE_HOME": str(home / "state")}),
+              patch("scripts.whoami.quota_alert.move_workers_now", autospec=True) as move_now):
+            code = accounts.main(["console-group-move", "--log", str(log), "--requester", "", "workers", target])
+
+        self.assertEqual(code, 0, log.read_text(encoding="utf-8"))
+        move_now.assert_called_once_with(target, initiator="nate: console page")
+
+    def test_console_workers_move_dispatches_a_claude_target(self) -> None:
+        self.check_console_workers_move("claude2")
+
+    def test_console_workers_move_dispatches_a_codex_target(self) -> None:
+        self.check_console_workers_move("codex2")
+
+    def test_status_selects_the_account_on_the_active_workers_route(self) -> None:
+        from scripts.accounts.test_accounts import AccountsTests
+
+        fixture = set_up_fixture(self.addCleanup, AccountsTests())
+        _ = (Path(os.environ["CONF_DIR"]) / "statusline.conf").write_text("", encoding="utf-8")
+        fixture.login_directory("claude2", "claude@example.invalid", default=True)
+        fixture.write_note("codex1", "codex@example.invalid")
+        fixture.codex_login("codex@example.invalid", fixture.home / ".codex1")
+        at = datetime.now(timezone.utc)
+        role_map.write_role_map(role_map.RoleMapChange("workers", "codex1", "Fixture selection.", at.isoformat()))
+
+        def selected_workers() -> list[str]:
+            reading = accounts.read_status(source=accounts.StoredUsageOnly())
+            return [row.label for row in reading.rows if "workers" in row.selected_roles]
+
+        self.assertEqual(selected_workers(), ["codex1"])
+        role_map.write_role_map(role_map.WorkersClaudeRouteChange(
+            role_map.NamedWorkersClaudeAccount("claude2", at + timedelta(days=1)),
+            "Fixture selection.", at.isoformat()))
+        self.assertEqual(selected_workers(), ["claude2"])
+
+        role_map.write_role_map(role_map.WorkersClaudeRouteChange(
+            role_map.NamedWorkersClaudeAccount("claude9", at + timedelta(days=1)),
+            "Fixture selection.", at.isoformat()))
+        reading = accounts.read_status(source=accounts.StoredUsageOnly())
+        self.assertNotIn("claude9", [row.label for row in reading.rows])
+        self.assertEqual([line["group"] for line in accounts.status_board(reading)["rows"]
+                          if "group" in line and line["group"]["group"] == "workers"],
+                         [{"account": "codex1", "group": "workers"}])
 
     def test_live_worker_sends_the_base_pane_move_requests(self) -> None:
         self.exercise_old_authority_worker("implementer", development=False)
