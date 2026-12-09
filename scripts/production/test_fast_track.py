@@ -1564,6 +1564,17 @@ class FastTrackTakeBackTests(unittest.TestCase):
                     discard.assert_called_once_with(commit, commit)
                     self.assertIn("taken off: keeper/C1", output.getvalue())
 
+    def test_a_main_that_cannot_be_read_keeps_the_entries(self) -> None:
+        """Opus read tip 2c, point 2: the push can be on main when its reply was lost, so a failed read takes nothing back."""
+        def failed(*_arguments: object) -> str:
+            raise OSError("network down")
+
+        runner = SimpleNamespace(git=failed)
+        errors = io.StringIO()
+        with redirect_stderr(errors):
+            self.assertTrue(fast_track.landed_after_all(cast(fast_track.GitRunner, cast(object, runner)), Path("/copy"), "b" * 40))
+        self.assertIn("its entries and record stay: network down", errors.getvalue())
+
 
 if __name__ == "__main__":
     _ = unittest.main()

@@ -719,12 +719,18 @@ def commit_identity(runner: GitRunner, repo: Path) -> list[str]:
 
 
 def landed_after_all(runner: GitRunner, copy: Path, commit: str) -> bool:
-    """Whether main has the commit, read again from origin; a failed read counts as not on main."""
+    """Whether main has the commit, read again from origin.
+
+    A failed read counts as on main, so the entries and the record stay (Opus read tip 2c, point 2): the remote
+    can hold a push whose reply the client lost, and an entry too many is a smaller fault than a change with none.
+    """
     try:
         _ = runner.git(copy, "fetch", "origin", "main")
         return is_on_main(runner, copy, commit)
-    except (Refused, OSError, subprocess.SubprocessError):
-        return False
+    except (Refused, OSError, subprocess.SubprocessError) as error:
+        print(f"fast-track: {commit[:10]}: main cannot be read, so its entries and record stay: {error}",
+              file=sys.stderr, flush=True)
+        return True
 
 
 def take_back(commit: str, production: str) -> None:
