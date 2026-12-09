@@ -1466,10 +1466,45 @@ def _set_worker_family(family: Literal["codex", "claude"]) -> WorkerFamilyKept |
     return result
 
 
+def _worker_default_kept(family: Literal["codex", "claude"]) -> WorkerFamilyKept | None:
+    text = models_registry.registry_text()
+    if registry_rows.approved_role_form(text) and (row := registry_rows.rows(text).get(("roles", "worker"))) is not None:
+        profiles = models_registry.parse_role_profiles(row.value)
+        if all(profile.family != family for profile in profiles):
+            return WorkerFamilyKept(f"# kept [roles] worker on {profiles[0].family}: no {family} pair for direct.impl")
+    return None
+
+
 def _claude_workers_route(label: str) -> role_map.WorkersClaudeAccount:
     if label == "claude":
         return role_map.DEFAULT_WORKERS_CLAUDE_ACCOUNT
     return role_map.NamedWorkersClaudeAccount(label, OPERATOR_CLAUDE_ROUTE_END)
+
+
+def _prepare_claude_workers_move(pending: PendingClaudeWorkersMove) -> WorkerFamilyKept | None:
+    from scripts.accounts import accounts
+
+    if (kept := _worker_default_kept("claude")) is not None:
+        return kept
+    request = pending["request"]
+    route = _claude_workers_route(str(request["to"]))
+    previous: role_map.WorkersClaudeAccount = role_map.DEFAULT_WORKERS_CLAUDE_ACCOUNT
+    if "previous_route" in pending:
+        saved = pending["previous_route"]
+        previous = role_map.NamedWorkersClaudeAccount(saved["label"], datetime.fromisoformat(saved["until"]))
+    restore = role_map.WorkersClaudeRouteChange(previous, request["why"], request["at"])
+    role_map.write_role_map(role_map.WorkersClaudeRouteChange(route, request["why"], request["at"]))
+    try:
+        kept = _set_worker_family("claude")
+    except (OSError, ValueError) as error:
+        try:
+            role_map.write_role_map(restore)
+        except (OSError, ValueError) as rollback:
+            raise accounts.AccountsError(f"{error}. Route rollback failed: {rollback}") from error
+        raise
+    if kept is not None:
+        role_map.write_role_map(restore)
+    return kept
 
 
 def _claude_workers_failure(request: moves.RequestedMove, reason: str, *, retire_entry: bool) -> moves.FailedMove:
@@ -1516,26 +1551,10 @@ def _complete_claude_workers_move(*, superseded_by: str = "",
             pending["phase"] = "recording"
         if pending["phase"] == "preparing":
             try:
-                route = _claude_workers_route(label)
-                approved = registry_rows.approved_role_form(models_registry.registry_text())
-                if approved and (kept := _set_worker_family("claude")) is not None:
+                if (kept := _prepare_claude_workers_move(pending)) is not None:
                     del state["pending_claude_workers_move"]
                     print(kept.notice)
                     return kept
-                role_map.write_role_map(role_map.WorkersClaudeRouteChange(route, request["why"], request["at"]))
-                try:
-                    if not approved:
-                        _ = _set_worker_family("claude")
-                except (accounts.AccountsError, OSError, ValueError) as error:
-                    previous: role_map.WorkersClaudeAccount = role_map.DEFAULT_WORKERS_CLAUDE_ACCOUNT
-                    if "previous_route" in pending:
-                        saved = pending["previous_route"]
-                        previous = role_map.NamedWorkersClaudeAccount(saved["label"], datetime.fromisoformat(saved["until"]))
-                    try:
-                        role_map.write_role_map(role_map.WorkersClaudeRouteChange(previous, request["why"], request["at"]))
-                    except (OSError, ValueError) as rollback:
-                        raise accounts.AccountsError(f"{error}. Route rollback failed: {rollback}") from error
-                    raise
             except (accounts.AccountsError, OSError, ValueError) as error:
                 pending["failure"] = _claude_workers_failure(request, str(error), retire_entry=False)
                 pending["phase"] = "recording"
@@ -1616,8 +1635,8 @@ def _move_workers_now(target: WorkersMoveTarget, initiator: str | ScheduledWorke
         return True
 
     previous_family = _worker_family()
-    approved = registry_rows.approved_role_form(models_registry.registry_text())
-    if approved and (kept := _set_worker_family("codex")) is not None:
+    kept = _worker_default_kept("codex")
+    if kept is not None:
         print(kept.notice)
         return False
     pending_request = queue.pending_requests.get(queue.entry_id) if queue is not None else None
@@ -1632,24 +1651,27 @@ def _move_workers_now(target: WorkersMoveTarget, initiator: str | ScheduledWorke
         cause = "by hand" if pending_request.get("cause") == "by hand" else "auto"
     journal = queue.journal if queue is not None else moves.READ_CURRENT_MOVE_JOURNAL
     try:
-        if not approved:
-            _ = _set_worker_family("codex")
+        if (kept := _set_worker_family("codex")) is not None:
+            raise accounts.AccountsError(kept.notice)
         _swap_quota_workers(label, why=why, cause=cause, worker_move_journal=journal)
     except accounts.WorkerMovesStartFailed:
         # The role and pending pane moves are saved before the start.
         role_map.write_role_map(role_map.WorkersClaudeRouteChange(
             role_map.DEFAULT_WORKERS_CLAUDE_ACCOUNT, why, now.isoformat()))
         raise
-    except (accounts.AccountsError, OSError) as error:
+    except (OSError, ValueError) as error:
         with state_file() as state:
             state.setdefault("pending_move_failures", []).append(moves.FailedMove(
                 kind="failed", at=now.isoformat(), tool="codex", subject="workers",
                 move_id=request["move_id"], reason=str(error)))
-        if previous_family == "claude":
+        if previous_family == "claude" and kept is None:
             _ = _set_worker_family("claude")
         with state_file() as state:
             if not _retry_pending_move_journal(state):
                 raise OSError("cannot record the refused workers move") from error
+        if kept is not None:
+            print(kept.notice)
+            return False
         raise
     role_map.write_role_map(role_map.WorkersClaudeRouteChange(
         role_map.DEFAULT_WORKERS_CLAUDE_ACCOUNT, why, now.isoformat()))

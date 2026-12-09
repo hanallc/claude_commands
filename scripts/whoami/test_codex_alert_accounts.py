@@ -88,7 +88,9 @@ class CodexAccountAlertTests(unittest.TestCase):
         _ = self.enterContext(patch.object(accounts, "_launch_worker_moves", return_value=None))
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         settings = self.enterContext(scratch_accounts_config()) / "accounts.conf"
-        _ = config_environment(settings.parent)
+        registry = settings.with_name("models.conf")
+        _ = write_registry(registry, base_text=REGISTRY)
+        write_quota_cli_fixture(registry.with_name("cli.conf"))
         _ = write_config_fixture(settings, "usage_stale_minutes=10\n")
         self.credits = hold_credit_accounts(self)
         self.now = datetime.now(timezone.utc).replace(microsecond=0)
@@ -98,6 +100,7 @@ class CodexAccountAlertTests(unittest.TestCase):
         _ = self.enterContext(patch.object(role_map, "is_role_map_host", return_value=True))
         _ = self.enterContext(patch.object(role_map, "ssh_role_map", side_effect=AssertionError("unexpected ssh")))
         _ = cast(object, self.enterContext(patch.dict(os.environ, {
+            **config_environment(settings.parent),
             **interpreter_cache_environment(self.root / "cache"), "HOME": str(self.root), "AGENT_NOTES_DIR": str(self.root),
             "CODEX_CONFIG_FILE": str(self.root / "absent"),
             "CODEX_MODELS_CACHE_FILE": str(self.root / "absent"),
@@ -116,9 +119,6 @@ stall_minutes=5
 faults_to=director
 always=director
 """))
-        registry = conf.path("models")
-        _ = write_registry(registry, base_text=REGISTRY)
-        write_quota_cli_fixture(registry.with_name("cli.conf"))
         _ = self.enterContext(patch.object(quota_alert, "STATE", self.root / "alerts.json"))
         _ = self.enterContext(patch.object(quota_alert, "recipients", return_value=["director"]))
         _ = self.enterContext(patch.object(quota_alert, "relay", side_effect=self.relay))
@@ -398,6 +398,38 @@ always=director
         self.assertEqual(cli.read_bytes(), cli_before)
         self.assertEqual(role_map.read_role_map().workers, "codex2")
         self.assertEqual([row["to"] for row in moves.read_moves() if row["kind"] == "requested"], ["claude", "codex2"])
+
+    def test_failed_codex_request_write_keeps_the_approved_claude_worker_row(self) -> None:
+        row = "  worker = claude:opus:high , codex:gpt-6-sol:high  # worker default"
+        registry = conf.path("models")
+        before = APPROVED_WORKER_REGISTRY.replace("worker=codex:gpt-6-sol:high, claude:opus:high", row).encode()
+        _ = registry.write_bytes(before)
+
+        with (patch.object(moves, "append_move", side_effect=OSError("fixture request write failed")),
+              patch.object(accounts, "swap") as swap,
+              self.assertRaisesRegex(OSError, "fixture request write failed")):
+            quota_alert.move_workers_now("codex2", "nate")
+
+        swap.assert_not_called()
+        self.assertEqual(quota_alert.registry_assignments()["worker"], "claude")
+        self.assertEqual(registry.read_bytes(), before)
+
+    def test_failed_claude_route_write_keeps_the_approved_codex_worker_row(self) -> None:
+        row = "  worker = codex:gpt-6-sol:high , claude:opus:high  # worker default"
+        registry = conf.path("models")
+        before = APPROVED_WORKER_REGISTRY.replace("worker=codex:gpt-6-sol:high, claude:opus:high", row).encode()
+        _ = registry.write_bytes(before)
+
+        with (patch.object(role_map, "write_role_map", side_effect=OSError("fixture route write failed")),
+              self.assertRaisesRegex(accounts.AccountsError, "fixture route write failed")):
+            quota_alert.move_workers_now("claude", "nate")
+
+        self.assertEqual(quota_alert.registry_assignments()["worker"], "codex")
+        self.assertEqual(registry.read_bytes(), before)
+        request, failure = moves.read_moves()
+        self.assertEqual((request["kind"], failure["kind"]), ("requested", "failed"))
+        self.assertEqual(failure["move_id"], request["move_id"])
+        self.assertEqual(failure.get("reason"), "fixture route write failed")
 
     def test_approved_move_without_an_alternate_keeps_the_worker_default(self) -> None:
         reset_registry(APPROVED_WORKER_REGISTRY.replace(", claude:opus:high", ""))
