@@ -3332,6 +3332,7 @@ def _complete_outcome(repo: Path, folder: Path, request: dict[str, object],
             return CloudDeclined('The verdict names a different AWS claim')
         dispatch.outcome = completed
     if record is None:
+        save(folder / 'imported.json', {'id': 'gate-' + folder.name})
         print(f'AWS gate failed: {guest_error}', file=sys.stderr, flush=True)
     else:
         import_record(folder, {**row, 'record': record, 'gate': gate_box.encode_run(completed.run)})
