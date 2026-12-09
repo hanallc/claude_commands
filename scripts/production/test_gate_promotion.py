@@ -429,7 +429,8 @@ sys.meta_path.insert(0, NoRepositoryModules())
     def test_a_legacy_gate_retries_a_merge_with_a_local_production_doc_commit(self) -> None:
         _ = self.git(self.main, "switch", "--detach", "main")
         _ = self.git(self.checkout, "switch", "main")
-        self.write(self.quiet_production, "# quiet\n\n- **Merge branch:** `main`\n")
+        self.write(self.quiet_production, "# quiet\n\n- **Merge branch:** `main`\n"
+                   + "- **Change review:**\n")
         self.write(self.checkout / "production-note.md", "Retire alpha.\n")
         local = self.commit(self.checkout, "production(fixture): retire alpha")
         hook = self.origin / "hooks/pre-receive"
@@ -463,7 +464,8 @@ sys.meta_path.insert(0, NoRepositoryModules())
     def test_a_legacy_main_gate_refuses_a_checkpoint_without_behavior_review(self) -> None:
         _ = self.git(self.main, "switch", "--detach", "main")
         _ = self.git(self.checkout, "switch", "main")
-        self.write(self.quiet_production, "# quiet\n\n- **Merge branch:** `main`\n")
+        self.write(self.quiet_production, "# quiet\n\n- **Merge branch:** `main`\n"
+                   + "- **Change review:**\n")
         test_path = Path("scripts/lib/test_fixture_behavior.py")
         original = "def test_fixture_behavior():\n    assert 1\n"
         self.write(self.checkout / test_path, original)

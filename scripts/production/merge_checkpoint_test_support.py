@@ -522,7 +522,8 @@ class MergeCheckpointFixture(unittest.TestCase):
             "# Production — example", "", "## Production Context", "",
             f"- **Repository:** `{self.checkout}`",
             "- **Merge branch:** `production`",
-            *([f"- **Change review:** `{change_review}`"] if change_review else []),
+            # List 2607: a merge with a change for an item needs a change list, so every fixture production has one.
+            f"- **Change review:** `{change_review or self.root / 'change-review - fixture.md'}`",
             "- **Showrunner session:** test-showrunner",
             "- **User zone:** America/Los_Angeles",
         ]
