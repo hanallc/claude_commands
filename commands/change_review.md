@@ -250,6 +250,8 @@ With no calling showrunner, the hook refuses the push and names this command:
 ```
 
 It fetches `origin main`, then adds an entry for each recorded merge in `origin/main..<tip>` that has none.
+A merge with a change for an item stops the push when the production has no change list.
+The refusal names the fix: the `- **Change review:**` line and a root showrunner on staff.
 A repeated call adds nothing.
 Push again after it.
 

@@ -3232,12 +3232,18 @@ def add_changes(repo: Path, production: Path, merge_branch: str, tip: str,
     """
     from scripts.production import delivery_store
 
-    if not recorded_merges(repo, tip) or list_path(production, record=record) is None:
-        # A production with no Change review line has no list for the change; the merge goes on as before.
+    if not recorded_merges(repo, tip):
         return []
+    review_list = list_path(production, record=record)
     pending = unadded_merges(repo, tip)
     if not pending:
         return []
+    if review_list is None:
+        # Opus read tip 2c, point 1: no document line turns the entries off; the push stops and names the fix.
+        raise ChangeReviewError(
+            f"{', '.join(sha[:SHORT] for sha in pending)}: a change for an item and no change list for {production}; "
+            + f"main did not move. Fix: give {production} a '{LIST_HEADER}' line and a root showrunner on staff, "
+            + "or a list path in that line, then run it again")
     written = list_ready_rows(repo, production, merge_branch, record=record,
                               selection=AddBeforePush(tuple(reversed(pending))))
     have = entry_keys()

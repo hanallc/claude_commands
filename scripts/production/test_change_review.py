@@ -2046,6 +2046,19 @@ class ReadyListTests(ProducerFixture):
         self.assertIn((item, merged[:change_review.SHORT]), change_review.entry_keys())
         self.assertEqual(run("add-changes", "--repo", str(self.repo), "--production", "top")[0], 1)
 
+    def test_a_production_with_no_change_list_stops_the_push_and_names_the_fix(self) -> None:
+        """Opus read tip 2c, point 1: a missing or misspelled Change review line is no off switch."""
+        item, merged = self.recorded_merge("Work for a production with no change list")
+        lines = self.doc.read_text(encoding="utf-8").splitlines(keepends=True)
+        _ = self.doc.write_text("".join(line.replace("- **Change review:**", "* **Change review:**") for line in lines),
+                                encoding="utf-8")
+        self.assertIsNone(change_review.list_path(self.doc))
+        with self.assertRaisesRegex(change_review.ChangeReviewError,
+                                    f"{merged[:change_review.SHORT]}: a change for an item and no change list .*main did not move. "
+                                    + "Fix: give .* a '- \\*\\*Change review:\\*\\*' line"):
+            _ = change_review.add_changes(self.repo, self.doc, "integration", merged)
+        self.assertNotIn((item, merged[:change_review.SHORT]), change_review.entry_keys())
+
     def test_a_failed_item_link_stops_the_push(self) -> None:
         """Opus read point 1: a row with an empty Item cell is not on its item, so main does not move."""
         item, merged = self.recorded_merge("Work whose item link fails")
