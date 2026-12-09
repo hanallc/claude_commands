@@ -59,15 +59,15 @@ A nested named gate reuses its live parent reservation on natedev.
 Copy wrappers apply this rule before target overrides.
 Promotion without tests uses natedev.
 Explicit targets take precedence over `BUILDLOG_GATE_TARGETS`, which takes precedence over the default.
-Only a showrunner session can ask for named machines (List 845).
+Only a producer session can ask for named machines (List 845, List 2602). A unit asks its producer to run the command.
 A named-machine request is a `--targets` list, `BUILDLOG_GATE_TARGETS`, or a `verify.sh --target` pin.
 The admission service reads the peer process from the socket and walks its parent chain to the first Claude session.
-The staff record of that session must have the kind `showrunner`.
+The staff record of that session must have the kind `producer`.
 A detached run has no session on its chain. Its run record (`UNIT_DETACHED_RECORD`) names the staff row, and its supervisor must be on the chain.
-A Codex process on the chain, a unit or producer session, no session, or an unreadable staff record or session registry gets one refusal line.
+A Codex process on the chain, a unit or showrunner session, no session, or an unreadable staff record or session registry gets one refusal line.
 A failed read refuses only that request; the service keeps serving.
 The configured default needs no proof. `--mac` and `--local` are not named machines.
-`mac_queue_run.py` sends each Mac command as the Mac queue route (`--mac-queue`), also from a timer. The route pins the command to the Mac target. List 845 lets it pass with no showrunner only when the caller's cgroup is `claude-nightly.service` and the service finds the installed `mac_queue_run.py` on the caller's process chain. A session process is never in that cgroup, so a unit's Mac queue run still needs a showrunner. The flag alone proves nothing, and a `verify.sh --target mac` pin is still a named machine.
+`mac_queue_run.py` sends each Mac command as the Mac queue route (`--mac-queue`), also from a timer. The route pins the command to the Mac target. List 845 lets it pass with no producer only when the caller's cgroup is `claude-nightly.service` and the service finds the installed `mac_queue_run.py` on the caller's process chain. A session process is never in that cgroup, so a unit's Mac queue run still needs a producer. The flag alone proves nothing, and a `verify.sh --target mac` pin is still a named machine.
 Checkpoint gates and batch probes pass no target names; `copies.py gate-step` selects the configured default.
 A gate that does not request placement uses natedev.
 The gate uses `ANY_ELIGIBLE_TARGET` with the candidates in its requested list.

@@ -562,7 +562,7 @@ REPLACED_REASON = "a newer run of this unit took its place"
 # A withdrawn run records itself as the run that took its place, so this reason needs no saved field (List 590).
 WITHDRAWN_REASON = "its unit withdrew this waiting run"
 # A refusal under the List 845 rule starts with this text; the client prints it as a rule, not an outage.
-NAMED_MACHINES_RULE = "List 845: a named machine needs a showrunner."
+NAMED_MACHINES_RULE = "List 845: a named machine needs a producer."
 
 
 @dataclass(frozen=True)

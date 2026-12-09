@@ -524,7 +524,7 @@ class AdmissionFixture(ExitStack):
             self.job_starts: dict[int, records.CiJobStart] = {}
             # The test process has no Claude session chain; a test that checks List 845 sets its own role.
             self.caller_role: Callable[[int], named_machines.CallerRole] = (
-                lambda pid: named_machines.ShowrunnerCaller("fixture showrunner"))
+                lambda pid: named_machines.ProducerCaller("fixture producer"))
             # The test process runs no mac_queue_run.py; a test of the Mac queue route sets its own answer.
             self.mac_queue_caller: Callable[[int], bool] = lambda pid: False
             self.server: ObservedAdmissionServer = self.new_server()
