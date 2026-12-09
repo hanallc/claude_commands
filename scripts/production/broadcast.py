@@ -785,7 +785,7 @@ def _production_group(target: str, entries: Sequence[roster.RosterEntry]) -> Uni
     return UnitsOfProduction(address, production)
 
 
-def _production_with_missing_staff(
+def _production_with_partial_roster(
     target: str, entries: Sequence[roster.RosterEntry], membership: staff.StaffSnapshot | staff.StaffUnreadable | None,
 ) -> UnitsOfProduction:
     if target.startswith(("session:", "staff:")):
@@ -1004,7 +1004,7 @@ def _producer_failure(error: staff.StaffUnreadable) -> Delivery:
     return Delivery(Recipient("producers"), "NOT sent", _staff_problem(error))
 
 
-def _staff_failure_deliveries(
+def _machine_failure_deliveries(
     host: str, reason: str, texts: Mapping[BroadcastGroup, str], entries: Sequence[roster.RosterEntry],
     membership: staff.StaffSnapshot | staff.StaffUnreadable | None, kind: SessionMessageKind,
 ) -> list[Delivery]:
@@ -1043,14 +1043,14 @@ def _orchestrate(
     identity: roster.SenderIdentity, scope: roster.RosterScope,
     membership: staff.StaffSnapshot | staff.StaffUnreadable | None, message_kind: SessionMessageKind, delivery_id: str,
     *, retry_only: bool = False, resolution_entries: Sequence[roster.RosterEntry] = (),
-    staff_failures: Mapping[str, str] | None = None,
+    machine_failures: Mapping[str, str] | None = None,
 ) -> list[Delivery]:
     if not texts:
         return []
     here_texts = _machine_texts(texts, here=True)
     peer_texts = _machine_texts(texts, here=False)
     deliveries: list[Delivery] = []
-    staff_failures = dict(staff_failures or {})
+    machine_failures = dict(machine_failures or {})
     here = roster.machine_name()
     host = roster.remote.other_machine() if isinstance(scope, roster.AllMachines) else ""
     reported_here = False
@@ -1060,7 +1060,7 @@ def _orchestrate(
         producer_names = {row.current_session: row.name for row in record.find(kind="producer")}
     with ThreadPoolExecutor(max_workers=2) as pool:
         peer = None
-        if host and peer_texts and host not in staff_failures:
+        if host and peer_texts and host not in machine_failures:
             share_id = retry_only or _peer_has_recorded_tests(host, membership) or any(
                 _recorded_test_recipient(entry) and not roster.is_sender(entry, identity)
                 and _eligible_recipient(entry, message_kind)
@@ -1069,8 +1069,8 @@ def _orchestrate(
             )
             peer = pool.submit(_remote_broadcast, sender, peer_texts, message_kind,
                                delivery_id if share_id else "", retry_only=retry_only,
-                               initiator_staff_failure=staff_failures.get(here, ""))
-        if here not in staff_failures:
+                               initiator_staff_failure=machine_failures.get(here, ""))
+        if here not in machine_failures:
             if isinstance(membership, staff.StaffUnreadable) and Producers() in here_texts:
                 deliveries.append(_producer_failure(membership))
                 del here_texts[Producers()]
@@ -1084,12 +1084,12 @@ def _orchestrate(
                     if recipient.host == here:
                         reported_here = True
                     elif recipient.host == host and recipient.line.startswith(staff_failure_prefix):
-                        _ = staff_failures.setdefault(host, recipient.line.removeprefix("NOT sent: "))
+                        _ = machine_failures.setdefault(host, recipient.line.removeprefix("NOT sent: "))
                         continue
                 deliveries.append(delivery)
-    for machine, reason in staff_failures.items():
+    for machine, reason in machine_failures.items():
         if machine != here or not reported_here:
-            deliveries.extend(_staff_failure_deliveries(
+            deliveries.extend(_machine_failure_deliveries(
                 machine, reason, texts, resolution_entries, membership, message_kind))
     return deliveries
 
@@ -1146,9 +1146,9 @@ def main(arguments: list[str]) -> int:
     report_staff_failures = announcement or production_scope
     membership = _broadcast_membership(report_staff_failures or producer_group_selected)
     here = roster.machine_name()
-    staff_failures: dict[str, str] = {}
+    machine_failures: dict[str, str] = {}
     if report_staff_failures and isinstance(membership, staff.StaffUnreadable):
-        staff_failures[here] = _staff_problem(membership)
+        machine_failures[here] = _staff_problem(membership)
     if production_scope or any(flag == "--of" for flag, _ in pairs):
         result = _read_roster(scope, membership)
         if production_scope and result.problems and all(
@@ -1158,19 +1158,24 @@ def main(arguments: list[str]) -> int:
             result = _read_roster(scope, membership)
         _print_roster_diagnostics(result)
         host = roster.remote.other_machine()
+        not_reached = "not reached:"
         failures: list[str] = []
         for problem in result.problems:
+            peer_problem = problem.removeprefix(f"{host}: ")
             if report_staff_failures and problem.startswith(STAFF_PROBLEM):
-                _ = staff_failures.setdefault(here, problem)
-            elif report_staff_failures and problem.startswith(f"{host}: {STAFF_PROBLEM}"):
-                _ = staff_failures.setdefault(host, problem.removeprefix(f"{host}: "))
-            elif production_scope or problem.startswith(f"{host}: not reached:"):
+                _ = machine_failures.setdefault(here, problem)
+            elif peer_problem != problem and (
+                (report_staff_failures and peer_problem.startswith(STAFF_PROBLEM))
+                or (production_scope and peer_problem.startswith(not_reached))
+            ):
+                _ = machine_failures.setdefault(host, peer_problem.removeprefix(not_reached).lstrip())
+            elif production_scope or problem.startswith(f"{host}: {not_reached}"):
                 failures.append(problem)
         if production_scope and any(flag == "--of" for flag, _ in pairs):
-            failures.extend(staff_failures.values())
+            failures.extend(machine_failures.values())
         if failures:
             # Other roster problems prevent proof of group membership.
-            failed = [_machine_not_sent(machine, reason, message_kind) for machine, reason in staff_failures.items()]
+            failed = [_machine_not_sent(machine, reason, message_kind) for machine, reason in machine_failures.items()]
             if not failed and producer_group_selected and isinstance(membership, staff.StaffUnreadable):
                 failed.append(_producer_failure(membership))
             if not failed or not production_scope:
@@ -1179,7 +1184,7 @@ def main(arguments: list[str]) -> int:
             return 1
         if production_scope and isinstance(scope, roster.ThisMachine) and isinstance(membership, staff.StaffSnapshot):
             if initiator_failure := os.environ.get("BROADCAST_INITIATOR_STAFF_FAILURE"):
-                staff_failures[host] = initiator_failure
+                machine_failures[host] = initiator_failure
         unit_entries = result.entries
         entries = [entry for entry in unit_entries if entry.machine == here]
     else:
@@ -1202,8 +1207,8 @@ def main(arguments: list[str]) -> int:
                     units = UnitsOfProduction(*cast(tuple[str, str], json.loads(text)))
                 elif isinstance(membership, staff.StaffUnreadable) and isinstance(scope, roster.AllMachines):
                     units = ProductionTargetOnPeer(text)
-                elif staff_failures:
-                    units = _production_with_missing_staff(text, unit_entries, membership)
+                elif machine_failures:
+                    units = _production_with_partial_roster(text, unit_entries, membership)
                 else:
                     units = _production_group(text, unit_entries)
                 production_pending = True
@@ -1220,9 +1225,9 @@ def main(arguments: list[str]) -> int:
             return 2
     except ValueError as error:
         print(f"broadcast: {error}", file=sys.stderr)
-        if staff_failures:
+        if machine_failures:
             _ = report([_machine_not_sent(machine, reason, message_kind)
-                        for machine, reason in staff_failures.items()])
+                        for machine, reason in machine_failures.items()])
             return 1
         return 2
     supplied_id = os.environ.get("BROADCAST_DELIVERY_ID")
@@ -1231,7 +1236,7 @@ def main(arguments: list[str]) -> int:
     delivery_id = supplied_id or uuid4().hex
     deliveries = _orchestrate(sender, texts, entries, identity, scope, membership, message_kind, delivery_id,
                               retry_only=retry_only, resolution_entries=unit_entries,
-                              staff_failures=staff_failures)
+                              machine_failures=machine_failures)
     human_announcement = announcement and not peer
     every = _report_announcement(deliveries) if human_announcement else report(deliveries)
     if not every and (retry_id := _retry_delivery_id(deliveries)):

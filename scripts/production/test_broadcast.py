@@ -1427,15 +1427,11 @@ class BroadcastTests(unittest.TestCase):
             self.assertEqual(self.sends() + self.peer_sends(), [])
 
     def test_of_refuses_before_delivery_when_the_peer_cannot_prove_director_uniqueness(self) -> None:
-        for scope, target, group in (("--of", "trunk", "--workers"), ("--production", "hana", "--units")):
-            with self.subTest(scope=scope):
-                result, output, errors = self.run_main(
-                    scope, target, group, "finish", here=False, SSH_FAIL="1",
-                )
-                self.assertEqual(result, 1, output + errors)
-                self.assertEqual(self.sends() + self.peer_sends(), [])
-                self.assertEqual(len([line for line in output.splitlines() if "NOT sent" in line]), 1)
-                self.assertTrue(all("roster.py" in call[-1] for call in self.ssh_calls()))
+        result, output, errors = self.run_main("--of", "trunk", "--workers", "finish", here=False, SSH_FAIL="1")
+        self.assertEqual(result, 1, output + errors)
+        self.assertEqual(self.sends() + self.peer_sends(), [])
+        self.assertEqual(len([line for line in output.splitlines() if "NOT sent" in line]), 1)
+        self.assertTrue(all("roster.py" in call[-1] for call in self.ssh_calls()))
 
         for scope, target, here, local_problems, peer_problems in (
             ("--production", "hana", False, ["Claude session records: cannot list /local/sessions"], []),
@@ -1486,6 +1482,32 @@ class BroadcastTests(unittest.TestCase):
         self.assertCountEqual([command[1] for command in self.sends()], ["session:id-trunk", "session:recovered"])
         self.assertEqual([command[1] for command in self.peer_sends()], ["session:peer-fps"])
         self.assertEqual(sum("roster.py" in call[-1] for call in self.ssh_calls()), 2)
+
+    def test_production_keeps_local_delivery_when_the_peer_is_not_reached(self) -> None:
+        runner = staff.StaffRow(staff.StaffId("runner"), "showrunner", "hana", staff.StaffRoot(),
+                                current_session=staff.StaffId("id-hana"))
+        local = staff.StaffRow(staff.StaffId("local-unit"), "unit", "trunk", staff.ReportsTo(runner.id),
+                               current_session=staff.StaffId("id-trunk"))
+        peer = staff.StaffRow(staff.StaffId("peer-unit"), "unit", "fps", staff.ReportsTo(runner.id),
+                              current_session=staff.StaffId("peer-fps"),
+                              ownership=staff.RecordedOwnership(1, "claude", "mac"))
+        reason = "ssh: connection refused"
+        for units, failure in (
+            ((local, peer), f"mac: fps [session:peer-fps] - NOT sent: {reason}"),
+            ((local,), f"mac: NOT sent: {reason}"),
+        ):
+            with self.subTest(failure=failure), patch.object(
+                    staff, "initial_snapshot", return_value=staff.StaffSnapshot((runner, *units))):
+                result, output, errors = self.run_main("--production", "hana", "--units", "rule",
+                                                       here=False, SSH_FAIL="1")
+                self.assertEqual(result, 1, output + errors)
+                self.assertIn("show · trunk · unit director [session:id-trunk] - sent", output.splitlines())
+                self.assertEqual([line for line in output.splitlines() if "NOT sent" in line], [failure])
+                self.assertIn(f"broadcast: roster: mac: not reached: {reason}", errors.splitlines())
+        self.assertEqual([command[1] for command in self.sends()], ["session:id-trunk"] * 2)
+        self.assertEqual(self.peer_sends(), [])
+        self.assertEqual(len(self.ssh_calls()), 2)
+        self.assertTrue(all("roster.py" in call[-1] for call in self.ssh_calls()))
 
     def test_production_keeps_local_delivery_when_only_the_peer_cannot_read_staff(self) -> None:
         self.peer_rows = [replace(self.rows[2], machine="mac", name="fps", director=roster.DirectsUnit("fps"),
