@@ -388,8 +388,6 @@ class UsageReadOutcome(str, Enum):
     OK = "ok"
     STALE_TOKEN = "stale_token"
     NO_LOGIN_TOKEN = "no_login_token"
-    # Only an explicit login expiry uses this outcome.
-    LOGIN_EXPIRED = "login_expired"
     CREDENTIALS_UNAVAILABLE = "credentials_unavailable"
     REFUSED_401 = "refused_401"
     RATE_LIMITED_429 = "rate_limited_429"
