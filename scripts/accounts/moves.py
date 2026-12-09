@@ -1528,6 +1528,8 @@ class GroupStopRequest:
     revision: str
     requested: datetime
     restored_account: str | None = None
+    restored_at: datetime | None = None
+    restored_explicit: bool | None = None
 
 
 def _group_stop_path(group: role_map.ClaudeGroup) -> Path:
@@ -1596,6 +1598,8 @@ def finish_group_restore(group: role_map.ClaudeGroup, revision: str, restored_ac
         request = _json_object(requests[cast(str, restore["selection"])])
         request["revision"] = revision
         request["restored_account"] = restored_account
+        request["restored_at"] = datetime.now(timezone.utc).isoformat()
+        request["restored_explicit"] = isinstance(decode_previous_group_selection(group, restore), PreviousExplicitSelection)
     write_text_atomic(path, json.dumps(document), new_file_mode=0o600)
 
 
@@ -1632,13 +1636,18 @@ def group_stop_request(group: role_map.ClaudeGroup, batch_id: str, move_id: str)
     if not isinstance(source, str) or not isinstance(revision, str):
         raise ValueError("invalid group stop request")
     restored_account = fields.get("restored_account")
+    restore_fields = fields
     if move_id and move_id != batch_id and not revision and move_id in requests:
-        selection_request = _json_object(requests[move_id])
-        revision = selection_request.get("revision", "")
-        restored_account = selection_request.get("restored_account")
+        restore_fields = _json_object(requests[move_id])
+        revision = restore_fields.get("revision", "")
+        restored_account = restore_fields.get("restored_account")
     if not isinstance(revision, str) or restored_account is not None and not isinstance(restored_account, str):
         raise ValueError("invalid group stop restore result")
-    return GroupStopRequest(source, revision, _progress_time(fields["requested"]), restored_account)
+    restored_at = restore_fields.get("restored_at")
+    explicit = restore_fields.get("restored_explicit")
+    return GroupStopRequest(source, revision, _progress_time(fields["requested"]), restored_account,
+                            _progress_time(restored_at) if isinstance(restored_at, str) else None,
+                            explicit if isinstance(explicit, bool) else None)
 
 
 def completion_paused(group: role_map.ClaudeGroup, groups: role_map.StoredGroupSelections) -> bool:

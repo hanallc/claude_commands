@@ -13,7 +13,7 @@ import unittest
 import urllib.request
 from collections.abc import Generator
 from contextlib import contextmanager, nullcontext, redirect_stderr, redirect_stdout
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone, tzinfo
 from pathlib import Path
@@ -36,6 +36,7 @@ from scripts.whoami import codex_pacer
 from scripts.whoami import five_hour
 from scripts.whoami import github_unlock
 from scripts.whoami import quota_alert
+from scripts.whoami import run_out
 from scripts.whoami import usage_store
 from scripts.whoami import whoami
 from scripts.whoami.agent_accounts import (ClaudeDirectorySource, CodexHomeSource, CodexRateLimits, Quota, Report,
@@ -43,7 +44,7 @@ from scripts.whoami.agent_accounts import (ClaudeDirectorySource, CodexHomeSourc
 from scripts.whoami.agent_notes import local_reset
 from scripts.whoami.note_file import Note, read_note
 from scripts.whoami.notes_state_test_support import private_notes_state
-from scripts.accounts import accounts, refusal_watch, refusals, role_map
+from scripts.accounts import accounts, forecast_log, refusal_watch, refusals, role_map
 from scripts.production import showrunners
 from scripts.maintenance.schedule import ScheduleBusy, locked_history
 
@@ -121,6 +122,47 @@ class AgentNotesTests(unittest.TestCase):
         selection = agent_accounts.ClaudeAccountsInUse(agent_accounts.UnreadableIdentity(Path.home() / ".claude", "fixture identity unavailable"), False, (), frozenset())
         with patch.object(agent_notes, "live_reports", return_value=reports), patch.object(five_hour, "watch", return_value=[]):
             return agent_notes.update_alert_pass(selection, agent_accounts.observe_workers_home(), force_usage=True)
+
+    def test_weekly_history_keeps_the_usage_read_claim_time(self) -> None:
+        note = self.note("claude2.md", "desktop@example.invalid")
+        observed_at = self.now - timedelta(seconds=5, microseconds=123456)
+        report = Report("Claude", email="desktop@example.invalid", quotas=[Quota("Weekly", 100, self.future)],
+                        usage_read_claim=agent_accounts.UsageReadClaim(observed_at))
+        _ = apply_quota_and_write([note], report, self.now)
+        history = run_out.READINGS_LOG.read_text(encoding="utf-8")
+        self.assertIn(observed_at.isoformat(), history)
+        self.assertNotIn(self.now.isoformat(), history)
+
+    def test_saved_empty_usage_survives_interruption_before_notes_history(self) -> None:
+        login = "desktop@example.invalid"
+        _ = self.note("claude2.md", login)
+        read_at = self.now - timedelta(seconds=5, microseconds=123456)
+        empty = Report("Claude", email=login, quotas=[Quota("Weekly", 100, self.future)],
+                       usage_read_claim=agent_accounts.UsageReadClaim(read_at))
+        with (patch.object(agent_notes, "append_readings", side_effect=KeyboardInterrupt) as append,
+              patch.object(agent_notes, "_publish_mac_token", return_value=[]),
+              patch.object(accounts, "group_note_labels", return_value={}),
+              patch.object(agent_notes, "timer_usage_signature", return_value="fixture"),
+              patch.object(agent_notes, "resolve_workers_home", return_value=agent_accounts.NoWorkersHome("fixture"))):
+            with self.assertRaises(KeyboardInterrupt):
+                _ = self.snapshot([empty])
+        append.assert_called_once()
+        self.assertFalse(run_out.READINGS_LOG.exists())
+        saved = usage_store.load()[login]
+        self.assertEqual(saved.get("weekly", {}).get("left"), 0)
+        refill_at = self.now + timedelta(minutes=1)
+        refill = replace(empty, quotas=[Quota("Weekly", 0, self.future + timedelta(days=1))],
+                         usage_read_claim=agent_accounts.UsageReadClaim(refill_at))
+        agent_accounts.save_usage([refill], refill_at)
+        status = accounts.AccountStatus("~/.claude2", self.root / ".claude2", True, True, True,
+                                        "claude2", login, "", (), (), accounts.McpServerDifferences())
+        reading = accounts._status_row(status, usage_store.load()[login], refill_at, ())  # pyright: ignore[reportPrivateUsage]
+        self.assertEqual(reading.weekly_left_percent, 100)
+        forecast_log.sample(accounts.StatusReading((reading,), (), (), timezone.utc, refill_at))
+        lines = [cast(dict[str, object], json.loads(line))
+                 for line in forecast_log.log_path().read_text(encoding="utf-8").splitlines()]
+        self.assertEqual([row for row in lines if row["kind"] == "empty"],
+                         [{"kind": "empty", "account": "claude2", "at": read_at.isoformat()}])
 
     def test_usage_only_refresh_saves_usage_without_notes_alerts_or_routing(self) -> None:
         note = self.note("claude2.md", "desktop@example.invalid")
@@ -753,7 +795,6 @@ class AgentNotesTests(unittest.TestCase):
         self.assertEqual(self.rows.call_count, 2)
 
     def test_timer_signature_is_stable_when_session_order_changes(self) -> None:
-        from dataclasses import replace
         selection = agent_accounts.ClaudeAccountsInUse(
             agent_accounts.UnreadableIdentity(self.root / ".claude", "fixture"), False, (),
             frozenset(("first@example.invalid", "second@example.invalid")),

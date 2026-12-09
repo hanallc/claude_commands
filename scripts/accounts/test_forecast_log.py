@@ -11,7 +11,7 @@ from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import cast, override
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from scripts.accounts import accounts, forecast_log, moves
 from scripts.accounts.home_test_support import scratch_accounts_config
@@ -24,11 +24,13 @@ LOGIN = "fixture@example.invalid"
 
 
 def _row(label: str, left: float | None, *, read_at: datetime = NOW, reset: datetime = RESET,
-         roles: tuple[str, ...] = ()) -> accounts.StatusRow:
+         roles: tuple[str, ...] = (), inherited: tuple[accounts.ClaudeGroup, ...] = ()) -> accounts.StatusRow:
     missing = accounts.StatusUnavailable()
     return accounts.StatusRow(label, "codex" if label.startswith("codex") else "claude", f"~/.{label}",
                               LOGIN, roles, missing if left is None else left, reset, missing, "no", False,
-                              read_at, agent_accounts.UsageReadOutcome.OK, read_at, selected_roles=roles)
+                              read_at, agent_accounts.UsageReadOutcome.OK, read_at, selected_roles=roles,
+                              inherited_roles=inherited, weekly_observation=accounts.WeeklyObservation(
+                                  run_out.Reading(read_at, 100 - left), reset) if left is not None else None)
 
 
 class ForecastLogTests(unittest.TestCase):
@@ -46,29 +48,14 @@ class ForecastLogTests(unittest.TestCase):
     def sample(self, at: datetime, *rows: accounts.StatusRow) -> None:
         forecast_log.sample(accounts.StatusReading(rows, (), (), timezone.utc, at))
 
-    def save_weekly(self, *rows: accounts.StatusRow) -> None:
-        usage = usage_store.load()
-        for row in rows:
-            if isinstance(row.weekly_left_percent, (int, float)) and isinstance(row.read_at, datetime):
-                key = usage_store.key(row.tool.title(), row.login)
-                usage.setdefault(key, {})["weekly"] = {
-                    "left": row.weekly_left_percent, "at": row.read_at.isoformat(),
-                    "resets": row.resets_at.isoformat() if isinstance(row.resets_at, datetime) else "",
-                }
-        path = usage_store.store_file()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        _ = path.write_text(json.dumps(usage), encoding="utf-8")
-
-    def observe(self, at: datetime, *rows: accounts.StatusRow) -> None:
-        self.save_weekly(*rows)
-        self.sample(at, *rows)
-
-    def append_role(self, at: datetime, source: str, target: str, role: str = "units") -> None:
+    def append_role(self, at: datetime, source: str, target: str, role: str = "units", *, move_id: str = "",
+                    cause: str = "", why: str = "") -> None:
         path = accounts.roles_history_file()
         path.parent.mkdir(parents=True, exist_ok=True)
         with path.open("a", encoding="utf-8") as journal:
             _ = journal.write(json.dumps({"group": role, "at": at.isoformat(), "label": target,
-                                         "source_account": source}) + "\n")
+                                         "source_account": source, "move_id": move_id,
+                                         "cause": cause, "why": why}) + "\n")
 
     def lines(self, kind: str) -> list[dict[str, object]]:
         documents = [cast(dict[str, object], json.loads(line))
@@ -84,8 +71,8 @@ class ForecastLogTests(unittest.TestCase):
               patch.object(run_out, "read_account_history", wraps=run_out.read_account_history) as read_usage):
             for minutes in (0, 29, 30, 45):
                 at = (NOW + timedelta(minutes=minutes)).astimezone(offset)
-                self.observe(at, _row("claude1", 40, read_at=NOW.astimezone(offset), reset=RESET.astimezone(offset)),
-                             _row("codex1", None))
+                self.sample(at, _row("claude1", 40, read_at=NOW.astimezone(offset), reset=RESET.astimezone(offset)),
+                            _row("codex1", None))
         self.assertEqual(read_usage.call_count, 4)
         self.assertEqual(read_moves.call_count, 2)
         read_moves.assert_called_with(recover=False)
@@ -96,27 +83,27 @@ class ForecastLogTests(unittest.TestCase):
         self.assertEqual((unknown["account"], unknown["left"], unknown["empty_at"]), ("codex1", None, None))
         self.assertEqual((later["at"], later_unknown["at"]), ((NOW + timedelta(minutes=30)).isoformat(),) * 2)
         state, = self.lines("state")
-        self.assertEqual(set(state), {"kind", "at", "accounts", "role_entries"})
+        self.assertEqual(set(state), {"kind", "at", "accounts", "role_entries", "explicit_roles"})
         path = forecast_log.log_path()
         self.assertEqual(list(path.parent.iterdir()), [path])
         self.assertNotIn(LOGIN, path.read_text(encoding="utf-8"))
 
     def test_empty_and_refill_use_the_observation_time_once(self) -> None:
-        self.observe(NOW, _row("claude1", 4))
+        self.sample(NOW, _row("claude1", 4))
         empty = NOW + timedelta(minutes=2)
-        self.observe(empty + timedelta(seconds=20), _row("claude1", 0, read_at=empty))
+        self.sample(empty + timedelta(seconds=20), _row("claude1", 0, read_at=empty))
         self.sample(empty + timedelta(minutes=1), _row("claude1", None))
         self.sample(empty + timedelta(minutes=2), _row("claude1", 0, read_at=empty))
         refill = empty + timedelta(minutes=3)
-        self.observe(refill, _row("claude1", 2, read_at=refill))
-        self.observe(refill + timedelta(minutes=1), _row("claude1", 2.5, read_at=refill + timedelta(minutes=1)))
+        self.sample(refill, _row("claude1", 2, read_at=refill))
+        self.sample(refill + timedelta(minutes=1), _row("claude1", 2.5, read_at=refill + timedelta(minutes=1)))
         self.assertEqual(self.lines("empty"), [{"kind": "empty", "at": empty.isoformat(), "account": "claude1"}])
         self.assertEqual(self.lines("reset"), [{"kind": "reset", "at": refill.isoformat(), "account": "claude1"}])
 
     def test_reset_uses_the_prior_boundary_even_when_both_reads_show_empty(self) -> None:
-        self.observe(NOW, _row("codex1", 0))
+        self.sample(NOW, _row("codex1", 0))
         after = RESET + timedelta(minutes=3)
-        self.observe(after, _row("codex1", 0, reset=RESET + timedelta(days=7), read_at=after))
+        self.sample(after, _row("codex1", 0, reset=RESET + timedelta(days=7), read_at=after))
         self.assertEqual([line["at"] for line in self.lines("empty")], [NOW.isoformat(), after.isoformat()])
         self.assertEqual(self.lines("reset"), [{"kind": "reset", "at": RESET.isoformat(), "account": "codex1"}])
 
@@ -145,8 +132,48 @@ class ForecastLogTests(unittest.TestCase):
         self.assertEqual([(line["account"], line["at"]) for line in self.lines("roles")],
                          [("codex1", moved.isoformat()), ("codex2", moved.isoformat())])
 
+    def test_showrunners_move_also_moves_inherited_producers(self) -> None:
+        roles = ("showrunners", "producers")
+        self.sample(NOW, _row("claude1", None, roles=roles, inherited=("producers",)))
+        moved = NOW + timedelta(minutes=1)
+        self.append_role(moved, "claude1", "claude2", "showrunners")
+        self.sample(moved, _row("claude2", None, roles=roles, inherited=("producers",)))
+        self.assertEqual(self.lines("roles"), [
+            {"kind": "roles", "at": moved.isoformat(), "account": "claude1", "roles": []},
+            {"kind": "roles", "at": moved.isoformat(), "account": "claude2", "roles": ["producers", "showrunners"]},
+        ])
+
+    def test_role_replay_uses_the_source_from_the_move_reason(self) -> None:
+        self.append_role(NOW, "", "claude2", cause="refusal", why="claude1 refused: weekly quota")
+        self.sample(NOW, _row("claude2", None, roles=("units",)))
+        self.assertEqual([(line["account"], line["roles"]) for line in self.lines("roles")],
+                         [("claude1", []), ("claude2", ["units"])])
+
+    def test_stopped_move_records_the_move_and_confirmed_restoration_once(self) -> None:
+        original = _row("claude1", None, roles=("units",))
+        target = _row("claude2", None, roles=("units",))
+        self.sample(NOW, original)
+        moved = NOW + timedelta(minutes=1)
+        requested = moved + timedelta(minutes=1)
+        restored = requested + timedelta(seconds=5)
+        self.append_role(moved, "claude1", "claude2", move_id="move")
+        self.sample(moved, target)
+        restore = moves.PendingGroupRestore("move", moves.PreviousExplicitSelection("claude1", "claude1"), "prior")
+        moves.request_group_stop("units", set(), {"move"}, restore=restore, now=requested)
+        accounts._mark_stopped_group_history("units", {"move"})  # pyright: ignore[reportPrivateUsage]
+        self.sample(requested, target)
+        self.assertEqual([line["at"] for line in self.lines("roles")], [moved.isoformat()] * 2)
+        with patch.object(moves, "datetime", Mock(wraps=datetime, now=Mock(return_value=restored))):
+            moves.finish_group_restore("units", "prior", "claude1")
+        self.sample(restored, original)
+        self.sample(restored + timedelta(minutes=1), original)
+        self.assertEqual([(line["account"], line["roles"], line["at"]) for line in self.lines("roles")], [
+            ("claude1", [], moved.isoformat()), ("claude2", ["units"], moved.isoformat()),
+            ("claude2", [], restored.isoformat()), ("claude1", ["units"], restored.isoformat()),
+        ])
+
     def test_saved_empty_reading_before_a_refill_survives_a_missed_pass(self) -> None:
-        self.observe(NOW, _row("claude1", 4, reset=NOW + timedelta(minutes=3)))
+        self.sample(NOW, _row("claude1", 4, reset=NOW + timedelta(minutes=3)))
         empty = NOW + timedelta(minutes=2)
         reset = empty + timedelta(minutes=1)
         refill = reset + timedelta(minutes=1)
@@ -154,7 +181,7 @@ class ForecastLogTests(unittest.TestCase):
                  for at, left in ((refill, 100), (empty, 0))]
         _ = self.history.write_text("".join(json.dumps(line) + "\n" for line in reads), encoding="utf-8")
         latest = _row("claude1", 100, read_at=refill + timedelta(seconds=2), reset=RESET)
-        self.observe(refill + timedelta(minutes=1), latest)
+        self.sample(refill + timedelta(minutes=1), latest)
         self.sample(refill + timedelta(minutes=2), latest)
         self.assertEqual([line["at"] for line in self.lines("empty")], [empty.isoformat()])
         self.assertEqual([line["at"] for line in self.lines("reset")], [reset.isoformat()])
@@ -162,25 +189,42 @@ class ForecastLogTests(unittest.TestCase):
     def test_weekly_events_use_the_weekly_window_time(self) -> None:
         weekly_at = NOW + timedelta(seconds=10, microseconds=123456)
         stored = _row("codex1", 0, read_at=weekly_at)
-        self.save_weekly(stored)
         recent = {"account": "codex1", "at": weekly_at.replace(microsecond=0).isoformat(), "remaining": 0}
         _ = self.history.write_text(json.dumps(recent) + "\n", encoding="utf-8")
         self.sample(NOW + timedelta(minutes=1), replace(stored, read_at=NOW - timedelta(hours=1)))
         self.assertEqual([line["at"] for line in self.lines("empty")], [weekly_at.isoformat()])
         self.assertEqual([line["read_at"] for line in self.lines("forecast")], [weekly_at.isoformat()])
 
+    def test_forecast_uses_the_weekly_window_from_the_status_snapshot(self) -> None:
+        weekly_at = NOW - timedelta(minutes=1)
+        five_hour_at = NOW - timedelta(minutes=20)
+        usage = usage_store.StoredUsage(weekly={"left": 40, "at": weekly_at.isoformat(), "resets": RESET.isoformat()},
+            five_hour={"left": 90, "at": five_hour_at.isoformat(), "resets": ""})
+        status = accounts.CodexStatus("~/.codex1", Path.home() / ".codex1", True, True, "codex1", LOGIN, "", (), ())
+        row = accounts._status_row(status, usage, NOW, ())  # pyright: ignore[reportPrivateUsage]
+        self.assertEqual(row.read_at, five_hour_at)
+        older = [{"account": "codex1", "at": (weekly_at - timedelta(minutes=10 * step)).isoformat(),
+                  "remaining": 40 + step} for step in range(6, 0, -1)]
+        _ = self.history.write_text("".join(json.dumps(line) + "\n" for line in older), encoding="utf-8")
+        with patch.object(usage_store, "load", side_effect=AssertionError("The status already has the reading.")):
+            self.sample(NOW, row)
+        forecast, = self.lines("forecast")
+        self.assertEqual(forecast["read_at"], weekly_at.isoformat())
+        self.assertEqual(forecast["left"], 40)
+        self.assertEqual(forecast["used_per_hour"], 6)
+        self.assertEqual(forecast["empty_at"], (NOW + timedelta(hours=6, minutes=40)).isoformat())
+
     def test_trim_keeps_the_boundary_and_removes_older_lines_without_a_forecast(self) -> None:
         boundary = NOW - timedelta(days=35)
         old = boundary - timedelta(hours=1)
-        self.observe(old, _row("claude1", 0, read_at=old))
-        self.observe(boundary, _row("claude1", 12, read_at=boundary))
+        self.sample(old, _row("claude1", 0, read_at=old))
+        self.sample(boundary, _row("claude1", 12, read_at=boundary))
         self.sample(NOW)
         self.assertEqual([line["at"] for line in self.lines("forecast")], [boundary.isoformat()])
         self.assertEqual(self.lines("empty"), [])
         self.assertEqual([line["at"] for line in self.lines("reset")], [boundary.isoformat()])
 
     def test_concurrent_samples_publish_one_forecast_and_one_event(self) -> None:
-        self.save_weekly(_row("claude1", 0))
         with ThreadPoolExecutor(max_workers=2) as pool:
             results = [pool.submit(self.sample, NOW, _row("claude1", 0)) for _ in range(2)]
             for result in results:

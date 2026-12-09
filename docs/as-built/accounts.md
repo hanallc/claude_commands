@@ -57,17 +57,19 @@ Neither job collects recovery snapshots or a desktop session note.
 The notes part passes its saved account status to `scripts/accounts/forecast_log.py` before the fault watch runs.
 The first notes pass in each UTC hour records one `forecast` row per account.
 The row records the weekly percent left, the read time, the usage rate, the reset time and the predicted empty time.
-The recorder uses the Accounts page's weekly rate and run-out calculations with saved usage and role history.
+The recorder uses the weekly reading from the status snapshot for the percent, read time, rate, and run-out time.
 An unavailable value is `null`.
 
-Each notes pass processes new saved weekly readings in time order. The latest reading uses the weekly window timestamp.
+The usage save paths retain weekly observations before they replace the latest stored value.
+The history keeps the read claim time and the reset time. It uses a hashed login key and contains no login text.
+Each notes pass processes new observations in read order. The notes history also preserves the read claim time.
 
 1. `empty` marks the first weekly reading at zero in an episode. It uses the time of that reading.
 2. `reset` marks a later reset boundary or a refill of at least one percentage point. It uses the prior boundary or the refill read time.
-3. `roles` records a change to the roles that select the account. It uses the move time in `roles.jsonl`.
+3. `roles` records effective assignments using the role fallback rules. It uses the journal move time or the confirmed restoration time.
 
 `~/.local/state/accounts/forecast_log.jsonl` keeps 35 days of rows in UTC.
-Its final `state` row keeps the last observations and the journal entries that the recorder processed.
+Its final `state` row keeps the last observations, the explicit assignments, and the journal entries that the recorder processed.
 The recorder stores account labels and role names. It makes no new account request.
 A file or data error prints one diagnostic. It leaves the result of the notes part unchanged.
 
