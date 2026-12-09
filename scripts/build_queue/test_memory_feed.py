@@ -7100,7 +7100,8 @@ const refresh = createPageRefresh(tick);
                 constraints=replace(request.constraints, candidates=candidates),
                 identity=replace(request.identity, step="test-affected", job=StepJob("test-affected"),
                     gate_targets=placement.GateTargets(tuple(item.destination.target for item in candidates),
-                        () if mode == "full" else exclusions, caller_supplied=mode == "local")))
+                        # Named targets keep natedev while AWS is on and full (List 2521).
+                        () if mode == "full" else exclusions, caller_supplied=mode in ("local", "full"))))
             if mode == "full":
                 _ = publish_candidate(fixture, request)
             reply, = fixture.connect(request).replies()

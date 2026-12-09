@@ -406,7 +406,7 @@ def nightly_launch_command(command: Sequence[str]) -> bool:
 
 
 def gate_targets(command: Sequence[str], source: Path, requested: str = "", *,
-                 registry_default: bool = False, aws_first: bool = True) -> placement.GateTargets:
+                 registry_default: bool = False) -> placement.GateTargets:
     """Read the caller's gate targets or the source repository's default."""
     program = parse_command_program(command)
     if isinstance(program, OtherCommand) or program[0] not in GATE_SCRIPTS:
@@ -425,8 +425,7 @@ def gate_targets(command: Sequence[str], source: Path, requested: str = "", *,
         selected = caller_gate_targets(tuple(dict.fromkeys(name for value in names.split(',') if (name := value.strip()))))
     else:
         try:
-            eligible = eligible_gate_targets(source, arguments, aws_first=aws_first,
-                                             keep_closed=pin is None or not pin.pinned)
+            eligible = eligible_gate_targets(source, arguments)
         except conf.Unusable as error:
             raise FirstStepRefused(str(error)) from error
         if isinstance(eligible, NoEnabledTarget):
@@ -524,7 +523,7 @@ def _gate_placement_command(command: Sequence[str]) -> tuple[str, ...]:
 def _gate_request(command: Sequence[str], source: Path, targets: placement.GateTargets,
                   owner: wire.Owner, position: CopyQueuePosition, run: wire.RunIdentity,
                   sidecar: Path, replaces: tuple[wire.RunIdentity, ...] = ()) -> wire.PlacementRequest:
-    from scripts.build_targets.gate_targets import is_gate_scaler, local_only_flag, scaler_candidate
+    from scripts.build_targets.gate_targets import is_gate_scaler, local_only_flag, requested_scaler_candidate
 
     arguments = _gate_placement_command(command)
     if (flag := local_only_flag(arguments)) is not None:
@@ -545,7 +544,7 @@ def _gate_request(command: Sequence[str], source: Path, targets: placement.GateT
     candidates: list[placement.PlacementCandidate] = []
     for name in ordered_names:
         if name in scalers:
-            named = (scaler_candidate(registry, scalers[name]),)
+            named = (requested_scaler_candidate(registry, scalers[name]),)
         else:
             fixed = builder(source, '', 'final', arguments, session, source_key, target_config.ANY_ELIGIBLE_TARGET,
                 Pinned(name), writes_tree=False)

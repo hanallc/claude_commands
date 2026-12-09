@@ -30,7 +30,7 @@ from scripts.build_queue.admission_test_support import AdmissionFixture
 from scripts.build_queue.queue_fixture import write_memory_config
 from scripts.build_targets import mac_linux
 from scripts.build_targets import target_config
-from scripts.build_targets.gate_targets import AWS_FIRST_REASON, PARENT_RESERVATION, TARGET_NOT_CONFIGURED, caller_gate_targets
+from scripts.build_targets.gate_targets import PARENT_RESERVATION, TARGET_NOT_CONFIGURED, caller_gate_targets
 from scripts.buildlog import treekey
 from scripts.copies import copies
 from scripts.direct.wait_for_test_state import wait_until
@@ -814,8 +814,7 @@ class GateDefaultPlacementTests(unittest.TestCase):
                         child_environment["BUILDLOG_GATE_TARGETS"] = caller_targets
                         expected_targets = caller_gate_targets((caller_targets,))
                     else:
-                        expected_targets = placement.GateTargets(("claude-aws",),
-                            (("natedev", AWS_FIRST_REASON), ("mac-linux", AWS_FIRST_REASON)))
+                        expected_targets = placement.GateTargets(("natedev", "mac-linux", "claude-aws"), ())
                     entry = [flag, "--repo", directory] if start == tree else [flag]
                     command = ["sh", "-c", f"gate.py {flag}" if start == tree else f"cd scripts && gate.py {flag}"]
 
@@ -1251,8 +1250,8 @@ class GateDefaultPlacementTests(unittest.TestCase):
                     self.assertEqual(command_daily_limit(command), daily_limit)
                     self.assertEqual(admit.call_args.args[1], repo)
                     candidates = cast(placement.GateTargets, admit.call_args.kwargs['targets'])
-                    self.assertEqual(candidates.names, ('claude-aws',))
-                    self.assertIn(('natedev', 'off'), candidates.exclusions)
+                    self.assertEqual(candidates.names, ('natedev', 'mac-linux', 'claude-aws'))
+                    self.assertEqual(candidates.exclusions, ())
                     self.assertFalse(admit.call_args.kwargs['inherit_placement'])
                     guest.assert_not_called()
                     self.assertEqual(aws.call_count, 2)

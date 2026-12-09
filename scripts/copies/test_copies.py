@@ -992,18 +992,22 @@ class RunCopyTests(unittest.TestCase):
                 self.assertEqual(errors.getvalue(), "Gate cleanup failed. cannot release gate placement\n")
 
 
-    def test_copy_run_offers_aws_to_both_gate_entry_paths(self) -> None:
+    def test_copy_run_passes_the_aws_handoff_to_both_gate_entry_paths(self) -> None:
         installed = str(Path(copies.__file__).resolve().parents[1] / "production/gate.py")
         tree = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        for script, requested, placed in (
-            ("scripts/production/gate.py", ("claude-aws", "mac-linux", "natedev"), ("claude-aws", "mac-linux", "natedev")),
-            ("{tree}/scripts/production/gate.py", ("claude-aws", "natedev"), ("claude-aws", "natedev")),
-            (installed, ("claude-aws", "mac-linux", "natedev"), ("claude-aws", "mac-linux", "natedev")),
-            (installed, ("claude-aws",), ("claude-aws",)),
+        for script, requested in (
+            ("scripts/production/gate.py", ("claude-aws", "mac-linux", "natedev")),
+            ("{tree}/scripts/production/gate.py", ("claude-aws", "natedev")),
+            (installed, ("claude-aws", "mac-linux", "natedev")),
+            (installed, ("claude-aws",)),
         ):
             command = ["python3", script, "--checkout", "{tree}", "--tests-only"]
             with self.subTest(script=script, requested=requested):
-                run_gate = mock.Mock(return_value=subprocess.CompletedProcess(command, MAC_LINUX_PRELAUNCH_REFUSED_STATUS))
+                def run_assigned_gate(launch: Callable[[], subprocess.CompletedProcess[str]]
+                                      ) -> subprocess.CompletedProcess[str]:
+                    return launch()
+
+                run_gate = mock.Mock(side_effect=run_assigned_gate)
                 admitted = mock.Mock(spec=first_step.FirstStepAdmission, run_gate=run_gate)
                 targets: list[tuple[str, ...]] = []
 
@@ -1016,11 +1020,16 @@ class RunCopyTests(unittest.TestCase):
                 override = "BUILDLOG_GATE_TARGETS=" + ",".join(requested)
                 with (mock.patch.object(copies, "caller_owner", return_value="fixture"),
                       mock.patch.dict(os.environ, {"BUILDLOG_GATE_TARGETS": "aws"}),
+                      mock.patch.object(copies, "run_prepared_gate",
+                                        return_value=subprocess.CompletedProcess(command, 0)) as handoff,
+                      mock.patch.object(copies, "launch_command", side_effect=AssertionError("Missing gate handoff")),
                       mock.patch.object(copies, "_command_copy", side_effect=command_copy)):
                     result = copies.main(["run", "--repo", str(tree), "--commit", "HEAD",
                                           "env", override, "--", *command])
-                self.assertEqual(targets, [placed])
-                self.assertEqual(result, MAC_LINUX_PRELAUNCH_REFUSED_STATUS)
+                self.assertEqual(targets, [requested])
+                run_gate.assert_called_once()
+                handoff.assert_called_once()
+                self.assertEqual(result, 0)
 
     def test_replace_gives_each_run_id_to_the_first_step_and_refuses_a_bad_id_or_a_verify_run(self) -> None:
         tree = Path(self.enterContext(tempfile.TemporaryDirectory()))

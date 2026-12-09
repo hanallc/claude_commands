@@ -1,12 +1,13 @@
 """Select the default build targets for an unassigned gate."""
-from dataclasses import dataclass
+from collections.abc import Sequence
+from dataclasses import dataclass, replace
 from functools import cache
 from inspect import signature
 from pathlib import Path
 from typing import cast
 
 from scripts.build_hold.owning_session import NoOwningSession
-from scripts.build_queue import execution_identity, placement
+from scripts.build_queue import admission_protocol as wire, execution_identity, placement
 from scripts.build_queue.admission_client import OuterReservation, outer_reservation, placement_constraint_builder
 from scripts.build_targets import target_config
 from scripts.direct.step_selection import Pinned
@@ -17,8 +18,11 @@ from scripts.lib.build_steps import (
 from scripts.mac_test.claim_state import WHOLE_MAC
 
 PARENT_RESERVATION = "runs on the machine of its main run"
+SWITCH_OFF_REASONS = ("off", placement.CLOUD_GATE_OFF_REASON)
 TARGET_NOT_CONFIGURED = "the target is not configured"
-AWS_FIRST_REASON = "AWS is on. Default Claude gates use only AWS."
+AWS_FIRST_REASON = "Claude gates go to AWS first"
+KEPT_AWS_FIRST_REASON = "AWS is on; natedev and Mac Linux take Claude gates only while AWS is off"
+LEGACY_AWS_FIRST_REASONS = (KEPT_AWS_FIRST_REASON, "AWS is on. Default Claude gates use only AWS.")
 
 
 SSH_CONNECT_TIMEOUT_SECONDS = 8
@@ -81,6 +85,15 @@ def _scaler_candidate(target: target_config.ScalerTarget, reason: str) -> placem
         placement.ExplicitProviderSettings(target.settings))
 
 
+def requested_scaler_candidate(registry: conf.ConfigRead, target: target_config.ScalerTarget
+                               ) -> placement.PlacementCandidate:
+    """A gate request carries a switched-off scaler too; each queue pass reads the switch."""
+    candidate = scaler_candidate(registry, target)
+    if isinstance(candidate.eligibility, placement.FixedExclusion) and candidate.eligibility.reason in SWITCH_OFF_REASONS:
+        return replace(candidate, eligibility=placement.AllowedHost())
+    return candidate
+
+
 def configured_scaler_gate(registry: conf.ConfigRead, name: str) -> placement.PlacementCandidate:
     """Read the live registry for an existing placement candidate or assignment."""
     for target in target_config.read_registered_targets(selected=name,
@@ -88,6 +101,73 @@ def configured_scaler_gate(registry: conf.ConfigRead, name: str) -> placement.Pl
         if isinstance(target, target_config.ScalerTarget):
             return _scaler_candidate(target, scaler_gate_exclusion(registry, target))
     raise conf.Unusable(f"The scaler {name} is absent from the target registry")
+
+
+def aws_first_holds(registry: conf.ConfigRead, targets: placement.GateTargets, scalers: Sequence[str]) -> bool:
+    """Keep a default Claude gate on AWS while the AWS gate switch is on."""
+    name = aws_gate_target_name()
+    if targets.caller_supplied or name not in scalers:
+        return False
+    try:
+        return isinstance(configured_scaler_gate(registry, name).eligibility, placement.AllowedHost)
+    except conf.Unusable:
+        return False
+
+
+def with_current_gate_targets(request: wire.PlacementRequest) -> wire.PlacementRequest:
+    """Restore targets that an older gate request omitted because of a switch."""
+    targets = request.identity.gate_targets
+    if targets is None:
+        return request
+    constraints = request.constraints
+    candidates = tuple(replace(candidate, eligibility=placement.AllowedHost())
+        if candidate.destination.provider == "scaler"
+        and isinstance(candidate.eligibility, placement.FixedExclusion)
+        and candidate.eligibility.reason in SWITCH_OFF_REASONS else candidate
+        for candidate in constraints.candidates)
+    if candidates != constraints.candidates:
+        constraints = replace(constraints, candidates=candidates)
+        request = replace(request, constraints=constraints)
+    if targets.caller_supplied:
+        return request
+
+    omitted = {label for label, reason in targets.exclusions
+               if reason in LEGACY_AWS_FIRST_REASONS or reason in SWITCH_OFF_REASONS}
+    if not omitted:
+        return request
+    by_name = {candidate.destination.target: candidate for candidate in candidates}
+    restored_labels: set[str] = set()
+    try:
+        registry = conf.read("build_targets")
+        configured = target_config.read_registered_targets(purpose=target_config.RegistryRead.PLACEMENT,
+                                                           configuration=registry)
+        for target in configured:
+            label = gate_reason_label(target)
+            if label is None or label not in omitted:
+                continue
+            name = target.name
+            if name not in by_name:
+                if isinstance(target, target_config.ScalerTarget):
+                    by_name[name] = requested_scaler_candidate(registry, target)
+                else:
+                    fixed = placement_constraint_builder()(Path(constraints.repository), "", "final",
+                        constraints.command, constraints.session, constraints.source_key,
+                        target_config.ANY_ELIGIBLE_TARGET, Pinned(name), writes_tree=False)
+                    by_name.update((name, candidate) for candidate in fixed.candidates
+                                   if candidate.destination.target == name)
+            if name in by_name:
+                restored_labels.add(label)
+    except (OSError, conf.Unusable):
+        return request
+    if not restored_labels:
+        return request
+    ordered = tuple(dict.fromkeys((*(target.name for target in configured if target.name in by_name), *by_name)))
+    selection = replace(targets, names=ordered,
+        exclusions=tuple(item for item in targets.exclusions if item[0] not in restored_labels))
+    route = target_config.ANY_ELIGIBLE_TARGET if len(ordered) > 1 else request.route
+    return replace(request, constraints=replace(constraints, candidates=tuple(by_name[name] for name in ordered)),
+                   route=route,
+                   identity=replace(request.identity, gate_targets=selection))
 
 
 def local_only_flag(command: tuple[str, ...]) -> str | None:
@@ -145,13 +225,8 @@ def is_claude_gate_source(repo_root: Path) -> bool:
         return False
 
 
-def eligible_gate_targets(repo_root: Path, command: tuple[str, ...], *,
-                          aws_first: bool = True, keep_closed: bool = True) -> placement.GateTargets | NoEnabledTarget:
-    """Select the configured candidates for a Claude gate.
-
-    Default gates use only the scaler while it can start gates (List 2521).
-    With keep_closed, a candidate can take the gate when its switch and lane open.
-    """
+def eligible_gate_targets(repo_root: Path, command: tuple[str, ...]) -> placement.GateTargets | NoEnabledTarget:
+    """Keep configured gate targets even when their switches are off."""
     if (flag := local_only_flag(command)) is not None:
         return placement.GateTargets((), ()).restrict((), local_only_reason(flag, local_gate_name()),
             retained_labels=frozenset({placement.LOCAL_GATE_REASON_LABEL}))
@@ -159,9 +234,9 @@ def eligible_gate_targets(repo_root: Path, command: tuple[str, ...], *,
         return placement.GateTargets((), ()).restrict((), "repo", retained_labels=frozenset())
     registry = conf.read("build_targets")
     builder = placement_constraint_builder()
-    names: dict[str, str] = {}
+    names: list[str] = []
     configuration_errors: list[str] = []
-    eligible: set[str] = set()
+    available = False
     configured = target_config.read_registered_targets(purpose=target_config.RegistryRead.STRICT_PLACEMENT,
                                                        configuration=registry)
     labels = {label for target in configured if (label := gate_reason_label(target)) is not None}
@@ -172,15 +247,14 @@ def eligible_gate_targets(repo_root: Path, command: tuple[str, ...], *,
         if label is None:
             continue
         if isinstance(target, target_config.ScalerTarget):
-            if reason := scaler_gate_exclusion(registry, target):
-                reasons[placement.SCALER_GATE_REASON_LABEL] = reason
-                if reason not in ("off", placement.CLOUD_GATE_OFF_REASON):
-                    configuration_errors.append(reason)
-                    continue
-            else:
-                eligible.add(placement.SCALER_GATE_REASON_LABEL)
-            if not reason or keep_closed:
-                names[target.name] = label
+            reason = scaler_gate_exclusion(registry, target)
+            if reason and reason not in SWITCH_OFF_REASONS:
+                reasons[label] = reason
+                configuration_errors.append(reason)
+                continue
+            names.append(target.name)
+            _ = reasons.pop(label, None)
+            available = available or not reason
             continue
         try:
             limit = target_config.enabled_lane_limit(registry, target.name, "claude_commands", required=True)
@@ -188,10 +262,6 @@ def eligible_gate_targets(repo_root: Path, command: tuple[str, ...], *,
             reasons[label] = str(error)
             configuration_errors.append(str(error))
             continue
-        if isinstance(limit, target_config.ClosedLane):
-            reasons[label] = "off"
-            if not keep_closed:
-                continue
         fixed = builder(repo_root, "", "final", command, NoOwningSession(),
             execution_identity.SourceKeyUnavailable("candidate check"), target_config.ANY_ELIGIBLE_TARGET,
             Pinned(target.name), writes_tree=False)
@@ -199,20 +269,14 @@ def eligible_gate_targets(repo_root: Path, command: tuple[str, ...], *,
             if candidate.destination.target != target.name:
                 continue
             if isinstance(candidate.eligibility, placement.AllowedHost):
-                names[target.name] = label
-                if not isinstance(limit, target_config.ClosedLane):
-                    eligible.add(label)
+                names.append(target.name)
+                _ = reasons.pop(label, None)
+                available = available or not isinstance(limit, target_config.ClosedLane)
                 break
             reasons[label] = candidate.eligibility.reason
             if candidate.eligibility.reason in ("mac_linux_settings_unreadable", "state unreadable"):
                 configuration_errors.append(placement.PLACEMENT_REASON_TEXT.get(candidate.eligibility.reason,
                                                                                  candidate.eligibility.reason))
-    if not names or (not eligible and configuration_errors):
+    if not names or (not available and configuration_errors):
         return NoEnabledTarget(". ".join(configuration_errors)) if configuration_errors else NoEnabledTarget()
-    scaler = placement.SCALER_GATE_REASON_LABEL
-    if aws_first and scaler in eligible:
-        names = {name: label for name, label in names.items() if label == scaler}
-        reasons.update((label, AWS_FIRST_REASON) for label in eligible - {scaler})
-        eligible = {scaler}
-    return placement.GateTargets(tuple(names), tuple((label, reason)
-        for label, reason in reasons.items() if label not in eligible))
+    return placement.GateTargets(tuple(names), tuple(reasons.items()))

@@ -87,6 +87,8 @@ The gate checks a supplied assignment at startup.
 The assignment source key must match the test checkout for `--tests-only`, `--affected` and the nightly.
 Without a supplied assignment, a direct gate asks `first_step.admitted_run` to place the test checkout.
 Direct Claude gates, nightly gates, and gates in a copy shell use the same default placement rule.
+The gate request keeps all configured gate targets, including targets with a closed switch or lane.
+The queue reads each switch and lane on each pass.
 While AWS is on (`enabled.claude-aws=on`), AWS is the only default target.
 natedev can take a default gate only while AWS is off and `lanes.natedev.claude_commands` is above zero.
 The queue skips targets that are off.
