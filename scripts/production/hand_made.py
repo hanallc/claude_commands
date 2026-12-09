@@ -46,7 +46,7 @@ from scripts.build_targets import build_targets
 from scripts.build_targets.mac_linux import (BWRAP_FAILED, BWRAP_MISSING, COMPILED_START, TOOL_FOLDERS, bindable,
                                              entry_kind, home_folder, main_folder, setup_failed)
 from scripts.buildlog import parse, record, store, treekey
-from scripts.lib import build_steps, conf
+from scripts.lib import build_steps, conf, conf_reads
 from scripts.lib.build_steps import HAND_MADE
 from scripts.notify import review
 from scripts.production import hand_made_guest, hand_made_limit, hand_made_mac
@@ -706,9 +706,12 @@ class NatedevRun:
             _ = held.callback(os.close, status_read)
             try:
                 command = hand_made_limit.limit_argv(bwrap, self.program, self.temp, environment, status_write)
-                process = self.place.popen(command, cwd=self.program.repo, env=environment, stdin=subprocess.DEVNULL,
-                                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                           pass_fds=(status_write, *lock))
+                # The program has a fixed environment. Its config inputs are unknown.
+                conf_reads.unresolved_input()
+                with conf_reads.without_recording():
+                    process = self.place.popen(command, cwd=self.program.repo, env=environment, stdin=subprocess.DEVNULL,
+                                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                               pass_fds=(status_write, *lock))
             finally:
                 os.close(status_write)
             self.started_at = time.time()

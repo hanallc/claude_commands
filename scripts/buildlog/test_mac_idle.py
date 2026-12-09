@@ -752,19 +752,19 @@ done
     def test_missing_or_bad_idle_configuration_produces_a_watch_diagnostic(self) -> None:
         self.block()
         mac_idle.watch_once(self.paths, 1180)
-        read_text = Path.read_text
-        config_paths = {self.root / "mac_test.conf", mac_idle.SCRIPTS.parent / "config/mac_test.conf"}
-        for bad in ("", "alert_seconds=bad\n"):
-            def damaged_config(path: Path, *, encoding: str = "utf-8") -> str:
-                return bad if path in config_paths else read_text(path, encoding=encoding)
-
-            with self.subTest(config=bad), mock.patch.object(Path, "read_text", autospec=True,
-                                   side_effect=damaged_config), \
-                 mock.patch.object(conf, "_committed_files", return_value=()):
-                line = mac_idle_alert.alert_line(self.paths.state / "alert.json", 1180, ZoneInfo("UTC"))
-                self.assertIn("MAC IDLE WATCH: config unreadable:", line or "")
-                with self.assertRaises(mac_idle_alert.MacIdleConfigError):
-                    _ = mac_test.read_config()
+        config = self.root / "mac_test.conf"
+        with (mock.patch.dict(os.environ, {conf.RECOVERY_REPOSITORY_FALLBACK_ENV: "0"}),
+              mock.patch.object(conf, "_committed_files", return_value=())):
+            for bad in (None, "", "# range: 0..\nalert_seconds=bad\n"):
+                with self.subTest(config=bad):
+                    if bad is None:
+                        config.unlink()
+                    else:
+                        _ = config.write_text(bad, encoding="utf-8")
+                    line = mac_idle_alert.alert_line(self.paths.state / "alert.json", 1180, ZoneInfo("UTC"))
+                    self.assertIn("MAC IDLE WATCH: config unreadable:", line or "")
+                    with self.assertRaises(mac_idle_alert.MacIdleConfigError):
+                        _ = mac_test.read_config()
 
     def test_repair_text_uses_configured_idle_threshold(self) -> None:
         _ = write_config_fixture(self.root / "mac_test.conf", "alert_seconds=42\n")
