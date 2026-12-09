@@ -1162,6 +1162,9 @@ def main(argv: list[str] | None = None) -> int:
                     holder = staff.duty_holder(record, duty)
                     name = f"{holder.name} ({holder.id})" if isinstance(holder, staff.StaffRow) else "no holder"
                     print(f"{duty}: {name}")
+                for holder in record.all_rows:
+                    for unknown_duty in holder.unknown_duties:
+                        print(f"{unknown_duty}: {holder.name} ({holder.id}) (unknown to this copy)")
                 return 0
             duty = staff.Duty(options.duty)
             previous, destination = staff.move_duty(duty, options.target)
