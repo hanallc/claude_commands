@@ -468,8 +468,9 @@ def merged_on_main(merged_cell: str) -> bool:
 class MainReader:
     """List 2607: read "on main" from main for the row's own merge, never True by default (Opus read points 3, 6).
 
-    The delivery record of a merge names its repo. A merge with no record is a row from before the records,
-    or a row whose record a re-merge replaced; the reader looks for it in each main checkout of this host.
+    The delivery record of a merge names its repo, which is read first. A merge with no record is a row from
+    before the records, or a row whose record a re-merge replaced. When the named repos do not hold the merge,
+    the reader looks in each main checkout of this host, so one stale or unreadable repo never decides.
     A main tip is read again only when its ref files change (_main_tip); one reader reads each repo once.
     """
 
@@ -491,7 +492,10 @@ class MainReader:
             if not merge.startswith(short):
                 break
             repos.append(repo)
-        return any(self._has(repo, short) for repo in (dict.fromkeys(repos) or self._all_checkouts()))
+        # The record's repo comes first. A repo that cannot be read, or whose origin/main is behind, does not
+        # decide alone: the main checkouts of the host are read next (Opus read round 2, point 5).
+        return (any(self._has(repo, short) for repo in dict.fromkeys(repos))
+                or any(self._has(repo, short) for repo in self._all_checkouts() if repo not in repos))
 
     def _all_checkouts(self) -> tuple[str, ...]:
         if not self._checkouts:
@@ -529,7 +533,10 @@ def _main_tip(repo: str) -> str:
     if repo not in _COMMON_DIRS:
         result = subprocess.run(["git", "-C", repo, "rev-parse", "--path-format=absolute", "--git-common-dir"],
                                 capture_output=True, text=True, check=False)
-        _COMMON_DIRS[repo] = Path(result.stdout.strip()) if result.returncode == 0 else Path()
+        if result.returncode != 0:
+            # A failed read is not kept, so a repo that comes back is read at the next call.
+            return ""
+        _COMMON_DIRS[repo] = Path(result.stdout.strip())
     common = _COMMON_DIRS[repo]
     stamp: list[int] = []
     for name in ("refs/remotes/origin/main", "packed-refs"):
@@ -3186,6 +3193,36 @@ def entry_added(keys: Collection[tuple[str, str]], item: str, merge: str) -> boo
     return bool(item) and (item, merge[:SHORT]) in keys
 
 
+def recorded_merges(repo: Path, tip: str) -> list[str]:
+    """The merges in origin/main..tip that have a delivery record, newest first. It reads the local origin/main."""
+    from scripts.production import delivery_store
+
+    return [sha for sha in _git(repo, "rev-list", "--first-parent", tip, "^origin/main", "--").split()
+            if delivery_store.records_for_merge(sha)]
+
+
+def unadded_merges(repo: Path, tip: str) -> list[str]:
+    """List 2607: the recorded merges in origin/main..tip with an item that has no entry yet, newest first.
+
+    Raise ChangeReviewError when origin main cannot be fetched.
+    """
+    from scripts.production import delivery_store
+
+    # A stale origin/main only adds merges to the range, so an empty range needs no fetch.
+    if not recorded_merges(repo, tip):
+        return []
+    # Opus read point 5: a stale origin/main would add entries for merges that main already has.
+    fetched = subprocess.run(["git", "-C", str(repo), "fetch", "-q", "origin", "main"],
+                             capture_output=True, text=True, check=False)
+    if fetched.returncode:
+        detail = " ".join((fetched.stderr or fetched.stdout).splitlines())
+        raise ChangeReviewError(f"git fetch origin main failed: {detail}; main did not move")
+    have = entry_keys()
+    # A merge whose items all have a row already (a rerun, or the unit's lines) adds nothing.
+    return [sha for sha in recorded_merges(repo, tip)
+            if any(not entry_added(have, saved.item, sha) for saved in delivery_store.records_for_merge(sha))]
+
+
 def add_changes(repo: Path, production: Path, merge_branch: str, tip: str,
                 record: staff.StaffSnapshot | None = None) -> list[str]:
     """List 2607: before main moves, add the change of each merge in origin/main..tip to its item.
@@ -3195,17 +3232,18 @@ def add_changes(repo: Path, production: Path, merge_branch: str, tip: str,
     """
     from scripts.production import delivery_store
 
-    recorded = [sha for sha in _git(repo, "rev-list", "--first-parent", tip, "^origin/main", "--").split()
-                if delivery_store.records_for_merge(sha)]
-    if not recorded or list_path(production, record=record) is None:
-        # A production with no Change review line has no list for the change; the merge goes on as before.
+    if not recorded_merges(repo, tip):
         return []
-    have = entry_keys()
-    # A merge whose items all have a row already (a rerun, or the unit's lines) adds nothing.
-    pending = [sha for sha in recorded
-               if any(not entry_added(have, saved.item, sha) for saved in delivery_store.records_for_merge(sha))]
+    review_list = list_path(production, record=record)
+    pending = unadded_merges(repo, tip)
     if not pending:
         return []
+    if review_list is None:
+        # Opus read tip 2c, point 1: no document line turns the entries off; the push stops and names the fix.
+        raise ChangeReviewError(
+            f"{', '.join(sha[:SHORT] for sha in pending)}: a change for an item and no change list for {production}; "
+            + f"main did not move. Fix: give {production} a '{LIST_HEADER}' line and a root showrunner on staff, "
+            + "or a list path in that line, then run it again")
     written = list_ready_rows(repo, production, merge_branch, record=record,
                               selection=AddBeforePush(tuple(reversed(pending))))
     have = entry_keys()
@@ -5981,9 +6019,12 @@ def _scan_ready_rows(repo: Path, production: Path, merge_branch: str, review_lis
             scoped.add(doc)
     outside_docs = [row.doc.path for row in record.find(kind="showrunner")
                     if isinstance(row.doc, (staff.LiveDoc, staff.WrappedDoc)) and row.doc.path not in scoped]
-    outside = _reviewed_merge_refs_by_doc(repo, lambda: outside_docs, record=record)
+    # Before a main push every recorded merge of the push gets its entry, whatever branch it came through,
+    # and a checkout can lack the merge branch ref, so the scan reads no other production's branch.
+    adding_only = isinstance(selection, AddBeforePush)
+    outside = {} if adding_only else _reviewed_merge_refs_by_doc(repo, lambda: outside_docs, record=record)
     outside_refs = set(outside.values())
-    foreign = _foreign_merges(repo, outside, production, merge_branch, record)
+    foreign = frozenset[str]() if adding_only else _foreign_merges(repo, outside, production, merge_branch, record)
     rows: list[WrittenReviewRow] = []
     matched_step = False
     exclusions = _Exclusions(repo, [entry.split("\t", 1)[0] for entry in merges], outside_refs)
@@ -6569,6 +6610,7 @@ ACTION_OPTIONS: dict[str, tuple[str, ...]] = {
     "backfill-production": ("list", "write"),
     "backfill-items": ("list", "repo", "dry_run", "write", "owner", "matches", "production", "unsure", "plan", "backup", "restore", "trial", "slices"),
     "list-ready": ("repo", "production", "merge_branch", "list"),
+    "add-changes": ("repo", "production", "merged"),
     "live": ("repo", "production", "merge_branch", "list", "merged", "step"),
     "check": ("repo", "checkpoint", "previous", "merge_branch"),
 }
@@ -6749,6 +6791,12 @@ def _run(options: CommandLine) -> int:
                               selection=selection)
             if rows:
                 print("\n".join(rows))
+        case "add-changes":
+            # List 2607 (Opus read point 9): the pre-push hook names this command for a push with no showrunner.
+            if not options.merged:
+                raise ChangeReviewError("add-changes needs --merged <the tip that goes to main>")
+            for row in add_changes(Path(options.repo), production_doc(options.production), "main", options.merged):
+                print(row)
         case "check":
             commits = unit_commits(Path(options.repo).resolve(), options.checkpoint, options.previous,
                                    options.merge_branch)
@@ -6762,7 +6810,7 @@ def _run(options: CommandLine) -> int:
 
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    _ = parser.add_argument("action", choices=("check", "list-ready", "live", "add", "edit", "show", "verdict", "withdraw", "reopen", "correct-withdraw-who",
+    _ = parser.add_argument("action", choices=("check", "list-ready", "add-changes", "live", "add", "edit", "show", "verdict", "withdraw", "reopen", "correct-withdraw-who",
                                                    "mark-important", "set-kind", "list-path", "showrunner",
                                                    "backfill-production", "backfill-items", "image", "batch", "join-lists",
                                                    "producer-move", "move-item", "clear-item"))

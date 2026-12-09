@@ -1991,6 +1991,25 @@ class ReadyListTests(ProducerFixture):
         self.assertIn(entry, lines[0])
         self.assertNotIn(entry, [pending["#"] for pending in change_review.pending(self.listing)])
 
+    def test_an_unreadable_record_repo_does_not_decide_on_main_alone(self) -> None:
+        """Opus read round 2, point 5: the host main checkouts answer when the record's repo cannot be read."""
+        from dataclasses import replace
+
+        from scripts.lib import build_folders
+        from scripts.production import delivery_store
+
+        _, merged = self.recorded_merge("Work whose record repo moved", "moved-branch")
+        self.promote()
+        _ = self.git("fetch", "origin", "main")
+        record, = delivery_store.records_for_merge(merged)
+        delivery_store.save(replace(record, repo=str(self.repo.parent / "moved-away")))
+        short = merged[:change_review.SHORT]
+        # The host checkout list is cached for the process; an earlier test can leave another answer in it.
+        change_review._host_main_checkouts.cache_clear()  # pyright: ignore[reportPrivateUsage]
+        self.addCleanup(change_review._host_main_checkouts.cache_clear)  # pyright: ignore[reportPrivateUsage]
+        with mock.patch.object(build_folders, "verified_main_checkouts", return_value={"repo": self.repo}):
+            self.assertTrue(change_review.merged_on_main(short), "a host main checkout holds the merge")
+
     def test_a_rerun_after_a_take_back_adds_the_entry_again(self) -> None:
         """Opus read tip 2b round 2: a withdrawn entry links nothing, so the rerun of the same merge adds a new one."""
         item, merged = self.recorded_merge("Work taken back, then pushed again")
@@ -2006,6 +2025,40 @@ class ReadyListTests(ProducerFixture):
         self.assertEqual((entry[change_review.ITEM], entry["Merged"].split(" · ")[-1][:change_review.SHORT]), (item, short))
         self.assertIn((item, short), change_review.entry_keys())
 
+    def test_a_stale_origin_main_adds_no_entry_for_a_merge_that_main_has(self) -> None:
+        """Opus read point 5: add_changes fetches origin main first, so a merge on main adds no entry."""
+        item, merged = self.recorded_merge("Work that main already has")
+        self.promote()
+        self.assertEqual(change_review.add_changes(self.repo, self.doc, "integration", merged), [])
+        self.assertNotIn((item, merged[:change_review.SHORT]), change_review.entry_keys())
+
+    def test_a_failed_fetch_of_origin_main_stops_the_push(self) -> None:
+        _, merged = self.recorded_merge("Work whose fetch fails")
+        _ = self.git("remote", "set-url", "origin", str(self.repo.parent / "no-such-origin"))
+        with self.assertRaisesRegex(change_review.ChangeReviewError, "git fetch origin main failed: .*; main did not move"):
+            _ = change_review.add_changes(self.repo, self.doc, "integration", merged)
+
+    def test_the_add_changes_command_adds_the_entry_the_push_hook_names(self) -> None:
+        item, merged = self.recorded_merge("Work pushed by hand")
+        code, output, error = run("add-changes", "--repo", str(self.repo), "--production", "top", "--merged", merged)
+        self.assertEqual((code, error), (0, ""))
+        self.assertEqual(len(output.splitlines()), 1, output)
+        self.assertIn((item, merged[:change_review.SHORT]), change_review.entry_keys())
+        self.assertEqual(run("add-changes", "--repo", str(self.repo), "--production", "top")[0], 1)
+
+    def test_a_production_with_no_change_list_stops_the_push_and_names_the_fix(self) -> None:
+        """Opus read tip 2c, point 1: a missing or misspelled Change review line is no off switch."""
+        item, merged = self.recorded_merge("Work for a production with no change list")
+        lines = self.doc.read_text(encoding="utf-8").splitlines(keepends=True)
+        _ = self.doc.write_text("".join(line.replace("- **Change review:**", "* **Change review:**") for line in lines),
+                                encoding="utf-8")
+        self.assertIsNone(change_review.list_path(self.doc))
+        with self.assertRaisesRegex(change_review.ChangeReviewError,
+                                    f"{merged[:change_review.SHORT]}: a change for an item and no change list .*main did not move. "
+                                    + "Fix: give .* a '- \\*\\*Change review:\\*\\*' line"):
+            _ = change_review.add_changes(self.repo, self.doc, "integration", merged)
+        self.assertNotIn((item, merged[:change_review.SHORT]), change_review.entry_keys())
+
     def test_a_failed_item_link_stops_the_push(self) -> None:
         """Opus read point 1: a row with an empty Item cell is not on its item, so main does not move."""
         item, merged = self.recorded_merge("Work whose item link fails")
@@ -2019,6 +2072,8 @@ class ReadyListTests(ProducerFixture):
         # The rerun after the repair links the change on its item, and then main can move.
         _ = change_review.add_changes(self.repo, self.doc, "integration", merged)
         self.assertIn((item, short), change_review.entry_keys())
+        rows = [row for row in change_review.pending(self.listing) if short in row["Merged"]]
+        self.assertEqual([row[change_review.ITEM] for row in rows], [item], "the rerun links the same row, no second row")
 
     def test_add_list_ready_and_live_fill_optional_cells_in_the_pending_table(self) -> None:
         _ = self.listing.write_text("""## To review

@@ -228,6 +228,7 @@ with (state / "validation-locks").open("a") as output:
         self.assertNotIn("change review: drift", result.process.stdout)
         self.assertEqual(self.git("status", "--porcelain"), "")
     def test_a_production_without_a_list_writes_no_rows(self) -> None:
+        self.production_doc(with_change_review=False)
         for message in ("checkpoint(alpha): grid fades\n\nChange-Review: none — the merge script",
                         "Show waiting and starting session states\n\n"
                         + "Change-Review: Sessions show waiting | Read the session list | The state reads waiting | image 012345abcdef"):

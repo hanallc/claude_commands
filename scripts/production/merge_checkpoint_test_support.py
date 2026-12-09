@@ -473,7 +473,7 @@ class MergeCheckpointFixture(unittest.TestCase):
                 _ = fixture_member("unit", name=name, parent=owner.id,
                                    worktree=staff.PresentWorktree(remote.local_machine(), folder))
             # The fixture commits name List 1 (fixture_review_message, DELIVERS).
-            _ = fixture_list_items(self.env, 1)
+            fixture_list_items(self.env, 1)
 
     def git(self, *args: str, cwd: Path | None = None, fixture_trailer: bool = True) -> str:
         if (fixture_trailer and cwd in (self.unit, self.other) and len(args) == 3
@@ -513,7 +513,7 @@ class MergeCheckpointFixture(unittest.TestCase):
         path.chmod(0o755)
 
     def production_doc(self, *, merge_tests_line: str | None = SIMPLE_MERGE_TESTS,
-                       change_review: Path | None = None) -> None:
+                       change_review: Path | None = None, with_change_review: bool = True) -> None:
         for folder, plan in ((self.unit, "alpha"), (self.other, "beta")):
             (folder / "docs/plans").mkdir(parents=True, exist_ok=True)
             _ = (folder / ".unit.toml").write_text(
@@ -522,7 +522,9 @@ class MergeCheckpointFixture(unittest.TestCase):
             "# Production — example", "", "## Production Context", "",
             f"- **Repository:** `{self.checkout}`",
             "- **Merge branch:** `production`",
-            *([f"- **Change review:** `{change_review}`"] if change_review else []),
+            # List 2607: a main push of a change for an item needs a change list, so a fixture production has one.
+            # A line with no path finds the list from the fixture showrunner.
+            *(["- **Change review:**" + (f" `{change_review}`" if change_review else "")] if with_change_review else []),
             "- **Showrunner session:** test-showrunner",
             "- **User zone:** America/Los_Angeles",
         ]

@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from datetime import datetime
 import errno
 import hashlib
+import io
 import json
 import multiprocessing
 import os
@@ -21,6 +22,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from types import SimpleNamespace
 from typing import ClassVar, cast, final, override
 import unittest
 from unittest.mock import patch
@@ -861,10 +863,13 @@ owner.verify=verify
             self.doc.unlink()
             self.doc = valid_doc
             self.production_name = "valid-production"
+            from scripts.agents import remote
             from scripts.production import staff
             from scripts.production.staff_test_support import fixture_member, isolated_staff_file
+            # The document is on this host, so its showrunner, and through it its change list, is found on any host.
             with isolated_staff_file(Path(self.env["STAFF_FILE"]), self.env):
-                _ = fixture_member("showrunner", name=self.production_name, doc=staff.LiveDoc("natedev", valid_doc))
+                _ = fixture_member("showrunner", name=self.production_name,
+                                   doc=staff.LiveDoc(remote.local_machine(), valid_doc))
         else:
             _ = self.git("restore", "--staged", "--worktree", "scripts/sample/item.py", cwd=self.unit)
             self.write(self.unit, "local.txt", "unrelated local commit\n")
@@ -1187,13 +1192,13 @@ owner.verify=verify
         self.change_module()
 
         result = self.command("--unit", "alpha", "--production", self.production_name,
-                              "--why", "List item 391: repair the sample", "scripts/sample/item.py")
+                              "--why", "List item 1: repair the sample", "scripts/sample/item.py")
 
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         tip = self.git("rev-parse", "refs/heads/main", cwd=self.origin)
         row, = self.records()
         self.assertEqual((row["unit"], row["commit"], row["review"]), ("alpha", tip, "pending"))
-        self.assertIn("Change-Review-Item: L391", self.git("show", "-s", "--format=%B", tip, cwd=self.origin).splitlines())
+        self.assertIn("Change-Review-Item: L1", self.git("show", "-s", "--format=%B", tip, cwd=self.origin).splitlines())
         tests = self.observations("test")
         self.assertEqual({row["module"] for row in tests}, {"test_item", "test_item_extra"})
         for observed in tests:
@@ -1535,6 +1540,43 @@ with gate.gate_recovery(repo):
         self.assertEqual([entry["review"] for entry in rows[1:]], ["pending", "pending"])
         pending = self.command("--pending", "--unit", "no-such")
         self.assertEqual((pending.returncode, pending.stdout), (0, ""))
+
+
+class FastTrackTakeBackTests(unittest.TestCase):
+    """List 2607 (Opus read point 4): the record goes only after its entries are off their items."""
+
+    def test_a_failed_take_back_keeps_the_record_and_a_good_one_discards_it(self) -> None:
+        from scripts.production import change_review, delivery_store, production_doc
+
+        commit = "a" * 40
+        doc = Path("/fixture/production.md")
+        for failure in (True, False):
+            output, errors = io.StringIO(), io.StringIO()
+            with (self.subTest(failure=failure),
+                  patch.object(production_doc, "read_production", return_value=SimpleNamespace(doc=doc)),
+                  patch.object(change_review, "remove_changes", return_value=["keeper/C1"],
+                               side_effect=change_review.ChangeReviewError("list locked") if failure else None) as remove,
+                  patch.object(delivery_store, "discard") as discard,
+                  redirect_stdout(output), redirect_stderr(errors)):
+                fast_track.take_back(commit, "fixture")
+                remove.assert_called_once_with(commit, doc)
+                if failure:
+                    discard.assert_not_called()
+                    self.assertIn("its record stays: list locked", errors.getvalue())
+                else:
+                    discard.assert_called_once_with(commit, commit)
+                    self.assertIn("taken off: keeper/C1", output.getvalue())
+
+    def test_a_main_that_cannot_be_read_keeps_the_entries(self) -> None:
+        """Opus read tip 2c, point 2: the push can be on main when its reply was lost, so a failed read takes nothing back."""
+        def failed(*_arguments: object) -> str:
+            raise OSError("network down")
+
+        runner = SimpleNamespace(git=failed)
+        errors = io.StringIO()
+        with redirect_stderr(errors):
+            self.assertTrue(fast_track.landed_after_all(cast(fast_track.GitRunner, cast(object, runner)), Path("/copy"), "b" * 40))
+        self.assertIn("its entries and record stay: network down", errors.getvalue())
 
 
 if __name__ == "__main__":

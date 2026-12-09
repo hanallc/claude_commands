@@ -11,8 +11,21 @@ from pathlib import Path
 from typing import cast, override
 from unittest import mock
 
-from scripts.production import change_review, delivery_store, merge_records
+from scripts.production import change_review, delivery_store, merge_records, the_list
 from scripts.production.merge_records import DeliveryKind, MergeRecordRefused
+
+
+class _Listed(dict[str, object]):
+    """A List that holds every item except the absent ones."""
+
+    absent: frozenset[str] = frozenset({"L99999"})
+
+    def __init__(self) -> None:
+        super().__init__({"L1": object()})
+
+    @override
+    def __contains__(self, key: object) -> bool:
+        return key not in self.absent
 
 
 class MergeRecordTests(unittest.TestCase):
@@ -27,6 +40,7 @@ class MergeRecordTests(unittest.TestCase):
         self.repo = self.root / "repo"
         self.repo.mkdir()
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"UNIT_HISTORY_DIR": str(self.root / "history")})))
+        _ = cast(object, self.enterContext(mock.patch.object(the_list, "change_item_records", return_value=_Listed())))
         _ = self.git("init", "-q", "-b", "main")
         _ = self.git("config", "user.name", "Record Test")
         _ = self.git("config", "user.email", "record@example.invalid")
@@ -69,6 +83,15 @@ class MergeRecordTests(unittest.TestCase):
         source = self.commit("a.txt", "plain work")
         with self.assertRaisesRegex(MergeRecordRefused, "names no List item; nothing was pushed. Fix: use a phase id"):
             _ = merge_records.delivery_items(self.repo, DeliveryKind.MERGE, source, "main", phase="2")
+
+    def test_a_merge_that_names_an_item_not_on_the_list_is_refused_with_its_fix(self) -> None:
+        """Opus read round 2, point 3: an unknown item stops before the merge, and the refusal names the cause."""
+        source, merge = self.unit_merge("work for List 99999")
+        for call in (lambda: merge_records.delivery_items(self.repo, DeliveryKind.MERGE, source, f"{merge}^1", phase="2"),
+                     lambda: merge_records.record_delivery(self.repo, DeliveryKind.MERGE, source, f"{merge}^1", merge, "main")):
+            with self.assertRaisesRegex(MergeRecordRefused, "names L99999, which is not on the List; nothing was pushed. Fix: "):
+                _ = call()
+        self.assertEqual(merge_records.records(), [])
 
     def test_a_retry_replaces_its_record_and_keeps_one_per_source_and_item(self) -> None:
         source, merge = self.unit_merge("work for List 12")
@@ -242,6 +265,26 @@ class MergeRecordTests(unittest.TestCase):
         self.assertEqual([row.commit for row in merge_records.record_missing(self.repo, missing)], [bare])
         record, = merge_records.records()
         self.assertEqual((record.kind, record.item, record.merge), (DeliveryKind.REVERT, "L12", revert))
+
+    def test_a_main_push_adds_the_missing_entries_for_the_calling_showrunner(self) -> None:
+        """Opus read point 9: the hook adds the rows; with no calling showrunner it refuses with the fix command."""
+        tip = "a" * 40
+        update = [f"refs/heads/main {tip} refs/heads/main {'b' * 40}"]
+        url = "git@example.invalid:o/r"
+        doc = self.root / "production.md"
+        with (mock.patch.object(change_review, "unadded_merges", return_value=[tip]),
+              mock.patch.object(change_review, "add_changes", return_value=[]) as add):
+            with mock.patch.object(change_review, "production_doc", return_value=doc):
+                self.assertEqual(merge_records.add_pushed_changes(self.repo, url, update), [])
+            add.assert_called_once_with(self.repo, doc, "main", tip)
+            with mock.patch.object(change_review, "production_doc", side_effect=change_review.ChangeReviewError("none")):
+                refused = merge_records.add_pushed_changes(self.repo, url, update)
+            self.assertEqual(add.call_count, 1)
+            self.assertIn(f"  {tip[:10]}", refused)
+            self.assertIn(f"change_review.py add-changes --repo {self.repo} --production <name> --merged {tip}", refused[-1])
+            self.assertEqual(merge_records.add_pushed_changes(self.repo, str(self.root / "origin"), update), [])
+        with mock.patch.object(change_review, "unadded_merges", side_effect=change_review.ChangeReviewError("fetch failed")):
+            self.assertEqual(merge_records.add_pushed_changes(self.repo, url, update), ["pre-push: main refused: fetch failed"])
 
     def test_the_merge_checkpoint_fetch_takes_main_with_the_merge_branch(self) -> None:
         from types import SimpleNamespace
