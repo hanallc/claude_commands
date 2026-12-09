@@ -558,7 +558,7 @@ The ledger records the actual fee for each read.
 `paid_calls.cost_explorer.daily_limit=24` caps the Cost Explorer reads in one UTC day, good or failed.
 A read past the cap is refused, and gate starts use the last good costs.
 The read that reaches the cap sends one notice to `cost_explorer_change_recipient`.
-`cost_explorer_change_recipient=bob` names the session that receives notices of changes to settled amounts.
+`cost_explorer_change_recipient=aws-cost-changes` names the duty whose staff holder receives notices of changes to settled amounts.
 
 Only the hourly account refresh reads Cost Explorer. A gate start and a trial use the saved bills and make no paid read.
 It requests daily `UnblendedCost` and `UsageQuantity` for the account, grouped by `USAGE_TYPE`, and reads every page.
