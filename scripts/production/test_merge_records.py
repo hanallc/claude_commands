@@ -328,6 +328,13 @@ class MergeRecordTests(unittest.TestCase):
               mock.patch.object(staff, "runtime_id", return_value=""),
               mock.patch.object(change_review, "unadded_merges", side_effect=change_review.ChangeReviewError("fetch failed"))):
             self.assertEqual(merge_records.add_pushed_changes(self.repo, url, update), ["pre-push: main refused: fetch failed"])
+        # List 2607 tip 4: a hung git step stops at its time limit, so the push stops and frees the main push lock.
+        # The time limit stops the real git step, and the step gives a refusal, not a traceback.
+        with (mock.patch.object(change_review, "git_step_timeout", return_value=300.0),
+              mock.patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired(["git"], 300))):
+            refused, = merge_records.add_pushed_changes(self.repo, url, update)
+            self.assertIn("pre-push: main refused: git -C", refused)
+            self.assertIn("no answer after 300 s", refused)
 
     def test_a_proved_caller_ignores_an_exported_codex_thread_id(self) -> None:
         """Opus read tip 2c, point 4: any process can export CODEX_THREAD_ID, so the proved caller skips it."""

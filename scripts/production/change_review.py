@@ -447,8 +447,25 @@ def merge_review_problem(message: str, *, is_merge: bool) -> str:
     return ""
 
 
+@cache
+def git_step_timeout() -> float:
+    """List 2607: the time limit of one git step of the change add; a hung step stops and frees the main push lock."""
+    return float(conf.read("change_review").whole("git_step_timeout_seconds"))
+
+
+def git_step(*arguments: str) -> subprocess.CompletedProcess[str]:
+    """List 2607: one git step of the change add. A step past git_step_timeout_seconds raises ChangeReviewError.
+
+    Each caller then stops with its own refusal, such as the merge Stop, and never with a traceback.
+    """
+    try:
+        return subprocess.run(["git", *arguments], capture_output=True, text=True, check=False, timeout=git_step_timeout())
+    except subprocess.TimeoutExpired as error:
+        raise ChangeReviewError(f"git {' '.join(arguments)}: no answer after {git_step_timeout():g} s") from error
+
+
 def _git(repo: Path, *arguments: str) -> str:
-    result = subprocess.run(["git", "-C", str(repo), *arguments], capture_output=True, text=True, check=False)
+    result = git_step("-C", str(repo), *arguments)
     if result.returncode:
         raise ChangeReviewError(f"git {' '.join(arguments)}: {result.stderr.strip()}")
     return result.stdout
@@ -456,8 +473,7 @@ def _git(repo: Path, *arguments: str) -> str:
 
 def on_main(repo: Path, merged: str) -> bool:
     """Return whether origin/main contains the requested commit."""
-    return subprocess.run(["git", "-C", str(repo), "merge-base", "--is-ancestor", merged, "origin/main"],
-                          capture_output=True, check=False).returncode == 0
+    return git_step("-C", str(repo), "merge-base", "--is-ancestor", merged, "origin/main").returncode == 0
 
 
 def merged_on_main(merged_cell: str) -> bool:
@@ -537,8 +553,11 @@ _MAIN_COMMITS: dict[str, tuple[str, tuple[str, ...]]] = {}
 def _main_tip(repo: str) -> str:
     """The origin/main tip of a repo. A stat of the ref files tells when git must read the tip again."""
     if repo not in _COMMON_DIRS:
-        result = subprocess.run(["git", "-C", repo, "rev-parse", "--path-format=absolute", "--git-common-dir"],
-                                capture_output=True, text=True, check=False)
+        try:
+            result = git_step("-C", repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
+        except ChangeReviewError:
+            # A hung read keeps the page up: the merge reads as not on main until the next call.
+            return ""
         if result.returncode != 0:
             # A failed read is not kept, so a repo that comes back is read at the next call.
             return ""
@@ -553,8 +572,10 @@ def _main_tip(repo: str) -> str:
             stamp.extend((0, 0, 0))
     saved = _MAIN_TIPS.get(repo)
     if saved is None or saved[0] != tuple(stamp):
-        result = subprocess.run(["git", "-C", repo, "rev-parse", "--verify", "-q", "refs/remotes/origin/main"],
-                                capture_output=True, text=True, check=False)
+        try:
+            result = git_step("-C", repo, "rev-parse", "--verify", "-q", "refs/remotes/origin/main")
+        except ChangeReviewError:
+            return ""
         saved = _MAIN_TIPS[repo] = (tuple(stamp), result.stdout.strip())
     return saved[1]
 
@@ -563,7 +584,10 @@ def _main_commits(repo: str, tip: str) -> tuple[str, ...]:
     """Each commit that main holds, sorted, kept for the last main tip of each repo only."""
     saved = _MAIN_COMMITS.get(repo)
     if saved is None or saved[0] != tip:
-        result = subprocess.run(["git", "-C", repo, "rev-list", tip, "--"], capture_output=True, text=True, check=False)
+        try:
+            result = git_step("-C", repo, "rev-list", tip, "--")
+        except ChangeReviewError:
+            return ()
         saved = _MAIN_COMMITS[repo] = (tip, tuple(sorted(result.stdout.split())) if result.returncode == 0 else ())
     return saved[1]
 
@@ -1873,8 +1897,16 @@ def append_rows(path: Path, changes: Sequence[Visible | PublicationChange], day:
         existing = _changes("".join(lines)) if any(isinstance(change, PublicationChange) for change in changes) else []
         covered = _merge_covered(existing, merge_changes, repo, merged)
         selected: list[int] = []
+        # Two commits of one merge can carry the same line for one item; the first one takes the row.
+        # A line with no item cell takes its checkpoint's item later, so its checkpoint stands for the item.
+        lines_taken: set[tuple[str, str, str, str]] = set()
         for index, change in enumerate(changes):
             if isinstance(change, PublicationChange):
+                work_item = change.item.work_item
+                line = (change.item.change, change.item.how(), change.item.image,
+                        work_item.identity if isinstance(work_item, WorkListItem) else change.checkpoint)
+                if line in lines_taken:
+                    continue
                 if (change in covered or (not merge_changes and _covered(existing, change, repo))
                         or _brought_by_another_row(existing, change, repo, merged)):
                     continue
@@ -1889,6 +1921,7 @@ def append_rows(path: Path, changes: Sequence[Visible | PublicationChange], day:
                         filled.append(fill)
                     continue
                 existing.append({"Change": change.item.change, "Merged": merged})
+                lines_taken.add(line)
             selected.append(index)
         if not selected:
             return []
@@ -2167,12 +2200,10 @@ def _covered(rows: list[dict[str, str]], change: PublicationChange, repo: Path) 
         merged = _HASH.search(row.get("Merged", ""))
         if merged is None:
             return True
-        known = subprocess.run(["git", "-C", str(repo), "rev-parse", "--verify", "--quiet", f"{merged[0]}^{{commit}}"],
-                               capture_output=True, check=False)
+        known = git_step("-C", str(repo), "rev-parse", "--verify", "--quiet", f"{merged[0]}^{{commit}}")
         if known.returncode:
             return True
-        ancestor = subprocess.run(["git", "-C", str(repo), "merge-base", "--is-ancestor", change.checkpoint, merged[0]],
-                                  capture_output=True, check=False)
+        ancestor = git_step("-C", str(repo), "merge-base", "--is-ancestor", change.checkpoint, merged[0])
         if ancestor.returncode == 0:
             return True
     return False
@@ -2187,8 +2218,8 @@ def _brought_by_another_row(rows: list[dict[str, str]], change: PublicationChang
               and not (merged and (found[0].startswith(merged) or merged.startswith(found[0])))}
     if not hashes:
         return False
-    listed = subprocess.run(["git", "-C", str(repo), "rev-list", "--parents", "--ancestry-path",
-                             f"{change.checkpoint}..origin/main", "--"], capture_output=True, text=True, check=False)
+    listed = git_step("-C", str(repo), "rev-list", "--parents", "--ancestry-path",
+                      f"{change.checkpoint}..origin/main", "--")
     if listed.returncode:
         return False
     lines = [line.split() for line in listed.stdout.splitlines()]
@@ -2897,8 +2928,7 @@ def _carrying_merge(repo: Path, commit: str, production: Path) -> str:
     except (OSError, UnicodeError, Refusal):
         branch = "main"
     ref = f"refs/remotes/origin/{branch}"
-    if branch != "main" and subprocess.run(["git", "-C", str(repo), "merge-base", "--is-ancestor", commit, ref],
-                                          capture_output=True, check=False).returncode:
+    if branch != "main" and git_step("-C", str(repo), "merge-base", "--is-ancestor", commit, ref).returncode:
         ref = "refs/remotes/origin/main"
     history = _git(repo, "rev-list", "--topo-order", "--ancestry-path", "--parents", f"{commit}..{ref}", "--")
     ancestry = {sha: parents for sha, *parents in map(str.split, history.splitlines())}
@@ -2940,9 +2970,8 @@ def _with_merged_work_item(repo: Path, merged: str, production: Path, item: Visi
 
 def _found_repo(repos: Iterable[Path], sha: str) -> Path | None:
     """The first repository that holds the commit."""
-    return next((repo for repo in repos if subprocess.run(
-        ["git", "-C", str(repo), "rev-parse", "--verify", "--quiet", f"{sha}^{{commit}}"],
-        capture_output=True, check=False).returncode == 0), None)
+    return next((repo for repo in repos
+                 if git_step("-C", str(repo), "rev-parse", "--verify", "--quiet", f"{sha}^{{commit}}").returncode == 0), None)
 
 
 @dataclass(frozen=True)
@@ -3218,8 +3247,7 @@ def unadded_merges(repo: Path, tip: str) -> list[str]:
     if not recorded_merges(repo, tip):
         return []
     # Opus read point 5: a stale origin/main would add entries for merges that main already has.
-    fetched = subprocess.run(["git", "-C", str(repo), "fetch", "-q", "origin", "main"],
-                             capture_output=True, text=True, check=False)
+    fetched = git_step("-C", str(repo), "fetch", "-q", "origin", "main")
     if fetched.returncode:
         detail = " ".join((fetched.stderr or fetched.stdout).splitlines())
         raise ChangeReviewError(f"git fetch origin main failed: {detail}; main did not move")

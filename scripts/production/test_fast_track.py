@@ -27,7 +27,7 @@ from typing import ClassVar, cast, final, override
 import unittest
 from unittest.mock import patch
 
-from scripts.lib import build_folders, zone
+from scripts.lib import build_folders, conf, zone
 from scripts.direct.wait_for_test_state import wait_until
 from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
@@ -1566,6 +1566,25 @@ class FastTrackTakeBackTests(unittest.TestCase):
                 else:
                     discard.assert_called_once_with(commit, commit)
                     self.assertIn("taken off: keeper/C1", output.getvalue())
+
+    def test_a_push_that_never_reached_main_is_taken_back_once_main_moves(self) -> None:
+        """List 2607 tip 4: after a failed main read kept the entries, the next reconcile takes them back once."""
+        commit, repo, path = "c" * 40, Path("/unit"), Path("/attempts/one.json")
+        row = {"unit": "alpha", "repo": str(repo), "commit": commit, "time": "2026-12-10T00:00:00+00:00"}
+        attempt = cast(fast_track.PushAttempt, cast(object, {"restore": {"record": row}, "base": "b" * 40,
+                                                              "publication": "prepared", "production": "fixture"}))
+        runner = fast_track.GitRunner()
+        with (patch.object(fast_track, "attempts", return_value=[(path, attempt)]),
+              patch.object(fast_track, "read_attempt", return_value=attempt),
+              patch.object(fast_track, "record_lock", return_value=nullcontext()),
+              patch.object(fast_track, "fetch_main"), patch.object(fast_track, "save_attempt"),
+              patch.object(fast_track, "is_on_main", return_value=False),
+              patch.object(runner, "git", return_value="d" * 40 + "\n"),
+              patch.object(fast_track, "take_back") as take_back):
+            for _ in range(2):
+                _ = fast_track.reconcile(runner, repo, "alpha", settings_read=cast(conf.ConfigRead, cast(object, None)))
+        take_back.assert_called_once_with(commit, "fixture")
+        self.assertEqual(attempt["publication"], "not_published")
 
     def test_a_main_that_cannot_be_read_keeps_the_entries(self) -> None:
         """Opus read tip 2c, point 2: the push can be on main when its reply was lost, so a failed read takes nothing back."""

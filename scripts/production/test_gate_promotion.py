@@ -169,6 +169,19 @@ class AddChangesTimeLimitTests(unittest.TestCase):
         self.assertEqual(writes, [])
 
 
+    def test_a_hung_git_step_stops_the_push_with_the_rerun_step(self) -> None:
+        """List 2607 tip 4 review, finding 2: a git step past its time limit is a Stop, not a traceback."""
+        with tempfile.TemporaryDirectory() as folder:
+            _ = (Path(folder) / "merge_checkpoint.conf").write_text("# whole: 1..\nreview_publication_timeout_seconds=1\n")
+            with (mock.patch.dict(os.environ, {"CONF_DIR": folder}),
+                  mock.patch.object(change_review, "git_step_timeout", return_value=1.0),
+                  mock.patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired(["git"], 1)),
+                  self.assertRaises(checkpoint_gate.Stop) as stopped):
+                promotion.add_changes(Path(folder), Path(folder) / "doc.md", "main", "0" * 40)
+        self.assertIn("no answer after 1 s", stopped.exception.detail)
+        self.assertIn("main did not move", stopped.exception.message)
+
+
 @final
 class MergeGatePromotionTests(MergeGateFixture):
     @override
