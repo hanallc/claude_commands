@@ -5264,33 +5264,35 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             return server.send_holds.hold(route.path, headers, body, seconds, request_id=hold_id,
                 validate_list=validate_list if route.path in LIST_ACTION_PATHS else None)
 
-        try:
-            # A restart waits until the browser has the hold id, so it can read the result from the next server.
-            with server.list_store_access(), server.send_holds.answering():
-                held = server.review_attempts.hold(review_attempt, request_id, submit)
-                if isinstance(held, (ReviewSaveAttemptState, SavedReviewAttempt, RefusedReviewSave)):
-                    self.review_attempt_reply(held, hold_admission=True)
+        with ExitStack() as answer:
+            try:
+                with server.list_store_access():
+                    # Keep the hold active until the reply and any refusal writes are complete.
+                    _ = answer.enter_context(server.send_holds.answering())
+                    held = server.review_attempts.hold(review_attempt, request_id, submit)
+                    if isinstance(held, (ReviewSaveAttemptState, SavedReviewAttempt, RefusedReviewSave)):
+                        self.review_attempt_reply(held, hold_admission=True)
+                    else:
+                        self.json_response(202, held, hold=send_hold.HoldHeader.HELD)
+            except (send_hold.HoldsStopped, ReviewHoldReceiptFailed) as error:
+                if isinstance(error, send_hold.HoldsStopped):
+                    reason = "The console is restarting. Send again."
                 else:
-                    self.json_response(202, held, hold=send_hold.HoldHeader.HELD)
-        except (send_hold.HoldsStopped, ReviewHoldReceiptFailed) as error:
-            if isinstance(error, send_hold.HoldsStopped):
-                reason = "The console is restarting. Send again."
-            else:
-                reason = "The server could not record the hold."
-            if route.path in CARD_SAVE_PATHS:
-                try:
-                    fields = review_page.review_fields(body.decode('utf-8'))
-                except ValueError:
-                    pass
-                else:
-                    self._write_post(lambda: self.review_refusal(503, reason, error, fields, review_attempt,
-                                                                  hold_admission=True))
-                    return
-            self.hold_admission_refusal(route.path, 503, reason)
-        except ValueError as error:
-            self.hold_admission_refusal(route.path, 400, str(error))
-        except OSError:
-            self.hold_admission_refusal(route.path, 503, "The server could not record the hold.")
+                    reason = "The server could not record the hold."
+                if route.path in CARD_SAVE_PATHS:
+                    try:
+                        fields = review_page.review_fields(body.decode('utf-8'))
+                    except ValueError:
+                        pass
+                    else:
+                        self._write_post(lambda: self.review_refusal(503, reason, error, fields, review_attempt,
+                                                                      hold_admission=True))
+                        return
+                self.hold_admission_refusal(route.path, 503, reason)
+            except ValueError as error:
+                self.hold_admission_refusal(route.path, 400, str(error))
+            except OSError:
+                self.hold_admission_refusal(route.path, 503, "The server could not record the hold.")
 
     def hold_result(self, hold_id: str) -> None:
         """Answer with the response of a released send, or say that it is still held."""

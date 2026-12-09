@@ -486,6 +486,12 @@ class ReviewLinksServerTests(unittest.TestCase):
         self.addCleanup(thread.join, 5)
         self.addCleanup(server.shutdown)
 
+    @override
+    def tearDown(self) -> None:
+        # Finish writes before test cleanups restore the state folders.
+        self.server.shutdown()
+        self.finish_background_writes()
+
     def review_fixture(self, *, changes: int = 0, feature_project: bool = False,
                        list_keeper: bool = True) -> test_review_page.ReviewPageTests:
         case = test_review_page.ReviewPageTests('runTest')
@@ -10800,6 +10806,51 @@ addEventListener('DOMContentLoaded', async () => {
         _, report = self.review_save_report(form, attempt, 'The admission reply was lost.')
         bug, = investigation.records(morty.id)
         self.assertEqual((report['outcome'], report['bug']), ('refused', self.review_bug_link(bug)))
+
+    def test_hold_refusal_finishes_its_bug_write_before_cleanup(self) -> None:
+        morty, case, cache = self.review_save_bug_fixture()
+        _ = write_config_fixture(conf.path('review_links'), 'undo_seconds=30\n')
+        form = case.card_body(cache.get(), 'page-owner/C1', 'works', 'Keep these verdict words.')
+        attempt = secrets.token_hex(16)
+        headers = {send_hold.HOLD_HEADER: '1', 'Content-Type': 'application/x-www-form-urlencoded',
+                   review_page.SAVE_ATTEMPT_HEADER: attempt}
+        started, release, finished = threading.Event(), threading.Event(), threading.Event()
+        handler = cast(type[serve.ReviewLinksHandler], self.server.RequestHandlerClass)
+        file_failure = handler.file_review_failure
+        stop_if_idle = self.server.send_holds.stop_if_idle
+        stop_results: list[bool] = []
+
+        def delayed_failure(active: serve.ReviewLinksHandler, reason: str, fields: dict[str, list[str]],
+                            failure_attempt: str) -> None:
+            started.set()
+            try:
+                self.assertTrue(release.wait(TEST_HANG_GUARD_SECS))
+                file_failure(active, reason, fields, failure_attempt)
+            finally:
+                finished.set()
+
+        def try_to_stop() -> bool:
+            idle = stop_if_idle()
+            stop_results.append(idle)
+            release.set()
+            return idle
+
+        with (patch.object(self.server.review_attempts, '_persist_pending', side_effect=OSError('Receipt write failed.')),
+              patch.object(handler, 'file_review_failure', delayed_failure)):
+            try:
+                status, marker, _ = self.held_http('POST', review_page.PAGE_PATH, form.encode(), headers=headers)
+                self.assertEqual((status, marker), (503, 'refused'))
+                self.assertTrue(started.wait(TEST_HANG_GUARD_SECS))
+                with patch.object(self.server.send_holds, 'stop_if_idle', try_to_stop):
+                    self.finish_background_writes()
+                self.assertFalse(stop_results[0], 'Cleanup accepted a hold with a Bug write in progress.')
+                self.assertTrue(finished.is_set())
+            finally:
+                release.set()
+                if started.is_set():
+                    self.assertTrue(finished.wait(TEST_HANG_GUARD_SECS))
+        bug, = investigation.records(morty.id)
+        self.assertIn('The server could not record the hold.', bug.question)
 
     def test_review_hold_release_write_failure_records_a_refusal_before_replay(self) -> None:
         morty, case, cache = self.review_save_bug_fixture()
