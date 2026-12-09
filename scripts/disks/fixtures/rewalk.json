@@ -16,8 +16,8 @@
           "measured_at": 1796750000
         },
         "/build/cargo": {
-          "bytes": 290984034304,
-          "measured_at": 1796750000
+          "bytes": 96636764160,
+          "measured_at": 1796750010
         },
         "/build/hana": {
           "bytes": 193273528320,
@@ -42,8 +42,13 @@
         "/build/cargo/target": {
           "bytes": 193273528320,
           "measured_at": 1796750000
+        },
+        "/build/new": {
+          "bytes": 21474836480,
+          "measured_at": 1796750010
         }
-      }
+      },
+      "attempt_id": "build-1"
     },
     {
       "path": "/session",
@@ -70,6 +75,16 @@
           "measured_at": null
         }
       }
+    },
+    {
+      "path": "/archive",
+      "depth": 1,
+      "follow": "index",
+      "state": "error",
+      "walked_at": null,
+      "error": "The filesystem does not support file handles.",
+      "folders": {},
+      "attempt_id": "archive-2"
     }
   ]
 }

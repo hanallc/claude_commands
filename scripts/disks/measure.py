@@ -1,15 +1,17 @@
 """Read the cargo-tonnage report and request a new walk."""
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import re
 import subprocess
 import sys
-from collections.abc import Mapping
+import threading
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePath
-from typing import Literal, TypedDict, cast
+from typing import Literal, NotRequired, TypedDict, cast
 
 from scripts.lib import conf
 
@@ -51,6 +53,7 @@ class Walk(TypedDict):
     state: Literal["walking", "ready", "error"]
     walked_at: int | None
     error: str | None
+    attempt_id: NotRequired[str | None]
 
 
 class RootReport(Walk):
@@ -99,6 +102,9 @@ def read_report(path: Path) -> SizeReport:
                 or "walked_at" not in root or not _timestamp(root["walked_at"]) or "error" not in root
                 or (reason is not None and not isinstance(reason, str))):
             raise ValueError("invalid root in the size report")
+        attempt = root.get("attempt_id")
+        if attempt is not None and (not isinstance(attempt, str) or not attempt):
+            raise ValueError("invalid attempt ID in the size report")
         seen.add(name)
         for folder, value in _object(root.get("folders")).items():
             sample = _object(value)
@@ -109,9 +115,34 @@ def read_report(path: Path) -> SizeReport:
     return cast(SizeReport, report)
 
 
-def configured_report(settings: conf.ConfigRead) -> SizeReport:
-    """Read the report at the configured path."""
-    return read_report(Path(os.path.expanduser(settings.text("tonnage_file"))))
+class ReportSamples:
+    """Keep the last complete samples for each root."""
+
+    def __init__(self) -> None:
+        self._lock: threading.Lock = threading.Lock()
+        self._path: Path | None = None
+        self._complete: dict[str, dict[str, SizeSample]] = {}
+
+    def read(self, settings: conf.ConfigRead) -> SizeReport:
+        path = Path(os.path.expanduser(settings.text("tonnage_file")))
+        with self._lock:
+            report = read_report(path)
+            if path != self._path:
+                self._path = path
+                self._complete.clear()
+            complete: dict[str, dict[str, SizeSample]] = {}
+            for root in report["roots"]:
+                name = root["path"]
+                if root["state"] == "ready":
+                    complete[name] = root["folders"]
+                elif name in self._complete:
+                    complete[name] = root["folders"] = self._complete[name]
+                else:
+                    root["folders"] = {
+                        folder: {"bytes": 0, "measured_at": None} for folder in root["folders"]
+                    }
+            self._complete = complete
+        return report
 
 
 def rewalk(report: SizeReport, timeout_seconds: int) -> RewalkRequest:
@@ -132,5 +163,20 @@ def rewalk(report: SizeReport, timeout_seconds: int) -> RewalkRequest:
                 cause = lines[0] if lines else f"cargo-tonnage exited {result.returncode}"
                 failures.append(f"{path}: {cause}")
                 continue
-        targets.append({"path": path, "state": root["state"], "walked_at": root["walked_at"], "error": root["error"]})
+        target: Walk = {"path": path, "state": root["state"], "walked_at": root["walked_at"], "error": root["error"]}
+        if "attempt_id" in root:
+            target["attempt_id"] = root["attempt_id"]
+        targets.append(target)
     return {"updated_at": report["updated_at"], "roots": targets, "failures": failures}
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    from scripts.disks import capacity
+
+    _ = argparse.ArgumentParser(description="Publish drive capacity.").parse_args(argv)
+    _ = capacity.publish(conf.read("disks"), force=True)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

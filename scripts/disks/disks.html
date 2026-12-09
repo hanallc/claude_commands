@@ -61,6 +61,7 @@ h2 .about { display: inline-flex; margin-left: 6px; color: var(--ink-3); vertica
 h2 .about svg { width: 15px; height: 15px; }
 #sessions .limit { margin: 10px 0 6px; }
 .grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; margin: 0 0 16px; align-items: start; }
+#drives { grid-template-columns: repeat(auto-fit, minmax(min(100%, 35rem), 1fr)); }
 #cards { grid-template-columns: minmax(0, 1fr); }
 .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 18px 18px 14px; min-width: 0; container-type: inline-size; }
 .head { display: flex; align-items: baseline; justify-content: space-between; gap: 4px 12px; flex-wrap: wrap; }
@@ -84,8 +85,6 @@ th:first-child, td:first-child { padding-left: 0; }
 th { color: var(--ink-2); font-weight: 600; }
 td.n, th.n { text-align: right; font-variant-numeric: tabular-nums; }
 td.path { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 0.82rem; }
-/* A long folder name wraps, so no name is cut. */
-.tree td:first-child { white-space: normal; overflow-wrap: anywhere; }
 td.dim, .dim { color: var(--ink-3); }
 tbody tr:not([aria-expanded]):hover td { background: var(--hover); }
 [aria-expanded]:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
@@ -99,8 +98,10 @@ tbody tr:not([aria-expanded]):hover td { background: var(--hover); }
 .tag { display: inline-block; padding: 0 7px; border-radius: 9px; font-size: 0.76rem; line-height: 18px; border: 1px solid var(--line); color: var(--ink-2); margin-right: 6px; }
 .tag.run { border-color: transparent; background: color-mix(in srgb, var(--room) 22%, transparent); color: var(--ink); }
 .tag.go { border-color: color-mix(in srgb, var(--floor) 60%, transparent); color: var(--floor); }
-.tree col.place { width: 42%; } .tree col.size { width: 132px; } .tree col.pct { width: 84px; }
-.tree col.age, .sessions col.age { width: 142px; }
+.tree col.size { width: 126px; } .tree col.pct { width: 76px; }
+.tree col.age, .sessions col.age { width: 166px; }
+.tree col.walk { width: 15%; }
+.tree :is(th, td):not(:first-child) { padding-inline-start: 8px; }
 .root-state { margin: 0 0 8px; color: var(--ink-2); font-size: 0.86rem; overflow-wrap: anywhere; }
 .tree tr[aria-expanded] > td { cursor: pointer; }
 .twist { display: inline-flex; width: 14px; text-indent: 0; color: var(--ink-3); vertical-align: -2px; }
@@ -113,12 +114,11 @@ tr[aria-expanded="true"] .twist svg { transform: rotate(90deg); }
 .walk .seg.other { background: var(--ink-3); opacity: 0.45; }
 .problem { color: var(--ink-2); font-size: 0.86rem; margin: 12px 0 0; }
 @media (max-width: 900px) { .grid { grid-template-columns: minmax(0, 1fr); } }
-@container (max-width: 540px) {
-  .tree col.place { width: auto; }
-  .tree col.size { width: 121px; } .tree col.age { width: 153px; } .tree col.pct { width: 76px; }
-  .tree col.walk { width: 0; } .tree .map { display: none; }
-  .tree :is(.sample-age, td.n, th.pct) { white-space: normal; }
-  .tree .pct { padding-inline-start: 6px; }
+@container (max-width: 620px) {
+  .tree col.walk { width: 12%; }
+}
+@media (max-width: 900px) {
+  .tree td:first-child { white-space: normal; overflow-wrap: anywhere; }
 }
 @container (max-width: 400px) {
   .tree col.size { width: 94px; } .tree col.age { width: 86px; } .tree col.pct { width: 0; }
@@ -757,10 +757,17 @@ function setMeasuring(value) {
 
 function finishMeasure(next) {
   const request = measuring?.request;
-  if (!request || !next || next.updated_at <= request.updated_at) return;
+  if (!request || !next) return;
   for (const root of next.roots) {
     const target = request.pending.get(root.path);
     if (!target) continue;
+    if ("attempt_id" in root && "attempt_id" in target) {
+      if (root.state !== "walking" && root.attempt_id != null && root.attempt_id !== target.attempt_id) {
+        request.pending.delete(root.path);
+      }
+      continue;
+    }
+    if (next.updated_at <= request.updated_at) continue;
     if (root.state === "walking") {
       target.state = "walking";
     } else if (root.walked_at !== target.walked_at || target.state === "walking"

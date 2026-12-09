@@ -17,8 +17,8 @@ from unittest import mock
 
 from scripts.build_queue import memory_files
 from scripts.review_links.browser_test_support import firefox_probe_results
-from scripts.disks import disks_page, measure
-from scripts.disks.test_measure import FIXTURES
+from scripts.disks import disks_page
+from scripts.disks.test_measure import successive_reports
 from scripts.production import staff
 from scripts.lib import session_folder, test_hang_guard
 from scripts.lib.process_group import run_process_group
@@ -211,13 +211,16 @@ class DisksPageTests(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
     def test_the_real_loader_shows_successive_version_two_reports(self) -> None:
-        reports = {name: measure.read_report(FIXTURES / f"{name}.json")
-                   for name in ("first-walk", "ready", "rewalk", "completed")}
+        names = ("first-walk", "ready", "rewalk", "completed")
+        with tempfile.TemporaryDirectory() as directory:
+            reports = dict(zip(names, successive_reports(Path(directory), names), strict=True))
         setup = r"""<script>
 const reports = REPORTS, nativeFetch = fetch;
 let reportName = "first-walk", capacityReads = 0, postCount = 0;
 Date.now = () => (reports.completed.updated_at + 100) * 1000;
 window.fetch = async (url, options) => {
+  if (url === "sizes.json" && reportName === "heartbeat") return {ok: true, json: async () =>
+    ({...reports.ready, updated_at: reports.rewalk.updated_at})};
   if (url === "sizes.json") return {ok: true, json: async () => reports[reportName]};
   if (url === "disks.json") {
     capacityReads++;
@@ -227,8 +230,8 @@ window.fetch = async (url, options) => {
   }
   if (url === "measure") {
     postCount++;
-    const [{folders, ...build}] = reports.ready.roots;
-    return {ok: true, json: async () => ({updated_at: reports.ready.updated_at, roots: [build], failures: []})};
+    const roots = reports.ready.roots.filter(root => root.path !== "/session").map(({folders, ...root}) => root);
+    return {ok: true, json: async () => ({updated_at: reports.ready.updated_at, roots, failures: []})};
   }
   return nativeFetch(url, options);
 };
@@ -257,11 +260,14 @@ window.fetch = async (url, options) => {
     check(cells("/build/awaiting").slice(1, 3).join("|") === "not measured yet|", "An unread folder has no age.");
     check(cells("/build/empty").slice(1, 3).join("|") === "0 MiB|2 minutes ago", "A measured zero has an age.");
     check(cells("/build/removed")[1] === "1.0 GiB", "The old folder is present.");
-    await showReport("ready");
-    check(button.disabled, "A new capacity generation cannot complete a walk.");
+    await showReport("heartbeat");
+    check(button.disabled && measuring.request.pending.size === 2, "A new report time does not complete either walk.");
     await showReport("rewalk");
     check(state() === "walking" && button.disabled && cells("/build/cargo").join("|") === original.join("|"),
           "Walking keeps the last size and age.");
+    check(!document.querySelector('td[title="/build/new"]'), "A new partial sample does not add a row.");
+    check(!measuring.request.pending.has("/archive") && measuring.request.pending.has("/build"),
+          "A new attempt ID completes the failed root while the other root walks.");
     await showReport("completed");
     check(state() === "ready" && !button.disabled && cells("/build/cargo")[1] === "265 GiB", "A later walk finishes the request.");
     check(!document.querySelector('td[title="/build/removed"]'), "A folder absent from the report loses its row.");

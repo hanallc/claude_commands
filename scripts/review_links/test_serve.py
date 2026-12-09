@@ -14412,6 +14412,38 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertEqual(result.get("state"), "saved")
         self.assertTrue(image_store.is_removed(picture))
 
+    def test_disks_publishes_and_refreshes_capacity_without_a_size_report(self) -> None:
+        from scripts.buildlog import filesystem
+        from scripts.disks import capacity
+
+        drive = str(self.root)
+        published = self.root / "disks"
+        _ = write_config_fixture(conf.path("disks"),
+                                 f"output_folder={published}\ndrives={drive}\ndrives.natedev={drive}\n" +
+                                 f"tonnage_file={self.root / 'missing.json'}\ncache_seconds=600\n")
+        path = published / capacity.DATA_FILE
+        device = self.root.stat().st_dev
+        with (patch.object(capacity, "drive_floors", return_value={device: 10}),
+              patch.object(filesystem, "filesystem_usage", side_effect=[
+                  filesystem.FilesystemUsage(used=50, free=40, total=100),
+                  filesystem.FilesystemUsage(used=60, free=30, total=100),
+              ]) as usage):
+            status, headers, body = self.head("/disks/disks.json")
+            self.assertEqual((status, headers["cache-control"]), (200, "no-store"))
+            self.assertEqual(body, path.read_bytes())
+            self.assertEqual(json.loads(body)["drives"],
+                             [{"mount": drive, "total": 100, "used": 50, "free": 40, "floor": 10}])
+            self.assertEqual(self.head("/disks/disks.json")[2], body)
+            usage.assert_called_once_with(drive)
+            os.utime(path, (1, 1))
+            status, _, body = self.head("/disks/disks.json")
+            self.assertEqual(status, 200)
+            self.assertEqual(body, path.read_bytes())
+            self.assertEqual(json.loads(body)["drives"],
+                             [{"mount": drive, "total": 100, "used": 60, "free": 30, "floor": 10}])
+            self.assertEqual(usage.call_count, 2)
+            self.assertEqual(self.head("/other/disks.json")[0], 404)
+
     def test_the_disks_measure_uses_the_configured_report_and_force(self) -> None:
         from scripts.disks import measure
         from scripts.disks.test_measure import FIXTURES
@@ -14423,7 +14455,8 @@ addEventListener('DOMContentLoaded', async () => {
         report = measure.read_report(path)
         fresh: measure.RewalkRequest = {"updated_at": report["updated_at"], "roots": [], "failures": []}
         requested: measure.RewalkRequest = {"updated_at": report["updated_at"], "roots": [
-            {"path": "/build", "state": "ready", "walked_at": report["roots"][0]["walked_at"], "error": None},
+            {"path": "/build", "state": "ready", "walked_at": report["roots"][0]["walked_at"], "error": None,
+             "attempt_id": "build-1"},
         ], "failures": []}
         with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
               patch("scripts.review_links.serve.time.time", return_value=report["updated_at"] + 60) as clock,

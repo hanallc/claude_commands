@@ -41,7 +41,7 @@ from urllib.parse import SplitResult, parse_qs, parse_qsl, unquote, urlencode, u
 STARTED_NS = time.time_ns()
 
 from scripts.accounts import moves
-from scripts.disks import disks_page, measure, sessions
+from scripts.disks import capacity, disks_page, measure, sessions
 from scripts.aws_target import aws_page, machines_page, quota_amounts
 from scripts.build_queue import admission_client, admission_protocol as admission, kill_action, memory_feed, memory_files
 from scripts.lib import atomic_file, conf, models_registry, scratch, session_folder, tailscale
@@ -1818,6 +1818,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         if self.is_disks_endpoint(disks_page.SIZES_NAME):
             self.disks_sizes()
             return None
+        if self.is_disks_endpoint(capacity.DATA_FILE):
+            return self.disks_capacity()
         if route.path == f"/{change_page.CONSOLE_FOLDER}":
             self.redirect(f"/{change_page.CONSOLE_FOLDER}/" + (f"?{route.query}" if route.query else ""))
             return None
@@ -5079,7 +5081,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             length = int(self.headers.get("Content-Length", "0"))
             fields = parse_qs(self.rfile.read(length).decode("utf-8"))
             settings = conf.read("disks")
-            report = measure.configured_report(settings)
+            report = cast(ReviewLinksServer, self.server).disks_samples.read(settings)
             request: measure.RewalkRequest
             if fields.get("force") == ["1"] or time.time() - report["updated_at"] >= settings.whole("cache_seconds"):
                 request = measure.rewalk(report, settings.whole("measure.timeout_seconds"))
@@ -5090,11 +5092,20 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             return
         self.json_response(200, request)
 
+    def disks_capacity(self) -> BinaryIO | None:
+        """Serve the current drive capacity."""
+        try:
+            body = capacity.publish(conf.read("disks"))
+        except (OSError, ValueError) as error:
+            self.browser_failure(503, "Drive capacity is not available.", error)
+            return None
+        return self.attachment_response(body, "application/json; charset=utf-8")
+
     def disks_sizes(self) -> None:
         """Return one size report and the session rows that use its samples."""
         started = time.perf_counter()
         try:
-            report = measure.configured_report(conf.read("disks"))
+            report = cast(ReviewLinksServer, self.server).disks_samples.read(conf.read("disks"))
         except FileNotFoundError:
             self.json_response(404, {"reason": "The size report is not available."})
             return
@@ -5640,6 +5651,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
             except (OSError, ValueError) as error:
                 print(f"review-links move recovery: {error}", file=sys.stderr)
         self.accounts_cache: AccountsPageCache = AccountsPageCache()
+        self.disks_samples: measure.ReportSamples = measure.ReportSamples()
         self.review_cache: review_page.ReviewSnapshotCache = ConsoleReviewSnapshotCache(
             self.root, start_worker=False, initialize_on_start=initialize_review and mode is ServerMode.LIVE,
             staff_scope=self.staff_read_scope, report=journal_line if initialize_review and mode is ServerMode.LIVE

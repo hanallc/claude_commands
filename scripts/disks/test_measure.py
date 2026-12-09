@@ -4,12 +4,26 @@ import json
 import subprocess
 import tempfile
 import unittest
+from collections.abc import Iterator
 from pathlib import Path, PurePath
 from unittest import mock
 
 from scripts.disks import measure
+from scripts.lib import conf
+from scripts.lint.memory_test_support import write_config_fixture
 
 FIXTURES = Path(__file__).with_name("fixtures")
+
+
+def successive_reports(directory: Path, names: tuple[str, ...]) -> Iterator[measure.SizeReport]:
+    path = directory / "sizes.json"
+    config = directory / "disks.conf"
+    _ = write_config_fixture(config, f"tonnage_file={path}\n")
+    settings = conf.read(config)
+    samples = measure.ReportSamples()
+    for name in names:
+        _ = path.write_bytes((FIXTURES / f"{name}.json").read_bytes())
+        yield samples.read(settings)
 
 
 class MountTests(unittest.TestCase):
@@ -34,11 +48,16 @@ class MountTests(unittest.TestCase):
 
 class MeasureTests(unittest.TestCase):
     def test_the_report_keeps_samples_from_the_previous_walk(self) -> None:
-        first, ready, rewalk, completed = (
-            measure.read_report(FIXTURES / f"{name}.json") for name in ("first-walk", "ready", "rewalk", "completed")
-        )
+        names = ("first-walk", "ready", "rewalk", "completed")
+        with tempfile.TemporaryDirectory() as directory:
+            first, ready, rewalk, completed = successive_reports(Path(directory), names)
         self.assertEqual((first["roots"][0]["state"], first["roots"][0]["walked_at"]), ("walking", None))
         self.assertEqual(rewalk["roots"][0]["state"], "walking")
+        partial = measure.read_report(FIXTURES / "rewalk.json")["roots"][0]["folders"]
+        original = ready["roots"][0]["folders"]
+        self.assertNotEqual(partial["/build/cargo"]["bytes"], original["/build/cargo"]["bytes"])
+        self.assertNotEqual(partial["/build/cargo"]["measured_at"], original["/build/cargo"]["measured_at"])
+        self.assertIn("/build/new", partial)
         self.assertEqual(rewalk["roots"][0]["folders"], ready["roots"][0]["folders"])
         root, session, error = completed["roots"]
         self.assertEqual(root["state"], "ready")
@@ -48,6 +67,12 @@ class MeasureTests(unittest.TestCase):
         self.assertIsNotNone(root["folders"]["/build/empty"]["measured_at"])
         self.assertIn("/session/report", session["folders"])
         self.assertEqual((error["state"], error["error"]), ("error", "The filesystem does not support file handles."))
+
+    def test_a_first_walk_does_not_show_partial_samples_as_complete(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            (walking,) = successive_reports(Path(directory), ("rewalk",))
+        self.assertEqual(walking["roots"][0]["folders"]["/build/cargo"], {"bytes": 0, "measured_at": None})
+        self.assertEqual(walking["roots"][1]["folders"]["/session/report"]["bytes"], 25 * (1 << 30))
 
     def test_an_invalid_report_does_not_provide_roots(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -75,9 +100,10 @@ class MeasureTests(unittest.TestCase):
         self.assertEqual(run.call_args_list, commands)
         self.assertEqual(request["updated_at"], report["updated_at"])
         self.assertEqual(request["roots"], [
-            {"path": "/build", "state": "ready", "walked_at": report["roots"][0]["walked_at"], "error": None},
+            {"path": "/build", "state": "ready", "walked_at": report["roots"][0]["walked_at"], "error": None,
+             "attempt_id": "build-2"},
             {"path": "/archive", "state": "error", "walked_at": None,
-             "error": "The filesystem does not support file handles."},
+             "error": "The filesystem does not support file handles.", "attempt_id": "archive-2"},
         ])
         self.assertEqual(request["failures"], ["/session: Could not open the socket."])
 
