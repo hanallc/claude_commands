@@ -423,7 +423,32 @@ class AstraReviewTests(StaffTestCase):
                 self.assertEqual(len(self.world.closed), 1)
                 self.assertIn("w1:p0", self.world.locations)
 
-    def test_staff_review_uses_its_staff_target_and_saves_the_report(self) -> None:
+    def test_enrolled_showrunner_without_a_run_gets_a_consultation(self) -> None:
+        main = self.root / "main"
+        integration = self.root / "integration"
+        main.mkdir()
+        integration.mkdir()
+        paths = EnrolledPaths(main, main / "production.md", main / "LOG.md", main / "notes", integration)
+        _ = paths.live_doc.write_text("# Production\n")
+        owner = fixture_member("showrunner", name="astra-showrunner",
+                               doc=staff.LiveDoc(remote.local_machine(), paths.live_doc))
+        self.assertIsInstance(owner.run, staff.NoRun)
+        self.environment["CODEX_THREAD_ID"] = str(owner.current_session)
+        self.world.activate(str(owner.current_session), "w1:p0", "codex")
+        before = staff.snapshot().rows
+
+        with patch.object(worker_panes, "resolve_production_paths", return_value=paths):
+            result = self.run_script(str(self.document))
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        command = self.router.commands[-1]
+        self.assertEqual(command[command.index("--target") + 1], "consultation-pane")
+        self.assertEqual(self.router.recorder_commands, [])
+        self.assertEqual(staff.snapshot().rows, before)
+        self.assertIn(self.fixture.agent.final, result.stdout)
+        self.assertEqual(self.saved_prompt().with_name("review.md").read_text().strip(), self.fixture.agent.final)
+
+    def test_staff_review_saves_the_report_for_units_and_explicit_showrunner_assignments(self) -> None:
         ordinary_owner = self.fixture.fixture.parent
         for scenario in ("unit", "enrolled", "end prepared run", "end prepared run during admission",
                          "recorder state appears during start", "recover after release", "release interrupted",
@@ -448,7 +473,6 @@ class AstraReviewTests(StaffTestCase):
                     reviewed_run.mkdir(parents=True)
                     owner = staff.set_run(owner.id, staff.OpenRun(reviewed_run))
                     _ = context.enter_context(patch.object(worker_panes, "resolve_production_paths", return_value=paths))
-                    _ = context.enter_context(patch.object(astra_review, "run_folder", return_value=reviewed_run))
                 self.environment["CODEX_THREAD_ID"] = str(owner.current_session)
                 self.world.activate(self.environment["CODEX_THREAD_ID"], "w1:p0", "codex")
                 state_file = reviewed_run / unit_runs.STATE_FILE
@@ -515,15 +539,27 @@ class AstraReviewTests(StaffTestCase):
                 self.fixture.agent.without_done = False
                 self.fixture.agent.finish_after = 1
                 with self.world.process_starts():
-                    result = self.run_script(str(self.document))
+                    if scenario == "unit":
+                        result = self.run_script(str(self.document))
+                        command = self.router.commands[-1]
+                        self.assertEqual(command[command.index("--target") + 1], "staff-worker")
+                        self.assertEqual(command[command.index("--policy") + 1], "astra-reviewer")
+                        run = Path(command[command.index("--session-dir") + 1])
+                        review = run / "review.md"
+                        self.assertIn(f"Submitted: {review}", result.stdout)
+                    else:
+                        run = reviewed_run
+                        review = run / "review.md"
+                        prompt = run / "prompt.md"
+                        _ = prompt.write_text(astra_review.review_prompt(self.document, ""))
+                        arguments = ["--role", "review", "--operation", "astra-review", "--target", "staff-worker",
+                                     "--policy", "astra-reviewer", "--new-worker", "astra-reviewer",
+                                     "--session-dir", str(run), "--cwd", str(self.root), "--prompt", str(prompt),
+                                     "--reply-file", str(review)]
+                        result = invoke_cli(assign, assign.main, arguments, self.environment, self.root)
+                        self.assertIn("submitted", result.stdout.splitlines(), result.stderr)
                 self.assertEqual(result.returncode, 0, result.stderr)
-                command = self.router.commands[-1]
-                self.assertEqual(command[command.index("--target") + 1], "staff-worker")
-                self.assertEqual(command[command.index("--policy") + 1], "astra-reviewer")
-                run = Path(command[command.index("--session-dir") + 1])
-                review = run / "review.md"
                 self.assertFalse(review.exists())
-                self.assertIn(f"Submitted: {review}", result.stdout)
                 self.assertNotIn(self.fixture.agent.final, result.stdout)
                 pending = self.run_script("--read", str(review), "--run-directory", str(run))
                 self.assertEqual(pending.returncode, 1)
