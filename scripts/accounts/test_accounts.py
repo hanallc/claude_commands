@@ -4270,6 +4270,65 @@ class AccountsTests(unittest.TestCase):
         self.assertEqual(path.read_bytes(), before)
         self.assertFalse(accounts.roles_history_file().exists())
 
+    def test_role_swap_waits_for_a_quota_check_then_moves(self) -> None:
+        path = self.swap_accounts()
+        begin = moves.HandMoveWait.begin
+        waited: list[accounts.ClaudeGroup] = []
+        with ExitStack() as quota:
+            _ = quota.enter_context(accounts.claim_group_selection("units", moves.GroupLockHolder.QUOTA_CHECK))
+
+            def wait(startup: moves.HandMoveWait, holder: str) -> None:
+                self.assertEqual(stored_group_labels(path)["units"], "claude1")
+                begin(startup, holder)
+                waited.append(startup.group)
+                quota.close()
+
+            with (patch.object(moves.HandMoveWait, "begin", new=wait),
+                  patch.object(accounts, "group_move_members", return_value=accounts.GroupMoveMembers((), (), False, frozenset())),
+                  patch("scripts.agents.inventory.showrunner_registrations", return_value=SimpleNamespace(entries=()))):
+                code, output, error = self.run_cli("move", "units", "showrunners")
+        self.assertEqual(code, 0, error)
+        self.assertEqual(waited, ["units"])
+        self.assertIn("units: waits for the quota check to end.", error)
+        self.assertIn("units: moved from claude1 to claude3.", output)
+
+    def test_automatic_move_can_claim_a_role_when_its_swap_leg_ends(self) -> None:
+        path = self.swap_accounts()
+        runner = replace(fixture_member("showrunner", name="swap-runner"),
+                         home=staff.SessionHome(accounts.claude_account_dir("claude3")))
+        unit = replace(fixture_member("unit", name="swap-unit", parent=runner.id),
+                       home=staff.SessionHome(accounts.claude_account_dir("claude1")))
+        claim = accounts.claim_group_selection
+        released = Event()
+
+        @contextmanager
+        def observe(group: accounts.ClaudeGroup, holder: moves.GroupLockHolder = moves.GroupLockHolder.MOVE,
+                    wait: moves.HandMoveWait | moves.ForwardedHandMove | None = None
+                    ) -> Generator[accounts.GroupSelectionClaim]:
+            with claim(group, holder, wait) as selection:
+                yield selection
+            if group == "units":
+                released.set()
+
+        def members(group: accounts.ClaudeGroup) -> accounts.GroupMoveMembers:
+            return accounts.GroupMoveMembers((), (unit if group == "units" else runner,), False, frozenset())
+
+        def move(ids: tuple[str, ...], target: str, *, intent: moves.SelectedGroupMove, **_: object
+                 ) -> tuple[stop_results.ClaudeUp, ...]:
+            if intent.group == "showrunners":
+                self.assertTrue(released.wait(timeout=5))
+                _ = accounts.set_group_account("units", "claude1", why="quota check", origin=accounts.AutoOrigin())
+            return (stop_results.ClaudeUp(ids[0], "w1:p1", target),)
+
+        with (patch.object(accounts, "claim_group_selection", new=observe),
+              patch.object(accounts, "group_move_members", new=members),
+              patch.object(accounts, "move_sessions", new=move),
+              patch("scripts.agents.inventory.showrunner_registrations", return_value=SimpleNamespace(entries=()))):
+            code, output, error = self.run_cli("move", "units", "showrunners")
+        self.assertEqual((code, error), (0, ""))
+        self.assertIn("units: moved from claude1 to claude3.", output)
+        self.assertEqual(stored_group_labels(path)["units"], "claude1")
+
     def test_role_swap_retries_only_unfinished_members_with_the_saved_selection(self) -> None:
         path = self.swap_accounts()
         runner = fixture_member("showrunner", name="swap-runner")
@@ -4337,6 +4396,18 @@ class AccountsTests(unittest.TestCase):
         self.assertEqual(path.read_bytes(), selected)
         self.assertEqual(accounts.roles_history_file().read_bytes(), history)
 
+    def test_role_swap_host_refuses_publication_after_the_first_claim_closes(self) -> None:
+        path = self.swap_accounts()
+        before = path.read_bytes()
+        code, output, error = self.run_cli("role-swap-plan", json.dumps(["units", "showrunners", "swap fixture"]))
+        self.assertEqual((code, error), (0, ""))
+        legs = cast(list[object], json.loads(output))
+        request = json.dumps([datetime.now(timezone.utc).isoformat(), *legs, "", "", "1" * 32])
+        self.assertEqual(self.run_cli("role-swap-select", request, "--hold-swap"),
+                         (1, "", "The first role lock for the swap was released.\n"))
+        self.assertEqual(path.read_bytes(), before)
+        self.assertFalse(accounts.roles_history_file().exists())
+
     def test_role_swap_restores_both_selections_if_the_second_history_write_fails(self) -> None:
         path = self.swap_accounts()
         before = path.read_bytes()
@@ -4375,12 +4446,23 @@ class AccountsTests(unittest.TestCase):
               patch.object(moves, "_progress_folder", return_value=self.root / "mac-move-progress")):
             yield
 
-    def test_mac_role_swap_keeps_both_host_locks_until_the_member_moves_end(self) -> None:
+    def test_mac_role_swap_releases_each_host_lock_when_its_role_ends(self) -> None:
         _ = self.swap_accounts()
         runner = replace(fixture_member("showrunner", name="swap-runner"), home=staff.SessionHome(accounts.claude_account_dir("claude3")))
         unit = replace(fixture_member("unit", name="swap-assignee", parent=runner.id), home=staff.SessionHome(accounts.claude_account_dir("claude1")))
         locks = tuple(moves.store_file().parent / f"move-{group}.lock" for group in ("units", "showrunners"))
         attempted: list[accounts.ClaudeGroup] = []
+        both_moving = Barrier(2)
+        released = Event()
+        hold = role_map.hold_role_map_command
+        read_authority = role_map._local_role_map  # pyright: ignore[reportPrivateUsage]
+
+        @contextmanager
+        def observe(arguments: tuple[str, ...]) -> Generator[str]:
+            with hold(arguments) as response:
+                yield response
+            if arguments[0] == "role-swap-hold":
+                released.set()
 
         def members(group: accounts.ClaudeGroup) -> accounts.GroupMoveMembers:
             return accounts.GroupMoveMembers((), (unit if group == "units" else runner,), False, frozenset())
@@ -4390,9 +4472,16 @@ class AccountsTests(unittest.TestCase):
             for lock in locks:
                 self.assertEqual(file_lock.probe_existing_exclusive(lock), file_lock.LockAvailability.HELD)
             attempted.append(intent.group)
+            _ = both_moving.wait(timeout=10)
+            if intent.group == "units":
+                self.assertTrue(released.wait(timeout=10))
+                self.assertEqual(file_lock.probe_existing_exclusive(locks[0]), file_lock.LockAvailability.HELD)
+                self.assertEqual(file_lock.probe_existing_exclusive(locks[1]), file_lock.LockAvailability.AVAILABLE)
             return (stop_results.ClaudeUp(ids[0], "w1:p1", target),)
 
         with (self.mac_swap_peer(),
+              patch.object(role_map, "hold_role_map_command", new=observe),
+              patch.object(role_map, "read_authoritative_role_map", new=read_authority),
               patch.object(accounts, "group_move_members", new=members),
               patch.object(accounts, "move_sessions", new=move),
               patch("scripts.agents.inventory.showrunner_registrations", return_value=SimpleNamespace(entries=()))):
@@ -4402,6 +4491,27 @@ class AccountsTests(unittest.TestCase):
         self.assertCountEqual(attempted, ["units", "showrunners"])
         for lock in locks:
             self.assertEqual(file_lock.probe_existing_exclusive(lock), file_lock.LockAvailability.AVAILABLE)
+
+    def test_mac_role_swap_retries_when_the_second_role_has_a_quota_check(self) -> None:
+        path = self.swap_accounts()
+        read_authority = role_map._local_role_map  # pyright: ignore[reportPrivateUsage]
+        with ExitStack() as quota:
+            _ = quota.enter_context(accounts.claim_group_selection("units", moves.GroupLockHolder.QUOTA_CHECK))
+
+            def release_quota(_interval: float) -> None:
+                self.assertEqual(stored_group_labels(path)["units"], "claude1")
+                first_lock = moves.store_file().parent / "move-showrunners.lock"
+                self.assertEqual(file_lock.probe_existing_exclusive(first_lock), file_lock.LockAvailability.AVAILABLE)
+                quota.close()
+
+            with (self.mac_swap_peer(), patch.object(accounts, "time", MagicMock(wraps=time, sleep=release_quota)),
+                  patch.object(role_map, "read_authoritative_role_map", new=read_authority),
+                  patch.object(accounts, "group_move_members", return_value=accounts.GroupMoveMembers((), (), False, frozenset())),
+                  patch("scripts.agents.inventory.showrunner_registrations", return_value=SimpleNamespace(entries=()))):
+                code, output, error = self.run_cli("move", "units", "showrunners")
+        self.assertEqual(code, 0, error)
+        self.assertEqual(error, "Swap waits for the quota check to end.\n")
+        self.assertIn("units: moved from claude1 to claude3.", output)
 
     def test_role_swap_registers_the_second_batch_before_the_first_member_moves(self) -> None:
         path = self.swap_accounts()
