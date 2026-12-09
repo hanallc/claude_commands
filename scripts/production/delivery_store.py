@@ -145,18 +145,3 @@ HIDDEN_SEE = "No change on any page or output"
 def entry_words(record: DeliveryRecord) -> tuple[str, str]:
     """The How to check and You see cells of an entry that has no Change-Review line."""
     return (HIDDEN_CHECK, HIDDEN_SEE) if record.no_visible_change is not None else (ENTRY_CHECK, ENTRY_SEE)
-
-
-def record_image(record: DeliveryRecord) -> str:
-    """Register a picture of the merged commits as text, so the entry has the image every row needs."""
-    from scripts.lib import build_folders
-    from scripts.review_links import image_store
-
-    lines = [f"{record.kind} {record.merge[:10]} into {record.branch} for {record.item}", ""]
-    lines.extend(f"{sha[:10]}  {subject}" for sha, subject in record.commits)
-    with build_folders.tool_folder("merge-record") as directory:
-        source = Path(directory) / f"{record.item}-{record.source[:10]}.txt"
-        _ = source.write_text("\n".join(lines) + "\n", encoding="utf-8")
-        return image_store.register_output(source)
-
-

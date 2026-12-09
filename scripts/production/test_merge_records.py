@@ -179,11 +179,10 @@ class MergeRecordTests(unittest.TestCase):
         source, merge = self.unit_merge("work for List 12")
         _ = merge_records.record_delivery(self.repo, DeliveryKind.MERGE, source, f"{merge}^1", merge, "main")
         carrier = change_review.Commit(source, "work for List 12", "work for List 12\n", ("2.txt",), 0)
-        with mock.patch.object(delivery_store, "record_image", return_value="abc123"):
-            found, = change_review.record_commits(merge, [carrier])
+        found, = change_review.record_commits(merge, [carrier])
         line = found.message.splitlines()[-1]
         self.assertEqual(line, f"Change-Review: work for List 12 (merge {merge[:10]}) | {delivery_store.ENTRY_CHECK} | "
-                               + f"{delivery_store.ENTRY_SEE} | item L12 | image abc123")
+                               + f"{delivery_store.ENTRY_SEE} | item L12 | {change_review.RECORD_CELL}")
 
     def test_a_confirmed_hidden_entry_closes_as_reviewed(self) -> None:
         source, merge = self.unit_merge("runner work\n\nChange-Review: none — test runner only", phase="l14")
@@ -196,14 +195,6 @@ class MergeRecordTests(unittest.TestCase):
         verdict.assert_called_once_with(self.root / "list.md", "C7",
                                         f"works: {delivery_store.NO_VISIBLE_CHANGE}, confirmed by astra",
                                         date(2026, 12, 9), self.root)
-
-    def test_a_failed_picture_still_gives_the_entry(self) -> None:
-        source, merge = self.unit_merge("work for List 13")
-        _ = merge_records.record_delivery(self.repo, DeliveryKind.MERGE, source, f"{merge}^1", merge, "main")
-        carrier = change_review.Commit(source, "work for List 13", "work for List 13\n", ("2.txt",), 0)
-        with mock.patch.object(delivery_store, "record_image", side_effect=OSError("disk full")):
-            found, = change_review.record_commits(merge, [carrier])
-        self.assertTrue(found.message.splitlines()[-1].endswith("| item L13"))
 
     def test_a_main_push_with_an_unrecorded_delivery_is_refused(self) -> None:
         old = self.git("rev-parse", "HEAD")

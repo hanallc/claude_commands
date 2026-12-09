@@ -81,6 +81,7 @@ if TYPE_CHECKING:
     from scripts.notify import review
 
 TRAILER = "Change-Review"
+RECORD_CELL = "from delivery record"  # List 2607: marks a text-only entry that a delivery record made
 COVERS = f"{TRAILER}-Covers"
 WORK_ITEM_TRAILER = f"{TRAILER}-Item"
 HELD_NEXT_STEP = (f"Make a plain commit with {TRAILER} lines that describe the change. "
@@ -219,6 +220,7 @@ class Visible:
     work_item: WorkListItem | NoWorkListItem = NoWorkListItem.UNNAMED
     fallback_items: tuple[WorkListItem | ConflictingCheckpoints, ...] = ()
     reason_items: FastTrackReferences = ()
+    from_record: bool = False  # List 2607: a text-only entry made from a delivery record; it has no picture
 
     def how(self) -> str:
         """The row's How to check cell: how to try the change, then what the user sees."""
@@ -264,6 +266,9 @@ def parse(value: str) -> Entry:
     if (none := _NONE.match(text)) is not None:
         return Invisible(none.group("why").strip())
     parts = [part.strip() for part in text.split(SEPARATOR)]
+    from_record = len(parts) > 3 and parts[-1] == RECORD_CELL
+    if from_record:
+        _ = parts.pop()
     image = ""
     if len(parts) > 3 and parts[-1].startswith("image "):
         image = parts.pop().removeprefix("image ").strip()
@@ -276,10 +281,10 @@ def parse(value: str) -> Entry:
             return Malformed(text)
         work_item = WorkListItem(identity)
     if len(parts) == 3 and all(parts):
-        return Visible(parts[0], parts[1], parts[2], image=image, work_item=work_item)
+        return Visible(parts[0], parts[1], parts[2], image=image, work_item=work_item, from_record=from_record)
     if (len(parts) == 4 and all(parts) and parts[3].startswith("after ")
             and (step := parts[3].removeprefix("after ").strip())):
-        return Visible(parts[0], parts[1], parts[2], AfterStep(step), image, work_item)
+        return Visible(parts[0], parts[1], parts[2], AfterStep(step), image, work_item, from_record=from_record)
     return Malformed(text)
 
 
@@ -420,6 +425,8 @@ def problem(subject: str, message: str, files: tuple[str, ...], *, timestamp: in
                 + "and ` | item L123`, and required ` | image <12-hex id>`: "
                 + f"`{TRAILER}: {FORM}`, or `{TRAILER}: none — <why nothing visible changes>`")
     for line, item in zip(_LINE.finditer(message), found):
+        if isinstance(item, Visible) and item.from_record:
+            return f"{TRAILER} line {line.group(0)!r} ends with | {RECORD_CELL}; only a delivery record writes that cell"
         if timestamp >= IMAGES_CHECKED_FROM and isinstance(item, Visible) and not item.image:
             return (f"{TRAILER} line {line.group(0)!r} has no image: register one with change_review.py image --image <png> "
                     + "(or --output <text file> for terminal output), then end the line with | image <id>")
@@ -1715,7 +1722,8 @@ def append_rows(path: Path, changes: Sequence[Visible | PublicationChange], day:
         return []
     items = [change.item if isinstance(change, PublicationChange) else change for change in changes]
     for index, item in enumerate(items):
-        _require_row_image(item.image, f"change {index + 1} ({item.change})")
+        if not item.from_record:
+            _require_row_image(item.image, f"change {index + 1} ({item.change})")
     row_owners = [change.source.production if isinstance(change, PublicationChange) and isinstance(change.source, UnitSource)
                   else owners[index] if owners else production for index, change in enumerate(changes)]
     row_producers = [change.producer if isinstance(change, PublicationChange)
@@ -1772,7 +1780,8 @@ def append_rows(path: Path, changes: Sequence[Visible | PublicationChange], day:
         row_images: dict[int, str] = {}
         for index in selected:
             try:
-                row_images[index] = _row_image(items[index].image, f"C{number + len(row_images)}")
+                row_images[index] = ("" if items[index].from_record
+                                     else _row_image(items[index].image, f"C{number + len(row_images)}"))
             except ChangeReviewError as error:
                 change = changes[index]
                 if not isinstance(change, PublicationChange):
@@ -2944,13 +2953,9 @@ def record_commits(merge: str, commits: Sequence[Commit], covered: Collection[st
             continue
         hidden = saved.no_visible_change
         change = (f"{delivery_store.NO_VISIBLE_CHANGE}: {hidden.reason}" if hidden is not None else saved.words())
-        cells = [_record_cell(change), *delivery_store.entry_words(saved), f"item {saved.item}"]
-        try:
-            cells.append(f"image {delivery_store.record_image(saved)}")
-        except (OSError, ValueError, subprocess.SubprocessError) as error:
-            print(f"{merge[:SHORT]}: {saved.item}: the record picture was not made, so the entry has no picture: {error}",
-                  file=sys.stderr)
-        line = SEPARATOR.join(cells)
+        check, see = delivery_store.entry_words(saved)
+        # The entry is text only: no code path of the merge or the publisher makes a picture for it.
+        line = SEPARATOR.join((_record_cell(change), check, see, f"item {saved.item}", RECORD_CELL))
         found.append(replace(carrier, message=f"{carrier.message.rstrip()}\n{TRAILER}: {line}\n"))
     return found
 
