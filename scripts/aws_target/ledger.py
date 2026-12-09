@@ -55,10 +55,6 @@ GATE_ZONE_REFUSALS = frozenset({'InsufficientInstanceCapacity', 'InsufficientSpo
 type GateCapacityPair = tuple[str, str, str]
 type _CapacityStamp = tuple[float, int]
 
-# The config allows a first pause of one second and a cap of 86400 seconds.
-_CAPACITY_REFUSAL_LIMIT = 18
-
-
 @dataclass(frozen=True)
 class RunEndUnconfirmed:
     """No record confirms that the run exposure ended."""
@@ -4786,11 +4782,11 @@ class _GateCapacityStreak:
             return self
         return _GateCapacityStreak(stamp, self.refusals[bisect_right(self.refusals, stamp):])
 
-    def refused(self, stamp: _CapacityStamp) -> _GateCapacityStreak:
+    def refused(self, stamp: _CapacityStamp, limit: int) -> _GateCapacityStreak:
         if self.last_launch is not None and stamp <= self.last_launch:
             return self
-        # Keep enough refusals to reach any configured cap. A late launch can clear part of this suffix.
-        return replace(self, refusals=tuple(sorted((*self.refusals, stamp))[-_CAPACITY_REFUSAL_LIMIT:]))
+        # A late launch can clear part of this suffix.
+        return replace(self, refusals=tuple(sorted((*self.refusals, stamp))[-limit:]))
 
     def through(self, at: float) -> bool:
         return ((self.last_launch is None or self.last_launch[0] <= at)
@@ -4798,7 +4794,7 @@ class _GateCapacityStreak:
 
 
 def _apply_capacity_row(streaks: dict[GateCapacityPair, _GateCapacityStreak], row: Mapping[str, object],
-                        stamp: _CapacityStamp, duplicate_launch: bool, through: float = inf) -> None:
+                        stamp: _CapacityStamp, duplicate_launch: bool, limit: int, through: float = inf) -> None:
     result = row.get('result')
     launched = result == 'launched' and not duplicate_launch
     refused = result == 'refused' and isinstance(code := row.get('error_code'), str) and code in GATE_ZONE_REFUSALS
@@ -4810,14 +4806,13 @@ def _apply_capacity_row(streaks: dict[GateCapacityPair, _GateCapacityStreak], ro
         at = launched_at
     if all(pair) and isfinite(at) and at <= through:
         recent = streaks.get(pair, _GateCapacityStreak())
-        streaks[pair] = recent.launched((at, position)) if launched else recent.refused((at, position))
+        streaks[pair] = recent.launched((at, position)) if launched else recent.refused((at, position), limit)
 
 
-def _recent_capacity_refusals(streaks: Mapping[GateCapacityPair, _GateCapacityStreak], since: float
-                              ) -> Iterator[tuple[GateCapacityPair, float, int]]:
-    for pair, streak in streaks.items():
-        if streak.refusals and (last := streak.refusals[-1][0]) >= since:
-            yield pair, last, len(streak.refusals)
+@dataclass(frozen=True, slots=True)
+class _GateCapacityHistory:
+    limit: int
+    streaks: dict[GateCapacityPair, _GateCapacityStreak]
 
 
 @dataclass(frozen=True, slots=True)
@@ -4828,7 +4823,7 @@ class GateLaunchHistory:
     records: tuple[Mapping[str, object], ...]
     launches: Mapping[str, Mapping[str, object]]
     _by_time: tuple[tuple[float, int], ...]
-    _capacity: Mapping[GateCapacityPair, _GateCapacityStreak]
+    _capacity: _GateCapacityHistory | None = field(default=None, compare=False, repr=False)
 
     def window(self, since: float, through: float) -> list[tuple[float, Mapping[str, object]]]:
         """Return the closed time window in journal order."""
@@ -4849,24 +4844,36 @@ class GateLaunchHistory:
         """Return the time index bounds of the rows timed in [since, before). Equal bounds mean the same rows."""
         return bisect_left(self._by_time, (since, -1)), bisect_left(self._by_time, (before, -1))
 
-    def capacity_refusal_streaks(self, since: float, through: float) -> Iterator[tuple[GateCapacityPair, float, int]]:
-        """Return active refusal counts, up to the highest configured pause limit."""
-        if all(streak.through(through) for streak in self._capacity.values()):
-            yield from _recent_capacity_refusals(self._capacity, since)
-            return
-        # Reconstruct earlier state if the query predates a saved event.
+    def capacity_refusal_streaks(self, since: float, through: float, limit: int
+                                ) -> Iterator[tuple[GateCapacityPair, float, int]]:
+        """Return active refusal counts, up to the limit for the configured pause."""
+        capacity = self._capacity
+        if capacity is None or capacity.limit < limit:
+            capacity = _GateCapacityHistory(limit, self._replay_capacity(limit))
+            object.__setattr__(self, '_capacity', capacity)
+        streaks = capacity.streaks
+        if any(not streak.through(through) for streak in streaks.values()):
+            streaks = self._replay_capacity(limit, through)
+        for pair, streak in streaks.items():
+            if streak.refusals and (last := streak.refusals[-1][0]) >= since:
+                yield pair, last, min(len(streak.refusals), limit)
+
+    def _replay_capacity(self, limit: int, through: float = inf) -> dict[GateCapacityPair, _GateCapacityStreak]:
         streaks: dict[GateCapacityPair, _GateCapacityStreak] = {}
         attempts: set[str] = set()
         for position, row in enumerate(self.records):
+            result = row.get('result')
+            if result not in ('launched', 'refused'):
+                continue
             try:
                 at = float(str(row['time']))
             except (ValueError, KeyError):
                 continue
             attempt = str(row.get('attempt', ''))
-            _apply_capacity_row(streaks, row, (at, position), attempt in attempts, through)
-            if attempt and row.get('result') == 'launched':
+            _apply_capacity_row(streaks, row, (at, position), attempt in attempts, limit, through)
+            if attempt and result == 'launched':
                 attempts.add(attempt)
-        yield from _recent_capacity_refusals(streaks, since)
+        return streaks
 
     def with_appended_rows(self, rows: tuple[dict[str, object], ...]) -> GateLaunchHistory:
         """Index the new rows and keep the original snapshot available."""
@@ -4874,7 +4881,9 @@ class GateLaunchHistory:
         launches = dict(self.launches)
         records: list[Mapping[str, object]] = []
         by_time: list[tuple[float, int]] = []
-        streaks = dict(self._capacity)
+        capacity = self._capacity
+        if capacity is not None:
+            capacity = replace(capacity, streaks=capacity.streaks.copy())
         for position, row in enumerate(rows, len(self.records)):
             view = _LaunchRowView.from_row(row)
             records.append(view)
@@ -4884,16 +4893,18 @@ class GateLaunchHistory:
                 continue
             result = row.get('result')
             attempt = str(row.get('attempt', ''))
-            _apply_capacity_row(streaks, row, (at, position), bool(attempt) and attempt in launches)
+            if capacity is not None:
+                _apply_capacity_row(capacity.streaks, row, (at, position), bool(attempt) and attempt in launches,
+                                    capacity.limit)
             if result == 'launched':
                 launches[attempt] = view
             if not isnan(at):
                 by_time.append((at, position))
         return GateLaunchHistory(indexed, (*self.records, *records), MappingProxyType(launches),
-                                 tuple(sorted((*self._by_time, *by_time))), MappingProxyType(streaks))
+                                 tuple(sorted((*self._by_time, *by_time))), capacity)
 
 
-_EMPTY_GATE_HISTORY = GateLaunchHistory(_EMPTY_LAUNCH_INDEX, (), MappingProxyType({}), (), MappingProxyType({}))
+_EMPTY_GATE_HISTORY = GateLaunchHistory(_EMPTY_LAUNCH_INDEX, (), MappingProxyType({}), ())
 
 
 @dataclass(frozen=True)

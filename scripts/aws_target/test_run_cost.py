@@ -259,6 +259,17 @@ class GateRunPricingTests(ledger_test_support.CostFixture):
         self.assertEqual(self.paused_pairs(189), {pair})
         self.assertEqual(self.paused_pairs(190), set())
 
+    def test_capacity_pause_uses_older_refusals_when_the_cap_increases(self) -> None:
+        self.configure_gate('capacity_pause_first_seconds=1\ncapacity_cooldown_seconds=4\n')
+        pair = ('us-east-2', 'c7a.4xlarge', 'us-east-2a')
+        for at in range(100, 110):
+            self.capacity_event(at)
+        self.assertEqual(self.paused_pairs(113), set())
+
+        self.configure_gate('capacity_pause_first_seconds=1\ncapacity_cooldown_seconds=512\n')
+        self.assertEqual(self.paused_pairs(620), {pair})
+        self.assertEqual(self.paused_pairs(621), set())
+
     def test_capacity_events_use_time_order_when_a_launch_row_arrives_late(self) -> None:
         self.configure_gate('capacity_pause_first_seconds=60\ncapacity_cooldown_seconds=1800\n')
         self.capacity_event(100)

@@ -561,8 +561,8 @@ def _capacity_pauses(journal: ledger.GateLaunchHistory, now: float, first: int, 
     first = min(first, maximum)
     max_doublings = ((maximum - 1) // first).bit_length()
     pauses: dict[ledger.GateCapacityPair, CapacityPause] = {}
-    for pair, latest, count in journal.capacity_refusal_streaks(now - maximum, now):
-        seconds = min(maximum, first << min(count - 1, max_doublings))
+    for pair, latest, count in journal.capacity_refusal_streaks(now - maximum, now, max_doublings + 1):
+        seconds = min(maximum, first << (count - 1))
         ends_at = latest + seconds
         if now < ends_at:
             pauses[pair] = CapacityPause(seconds, ends_at)
