@@ -1689,6 +1689,7 @@ addEventListener('DOMContentLoaded', async () => {
                 self.assertIn(b'</div></div><div class="page-heading"><h1>' + heading + b'</h1></div></div>'
                               + page_frame.HEADING_MEASURE.encode() + b'</aside>', response.body)
                 self.assertIn(b'data-page-owner="placement_disk"', response.body)
+                self.assertTrue(response.body.endswith(page_frame.STUDIO_DETAIL_END.encode()))
 
     def test_placement_disk_file_expands_the_home_folder(self) -> None:
         home = self.root.parent / "home"
@@ -2018,6 +2019,7 @@ addEventListener('DOMContentLoaded', async () => {
                     response = self.request(path)
                     self.assertEqual(response.status, 200, response.body)
                     self.assertIn(b'<html data-theme="contrast" lang="en">', response.body)
+                    self.assertTrue(response.body.endswith(page_frame.STUDIO_DETAIL_END.encode()))
             self.assertIn(b'value="contrast" aria-pressed="true">High contrast</button>',
                           self.request(settings_page.PAGE_PATH).body)
             refused = urlencode({"theme": "blue", "token": self.server.new_item_token}).encode()
@@ -5197,8 +5199,10 @@ addEventListener('DOMContentLoaded', async () => {
                 self.assertEqual(reply.headers.get("content-encoding"), "gzip")
                 version = reply.headers.get("x-builds-page-version", "")
                 self.assertTrue(version)
+                body = gzip.decompress(reply.body)
                 self.assertIn(f'<meta name="builds-page-version" content="{version}">'.encode(),
-                              gzip.decompress(reply.body))
+                              body)
+                self.assertTrue(body.endswith(page_frame.STUDIO_DETAIL_END.encode()))
                 versions.append(version)
                 with (socket.create_connection(("127.0.0.1", self.port), TEST_HANG_GUARD_SECS) as client,
                       client.makefile("rb") as head_reply):
@@ -5223,7 +5227,8 @@ addEventListener('DOMContentLoaded', async () => {
         _ = write_config_fixture(conf.path("aws_page"), f"output_folder={output}\n")
         self.assertEqual(serve.published_console_page(self.root, f"/AWS reports/{leaf}"), "aws_machines")
         self.assertEqual(serve.capture_page_key(self.root, f"/AWS%20reports/{leaf}"), "aws_machines")
-        self.assertEqual(self.request(f"/AWS%20reports/{leaf}").body, b"<h1>AWS Machines</h1>")
+        self.assertEqual(self.request(f"/AWS%20reports/{leaf}").body,
+                         page_frame.complete_detail(b"<h1>AWS Machines</h1>"))
         for path in (f"/{leaf}", f"/elsewhere/{leaf}", "/AWS reports/other.html"):
             with self.subTest(path=path):
                 self.assertEqual(serve.published_console_page(self.root, path), "")
@@ -8826,14 +8831,15 @@ addEventListener('DOMContentLoaded', async () => {
 
     def test_console_page_stays_identity_without_gzip(self) -> None:
         page = b"<main><h1>The List</h1></main>"
+        marked = page_frame.complete_detail(page)
         with patch.object(list_page, "render", return_value=page):
             for headers in (None, {"Accept-Encoding": "br, gzip;q=0"}):
                 with self.subTest(headers=headers):
                     reply = self.request(studio_page.PAGE_PATH, headers=headers)
                     self.assertEqual(reply.status, 200)
-                    self.assertEqual(reply.body, page)
+                    self.assertEqual(reply.body, marked)
                     self.assertNotIn("content-encoding", reply.headers)
-                    self.assertEqual(reply.headers.get("content-length"), str(len(page)))
+                    self.assertEqual(reply.headers.get("content-length"), str(len(marked)))
                     self.assertEqual(reply.headers.get("vary"), "Accept-Encoding")
 
     def test_static_css_has_separate_gzip_and_identity_etags(self) -> None:
@@ -8854,7 +8860,8 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertEqual(cached.headers.get("etag"), reply.headers["etag"])
 
     def test_console_html_accepts_wildcard_unless_gzip_is_excluded(self) -> None:
-        page = b"<main><h1>The List</h1></main>"
+        marker = page_frame.STUDIO_DETAIL_END.encode()
+        page = b"<main><h1>The List</h1></main>" + marker
         with patch.object(list_page, "render", return_value=page):
             reply = self.request(studio_page.PAGE_PATH, headers={"Accept-Encoding": "identity;q=0, *;q=1"})
             refused = self.request(studio_page.PAGE_PATH, headers={"Accept-Encoding": "*;q=1, gzip;q=0"})
@@ -8915,7 +8922,6 @@ addEventListener('DOMContentLoaded', async () => {
         for filename, content_type, payload in (
             ("notes.md", "text/plain; charset=utf-8", text),
             ("notes.txt", "text/plain; charset=utf-8", text),
-            ("notes.html", "text/html; charset=utf-8", text),
             ("memory.json", "text/plain; charset=utf-8", feed),
         ):
             with self.subTest(filename=filename):
@@ -8924,6 +8930,11 @@ addEventListener('DOMContentLoaded', async () => {
                 self.assertEqual(reply.status, 200)
                 self.assertEqual(reply.content_type, content_type)
                 self.assertEqual(reply.body.decode("utf-8"), payload)
+
+        _ = (self.root / "notes.html").write_text(text, encoding="utf-8")
+        reply = self.request("/notes.html")
+        self.assertEqual((reply.status, reply.content_type), (200, "text/html; charset=utf-8"))
+        self.assertEqual(reply.body, page_frame.complete_detail(text.encode()))
 
         path = "/memory.json"
         connection = HTTPConnection("127.0.0.1", self.port, timeout=TEST_HANG_GUARD_SECS)
@@ -20980,7 +20991,8 @@ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,d
         self.assertIn("review-links accounts: staff file absent", error.getvalue())
         with patch.object(accounts_page, "render_with_facts", return_value=accounts_page.AccountsRender(b"<p>board</p>", 0.5, 100)) as render:
             reply = self.request(accounts_page.PAGE_PATH)
-        self.assertEqual((reply.status, reply.content_type, reply.body), (200, "text/html; charset=utf-8", b"<p>board</p>"))
+        self.assertEqual((reply.status, reply.content_type, reply.body),
+                         (200, "text/html; charset=utf-8", page_frame.complete_detail(b"<p>board</p>")))
         render.assert_called_once_with()
         with patch.object(serve, "tailscale_ip", return_value="127.0.0.1"):
             for result, expected, body in (
@@ -21021,7 +21033,7 @@ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,d
                     move.assert_not_called()
                     clear.assert_not_called()
         with patch.object(accounts_page, "render_with_facts", return_value=accounts_page.AccountsRender(b"new color", .5, 101)):
-            self.assertEqual(self.request(accounts_page.PAGE_PATH).body, b"new color")
+            self.assertEqual(self.request(accounts_page.PAGE_PATH).body, page_frame.complete_detail(b"new color"))
 
     def test_accounts_reuses_gzip_for_the_same_final_page(self) -> None:
         body = b"<p>Cached Accounts page</p>"
@@ -21031,13 +21043,13 @@ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,d
         with (patch.object(self.server.accounts_cache, "get", return_value=body),
               patch.object(serve, "owned_document", side_effect=(first, first, first, changed)),
               patch.object(gzip, "compress", wraps=gzip.compress) as compress):
-            self.assertEqual(self.request(accounts_page.PAGE_PATH).body, first)
+            self.assertEqual(self.request(accounts_page.PAGE_PATH).body, page_frame.complete_detail(first))
             compress.assert_not_called()
             for expected in (first, first, changed):
                 reply = self.request(accounts_page.PAGE_PATH, headers=encoding)
                 self.assertEqual(reply.status, 200)
                 self.assertEqual(reply.headers.get("content-encoding"), "gzip")
-                self.assertEqual(gzip.decompress(reply.body), expected)
+                self.assertEqual(gzip.decompress(reply.body), page_frame.complete_detail(expected))
             self.assertEqual(compress.call_count, 2)
 
     def test_accounts_cache_keeps_the_page_during_one_render_and_after_a_failure(self) -> None:
@@ -21360,7 +21372,7 @@ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,d
         with patch.object(serve.AccountsPageCache, "get", return_value=failed):
             response = self.request(accounts_page.PAGE_PATH)
         self.assertEqual(response.status, 200)
-        self.assertEqual(response.body, failed)
+        self.assertEqual(response.body, page_frame.complete_detail(failed))
         with (patch.object(time, "monotonic", return_value=101 + refresh),
               patch.object(accounts_page, "render_with_facts", return_value=first)):
             recovered = cache.get()
@@ -21535,14 +21547,30 @@ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,d
         self.assertEqual(reply.body, payload)
 
     def test_flat_and_legacy_snapshot_urls_both_keep_serving_their_files(self) -> None:
-        for folder in ("k3x9qa", "da928300/20261029T151117462923Z-review-46806d56e97e"):
+        unmarked = b"<title>Review snapshot</title>"
+        marked = unmarked + page_frame.STUDIO_DETAIL_END.encode()
+        for folder, content in (("k3x9qa", unmarked), ("da928300/20261029T151117462923Z-review-46806d56e97e", marked)):
             with self.subTest(folder=folder):
                 snapshot = self.root / folder
                 snapshot.mkdir(parents=True)
-                _ = (snapshot / "draft.html").write_bytes(b"<title>Review snapshot</title>")
-                reply = self.request(f"/{folder}/draft.html")
+                _ = (snapshot / "draft.html").write_bytes(content)
+                path = f"/{folder}/draft.html"
+                identity = self.request(path)
+                self.assertEqual((identity.status, identity.body), (200, marked))
+                self.assertEqual(identity.headers["content-length"], str(len(marked)))
+                old_etag = identity.headers["etag"].replace("-html-end", "")
+                self.assertEqual(self.request(path, headers={"If-None-Match": old_etag}).status, 200)
+                encoding = {"Accept-Encoding": "gzip"}
+                reply = self.request(path, headers=encoding)
                 self.assertEqual(reply.status, 200)
-                self.assertEqual(reply.body, b"<title>Review snapshot</title>")
+                self.assertEqual(reply.headers["content-encoding"], "gzip")
+                self.assertEqual(gzip.decompress(reply.body), marked)
+                self.assertEqual(reply.headers["content-length"], str(len(reply.body)))
+                head = self.request(path, method="HEAD", headers=encoding)
+                self.assertEqual((head.status, head.body), (200, b""))
+                self.assertEqual(head.headers["content-length"], reply.headers["content-length"])
+                cached = self.request(path, headers={**encoding, "If-None-Match": reply.headers["etag"]})
+                self.assertEqual((cached.status, cached.body), (304, b""))
 
     def test_mockups_static_requests_serve_only_picture_files(self) -> None:
         from scripts.review_links.test_review_submissions import PNG
