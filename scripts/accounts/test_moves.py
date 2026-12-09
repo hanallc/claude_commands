@@ -2697,6 +2697,8 @@ class ProfileWorkerGroupTests(unittest.TestCase):
         write_text_atomic(state_path, json.dumps(state))
 
         configuration = fixture.root / "conf"
+        with (configuration / "staff.conf").open("a", encoding="utf-8") as settings:
+            _ = settings.write("# range: 1..\ndelivery_receipt_days=7\n")
         timeout_override = "start_seconds=0.05\n" if family == "claude" else ""
         _ = write_config_fixture(configuration / "shutdown.conf", timeout_override)
         destination_root = fixture.root / "session-folders"
