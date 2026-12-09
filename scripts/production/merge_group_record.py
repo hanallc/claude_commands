@@ -1,0 +1,914 @@
+"""Save the merge group's work before each external action."""
+from __future__ import annotations
+
+import json
+import re
+from collections import Counter
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import asdict, dataclass, replace
+from datetime import datetime, timezone
+from enum import StrEnum
+from pathlib import Path
+from typing import Literal, NotRequired, TypedDict, Unpack, cast
+
+from scripts.lib import file_lock
+from scripts.lib.atomic_file import sync_folder, write_text_atomic
+from scripts.production import merge_bisect as bisect
+from scripts.production.land_queue import BatchCommit as Row
+from scripts.production.land_runs import state_dir
+
+type _JsonValue = None | bool | int | float | str | list[_JsonValue] | dict[str, _JsonValue]
+
+_GROUP_ID = re.compile(r"g-[0-9]{8}T[0-9]{6}-[0-9a-f]{8}")
+_DONE_LIMIT = 300
+
+
+class Step(StrEnum):
+    CLAIMED = "claimed"
+    GATING = "gating"
+    ADDING_ENTRIES = "adding_entries"
+    PUSHING = "pushing"
+    PUSHED = "pushed"
+    PROMOTING = "promoting"
+    PROMOTED = "promoted"
+    COMPLETING = "completing"
+    RETURNING = "returning"
+    PLANNING = "planning"
+    DONE = "done"
+
+
+class HoldReason(StrEnum):
+    MAIN_RED = "main_red"
+    UNSETTLED = "unsettled"
+    NO_VERDICT = "no_verdict"
+    ENTRY_FAILED = "entry_failed"
+    FILING_FAILED = "filing_failed"
+    FOREIGN_MOVE = "foreign_move"
+    SEARCH_LIMIT = "search_limit"
+
+
+class Release(StrEnum):
+    ITEMS_CLOSED = "items_closed"
+    RESEND = "resend"
+    RESUME_GROUP = "resume_group"
+
+
+class ResumeAction(StrEnum):
+    START_GATE = "start_gate"
+    RUN_GATE = "run_gate"
+    USE_GATE_RESULT = "use_gate_result"
+    ADD_ENTRIES = "add_entries"
+    CHECK_PUSH = "check_push"
+    MARK_PUSHED = "mark_pushed"
+    REMOVE_ENTRIES_AND_REGATE = "remove_entries_and_regate"
+    PROMOTE = "promote"
+    COMPLETE = "complete"
+    RETURN = "return"
+    CONTINUE_PLAN = "continue_plan"
+    DONE = "done"
+
+
+@dataclass(frozen=True)
+class Member:
+    row: Row
+    line: str
+    item: str
+    title: str
+    approved_by: str
+    approved_commit: str
+    outcome: bisect.Outcome = bisect.Outcome.PENDING
+    published_tip: str = ""
+    failures: tuple[str, ...] = ()
+    log: str = ""
+    entry_receipts: tuple[str, ...] = ()
+    completion_receipt: str = ""
+
+
+@dataclass(frozen=True)
+class Pinned:
+    merge_branch: str
+    production: str
+    gate_policy: _JsonValue
+    main_commit: str
+    start_tip: str
+
+
+@dataclass(frozen=True)
+class Evidence:
+    subset_id: str
+    base_commit: str
+    purpose: bisect.Purpose
+    result: bisect.GateResult
+
+    @property
+    def commit(self) -> str:
+        return self.result.commit
+
+    @property
+    def tree(self) -> str:
+        return self.result.tree
+
+
+@dataclass(frozen=True)
+class FailureKey:
+    run_id: str
+    tree: str
+    command: bisect.CommandId
+    name: str
+
+    @classmethod
+    def from_event(cls, event: bisect.EventResult) -> FailureKey:
+        """Identify one failure name in a gate result."""
+        entry = event.entry
+        return cls(entry.run_id, entry.tree, entry.command, event.name)
+
+
+type _CommandVerdict = tuple[str, bisect.Purpose, str, str, str, bisect.CommandId, bisect.Passed | bisect.Failed]
+
+
+def _ledger_verdict(entry: bisect.LedgerEntry) -> _CommandVerdict:
+    return entry.run_id, entry.purpose, entry.base, entry.commit, entry.tree, entry.command, entry.result
+
+
+def _ledger_failure_keys(ledger: Sequence[bisect.LedgerEntry]) -> set[FailureKey]:
+    return {FailureKey(entry.run_id, entry.tree, entry.command, name)
+            for entry in ledger if isinstance(entry.result, bisect.Failed) for name in entry.result.names}
+
+
+@dataclass(frozen=True)
+class FailureItem:
+    key: FailureKey
+    receipt: str
+
+
+@dataclass(frozen=True)
+class Hold:
+    reason: HoldReason
+    items: tuple[str, ...]
+    release: Release
+    search: bisect.Search | None = None
+
+    def __post_init__(self) -> None:
+        if self.reason == HoldReason.SEARCH_LIMIT:
+            if self.release != Release.RESUME_GROUP or self.search is None:
+                raise ValueError("A search limit hold needs the search position and the resume-group command.")
+        elif self.release == Release.RESUME_GROUP or self.search is not None:
+            raise ValueError("The resume-group command and search position require a search limit hold.")
+
+
+@dataclass(frozen=True)
+class ReturnEntry:
+    row: Row
+    item: str
+    failures: tuple[str, ...]
+    log: str
+    time: str
+    detail: str = ""
+    receipt: str = ""
+
+
+@dataclass(frozen=True)
+class Counts:
+    changes: int
+    active: int
+    merged: int
+    sent_back: int
+    pending: int
+
+
+class _Update(TypedDict, total=False):
+    plan: bisect.Plan | None
+    evidence: tuple[Evidence, ...]
+    hold: Hold | None
+    ledger: tuple[bisect.LedgerEntry, ...]
+    failure_items: tuple[FailureItem, ...]
+    required_failure_items: tuple[FailureKey, ...]
+    contains: dict[str, frozenset[str]]
+    conflicts: tuple[bisect.MergeConflict, ...]
+    scope: frozenset[str]
+    returns: tuple[ReturnEntry, ...]
+    active: tuple[Row, ...]
+    main_commit: str
+    base_commit: str
+
+
+class _MemberUpdate(TypedDict, total=False):
+    published_tip: str
+    failures: tuple[str, ...]
+    log: str
+    entry_receipts: tuple[str, ...]
+    completion_receipt: str
+
+
+type _TipKind = Literal[Step.ADDING_ENTRIES, Step.PUSHING, Step.PUSHED, Step.PROMOTING, Step.PROMOTED, Step.COMPLETING]
+_TIP_STEPS: tuple[_TipKind, ...] = (
+    Step.ADDING_ENTRIES, Step.PUSHING, Step.PUSHED, Step.PROMOTING, Step.PROMOTED, Step.COMPLETING,
+)
+
+
+@dataclass(frozen=True)
+class Gating:
+    subset_id: str
+    run: bisect.Run
+    step: Literal[Step.GATING] = Step.GATING
+
+    def __post_init__(self) -> None:
+        if not self.subset_id or not self.run.base_commit:
+            raise ValueError("A gate needs a subset ID and a base commit.")
+
+
+@dataclass(frozen=True)
+class TipStep:
+    step: _TipKind
+    tip: str
+
+    def __post_init__(self) -> None:
+        if not self.tip:
+            raise ValueError("The saved step needs a tip.")
+
+
+@dataclass(frozen=True)
+class Returning:
+    row: Row
+    step: Literal[Step.RETURNING] = Step.RETURNING
+
+
+type _Progress = Literal[Step.CLAIMED, Step.PLANNING, Step.DONE] | Gating | TipStep | Returning
+
+
+def _progress(step: Step, subset_id: str, tip: str, row: Row | None, run: bisect.Run | None = None) -> _Progress:
+    if (bool(subset_id) != (step is Step.GATING) or bool(tip) != (step in _TIP_STEPS)
+            or (row is not None) != (step is Step.RETURNING) or (run is not None) != (step is Step.GATING)):
+        raise ValueError(f"The action inputs do not match step {step}.")
+    if run is not None:
+        return Gating(subset_id, run)
+    if row is not None:
+        return Returning(row)
+    for kind in _TIP_STEPS:
+        if step is kind:
+            return TipStep(kind, tip)
+    if step is Step.CLAIMED or step is Step.PLANNING or step is Step.DONE:
+        return step
+    raise ValueError(f"Invalid step {step}.")
+
+
+def _initial_run(members: Sequence[Member], base: str, contains: Mapping[str, frozenset[str]]) -> bisect.Run:
+    rows = tuple(member.row.commit for member in members)
+    ordered, _ = bisect._ordered_rows(rows, contains)  # pyright: ignore[reportPrivateUsage]
+    return bisect.Run(bisect.Purpose.BISECT, base, ordered)
+
+
+@dataclass(frozen=True)
+class GroupRecord:
+    group_id: str
+    members: tuple[Member, ...]
+    pinned: Pinned
+    base_commit: str
+    progress: _Progress = Step.CLAIMED
+    run_count: int = 0
+    _revision: int = 0
+    plan: bisect.Plan | None = None
+    evidence: tuple[Evidence, ...] = ()
+    hold: Hold | None = None
+    ledger: tuple[bisect.LedgerEntry, ...] = ()
+    failure_items: tuple[FailureItem, ...] = ()
+    required_failure_items: tuple[FailureKey, ...] = ()
+    contains: dict[str, frozenset[str]] | None = None
+    conflicts: tuple[bisect.MergeConflict, ...] = ()
+    scope: frozenset[str] = frozenset()
+    returns: tuple[ReturnEntry, ...] = ()
+    active: tuple[Row, ...] = ()
+
+    def __post_init__(self) -> None:
+        progress = self.progress
+        if isinstance(progress, Returning) and all(member.row != progress.row for member in self.members):
+            raise ValueError(f"Unknown group row {progress.row}.")
+        if isinstance(progress, Gating) and progress.subset_id != f"{self.group_id}/s{self.run_count}":
+            raise ValueError("The gate ID must match the group and the saved run number.")
+
+    @property
+    def step(self) -> Step:
+        return self.progress if isinstance(self.progress, Step) else self.progress.step
+
+    @property
+    def subset_id(self) -> str:
+        return self.progress.subset_id if isinstance(self.progress, Gating) else ""
+
+    @property
+    def tip(self) -> str:
+        return self.progress.tip if isinstance(self.progress, TipStep) else ""
+
+    @property
+    def row(self) -> Row | None:
+        return self.progress.row if isinstance(self.progress, Returning) else None
+
+    @property
+    def counts(self) -> Counts:
+        return Counts(
+            changes=len(self.members),
+            active=len(set(self.active)),
+            merged=sum(member.outcome == bisect.Outcome.MERGED for member in self.members),
+            sent_back=sum(member.outcome in (bisect.Outcome.SENT_BACK, bisect.Outcome.NEEDS_REBASE) for member in self.members),
+            pending=sum(member.outcome == bisect.Outcome.PENDING for member in self.members),
+        )
+
+    @property
+    def next_subset_id(self) -> str:
+        return f"{self.group_id}/s1" if self.plan is None else bisect.next_run_id(self.plan)
+
+    @property
+    def missing_failure_items(self) -> frozenset[FailureKey]:
+        """Find the receipts the group must file before its next action."""
+        required = set(self.required_failure_items)
+        required.update(FailureKey(run.subset_id, run.tree, command, name)
+                        for run in self.evidence for command, name in run.result.retried)
+        if self.plan is not None:
+            required.update(FailureKey.from_event(event) for event in self.plan.file_now)
+        else:
+            passed = {(entry.tree, entry.command) for entry in self.ledger if isinstance(entry.result, bisect.Passed)}
+            required.update(key for key in _ledger_failure_keys(self.ledger) if (key.tree, key.command) in passed)
+        return frozenset(required.difference(item.key for item in self.failure_items if item.receipt))
+
+    def _require_failure_items(self, *, final: bool) -> None:
+        missing = self.missing_failure_items
+        if final:
+            missing = missing.union(self._final_failure_keys().difference(item.key for item in self.failure_items
+                                                                          if item.receipt))
+        if missing:
+            raise ValueError("Save the required failure receipts before continuing.")
+
+    def _final_failure_keys(self) -> set[FailureKey]:
+        required = _ledger_failure_keys(self.ledger)
+        required.update(FailureKey(run.subset_id, run.tree, command, name)
+                        for run in self.evidence for command, result in run.result.results.items()
+                        if isinstance(result, bisect.Failed) for name in result.names)
+        if self.plan is None:
+            return required
+        required.update(_ledger_failure_keys(self.plan.ledger))
+        events = bisect.results(replace(self.plan, hold=None)).events
+        required.difference_update(FailureKey.from_event(event) for event in events
+                                   if event.state is bisect.EventState.EXPLAINED)
+        required.update(FailureKey.from_event(event) for event in events if event.state is not bisect.EventState.EXPLAINED)
+        return required
+
+    def begin(self, step: Step, *, subset_id: str = "", tip: str = "", row: Row | None = None,
+              **changes: Unpack[_Update]) -> GroupRecord:
+        """Save the step and its inputs before the caller starts the action."""
+        return self._save(lambda current: current._with_changes(changes)._begin(step, subset_id, tip, row))
+
+    def _begin(self, step: Step, subset_id: str = "", tip: str = "", row: Row | None = None) -> GroupRecord:
+        if step == Step.CLAIMED and self.step != Step.CLAIMED:
+            raise ValueError("The group already started.")
+        if step == Step.GATING:
+            expected_id = self.next_subset_id
+            if subset_id and subset_id != expected_id:
+                raise ValueError(f"The next subset ID is {expected_id}.")
+            run = (_initial_run(self.members, self.base_commit, self.contains or {}) if self.plan is None
+                   else bisect.next_action(self.plan))
+            progress = _progress(step, expected_id, tip, row, run if isinstance(run, bisect.Run) else None)
+            return replace(self, progress=progress, run_count=int(expected_id.rsplit("/s", 1)[1]))
+        return replace(self, progress=_progress(step, subset_id, tip, row))
+
+    def update(self, **changes: Unpack[_Update]) -> GroupRecord:
+        """Save planner state and evidence together without changing the step."""
+        return self._save(lambda current: current._with_changes(changes))
+
+    def _with_changes(self, changes: _Update) -> GroupRecord:
+        plan = changes.get("plan")
+        if plan is not None:
+            if plan.group_id != self.group_id:
+                raise ValueError("The planner must use the group ID.")
+            changes.update(conflicts=plan.conflicts, scope=plan.scope,
+                           contains=dict(plan.contains), main_commit=plan.main_commit, base_commit=plan.base_commit)
+        for before, after in (
+            (self.evidence, changes.get("evidence", self.evidence)),
+            (self.ledger, changes.get("ledger", self.ledger)),
+            (self.conflicts, changes.get("conflicts", self.conflicts)),
+        ):
+            if after[:len(before)] != before:
+                raise ValueError("An update must keep the saved gate evidence.")
+        items = changes.get("failure_items", self.failure_items)
+        if (any(not item.receipt for item in items) or len({item.key for item in items}) != len(items)
+                or not set(self.failure_items).issubset(items)):
+            raise ValueError("An update must keep one receipt for each filed failure.")
+        required = changes.get("required_failure_items", self.required_failure_items)
+        if set(self.required_failure_items).difference(required, (item.key for item in items)):
+            raise ValueError("Save the required failure receipts before clearing the requirements.")
+        returns = changes.get("returns", self.returns)
+        by_row = {entry.row: entry for entry in returns}
+        if len(by_row) != len(returns):
+            raise ValueError("Each row can have one return entry.")
+        for entry in self.returns:
+            saved = by_row.get(entry.row)
+            if saved is None or replace(entry, receipt=entry.receipt or saved.receipt) != saved:
+                raise ValueError("An update must keep each saved return entry and its receipt.")
+        if self.plan is not None and "plan" in changes and plan is None:
+            raise ValueError("An update must keep the planner state.")
+        ledger = changes.get("ledger", self.ledger)
+        if plan is not None:
+            ledger = self._adopt_plan_ledger(plan, ledger)
+        ledger = self._record_evidence(ledger, changes.get("evidence", self.evidence), plan or self.plan)
+        changes["ledger"] = ledger
+        if (plan := plan or self.plan) is not None and plan.ledger != ledger:
+            changes["plan"] = replace(plan, ledger=ledger)
+        main_commit = changes.pop("main_commit", self.pinned.main_commit)
+        return replace(self, pinned=replace(self.pinned, main_commit=main_commit), **changes)
+
+    def _adopt_plan_ledger(self, plan: bisect.Plan, ledger: tuple[bisect.LedgerEntry, ...]) -> tuple[bisect.LedgerEntry, ...]:
+        if plan.ledger[:len(ledger)] == ledger:
+            return plan.ledger
+        if self.plan is not None:
+            raise ValueError("An update must keep the saved gate evidence.")
+        # A first plan starts its attempt numbers at one.
+        saved = {_ledger_verdict(entry) for entry in ledger}
+        attempts = Counter((entry.tree, entry.command) for entry in ledger)
+        added: list[bisect.LedgerEntry] = []
+        for entry in plan.ledger:
+            if _ledger_verdict(entry) not in saved:
+                key = entry.tree, entry.command
+                attempts[key] += 1
+                added.append(replace(entry, attempt=attempts[key]))
+        return (*ledger, *added)
+
+    def _record_evidence(self, ledger: tuple[bisect.LedgerEntry, ...], evidence: Sequence[Evidence],
+                         plan: bisect.Plan | None) -> tuple[bisect.LedgerEntry, ...]:
+        saved = Counter(_ledger_verdict(entry) for entry in ledger)
+        attempts = Counter((entry.tree, entry.command) for entry in ledger)
+        added: list[bisect.LedgerEntry] = []
+        for evidence_run in evidence:
+            for command, result in evidence_run.result.results.items():
+                if isinstance(result, bisect.NoVerdict):
+                    continue
+                verdict = (evidence_run.subset_id, evidence_run.purpose, evidence_run.base_commit,
+                           evidence_run.commit, evidence_run.tree, command, result)
+                if saved[verdict]:
+                    saved[verdict] -= 1
+                    continue
+                key = evidence_run.tree, command
+                entry = self._evidence_entry(evidence_run, command, result, attempts[key] + 1, plan)
+                if entry is not None:
+                    added.append(entry)
+                    attempts[key] += 1
+        return (*ledger, *added)
+
+    def _evidence_entry(self, evidence: Evidence, command: bisect.CommandId, result: bisect.Passed | bisect.Failed,
+                        attempt: int, plan: bisect.Plan | None) -> bisect.LedgerEntry | None:
+        progress = self.progress
+        if isinstance(progress, Gating) and progress.subset_id == evidence.subset_id:
+            run, main = progress.run, self.pinned.main_commit
+        elif plan is not None and (observation := next((gate for gate in plan.gates
+                                                       if gate.run_id == evidence.subset_id), None)) is not None:
+            run, main = observation.run, observation.main
+        elif evidence.subset_id == f"{self.group_id}/s1" and self.plan is None:
+            run = _initial_run(self.members, evidence.base_commit, self.contains or {})
+            main = self.pinned.main_commit
+        else:
+            return None
+        if (run.base_commit, run.purpose) != (evidence.base_commit, evidence.purpose):
+            return None
+        return bisect.LedgerEntry(evidence.subset_id, run.purpose, run.rows, run.base_commit, main,
+                                  evidence.commit, evidence.tree, command, attempt, result)
+
+    def set_outcome(self, row: Row, outcome: bisect.Outcome, **changes: Unpack[_MemberUpdate]) -> GroupRecord:
+        """Save an outcome and any receipts for one row."""
+        return self._save(lambda current: current._with_outcome(row, outcome, changes))
+
+    def _with_outcome(self, row: Row, outcome: bisect.Outcome, changes: _MemberUpdate) -> GroupRecord:
+        for index, member in enumerate(self.members):
+            if member.row == row:
+                break
+        else:
+            raise ValueError(f"Unknown group row {row}.")
+        updated = replace(member, outcome=outcome, **changes)
+        if member.outcome != bisect.Outcome.PENDING and updated.outcome != member.outcome:
+            raise ValueError("A recorded outcome cannot change.")
+        if (not set(member.entry_receipts).issubset(updated.entry_receipts)
+                or member.completion_receipt and updated.completion_receipt != member.completion_receipt):
+            raise ValueError("An update must keep the row's receipts.")
+        if member.published_tip and updated.published_tip != member.published_tip:
+            raise ValueError("An update must keep the row's published tip.")
+        members = (*self.members[:index], updated, *self.members[index + 1:])
+        active = self.active if outcome == bisect.Outcome.PENDING else tuple(item for item in self.active if item != row)
+        return replace(self, members=members, active=active)
+
+    def resume_plan(self, main_commit: str, base_commit: str, scope: frozenset[str]) -> GroupRecord:
+        """Save the planner state for the verified main and base commits."""
+        if self.plan is None:
+            raise ValueError("The group has no planner state.")
+        if (self.hold is not None and self.hold.reason == HoldReason.SEARCH_LIMIT
+                and (main_commit, base_commit) == (self.pinned.main_commit, self.base_commit)):
+            plan = bisect.resume_search(self.plan, base_commit, main_commit)
+        else:
+            plan = bisect.main_moved(self.plan, main_commit, scope, base_commit=base_commit)
+        step = Step.GATING if isinstance(bisect.next_action(plan), bisect.Run) else Step.PLANNING
+        return self.begin(step, plan=plan, hold=None)
+
+    def resume_action(self, *, tip_pushed: bool | None = None, tree: str | None = None,
+                      commands: Sequence[bisect.CommandId] | None = None) -> ResumeAction:
+        """Select recovery from saved evidence and the caller's remote check."""
+        if isinstance(self.progress, Gating):
+            return self._resume_gate(self.progress, tree, commands)
+        match self.step:
+            case Step.CLAIMED:
+                return ResumeAction.START_GATE
+            case Step.PLANNING:
+                return ResumeAction.CONTINUE_PLAN
+            case Step.ADDING_ENTRIES:
+                return ResumeAction.ADD_ENTRIES
+            case Step.PUSHING:
+                if tip_pushed is None:
+                    return ResumeAction.CHECK_PUSH
+                return ResumeAction.MARK_PUSHED if tip_pushed else ResumeAction.REMOVE_ENTRIES_AND_REGATE
+            case Step.PUSHED | Step.PROMOTING:
+                return ResumeAction.PROMOTE
+            case Step.PROMOTED | Step.COMPLETING:
+                return ResumeAction.COMPLETE
+            case Step.RETURNING:
+                return ResumeAction.RETURN
+            case Step.DONE:
+                return ResumeAction.DONE
+            case Step.GATING:
+                raise ValueError("The saved gate needs its run inputs.")
+
+    def _resume_gate(self, gate: Gating, tree: str | None,
+                     commands: Sequence[bisect.CommandId] | None) -> ResumeAction:
+        saved = next((run.result for run in reversed(self.evidence) if run.subset_id == gate.subset_id), None)
+        commits = tuple(self.plan.row_commits[row] for row in gate.run.rows) if self.plan else gate.run.rows
+        if any((conflict.base_commit, conflict.row_commits) == (gate.run.base_commit, commits)
+               for conflict in self.conflicts):
+            return ResumeAction.CONTINUE_PLAN
+        if saved is not None and saved.complete and (tree is None or tree == saved.tree) and (
+                commands is None or set(commands) == set(saved.selected)):
+            return ResumeAction.USE_GATE_RESULT
+        if self.plan is not None and bisect.next_run_id(self.plan) != gate.subset_id:
+            return ResumeAction.CONTINUE_PLAN
+        if tree is None and saved is not None:
+            tree = saved.tree
+            commands = saved.selected
+        if tree and commands:
+            latest = {entry.command: entry for entry in self.ledger if entry.tree == tree}
+            if all(command in latest for command in commands):
+                # The planner may already have asked for a second attempt on a red command.
+                if self.plan is None or gate.run.purpose is bisect.Purpose.BISECT or all(
+                    isinstance(latest[command].result, bisect.Passed) or latest[command].attempt >= 2
+                    for command in commands
+                ):
+                    return ResumeAction.USE_GATE_RESULT
+        return ResumeAction.RUN_GATE
+
+    def _save(self, change: Callable[[GroupRecord], GroupRecord]) -> GroupRecord:
+        path = _path(self.group_id)
+        with file_lock.exclusive(path.with_suffix(".lock")):
+            current = _read(path)
+            self._check_revision(current)
+            if current.step == Step.DONE:
+                raise ValueError("A done group cannot change.")
+            updated = replace(change(current), _revision=current._revision + 1)
+            if updated.step == Step.DONE:
+                updated._require_failure_items(final=True)
+            elif updated.step in (Step.ADDING_ENTRIES, Step.PUSHING):
+                updated._require_failure_items(final=False)
+            _write(path, updated)
+        return updated
+
+    def _check_revision(self, current: GroupRecord) -> None:
+        if current._revision != self._revision:
+            raise ValueError("Load the current group record before saving changes.")
+
+    def close(self) -> GroupRecord:
+        """Mark the group done and archive it."""
+        path = _path(self.group_id)
+        folder = path.parent / "done"
+        with file_lock.exclusive(path.with_suffix(".lock")):
+            archived = folder / path.name
+            current = _read(path if path.exists() else archived)
+            self._check_revision(current)
+            current._require_failure_items(final=True)
+            folder.mkdir(exist_ok=True)
+            with file_lock.exclusive(folder / ".trim.lock"):
+                if path.exists():
+                    done = current
+                    if current.step is not Step.DONE:
+                        done = replace(current, progress=Step.DONE, _revision=current._revision + 1)
+                        _write(path, done)
+                    _ = path.replace(archived)
+                    sync_folder(folder)
+                    sync_folder(path.parent)
+                else:
+                    done = current
+                completed = sorted(folder.glob("g-*.json"), key=lambda item: (item.stat().st_mtime_ns, item.name))
+                for previous in completed[:-_DONE_LIMIT]:
+                    previous.unlink()
+                sync_folder(folder)
+        return done
+
+
+def create(members: Sequence[Member], pinned: Pinned, *,
+           contains: dict[str, frozenset[str]] | None = None, scope: frozenset[str] | None = None) -> GroupRecord:
+    """Claim the members and save the pinned inputs."""
+    if not members:
+        raise ValueError("A group needs at least one member.")
+    rows = tuple(member.row for member in members)
+    if len({row.commit for row in rows}) != len(rows):
+        raise ValueError("Each group member needs a distinct commit.")
+    if any(not member.approved_by or member.approved_commit != member.row.commit for member in members):
+        raise ValueError("Each group member needs approval for its exact commit.")
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
+    group_id = f"g-{stamp}-{rows[0].commit[:8].lower()}"
+    path = _path(group_id)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with file_lock.exclusive(path.with_suffix(".lock")):
+        if path.exists() or (path.parent / "done" / path.name).exists():
+            raise FileExistsError(f"Group {group_id} already exists.")
+        record = GroupRecord(group_id, tuple(members), pinned, pinned.start_tip,
+                             contains=contains, scope=frozenset() if scope is None else scope)
+        _write(path, record)
+    return record
+
+
+def load(group_id: str) -> GroupRecord:
+    """Read an active or archived group record."""
+    path = _path(group_id)
+    try:
+        return _read(path)
+    except FileNotFoundError:
+        return _read(path.parent / "done" / path.name)
+
+
+def _path(group_id: str) -> Path:
+    if _GROUP_ID.fullmatch(group_id) is None:
+        raise ValueError(f"Invalid group ID {group_id!r}.")
+    return state_dir() / "groups" / f"{group_id}.json"
+
+
+def _write(path: Path, record: GroupRecord) -> None:
+    data = cast(dict[str, object], asdict(replace(record, plan=None, ledger=(), evidence=())))
+    progress = record.progress
+    _ = data.pop("progress")
+    data.update(step=record.step, subset_id=record.subset_id, tip=record.tip, row=record.row)
+    if isinstance(progress, Gating):
+        data["gate_run"] = asdict(progress.run)
+    data["plan"] = None if record.plan is None else record.plan.to_json()
+    data["evidence"] = [_evidence_json(run) for run in record.evidence]
+    data["ledger"] = [_ledger_json(entry) for entry in record.ledger]
+    data["scope"] = sorted(record.scope)
+    if record.contains is not None:
+        data["contains"] = {row: sorted(ancestors) for row, ancestors in record.contains.items()}
+    write_text_atomic(path, json.dumps(data, allow_nan=False) + "\n")
+
+
+class _MemberJSON(TypedDict):
+    row: tuple[str, str, str]
+    line: str
+    item: str
+    title: str
+    approved_by: str
+    approved_commit: str
+    outcome: str
+    published_tip: str
+    failures: list[str]
+    log: str
+    entry_receipts: list[str]
+    completion_receipt: str
+
+
+class _PinnedJSON(TypedDict):
+    merge_branch: str
+    production: str
+    gate_policy: _JsonValue
+    main_commit: str
+    start_tip: str
+
+
+class _CommandJSON(TypedDict):
+    cwd: str
+    args: list[str]
+
+
+class _ResultJSON(TypedDict):
+    names: list[str]
+    no_verdict: str | None
+
+
+class _EvidenceJSON(TypedDict):
+    subset_id: str
+    base_commit: str
+    purpose: str
+    commit: str
+    tree: str
+    selected: list[_CommandJSON]
+    results: list[_ResultJSON]
+    retried: list[tuple[_CommandJSON, str]]
+    no_verdict: str | None
+
+
+class _LedgerJSON(TypedDict):
+    run_id: str
+    purpose: str
+    rows: list[str]
+    base: str
+    main: str
+    commit: str
+    tree: str
+    command: _CommandJSON
+    attempt: int
+    names: list[str]
+
+
+class _ConflictJSON(TypedDict):
+    base_commit: str
+    row_commits: list[str]
+    row: str
+
+
+class _FailureKeyJSON(TypedDict):
+    run_id: str
+    tree: str
+    command: _CommandJSON
+    name: str
+
+
+class _FailureItemJSON(TypedDict):
+    key: _FailureKeyJSON
+    receipt: str
+
+
+class _SearchJSON(TypedDict):
+    candidates: list[str]
+    size: int
+    next_index: int
+    runs_used: int
+
+
+class _HoldJSON(TypedDict):
+    reason: str
+    items: list[str]
+    release: str
+    search: _SearchJSON | None
+
+
+class _ReturnJSON(TypedDict):
+    row: tuple[str, str, str]
+    item: str
+    failures: list[str]
+    log: str
+    time: str
+    detail: str
+    receipt: str
+
+
+class _RunJSON(TypedDict):
+    purpose: str
+    base_commit: str
+    rows: list[str]
+
+
+class _GroupJSON(TypedDict):
+    group_id: str
+    members: list[_MemberJSON]
+    pinned: _PinnedJSON
+    base_commit: str
+    step: str
+    subset_id: str
+    tip: str
+    row: tuple[str, str, str] | None
+    gate_run: NotRequired[_RunJSON]
+    run_count: int
+    _revision: int
+    plan: bisect.PlanJSON | None
+    evidence: list[_EvidenceJSON]
+    hold: _HoldJSON | None
+    ledger: list[_LedgerJSON]
+    failure_items: list[_FailureItemJSON]
+    required_failure_items: list[_FailureKeyJSON]
+    contains: dict[str, list[str]] | None
+    conflicts: list[_ConflictJSON]
+    scope: list[str]
+    returns: list[_ReturnJSON]
+    active: list[tuple[str, str, str]]
+
+
+def _command(data: _CommandJSON) -> bisect.CommandId:
+    return bisect.CommandId(data["cwd"], tuple(data["args"]))
+
+
+def _failure_key(data: _FailureKeyJSON) -> FailureKey:
+    return FailureKey(data["run_id"], data["tree"], _command(data["command"]), data["name"])
+
+
+def _member(data: _MemberJSON) -> Member:
+    return Member(Row(*data["row"]), data["line"], data["item"], data["title"], data["approved_by"],
+                  data["approved_commit"], bisect.Outcome(data["outcome"]), data["published_tip"], tuple(data["failures"]),
+                  data["log"], tuple(data["entry_receipts"]), data["completion_receipt"])
+
+
+def _command_json(command: bisect.CommandId) -> _CommandJSON:
+    return {"cwd": command.cwd, "args": list(command.args)}
+
+
+def _result_json(result: bisect.CommandResult) -> _ResultJSON:
+    return {"names": sorted(result.names) if isinstance(result, bisect.Failed) else [],
+            "no_verdict": result.reason if isinstance(result, bisect.NoVerdict) else None}
+
+
+def _result(data: _ResultJSON) -> bisect.CommandResult:
+    if data["no_verdict"] is not None:
+        return bisect.NoVerdict(data["no_verdict"])
+    return bisect.Failed(frozenset(data["names"])) if data["names"] else bisect.PASSED
+
+
+def _evidence_json(run: Evidence) -> _EvidenceJSON:
+    gate = run.result
+    return {
+        "subset_id": run.subset_id, "base_commit": run.base_commit, "purpose": run.purpose.value,
+        "commit": gate.commit, "tree": gate.tree, "selected": [_command_json(command) for command in gate.selected],
+        "results": [_result_json(gate.results[command]) for command in gate.selected],
+        "retried": [(_command_json(command), name) for command, name in sorted(gate.retried)],
+        "no_verdict": gate.no_verdict.reason if gate.no_verdict is not None else None,
+    }
+
+
+def _evidence(data: _EvidenceJSON) -> Evidence:
+    unavailable = data["no_verdict"]
+    selected = tuple(_command(command) for command in data["selected"])
+    results = {command: _result(result) for command, result in zip(selected, data["results"], strict=True)}
+    gate = bisect.GateResult(
+        data["commit"], data["tree"], selected, results,
+        frozenset((_command(command), name) for command, name in data["retried"]),
+        bisect.NoVerdict(unavailable) if unavailable is not None else None,
+    )
+    return Evidence(data["subset_id"], data["base_commit"], bisect.Purpose(data["purpose"]), gate)
+
+
+def _ledger_json(entry: bisect.LedgerEntry) -> _LedgerJSON:
+    return {
+        "run_id": entry.run_id, "purpose": entry.purpose.value, "rows": list(entry.rows), "base": entry.base,
+        "main": entry.main, "commit": entry.commit, "tree": entry.tree, "command": _command_json(entry.command),
+        "attempt": entry.attempt, "names": sorted(entry.result.names) if isinstance(entry.result, bisect.Failed) else [],
+    }
+
+
+def _ledger_entry(data: _LedgerJSON) -> bisect.LedgerEntry:
+    result = bisect.Failed(frozenset(data["names"])) if data["names"] else bisect.PASSED
+    return bisect.LedgerEntry(data["run_id"], bisect.Purpose(data["purpose"]), tuple(data["rows"]), data["base"],
+                              data["main"], data["commit"], data["tree"], _command(data["command"]),
+                              data["attempt"], result)
+
+
+def _hold(data: _HoldJSON) -> Hold:
+    search = data["search"]
+    position = (None if search is None else
+                bisect.Search(tuple(search["candidates"]), search["size"], search["next_index"], search["runs_used"]))
+    return Hold(HoldReason(data["reason"]), tuple(data["items"]), Release(data["release"]), position)
+
+
+def _return_entry(data: _ReturnJSON) -> ReturnEntry:
+    return ReturnEntry(Row(*data["row"]), data["item"], tuple(data["failures"]), data["log"], data["time"],
+                       data["detail"], data["receipt"])
+
+
+def _read(path: Path) -> GroupRecord:
+    data = cast(_GroupJSON, json.loads(path.read_text(encoding="utf-8")))
+    if path.stem != data["group_id"]:
+        raise ValueError(f"The group ID does not match {path.name}.")
+    plan = None if data["plan"] is None else bisect.Plan.from_json(data["plan"])
+    members = tuple(_member(member) for member in data["members"])
+    contains = None if data["contains"] is None else {
+        row: frozenset(ancestors) for row, ancestors in data["contains"].items()
+    }
+    step = Step(data["step"])
+    subset_id = data["subset_id"]
+    gate = data.get("gate_run")
+    run = None
+    if gate is not None:
+        run = bisect.Run(bisect.Purpose(gate["purpose"]), gate["base_commit"], tuple(gate["rows"]))
+    elif step is Step.GATING and subset_id:
+        if plan is not None:
+            action = bisect.next_action(plan)
+            run = next((item.run for item in plan.gates if item.run_id == subset_id), None)
+            if run is None and isinstance(action, bisect.Run):
+                run = action
+        if run is None:
+            run = _initial_run(members, data["base_commit"], contains or {})
+    row = None if data["row"] is None else Row(*data["row"])
+    return GroupRecord(
+        group_id=data["group_id"],
+        members=members,
+        pinned=Pinned(**data["pinned"]),
+        base_commit=data["base_commit"],
+        progress=_progress(step, subset_id, data["tip"], row, run),
+        run_count=data["run_count"],
+        _revision=data["_revision"],
+        plan=plan,
+        evidence=tuple(_evidence(run) for run in data["evidence"]),
+        hold=None if data["hold"] is None else _hold(data["hold"]),
+        ledger=tuple(_ledger_entry(entry) for entry in data["ledger"]),
+        failure_items=tuple(FailureItem(_failure_key(item["key"]), item["receipt"]) for item in data["failure_items"]),
+        required_failure_items=tuple(_failure_key(key) for key in data["required_failure_items"]),
+        contains=contains,
+        conflicts=tuple(bisect.MergeConflict(conflict["base_commit"], tuple(conflict["row_commits"]), conflict["row"])
+                        for conflict in data["conflicts"]),
+        scope=frozenset(data["scope"]),
+        returns=tuple(_return_entry(entry) for entry in data["returns"]),
+        active=tuple(Row(*row) for row in data["active"]),
+    )
