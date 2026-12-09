@@ -3078,7 +3078,8 @@ def promote(args: GateArguments, *, release_lock_wait_s: float = RELEASE_LOCK_WA
 
         try:
             if args.legacy_direct_main:
-                published = promotion.publish_legacy_main(source, target, install)
+                published = promotion.publish_legacy_main(source, target, install,
+                                                          change_review.production_doc(args.production))
             else:
                 document = change_review.production_doc(args.production)
                 published = promotion.publish(promotion.CollectedCi(document), source, args.merge_branch, target, install)
@@ -3273,7 +3274,8 @@ def merge_checkpoint(args: GateArguments, target: GateTarget) -> int:
         raise GateRefused("merge checkout has uncommitted tracked changes")
     if checked_git(repo, "branch", "--show-current") != args.merge_branch:
         raise GateRefused("checkout is not on the merge branch")
-    fetch_branches(repo, args.merge_branch, args.unit_branch)
+    # List 2607: the record cut reads origin/main, so main is fresh before the first record write.
+    fetch_branches(repo, args.merge_branch, args.unit_branch, "main")
     baseline = checked_git(repo, "rev-parse", "HEAD")
     checkpoint = checked_git(repo, "rev-parse", "--verify", "--end-of-options", f"{args.checkpoint}^{{commit}}")
     origin = f"origin/{args.merge_branch}"
@@ -3336,6 +3338,9 @@ def merge_checkpoint(args: GateArguments, target: GateTarget) -> int:
             recovery.save()
         if isinstance(producer, str):
             change_review.record_merge_producer(change_review.KnownMergeProducer(merged, producer))
+        if git(repo, "rev-parse", "--verify", "-q", f"{merged}^2").stdout.strip() != checkpoint:
+            # A retry can leave HEAD on a commit that is not this merge; its hash must not go on the record.
+            raise GateRefused(f"HEAD {merged[:10]} is not the merge of {checkpoint[:10]}; no delivery record was written")
         try:
             _ = merge_records.record_delivery(repo, merge_records.DeliveryKind.MERGE, checkpoint, f"{merged}^1", merged,
                                               str(args.merge_branch), phase=str(args.phase), subject=message)
@@ -3389,7 +3394,22 @@ def merge_checkpoint(args: GateArguments, target: GateTarget) -> int:
         recovery.rollback = ""
         recovery.save()
     if args.legacy_direct_main:
-        _ = land_main.push_to_origin(repo, "main", checked_git)
+        from scripts.production.checkpoint_gate import Stop as ChangesStop
+        try:
+            promotion.add_changes(repo, change_review.production_doc(args.production), "main", merged)
+        except ChangesStop as error:
+            raise GateRefused(f"{error}; the merge is not pushed") from error
+        try:
+            _ = land_main.push_to_origin(repo, "main", checked_git)
+        except Exception:
+            # Opus read round 2, point 2: a push that the remote took before the error is on main, so its
+            # entries stay. When origin cannot be read, they stay too: an entry off main shows "not on main".
+            if reached_origin_main(repo, merged):
+                print(f"change review: {merged[:change_review.SHORT]} may be on main; its entries stay", flush=True)
+            else:
+                for line in change_review.take_back_changes([merged], change_review.production_doc(args.production)):
+                    print(line, flush=True)
+            raise
     else:
         from scripts.production.checkpoint_gate import Stop
         try:
@@ -4780,6 +4800,17 @@ class AwsGateLaunchPending(GateSettlementPending):
 
 class MacLinuxTookNoRun(GateTookNoRun):
     """The assigned Mac Linux guest did not start the tests."""
+
+
+def reached_origin_main(repo: Path, merged: str) -> bool:
+    """Whether origin main may hold the merge: True when it does, and when origin cannot be read."""
+    from scripts.production import change_review
+
+    fetched = subprocess.run(["git", "-C", str(repo), "fetch", "-q", "origin", "main"],
+                             capture_output=True, text=True, check=False)
+    if fetched.returncode != 0:
+        return True
+    return change_review.on_main(repo, merged)
 
 
 def raise_gate_cleanup_failure(error: GatePlacementIncomplete, cleanup_error: Exception, action: str) -> NoReturn:

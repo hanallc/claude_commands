@@ -181,6 +181,18 @@ class MergeCheckpointTests(MergeCheckpointFixture):
 
         _ = promotion.publish(promotion.CollectedCi(self.doc), self.checkout, "production", tip, install)
 
+    def test_a_change_not_added_to_its_item_stops_the_promotion_before_main_moves(self) -> None:
+        tip = self.advance_production()
+        main = self.git("rev-parse", "refs/heads/main", cwd=self.origin)
+        install = mock.Mock()
+        failure = change_review.ChangeReviewError("the change is not added to its item: L1 abcdef12; main did not move")
+        with mock.patch.dict(os.environ, self.env, clear=True), \
+                mock.patch.object(change_review, "add_changes", side_effect=failure):
+            with self.assertRaisesRegex(checkpoint_gate.Stop, "the change is not added to its item"):
+                _ = promotion.publish(promotion.CollectedCi(self.doc), self.checkout, "production", tip, install)
+        install.assert_not_called()
+        self.assertEqual(self.git("rev-parse", "refs/heads/main", cwd=self.origin), main)
+
     def test_checkpoint_promotion_advances_main_after_the_promotion_checks(self) -> None:
         tip = self.advance_production()
         with mock.patch.dict(os.environ, self.env, clear=True):
@@ -285,7 +297,7 @@ class MergeCheckpointTests(MergeCheckpointFixture):
                          (0, f"hand-off {checkpoint[:7]} already merged as {merge_head[:7]}\n", ""))
         self.assertEqual(self.receipts(), receipts)
 
-    def test_failed_main_push_adds_no_row_and_a_good_retry_adds_it_once(self) -> None:
+    def test_failed_main_push_keeps_one_entry_and_a_good_retry_fills_it_once(self) -> None:
         self.promotions = str(self.promote)
         review = Path(self.env["HOME"]) / "rust/hanadocs/change-review/change-review - example.md"
         self.production_doc(change_review=review)
@@ -295,8 +307,10 @@ class MergeCheckpointTests(MergeCheckpointFixture):
                         + ' if [ "$ref" = refs/heads/main ]; then exit 1; fi\ndone\n')
         failed = self.run_checkpoint(checkpoint)
         self.assertNotEqual(failed.process.returncode, 0, failed.process.stdout + failed.process.stderr)
-        self.assertEqual(change_review.pending(review), [])
         published = self.git("rev-parse", "production", cwd=self.origin)
+        entry, = change_review.pending(review)
+        self.assertTrue(change_review.record_entry(entry[change_review.CHECK]), entry)
+        self.assertEqual(entry["Merged"].split(" · ")[1], published[:8])
         receipt, = self.receipts()
         self.assertEqual(receipt["merge_commit"], published)
         self.assertEqual(len(self.events("style_sync.py")), 1)
@@ -436,7 +450,11 @@ class MergeCheckpointTests(MergeCheckpointFixture):
             receipt, = self.receipts()
             self.assertEqual(receipt["source_checkpoint"], checkpoint)
             self.assertEqual(receipt["merge_commit"], merge_head)
-            self.assertEqual(change_review.pending(review), [], "a failed promotion must not add a row")
+            if handoff:
+                # A hand-off merge has no delivery record, so it adds no entry.
+                self.assertFalse(review.exists() and change_review.pending(review))
+            else:
+                self.assert_entries_added(review, merge_head)
             notices = self.events("style_sync.py")
             self.assertEqual(len(notices), 1, "promotion retries must not duplicate the publication notice")
             self.assertIn(merge_head, notices[0])

@@ -813,7 +813,7 @@ def guest_probe(*, respect_backoff: bool = True, wait_for_result_lock: bool = Tr
     """Record probe results. A running step can check its cleanup during backoff."""
     from scripts.mac_test import offload
 
-    started_ns = offload.probe_start_ns()
+    started_ns = offload.probe_start_ns(TARGET)
     if respect_backoff and isinstance(eligibility.read_backoff(time(), TARGET), eligibility.ActiveBackoff):
         raise GuestProbeBackoff('guest unreachable during retry backoff')
 

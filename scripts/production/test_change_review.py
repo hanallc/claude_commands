@@ -32,7 +32,7 @@ from unittest import mock
 from uuid import UUID
 
 
-from scripts.production import change_review, investigation, record_store, the_list
+from scripts.production import change_review, exclusions_check, investigation, record_store, the_list
 from scripts.lib import conf, copy_record, file_lock, main_push_lock, session_folder
 from scripts.lib.atomic_file import sync_folder, write_text_atomic
 from scripts.lib.checkout_test_support import write_python_tool
@@ -1814,6 +1814,7 @@ class ExclusionsTests(unittest.TestCase):
         self.assertEqual(exclusions(first), [])
         self.assertEqual(exclusions(second), [own])
         self.assertEqual(exclusions(third), ["other"])
+        self.assertEqual(exclusions_check.differences(root, [first, second, third], ["other", "main"]), [])
 
 
 class ReadyListTests(ProducerFixture):
@@ -1880,6 +1881,244 @@ class ReadyListTests(ProducerFixture):
 
     def live(self, merged: str, step: str = "restart") -> tuple[int, str, str]:
         return run("live", "--repo", str(self.repo), "--production", "top", "--merged", merged, "--step", step)
+
+    def recorded_merge(self, title: str, branch: str = "old-branch") -> tuple[str, str]:
+        """A merge of a unit line on one item with its delivery record, not yet on main: (item, merge)."""
+        from scripts.production import merge_records
+
+        work = the_list.add(KEEPER_ID, title, owner=self.unit.id, source="test", changes={})
+        merged = self.merge_change(f"Change-Review-Item: {work.id}\nChange-Review: Ready change | Read | Ready",
+                                   branch=branch)
+        _ = merge_records.record_delivery(self.repo, merge_records.DeliveryKind.MERGE, self.git("rev-parse", "HEAD^2"),
+                                          f"{merged}^1", merged, "integration")
+        return work.id, merged
+
+    def test_a_change_goes_on_its_item_before_main_moves_and_once(self) -> None:
+        item, merged = self.recorded_merge("Work added before the push")
+        written = change_review.add_changes(self.repo, self.doc, "integration", merged)
+        self.assertEqual(len(written), 1, written)
+        self.assertIn((item, merged[:change_review.SHORT]), change_review.entry_keys())
+        row = change_review.pending(self.listing)[-1]
+        self.assertFalse(change_review.merged_on_main(row["Merged"]), "the page shows not yet before main moves")
+        self.assertEqual(change_review.add_changes(self.repo, self.doc, "integration", merged), [])
+        self.promote()
+        _ = self.git("fetch", "origin", "main")
+        self.assertTrue(change_review.merged_on_main(row["Merged"]), "main has the merge, read from main")
+
+    def test_the_unit_line_fills_the_entry_row_and_adds_no_second_row(self) -> None:
+        _, merged = self.recorded_merge("Work with a unit line")
+        _ = change_review.add_changes(self.repo, self.doc, "integration", merged)
+        self.promote()
+        code, _, error = self.ready()
+        self.assertEqual((code, error), (0, ""))
+        rows = [row for row in change_review.pending(self.listing) if merged[:change_review.SHORT] in row["Merged"]]
+        self.assertEqual([row["Change"] for row in rows], ["Ready change"])
+        self.assertTrue(rows[0].get(change_review.IMAGE), "the unit line brings its picture to the same row")
+
+    def test_a_verdict_on_the_entry_stays_when_the_unit_line_comes(self) -> None:
+        _, merged = self.recorded_merge("Work with a verdict")
+        _ = change_review.add_changes(self.repo, self.doc, "integration", merged)
+        entry = change_review.pending(self.listing)[-1]["#"]
+        _ = change_review.record_verdict(self.listing, entry, "works", date(2026, 12, 9), self.doc)
+        self.promote()
+        code, _, error = self.ready()
+        self.assertEqual((code, error), (0, ""))
+        short = merged[:change_review.SHORT]
+        self.assertEqual([row for row in change_review.pending(self.listing) if short in row["Merged"]], [])
+        reviewed = [row for row in change_review.review_rows(self.listing) if short in row.get("Merged", "")]
+        self.assertEqual([row["#"] for row in reviewed], [entry])
+        self.assertTrue(reviewed[0].get("Verdict", "").startswith("works"))
+
+    def test_a_line_with_no_item_cell_covers_only_its_checkpoint_item(self) -> None:
+        """Review finding 2: the other items of the merge still get their entries."""
+        line = change_review.Commit("a" * 40, "work", "work\n\nChange-Review: Ready change | Read | Ready\n", (), 0)
+        other = change_review.Commit("b" * 40, "more", "more\n", (), 0)
+        items = {line.sha: change_review.WorkListItem("L1"), other.sha: change_review.WorkListItem("L2")}
+        self.assertEqual(change_review._covered_items([line, other], items), {"L1"})  # pyright: ignore[reportPrivateUsage]
+
+    def test_a_change_not_added_to_its_item_stops_the_push(self) -> None:
+        _, merged = self.recorded_merge("Work whose list write fails")
+        with mock.patch.object(change_review, "list_ready_rows", return_value=[]):
+            with self.assertRaisesRegex(change_review.ChangeReviewError, "the change is not added to its item"):
+                _ = change_review.add_changes(self.repo, self.doc, "integration", merged)
+
+    def test_move_item_refuses_an_entry_and_the_unit_line_fills_it(self) -> None:
+        """Opus read point 11: move-item before the unit line comes is refused, so the line fills the entry."""
+        item, merged = self.recorded_merge("Work whose entry stays")
+        _ = change_review.add_changes(self.repo, self.doc, "integration", merged)
+        entry = change_review.pending(self.listing)[-1]["#"]
+        other = the_list.add(KEEPER_ID, "The item that asks for the entry", owner=self.unit.id, source="test", changes={})
+        before = self.listing.read_bytes()
+        with self.assertRaisesRegex(the_list.ListError, f"{item}: the separate item has work"):
+            change_review._move_item(change_review.ReviewRowTarget(self.listing, entry),  # pyright: ignore[reportPrivateUsage]
+                                     change_review.WorkListItem(item), change_review.WorkListItem(other.id))
+        self.assertEqual(self.listing.read_bytes(), before)
+        self.promote()
+        code, _, error = self.ready()
+        self.assertEqual((code, error), (0, ""))
+        short = merged[:change_review.SHORT]
+        rows = [row for row in change_review.pending(self.listing) if short in row["Merged"]]
+        self.assertEqual([(row["#"], row["Change"], row[change_review.ITEM]) for row in rows],
+                         [(entry, "Ready change", item)])
+
+    def test_a_re_merge_leaves_no_orphan_on_main_and_an_undone_merge_takes_back_its_entry(self) -> None:
+        """Opus read point 3: "on main" comes from main for the row's own merge, never True by default."""
+        from scripts.lib import build_folders
+        from scripts.production import merge_records
+
+        _, merged = self.recorded_merge("Work merged twice")
+        _ = change_review.add_changes(self.repo, self.doc, "integration", merged)
+        row = change_review.pending(self.listing)[-1]
+        # A re-merge of the same unit commit replaces the record, which is keyed by source and item.
+        _ = self.git("checkout", "-b", "again", f"{merged}^1")
+        _ = self.git("merge", "--no-ff", "-m", "Merge again", f"{merged}^2")
+        again = self.git("rev-parse", "HEAD")
+        _ = merge_records.record_delivery(self.repo, merge_records.DeliveryKind.MERGE, f"{merged}^2", f"{again}^1",
+                                          again, "integration")
+        _ = self.git("checkout", "integration")
+        with mock.patch.object(build_folders, "verified_main_checkouts", return_value={"repo": self.repo}):
+            self.assertFalse(change_review.merged_on_main(row["Merged"]), "the row with no record is not on main")
+            self.promote()
+            _ = self.git("fetch", "origin", "main")
+            self.assertTrue(change_review.merged_on_main(row["Merged"]), "main has the merge, read from main")
+            self.assertFalse(change_review.merged_on_main(again[:change_review.SHORT]), "main has no re-merge")
+        self.assertEqual(change_review.take_back_changes([merged], self.doc), [])
+        _, unpushed = self.recorded_merge("Work undone before main", "undone-branch")
+        _ = change_review.add_changes(self.repo, self.doc, "integration", unpushed)
+        entry = change_review.pending(self.listing)[-1]["#"]
+        lines = change_review.take_back_changes([unpushed], self.doc)
+        self.assertEqual(len(lines), 1, lines)
+        self.assertIn(entry, lines[0])
+        self.assertNotIn(entry, [pending["#"] for pending in change_review.pending(self.listing)])
+
+    def test_an_unreadable_record_repo_does_not_decide_on_main_alone(self) -> None:
+        """Opus read round 2, point 5: the host main checkouts answer when the record's repo cannot be read."""
+        from dataclasses import replace
+
+        from scripts.lib import build_folders
+        from scripts.production import delivery_store
+
+        _, merged = self.recorded_merge("Work whose record repo moved", "moved-branch")
+        self.promote()
+        _ = self.git("fetch", "origin", "main")
+        record, = delivery_store.records_for_merge(merged)
+        delivery_store.save(replace(record, repo=str(self.repo.parent / "moved-away")))
+        short = merged[:change_review.SHORT]
+        # The host checkout list is cached for the process; an earlier test can leave another answer in it.
+        change_review._host_main_checkouts.cache_clear()  # pyright: ignore[reportPrivateUsage]
+        self.addCleanup(change_review._host_main_checkouts.cache_clear)  # pyright: ignore[reportPrivateUsage]
+        with mock.patch.object(build_folders, "verified_main_checkouts", return_value={"repo": self.repo}):
+            self.assertTrue(change_review.merged_on_main(short), "a host main checkout holds the merge")
+
+    def test_a_hung_main_read_shows_not_on_main_and_reads_again_next_time(self) -> None:
+        """List 2607 tip 4 review, finding 2: a git step past its time limit does not break the page."""
+        _, merged = self.recorded_merge("Work whose main read hangs", "hung-branch")
+        self.promote()
+        _ = self.git("fetch", "origin", "main")
+        short = merged[:change_review.SHORT]
+        with mock.patch.object(change_review, "_host_main_checkouts", return_value=(str(self.repo),)):
+            with mock.patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired(["git"], 1)):
+                self.assertFalse(change_review.merged_on_main(short), "a hung read is not on main")
+            self.assertTrue(change_review.merged_on_main(short), "the next read answers from main")
+
+    def test_a_recorded_row_is_on_main_only_for_its_full_merge_hash(self) -> None:
+        """Opus read tip 2c, point 6: another commit with the same short hash does not put a recorded row on main."""
+        _, merged = self.recorded_merge("Work whose short hash another commit shares", "shared-branch")
+        short = merged[:change_review.SHORT]
+        other = short + "0" * (len(merged) - len(short))
+        self.assertNotEqual(other, merged)
+        with mock.patch.object(change_review, "_main_commits", return_value=(other,)), \
+                mock.patch.object(change_review, "_host_main_checkouts", return_value=(str(self.repo),)):
+            self.assertFalse(change_review.merged_on_main(short))
+        with mock.patch.object(change_review, "_main_commits", return_value=(merged,)), \
+                mock.patch.object(change_review, "_host_main_checkouts", return_value=(str(self.repo),)):
+            self.assertTrue(change_review.merged_on_main(short))
+
+    def test_a_rerun_after_a_take_back_adds_the_entry_again(self) -> None:
+        """Opus read tip 2b round 2: a withdrawn entry links nothing, so the rerun of the same merge adds a new one."""
+        item, merged = self.recorded_merge("Work taken back, then pushed again")
+        _ = change_review.add_changes(self.repo, self.doc, "integration", merged)
+        short = merged[:change_review.SHORT]
+        first = change_review.pending(self.listing)[-1]["#"]
+        links = [key for key in the_list.change_item_records()[item].item.reviews if key.endswith(f"/{first}")]
+        self.assertEqual(len(links), 1, links)
+        self.assertEqual(len(change_review.take_back_changes([merged], self.doc)), 1)
+        self.assertNotIn((item, short), change_review.entry_keys())
+        # List 2607 point 7: the withdrawn entry leaves its item too.
+        self.assertNotIn(links[0], the_list.change_item_records()[item].item.reviews)
+        written = change_review.add_changes(self.repo, self.doc, "integration", merged)
+        self.assertEqual(len(written), 1, written)
+        entry = change_review.pending(self.listing)[-1]
+        self.assertNotEqual(entry["#"], first)
+        self.assertEqual((entry[change_review.ITEM], entry["Merged"].split(" · ")[-1][:change_review.SHORT]), (item, short))
+        self.assertIn((item, short), change_review.entry_keys())
+
+    def test_a_stale_origin_main_adds_no_entry_for_a_merge_that_main_has(self) -> None:
+        """Opus read point 5: add_changes fetches origin main first, so a merge on main adds no entry."""
+        item, merged = self.recorded_merge("Work that main already has")
+        self.promote()
+        self.assertEqual(change_review.add_changes(self.repo, self.doc, "integration", merged), [])
+        self.assertNotIn((item, merged[:change_review.SHORT]), change_review.entry_keys())
+
+    def test_add_changes_fetches_origin_main_once(self) -> None:
+        """Opus read tip 2c, point 5: the main push lock holds one fetch, not one for the range and one for the rows."""
+        item, merged = self.recorded_merge("Work added with one fetch")
+        real = subprocess.run
+        fetches: list[list[str]] = []
+
+        def run(arguments: list[str], **options: object) -> object:
+            if "fetch" in arguments:
+                fetches.append(arguments)
+            return real(arguments, **options)  # pyright: ignore[reportCallIssue, reportArgumentType, reportUnknownVariableType]
+
+        with mock.patch("subprocess.run", side_effect=run):
+            written = change_review.add_changes(self.repo, self.doc, "integration", merged)
+        self.assertEqual(len(written), 1, written)
+        self.assertEqual(len(fetches), 1, fetches)
+        self.assertIn((item, merged[:change_review.SHORT]), change_review.entry_keys())
+
+    def test_a_failed_fetch_of_origin_main_stops_the_push(self) -> None:
+        _, merged = self.recorded_merge("Work whose fetch fails")
+        _ = self.git("remote", "set-url", "origin", str(self.repo.parent / "no-such-origin"))
+        with self.assertRaisesRegex(change_review.ChangeReviewError, "git fetch origin main failed: .*; main did not move"):
+            _ = change_review.add_changes(self.repo, self.doc, "integration", merged)
+
+    def test_the_add_changes_command_adds_the_entry_the_push_hook_names(self) -> None:
+        item, merged = self.recorded_merge("Work pushed by hand")
+        code, output, error = run("add-changes", "--repo", str(self.repo), "--production", "top", "--merged", merged)
+        self.assertEqual((code, error), (0, ""))
+        self.assertEqual(len(output.splitlines()), 1, output)
+        self.assertIn((item, merged[:change_review.SHORT]), change_review.entry_keys())
+        self.assertEqual(run("add-changes", "--repo", str(self.repo), "--production", "top")[0], 1)
+
+    def test_a_production_with_no_change_list_stops_the_push_and_names_the_fix(self) -> None:
+        """Opus read tip 2c, point 1: a missing or misspelled Change review line is no off switch."""
+        item, merged = self.recorded_merge("Work for a production with no change list")
+        lines = self.doc.read_text(encoding="utf-8").splitlines(keepends=True)
+        _ = self.doc.write_text("".join(line.replace("- **Change review:**", "* **Change review:**") for line in lines),
+                                encoding="utf-8")
+        self.assertIsNone(change_review.list_path(self.doc))
+        with self.assertRaisesRegex(change_review.ChangeReviewError,
+                                    f"{merged[:change_review.SHORT]}: a change for an item and no change list .*main did not move. "
+                                    + "Fix: give .* a '- \\*\\*Change review:\\*\\*' line"):
+            _ = change_review.add_changes(self.repo, self.doc, "integration", merged)
+        self.assertNotIn((item, merged[:change_review.SHORT]), change_review.entry_keys())
+
+    def test_a_failed_item_link_stops_the_push(self) -> None:
+        """Opus read point 1: a row with an empty Item cell is not on its item, so main does not move."""
+        item, merged = self.recorded_merge("Work whose item link fails")
+        with mock.patch.object(the_list, "link_published_change", side_effect=OSError("link refused")):
+            with self.assertRaisesRegex(change_review.ChangeReviewError, f"not added to its item: {item} "):
+                _ = change_review.add_changes(self.repo, self.doc, "integration", merged)
+        short = merged[:change_review.SHORT]
+        rows = [row for row in change_review.pending(self.listing) if short in row["Merged"]]
+        self.assertEqual([change_review.ITEM in row and row[change_review.ITEM] for row in rows], [""])
+        self.assertNotIn(("", short), change_review.entry_keys())
+        # The rerun after the repair links the change on its item, and then main can move.
+        _ = change_review.add_changes(self.repo, self.doc, "integration", merged)
+        self.assertIn((item, short), change_review.entry_keys())
+        rows = [row for row in change_review.pending(self.listing) if short in row["Merged"]]
+        self.assertEqual([row[change_review.ITEM] for row in rows], [item], "the rerun links the same row, no second row")
 
     def test_add_list_ready_and_live_fill_optional_cells_in_the_pending_table(self) -> None:
         _ = self.listing.write_text("""## To review
@@ -2710,6 +2949,30 @@ class ReadyListTests(ProducerFixture):
                                  ["Edited words", "Original words"])
                 self.assertEqual(change_review.append_rows(self.listing, pictured_changes([change]), date(2026, 11, 7), "abcdef12", self.doc,
                                                           record=record, repo=self.repo, merge_changes=[change]), [])
+
+    def test_one_line_in_two_commits_of_a_merge_adds_one_row(self) -> None:
+        """List 2607: C2358 and C2359 were one line from two commits of merge 5132fa86."""
+        first = pictured_publication(change_review.PublicationChange(
+            Visible("Same line", "Read", "Result", work_item=change_review.WorkListItem("L1")),
+            change_review.UnresolvedSource(), self.unit.id, "first", ""))
+        changes = [first, replace(first, checkpoint="second")]
+        added = change_review.append_rows(self.listing, pictured_changes(changes), date(2026, 11, 7), "abcdef12", self.doc,
+                                          record=staff.snapshot(), repo=self.repo, merge_changes=changes)
+        self.assertEqual(len(added), 1)
+        self.assertEqual([row["Change"] for row in change_review.pending(self.listing)], ["Same line"])
+
+    def test_one_line_for_two_items_in_one_merge_adds_a_row_for_each_item(self) -> None:
+        """List 2607 tip 5 review, finding 1: the item is part of the line's key, so no item loses its row."""
+        first = pictured_publication(change_review.PublicationChange(
+            Visible("Same line", "Read", "Result", work_item=change_review.WorkListItem("L1")),
+            change_review.UnresolvedSource(), self.unit.id, "first", ""))
+        second = replace(first, item=replace(first.item, work_item=change_review.WorkListItem("L2")), checkpoint="second")
+        unnamed = [replace(first, item=replace(first.item, work_item=change_review.NoWorkListItem.UNNAMED), checkpoint=sha)
+                   for sha in ("third", "fourth")]
+        changes = [first, second, *unnamed]
+        added = change_review.append_rows(self.listing, pictured_changes(changes), date(2026, 11, 7), "abcdef12", self.doc,
+                                          record=staff.snapshot(), repo=self.repo, merge_changes=changes)
+        self.assertEqual(len(added), 4)
 
     def test_text_matching_reserves_its_row_before_an_edited_row_covers_another_change(self) -> None:
         _ = self.merge_change("Change-Review: First | Read | First result\n"

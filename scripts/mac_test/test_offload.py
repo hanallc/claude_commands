@@ -4922,7 +4922,7 @@ class BackoffReadTests(unittest.TestCase):
                                                                   backoff=backoff, mac_repository=mirror), expected)
 
     def test_a_backoff_written_just_after_a_probe_starts_survives_its_good_answer(self) -> None:
-        """Linux stamps the file with the coarse clock; the probe start comes from the same clock."""
+        """A record written after the probe start is newer than the start, so the good answer keeps it."""
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "unreachable_until"
             with mock.patch.object(eligibility, "backoff_path", return_value=path):
@@ -4932,6 +4932,17 @@ class BackoffReadTests(unittest.TestCase):
                     offload.record_reachable("mac", probe_started_ns=started)
                     self.assertTrue(path.exists(), f"attempt {attempt} lost the newer backoff")
                     path.unlink()
+
+    def test_a_backoff_written_just_before_a_probe_starts_ends_at_its_good_answer(self) -> None:
+        """A file time can lead every clock reading by one tick; the good answer still ends the older backoff (List 2628)."""
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "unreachable_until"
+            with mock.patch.object(eligibility, "backoff_path", return_value=path):
+                for attempt in range(500):
+                    offload.write_backoff(time.time() + 60)
+                    started = offload.probe_start_ns()
+                    offload.record_reachable("mac", probe_started_ns=started)
+                    self.assertFalse(path.exists(), f"attempt {attempt} kept the older backoff")
 
 if __name__ == "__main__":
     _ = unittest.main()
