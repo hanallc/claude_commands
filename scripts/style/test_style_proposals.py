@@ -29,6 +29,7 @@ from typing import cast, final, override
 from unittest import mock
 
 
+from scripts.lib.python_startup.sitecustomize import STARTUP_FILES
 from scripts.prioritize import renumber as ranking
 from scripts.style import rules
 from scripts.style import coverage_report
@@ -2809,6 +2810,28 @@ class StyleProposalsTests(unittest.TestCase):
                 self.assertEqual([call.args[0][-1] for call in run.call_args_list], ["--check"])
                 self.assertEqual(record_store.file_stamp(export), before)
                 self.assertEqual(export.read_bytes(), b"")
+
+    def test_each_startup_file_changes_the_ranking_stamp(self) -> None:
+        vault = self.proposals.parent
+        self.proposals.mkdir(parents=True, exist_ok=True)
+        goals = vault / "prioritization goals.md"
+        _ = goals.write_text("## Current goals\n")
+        with (mock.patch.object(ranking, "VAULT_PATH", vault),
+              mock.patch.object(ranking, "ISSUES_PATH", self.proposals),
+              mock.patch.object(ranking, "GOALS_PATH", goals),
+              mock.patch.object(style_proposals, "SCRIPTS", self.root / "scripts"),
+              mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "", ""))):
+            previous = renumber_issues(remember=True)
+            self.assertIsInstance(previous, str)
+            for path in STARTUP_FILES:
+                with self.subTest(path=path):
+                    startup_file = self.root / path
+                    startup_file.parent.mkdir(parents=True, exist_ok=True)
+                    _ = startup_file.write_text("startup change\n")
+                    current = renumber_issues(remember=True)
+                    self.assertIsInstance(current, str)
+                    self.assertNotEqual(current, previous)
+                    previous = current
 
     def test_complete_reuses_unchanged_issue_and_ranking_checks(self) -> None:
         vault = self.root / "rust/hanadocs"
