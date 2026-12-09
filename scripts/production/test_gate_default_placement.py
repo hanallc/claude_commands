@@ -1227,7 +1227,7 @@ class GateDefaultPlacementTests(unittest.TestCase):
                   mock.patch.object(gate.PassedTreeLedger, 'append_pass') as publish,
                   mock.patch.object(gate, 'merge_checkpoint') as merge):
                 self.assertEqual(gate.nightly(args, clone), 0)
-            targets.assert_called_once_with(args.command, clone, aws_first=True)
+            targets.assert_called_once_with(args.command, clone)
             self.assertEqual(cast(placement.GateTargets, admit.call_args.kwargs['targets']).names, ('claude-aws',))
             current.assert_called_once_with(gate.SuiteMode.EVIDENCE, args.gate_job, source=clone)
             suites.assert_called_once()
