@@ -6800,6 +6800,47 @@ window.fetch=()=>new Promise(resolve=>{
 """)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_studio_rejects_a_cut_review_card(self) -> None:
+        review = investigation.file(OWNER.id, "Find the cause", "Read the failed check.", waiting_why="Work continues.")
+        key = review_items.investigation_record_key(review)
+        item = self.add("Open the linked Review", number=1)
+        _ = the_list.link(MORTY.id, item.id, (key,), source="morty")
+        respond = serve.ReviewLinksHandler.review_response
+
+        def cut_card(handler: serve.ReviewLinksHandler, body: bytes, media: str, prepared: bytes = b"", *,
+                     version: str = "", status: int = 200) -> None:
+            if urlsplit(handler.path).path == list_page.STUDIO_CARD_PATH and status == 200:
+                body = body[:-1]
+            respond(handler, body, media, prepared, version=version, status=status)
+
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin)
+            with patch.object(serve.ReviewLinksHandler, "review_response", cut_card):
+                self.studio_review_check(r"""
+ const link=()=>row(1)?.querySelector('a[data-list-review-card]');
+ const notice=()=>dialog.querySelector('[data-review-refresh-error]:not([hidden])');
+ await until(link);
+ link().click();
+ const frame=dialog.querySelector('iframe');
+ check(frame && getComputedStyle(frame).visibility==='hidden','The Review card stays hidden during the load.');
+ await until(()=>notice() || getComputedStyle(frame).visibility==='visible');
+ check(dialog.open && notice()?.textContent==='The item could not load. Close and open it to try again.' &&
+   notice().getClientRects().length && !dialog.querySelector('iframe'),
+   'A cut Review card shows the existing load error.');
+ close();
+ check(!dialog.open && document.activeElement===link(),'Close returns focus to the Review link.');
+""")
+            self.studio_review_check(r"""
+ const link=row(1).querySelector('a[data-list-review-card]');
+ const card=await open(link);
+ const frame=dialog.querySelector('iframe');
+ check(card.querySelector('.review-box')?.dataset.key===KEY && getComputedStyle(frame).visibility==='visible',
+  'The complete Review card is visible after the next open.');
+ check(!dialog.querySelector('[data-review-refresh-error]'),'The dialog clears the load error.');
+ close();
+""".replace("KEY", json.dumps(key)))
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_studio_refresh_reads_the_current_linked_review(self) -> None:
         review = investigation.file(OWNER.id, "Find the cause", "Read the failed check.", waiting_why="Work continues.")
         item = self.add("Open the linked Review", number=1)

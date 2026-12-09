@@ -40,7 +40,7 @@ from dataclasses import asdict, dataclass, field, replace
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from functools import partial
-from http.client import HTTPConnection, RemoteDisconnected, parse_headers
+from http.client import HTTPConnection, IncompleteRead, RemoteDisconnected, parse_headers
 from io import BytesIO, StringIO
 from pathlib import Path
 from types import SimpleNamespace
@@ -11763,6 +11763,7 @@ addEventListener('DOMContentLoaded', async () => {
                     path, = parse_qs(saved.query)["at.studio"]
                     response = self.request(path)
                     self.assertEqual(response.status, 200, response.body[-1000:])
+                    self.assertTrue(response.body.endswith(list_page.STUDIO_DETAIL_END.encode()), response.body[-100:])
                     settings = re.search(rb'<div data-card-settings hidden>([^<]+)</div>', response.body)
                     assert settings is not None
                     self.assertEqual(json.loads(html.unescape(settings[1].decode()))["entry"]["key"], key)
@@ -11804,6 +11805,41 @@ addEventListener('DOMContentLoaded', async () => {
         assert isinstance(exchange.answer, list_exchange.ExchangeAnswer)
         self.assertEqual(exchange.answer.text, "Use the wide layout.")
         self.assertEqual(self.request(fragment).status, 404)
+
+    def test_legacy_studio_question_write_failure_logs_the_started_response(self) -> None:
+        _, key, row = self.filed_studio_team_question()
+        path = review_page.PAGE_PATH + "?" + urlencode({"body": key, "view": "studio-inline", "item": row.key})
+        statuses: list[int] = []
+        send = serve.ReviewLinksHandler.send_encoded_response
+
+        def disconnect(handler: serve.ReviewLinksHandler, status: int, content: bytes, media: str,
+                       headers: dict[str, str], prepared: bytes, *, cache_gzip: bool = False) -> None:
+            if handler.path != path:
+                send(handler, status, content, media, headers, prepared, cache_gzip=cache_gzip)
+                return
+            statuses.append(status)
+            write = handler.wfile.write
+
+            def write_headers(data: bytes) -> int:
+                if data.startswith(b"HTTP/"):
+                    return write(data)
+                raise BrokenPipeError("The fixture disconnected.")
+
+            with patch.object(handler.wfile, "write", write_headers):
+                send(handler, status, content, media, headers, prepared, cache_gzip=cache_gzip)
+
+        errors = io.StringIO()
+        with (patch.object(serve.ReviewLinksHandler, "send_encoded_response", disconnect), redirect_stderr(errors),
+              closing(HTTPConnection("127.0.0.1", self.port, timeout=TEST_HANG_GUARD_SECS)) as connection):
+            connection.request("GET", path)
+            response = connection.getresponse()
+            self.assertEqual(response.status, 200)
+            with self.assertRaises(IncompleteRead) as failure:
+                _ = response.read()
+            self.assertEqual(failure.exception.partial, b"")
+        self.assertEqual(statuses, [200])
+        self.assertRegex(errors.getvalue(), re.escape(f"Studio card write failed for {key}: render ")
+                         + r"\d+\.\d{3} s, body [1-9]\d* bytes: The fixture disconnected\.")
 
     def assert_studio_question_message(self, send: Mock, row: list_page.ListRecord, words: str) -> None:
         send.assert_called_once()

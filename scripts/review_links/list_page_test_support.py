@@ -1442,7 +1442,7 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
             _ = the_list.link(MORTY.id, item.id, (key,), source="morty")
             snapshot = review_page.build_snapshot(root)
             page = self.render_card_fixture(root, include_counts=False, review_records=snapshot.records)
-            card = snapshot.body(key, view=review_page.ReviewBodyView.CARD)
+            card = snapshot.body(key, view=review_page.ReviewBodyView.CARD) + list_page.STUDIO_DETAIL_END.encode()
         return page, card
 
     def check_linked_response_with_later_words(self, *, readable: bool) -> None:

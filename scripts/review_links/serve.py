@@ -1979,21 +1979,13 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             self.studio_card_document(route.query)
             return None
         if route.path == review_page.PAGE_PATH:
+            fields = parse_qs(route.query)
+            if 'body' in fields and fields.get('view') == [review_page.ReviewBodyView.STUDIO_INLINE.value]:
+                self.write_studio_card(fields['body'][0], item=fields.get('item', [''])[0], legacy=True)
+                return None
             try:
-                fields = parse_qs(route.query)
                 delivery = server.item_delivery_pending(fields.get('delivery', [''])[0])
                 snapshot = server.review_cache.get()
-                if 'body' in fields and fields.get('view') == [review_page.ReviewBodyView.STUDIO_INLINE.value]:
-                    try:
-                        content, version = server.review_cache.studio_inline_body(
-                            snapshot, fields['body'][0], fields.get('item', [''])[0])
-                    except LookupError as error:
-                        self.review_response(html.escape(str(error)).encode(), 'text/html; charset=utf-8',
-                                             version=snapshot.version, status=404)
-                    else:
-                        self.review_response(content + list_page.STUDIO_DETAIL_END.encode(),
-                                             'text/html; charset=utf-8', version=version)
-                    return None
                 if 'filed' in fields:
                     key = fields['filed'][0]
                     url = snapshot.filed_item_url(root, key, include_done=True,
@@ -3474,30 +3466,52 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
 
     def studio_card_document(self, query: str) -> None:
         """Read the card or inline question for a Studio item."""
-        server = cast(ReviewLinksServer, self.server)
         fields = parse_qs(query, keep_blank_values=True)
         if (fields.keys() not in ({"body"}, {"body", "item"}, {"body", "item-kind"})
                 or any(len(values) != 1 for values in fields.values())
                 or fields.get("item-kind", ["id"]) != ["id"]):
             self.html_response(400, b"Open the card from Studio.")
             return
+        self.write_studio_card(fields["body"][0], item=fields["item"][0] if "item" in fields else None,
+                               allow_shown_id="item-kind" in fields)
+
+    def write_studio_card(self, key: str, *, item: str | None, legacy: bool = False,
+                          allow_shown_id: bool = False) -> None:
+        """Build the card before sending its response."""
+        server = cast(ReviewLinksServer, self.server)
+        started = time.monotonic()
+        version = ""
+        status = 200
         try:
             snapshot = server.review_cache.get()
-            key = fields["body"][0]
             version = snapshot.version
-            if "item" in fields:
-                body, version = server.review_cache.studio_inline_body(snapshot, key, fields["item"][0])
-                body += list_page.STUDIO_DETAIL_END.encode()
+            if item is not None:
+                body, version = server.review_cache.studio_inline_body(snapshot, key, item)
             else:
                 body = snapshot.linked_card(server.review_cache.root, key, view=review_page.ReviewBodyView.STUDIO_QUESTION,
-                                            allow_shown_id="item-kind" in fields)
+                                            allow_shown_id=allow_shown_id)
+            body += list_page.STUDIO_DETAIL_END.encode()
         except LookupError as error:
-            self.html_response(404, change_page.document(page_frame.action_failure("review-card-failure", str(error)),
-                                                        "Review card"))
+            status = 404
+            if legacy:
+                body = html.escape(str(error)).encode()
+            else:
+                version = ""
+                body = change_page.document(page_frame.action_failure("review-card-failure", str(error)), "Review card")
         except (OSError, ValueError) as error:
-            self.browser_failure(503, "The card is not available.", error)
-        else:
-            self.review_response(body, "text/html; charset=utf-8", version=version)
+            if legacy:
+                self.log_error("Studio card build failed for %s: %s", key, error)
+                self.html_response(503, change_page.document("<p>The Review page is not available.</p>"))
+            else:
+                self.browser_failure(503, "The card is not available.", error)
+            return
+        render_seconds = time.monotonic() - started
+        try:
+            self.review_response(body, "text/html; charset=utf-8", version=version, status=status)
+        except OSError as error:
+            self.close_connection = True
+            self.log_error("Studio card write failed for %s: render %.3f s, body %d bytes: %s",
+                           key, render_seconds, len(body), error)
 
     def list_document(self, path: str, query: str) -> None:
         """Serve the Studio document and the List read routes."""

@@ -40,7 +40,8 @@ from scripts.statusline import rebuild_row
 
 PAGE_PATH = page_frame.LIST_PAGE_PATH
 STUDIO_CARD_PATH = review_actions.STUDIO_CARD_PATH
-STUDIO_DETAIL_END = "<!-- studio-detail-complete -->"
+# The iframe parser discards the marker if its start tag is incomplete.
+STUDIO_DETAIL_END = '<meta data-studio-detail-complete="">'
 COUNTS_QUERY = "counts=1"
 REVIEW_UNAVAILABLE = "Linked review status unavailable"
 COUNTS_AND_LINKS_QUERY = COUNTS_QUERY + "&linked-reviews=1"
@@ -5351,7 +5352,7 @@ margin:0;font-size:17px;line-height:32px}
 font-size:13px;border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--ink)}
 [data-list-linked-overlay]{min-height:0;overflow:auto;margin:0;border:0;border-radius:0}
 [data-list-linked-overlay] [data-list-item]{margin:0}
-[data-list-linked-overlay]>[role=status]{margin:0;padding:16px 24px}
+[data-list-linked-overlay]>[role=status],[data-list-review-dialog]>[data-review-refresh-error]{margin:0;padding:16px 24px}
 [data-list-review-dialog]:has([data-list-linked-overlay]:not([hidden])) .list-review-heading h2{
 position:absolute;clip-path:inset(50%);width:1px;height:1px;overflow:hidden;white-space:nowrap}
 [data-list-linked-overlay]:not([hidden]){flex:0 1 auto}
@@ -7018,11 +7019,15 @@ function installListDetail(item,view=tableView){
 const linkedChangeLoads=new WeakMap();
 const linkedChangeForms=new WeakSet();
 const studioDetailEnd=''' + json.dumps(STUDIO_DETAIL_END) + r''';
+function hasStudioDetailEnd(text){return text.endsWith(studioDetailEnd);}
+function showStudioDetailFailure(notice){
+ showActionFailure(notice,'The item could not load. Close and open it to try again.');
+}
 async function readStudioDetail(url,unavailable='The item is unavailable.'){
  const response=await fetch(url,{cache:'no-store',signal:listRequestSignal()});
  if(!response.ok) throw new Error(unavailable);
  const text=await response.text();
- if(!text.endsWith(studioDetailEnd)) throw new Error(unavailable);
+ if(!hasStudioDetailEnd(text)) throw new Error(unavailable);
  return text.slice(0,-studioDetailEnd.length);
 }
 function readLinkedChange(item,card){
@@ -7531,7 +7536,7 @@ async function loadListDetail(item,view){
  }catch(_){
   if(current()){
    loading.dataset.recordError='';
-   showActionFailure(loading,'The item could not load. Close and open it to try again.');
+   showStudioDetailFailure(loading);
   }
  }
 }
@@ -9371,8 +9376,7 @@ function finishListRefresh(){
  void loadListCounts();
  loadClosedRowsWhenShown();
  activeReview()?.frame.contentWindow?.postMessage('console-shown',location.origin);
- reviewRefreshError.textContent='';
- reviewRefreshError.hidden=true;
+ if(!reviewDialog.contains(reviewRefreshError)) showActionFailure(reviewRefreshError);
 }
 async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}){
  const signal=listRequestSignal();
@@ -9718,6 +9722,10 @@ function closeReviewCard(){
  reopenReturnedReview();
 }
 function removeReviewFrame(card){
+ if(reviewDialog.contains(reviewRefreshError)){
+  showActionFailure(reviewRefreshError);
+  content.before(reviewRefreshError);
+ }
  card.frame.reviewDraft?.hide(reviewRefreshError);
  card.frame.reviewDraft?.release();
  card.frame.remove();
@@ -10652,6 +10660,7 @@ document.addEventListener('click',event=>{
  if(listCard) clearListOverlay();
  const frame=document.createElement('iframe');
  frame.title='Review card';
+ frame.style.visibility='hidden';
  frame.linkedReviewDrafts=linkedReviewDrafts;
  frame.linkedReviewSaveReports=linkedReviewSaveReports;
  frame.src=href;
@@ -10664,7 +10673,16 @@ document.addEventListener('click',event=>{
  }
  frame.addEventListener('load',()=>{
   const doc=frame.contentDocument;
-  doc?.addEventListener('keydown',event=>{
+  if(!hasStudioDetailEnd(doc?.body?.lastElementChild?.outerHTML ?? '')){
+   if(activeDialogCard===card){
+    reviewDialog.insertBefore(reviewRefreshError,frame);
+    frame.remove();
+    showStudioDetailFailure(reviewRefreshError);
+   }
+   return;
+  }
+  frame.style.removeProperty('visibility');
+  doc.addEventListener('keydown',event=>{
    if(event.key==='Escape' && !event.defaultPrevented && activeDialogCard===card){
     event.preventDefault();closeActiveDialogCard();
    }
