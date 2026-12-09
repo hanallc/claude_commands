@@ -199,7 +199,7 @@ class JobTests(unittest.TestCase):
             self.assertEqual(job._perform(Part.NOTES), 0)  # pyright: ignore[reportPrivateUsage]
         faults.assert_called_once_with(("* fixture fault",), ("* fixture login",), ANY, timezone.utc)
         forecast.assert_called_once_with(reading)
-        self.assertEqual(output.getvalue(), "account faults: fixture List\nforecast log: log full\n")
+        self.assertEqual(output.getvalue(), "forecast log: log full\naccount faults: fixture List\n")
 
     def test_notes_part_on_the_mac_files_no_fault_bug(self) -> None:
         from scripts.accounts import account_faults, accounts, forecast_log, role_activity

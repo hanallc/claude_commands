@@ -156,9 +156,12 @@ def _perform(part: Part) -> int:
             from scripts.accounts import account_faults, accounts, forecast_log, role_activity
             # The notes are written. Any other error fails this part with its traceback, so a defect shows.
             now = datetime.now(timezone.utc)
-            reading: accounts.StatusReading | None = None
             try:
                 reading = accounts.read_status(source=accounts.StoredUsageOnly())
+                try:
+                    forecast_log.sample(reading)
+                except (OSError, ValueError) as error:
+                    print(f"forecast log: {' '.join(str(error).split())}")
                 role_activity.sample(reading, now)
             except (OSError, ValueError) as error:
                 print(f"role activity: {' '.join(str(error).split())}")
@@ -171,11 +174,6 @@ def _perform(part: Part) -> int:
                             print(line)
                     except (OSError, ValueError) as error:
                         print(f"account faults: {' '.join(str(error).split())}")
-            if reading is not None:
-                try:
-                    forecast_log.sample(reading)
-                except (OSError, ValueError) as error:
-                    print(f"forecast log: {' '.join(str(error).split())}")
         elif part is Part.QUOTA:
             from scripts.accounts import accounts
             from scripts.lib import live_settings, mac_wake
