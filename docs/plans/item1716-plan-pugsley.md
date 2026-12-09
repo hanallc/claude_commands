@@ -162,9 +162,9 @@ Stopped by nate's order of 08:49 PST. Its `/quota_refresh` part is in Phase 6e.
 
 **As built:** on branch `pugsley-qk` (`2df2be9bde`), brain's follow-up on `028a4057c9`. Any pane mover error is a failed move, and later queue entries run. The blocked notice says the worker family changed to Claude and names the workers that did not move. A failure found at a later pass start sends that notice once. The refusal handler acts only for the current role owner. A replayed pending move keeps cause `auto`.
 
-### Phase 7b — An interrupted pass frees its worker  · status: todo
+### Phase 7b — An interrupted pass frees its worker  · status: done
 
-familyplan's go (21:24 HKT Dec 9). In `scripts/herdr/worker_panes.py`, an ended pass with status `interrupted` frees its idle pane the same way as a canceled pass; today it waits forever for a DONE that cannot come (phases worker impl1238). Add a regression test. `worker.py list` names the real wait, the worker's DONE, in place of "transcript verification".
+**As built:** on branch `pugsley-ip` (`cbf269d2d2`) from main `3a76760255`, familyplan's go. An ended pass with status `interrupted` frees its idle pane the same way as a canceled pass; a pane that is not idle stays kept. This replaces the panedone2 rule that held the pane for a late stage DONE. `worker.py list` shows `worker DONE` while a pass waits for the worker's DONE line.
 
 ### Phase 6a — `/default_models` writes for the role tables  · status: done
 
