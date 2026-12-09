@@ -75,7 +75,7 @@ Other passes read from the end of the log and append new rows.
 The recorder skips invalid JSON and invalid `state` rows.
 The last valid `state` row records each account's last weekly reading and the progress of the role events.
 If the log contains no valid `state` row, the recorder keeps the complete rows within the retention period.
-`forecast_log.lock_wait_seconds` limits the wait for the directory lock to five seconds by default.
+The forecast log uses `lock.seconds` in `waits.conf` as the wait limit for its directory lock.
 The recorder stores account labels and role names. It makes no new account request.
 A file or data error prints one diagnostic. It leaves the result of the notes part unchanged.
 

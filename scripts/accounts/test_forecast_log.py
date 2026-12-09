@@ -305,7 +305,7 @@ class ForecastLogTests(unittest.TestCase):
                 self.assertEqual(self.lines("reset"), [])
 
     def test_directory_lock_uses_the_configured_time_limit(self) -> None:
-        _ = write_config_fixture(self.config, "forecast_log.lock_wait_seconds=3\n")
+        _ = write_config_fixture(self.config.with_name("waits.conf"), "lock.seconds=3\n")
         self.sample(NOW, _row("claude1", 40))
         path = forecast_log.log_path()
         before = path.read_bytes()
@@ -322,10 +322,11 @@ class ForecastLogTests(unittest.TestCase):
         try:
             flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
             with (patch.object(fcntl, "flock", new=check_nonblocking), patch.object(build_folder_lock, "time", clock),
-                  self.assertRaisesRegex(TimeoutError, "forecast log lock still held after 3 s")):
+                  self.assertRaises(TimeoutError) as timeout):
                 self.sample(at, _row("claude1", 0, read_at=at))
         finally:
             os.close(holder)
+        self.assertEqual(str(timeout.exception), "Waited 3 seconds for the forecast log directory lock (waits.conf lock.seconds).")
         sleep.assert_called_once_with(0.03125)
         self.assertEqual(path.read_bytes(), before)
         self.sample(at, _row("claude1", 0, read_at=at))

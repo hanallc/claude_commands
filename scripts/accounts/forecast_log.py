@@ -14,7 +14,7 @@ from typing import BinaryIO, Literal, TypedDict, cast
 
 from scripts.accounts import accounts, moves, role_map
 from scripts.herdr.herdr import complete_transcript_lines_from_end, complete_transcript_offset
-from scripts.lib import atomic_file, build_folder_lock, conf, file_lock
+from scripts.lib import atomic_file, build_folder_lock, conf, file_lock, waits
 from scripts.whoami import run_out
 from scripts.whoami.note_file import NumberedAccountLabel, parse_account_label
 
@@ -398,13 +398,13 @@ def sample(reading: accounts.StatusReading) -> None:
         return
     path.parent.mkdir(parents=True, exist_ok=True)
     account_config = accounts.read_account_settings()
-    seconds = account_config.whole("forecast_log.lock_wait_seconds")
-    timing = build_folder_lock.ProbeTiming(seconds, file_lock.LOCK_RETRY_SECONDS)
+    limit = waits.read(waits.WaitKind.LOCK)
+    timing = build_folder_lock.ProbeTiming(limit.seconds, file_lock.LOCK_RETRY_SECONDS)
     # Lock the directory to keep the lock during file replacement.
     descriptor = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
     try:
         if not build_folder_lock.take_lock(descriptor, fcntl.LOCK_EX, timing):
-            raise TimeoutError(f"{path.parent}: forecast log lock still held after {seconds} s")
+            raise TimeoutError(limit.limit_message("the forecast log directory lock"))
         _sample(path, reading, account_config)
     finally:
         os.close(descriptor)
