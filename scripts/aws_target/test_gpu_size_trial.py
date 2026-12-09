@@ -2759,7 +2759,7 @@ gpu_size_trial_lifetime_minutes=60
             code = trial.main(['archive', '--repo', str(self.root), '--commit', 'a' * 40, '--instance-types', size])
         return code, output.getvalue(), errors.getvalue()
 
-    def archive_run_cli(self, size: str, archive: trial.StoredHanaArchive, *flags: str) -> tuple[int, str, str]:
+    def archive_run_cli(self, size: str, archive: trial.StoredHanaArchive) -> tuple[int, str, str]:
         receipt = self.root / 'archive-result.json'
         trial.write_json(receipt, {**asdict(archive), 'exit_code': 0, 'archive_upload_error': ''})
         output, errors = StringIO(), StringIO()
@@ -2767,7 +2767,7 @@ gpu_size_trial_lifetime_minutes=60
         with (self.hana_run_fixture((size,), arguments, step=trial.ArchiveRunStep(archive)),
               redirect_stdout(output), redirect_stderr(errors)):
             code = trial.main(['archive-run', '--repo', str(self.root), '--archive-result', str(receipt),
-                               '--instance-types', size, *flags])
+                               '--instance-types', size])
         return code, output.getvalue(), errors.getvalue()
 
     @contextmanager
@@ -5802,13 +5802,11 @@ print('\n200', end='')
             first, 'd' * 64, 15, 7.5, 1.25)
         attempts = list(self.fake.launch_requests)
         bookings = self.book.read_snapshot().gate_reservations
-        for receipt, flags in ((archive, ('--region', second)), (replace(archive, archive_region=second), ())):
-            with self.subTest(archive_region=receipt.archive_region, gpu_flags=flags):
-                code, output, errors = self.archive_run_cli(size, receipt, *flags)
-                self.assertEqual((code, output), (1, ''))
-                self.assertIn('HanaArchiveRegionMismatch', errors)
-                self.assertEqual(self.fake.launch_requests, attempts)
-                self.assertEqual(self.book.read_snapshot().gate_reservations, bookings)
+        code, output, errors = self.archive_run_cli(size, replace(archive, archive_region=second))
+        self.assertEqual((code, output), (1, ''))
+        self.assertIn('HanaArchiveRegionMismatch', errors)
+        self.assertEqual(self.fake.launch_requests, attempts)
+        self.assertEqual(self.book.read_snapshot().gate_reservations, bookings)
 
     def test_hana_budget_includes_the_backstop_before_launch(self) -> None:
         size = 'g6.2xlarge'

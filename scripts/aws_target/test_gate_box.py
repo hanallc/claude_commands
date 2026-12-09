@@ -564,6 +564,9 @@ subprocess.run = fail_log_put
     def test_candidate_without_entry_point_publishes_named_refusal(self) -> None:
         self.production_boot_stubs(('',), candidate_change='missing')
 
+    def test_guest_startup_imports_the_embedded_sibling(self) -> None:
+        self.production_boot_stubs(('overlap', 'tests start'), candidate_change='startup sibling')
+
     def test_bootstrap_renders_with_mock_process_memory_mib(self) -> None:
         code = '''import inspect
 from unittest import mock
@@ -683,6 +686,17 @@ def run_guest(root, links, result):
     result['log_error'] = 'Older upload failed for ' + partial
     (root / 'gate.log').write_text('Older transfer log: ' + url + '\\n')
     raise subprocess.CalledProcessError(22, ['curl', url])
+''')
+                elif candidate_change == 'startup sibling':
+                    path = repo / 'scripts/aws_target/gate_box.py'
+                    _ = path.write_text(path.read_text() + '''
+import sys
+startup = sys.modules['_devtools_python_startup']
+proof = startup.runtime_test_proof
+repo = Path(__file__).resolve().parents[2]
+assert Path(proof.__file__) == repo / 'scripts/lib/python_startup/runtime_test_proof.py'
+assert not Path(proof.__file__).exists()
+assert proof.checkout_root(str(repo)) == str(repo)
 ''')
                 guest = gate_box.GUEST
                 if failure == 'overlap version start':
@@ -1020,6 +1034,10 @@ esac
                 verdict = 'error' if expected_error else 'fail' if deadline_stop else 'pass'
                 self.assertEqual(results[-1]['verdict'], verdict,
                                  log + '\n' + str(results[-1].get('error', '')))
+                if failure == 'tests start':
+                    self.assertIn('fixture tests start failure', ledger.text(results[-1], 'error'))
+                    self.assertEqual(tuple(results[-1][key] for key in ('attempt', 'commit', 'tree')),
+                                     tuple(links[key] for key in ('attempt', 'commit', 'tree')))
                 if failure == 'source rejection upload':
                     rejection = boot_errors[failure]
                     self.assertEqual(reply.returncode, 1, log + reply.stderr)

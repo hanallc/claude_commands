@@ -1681,6 +1681,32 @@ def stop_profile_switch(row: StaffRow, record: StaffSnapshot, settings: models_r
         return ProfileSwitchPending(str(error))
 
 
+def _reserve_profile_destination(launch: ProfileSwitchLaunch, client: herdr.Herdr, path: Path,
+                                 journal: ProfileSwitchJournal) -> ProfileSwitchJournal:
+    """Save the reservation before opening or recovering its pane."""
+    from scripts.agents import restart
+
+    opening = journal.step in (ProfileSwitchStep.STOPPED, ProfileSwitchStep.EXPORTED)
+    if opening:
+        marker = (launch.arguments[launch.arguments.index("--session-id") + 1]
+                  if launch.settings.kind == "claude" else uuid4().hex)
+        journal = replace(journal, version=1, herdr_session=client.session, launch_marker=marker,
+                          step=ProfileSwitchStep.PANE_RESERVED)
+        journal.save(path)
+    if journal.step is not ProfileSwitchStep.PANE_RESERVED or journal.pane or journal.destination or not journal.launch_marker:
+        return journal
+    if journal.herdr_session != client.session:
+        raise ValueError("the Herdr session does not match the saved switch")
+    marked = replace(launch, title=f"{launch.title} {journal.launch_marker}")
+    saved_pane = None if opening else restart.find_open_profile_switch_pane(client, marked.title)
+    if saved_pane is None:
+        pane = restart.profile_switch_pane(marked, client)
+        saved_pane = restart.ProfileSwitchPane(client.session, pane, client.command_terminal(pane))
+    journal = replace(journal, pane=saved_pane.pane, terminal_id=saved_pane.terminal)
+    journal.save(path)
+    return journal
+
+
 def _start_profile_switch(row: StaffRow, record: StaffSnapshot, source: StaffRow, original: models_registry.LaunchSettings,
                           operation: str, path: Path, journal: ProfileSwitchJournal, claim: moves.MemberMoveClaim,
                           launch: ProfileSwitchLaunch, work: ProfileWorkState, restore_profile: Callable[[], None], *,
@@ -1713,14 +1739,7 @@ def _start_profile_switch(row: StaffRow, record: StaffSnapshot, source: StaffRow
         if moves.read_member_move_claims(row.id).admitted != claim:
             return ProfileSwitchPending("the profile move claim changed before destination start")
         client = herdr.Herdr(herdr.shared_session())
-        if journal.step in (ProfileSwitchStep.STOPPED, ProfileSwitchStep.EXPORTED):
-            pane = restart.profile_switch_pane(launch, client)
-            marker = (launch.arguments[launch.arguments.index("--session-id") + 1]
-                      if settings.kind == "claude" else uuid4().hex)
-            journal = replace(journal, version=1, pane=pane, herdr_session=client.session,
-                              terminal_id=client.command_terminal(pane), launch_marker=marker,
-                              step=ProfileSwitchStep.PANE_RESERVED)
-            journal.save(path)
+        journal = _reserve_profile_destination(launch, client, path, journal)
 
         def bind_destination(identity: staff.StaffId) -> None:
             nonlocal journal
@@ -1732,12 +1751,16 @@ def _start_profile_switch(row: StaffRow, record: StaffSnapshot, source: StaffRow
                 journal = bound
 
         try:
+            if journal.step is ProfileSwitchStep.PANE_RESERVED and not journal.destination and not journal.launch_marker:
+                if journal.herdr_session and journal.herdr_session != client.session:
+                    raise ValueError("the Herdr session does not match the saved switch")
+                restart.verify_unstarted_profile_pane(client, journal.pane, journal.terminal_id)
+                raise restart.ProfileDestinationNotStarted("the switch has no saved launch marker")
             saved_pane = saved_switch_pane(journal, current, settings.kind, legacy_client=client)
             if not journal.version:
                 journal = replace(journal, version=1, herdr_session=saved_pane.session, terminal_id=saved_pane.terminal)
                 journal.save(path)
             if journal.destination:
-                saved_pane.verify(client)
                 start = restart.SavedProfileDestination(saved_pane, journal.destination)
             else:
                 if not journal.launch_marker:
