@@ -935,7 +935,7 @@ small .aws-point { cursor: help; }
       <div class="walk-title-row">
         <span class="section-head" id="walk-title" data-tip="walkhead">Running, in start order</span>
         <div class="filter machine-filter" id="machine-filter" role="group" aria-label="Filter running and waiting by machine">
-          <button type="button" data-machine-filter="linux" aria-pressed="false" aria-label="Linux" title="Linux">
+          <button type="button" data-machine-filter="natedev" aria-pressed="false" aria-label="natedev" title="natedev">
             <svg aria-hidden="true"><use href="#machine-linux"></use></svg>
           </button>
           <button type="button" data-machine-filter="mac" aria-pressed="false" aria-label="Mac" title="Mac and Mac Linux">
@@ -2287,7 +2287,7 @@ function hasGateReasons(row) {
 }
 function routeFields(row) {
   return [machineField('Runs on', row.kind === 'cloud' ? 'AWS' : row.runs_on || ''),
-    ...(row.runs_on?.toLowerCase() === 'natedev or mac' && !hasGateReasons(row) ? [] : routeReasonFields(row))];
+    ...(row.wait_lines?.length || (row.runs_on?.toLowerCase() === 'natedev or mac' && !hasGateReasons(row)) ? [] : routeReasonFields(row))];
 }
 function runFolderFields(folder) {
   if (!folder) return [];
@@ -2317,7 +2317,10 @@ function stepTooltip(key, data, {machineWaits = [], displayedAws} = {}) {
   const row = stepRow(key, data);
   if (!row) return [];
   const waiting = key.startsWith('wait:');
-  const candidateReasons = detailRows('Waits for', row.candidate_reasons);
+  // nate, Dec 9 15:38: a Claude gate that waits for AWS says so in two sentences.
+  const candidateReasons = row.wait_lines?.length
+    ? [...detailRows('Waits for', row.wait_lines[0].replace(/^Waits for /, '')), ...detailRows('Because', row.wait_lines[1])]
+    : detailRows('Waits for', row.candidate_reasons);
   const duration = tipDuration(key, row, data);
   const state = waiting ? 'waiting' : row.between_steps ? 'between steps' : 'running';
   const verify = row.verify;
@@ -2628,7 +2631,7 @@ function rowLabel({name, unit = "", owner = "", failureNote = "", nameSuffix = "
   return `<span class="row-label"><span class="row-heading"><span class="name">${unit ? unitName(unit) : staffName(name)}${esc(nameSuffix)}</span></span>` +
     `<span class="owner">${owner ? staffName(owner) : esc(failureNote)}</span>` +
     (waitReason ? `<span class="wait-note" data-inline-wait-reason="">${esc(waitReason)}</span>` : "") +
-    (candidateReasons ? `<span class="wait-note" data-candidate-reasons="">${esc(candidateReasons)}</span>` : "") +
+    candidateReasons.split("\n").filter(Boolean).map(line => `<span class="wait-note" data-candidate-reasons="">${esc(line)}</span>`).join("") +
     (note ? `<span class="wait-note">${esc(note)}</span>` : "") + '</span>';
 }
 function rowMemory(tip, note = "") {
@@ -3190,7 +3193,7 @@ function laneControl(value, setting, label) {
     ${pending ? 'aria-disabled="true"' : ""}>${text}</button>`;
   return `<span class="build-limit-control"${setting ? ` data-lane-key="${esc(setting.key)}" data-value="${value}"` : ""}>
     ${step(-1, "−", "Decrease", setting?.minimum != null && BigInt(value) <= BigInt(setting.minimum))}
-    <span class="build-limit-value" aria-label="${esc(label + " " + (value === "∞" ? "unlimited" : value))}">${value}</span>
+    <span class="build-limit-value" aria-label="${esc(label + " " + value)}">${value}</span>
     ${step(1, "+", "Increase", setting?.maximum != null && BigInt(value) >= BigInt(setting.maximum))}
   </span>`;
 }
@@ -3203,7 +3206,7 @@ function configuredLaneValue(cell, setting, saved) {
   return cell.parent_lane_closed ? 0 : saved?.value ?? setting?.value ?? cell.limit;
 }
 function laneValue(cell, setting, saved) {
-  return configuredLaneValue(cell, setting, saved) ?? (cell.policy === "no_limit" ? "∞" : "—");
+  return configuredLaneValue(cell, setting, saved) ?? "—";
 }
 function limitCell(cell, words, machine, label = words[machine] ?? machine, setting = null, saved = null, route = "") {
   const {used, other_used = 0, kept = 0, merge_above = [], waits = {}, note, show_marks = true} = cell;
@@ -3287,7 +3290,7 @@ function limitTooltipRows(key, limits) {
   const limit = configuredLaneValue(cell, setting, saved);
   const shared = sharesAwsGate(limits, machine, identity);
   const policyText = limit != null ? (used == null || shared ? limit : limitWords(words, "count", {used, limit}))
-    : cell.policy === "no_limit" ? words.no_limit : cell.policy === "configured" && !shared ? words.limit_set : "";
+    : cell.policy === "configured" && !shared ? words.limit_set : "";
   const count = machine === "mac" ? field("Places", limit == null || kept ? macClaimText(words, used ?? 0, kept) : "")
     : field("Run count", limit == null ? used || "" : "");
   const limitLabel = shared ? "Shared AWS gate limit" : machine === "aws" && identity === "hana" ? "CPU limit" : "Limit";
@@ -4665,8 +4668,8 @@ function renderWalk(d) {
     const note = w.order_note
       || (["build hold", "build space", "the build in the same Cargo folder", "machine choice"].includes(w.why) ? w.reason : "");
     const showReason = w.place === 0 || w === firstNumberedWaiter || (place === "cloud" && w === d.waiters[0]) || w.show_reason;
-    const candidateReasons = w.candidate_reasons || "";
-    const reason = showReason && w.reason !== note && w.reason !== candidateReasons ? w.reason : "";
+    const candidateReasons = w.wait_lines?.join("\n") || w.candidate_reasons || "";
+    const reason = showReason && !w.wait_lines && w.reason !== note && w.reason !== candidateReasons ? w.reason : "";
     rows.push(`<div class="wrow ${rowClass}${w.kind === "cloud" ? " cloud-work" : ""}" data-tip="${tip}">${grip(w)}${rowLabel(labels, note, reason, candidateReasons)}` +
       (w.kind === "cloud" ? cloudStatus(w, tip) : rowMemory(tip)) +
       `</div>`);
@@ -4692,7 +4695,7 @@ function renderWalk(d) {
 }
 
 const machineFilterTargets = {
-  linux: new Set(["natedev"]),
+  natedev: new Set(["natedev"]),
   mac: new Set(["mac", "mac-linux"]),
 };
 let machineFilter = "all";
@@ -4703,6 +4706,7 @@ function machineMatches(machine) {
 }
 
 function queueRowMatches(row) {
+  if (machineFilter === "natedev" && /(^| · )natedev: /.test(row.because ?? "")) return false;
   const targets = row.targets?.length ? row.targets : [row.machine];
   return targets.some(machineMatches);
 }

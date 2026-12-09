@@ -35,15 +35,44 @@ _ADDRESS_MARKER = re.compile(
 _DIGITS = re.compile(r"[0-9]+")
 # List 2517: '#' and a word that starts with a letter can name a tag. '&' keeps '&#x27;' out.
 _TAG_REFERENCE = re.compile(r"(?<![\w#&])#(?P<tag>[^\W\d_][\w-]*)")
+_INLINE_FORMAT = r"</?(?:b|em|i|mark|s|small|span|strong|u)(?=[\s>])" + _TAG_END
+_FORMATTED_SPACE = r"(?:[ \t*_~]++|" + _INLINE_FORMAT + r")++"
+_NON_ITEM_HASH = re.compile(
+    r"(?<![\w#&])(?:color|pr|attempt|bug|step|issues|tickets?|pull" + _FORMATTED_SPACE + r"requests?"
+    + r"|(?:github|[\w.-]+/[\w.-]+)" + _FORMATTED_SPACE + r"issue)"
+    + _FORMATTED_SPACE + r"(?P<hash>\#[0-9]+)(?!\w)",
+    re.IGNORECASE,
+)
+_CSS_QUOTED_VALUE = (
+    r"""(?:"[^"<\r\n]*+"|'[^'<\r\n]*+'"""
+    + r"|(?P<quote>&(?:quot|apos|[#](?:34|39|x22|x27));)(?:(?!(?P=quote))[^<\r\n])*+(?P=quote))"
+)
+_CSS_DECLARATION = re.compile(
+    r"""
+    (?<![\w#&-])(?:(?:-[a-z]+-)?(?:background(?:-image)?|color|border(?:-[\w-]+)?|outline|fill|stroke
+        |column-rule|box-shadow|filter|text-(?:shadow|decoration|emphasis|stroke)|[\w-]+-color)|--[\w-]+)
+    [ \t]*:
+    (?P<values>(?:
+        --[\w-]+
+        | [ \t,()+/*-]
+        | [0-9]*\.?[0-9]+(?:%|(?:px|em|rem|vh|vw|deg|turn|s|ms)\b)?
+        | \#[0-9a-f]{3,8}(?!\w)
+        | \b(?:none|inset|thin|medium|thick|solid|dashed|dotted|double|transparent|currentcolor)\b
+        | \b(?:url|linear-gradient|radial-gradient|drop-shadow|var|rgb|rgba|hsl|hsla)(?=\()
+        | """ + _INLINE_FORMAT + "|" + _CSS_QUOTED_VALUE + r"""
+    )++)[;}]
+    """,
+    re.IGNORECASE | re.VERBOSE,
+)
+_CSS_HASH = re.compile(r"#[0-9]+(?!\w)")
 _REFERENCE = re.compile(
     r"""
     ^[ \t]*item[ \t]+(?P<heading>[0-9]+):
     | (?<![\w#&])(?:
         item[ \t]+[0-9]+[ \t]+of[ \t]+(?:the[ \t]+)?[0-9]+(?!\w)
         | list[ \t]+[0-9]+[ \t]+times\b
-        | (?:color|pr|attempt|issues?|tickets?|pull[ \t]+requests?)[ \t]+\#[0-9]+(?!\w)
-        | (?:background|color|border(?:-[\w-]+)?|outline|fill|stroke|column-rule
-            | box-shadow|text-(?:shadow|decoration|emphasis)|[\w-]+-color|--[\w-]+)[ \t]*:[ \t]*\#[0-9]+(?!\w)
+        | issue[ \t]+\#[0-9]+(?!\w)(?=[ \t]+and[ \t]+(?:pr|pull[ \t]+request)[ \t]+\#)
+        | [\w:-]+[ \t]*=[ \t]*(?:["']|&(?:quot|apos|\#39|\#x27);)\#[0-9]+(?!\w)
         | (?<![.-])[\w-]+(?:\.[\w-]+)+[ \t]+l[0-9]+(?!\w)
         | l[0-9]+[ \t]+cache\b
         | items[ \t]+(?P<sequence>[0-9]+(?!\w)
@@ -246,9 +275,19 @@ def _references[R](markup: str, find: Callable[[str, TextSegment, int, int], Ite
             yield from find(text, segment, start, segment.end)
 
 
+def _item_references(markup: str) -> Iterator[ItemReference]:
+    excluded: set[int] = set()
+    if "#" in markup:
+        excluded.update(match.start("hash") for match in _NON_ITEM_HASH.finditer(markup))
+        for declaration in _CSS_DECLARATION.finditer(markup):
+            if "\n" not in declaration[0] and "\r" not in declaration[0]:
+                excluded.update(match.start() for match in _CSS_HASH.finditer(markup, *declaration.span("values")))
+    return (reference for reference in _references(markup, _text_references) if reference.start not in excluded)
+
+
 def reference_numbers(markup: str) -> Iterator[int]:
     """Read item numbers from the same text nodes that can contain links."""
-    for reference in _references(markup, _text_references):
+    for reference in _item_references(markup):
         yield reference.number
 
 
@@ -271,7 +310,7 @@ def link_html(markup: str, lookup: ItemLinkLookup, location: ItemLinkLocation,
     parts: list[str] = []
     end = 0
     tags = _references(markup, _text_tags) if tag_lookup is not None else iter(())
-    references = heapq.merge(_references(markup, _text_references), tags, key=lambda reference: reference.start)
+    references = heapq.merge(_item_references(markup), tags, key=lambda reference: reference.start)
     for reference in references:
         label = markup[reference.start:reference.end]
         if isinstance(reference, TagReference):

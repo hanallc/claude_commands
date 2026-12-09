@@ -103,7 +103,8 @@ class ReviewRepairsTests(unittest.TestCase):
         producer = fixture_member("producer", name="bob")
         runner = staff.snapshot().by_path("page-owner")
         assert runner is not None
-        _ = write_config_fixture(conf.path("review_links"), "unrouted_alert_recipient=page-owner\n")
+        _ = staff.move_duty(staff.Duty.UNROUTED_ALERTS, runner.id)
+        _ = write_config_fixture(conf.path("review_links"), "unrouted_alert_recipient=unrouted-alerts\n")
         record = investigation.file(producer.id, "Why did the gate stop?", "Read the gate log.",
                                     waiting_why="The owner must complete the investigation.")
         ready = investigation.answer(record.owner, record.id, "The test failed. The repair is ready.")
@@ -365,6 +366,15 @@ class ReviewRepairsTests(unittest.TestCase):
                     return
                 fields = parse_qs(route.query)
                 snapshot = review_page.build_snapshot(case.root) if route.path in ('/fresh', review_page.PAGE_PATH) else None
+                if snapshot is not None and 'filed' in fields:
+                    key = fields['filed'][0]
+                    item = snapshot.records.get(key)
+                    url = review_page.card_url(key) if item is not None and item.type == review_items.ReviewType.CHANGE else ''
+                    self.send_response(200)
+                    self.send_header('Content-Type', 'application/json')
+                    self.end_headers()
+                    _ = self.wfile.write(json.dumps({'url': url}).encode())
+                    return
                 self.send_response(200)
                 self.send_header('Content-Type','text/html; charset=utf-8')
                 if snapshot is not None and 'body' in fields:
@@ -372,7 +382,15 @@ class ReviewRepairsTests(unittest.TestCase):
                 self.end_headers()
                 if snapshot is not None:
                     if 'body' in fields:
-                        _ = self.wfile.write(snapshot.body(fields['body'][0]))
+                        key = fields['body'][0]
+                        if fields.get('view') == ['card']:
+                            body = snapshot.linked_card(case.root, key)
+                            setup = (b'<head><script>const cardFetch=fetch;'
+                                     + b"window.fetch=(url,options)=>cardFetch(options?.method==='POST'?'/action':url,options);"
+                                     + b'</script>')
+                            _ = self.wfile.write(body.replace(b'<head>', setup, 1))
+                        else:
+                            _ = self.wfile.write(snapshot.body(key))
                     elif 'index' in fields:
                         _ = self.wfile.write(snapshot.index_response())
                     elif 'version' in fields:
@@ -409,8 +427,9 @@ class ReviewRepairsTests(unittest.TestCase):
                         delivery = change_page.finish_verdict_cleanup(saved.delivery, case.status)
                         change_page.deliver(delivery, case.status)
                     return
-                results.append(cast(list[str],json.loads(body)))
-                complete.set()
+                if self.path == '/results':
+                    results.append(cast(list[str],json.loads(body)))
+                    complete.set()
                 self.send_response(204)
                 self.end_headers()
 
@@ -598,7 +617,7 @@ window.fetch=(url,options)=>options?.method==='POST' ? nativeFetch(url,options) 
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_index_refresh_and_owner_constraints(self) -> None:
-        _ = self.case.question()
+        questions = [self.case.question(title) for title in ('Which layout should the page use?', 'How wide is the card?')]
         ready = self.case.legacy_investigation()
         _ = self.case.investigation(False)
         setup = '''<script>const nativeFetch=fetch;window.setInterval=()=>0;
@@ -636,9 +655,9 @@ window.fetch=(url,options={})=>nativeFetch(options.method==='POST'?'/action':'/f
  };
  try{
   check(Number(showCount('Done'))===0,'Done has no rows for these records.');
-  for(const [id,selected] of [['C1','all'],['C2','open']]){
+  for(const [key,selected] of QUESTION_CASES){
    await show('open');const before=count('open'),all=count('all');
-   const key='page-owner/'+id,row=document.querySelector('[data-key="'+key+'"]');
+   const row=document.querySelector('[data-key="'+key+'"]');
    row.querySelector('.list-toggle').click();await save(await readyReviewCard(row));
    await show(selected);await nativeFetch('/owner-answer?item='+encodeURIComponent(key));await refresh();
    check(count('open')===before && count('all')===all,
@@ -681,6 +700,7 @@ window.fetch=(url,options={})=>nativeFetch(options.method==='POST'?'/action':'/f
 })();'''
         probe = probe.replace('UNIT_OWNER', json.dumps(str(ready.owner))).replace(
             'UNIT_NAME', json.dumps(review_items.name(ready.owner, staff.snapshot())))
+        probe = probe.replace('QUESTION_CASES', json.dumps(list(zip(questions, ('all', 'open'), strict=True))))
         for width in (1440, 390):
             with self.subTest(width=width):
                 markup = review_page.render(self.case.root).decode().replace('<head>', '<head>'+setup, 1)
@@ -691,6 +711,7 @@ window.fetch=(url,options={})=>nativeFetch(options.method==='POST'?'/action':'/f
         decisions = self.case.decisions()
         question = self.case.question()
         ready = self.case.legacy_investigation()
+        completed = self.case.legacy_investigation()
         markup = review_page.render(self.case.root).decode()
         setup = '''<script>const nativeFetch=fetch;window.setInterval=()=>0;
 let allowReviewRefresh=Promise.resolve();
@@ -703,7 +724,7 @@ window.fetch=async(url,options={})=>{
 (async()=>{
  const failures=[],check=(ok,text)=>{if(!ok) failures.push(text);};
  const nextView=()=>new Promise(resolve=>document.querySelector('[data-review]').addEventListener('review-refreshed',resolve,{once:true}));
- const row=id=>document.querySelector('[data-key="page-owner/'+id+'"]');
+ const row=key=>document.querySelector('[data-key="'+key+'"]');
  const refresh=async()=>{const loaded=nextView();dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));await loaded;};
  const save=async(form,value)=>{
   const complete=new Promise(resolve=>{
@@ -721,6 +742,33 @@ window.fetch=async(url,options={})=>{
   const count=value=>Number(showCount(value));
   const counts=()=>['open','all'].map(count);
   const onList=async id=>(await nativeFetch('/validation-list?row='+id)).json();
+  const openChange=async id=>{
+   const frame=document.createElement('iframe');
+   frame.src='/console/review.html?'+new URLSearchParams({body:'page-owner/'+id,view:'card'});
+   const loaded=new Promise(resolve=>frame.addEventListener('load',resolve,{once:true}));
+   document.body.append(frame);await loaded;
+   const card=frame.contentDocument.querySelector('[data-review-card] [data-list-item]');
+   if(card?.dataset.key!=='page-owner/'+id) throw new Error('The change card did not load: '+id);
+   return {frame,card};
+  };
+  const saveChange=async({frame,card},outcome,words='')=>{
+   const form=card.querySelector('[data-review-form]');
+   form.elements.feedback.value=words;
+   const saved=new Promise((resolve,reject)=>{
+    const limit=setTimeout(()=>reject(new Error('The change card did not save: '+card.dataset.key)),8000);
+    frame.addEventListener('review-card-saved',()=>{clearTimeout(limit);resolve();},{once:true});
+   });
+   form.requestSubmit(form.querySelector('[value="'+outcome+'"]'));await saved;
+   frame.remove();
+  };
+  const changesStayOut=async expected=>{
+   for(const showValue of ['open','all']){
+    await show(showValue);
+    check(!document.querySelector('[data-list-item][data-type="change"]'),'Review '+showValue+' excludes changes.');
+   }
+   check(JSON.stringify(counts())===JSON.stringify(expected),'Change actions do not alter the Review counts.');
+   await show('open');
+  };
   const ask=async key=>{
    await show('open');
    const asked=()=>document.querySelector('[data-key="'+key+'"]');
@@ -737,64 +785,76 @@ window.fetch=async(url,options={})=>{
    await nativeFetch('/owner-answer?item='+encodeURIComponent(key));await refresh();
    check(!asked().hidden && asked().dataset.state==='Open','F021: the owner answer returns '+key);
   };
-  await ask('page-owner/C1');
-  row('C1').querySelector('.list-toggle').click();
-  const form=await readyReviewCard(row('C1'));
   check(count('Done')===0,'Done has no rows for these records.');
   const before=counts();
-  await save(form,'validate');
-  check(JSON.stringify(counts())===JSON.stringify(before.map(count=>count-1)),
-   'A save removes the validation from Open and All.');
-  check(!row('C1') || row('C1').hidden,'The saved check leaves Open.');
+  await saveChange(await openChange('C1'),'question','Check the next case.');
+  const waiting=await openChange('C1');
+  check(waiting.card.dataset.state==='Waiting','The change card waits for its owner answer.');
+  waiting.frame.remove();
+  await nativeFetch('/owner-answer?item=page-owner%2FC1');
+  const answered=await openChange('C1');
+  check(answered.card.dataset.state==='Open',
+   'The owner answer returns to the change card.');
+  await saveChange(answered,'validate');
+  await changesStayOut(before);
   await refresh();
-  check(!row('C1') || row('C1').hidden,'A refresh keeps the active check out of Open.');
-  check(JSON.stringify(counts())===JSON.stringify(before.map(count=>count-1)),
-   'F001: Refresh keeps the saved counts.');
-  await show('all');
-  check(!row('C1') || row('C1').hidden,'The saved check leaves All.');
+  await changesStayOut(before);
+  const active=await openChange('C1');
+  check(active.card.dataset.state==='Validating' && !active.card.querySelector('[value="validate"]'),
+   'The change card shows an active check and prevents a second check.');
+  active.frame.remove();
   const pending=await onList('C1');
   check(pending.kind==='Validation' && pending.owner==='page-owner' &&
    pending.detail.includes('review waiting on others') && pending.detail.includes('data-list-review-card') &&
    pending.started.includes('<time'),
    'The List shows the pending validation, its owner, and its start time.');
-  await show('open');
   await nativeFetch('/problem');await refresh();
-  check(!row('C1') || row('C1').hidden,'The problem stays out of Review Open.');
+  await changesStayOut(before);
+  const fault=await openChange('C1');
+  check(fault.card.dataset.state==='Open' && fault.card.textContent.includes('The spacing differs.'),
+   'The problem returns to the open change card.');
+  fault.frame.remove();
   const problem=await onList('C1');
   check(problem.kind==='Validation' && problem.detail.includes('Validation result') &&
    problem.detail.includes('The spacing differs.'),'The List shows the validation problem.');
-  row('C2').querySelector('.list-toggle').click();
-  const second=await readyReviewCard(row('C2'));await save(second,'validate');
-  const beforePass=counts();
+  await saveChange(await openChange('C2'),'validate');
   await nativeFetch('/passed');await refresh();
-  check(!row('C2') || row('C2').hidden,'A passed check stays out of Open.');
-  check(JSON.stringify(counts())===JSON.stringify(beforePass),'A passed check stays out of the Review counts.');
-  await show('all');
-  check(!row('C2') || row('C2').hidden,'A passed check stays out of All.');
+  await changesStayOut(before);
+  const success=await openChange('C2');
+  check(success.card.dataset.state==='Done' && !success.card.querySelector('[data-review-form]'),
+   'The passed change card is Done and has no form.');
+  success.frame.remove();
   const passed=await onList('C2');
   check(passed.kind==='Validation' && passed.verdict==='works' && !passed.detail.includes('Validation result'),
    'The saved validation passed without a problem.');
-  row('C3').querySelector('.list-toggle').click();
-  const third=await readyReviewCard(row('C3'));
-  const [openBeforeWorks,allBeforeWorks]=counts();
+  await saveChange(await openChange('C3'),'works');
+  const works=await openChange('C3');
+  check(works.card.dataset.state==='Done','Works completes the change card.');
+  works.frame.remove();
+  await changesStayOut(before);
+  row(COMPLETED_KEY).querySelector('.list-toggle').click();
+  const finished=await readyReviewCard(row(COMPLETED_KEY));
+  const [openBeforeRead,allBeforeRead]=counts();
   let resumeRefresh;
   allowReviewRefresh=new Promise(resolve=>{resumeRefresh=resolve;});
   try{
-   await save(third,'works');
-   check(!row('C3') || row('C3').hidden,'F010: Works leaves All');
+   await save(finished,'read');
    const [open,all]=counts();
-   check(open===openBeforeWorks-1 && all===allBeforeWorks-1,
+   check(open===openBeforeRead-1 && all===allBeforeRead-1,
     'F010: Save removes the completed item from the Open and All counts before refresh.');
-   await show('open');
-   check(!row('C3') || row('C3').hidden,'F010: Save removes the completed item from Open before refresh.');
+   for(const choice of ['open','all']){
+    await show(choice);
+    check(!row(COMPLETED_KEY) || row(COMPLETED_KEY).hidden,'F010: Save removes the completed item from '+choice);
+   }
   }finally{resumeRefresh();}
   for(let pass=0;pass<2;pass++){
    await refresh();
    for(const choice of ['open','all']){
-    await show(choice);check(!row('C3') || row('C3').hidden,'F010: refresh keeps Works hidden in '+choice);
+    await show(choice);check(!row(COMPLETED_KEY) || row(COMPLETED_KEY).hidden,
+     'F010: refresh keeps the completed item hidden in '+choice);
    }
    const [open,all]=counts();
-   check(open===openBeforeWorks-1 && all===allBeforeWorks-1,
+   check(open===openBeforeRead-1 && all===allBeforeRead-1,
     'F010: refresh keeps completed work out of the counts.');
   }
   const keys=QUESTION_KEYS;
@@ -824,7 +884,8 @@ window.fetch=async(url,options={})=>{
  await nativeFetch('/results',{method:'POST',body:JSON.stringify(failures)});
 })();'''
         probe = probe.replace('QUESTION_KEYS',json.dumps([question,*decisions,f'investigation/{ready.owner}/{ready.id}']))
-        probe = probe.replace('STAYS_OPEN', json.dumps(['page-owner/C1', decisions[0]]))
+        probe = probe.replace('COMPLETED_KEY', json.dumps(f'investigation/{completed.owner}/{completed.id}'))
+        probe = probe.replace('STAYS_OPEN', json.dumps([decisions[0]]))
         probe = probe.replace('UNIT_OWNER', json.dumps(str(ready.owner))).replace(
             'UNIT_NAME', json.dumps(review_items.name(ready.owner, staff.snapshot())))
         self.assertEqual(self.browser(markup,probe),[])
@@ -850,6 +911,19 @@ window.fetch=async(url,options={})=>{
   });
   observer.observe(page.body,{childList:true,subtree:true});
  });
+ const loadedCard=(frame,key)=>new Promise((resolve,reject)=>{
+  const limit=setTimeout(()=>{
+   frame.removeEventListener('load',checkCard);
+   reject(new Error('Card did not load: '+key+' at '+frame.contentWindow.location.href));
+  },8000);
+  function checkCard(){
+   const card=frame.contentDocument.querySelector('[data-review-card] [data-list-item]');
+   if(card?.dataset.key!==key) return;
+   clearTimeout(limit);frame.removeEventListener('load',checkCard);resolve(card);
+  }
+  frame.addEventListener('load',checkCard);
+  checkCard();
+ });
  try{
   const frame=[...document.querySelectorAll('iframe')].find(frame=>!frame.hidden);
   if(!frame.contentDocument.querySelector('[data-review]')) await new Promise(resolve=>frame.addEventListener('load',resolve,{once:true}));
@@ -863,6 +937,13 @@ window.fetch=async(url,options={})=>{
   for(const entry of cases){
    const legacy=document.createElement('iframe');legacy.src=entry.url;
    const loaded=new Promise(resolve=>legacy.addEventListener('load',resolve,{once:true}));document.body.append(legacy);await loaded;
+   if(entry.type==='change'){
+    const card=await loadedCard(legacy,entry.item);
+    check(card.dataset.type==='change' && card.dataset.state==='Open' &&
+     card.querySelector('.review-box-meta').textContent.includes('page-owner'),
+     'F012: the legacy link opens the change card with its owner.');
+    legacy.remove();continue;
+   }
    const page=legacy.contentDocument;await loadedView(page,entry.show);
    check(pressedChip('show',page).dataset.filterValue===entry.show,'F012: legacy Show '+entry.url);
    const visible=[...page.querySelectorAll('[data-list-item]')].filter(row=>!row.hidden);
@@ -884,7 +965,7 @@ window.fetch=async(url,options={})=>{
  await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
 })();'''.replace('OWNER',json.dumps(str(next(item.owner for item in review_items.read(self.case.root) if item.type == review_items.ReviewType.QUESTION))))
         cases = [{'url':'/console/changes.html#'+urlencode({'showrunner':'page-owner','row':'page-owner/C2'}),
-                  'show':'open','count':3,'type':'change','item':'page-owner/C2'},
+                  'type':'change','item':'page-owner/C2'},
                  {'url':'/console/changes.html?type=questions#'+urlencode({'showrunner':'page-owner','row':question_key}),
                   'show':'open','count':1,'type':'question','item':question_key}]
         cases.extend({'url':'/console/investigations.html#'+urlencode({'owner':ready.owner,'show':old}),
@@ -896,7 +977,7 @@ window.fetch=async(url,options={})=>{
                       {'url':'/console/investigations.html#'+urlencode({'owner':ready.owner}),
                        'show':'open','count':1,'type':'investigation','item':'','owner':str(ready.owner)},
                       {'url':'/console/changes.html?'+urlencode({'type':'changes','showrunner':'page-owner','row':'page-owner/C2'}),
-                       'show':'open','count':3,'type':'change','item':'page-owner/C2'},
+                       'type':'change','item':'page-owner/C2'},
                       {'url':'/console/questions.html#'+urlencode({'showrunner':'page-owner','row':question_key}),
                        'show':'open','count':1,'type':'question','item':question_key}))
         probe = probe.replace('CASES', json.dumps(cases))

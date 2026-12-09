@@ -43,7 +43,8 @@ from scripts.buildlog import treekey
 from scripts.buildlog.store import host_name
 from scripts.direct.wait_for_test_state import wait_until
 from scripts.copies import copies
-from scripts.lib import (build_folders, conf, conf_fixture, finished_output, process_group, removal_guard, scratch,
+from scripts.lib import folder_publication
+from scripts.lib import (build_folders, conf, conf_fixture, output_sweep_request, process_group, removal_guard, scratch,
                          session_folder, testing_folders, waiting_rows)
 from scripts.lib.build_copies import CopyQueuePosition
 from scripts.lib.build_copies_test_support import write_private_build_roots
@@ -89,6 +90,59 @@ def literal_config_key(node: ast.expr) -> str:
             parts.append(text)
         return "".join(parts)
     return ""
+
+
+# Split the search strings so this test does not match its own declarations.
+_OLD_MEMORY_ROOT = "/dev/" + "shm"
+_OLD_GATE_KEY = "roots." + "gate"
+_OLD_ROOT_READER = "configured_" + "gate_root"
+
+
+def old_root_references(checkout: Path) -> list[tuple[str, str]]:
+    memory, gate_key, root_reader = _OLD_MEMORY_ROOT, _OLD_GATE_KEY, _OLD_ROOT_READER
+    root_prefix, gate_name = gate_key.split(".")
+    computed_gate_key = re.compile(
+        rf'([\'\"]){root_prefix}\.\{{(\w+)\}}\1[^\n]*\n\s*for \2 in \([^\n]*([\'\"]){gate_name}\3')
+    excluded = {".git", "__pycache__", "docs", "node_modules", "target", "test-runs", "typecheck-venv"}
+    # The /tune order record names each tuned key with its order number. It reads no root.
+    order_record = Path("config/settings-orders.json")
+    source_suffixes = {".bash", ".conf", ".js", ".json", ".mjs", ".nix", ".py", ".rs", ".sh", ".toml",
+                       ".ts", ".yaml", ".yml", ".zsh"}
+    found: list[tuple[str, str]] = []
+    readers = {"value", "text", "number", "whole", "whole_upper_bound", "words", "origin", "values"}
+    tracked = subprocess.run(
+        ["git", "ls-files", "--cached", "--deduplicate", "-z"], cwd=checkout,
+        check=True, capture_output=True, timeout=TEST_HANG_GUARD_SECS,
+    )
+    for name in os.fsdecode(tracked.stdout).split("\0"):
+        if not name:
+            continue
+        relative = Path(name)
+        if excluded.intersection(relative.parts[:-1]):
+            continue
+        path = checkout / relative
+        is_source = (path.suffix in source_suffixes or relative.parts[0] == "config"
+                     or not path.suffix and os.access(path, os.X_OK))
+        if not is_source or relative == order_record or path.is_symlink() or not path.is_file():
+            continue
+        source = path.read_text(errors="replace")
+        for line in source.splitlines():
+            if memory in line or gate_key in line or root_reader in line:
+                found.append((relative.as_posix(), line.strip()))
+        for match in computed_gate_key.finditer(source):
+            found.append((relative.as_posix(), " ".join(match.group().split())))
+        if path.suffix == ".py" and root_prefix in source and gate_name in source:
+            lines = source.splitlines()
+            for call in ast.walk(ast.parse(source, filename=str(path))):
+                if not isinstance(call, ast.Call) or not isinstance(call.func, ast.Attribute) or call.func.attr not in readers:
+                    continue
+                keys = (call.args if call.func.attr == "values" else call.args[:1])
+                keys = [*keys, *(argument.value for argument in call.keywords if argument.arg == "key")]
+                for key in keys:
+                    value = literal_config_key(key)
+                    if (value == gate_key or value.startswith(gate_key + ".")) and gate_key not in lines[key.lineno - 1]:
+                        found.append((relative.as_posix(), ast.unparse(key)))
+    return found
 
 
 class GateFolderGuardTests(unittest.TestCase):
@@ -209,7 +263,7 @@ class GateFolderGuardTests(unittest.TestCase):
         _ = os.environ.pop("GUEST_REMOVAL_ROOT", None)
         _ = os.environ.pop("GUEST_REMOVAL_IDENTITY", None)
         guest_root = ContextVar("guest_removal_root", default=build_folders.NoGuestRemovalRoot.UNSET)
-        _ = self.enterContext(mock.patch.object(build_folders, "_guest_removal_root", guest_root))
+        _ = self.enterContext(mock.patch.object(folder_publication, "guest_removal_root", guest_root))
         build = root / "build"
         cases = (
             (root / "unmodeled", root / "gate-test-runs", root / "test-runs"),
@@ -269,19 +323,13 @@ class GateFolderGuardTests(unittest.TestCase):
             self.assertLess(longest, 104)
 
     def test_only_legacy_move_and_guest_isolation_name_the_old_roots(self) -> None:
-        # Split the search strings so this test cannot match its own declarations.
-        memory = "/dev/" + "shm"
-        gate_key = "roots." + "gate"
-        root_reader = "configured_" + "gate_root"
-        root_prefix, gate_name = gate_key.split(".")
-        computed_gate_key = re.compile(
-            rf'([\'\"]){root_prefix}\.\{{(\w+)\}}\1[^\n]*\n\s*for \2 in \([^\n]*([\'\"]){gate_name}\3')
+        memory, gate_key, root_reader = _OLD_MEMORY_ROOT, _OLD_GATE_KEY, _OLD_ROOT_READER
         checkout = Path(__file__).resolve().parents[2]
         # List 542 tip B removes these lines.
         move_worker = {
             ("config/build_folders.conf", f"{gate_key}={memory}"),
             ("scripts/lib/build_folders.py", f"def {root_reader}() -> Path:"),
-            ("scripts/lib/build_folders.py", f'return Path(_settings().text("{gate_key}"))'),
+            ("scripts/lib/build_folders.py", f'return Path(folder_publication.folder_settings().text("{gate_key}"))'),
             ("scripts/disks/cleanup_old_folders.py",
              f"gate = build_folders.{root_reader}() if mode is CleanupMode.MOVE_GATE_GIT else gate_protection_root()"),
             ("scripts/disks/cleanup_old_folders.py",
@@ -365,7 +413,7 @@ class GateFolderGuardTests(unittest.TestCase):
         }
         # Standalone gate operations use the configured root for publication locks.
         gate_publication = {
-            ("scripts/lib/build_folders.py", f'if "{gate_key}" in _settings().keys():'),
+            ("scripts/lib/build_folders.py", f'if "{gate_key}" in folder_publication.folder_settings().keys():'),
             ("scripts/lib/build_folders.py", f"root = {root_reader}().resolve()"),
             ("scripts/lib/test_build_folders.py", '_ = write_config_fixture(config, f"' + gate_key + r'={gate}\n")'),
         }
@@ -391,40 +439,23 @@ class GateFolderGuardTests(unittest.TestCase):
         allowed = (move_worker | guest_parent | guest_isolation | removal_isolation | move_fixtures
                    | main_fixtures | memory_mentions | aws_box | chrome_mentions | fixed_folders
                    | word_migration | gate_publication)
-        excluded = {".git", "__pycache__", "docs", "node_modules", "target", "test-runs", "typecheck-venv"}
-        # The /tune order record names each tuned key with its order number. It reads no root.
-        order_record = Path("config/settings-orders.json")
-        source_suffixes = {".bash", ".conf", ".js", ".json", ".mjs", ".nix", ".py", ".rs", ".sh", ".toml",
-                           ".ts", ".yaml", ".yml", ".zsh"}
-        found: list[tuple[str, str]] = []
-        readers = {"value", "text", "number", "whole", "whole_upper_bound", "words", "origin", "values"}
-        for directory, names, files in os.walk(checkout):
-            names[:] = [name for name in names if name not in excluded]
-            for name in files:
-                path = Path(directory) / name
-                relative = path.relative_to(checkout)
-                is_source = (path.suffix in source_suffixes or relative.parts[0] == "config"
-                             or not path.suffix and os.access(path, os.X_OK))
-                if path.is_symlink() or not is_source or relative == order_record:
-                    continue
-                source = path.read_text(errors="replace")
-                for line in source.splitlines():
-                    if memory in line or gate_key in line or root_reader in line:
-                        found.append((relative.as_posix(), line.strip()))
-                for match in computed_gate_key.finditer(source):
-                    found.append((relative.as_posix(), " ".join(match.group().split())))
-                if path.suffix == ".py" and root_prefix in source and gate_name in source:
-                    lines = source.splitlines()
-                    for call in ast.walk(ast.parse(source, filename=str(path))):
-                        if not isinstance(call, ast.Call) or not isinstance(call.func, ast.Attribute) or call.func.attr not in readers:
-                            continue
-                        keys = (call.args if call.func.attr == "values" else call.args[:1])
-                        keys = [*keys, *(argument.value for argument in call.keywords if argument.arg == "key")]
-                        for key in keys:
-                            value = literal_config_key(key)
-                            if (value == gate_key or value.startswith(gate_key + ".")) and gate_key not in lines[key.lineno - 1]:
-                                found.append((relative.as_posix(), ast.unparse(key)))
-        self.assertCountEqual(found, allowed)
+        self.assertCountEqual(old_root_references(checkout), allowed)
+
+    def test_old_root_scan_ignores_untracked_fixture_files(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        checkout = root / "checkout"
+        checkout.mkdir()
+        environment = fixture_git_environment(root)
+        setting = f"{_OLD_GATE_KEY}={_OLD_MEMORY_ROOT}"
+        _ = (checkout / "tracked.conf").write_text(setting + "\n")
+        for arguments in (("init", "-q"), ("add", "--", "tracked.conf")):
+            _ = subprocess.run(["git", *arguments], cwd=checkout, env=environment, check=True,
+                               capture_output=True, timeout=TEST_HANG_GUARD_SECS)
+        fixture = checkout / "temporary/fixture-config"
+        fixture.mkdir(parents=True)
+        _ = (fixture / "build_folders.conf").write_text(setting + "\n")
+        with mock.patch.dict(os.environ, environment, clear=True):
+            self.assertEqual(old_root_references(checkout), [("tracked.conf", setting)])
 
     def _remove_finished_build_output(self) -> None:
         from scripts.lib import finished_output
@@ -590,6 +621,7 @@ class GateFolderGuardTests(unittest.TestCase):
         }
         legacy = "roots." + "gate"
         protection = Path(__file__).resolve().parents[1] / "disks/cleanup_old_folders.py"
+        target_root = Path(__file__).resolve().parents[1] / "lib/build_folders.py"
         setting = cast(Callable[[dict[str, conf.Setting], str, conf.HostOverride], conf.Setting], getattr(conf, "_setting"))
         evidence = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="gate-key-probe-"))) / "reads"
         readers: set[int] = set()
@@ -638,7 +670,9 @@ class GateFolderGuardTests(unittest.TestCase):
                 if not scope or any(frame.name == scope for frame in stack):
                     if legacy_read:
                         caller = next(frame for frame in reversed(stack) if frame.filename != conf.__file__)
-                        if (caller.filename, caller.name) != (str(protection), "gate_protection_root"):
+                        # A read of an exact build target key is not a legacy read.
+                        if (caller.filename, caller.name) not in {(str(protection), "gate_protection_root"),
+                                                                  (str(target_root), "configured_target_gate_root")}:
                             with evidence.open("a", encoding="utf-8") as report:
                                 _ = report.write(f"{key} at {caller.filename}:{caller.lineno}\n")
                     if pid not in readers:
@@ -1374,7 +1408,7 @@ Path({str(marker)!r}).write_text(merge)
             with (self.subTest(branch=branch),
                   mock.patch.object(gate, "gate_production", side_effect=publish_legacy),
                   mock.patch.object(gate, "run_gate_suites", return_value=gate.GateRun((), 0, 0, tests_reused=True)),
-                  mock.patch.object(finished_output, "submit_unused_folder_sweep") as submit):
+                  mock.patch.object(output_sweep_request, "submit_unused_folder_sweep") as submit):
                 result = self.run_gate("--repo", str(checkout), "--merge-branch", branch)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertEqual(self.git(self.origin, "rev-parse", branch), self.git(checkout, "rev-parse", "HEAD"))
@@ -2223,8 +2257,17 @@ gate.run_gate_suites = fail_suites
         checkpoint = self.checkpoint_commit("checkpoint(fixture): grid fades")
         result = self.run_gate(checkpoint=checkpoint)
         self.assert_refused_before_gate(result)
+        self.assertIn("commits without a Change-Review line:", result.stderr)
         self.assertIn("checkpoint(fixture): grid fades: no Change-Review line", result.stderr)
         self.assertIn(change_review.HELD_NEXT_STEP, result.stderr)
+
+    def test_a_test_only_tip_passes_without_a_change_review_line(self) -> None:
+        self.write(self.unit / "scripts" / "hooks" / "test_added.py", SUITE_MODULE)
+        checkpoint = self.commit(self.unit, "Add a test", fixture_trailer=False)
+        _ = self.git(self.unit, "push", "origin", "unit-phase")
+        result = self.run_gate(checkpoint=checkpoint)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(checkpoint, self.git(self.origin, "rev-list", "integration"))
 
     def test_a_visible_checkpoint_without_an_image_is_refused_before_the_merge(self) -> None:
         line = "Change-Review: The grid fades | Open Hana | The grid appears"
@@ -2347,7 +2390,7 @@ gate.run_gate_suites = fail_suites
         self.assertEqual(self.git(self.checkout, "rev-list", "--parents", "-n", "1", "HEAD").split(),
                          [head, self.base, self.checkpoint])
         message = self.git(self.checkout, "log", "-1", "--format=%B")
-        self.assertIn(f"Merge fixture phase-2 ({self.checkpoint}) into integration", message)
+        self.assertIn(f"Merge fixture l2 ({self.checkpoint}) into integration", message)
         self.assertIn("Fixture checkpoint gate.", message)
         starts = [row for row in self.module_events() if row["event"] == "start"]
         self.assertCountEqual([(row["suite"], row["module"]) for row in starts],
@@ -2400,7 +2443,7 @@ gate.run_gate_suites = fail_suites
 
         arguments = ["--repo", str(self.checkout), "--merge-branch", "integration",
                      "--unit-branch", "unit-phase", "--checkpoint", self.checkpoint,
-                     "--previous-checkpoint", self.base, "--unit", "fixture", "--phase", "phase-2",
+                     "--previous-checkpoint", self.base, "--unit", "fixture", "--phase", "l2",
                      "--body", "Fixture checkpoint gate.",
                      "--main-repo", str(self.main),
                      "--ssh", str(self.bin / "ssh"), "--production", "quiet"]

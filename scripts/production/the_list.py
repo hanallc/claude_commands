@@ -54,13 +54,14 @@ from scripts.production import issues, list_exchange, new_item_answer
 from scripts.production import delivery_state, goal, investigation, queue_order, record_store, repeat_rule, session_pane, staff
 from scripts.production import update_registration
 from scripts.review_links import list_draft, new_item_dialog, page_frame, picture_links, question_path, question_record
-from scripts.review_links.review_items import LegacyValidationLog, ValidationLogStart
+from scripts.review_links import question_answers, review_keys as change_keys
+from scripts.review_links.validation_log import LegacyValidationLog, ValidationLogStart
 
 
 if TYPE_CHECKING:
     from scripts.notify import review
     from scripts.production import change_routing
-    from scripts.review_links import change_page, review_items, review_submissions
+    from scripts.review_links import review_submissions
 
 
 class ListError(ValueError):
@@ -1234,12 +1235,26 @@ def _added_review_link(added: ItemChange) -> str:
     evidence = added.what.fields.get("evidence", "").partition("\n")[0]
     try:
         url = urlsplit(evidence)
-        jumps = parse_qs(url.fragment).get("jump", [])
-        if url.path != "/console/review.html" or len(jumps) != 1:
-            return ""
-        return jumps[0]
+        if url.path == "/console/review.html":
+            keys = parse_qs(url.fragment).get("jump", [])
+            return keys[0] if len(keys) == 1 else ""
+        if url.path == "/console/":
+            fields = parse_qs(url.query)
+            places = fields.get(new_item_dialog.CONSOLE_PLACE_PREFIX + "studio", [])
+            if fields.get("page") != ["studio"] or len(places) != 1:
+                return ""
+            place = urlsplit(places[0])
+            if (place.scheme or place.netloc) and (place.scheme, place.netloc) != (url.scheme, url.netloc):
+                return ""
+            url = place
+        if url.path == new_item_dialog.STUDIO_CARD_PATH:
+            fields = parse_qs(url.query, keep_blank_values=True)
+            keys = fields.get("body", [])
+            if fields.keys() == {"body"} and len(keys) == 1:
+                return keys[0]
     except ValueError:
         return ""
+    return ""
 
 
 def original_question_link(item: ListItem) -> str:
@@ -2740,7 +2755,7 @@ def _read_legacy_note(note: str, source: str, number: int, read_schedule: Callab
         return note
 
 
-def _request_id(value: object) -> str:
+def request_id(value: object) -> str:
     if not isinstance(value, str) or not value or any(char.isspace() for char in value):
         raise ListError("enter a request ID without spaces")
     return value
@@ -2752,8 +2767,8 @@ def _question_id(value: object) -> str:
     return value
 
 
-def _request_fields(request: PageRequest) -> dict[str, str]:
-    fields = {"request": _request_id(request.request), "action": request.action, "words": request.words, "form_words": request.form_words}
+def request_fields(request: PageRequest) -> dict[str, str]:
+    fields = {"request": request_id(request.request), "action": request.action, "words": request.words, "form_words": request.form_words}
     if request.parked_until is not NoTimestamp.UNSET:
         fields["parked_until"] = question_path.write_later(later_value(request.parked_until))
     return fields
@@ -2770,7 +2785,7 @@ def _log_content(content: LogContent) -> dict[str, object]:
     if isinstance(content, LegacyFieldChange):
         return {"note": content.note}
     if isinstance(content, PageParkingChange):
-        return {"action": content.action, "fields": _log_fields(content.fields), "request": _request_id(content.request)}
+        return {"action": content.action, "fields": _log_fields(content.fields), "request": request_id(content.request)}
     if isinstance(content, OwnerUpdateChange):
         return {"action": content.action, "fields": _log_fields(content.fields), "owner_update": True}
     if isinstance(content, FieldChange):
@@ -2813,7 +2828,7 @@ def _log_content(content: LogContent) -> dict[str, object]:
     if isinstance(content, GoNotDelivered):
         return {"action": "Go not delivered", "ask": _stored_ask(content.ask), "recipient": content.recipient}
     if isinstance(content, PageFeedback):
-        fields: dict[str, object] = {**_request_fields(content.key())}
+        fields: dict[str, object] = {**request_fields(content.key())}
         fields.update(state=content.state, alerted_to=content.alerted_to)
         if isinstance(content.read_update, UnreadUpdate):
             fields["read_update"] = content.read_update.fingerprint
@@ -2831,11 +2846,11 @@ def _log_content(content: LogContent) -> dict[str, object]:
             fields["priority"] = {"save": content.priority.save, "delivery_key": content.priority.delivery_key.value}
         return {"feedback": fields}
     if isinstance(content, QuestionRequestReceipt):
-        return {"receipt": {**_request_fields(content.request), "question_id": _question_id(content.question_id),
+        return {"receipt": {**request_fields(content.request), "question_id": _question_id(content.question_id),
                             **({"followup": True} if content.followup else {})}}
     if isinstance(content, UnparkNoChangeReceipt):
-        return {"receipt": {**_request_fields(content.request), "unpark_no_change": content.reason.value}}
-    return {"receipt": _request_fields(content)}
+        return {"receipt": {**request_fields(content.request), "unpark_no_change": content.reason.value}}
+    return {"receipt": request_fields(content)}
 
 
 def _read_field_change(action: Literal["Added", "Updated", "Parked", "Closed"], raw: object, number: int,
@@ -2887,11 +2902,11 @@ def _read_log_line(line: str, number: int, read_schedule: Callable[[object], Sch
             case {"note": str(note)} if len(fields) == 1:
                 content = _read_legacy_note(note, source, number, read_schedule)
             case {"note": str(note), "image_answer": {"key": str(key), "producer": str(producer)}} if len(fields) == 2:
-                return ImageAnswerChange(_required_time(time), note, source, _request_id(key),
+                return ImageAnswerChange(_required_time(time), note, source, request_id(key),
                                           staff_id(producer, "image answer producer"))
             case {"action": "Parked", "fields": values, "request": request} if len(fields) == 3:
                 parking = _read_field_change("Parked", values, number, read_schedule)
-                content = PageParkingChange("Parked", parking.fields, _request_id(request))
+                content = PageParkingChange("Parked", parking.fields, request_id(request))
             case {"action": "Updated", "fields": values, "owner_update": True} if len(fields) == 3:
                 update = _read_field_change("Updated", values, number, read_schedule)
                 content = OwnerUpdateChange("Updated", update.fields)
@@ -3875,36 +3890,6 @@ def _producer_records(keeper: staff.StaffId, producer: staff.StaffId, *, include
     return ProducerListRead(items, incomplete=ProducerRecordOmission.UNREADABLE in results)
 
 
-@dataclass(frozen=True)
-class WaitingForAnswer:
-    """Each unanswered question reached the producer or has a live or scheduled send."""
-
-
-@dataclass(frozen=True)
-class QuestionAttention:
-    failed: frozenset[str] = frozenset()
-
-
-def question_visibility(keeper: staff.StaffId, item: ListItem,
-                        status: change_page.DeliveryStatus) -> WaitingForAnswer | QuestionAttention:
-    """Read the published state of each unanswered question."""
-    from scripts.review_links import change_page
-
-    unanswered = tuple(question for question in item.questions if question.answer is None)
-    if not unanswered:
-        return WaitingForAnswer() if _native_answer_pending(item) else QuestionAttention()
-    waiting = (item.question_kind is NoQuestionItem.ORDINARY
-               or not question_can_mark_read(item, unread_answer_ids(item)))
-    failed: set[str] = set()
-    for question in unanswered:
-        target = list_question_target(keeper, item, question.recipient_id(keeper))
-        delivery = change_page.published_question_delivery_view(status, target.saved(question))
-        waiting &= delivery.state.waits
-        if delivery.state is delivery_state.QuestionSendState.FAILED:
-            failed.add(question.question_id)
-    return WaitingForAnswer() if waiting else QuestionAttention(frozenset(failed))
-
-
 _LINK_CYCLE = "dependencies must not form a cycle"
 
 
@@ -4506,8 +4491,19 @@ def refusal_still_open_in_studio(record: update_registration.QuestionRecord) -> 
     return saved is not None and has_open_question_to_nate(saved[1])
 
 
+def _read_list_question_source(owner: staff.StaffId, filename: str, members: staff.StaffSnapshot
+                               ) -> update_registration.QuestionRecord | update_registration.MissingStaffQuestion:
+    try:
+        return update_registration.read_filed_staff_question(owner, filename, members)
+    except FileNotFoundError:
+        return update_registration.MissingStaffQuestion.ABSENT
+    except (OSError, ValueError, update_registration.RegistrationFailure) as error:
+        raise ListError(f"Cannot read the source question. {error}") from error
+
+
 @contextmanager
-def _studio_refusal(keeper: staff.StaffId, identity: str, enabled: bool
+def _studio_refusal(keeper: staff.StaffId, identity: str, enabled: bool, *,
+                    close_moved: bool = False, allow_unreadable: bool = False
                     ) -> Generator[update_registration.QuestionRecord | None]:
     prompt = _refusal_prompt(load(keeper, identity)) if enabled else None
     if prompt is None:
@@ -4519,21 +4515,48 @@ def _studio_refusal(keeper: staff.StaffId, identity: str, enabled: bool
     with update_registration.wrap_question_locks(owner):
         members = staff.snapshot()
         try:
-            record = update_registration.read_filed_staff_question(owner, filename, members)
-        except FileNotFoundError:
-            record = update_registration.MissingStaffQuestion.ABSENT
+            record = _read_list_question_source(owner, filename, members)
+        except ListError as error:
+            if not allow_unreadable:
+                raise
+            print(f"Studio close {identity}: {error}", file=sys.stderr)
+            yield None
+            return
         if (not isinstance(record, update_registration.QuestionRecord)
                 or "permission_refusals" not in record.item or record.status != "open"
                 or update_registration.staff_question_exchange_id(record.item) != episode):
             yield None
             return
         linked = refusal_studio_item(record, require_receipt=False)
-        if (linked is None or not same_destination(linked[0], investigation.ListDestination(keeper, linked[1].number))
-                or linked[1].id != identity or _refusal_prompt(linked[1]) != prompt):
+        at_item = (linked is not None and same_destination(linked[0], investigation.ListDestination(keeper, linked[1].number))
+                   and linked[1].id == identity and _refusal_prompt(linked[1]) == prompt)
+        if not at_item and not close_moved:
             yield None
             return
         yield record
-        update_registration.file_studio_refusal_end(record, members)
+        if at_item:
+            update_registration.file_studio_refusal_end(record, members)
+
+
+def close_refusal_from_for_you(owner: staff.StaffId, filename: str, episode: str) -> None:
+    """Close the refusal shown on the card and its Studio item if it has one."""
+    with update_registration.wrap_question_locks(owner):
+        record = _read_list_question_source(owner, filename, staff.snapshot())
+        if (not isinstance(record, update_registration.QuestionRecord) or "permission_refusals" not in record.item
+                or update_registration.staff_question_exchange_id(record.item) != episode):
+            raise ListError("The refusal question changed. Refresh For you.")
+        if record.status == "closed":
+            return
+        saved = refusal_studio_item(record, require_receipt=False)
+        prompt = (update_registration.staff_question_source_key(record), episode)
+        if saved is not None and saved[1].state is not ItemState.CLOSED and _refusal_prompt(saved[1]) == prompt:
+            _ = close(saved[0].keeper, saved[1].id, "Closed in For you.", source=PAGE_SOURCE)
+            return
+        try:
+            with update_registration.save_studio_refusal_end(record, now(), PAGE_SOURCE):
+                pass
+        except update_registration.RegistrationFailure as error:
+            raise ListError(str(error)) from error
 
 
 _NO_ACKNOWLEDGED_EXCHANGES: frozenset[ReturnedAnswerId] = frozenset()
@@ -5268,8 +5291,6 @@ def file_investigation_report(
     route: review_submissions.ListFilingRoute | review_submissions.NoListFiling,
     reservation: Path | NextNumber, source: str,
 ) -> investigation.ListDestination:
-    from scripts.review_links import review_items
-
     if isinstance(route, dict):
         keeper, owner, producer, unit = route['keeper'], route['owner'], route['producer'], route['unit']
         source = route['source']
@@ -5279,7 +5300,7 @@ def file_investigation_report(
         previous = pending.destination if isinstance(pending, investigation.PendingListMove) else investigation.NoListDestination.ABSENT
         report_recipients = report_route(owner, members, destination=previous)
         keeper, producer, unit = report_recipients.keeper, report_recipients.producer, report_recipients.unit
-    report = report_from_investigation(record, report_kind, review_items.investigation_record_key(record))
+    report = report_from_investigation(record, report_kind, investigation.investigation_record_key(record))
     if isinstance(record.list_move, investigation.PendingListMove):
         return file_report(keeper, report, record.title, owner=owner, producer=producer, unit=unit,
                            source=source, reservation=record.list_move,
@@ -5495,7 +5516,7 @@ def apply_linked_change_fault(keeper: staff.StaffId, identity: str, key: str, at
     receipt = PageRequest('change-verdict:' + attempt, ReportVerdict.NOT_FIXED, '')
     with store.locked():
         item = load(keeper, identity)
-        if _previous_page_request(item, receipt) is not NoPageRequest.ABSENT:
+        if previous_page_request(item, receipt) is not NoPageRequest.ABSENT:
             sync_folder(store.folder())
             return
         _open(item)
@@ -5720,7 +5741,7 @@ def _change_locked(keeper: staff.StaffId, identity: str, edit: Callable[[ListIte
                 raise ListError("an item notice needs words")
             request = PageRequest(page_action.request, page_action.action, page_action.words, page_action.form_words,
                                   page_action.parked_until)
-        if isinstance(request, PageRequest) and _previous_page_request(item, request) is not NoPageRequest.ABSENT:
+        if isinstance(request, PageRequest) and previous_page_request(item, request) is not NoPageRequest.ABSENT:
             return UnchangedEdit(item)
         moment = now()
         changed = edit(item, moment)
@@ -7794,12 +7815,12 @@ def save_sequence_add(keeper: staff.StaffId, identity: str, request: PageRequest
             added = load(keeper, f"L{number}")
         except (ListError, OSError, UnicodeError):
             raise ListError(f"Item {number} does not exist.") from None
-        if _previous_page_request(added, request) is not NoPageRequest.ABSENT:
+        if previous_page_request(added, request) is not NoPageRequest.ABSENT:
             return item
         anchor = None
         if order is LinkOrder.RELATED:
             readable = tuple(_readable_sequence_members(keeper, sorted(column, key=lambda member: member != item.number)))
-            if any(_previous_page_request(member, request) is not NoPageRequest.ABSENT for member in readable):
+            if any(previous_page_request(member, request) is not NoPageRequest.ABSENT for member in readable):
                 return item
             anchor = next(iter(readable), None)
         links, _ = folder_sequence_links(keeper)
@@ -7871,7 +7892,7 @@ def save_sequence_unlink(keeper: staff.StaffId, identity: str, request: PageRequ
         owners = {link.item for link in changed_links}
         items = {owner: load(keeper, f"L{owner}") for owner in sorted(owners)}
         saved = {owner for owner, item in items.items()
-                 if _previous_page_request(item, request) is not NoPageRequest.ABSENT}
+                 if previous_page_request(item, request) is not NoPageRequest.ABSENT}
         if saved:
             # Check saved changes, then restore the previous view for the stale request check.
             saved_links = {link for link in changed_links if link.item in saved}
@@ -8417,18 +8438,27 @@ def reserve_change_backfill_numbers(keeper: staff.StaffId, count: int, occupied:
     return numbers
 
 
-def change_backfill_routes(owners: Iterable[staff.StaffId], keeper: staff.StaffId,
-                           members: staff.StaffSnapshot) -> dict[staff.StaffId, ReportRoute]:
+class _PreparedChangeBackfillItem(TypedDict):
+    identity: str
+    created: str
+    text: str
+
+
+def change_backfill_item_builders(owners: Iterable[staff.StaffId], keeper: staff.StaffId,
+                                  members: staff.StaffSnapshot
+                                  ) -> dict[staff.StaffId, Callable[[int, str, str, str, str], _PreparedChangeBackfillItem]]:
+    """Check each route before reserving List numbers."""
     routes = {owner: report_route(owner, members) for owner in owners}
     if any(route.keeper != keeper for route in routes.values()):
         raise ListError("The List keeper changed during backfill.")
     _require_active_producers((route.producer for route in routes.values()), members)
-    return routes
+    return {owner: partial(_prepare_change_backfill_item, owner=owner, route=route) for owner, route in routes.items()}
 
 
-def prepare_change_backfill_item(number: int, title: str, owner: staff.StaffId, key: str, kind: ItemType,
-                                 source: str, route: ReportRoute) -> ListItem:
-    return replace(_change_item(number, title, owner, key, source, kind, route), unread_since=NoTimestamp.UNSET)
+def _prepare_change_backfill_item(number: int, title: str, key: str, kind: str, source: str, *,
+                                  owner: staff.StaffId, route: ReportRoute) -> _PreparedChangeBackfillItem:
+    item = replace(_change_item(number, title, owner, key, source, ItemType(kind), route), unread_since=NoTimestamp.UNSET)
+    return {"identity": item.id, "created": _time_text(item.opened), "text": change_backfill_item_text(item)}
 
 
 def change_backfill_item_text(item: ListItem) -> str:
@@ -8442,10 +8472,6 @@ def change_backfill_item_path(keeper: staff.StaffId, identity: str) -> Path:
     if path.is_symlink():
         raise ListError(f"{path}: expected a regular List item")
     return path
-
-
-def change_backfill_item_created(item: ListItem) -> str:
-    return _time_text(item.opened)
 
 
 @dataclass(frozen=True)
@@ -8485,6 +8511,47 @@ def change_backfill_reverse_text(row: ScannedListRow, keys: Sequence[str], sourc
             for key in keys)
     _validate_review_keys(reviews)
     return _replace_list_fields(after, note, {"reviews": json.dumps(reviews, ensure_ascii=False)}).encode()
+
+
+@dataclass(frozen=True)
+class ChangeBackfillRecord:
+    """Give Review the fields and operations for one saved List item."""
+
+    row: ScannedListRow
+
+    @property
+    def destination(self) -> investigation.ListDestination:
+        return self.row.destination
+
+    @property
+    def keeper(self) -> staff.StaffId:
+        return self.row.keeper
+
+    @property
+    def reviews(self) -> tuple[str, ...]:
+        return self.row.item.reviews
+
+    @property
+    def created(self) -> str:
+        return _time_text(self.row.item.opened)
+
+    def link_stamp(self, key: str) -> ChangeBackfillLinkStamp:
+        return change_backfill_link_stamp(self.row.item, key)
+
+    def reverse_text(self, keys: Sequence[str], source: str, *, restore: bool) -> bytes:
+        return change_backfill_reverse_text(self.row, keys, source, restore=restore)
+
+
+@dataclass(frozen=True)
+class ChangeBackfillRecords:
+    items: Mapping[str, ChangeBackfillRecord]
+
+    def referenced_numbers(self) -> set[int]:
+        return change_backfill_referenced_numbers(record.row for record in self.items.values())
+
+
+def change_backfill_records() -> ChangeBackfillRecords:
+    return ChangeBackfillRecords({identity: ChangeBackfillRecord(row) for identity, row in change_item_records().items()})
 
 
 def _picture_referenced_numbers() -> set[int]:
@@ -8613,9 +8680,7 @@ def _scan_change_links(keys: Collection[str]) -> tuple[ScannedListRow, ...]:
 def _assign_review_keys(store: record_store.NumberedRecords, identity: str, keys: tuple[str, ...],
                         rows: tuple[ScannedListRow, ...] | None = None) -> Generator[None]:
     """Move change review keys while the caller holds the destination and item locks."""
-    from scripts.review_links import change_page
-
-    assigned = dict.fromkeys(key for key in keys if change_page.change_review.split_row_key(key) is not None)
+    assigned = dict.fromkeys(key for key in keys if change_keys.split_row_key(key) is not None)
     if not assigned:
         yield
         return
@@ -8659,14 +8724,12 @@ def remap_change_item_keys(names: change_routing.ListRowRemap,
                            original_keys: Mapping[str, str],
                            locks: ExitStack | None) -> dict[Path, bytes]:
     """Prepare List updates for the same write that moves the change rows."""
-    from scripts.review_links import change_page
-
     if locks is not None:
         _ = locks.enter_context(record_store.list_destination_lock())
 
     # Check every old key, including a dropped duplicate that has no retained holder.
     required_keys = original_keys.keys() | {
-        f"{path.stem.removeprefix(change_page.change_review.PREFIX)}/{row}"
+        f"{path.stem.removeprefix(change_keys.CHANGE_LIST_PREFIX)}/{row}"
         for path, rows in names.rows.items() for row in rows
     }
     records = _scan_change_links(required_keys)
@@ -8830,7 +8893,7 @@ def _require_filed_close_before_conversion(keeper: staff.StaffId, item: ListItem
         raise ListError(refusal)
     _, owner, filename = source.key.split("/", 2)
     members = staff.snapshot()
-    record = update_registration.read_filed_staff_question(staff_id(owner, "question owner"), filename, members)
+    record = _read_list_question_source(staff_id(owner, "question owner"), filename, members)
     if isinstance(record, update_registration.QuestionRecord):
         withdrawal = update_registration.list_question_withdrawal(record)
         if isinstance(withdrawal, update_registration.ListQuestionWithdrawal):
@@ -8909,8 +8972,11 @@ def park(keeper: staff.StaffId, identity: str, until: Parking, *, source: str,
         elif isinstance(notice, PageItemNotice):
             require_active_parking(until, moment)
         _open(item)
-        if until is ParkUntilDelivered.DELIVERED and item.state is ItemState.DELIVERED:
-            raise ListError("This item is already delivered.")
+        if until is ParkUntilDelivered.DELIVERED:
+            if is_refusal_question(item):
+                raise ListError("Choose a time for this question.")
+            if item.state is ItemState.DELIVERED:
+                raise ListError("This item is already delivered.")
         schedule = _remove_schedule(item.schedule, schedule_scope, expected_schedule)
         if isinstance(schedule, ScheduledSeries):
             return replace(item, schedule=schedule)
@@ -9273,19 +9339,25 @@ def close(keeper: staff.StaffId, identity: str, words: str, *, source: str,
             source = assigned_to.member.name
 
     def save_close(action: CloseWithoutRunSkip | SkipScheduledQuestionRun = CloseWithoutRunSkip.ORDINARY) -> ListItem:
-        studio_refusal = source == PAGE_SOURCE and is_refusal_question(load(keeper, identity))
+        refusal_prompt = _refusal_prompt(load(keeper, identity)) if source == PAGE_SOURCE else None
+        studio_refusal = refusal_prompt is not None
 
         def edit(item: ListItem, moment: datetime) -> ListItem:
             skips_run = isinstance(action, SkipScheduledQuestionRun)
+            if studio_refusal and _refusal_prompt(item) != refusal_prompt:
+                raise ListError("The refusal question changed. Open the item again.")
             if isinstance(action, SkipScheduledQuestionRun):
                 if (item.question_kind is not QuestionItemKind.TO_NATE
                         or item.native_question != NativeQuestionItem(QuestionItemKind.TO_NATE, action.source_key)):
                     raise ListError("The source question changed. Try the close again.")
             if isinstance(item.question_kind, QuestionItemKind):
-                if studio_refusal and is_refusal_question(item):
+                if studio_refusal:
                     _require_question_move(item, QuestionMove.CLOSE_WITHOUT_ANSWER, ItemState.CLOSED)
                     schedule = _remove_schedule(item.schedule, schedule_scope, expected_schedule, words=words)
-                    return _closed_item(item, moment, words, source, schedule)
+                    closed = _closed_item(item, moment, words, source, schedule)
+                    if studio_remove and refusal is None and closed.state is ItemState.CLOSED:
+                        closed = _with_marks(closed, closed.marks - {ItemMark.NEEDS_ME})
+                    return closed
                 if studio_remove:
                     raise ListError("You cannot close a question from the Studio.")
                 if item.question_kind is QuestionItemKind.FROM_NATE:
@@ -9325,7 +9397,8 @@ def close(keeper: staff.StaffId, identity: str, words: str, *, source: str,
             return FieldChange("Closed", fields)
 
         access = AllItems.INCLUDED if isinstance(assigned_to, ListCloseCaller) else assigned_to
-        with _studio_refusal(keeper, identity, studio_refusal) as refusal:
+        with _studio_refusal(keeper, identity, studio_refusal, close_moved=True,
+                             allow_unreadable=studio_remove) as refusal:
             result = _change(keeper, identity, edit, close_event, source, unread=False, page_action=notice,
                              assigned_to=access, question_move=(QuestionMove.CLOSE_WITHOUT_ANSWER if studio_refusal
                                  else QuestionMove.CLOSE), refusal=refusal)
@@ -10018,7 +10091,7 @@ def reply_chip(*, open_question: bool = False, open_followup: bool = False, unre
 
 def has_open_question(item: ListItem) -> bool:
     """Check if a List question or a native question item waits for an answer to nate."""
-    return any(question.answer is None for question in item.questions) or _native_answer_pending(item)
+    return any(question.answer is None for question in item.questions) or native_answer_pending(item)
 
 
 def has_open_question_to_nate(item: ListItem) -> bool:
@@ -10057,7 +10130,7 @@ def asked_after_park(item: ListItem) -> bool:
                for question in item.questions)
 
 
-def _native_answer_pending(item: ListItem) -> bool:
+def native_answer_pending(item: ListItem) -> bool:
     """Check if a working native question item waits for a producer answer to nate."""
     return item.state is ItemState.WORKING and any(
         exchange.direction is list_exchange.Direction.ANSWER_TO_NATE
@@ -10209,7 +10282,7 @@ def _validate_page_source(source: str, *, origin: PageNoticeOrigin = PageNoticeO
 
 
 def _read_page_activity(fields: dict[str, object], source: str, *, receipt: bool) -> PageActivity:
-    request = _request_id(fields.get("request"))
+    request = request_id(fields.get("request"))
     words, form_words = fields.get("words"), fields.get("form_words", "")
     action = fields.get("action")
     if not isinstance(words, str) or not isinstance(form_words, str):
@@ -10297,18 +10370,18 @@ def feedback_requests(item: ListItem) -> dict[str, PageFeedback]:
 
 def has_park_receipt(item: ListItem, request: str) -> bool:
     """Check whether this exact Park request saved."""
-    saved = _page_requests(item).get(_request_id(request))
+    saved = _page_requests(item).get(request_id(request))
     return isinstance(saved, (PageRequest, PageFeedback)) and saved.action == "park"
 
 
 def has_mark_read_receipt(item: ListItem, request: str, words: str) -> bool:
     """Check the saved action and words for this Mark read."""
-    return _previous_page_request(item, PageRequest(request, "read", words)) is not NoPageRequest.ABSENT
+    return previous_page_request(item, PageRequest(request, "read", words)) is not NoPageRequest.ABSENT
 
 
 def remove_receipt(item: ListItem, request: str) -> PageRequest | PageFeedback | NoPageRequest:
     """Find the receipt even if Remove saved without a notice."""
-    saved = _page_requests(item).get(_request_id(request))
+    saved = _page_requests(item).get(request_id(request))
     if isinstance(saved, (PageRequest, PageFeedback)) and saved.action == "remove":
         return saved
     return NoPageRequest.ABSENT
@@ -10316,7 +10389,7 @@ def remove_receipt(item: ListItem, request: str) -> PageRequest | PageFeedback |
 
 def unpark_no_change_reason(item: ListItem, request: str) -> UnparkNoChangeReason:
     """Read the original reason from an Unpark receipt."""
-    saved = _page_requests(item).get(_request_id(request))
+    saved = _page_requests(item).get(request_id(request))
     if isinstance(saved, UnparkNoChangeReceipt):
         return saved.reason
     if isinstance(saved, PageRequest) and saved.action == "unpark":
@@ -10363,10 +10436,8 @@ def _publish_priority_words(store: record_store.NumberedRecords, item: ListItem,
 
 def _prepare_priority_words(store: record_store.NumberedRecords, item: ListItem,
                             request: str, words: str) -> tuple[ListItem, PageFeedback]:
-    from scripts.review_links import change_page
-
     notice = _action_words_feedback(item, request, item.producer, words)
-    key = staff.PriorityRequestKey(change_page.review_delivery_key(store.path(item.id), item.id, notice.request))
+    key = staff.PriorityRequestKey(change_keys.review_delivery_key(store.path(item.id), item.id, notice.request))
     prepared = replace(notice, priority=PriorityWordsRequest(PriorityWordsSave.PREPARED, key))
     return _publish_priority_words(store, item, prepared, NoPageRequest.ABSENT), prepared
 
@@ -10432,9 +10503,9 @@ def recover_priority_words(keeper: staff.StaffId, identity: str, request: str, *
         return _settle_priority_words(store, item, notice, staff.RefuseUnappliedPriority.REQUEST)
 
 
-def _previous_page_request(
+def previous_page_request(
         item: ListItem, request: PageRequest) -> PageActivity | NoPageRequest:
-    previous = _page_requests(item).get(_request_id(request.request), NoPageRequest.ABSENT)
+    previous = _page_requests(item).get(request_id(request.request), NoPageRequest.ABSENT)
     if previous is not NoPageRequest.ABSENT:
         if isinstance(previous, PageFeedback) and previous.action == "read":
             # A Mark read notice keeps the page words in form_words.
@@ -10470,7 +10541,7 @@ def _save_page_request(store: record_store.NumberedRecords, keeper: staff.StaffI
         _save(store, item)
     except AtomicDurabilityUnconfirmed:
         published = load(keeper, item.id)
-        if _previous_page_request(published, request) is NoPageRequest.ABSENT:
+        if previous_page_request(published, request) is NoPageRequest.ABSENT:
             raise
         return published
     return item
@@ -10517,7 +10588,7 @@ class ListQuestionReceiver:
 
 
 @dataclass(frozen=True)
-class _ListQuestionStore:
+class ListQuestionStore:
     keeper: staff.StaffId
     ask_request: PageRequest | NoPageRequest = NoPageRequest.ABSENT
     answerer: _QuestionAnswerer | NoQuestionAnswerer = NoQuestionAnswerer.ABSENT
@@ -10702,113 +10773,6 @@ class ListQuestionRouting:
         return self._check_available(member)
 
 
-def _require_question_receiver(shown: ListQuestionSignature | ListQuestionRoute, receiver: ListQuestionReceiver) -> None:
-    if shown is not ListQuestionRoute.CURRENT and shown != receiver.signature:
-        raise question_record.AnswerRefused("The question recipient changed. Check it again before sending.")
-
-
-def _prepared_question_receiver(path: Path, request: PageRequest, routing: ListQuestionRouting
-                                ) -> ListQuestionReceiver | ListQuestionRoute:
-    try:
-        saved = delivery_state.read_fields(path)
-    except FileNotFoundError:
-        return ListQuestionRoute.CURRENT
-    prepared = saved.get("request")
-    if prepared != _request_fields(request):
-        raise ListError("this request already has a different action or words")
-    recipient = question_record.read_recipient(saved)
-    if recipient is question_record.DefaultQuestionRecipient.PAGE:
-        raise ListError("the prepared question has no recipient")
-    receiver = routing.name_recipient(recipient)
-    name = saved.get("receiver_name")
-    return replace(receiver, name=name) if isinstance(name, str) else receiver
-
-
-def ask_question(keeper: staff.StaffId, identity: str, request: PageRequest,
-                 status: change_page.DeliveryStatus, *,
-                 shown: ListQuestionSignature | ListQuestionRoute = ListQuestionRoute.CURRENT,
-                 seen: UnreadUpdate | NoUnreadUpdate | ReadCurrentUpdate = ReadCurrentUpdate.CURRENT
-                 ) -> change_page.MessageDelivery | change_page.NoMessageDelivery:
-    """Check the shown recipient and save the question before delivery."""
-    from scripts.review_links import change_page
-
-    if request.action != "question" or not request.words.strip() or len(request.words) > 10000:
-        raise question_record.AnswerRefused("Enter a question first.")
-    request = replace(request, words=request.words.strip())
-    store = _store(keeper)
-    with status.locked(), store.locked():
-        item = load(keeper, identity)
-        previous = _previous_page_request(item, request)
-        if item.state == ItemState.CLOSED:
-            if isinstance(previous, QuestionRequestReceipt):
-                return change_page.NoMessageDelivery()
-            raise question_record.AnswerRefused("This item is Closed.")
-        request_key = json.dumps([str(store.path(item.id).resolve()), _request_id(request.request)]).encode()
-        preparation = status.root / (".review-link-list-ask-" + hashlib.sha256(request_key).hexdigest())
-        if isinstance(previous, QuestionRequestReceipt):
-            question = next((saved for saved in item.questions
-                             if saved.question_id == previous.question_id and saved.answer is None), None)
-            if question is None:
-                return change_page.NoMessageDelivery()
-            recipient = question.recipient_id(keeper)
-            delivery = _claim_question(_ListQuestionStore(keeper, request, ask_recipient=recipient),
-                                       item, question.words, recipient, status)
-            with suppress(OSError):
-                preparation.unlink()
-            return delivery
-        routing = ListQuestionRouting(staff.snapshot())
-        prepared = _prepared_question_receiver(preparation, request, routing)
-        signed_followup = (shown is not ListQuestionRoute.CURRENT
-                           and isinstance(item.question_kind, QuestionItemKind)
-                           and shown == routing.item_followup_receiver(keeper, item).signature)
-        current = routing.ask_receiver(keeper, item, unread_answer_ids(item), shown_linked_answer=signed_followup)
-        followup = current.followup
-        if followup:
-            if seen is not ReadCurrentUpdate.CURRENT and unread_update(item) != seen:
-                raise question_record.AnswerRefused("The question changed. Check it again before sending.")
-        receiver = current if prepared is ListQuestionRoute.CURRENT else replace(prepared, followup=followup)
-        if followup and receiver.identity != current.identity:
-            raise question_record.AnswerRefused("The question recipient changed. Check it again before sending.")
-        _require_question_receiver(shown, receiver)
-        questions = _ListQuestionStore(keeper, request, ask_recipient=receiver.identity, followup=followup)
-        open_question = next((question for question in item.questions if question.answer is None
-                              and question.words == request.words
-                              and question.recipient_id(keeper) == receiver.identity), None)
-        if open_question is not None:
-            questions.save_request(item, request, open_question)
-        elif item.question_kind is not NoQuestionItem.ORDINARY and item.state is not ItemState.WORKING and not followup:
-            raise ListError("Ask the question while the item is Working.")
-        elif prepared is ListQuestionRoute.CURRENT:
-            record = {"request": _request_fields(request), "receiver_name": receiver.name,
-                      **question_record.recipient_fields(receiver.recipient)}
-            write_text_atomic(preparation, json.dumps(record) + "\n", new_file_mode=0o600)
-        delivery = _claim_question(questions, item, open_question.words if open_question is not None else request.words,
-                                   receiver.recipient, status)
-        with suppress(OSError):
-            preparation.unlink()
-        return delivery
-
-
-def _claim_question(questions: _ListQuestionStore, item: ListItem, words: str,
-                    recipient: staff.StaffId | question_record.KeeperForUnavailableProducer,
-                    status: change_page.DeliveryStatus) -> change_page.MessageDelivery:
-    from scripts.review_links import page_question
-
-    recipient_id = recipient.keeper if isinstance(recipient, question_record.KeeperForUnavailableProducer) else recipient
-    target = list_question_target(questions.keeper, item, recipient_id)
-    return page_question.ask(questions, replace(target, initial_recipient=recipient), words, status)
-
-
-def list_question_target(keeper: staff.StaffId, item: ListItem,
-                         recipient: staff.StaffId) -> change_page.QuestionDeliveryTarget:
-    """Use the saved keeper and recipient for a List question."""
-    from scripts.review_links import change_page
-
-    owner = None if isinstance(item.owner, UnassignedOwner) else item.owner
-    return change_page.list_question_target(_store(keeper).path(item.id), item.id, item.number, item.title,
-                                           recipient, keeper=keeper, alert_owner=owner)
-
-
 def image_list_folder_keeper(identity: str) -> staff.StaffId:
     """Find the List folder that holds this item, including old folders."""
     if re.fullmatch(r"L[1-9][0-9]*", identity) is None:
@@ -10851,7 +10815,7 @@ def save_image_answer(keeper: staff.StaffId, identity: str, key: str, words: str
                       image_id: str, approved: bool,
                       prepare: Callable[[staff.StaffId], None] | None = None) -> staff.StaffId:
     """Save the answer before delivery. Return the producer for this answer."""
-    _ = _request_id(key)
+    _ = request_id(key)
     store = _store(keeper)
     with store.locked():
         item = load(keeper, identity)
@@ -10906,7 +10870,7 @@ def save_feedback(keeper: staff.StaffId, identity: str, feedback: PageFeedback) 
     with store.locked():
         item = load(keeper, identity)
         request = feedback.key()
-        previous = _previous_page_request(item, request)
+        previous = previous_page_request(item, request)
         if isinstance(previous, PageFeedback):
             return previous
         if isinstance(previous, PageRequest):
@@ -12007,8 +11971,6 @@ def _show_saved_top_priority(caller: staff.StaffRow, record: staff.StaffSnapshot
 
 
 def main(argv: list[str] | None = None) -> int:
-    from scripts.review_links import page_question
-
     parser = _parser(os.path.basename(sys.argv[0]))
     args = parser.parse_args(argv)
     name = cast(str, args.command)
@@ -12072,8 +12034,8 @@ def main(argv: list[str] | None = None) -> int:
                                     policy=_KeeperRouting.CALLER_FIRST)
             answerer = _QuestionAnswerer(caller, answer_morty)
             text = new_item_answer.checked_text(cast(str, args.text), cast(str, args.new_item), keeper=keeper)
-            result = page_question.answer(_ListQuestionStore(keeper, answerer=answerer), identity, question, text)
-            if isinstance(result, page_question.AnswerRefused):
+            result = question_answers.answer(ListQuestionStore(keeper, answerer=answerer), identity, question, text)
+            if isinstance(result, question_answers.AnswerRefused):
                 raise ListError(result.reason)
             print(f"answered {identity} {question}")
             return 0

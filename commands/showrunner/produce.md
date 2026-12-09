@@ -89,6 +89,7 @@ State:
 - The hourly `production-backup` job saves the document, LOG, and notes.
   Find the local repository at `~/.local/state/production-backups/<staff-id>/backup/`.
   The Mac mirror uses `backup.git` in the same staff folder.
+  When the Mac does not answer, the run skips the other Mac pushes. A Mac mirror failure alone sends no alert.
   Legacy LOG copies stay in `log-backups/` beside the local repository.
   On natedev, run `~/.claude/scripts/lib/py ~/.claude/scripts/production/log_backup.py` for an immediate backup.
   To restore a LOG, run `git -C "$BACKUP" show "$REV:log/$LOG_NAME" > "$SCRATCH_LOG"`.
@@ -490,12 +491,13 @@ At the start and on every resume, register this session:
 
 Registration retains a stopped `showrunner-<staff id>` timer for discovery and session ownership.
 The timer targets `session:<staff id>` and stores `PROMPT=scheduled`.
+Only timers for `i1716-` roles look up the recorded owner at delivery.
 Registration creates no prompt file.
 It sends no automatic report and ignores the production document's old Updates interval.
 Registration creates stall-watch only when absent.
-`CLAUDE_CODE_SESSION_ID` must be set.
-The staff name must match the session name.
-Registration warns about a mismatch and continues after an account move.
+Run registration from the native showrunner session.
+Claude supplies `CLAUDE_CODE_SESSION_ID`. Codex supplies `CODEX_THREAD_ID`.
+For Codex, the thread must match the current owner in the staff record.
 Use `/showrunner:units` when the user requests status.
 
 `update_registration.py prompt --owner <staff id>` builds the prompt at delivery.
@@ -540,7 +542,7 @@ Unit directors' messages and user input start turns. Use the table to handle eac
 | Arrival | Action |
 | --- | --- |
 | a checkpoint notice | <MergeCheckpoint/> |
-| a nightly red notice or unassigned alert | Assign the fix to the owning unit director of any production. Then run `gate.py nightly-assigned --result ID --unit UNIT`. The user notification waits for this command. |
+| a nightly red notice or unassigned alert | Assign the fix to the owning unit director of any production. Record the assignment with `gate.py nightly-assigned --result ID --unit UNIT` to stop a pending user push. |
 | the user's words for a unit director | relay them (<Throughout/>) |
 | a unit waiting on another unit | <Dependencies/> |
 | a unit blocked on the showrunner | <LandingCall/> or answer it |
@@ -550,7 +552,7 @@ Unit directors' messages and user input start turns. Use the table to handle eac
 | the user asks which phase or task each unit is on | `/showrunner:units` |
 | the user asks which proposals are open | `/showrunner:proposals` |
 | the user asks for "change review" or the next change, proposal, efficiency proposal or question | `/next <thing>`: one item, then stop; a change's verdict through <CloseChangeReview/> |
-| a change for the user to check that no checkpoint `Change-Review:` line carries | `/change_review` add |
+| a change for the user to check that no `Change-Review:` line carries | `/change_review` add |
 | a unit's finished proposal, or the user approves, declines or re-rates one | `/showrunner:proposal` |
 | the user asks for the nightly improvement list | `/showrunner:nightly` |
 | the user asks to put a showrunner under another, or asks for the tree | `/showrunner:attach` |
@@ -672,7 +674,8 @@ For each distinct user-visible result:
 1. Check the project's live log for entries it replaces.
 2. Read every `change review: ok` line from `merge_checkpoint.py`.
    Identify each `C<n>` row by the list path on its report line.
-   The script holds a checkpoint if a commit lacks a `Change-Review:` line.
+   The script checks the `Change-Review:` line on each incoming non-merge commit.
+   A commit can omit the line if every changed file is Markdown or matches a test path.
    On a `change review: failed` line, add the missing rows to the named list.
    On a `change review: drift` line, add the missing rows for the named merge.
 3. Run `~/.claude/scripts/lib/py

@@ -6,21 +6,23 @@ import io
 import os
 import runpy
 import signal
+import shlex
 import shutil
 import subprocess
 from subprocess import run as run_process
 import tempfile
 import time
 import unittest
-from datetime import timedelta
+from datetime import datetime, timedelta, tzinfo
 from dataclasses import replace
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from hashlib import sha256
 from pathlib import Path
 from typing import Literal, cast, final, override
 from unittest.mock import Mock, patch
 from zoneinfo import ZoneInfo
+from uuid import uuid4
 
 import sys
 
@@ -28,17 +30,18 @@ import sys
 GIT: str = shutil.which("git") or "git"
 
 from scripts.lib.fixture_test_support import set_up_fixture
-from scripts.lint.memory_test_support import copy_config_file_fixture
-from scripts.accounts import accounts, next_moves, outage_alerts, refusal_watch, role_map, unit_watchdog
+from scripts.lint.memory_test_support import copy_config_file_fixture, write_config_fixture
+from scripts.accounts import accounts, moves, next_moves, outage_alerts, refusal_watch, role_map, unit_watchdog
 from scripts.accounts import test_refusal_watch as fixtures
 from scripts.production import fake_unit_host, showrunners, staff
 from scripts.message import sessions as reader_sessions
 from scripts.agents.remote import local_machine
 from scripts.production.staff_test_support import (
-    isolated_staff_file, showrunner_relationship, recorded_unit, write_staff_launch_accounts,
+    StaffTestCase, fixture_member, fixture_runtime_id, isolated_staff_file, showrunner_relationship,
+    recorded_unit, write_staff_launch_accounts,
 )
 from scripts.lib.test_models_registry import write_registry
-from scripts.agents import stop_resume
+from scripts.agents import remote, stop_results, stop_resume
 from scripts.notify.push_texts import RenderedPush
 from scripts.agents.launch_names import LaunchNames, LaunchNamesNotRead
 from scripts.agents import pane_record as hook_pane_record
@@ -47,11 +50,14 @@ from scripts.agents import inventory, pane_record
 from scripts.herdr import herdr, pane_launch
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
 from scripts.herdr.test_herdr import ClaudeForegroundSocket
+from scripts.herdr.test_worker_panes import PaneWorld
+from scripts.message import codex_daemon, roster, send
 from scripts.message import session_records, sessions
-from scripts.production import stall_watch, unit_lookup
+from scripts.production import codex_hard_stop, session_staff, stall_watch, unit_lookup
 from scripts.whoami import quota_alert
 from scripts.lib.atomic_file import write_text_atomic
-from scripts.lib import limit_stops
+from scripts.lib import limit_stops, process_supervisor, script_prompts
+from scripts.lib.process_stop import ProcessLifetime
 from scripts.maintenance.settings import settings
 from scripts.whoami import agent_accounts
 NOW = fixtures.NOW
@@ -71,6 +77,544 @@ class RecoveryChildImportTests(unittest.TestCase):
         self.assertNotIn("ModuleNotFoundError", child.stderr)
         self.assertNotIn("Traceback", child.stderr)
         self.assertEqual(child.stderr, "usage: unit_watchdog --recover <account> <session> <result> <source>\n")
+
+
+class QualifiedRecoveryTests(StaffTestCase):
+    private_model_config: bool = True
+
+    @override
+    def setUp(self) -> None:
+        super().setUp()
+        _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "staff.conf",
+                                 "# range: 1..\ndelivery_receipt_days=7\n")
+
+    def fence_fixture_owner(self, owner: staff.StaffOwner) -> staff.StaffRow:
+        record = staff.snapshot()
+        assert isinstance(owner.row.ownership, staff.RecordedOwnership)
+        fenced = replace(owner.row, ownership=replace(owner.row.ownership, fenced=True))
+        write_text_atomic(self.staff_file, replace(
+            record, rows=tuple(fenced if row.id == fenced.id else row for row in record.rows)).encode())
+        return fenced
+
+    def test_queued_recovery_leaves_the_successor_alone(self) -> None:
+        prefix = f"i1716-{uuid4().hex[:8]}-1"
+        parent = fixture_member("showrunner", name=f"{prefix}-showrunner")
+        director = fixture_member("unit", name=f"{prefix}-director", parent=parent.id)
+        first = staff.publish_owner(director, director.current_session, "claude", "natedev", started_at=NOW)
+        owner = staff.resolve_owner(staff.snapshot(), director.id)
+        assert isinstance(owner, staff.StaffOwner)
+        successor = staff.native_id(fixture_runtime_id(f"{prefix}-successor"))
+        with (patch.object(unit_watchdog, "local_machine", return_value="natedev"),
+              patch.object(stop_resume, "resume") as resume,
+              patch.object(sessions, "session_liveness") as live):
+            fenced = self.fence_fixture_owner(owner)
+            reason = unit_watchdog._restart("claude4", first.id, first.id, owner.generation)  # pyright: ignore[reportPrivateUsage]
+            assert isinstance(reason, str)
+            self.assertIn("owner transfer is fenced", reason)
+            _ = staff.publish_owner(fenced, successor, "codex", "mac", started_at=NOW + timedelta(minutes=1))
+            reason = unit_watchdog._restart("claude4", first.id, first.id, owner.generation)  # pyright: ignore[reportPrivateUsage]
+            assert isinstance(reason, str)
+            self.assertIn("recovery owner changed", reason)
+        live.assert_not_called()
+        resume.assert_not_called()
+
+    def test_queued_recovery_requires_a_native_stop_after_its_pane_is_absent(self) -> None:
+        prefix = f"i1716-{uuid4().hex[:8]}-1"
+        parent = fixture_member("showrunner", name=f"{prefix}-showrunner")
+        cases = (
+            ("stopped", herdr.StoppedConversation(), sessions.SessionNotLive(), ""),
+            ("live", herdr.LiveConversation("codex", (123,)), sessions.LiveSessionProcess(123), ""),
+            ("unknown", herdr.UnknownConversation("native scan unreadable"),
+             sessions.SessionLivenessUnknown("native scan unreadable"), "native scan unreadable"),
+        )
+        families: tuple[staff.NativeFamily, ...] = ("codex", "claude")
+        for family in families:
+            director = fixture_member("unit", name=f"{prefix}-{family}", parent=parent.id)
+            _ = staff.publish_owner(director, director.current_session, family, "natedev", started_at=NOW)
+            owner = staff.resolve_owner(staff.snapshot(), director.id)
+            assert isinstance(owner, staff.StaffOwner)
+            observations = session_staff.LabeledProductions({}, members={parent.name: (director.name,)},
+                                                            staff_owners={parent.name: {director.name: owner}})
+            for native, codex, claude, expected in cases:
+                with (self.subTest(family=family, native=native),
+                      patch.object(unit_watchdog, "local_machine", return_value="natedev"),
+                      patch.object(remote, "local_machine", return_value="natedev"),
+                      patch.object(unit_lookup, "every_labeled_session", return_value=observations),
+                      patch.object(herdr, "read_conversation", return_value=codex),
+                      patch.object(sessions, "session_liveness", return_value=claude),
+                      patch.object(stop_resume, "resume",
+                                   return_value=stop_results.ClaudeUp(director.current_session, "w1:p1", family)) as resume):
+                    reason = unit_watchdog._restart("fixture", director.id, director.id, owner.generation)  # pyright: ignore[reportPrivateUsage]
+                    self.assertEqual(reason, expected)
+                    if native == "stopped":
+                        resume.assert_called_once_with(director.current_session, why=unit_watchdog.RECOVERY_REASON,
+                                                       to=None)
+                    else:
+                        resume.assert_not_called()
+
+    def test_watchdog_resumes_only_the_admitted_account_move(self) -> None:
+        prefix = f"i1716-{uuid4().hex[:8]}-1"
+        parent = fixture_member("showrunner", name=f"{prefix}-showrunner")
+        director = fixture_member("unit", name=f"{prefix}-director", parent=parent.id)
+        _ = staff.publish_owner(director, director.current_session, "claude", "natedev", started_at=NOW)
+        owner = staff.resolve_owner(staff.snapshot(), director.id)
+        assert isinstance(owner, staff.StaffOwner)
+        observations = session_staff.LabeledProductions({}, members={parent.name: (director.name,)},
+                                                        staff_owners={parent.name: {director.name: owner}})
+        request = moves.MemberMoveRequest("fixture-move", "fixture-revision", "claude2",
+                                          moves.NativeGroupMove(director.id, director.current_session))
+        claims = moves.MemberMoveClaims(admitted=moves.MemberMoveClaim(request, 1, "claude1"))
+        latest = moves.PendingMoveRequest(moves.MoveMember(director.current_session, director.name),
+                                          moves.LatestMoveRequest("fixture-move", "claude2"))
+        with (patch.object(unit_watchdog, "local_machine", return_value="natedev"),
+              patch.object(remote, "local_machine", return_value="natedev"),
+              patch.object(unit_lookup, "every_labeled_session", return_value=observations),
+              patch.object(sessions, "session_liveness", return_value=sessions.SessionNotLive()),
+              patch.object(moves, "read_member_move_claims", return_value=claims),
+              patch.object(role_map, "is_role_map_host", return_value=True),
+              patch.object(stop_resume, "resume") as resume,
+              patch.object(stop_resume, "move_sessions", return_value=[
+                  stop_results.ClaudeUp(director.current_session, "w1:p1", "claude2")]) as move):
+            restart = unit_watchdog._restart  # pyright: ignore[reportPrivateUsage]
+            newer = replace(latest, request=moves.LatestMoveRequest("newer-move", "claude3"))
+            with patch.object(moves, "read_pending_move_request", return_value=newer):
+                self.assertEqual(restart("claude3", director.current_session, director.id, owner.generation),
+                                 unit_watchdog.RecoveryPending())
+            move.assert_not_called()
+            with patch.object(moves, "read_pending_move_request", return_value=latest):
+                self.assertEqual(restart("claude3", director.current_session, director.id, owner.generation), "")
+            move.assert_called_once_with([director.current_session], "claude2", why=unit_watchdog.RECOVERY_REASON,
+                                         request=latest, intent=moves.ExplicitMoveTarget.GROUP_ACCOUNT,
+                                         operation="fixture-move")
+            resume.assert_not_called()
+
+    def test_watchdog_recovers_the_saved_move_after_the_source_host_is_lost(self) -> None:
+        prefix = f"i1716-{uuid4().hex[:8]}-1"
+        parent = fixture_member("showrunner", name=f"{prefix}-showrunner")
+        director = fixture_member("unit", name=f"{prefix}-director", parent=parent.id,
+                                  worktree=staff.PresentWorktree("natedev", self.root))
+        first = staff.publish_owner(director, director.current_session, "claude", "natedev", started_at=NOW)
+        original = staff.resolve_owner(staff.snapshot(), director.id)
+        assert isinstance(original, staff.StaffOwner)
+        operation = uuid4().hex
+        request = moves.MemberMoveRequest(operation, "fixture-revision", "claude2",
+                                          moves.NativeGroupMove(director.id, director.current_session))
+        authority_store = self.root / "source" / "moves.jsonl"
+        destination_store = self.root / "destination" / "moves.jsonl"
+        with patch.object(moves, "store_file", return_value=authority_store):
+            _ = moves.queue_member_move(director.id, request)
+            claim = moves.admit_member_move(director.id, request, request.revision, source_account="claude1")
+            assert isinstance(claim, moves.MemberMoveClaim)
+            moves.write_latest_request(director.current_session,
+                moves.LatestMoveRequest(operation, "claude2", explicit_group_scope=True), name=director.name)
+
+        def authority_command(arguments: tuple[str, ...]) -> str:
+            self.assertEqual(arguments[:2], ("member-move-claim", "recover"))
+            with (patch.object(moves, "store_file", return_value=authority_store),
+                  patch.object(role_map, "is_role_map_host", return_value=True),
+                  redirect_stdout(io.StringIO()) as reply):
+                self.assertEqual(accounts.main(list(arguments)), 0)
+            return reply.getvalue()
+
+        restart = unit_watchdog._restart  # pyright: ignore[reportPrivateUsage]
+        with (patch.object(unit_watchdog, "local_machine", return_value="mac"),
+              patch.object(sessions, "session_liveness", return_value=sessions.SessionNotLive()) as live,
+              patch.object(stop_resume, "resume") as resume):
+            reason = restart("claude1", first.current_session, first.id, original.generation)
+            assert isinstance(reason, str)
+            self.assertIn("recovery owner changed", reason)
+            live.assert_not_called()
+            fenced = self.fence_fixture_owner(original)
+            adopted = staff.publish_owner(fenced, first.current_session, "claude", "mac",
+                                          started_at=NOW + timedelta(minutes=1))
+            owner = staff.resolve_owner(staff.snapshot(), adopted.id)
+            assert isinstance(owner, staff.StaffOwner)
+            observed = session_staff.LabeledProductions({}, members={parent.name: (adopted.name,)},
+                                                        staff_owners={parent.name: {adopted.name: owner}})
+            with (patch.object(remote, "local_machine", return_value="mac"),
+                  patch.object(unit_lookup, "every_labeled_session", return_value=observed),
+                  patch.object(pane_record, "launch_for_session", return_value=None),
+                  patch.object(moves, "store_file", return_value=destination_store),
+                  patch.object(role_map, "is_role_map_host", return_value=False),
+                  patch.object(role_map, "ssh_role_map", side_effect=authority_command) as authority):
+                self.assertIs(moves.read_member_move_claims(adopted.id).admitted, moves.NoAdmittedMemberMove.NONE)
+                self.assertIsInstance(moves.read_pending_move_request(adopted.current_session), moves.NoLatestMoveRequest)
+                source = unit_watchdog._sources()[(parent.name, adopted.name)]  # pyright: ignore[reportPrivateUsage]
+                assert isinstance(source, unit_watchdog.RecoverySource)
+                self.assertEqual(source.label, "claude2")
+                authority.assert_called_once_with(("member-move-claim", "recover", adopted.id, adopted.current_session))
+                with (patch.object(pane_record, "read_strict", return_value={}),
+                      patch.object(stop_resume, "_read_move_source",
+                                   return_value=stop_results.StopFailed(adopted.current_session, "fixture source read")) as read):
+                    self.assertEqual(restart(source.label, adopted.current_session, adopted.id, owner.generation),
+                                     "fixture source read")
+                    read.assert_called_once()
+                pending = moves.read_pending_move_request(adopted.current_session)
+                assert isinstance(pending, moves.PendingMoveRequest)
+                self.assertEqual(pending.request.source_account, "claude1")
+                self.assertTrue(pending.request.generation)
+                for outcome, expected in (
+                    (stop_results.StopFailed(adopted.current_session, "the stop failed"), "the stop failed"),
+                    (stop_results.ResumeFailed(adopted.current_session, "the launch failed"), "the launch failed"),
+                    (stop_results.ResumePending(adopted.current_session, "claude2", "the launch is pending"),
+                     unit_watchdog.RecoveryPending("the launch is pending")),
+                    (stop_results.ClaudeUp(adopted.current_session, "w1:p1", "claude2"), ""),
+                ):
+                    with self.subTest(outcome=outcome), patch.object(stop_resume, "move_sessions", return_value=[outcome]) as move:
+                        self.assertEqual(restart(source.label, adopted.current_session, adopted.id, owner.generation), expected)
+                        move.assert_called_once_with([adopted.current_session], "claude2", why=unit_watchdog.RECOVERY_REASON,
+                                                     request=pending, intent=moves.ExplicitMoveTarget.GROUP_ACCOUNT,
+                                                     operation=operation)
+                newer = moves.LatestMoveRequest("newer-move", "claude3")
+                moves.write_latest_request(adopted.current_session, newer, name=adopted.name, test_role=True)
+                self.assertEqual(restart(source.label, adopted.current_session, adopted.id, owner.generation),
+                                 unit_watchdog.RecoveryPending())
+                self.assertEqual(moves.read_latest_request(adopted.current_session), newer)
+            resume.assert_not_called()
+
+    def test_quota_signal_rechecks_the_move_claim_and_account_capacity(self) -> None:
+        prefix = f"i1716-{uuid4().hex[:8]}-1"
+        parent = fixture_member("showrunner", name=f"{prefix}-showrunner")
+        director = fixture_member("unit", name=f"{prefix}-director", parent=parent.id)
+        _ = staff.publish_owner(director, director.current_session, "codex", "natedev", started_at=NOW)
+        lifetime = ProcessLifetime(12345, "fixture-start")
+        process = codex_hard_stop.AccountStopProcess(
+            codex_hard_stop.AccountProcess(lifetime, "/bin/codex", ("codex", "resume")), lifetime)
+        prepare = codex_hard_stop._owner_stop_signal  # pyright: ignore[reportPrivateUsage]
+        account_home = self.root / ".codex1"
+        send_signal = Mock()
+        lock_checks: list[str] = []
+        held: set[str] = set()
+
+        @contextmanager
+        def lock(name: str) -> Generator[None]:
+            held.add(name)
+            lock_checks.append(name)
+            try:
+                yield
+            finally:
+                held.remove(name)
+
+        def authority(_owner: staff.StaffOwner) -> None:
+            self.assertEqual(held, set())
+            lock_checks.append("authority")
+
+        def quota(_agent: str, _home: Path, _now: datetime) -> str:
+            self.assertEqual(held, set())
+            lock_checks.append("quota")
+            return "codex1"
+
+        with (patch.object(remote, "local_machine", return_value="natedev"),
+              patch.object(codex_hard_stop, "leader_session",
+                           return_value=codex_hard_stop.RecordedCodexSession(director.current_session)),
+              patch.object(staff, "slot_operation", return_value=lock("staff row")),
+              patch.object(staff, "require_current_owner", side_effect=authority),
+              patch.object(moves, "claim_lock", side_effect=lambda: lock("claim")),
+              patch.object(accounts, "try_quota_member_move", return_value=False),
+              patch.object(accounts, "quota_stop_account", side_effect=quota)):
+            plan = prepare(account_home, "codex", (process,), send_signal, recovery=frozenset({lifetime}))
+            with patch.object(accounts, "quota_stop_account", return_value=""):
+                has_capacity = prepare(account_home, "codex", (process,), send_signal, recovery=frozenset({lifetime}))
+            with lock("quota state"), lock("workers move"):
+                for driver in (moves.PaneWorkerMove.PANE, moves.ProfileFamilyMove.SWITCH):
+                    request = moves.MemberMoveRequest("fixture", "revision", "codex2", driver)
+                    claimed = moves.MemberMoveClaims(admitted=moves.MemberMoveClaim(request, 1, "codex1"))
+                    with (self.subTest(driver=driver),
+                          patch.object(moves, "read_member_move_claims", return_value=claimed),
+                          self.assertRaisesRegex(PermissionError, "account move owns")):
+                        plan.signal(process)
+                with self.assertRaisesRegex(PermissionError, "has capacity"):
+                    has_capacity.signal(process)
+                send_signal.assert_not_called()
+                plan.signal(process)
+                send_signal.assert_called_once_with(process)
+        self.assertEqual(lock_checks, ["authority", "quota", "authority", "quota state", "workers move",
+                                       "claim", "claim", "claim"])
+
+    def test_quota_signal_requires_an_exact_native_claim_when_no_staff_row_matches(self) -> None:
+        prefix = f"i1716-{uuid4().hex[:8]}-1"
+        parent = fixture_member("showrunner", name=f"{prefix}-showrunner")
+        director = fixture_member("unit", name=f"{prefix}-director", parent=parent.id)
+        _ = staff.publish_owner(director, director.current_session, "codex", "natedev", started_at=NOW)
+        leader = ProcessLifetime(12345, "fixture-start")
+        process = codex_hard_stop.AccountStopProcess(
+            codex_hard_stop.AccountProcess(leader, "/bin/codex", ("codex", "exec", "--ephemeral")), leader)
+        request = moves.MemberMoveRequest("fixture", "revision", "codex3",
+                                          moves.NativeGroupMove(director.id, director.current_session))
+        _ = moves.queue_member_move(director.id, request)
+        claim = moves.admit_member_move(director.id, request, request.revision, source_account="codex1")
+        assert isinstance(claim, moves.MemberMoveClaim)
+        send_signal = Mock()
+        owner_guard = codex_hard_stop._owner_stop_signal  # pyright: ignore[reportPrivateUsage]
+        with (patch.object(remote, "local_machine", return_value="natedev"),
+              patch.object(codex_hard_stop, "leader_session", return_value=codex_hard_stop.CodexSessionUnreadable.CURRENT)):
+            guard = owner_guard(self.root / ".codex1", "codex", (process,), send_signal)
+            guard.signal(process)
+            with patch.object(staff, "local_snapshot", side_effect=staff.StaffAbsent("no staff file")):
+                absent = owner_guard(self.root / ".codex1", "codex", (process,), send_signal)
+                absent.signal(process)
+            self.assertEqual(send_signal.call_count, 2)
+            send_signal.reset_mock()
+        with (patch.object(codex_hard_stop, "leader_session",
+                           return_value=codex_hard_stop.RecordedCodexSession(director.current_session)),
+              patch.object(staff, "local_snapshot", side_effect=staff.StaffAbsent("no staff file"))):
+            exact = owner_guard(self.root / ".codex1", "codex", (process,), send_signal)
+            with self.assertRaisesRegex(PermissionError, "an account move owns the session"):
+                exact.signal(process)
+        send_signal.assert_not_called()
+
+    def test_mac_recovery_timeout_publishes_the_failure_for_the_next_pass(self) -> None:
+        result_path = self.root / "mac-result.json"
+        with (patch.object(unit_watchdog, "_recovery_seconds", return_value=60),
+              patch.object(process_supervisor, "run", side_effect=subprocess.TimeoutExpired("fixture recovery", 60))):
+            _ = unit_watchdog._supervise_mac_recovery(["fixture", "session", str(result_path), "source", "1"])  # pyright: ignore[reportPrivateUsage]
+        job = unit_watchdog.RecoveryJob(result=str(result_path), started=NOW.isoformat())
+        outcome = unit_watchdog._recovery_result(job, NOW)  # pyright: ignore[reportPrivateUsage]
+        assert isinstance(outcome, unit_watchdog.RecoveryFinished)
+        self.assertTrue(outcome.timed_out)
+        self.assertIn("time limit", outcome.failure)
+
+    def test_only_a_typed_pending_result_marks_a_recovery_pending(self) -> None:
+        result = self.root / "fixture-recovery.json"
+        job = unit_watchdog.RecoveryJob(result=str(result), started=NOW.isoformat())
+        for payload, pending in (("account move pending: fixture failure", False),
+                                 (unit_watchdog.RecoveryPending("fixture detail"), True)):
+            with self.subTest(payload=payload), patch.object(unit_watchdog, "_restart", return_value=payload):
+                unit_watchdog._finish_recovery("fixture", "session", result, "source")  # pyright: ignore[reportPrivateUsage]
+                outcome = unit_watchdog._recovery_result(job, NOW)  # pyright: ignore[reportPrivateUsage]
+                assert isinstance(outcome, unit_watchdog.RecoveryFinished)
+                self.assertEqual(outcome.pending, pending)
+
+    def test_notice_retry_keeps_its_receipt_after_director_transfer(self) -> None:
+        prefix = f"i1716-{uuid4().hex[:8]}-1"
+        parent = fixture_member("showrunner", name=f"{prefix}-showrunner")
+        director = fixture_member("unit", name=f"{prefix}-director", parent=parent.id)
+        first = staff.publish_owner(director, director.current_session, "codex", "natedev", started_at=NOW)
+        successor = staff.native_id(fixture_runtime_id(f"{prefix}-successor"))
+        sent: list[str] = []
+        forwarded: list[tuple[str, int]] = []
+        daemon = codex_daemon.CodexDaemon(self.root / "daemon", self.root / "codex.sock")
+        world = PaneWorld()
+        self.addCleanup(world.process_directory.cleanup)
+        pane_notice = "Fixture notice while the first pane lock is busy"
+        config_dir = Path(os.environ["CONF_DIR"])
+        _ = write_config_fixture(config_dir / "script_prompts.conf")
+        _ = cast(object, self.enterContext(patch.dict(os.environ, {"CODEX_HOME": str(self.root / "codex")})))
+        world.add(first, "w1:p1", family="codex")
+
+        def visible(thread: str, host: str, *, pane: str = "") -> roster.Roster:
+            return roster.Roster([roster.RosterEntry(
+                host, "codex", "unit director", director.name, "idle",
+                roster.Messageable(f"codex:{thread}"), str(self.root), roster.NoShowrunner(),
+                roster.DirectsUnit(director.name), roster.NotAWorker(),
+                thread=roster.CodexThread(thread), daemon=daemon,
+                pane=herdr.HerdrPlace(world.session, pane) if pane else roster.NoHerdrPane())], [])
+
+        def queue(peer: codex_daemon.CodexDaemon, thread: str, text: str, **options: object
+                  ) -> codex_daemon.Queued | codex_daemon.QueueFailed | codex_daemon.QueueUnconfirmed:
+            self.assertEqual(peer.socket, self.root / "codex.sock")
+            self.assertIn("Fixture notice", text)
+            self.assertGreater(cast(float, options["timeout"]), 0)
+            if "unavailable before the first request" in text:
+                return codex_daemon.QueueFailed("fixture could not connect")
+            cast(Callable[[], None], options["before_request"])()
+            if thread == first.current_session:
+                if "rejected on the first host" in text:
+                    return codex_daemon.QueueFailed("fixture rejection")
+                if "unconfirmed on the first host" in text:
+                    return codex_daemon.QueueUnconfirmed("fixture uncertainty")
+            sent.append(thread)
+            return codex_daemon.Queued()
+
+        def transport(command: list[str], body: str, timeout: float) -> tuple[int, str, str]:
+            arguments = shlex.split(command[-1])
+            start = arguments.index("--no-accounting")
+            self.assertGreater(timeout, 0)
+            with (patch.dict(os.environ, {"SSH_CONNECTION": "192.0.2.1 12345 192.0.2.2 22"}),
+                  patch.object(send, "STATE", self.root / "peer-message"),
+                  patch.object(send, "machine", return_value="mac"),
+                  patch.object(roster, "roster", return_value=visible(
+                      successor, "mac", pane="w1:p2" if body == pane_notice else ""))):
+                inbound = send.parse([*arguments[start:], "--text", body])
+                forwarded.append((command[-2], inbound.owner_generation))
+                result = send.send(inbound)
+            return send.EXIT[result.outcome], f"{result.outcome.upper()}: {result.detail}\n", ""
+
+        first_delivery = f"{prefix}-notice-1"
+        options = send.parse(["--announcement", "--from", prefix, "--to", f"staff:{director.id}",
+                              "--delivery-id", first_delivery, "--text", "Fixture notice"])
+        with (patch.object(send, "STATE", self.root / "message"),
+              patch.object(send, "machine", return_value="natedev"),
+              patch.object(roster, "roster", return_value=visible(first.current_session, "natedev")),
+              patch.object(codex_daemon, "queue", side_effect=queue),
+              patch.object(herdr, "Herdr", return_value=world),
+              patch.object(herdr, "native_process", side_effect=world.native_process),
+              patch.object(send, "run", side_effect=transport)):
+            self.assertEqual(send.send(options).outcome, "sent")
+            self.assertTrue(staff.delivery_recorded(director.id, first_delivery))
+            for detail, result_type in (("unavailable before the first request", send.RecipientNotReached),
+                                        ("rejected on the first host", send.Result)):
+                with self.subTest(queue_failure=detail):
+                    failure = options._replace(delivery_id=f"{prefix}-{detail.split()[0]}",
+                                               text=f"Fixture notice {detail}")
+                    result = send.send(failure)
+                    self.assertEqual((type(result), result.outcome), (result_type, "failed"))
+                    self.assertFalse(staff.delivery_recorded(director.id, failure.delivery_id))
+            interrupted = options._replace(delivery_id=f"{prefix}-accepted")
+            with patch.object(staff, "confirm_delivery", side_effect=OSError("receipt write interrupted")):
+                self.assertEqual(send.send(interrupted).outcome, "pending")
+            prepared = options._replace(delivery_id=f"{prefix}-prepared")
+            with patch.object(send, "_send_with_review", side_effect=OSError("interrupted before transport")):
+                with self.assertRaisesRegex(OSError, "interrupted before transport"):
+                    _ = send.send(prepared)
+            rejected = options._replace(delivery_id=f"{prefix}-rejected", text="Fixture notice rejected on the first host")
+            with patch.object(staff, "release_delivery", side_effect=OSError("rejected attempt not yet released")):
+                with self.assertRaisesRegex(OSError, "rejected attempt not yet released"):
+                    _ = send.send(rejected)
+            ambiguous = options._replace(delivery_id=f"{prefix}-ambiguous",
+                                         text="Fixture notice unconfirmed on the first host")
+            self.assertEqual(send.send(ambiguous).outcome, "pending")
+            busy = options._replace(delivery_id=f"{prefix}-busy-pane", text=pane_notice)
+            lock_target = send.Message(f"codex:{first.current_session}", prefix, "", pane_notice, busy.delivery_id)
+            with (patch.object(roster, "roster", return_value=visible(first.current_session, "natedev", pane="w1:p1")),
+                  send.delivery_turn(lock_target, codex_pane=True) as acquired):
+                self.assertTrue(acquired)
+                pending = send.send(busy)
+            self.assertEqual(pending.outcome, "pending")
+            self.assertFalse(any(command[:2] == ("agent", "prompt") for command in world.commands))
+            saved = staff.snapshot().by_id(director.id)
+            assert saved is not None
+            self.assertEqual(saved.pending_deliveries[busy.delivery_id].phase, staff.DeliveryPhase.PREPARED)
+            owner = staff.resolve_owner(staff.snapshot(), director.id)
+            assert isinstance(owner, staff.StaffOwner)
+            replaced = options._replace(delivery_id=f"{prefix}-replaced-before-input")
+            start_delivery = staff.start_delivery
+
+            def replace_reservation(attempt: staff.DeliveryReservation, *, retention: staff.DeliveryStartRetention) -> bool:
+                updated = staff.reserve_delivery(owner, attempt.delivery_id)
+                self.assertIsInstance(updated, staff.DeliveryReservation)
+                return start_delivery(attempt, retention=retention)
+
+            with (patch.object(roster, "roster", return_value=visible(first.current_session, "natedev", pane="w1:p1")),
+                  patch.object(staff, "start_delivery", side_effect=replace_reservation),
+                  patch.object(script_prompts, "record", wraps=script_prompts.record) as record_prompt):
+                self.assertEqual(send.send(replaced).outcome, "retry")
+            record_prompt.assert_not_called()
+            self.assertFalse(any(command[:2] == ("agent", "prompt") for command in world.commands))
+            self.assertFalse(send.read_key_states().get(replaced.delivery_id, {"last": {}}).get("pending"))
+            fenced = self.fence_fixture_owner(owner)
+            replacement = staff.publish_owner(fenced, successor, "codex", "mac", started_at=NOW + timedelta(minutes=1))
+            world.add(replacement, "w1:p2", family="codex")
+            self.assertEqual(send.send(options).outcome, "skipped")
+            for saved, expected in ((interrupted, "skipped"), (prepared, "sent"), (rejected, "sent"), (busy, "sent")):
+                with self.subTest(proof=saved.delivery_id):
+                    result = send.send(saved)
+                    self.assertEqual(result.outcome, expected, result.detail)
+                    self.assertTrue(staff.delivery_recorded(director.id, saved.delivery_id))
+                    self.assertEqual(send.send(saved).outcome, "skipped")
+            unsure = send.send(ambiguous)
+            self.assertEqual(unsure.outcome, "pending")
+            self.assertIn(ambiguous.delivery_id, unsure.detail)
+            self.assertFalse(staff.delivery_recorded(director.id, ambiguous.delivery_id))
+            stale = send.parse(["--to", f"codex:{first.current_session}", "--here", "--skip-closed",
+                                "--from", prefix, "--text", "Fixture notice for the fixed address"])
+            with (patch.object(roster, "roster", return_value=visible(successor, "mac")),
+                  patch.object(send, "machine", return_value="mac")):
+                self.assertEqual(send.send(stale).outcome, "absent")
+                twin = send.parse(["--to", f"staff:{director.id}", "--here", "--from", prefix,
+                                   "--delivery-id", f"{prefix}-logical", "--text", send.body_text(stale)])
+                self.assertEqual(send.send(twin).outcome, "sent")
+                self.assertEqual(send.send(twin).outcome, "skipped")
+                self.assertTrue(staff.delivery_recorded(director.id, twin.delivery_id))
+            dispatch = f"worker-completion:{prefix}-dispatch:done"
+            second = send.parse([
+                "--announcement", "--from", prefix, "--to", f"codex:{first.current_session}",
+                "--key", dispatch, "--recipient-key", f"staff:{director.id}",
+                "--text", "Fixture notice for the original dispatch",
+            ])._replace(sender_origin=send.ForwardedSender(send.CodexSender(first.current_session)))
+            self.assertEqual(send.send(second._replace(owner_generation=owner.generation)).outcome, "failed")
+            self.assertEqual(send.send(second).outcome, "sent")
+            self.assertTrue(staff.delivery_recorded(director.id, dispatch))
+            self.assertEqual(send.send(second).outcome, "skipped")
+        self.assertEqual(sent, [first.current_session, first.current_session, successor, successor, successor, successor])
+        assert isinstance(replacement.ownership, staff.RecordedOwnership)
+        self.assertEqual(forwarded, [("mac", replacement.ownership.generation)] * 6)
+        self.assertEqual([command[2] for command in world.commands if command[:2] == ("agent", "prompt")], ["w1:p2"])
+
+    def test_notice_proof_write_failure_blocks_retry_past_the_cutoff(self) -> None:
+        _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "machines.conf")
+        prefix = f"i1716-{uuid4().hex[:8]}-5a"
+        parent = fixture_member("showrunner", name=f"{prefix}-showrunner")
+        director = fixture_member("unit", name=f"{prefix}-director", parent=parent.id)
+        first = staff.publish_owner(director, director.current_session, "codex", "natedev", started_at=NOW)
+        owner = staff.resolve_owner(staff.snapshot(), director.id)
+        assert isinstance(owner, staff.StaffOwner)
+        daemon = codex_daemon.CodexDaemon(self.root / "daemon", self.root / "codex.sock")
+        delivered: list[str] = []
+        unproved: list[staff.DeliveryReservation] = []
+        delivery_id = f"{prefix}-notice"
+        options = send.parse(["--announcement", "--from", prefix, "--to", director.id, "--recipient-kind", "unit",
+                              "--delivery-id", delivery_id, "--text", "Fixture recovery notice"])
+
+        def visible(thread: str) -> roster.Roster:
+            return roster.Roster([roster.RosterEntry(
+                "natedev", "codex", "unit director", director.name, "idle",
+                roster.Messageable(f"codex:{thread}"), str(self.root), roster.NoShowrunner(),
+                roster.DirectsUnit(director.name), roster.NotAWorker(),
+                thread=roster.CodexThread(thread), daemon=daemon)], [])
+
+        def queue(_daemon: codex_daemon.CodexDaemon, thread: str, _text: str, *,
+                  before_request: Callable[[], None], **_options: object) -> codex_daemon.Queued:
+            before_request()
+            delivered.append(thread)
+            return codex_daemon.Queued()
+
+        def lose_proof(reservation: staff.DeliveryReservation, proof: staff.DeliveryProof) -> bool:
+            self.assertEqual(delivered, [first.current_session])
+            self.assertEqual((reservation.delivery_id, proof), (delivery_id, "accepted"))
+            unproved.append(reservation)
+            raise OSError("fixture could not save the acceptance proof")
+
+        with (patch.object(send, "STATE", self.root / "message"),
+              patch.object(send, "machine", return_value="natedev"),
+              patch.object(roster, "roster", return_value=visible(first.current_session)) as observed,
+              patch.object(codex_daemon, "queue", side_effect=queue)):
+            with patch.object(staff, "mark_delivery_proof", side_effect=lose_proof):
+                result = send.send(options)
+            self.assertEqual(delivered, [first.current_session])
+            reservation, = unproved
+            self.assertEqual(result.outcome, "pending", result.detail)
+            successor = staff.native_id(fixture_runtime_id(f"{prefix}-successor"))
+            current = staff.resolve_owner(staff.snapshot(), director.id)
+            assert isinstance(current, staff.StaffOwner)
+            self.assertEqual(current.generation, owner.generation)
+            _ = staff.publish_owner(self.fence_fixture_owner(current), successor, "codex", "natedev",
+                                    started_at=NOW + timedelta(minutes=1))
+            observed.return_value = visible(successor)
+            self.assertEqual(send.send(options).outcome, "pending")
+            saved = staff.snapshot().by_id(director.id)
+            assert saved is not None
+            witnessed_start = saved.pending_deliveries[delivery_id].started_at
+            self.assertNotIsInstance(witnessed_start, staff.UndatedDeliveryStart)
+            assert not isinstance(witnessed_start, staff.UndatedDeliveryStart)
+            after_cutoff = witnessed_start + timedelta(days=9)
+
+            class ReceiptClock(datetime):
+                @classmethod
+                @override
+                def now(cls, tz: tzinfo | None = None) -> datetime:
+                    return after_cutoff.astimezone(tz) if tz is not None else after_cutoff.replace(tzinfo=None)
+
+            with patch.object(staff, "datetime", ReceiptClock):
+                retry = send.send(options)
+                self.assertEqual(retry.outcome, "pending", retry.detail)
+                self.assertIn(delivery_id, retry.detail)
+                self.assertFalse(staff.delivery_recorded(director.id, delivery_id))
+                self.assertEqual(delivered, [first.current_session])
+                self.assertTrue(staff.mark_delivery_proof(reservation, "accepted"))
+                self.assertEqual(send.send(options).outcome, "skipped")
+                self.assertTrue(staff.delivery_recorded(director.id, delivery_id))
+        self.assertEqual(delivered, [first.current_session])
 
 
 @final
@@ -243,7 +787,7 @@ class UnitWatchdogTests(unittest.TestCase):
         with patch.object(staff, "snapshot", side_effect=self.current_staff):
             return unit_watchdog.run(NOW + timedelta(minutes=minute), dry_run=dry_run, exited=exited)
 
-    def recover_queued(self, source: unit_watchdog.RecoverySource) -> tuple[str, list[list[str]]]:
+    def recover_queued(self, source: unit_watchdog.RecoverySource) -> tuple[str | unit_watchdog.RecoveryPending, list[list[str]]]:
         self.commands.clear()
         with patch.object(staff, "snapshot", side_effect=self.current_staff):
             failure = unit_watchdog._restart(source.label, source.session["session_id"], source.identity)  # pyright: ignore[reportPrivateUsage]
@@ -1416,7 +1960,8 @@ class UnitWatchdogTests(unittest.TestCase):
         lines = self.pass_at(2, dry_run=True)
         self.assertIn("would restart alpha from claude4's pane launch", "\n".join(lines))
         self.assertEqual(self.fixture.snapshot(), before)
-        with patch.object(role_map, "is_role_map_host", return_value=False):
+        with (patch.object(role_map, "is_role_map_host", return_value=False),
+              patch.object(staff, "initial_snapshot", side_effect=AssertionError("off-host watchdog read staff"))):
             self.assertEqual(self.pass_at(2), [])
         self.assertEqual(self.commands, [])
 

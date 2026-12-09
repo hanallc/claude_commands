@@ -25,6 +25,7 @@ import unittest
 from pathlib import Path
 from typing import cast, final, override
 from unittest import mock
+from uuid import uuid4
 
 
 from scripts.production import fake_unit_host
@@ -32,7 +33,7 @@ from scripts.copies import copies
 from scripts.production import investigation
 from scripts.production import merge_checkpoint, production_lifecycle, promotion as publication
 from scripts.production import showrunners
-from scripts.herdr import worker_panes
+from scripts.herdr import herdr, worker_panes
 from scripts.agents import shutdown, stop_resume
 from scripts.production import showrunner_tree
 from scripts.production.fake_unit_host import HostedUnit
@@ -49,15 +50,15 @@ from scripts.usage import agents_log
 from scripts.worktree import worktrees
 from scripts.production.staff_test_support import StaffTestCase, unit_membership
 from scripts.production.production_lifecycle_test_support import LifecycleFixture
-from scripts.production.merge_checkpoint_test_support import save_promotion_verdict
+from scripts.production.merge_checkpoint_test_support import fixture_review_message, save_promotion_verdict
 from scripts.production.cli_fixture import invoke_cli, production_paths
-from scripts.lib import build_folders, conf, finished_output, land_main, origin_deletion
+from scripts.lib import build_folders, conf, land_main, origin_deletion, output_sweep_request
 from scripts.lib.atomic_file import prepared_replacement
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lib.socket_test_support import short_socket_directory
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.main_push_lock_test_support import publish_after_contender
-from scripts.message import session_records
+from scripts.message import roster, session_records
 
 
 def setUpModule() -> None:
@@ -283,6 +284,42 @@ class LifecycleTests(LifecycleFixture):
         self.assertEqual((self.doc.read_bytes(), self.staff.staff_file.read_bytes()), before)
         for row in (runner, alpha, beta, child):
             self.assertEqual(staff.by_id(row.id), row)
+
+    def test_wrap_checks_duties_before_removing_any_worktree(self) -> None:
+        runner, _, beta, _ = self.staff_tree()
+        duty = staff.Duty.SCRATCH_FOLDER_CLEANER
+        for holder in (beta, runner):
+            with self.subTest(holder=holder.name):
+                _ = staff.move_duty(duty, holder.id)
+                record = staff.snapshot()
+                member = record.by_id(holder.id)
+                assert member is not None
+                with self.assertRaises(staff.StaffRefused) as refusal:
+                    _ = staff.hand_over_retirement_duties(record, member, None)
+                before = self.doc.read_bytes(), self.staff.staff_file.read_bytes(), self.calls()
+                with mock.patch.object(showrunners, "tell_others") as tell:
+                    result = self.run_lifecycle("wrap", "--no-ci")
+                tell.assert_not_called()
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertIn(f"retire: held — {refusal.exception}", result.stdout)
+                self.assertTrue(self.alpha.is_dir())
+                self.assertTrue(self.beta.is_dir())
+                self.assertEqual((self.doc.read_bytes(), self.staff.staff_file.read_bytes(), self.calls()), before)
+
+    def test_wrap_checks_for_duties_assigned_during_ci_before_cleanup(self) -> None:
+        _, _, beta, _ = self.staff_tree()
+
+        def assign_duty(*_arguments: object) -> None:
+            _ = staff.move_duty(staff.Duty.SCRATCH_FOLDER_CLEANER, beta.id)
+
+        with (mock.patch.object(production_lifecycle, "ci_steps", side_effect=assign_duty),
+              mock.patch.object(showrunners, "tell_others") as tell):
+            result = self.run_lifecycle("wrap", "--no-ci")
+        tell.assert_not_called()
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn(f"{beta.name} holds scratch-folder-cleaner.", result.stdout)
+        self.assertTrue(self.alpha.is_dir())
+        self.assertTrue(self.beta.is_dir())
 
     def test_open_excludes_the_log_once_and_rerun_keeps_the_shared_exclude_file(self) -> None:
         result = self.run_lifecycle("open", "--no-ci", "--session", "test-showrunner")
@@ -754,7 +791,7 @@ class LifecycleTests(LifecycleFixture):
             self.assertEqual(source, self.checkout)
             submitted.append(self.git("rev-parse", "refs/heads/main", cwd=self.origin))
 
-        with mock.patch.object(finished_output, "submit_unused_folder_sweep", side_effect=record_submission):
+        with mock.patch.object(output_sweep_request, "submit_unused_folder_sweep", side_effect=record_submission):
             with self.subTest(action="open"):
                 self.write(self.doc, self.doc.read_text().replace("`production`", "`main`"))
                 _ = self.git("commit", "-am", "Use main for the fixture production")
@@ -1802,7 +1839,7 @@ esac
                     else:
                         self.write(self.alpha / "alpha-1.txt", "alpha work\n")
                         _ = self.git("add", "alpha-1.txt", cwd=self.alpha)
-                        _ = self.git("commit", "-m", "alpha work", cwd=self.alpha)
+                        _ = self.git("commit", "-m", fixture_review_message("alpha work"), cwd=self.alpha)
                         alpha = self.git("rev-parse", "HEAD", cwd=self.alpha)
                         _ = self.git("push", "origin", "alpha-branch", cwd=self.alpha)
                         _ = self.git("cherry-pick", "--no-commit", alpha)
@@ -1918,7 +1955,8 @@ esac
 
                         with (mock.patch.dict(os.environ, self.env),
                               mock.patch.object(log_backup, "run_process_group", run_backup_command)):
-                            self.assertEqual(log_backup.backup_all(backups, state, staff.snapshot(), backup_mirror, 10), 1)
+                            # The Mac mirror is missing: the local backup is saved, and that failure alone sends no alert.
+                            self.assertEqual(log_backup.backup_all(backups, state, staff.snapshot(), backup_mirror, 10), 0)
                         tip = self.git("rev-parse", "HEAD", cwd=repository)
                         self.assertFalse(mirror.exists())
                         edit = b"\r\nAdded during CI.\r\n"
@@ -2250,6 +2288,46 @@ esac
         self.assertIn("children: held — kid still reports to example", explicit_product.stdout)
         self.assertTrue(kid.exists())
         self.assertEqual(self.sent(), [])
+
+        codex_child = f"i1716-{uuid4().hex[:8]}-1-codex-child"
+        self.showrunner(codex_child)
+        _ = self.reports_to(codex_child, "example")
+        owner = staff.by_id(self.owner_id(codex_child))
+        assert owner is not None
+        _ = staff.publish_owner(owner, owner.current_session, "codex", remote.local_machine(),
+                                started_at=datetime.now(timezone.utc))
+        membership = staff.snapshot()
+        cases = ((herdr.LiveConversation("codex", (200,)), f"{codex_child}, kid still report"),
+                 (herdr.StoppedConversation(), "kid still reports"))
+        for reach, reason in cases:
+            with (self.subTest(reach=reach),
+                  mock.patch.object(herdr, "read_conversation", return_value=reach),
+                  self.assertRaises(production_lifecycle.LifecycleStop) as stopped):
+                production_lifecycle.refuse_running_children("example", membership)
+            self.assertEqual((stopped.exception.step, stopped.exception.state), ("children", "held"))
+            self.assertTrue(str(stopped.exception).startswith(reason), str(stopped.exception))
+
+        peer_child = f"i1716-{uuid4().hex[:8]}-1-claude-child"
+        self.showrunner(peer_child)
+        _ = self.reports_to(peer_child, "example")
+        peer_owner = staff.by_id(self.owner_id(peer_child))
+        assert peer_owner is not None
+        peer_host = remote.other_machine()
+        _ = staff.publish_owner(peer_owner, peer_owner.current_session, "claude", peer_host,
+                                started_at=datetime.now(timezone.utc))
+        membership = staff.snapshot()
+        peer_entry = roster.RosterEntry(peer_host, "claude", "showrunner", peer_child, "idle",
+            roster.Messageable(f"session:{peer_owner.current_session}"), str(self.root),
+            roster.RunsProduction(peer_child), roster.NoDirector(), roster.NotAWorker(),
+            session=roster.ClaudeSession(peer_owner.current_session))
+        for entries, reason in (([peer_entry], f"{peer_child}, kid still report"), ([], "kid still reports")):
+            with (self.subTest(peer_entries=entries),
+                  mock.patch.object(herdr, "read_conversation", return_value=herdr.StoppedConversation()),
+                  mock.patch.object(roster, "peer_roster", return_value=roster.Roster(entries, [])),
+                  self.assertRaises(production_lifecycle.LifecycleStop) as stopped):
+                production_lifecycle.refuse_running_children("example", membership)
+            self.assertEqual((stopped.exception.step, stopped.exception.state), ("children", "held"))
+            self.assertTrue(str(stopped.exception).startswith(reason), str(stopped.exception))
 
     def test_wrap_detaches_and_tells_a_style_child_without_retiring_its_work(self) -> None:
         self.merged_units()

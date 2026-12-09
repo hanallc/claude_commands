@@ -42,6 +42,23 @@ class NativeSessionLabelTests(StaffTestCase):
                          {"CLAUDE_CODE_SESSION_ID": worker.current_session})
         self.assertEqual(labels.environment(environment, unit.id), {})
 
+    def test_labels_keep_the_live_result_for_stopped_and_unproved_owners(self) -> None:
+        runner, unit, _ = self.tree()
+        stopped = replace(unit, ownership=staff.RecordedOwnership(1, "codex", "natedev"),
+                          exited=staff.Exited("2026-11-15T17:00:00+00:00", "fixture", "fixture stop"))
+        unproved = replace(unit, ownership=staff.LegacyOwnership(), unknown_fields={"family": "codex"})
+        environment = {"CLAUDE_CODE_SESSION_ID": "copied", "CODEX_THREAD_ID": "copied", "PATH": "/bin"}
+        for row, owner_type in ((stopped, staff.OwnerStopped), (unproved, staff.OwnerUnproved)):
+            with self.subTest(owner_type=owner_type.__name__):
+                live = staff.StaffSnapshot((runner, row))
+                test_row = replace(row, name="i1716-00e4a339-5-labels")
+                test = staff.StaffSnapshot((runner, test_row))
+                self.assertIsInstance(staff.resolve_owner(test, row.id), owner_type)
+                self.assertEqual(session_labels.StaffLabels.for_record(live).environment(environment, row.current_session),
+                                 {**environment, "CLAUDE_CODE_SESSION_ID": row.current_session})
+                self.assertEqual(session_labels.StaffLabels.for_record(test).environment(environment, row.current_session),
+                                 {"PATH": "/bin"})
+
     def test_retained_reference_projects_the_current_session_without_copied_identity(self) -> None:
         from scripts.agents import pane_record
         from scripts.agents.launch_names import LaunchNames
