@@ -11577,7 +11577,7 @@ def _notify_question_asker(item: ListItem, reservation: Path,
 
 
 def notify_producer_assignment(item: ListItem, previous_producer: staff.StaffId, keeper: staff.StaffId, *,
-                               caller: staff.StaffId) -> int:
+                               caller: staff.StaffId | list_exchange.Nate) -> int:
     """Send the notices for a saved producer assignment."""
     if item.producer in (keeper, previous_producer):
         return 0
@@ -11997,6 +11997,69 @@ def _show_saved_top_priority(caller: staff.StaffRow, record: staff.StaffSnapshot
     _print_top_priority(item, record)
 
 
+def _cli_add(args: argparse.Namespace, record: staff.StaffSnapshot, session: str, *,
+             source: str, add_evidence: str | None) -> int:
+    filer: staff.StaffRow | list_exchange.Nate = list_exchange.Nate.USER
+    if session:
+        if record.by_current_session(session) is None:
+            raise ListError("the current session has no staff row")
+        caller = staff.resolve_native_owner(record, session)
+        family = "codex" if os.environ.get("CODEX_THREAD_ID") else "claude"
+        if not (isinstance(caller, staff.LegacyOwner)
+                or isinstance(caller, staff.StaffOwner) and caller.family == family):
+            raise ListError("the current session has no current owner proof")
+        filer = caller.row
+        if filer.kind != "producer":
+            raise ListError("the current session must be a producer")
+
+    morty = producer_id(record, "morty")
+    caller_id = filer.id if isinstance(filer, staff.StaffRow) else filer
+    assigned_to: staff.StaffId | AllItems = AllItems.INCLUDED
+    keeper = _cli_list_keeper(record).id
+    changes = _resolve_unit_change(_cli_changes(args, record, add_evidence), record)
+    title = cast(str, args.title)
+    require_title_limit(title)
+    if changes.get("state") is ItemState.DELIVERED:
+        raise ListError(DELIVER_COMMAND)
+    number = cast(int | None, args.number)
+    if isinstance(filer, staff.StaffRow) and filer.id != morty:
+        if changes.get("producer", filer.id) != filer.id:
+            raise ListError(f"To add an item, use --producer {filer.name} or your staff ID.")
+        assigned_to = filer.id
+        changes["producer"] = filer.id
+        source = filer.name
+    if number is not None and caller_id != morty:
+        raise ListError("only morty can choose an item number")
+    owner = changes.get("owner")
+    if owner is None:
+        raise ListError(OWNER_REFUSAL)
+    draft = console_text.draft_key("list-field", keeper, "new", caller_id)
+    review_keys = _review_cli_fields(draft, changes, add_evidence or "")
+    if add_evidence is not None:
+        changes["evidence"] = _append_evidence(changes.get("evidence", ""), add_evidence)
+    schedule_edits = _cli_schedule_edits(args)
+    if schedule_edits or changes.get("state") is ItemState.SCHEDULED:
+        if changes.get("state") is not ItemState.SCHEDULED:
+            raise ListError("use --state Scheduled with schedule fields")
+        schedule = _schedule_edit(NoSchedule.UNSET, schedule_edits, ScheduleScope.UNSPECIFIED, now(),
+                                  repeat_zone=RepeatInSelectedRunZone.KEEP)
+        _validate_schedule(schedule)
+        _check_series_limit(schedule)
+        changes["schedule"] = schedule
+        _say_schedule(schedule)
+    default_requester = (RequestedBy.NATE if caller_id is list_exchange.Nate.USER
+                         else filing_requester(caller_id, record))
+    item = add(keeper, title, owner=owner, source=source,
+               number=number if number is not None else NextNumber.AVAILABLE, changes=changes,
+               assigned_to=assigned_to, state_rules=StateRules.MODEL, mark_edit=_cli_mark_edit(args),
+               requested_by=changes.pop("requested_by", default_requester))
+    for key in review_keys:
+        console_text.clear_refusal(key)
+    console_text.clear_draft_field_refusals(draft)
+    print(item.id)
+    return notify_producer_assignment(item, keeper, keeper, caller=caller_id)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = _parser(os.path.basename(sys.argv[0]))
     args = parser.parse_args(argv)
@@ -12033,6 +12096,9 @@ def main(argv: list[str] | None = None) -> int:
             if item_id is None or as_json:
                 parser.error("queue takes an item ID, or --owner to read a queue")
         session = staff.runtime_id() if name == "withdraw-ask" else staff.caller_identity()
+        if name == "add":
+            assert source is not None
+            return _cli_add(args, record, session, source=source, add_evidence=add_evidence)
         caller = record.by_current_session(session) if session or name != "withdraw-ask" else None
         if caller is None:
             raise ListError("the current session has no staff row")
@@ -12229,7 +12295,7 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 _print_top_priority(make_top_priority(keeper, identity, assigned_to=assigned_to), record)
             return 0
-        if assigned_to is not AllItems.INCLUDED and name not in ("add", "park", "unpark", "close", "reopen"):
+        if assigned_to is not AllItems.INCLUDED and name not in ("park", "unpark", "close", "reopen"):
             raise ListError(f"only morty can run {name}")
         assert source is not None
         if name == "clean-evidence":
@@ -12273,46 +12339,6 @@ def main(argv: list[str] | None = None) -> int:
                 _ = link(keeper, identity, resolved, source=source)
             else:
                 _ = _unlink_reviews(keeper, identity, resolved, source=source, open_only=uses_shown_id)
-        elif name == "add":
-            changes = _resolve_unit_change(_cli_changes(args, record, add_evidence), record)
-            title = cast(str, args.title)
-            require_title_limit(title)
-            if changes.get("state") is ItemState.DELIVERED:
-                raise ListError(DELIVER_COMMAND)
-            number = cast(dict[str, object], vars(args)).get("number")
-            if assigned_to is not AllItems.INCLUDED:
-                if changes.get("producer", caller.id) != caller.id:
-                    raise ListError(f"To add an item, use --producer {caller.name} or your staff ID.")
-                if number is not None:
-                    raise ListError("only morty can choose an item number")
-                changes["producer"] = caller.id
-                source = caller.name
-            owner = changes.get("owner")
-            if owner is None:
-                raise ListError(OWNER_REFUSAL)
-            draft = console_text.draft_key("list-field", keeper, "new", caller.id)
-            review_keys = _review_cli_fields(draft, changes, add_evidence or "")
-            if add_evidence is not None:
-                changes["evidence"] = _append_evidence(changes.get("evidence", ""), add_evidence)
-            schedule_edits = _cli_schedule_edits(args)
-            if schedule_edits or changes.get("state") is ItemState.SCHEDULED:
-                if changes.get("state") is not ItemState.SCHEDULED:
-                    raise ListError("use --state Scheduled with schedule fields")
-                schedule = _schedule_edit(NoSchedule.UNSET, schedule_edits, ScheduleScope.UNSPECIFIED, now(),
-                                          repeat_zone=RepeatInSelectedRunZone.KEEP)
-                _validate_schedule(schedule)
-                _check_series_limit(schedule)
-                changes["schedule"] = schedule
-                _say_schedule(schedule)
-            item = add(keeper, title, owner=owner, source=source,
-                       number=number if isinstance(number, int) else NextNumber.AVAILABLE, changes=changes,
-                       assigned_to=assigned_to, state_rules=StateRules.MODEL, mark_edit=_cli_mark_edit(args),
-                       requested_by=requester_for(caller))
-            for key in review_keys:
-                console_text.clear_refusal(key)
-            console_text.clear_draft_field_refusals(draft)
-            print(item.id)
-            return notify_producer_assignment(item, keeper, keeper, caller=caller.id)
         elif name == "park":
             _ = park(keeper, cast(str, args.id), parking_value(cast(str, args.until)), source=source,
                      assigned_to=assigned_to, schedule_scope=schedule_scope)

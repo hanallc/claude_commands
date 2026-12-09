@@ -190,6 +190,7 @@ class InvestigationTests(unittest.TestCase):
         row, = the_list.records(LIST_KEEPER.id)
         self.assertEqual(item.list_destination, investigation.ListDestination(LIST_KEEPER.id, row.number))
         self.assertEqual((row.owner, row.producer), (OWNER.id, OTHER.id))
+        self.assertEqual(row.requested_by, OWNER.id)
         self.assertEqual((item.owner, item.title, item.question, item.answer), (OWNER.id, title, question, ""))
         self.assertEqual(item.state, investigation.InvestigationState.OPEN)
         self.assertTrue(item.filed)

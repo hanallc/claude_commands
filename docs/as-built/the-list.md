@@ -199,6 +199,9 @@ The owner or a parent in the staff chain can remove it. A parent supplies `--own
 
 The List stores `nate`, `dwight`, or the fixed staff ID of the requester.
 Studio shows the staff name as plain text. The Added log records the same requester.
+`the_list.py add` uses the producer in the exported session as the default requester.
+It refuses an exported session that has no current staff owner.
+With no exported session, it defaults to `nate`. Use `--requested-by` to set another requester.
 New change rows from a merge use the routed change owner. A manual change uses the staff caller.
 The manual command refuses an unknown exported session. It files for nate when no session is set.
 New staff question rows use the asker from the question record.
