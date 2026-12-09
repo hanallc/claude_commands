@@ -212,7 +212,6 @@ class GateArguments(argparse.Namespace):
     prepared_copy: bool = False
     # nate's words for a run outside daily_limit_usd; empty for a run that the daily limit counts.
     daily_limit_words: str = ""
-    # The box type and region that one AWS run takes (List 931); empty keeps the normal ranking.
 
 
 class NightlyRunState(Enum):
