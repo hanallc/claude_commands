@@ -1298,10 +1298,10 @@ Each refusal since the last launch doubles the pause, up to `capacity_cooldown_s
 A successful launch in the same pair clears the pause and resets the streak.
 Paused offers keep their price order at the end of the list.
 An offer returns to its usual price order when its pause ends.
-The launch index saves the last launch and at most 18 refusals for each pair.
+The ranking history keeps the last launch and at most 18 refusals per pair in memory.
 Eighteen refusals reach the highest possible pause, even when the first pause is one second.
-A capacity read uses the checkpoint and reads the journal rows added since the checkpoint.
-The index ignores repeated launch records for an attempt.
+When the journal grows, the ranking history updates the streaks from the new rows.
+The ranking history ignores repeated launch records for an attempt.
 The worker uses the EC2 launch time when available.
 Successful and refused launch rows save `cheapest_zone` from the live offers within the price cap.
 The journal saves the selected zone in `availability_zone`.

@@ -3464,7 +3464,7 @@ class SpotPriceEvidenceTests(CostFixture):
         self.assertEqual(snapshot.records, expected)
         self.assertEqual(set(snapshot.index.rows), {'first', 'second'})
 
-    def test_cold_capacity_reader_reads_only_the_checkpoint_and_tail(self) -> None:
+    def test_ranking_history_keeps_capacity_streaks_when_rows_are_appended(self) -> None:
         path = ledger.CostLedger(self.state).launch_history_path
         reader = ledger.GateSpendingReader(self.state)
         pair = ('us-east-2', 'c7a.4xlarge', 'us-east-2a')
@@ -3474,39 +3474,22 @@ class SpotPriceEvidenceTests(CostFixture):
         store.append_line(path, launched)
         for at in range(100, 200):
             store.append_line(path, {**refused, 'time': at})
-        _ = reader.read_ranking_launch_history(300, lambda: 200)
+        before = reader.read_ranking_launch_history(300, lambda: 200)
+        self.assertEqual(tuple(before.capacity_refusal_streaks(190, 200)), ((pair, 199, 18),))
 
-        with (ThreadPoolExecutor(max_workers=1) as pool, mock.patch.object(json, 'loads', wraps=json.loads) as decode):
-            first = pool.submit(reader.read_capacity_refusal_streaks, 190, 200).result()
-            self.assertEqual(first, ((pair, 199, 18),))
-            self.assertEqual(decode.call_count, 1)
-            decode.reset_mock()
-            store.append_line(path, {**launched, 'time': 200, 'attempt': 'late-launch', 'launched_at': 197.5})
-            store.append_line(path, {**refused, 'time': 201})
-            store.append_line(path, {**launched, 'time': 202})
-            current = pool.submit(reader.read_capacity_refusal_streaks, 190, 202).result()
-            self.assertEqual(current, ((pair, 201, 3),))
-            self.assertEqual(decode.call_count, 4)
-        self.assertEqual(tuple(reader.read_launch_history().capacity_refusal_streaks(190, 202)), current)
+        store.append_line(path, {**launched, 'time': 200, 'attempt': 'late-launch', 'launched_at': 197.5})
+        store.append_line(path, {**refused, 'time': 201})
+        store.append_line(path, {**launched, 'time': 202})
+        with mock.patch.object(json, 'loads', wraps=json.loads) as decode:
+            current = reader.read_ranking_launch_history(300, lambda: 202)
+            self.assertEqual(decode.call_count, 3)
 
-    def test_launch_index_without_a_capacity_checkpoint_is_rebuilt(self) -> None:
-        path = ledger.CostLedger(self.state).launch_history_path
-        index_path = path.with_suffix('.index.sqlite')
-        reader = ledger.GateSpendingReader(self.state)
-        pair = ('us-east-2', 'c7a.4xlarge', 'us-east-2a')
-        store.append_line(path, {'time': 10, 'region': pair[0], 'instance_type': pair[1], 'availability_zone': pair[2],
-            'result': 'refused', 'error_code': 'InsufficientSpotCapacity'})
-        _ = reader.read_ranking_launch_history(30, lambda: 20)
-        with closing(sqlite3.connect(index_path.resolve())) as connection, connection:
-            connection.execute('DROP TABLE capacity').close()
-            connection.execute('DROP TABLE launched_attempts').close()
+        expected = ((pair, 201, 3),)
+        self.assertEqual(tuple(current.capacity_refusal_streaks(190, 202)), expected)
+        self.assertEqual(tuple(before.capacity_refusal_streaks(190, 200)), ((pair, 199, 18),))
         with ThreadPoolExecutor(max_workers=1) as pool:
-            before = pool.submit(reader.read_launch_history).result()
-            self.assertEqual(tuple(before.capacity_refusal_streaks(0, 20)), ((pair, 10, 1),))
-            _ = pool.submit(reader.read_ranking_launch_history, 30, lambda: 20).result()
-        with (ThreadPoolExecutor(max_workers=1) as pool, mock.patch.object(json, 'loads', wraps=json.loads) as decode):
-            self.assertEqual(pool.submit(reader.read_capacity_refusal_streaks, 0, 20).result(), ((pair, 10, 1),))
-            self.assertEqual(decode.call_count, 1)
+            cold = pool.submit(reader.read_ranking_launch_history, 300, lambda: 202).result()
+        self.assertEqual(tuple(cold.capacity_refusal_streaks(190, 202)), expected)
 
     def test_cold_report_reader_leaves_valid_and_damaged_launch_indexes_untouched(self) -> None:
         path = ledger.CostLedger(self.state).launch_history_path
