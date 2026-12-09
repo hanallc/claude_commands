@@ -381,9 +381,8 @@ def gate_module_mode_error(*, has_modules: bool, tests_only: bool, affected: boo
     return ""
 
 
-def gate_targets(command: Sequence[str], source: Path, requested: str = "", *,
-                 aws_first: bool = True) -> placement.GateTargets:
-    """Read the caller's gate targets or the source repository's default; see eligible_gate_targets for aws_first."""
+def gate_targets(command: Sequence[str], source: Path, requested: str = "") -> placement.GateTargets:
+    """Read the caller's gate targets or the source repository's default."""
     if command_program(command) not in GATE_SCRIPTS:
         return placement.GateTargets((), ())
     from scripts.build_targets.gate_targets import (
@@ -397,7 +396,7 @@ def gate_targets(command: Sequence[str], source: Path, requested: str = "", *,
     if names:
         selected = caller_gate_targets(tuple(dict.fromkeys(name for value in names.split(',') if (name := value.strip()))))
     else:
-        eligible = eligible_gate_targets(source, arguments, aws_first=aws_first)
+        eligible = eligible_gate_targets(source, arguments)
         if isinstance(eligible, NoEnabledTarget):
             raise FirstStepRefused(eligible.reason)
         selected = eligible
@@ -449,7 +448,7 @@ def report_parent_gate_targets(parent: client.OuterReservation) -> Generator[Non
 def _gate_request(command: Sequence[str], source: Path, targets: placement.GateTargets,
                   owner: wire.Owner, position: CopyQueuePosition, run: wire.RunIdentity,
                   sidecar: Path, replaces: tuple[wire.RunIdentity, ...] = ()) -> wire.PlacementRequest:
-    from scripts.build_targets.gate_targets import natedev_only_flag, home_only_reason, scaler_candidate
+    from scripts.build_targets.gate_targets import natedev_only_flag, home_only_reason, requested_scaler_candidate
 
     arguments = tuple(command)
     flag = natedev_only_flag(arguments)
@@ -474,7 +473,7 @@ def _gate_request(command: Sequence[str], source: Path, targets: placement.GateT
     candidates: list[placement.PlacementCandidate] = []
     for name in ordered_names:
         if name in scalers:
-            named = (scaler_candidate(registry, scalers[name]),)
+            named = (requested_scaler_candidate(registry, scalers[name]),)
         else:
             fixed = builder(source, '', 'final', arguments, session, source_key, target_config.ANY_ELIGIBLE_TARGET,
                 Pinned(name), writes_tree=False)

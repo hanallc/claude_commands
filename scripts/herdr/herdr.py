@@ -33,6 +33,7 @@ import socket
 import shlex
 import stat
 import subprocess
+import tempfile
 import math
 import sys
 import time
@@ -7330,6 +7331,15 @@ class LaunchClientSource(Enum):
     NEW = "create a client for this launch"
 
 
+def _launch_script_file(script: str) -> Path:
+    """Write the launch script to a private file that removes itself when the shell sources it."""
+    descriptor, name = tempfile.mkstemp(prefix="herdr-launch-", suffix=".sh")
+    path = Path(name)
+    with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+        _ = handle.write(f"rm -f -- {shlex.quote(name)}\n{script}\n")
+    return path
+
+
 def agent_alias_script(kind: str, environment: Mapping[str, str]) -> str:
     """Clear the agent alias, and for Codex an inherited session folder, before the shell starts the agent."""
     script = f"unalias {kind} 2>/dev/null; "
@@ -7512,7 +7522,13 @@ def _launch_prepared_agent(name: str, destination: NewTab | ForkTab | SplitPane 
                       'unset "${legacy_label%%=*}";; esac; done; '
                       f"cd -- {shlex.quote(str(prepared.directory))} && "
                       f"unset {shlex.join(sorted(key for key in removals if not key.startswith('HERDR_') and re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', key)))} && export {exports}")
-        client.run_in_pane(pane, ["eval", script], terminal=terminal)
+        script_file = _launch_script_file(script)
+        try:
+            # A typed line has a tty length limit; a full environment is longer, so the shell sources a file.
+            client.run_in_pane(pane, [".", str(script_file)], terminal=terminal)
+        except BaseException:
+            script_file.unlink(missing_ok=True)
+            raise
         server_name = agent_name if isinstance(agent_name, str) else agent
         forget_pane_evidence(name, pane)
         try:
@@ -7531,6 +7547,7 @@ def _launch_prepared_agent(name: str, destination: NewTab | ForkTab | SplitPane 
                 outcome = start_agent(name, pane, kind, agent_arguments, opening, timeout_ms,
                                       agent=server_name, **launch_options)
         finally:
+            script_file.unlink(missing_ok=True)
             forget_pane_evidence(name, pane)
     except (HerdrFailure, OSError, subprocess.SubprocessError) as error:
         if isinstance(destination, ForkTab):

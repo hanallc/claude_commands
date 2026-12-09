@@ -1,15 +1,32 @@
 """Real verify.sh Mac copy results with disposable tools."""
 from __future__ import annotations
 
+import signal
 import unittest
 from typing import final
-from scripts.direct.verify_mac_offload_test_support import VerifyMacOffloadFixture
-import signal
+
+from scripts.direct.verify_mac_offload_test_support import CARGO_STUB, VerifyMacOffloadFixture
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
 
 @final
 class VerifyMacCopyResultsTests(VerifyMacOffloadFixture):
+    def test_copy_waits_for_the_cargo_start_record(self) -> None:
+        # If the Mac can start early, let it stop Cargo before the start record is written.
+        code = CARGO_STUB.replace(
+            '    (root / "cargo-compiling").write_text',
+            '''    if (root / "mac-free").exists():
+        signal.pause()
+    (root / "cargo-compiling").write_text''',
+        )
+        self.assertNotEqual(code, CARGO_STUB)
+        self.write_executable(self.bin_directory / "cargo", code)
+        process, _ = self.start_copy_call("--filter", "alpha", copy={"TEST_COPY_MAC": "passed", "TEST_COPY_STATUS": "0"})
+        result = self.finish_verify(process)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.natedev_stop_signal(), str(signal.SIGTERM))
+        self.assert_copy_record("won", "mac")
+
     def test_copy_failure_first_stops_natedev_and_exits_with_the_copy_status(self) -> None:
         process, _ = self.start_copy_call(copy={"TEST_COPY_MAC": "failed", "TEST_COPY_STATUS": "42"})
         output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
