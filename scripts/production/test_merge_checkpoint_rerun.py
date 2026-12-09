@@ -416,6 +416,7 @@ raise SystemExit(1)
         self.assert_staff_refusal(refused, review, baseline, origin)
 
     def test_a_production_without_a_review_list_pushes_with_an_unreadable_staff_record(self) -> None:
+        self.production_doc(with_change_review=False)
         checkpoint = self.dated_checkpoint(
             "checkpoint(alpha): change\n\nChange-Review: A change | Open it | Result | image 012345abcdef")
         with self.after_input(Path.unlink):

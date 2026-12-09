@@ -1306,7 +1306,7 @@ class MergeGateCheckpointTests(MergeGateFixture):
         _ = self.enterContext(cast(AbstractContextManager[object], mock.patch.dict(os.environ, environment)))
         _ = self.enterContext(isolated_source_readers())
         # List 2607: the fixture changes go on List items L1 and L2 of this test's List.
-        fixture_list_items(self.environment, 1, 2)
+        fixture_list_items(self.environment, 1, 2, 3, 4)
 
     def review_producer(self, doc: Path) -> staff.StaffId:
         """Give the checkpoint unit a private staff record and a `.unit.toml` whose plan names its checkpoints."""
