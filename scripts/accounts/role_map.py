@@ -6,11 +6,13 @@ import json
 import os
 import pwd
 import re
+import select
 import shlex
 import socket
 import subprocess
 import sys
 import tempfile
+import time
 from collections.abc import Callable, Generator, Iterable, Mapping
 from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
@@ -397,7 +399,7 @@ def ssh_role_map(arguments: tuple[str, ...], *, machine: str = ROLE_MAP_HOST,
                  record_timeout: bool = True) -> str:
     """Run an Accounts command on the other machine."""
     configured = timeout = float(conf.read("accounts").whole("role_map_timeout_seconds"))
-    command = "~/.claude/scripts/lib/py ~/.claude/scripts/accounts/accounts.py " + shlex.join(arguments)
+    command = _role_map_command_line(arguments)
     ssh = ("ssh", "-o", "BatchMode=yes")
     stdin: _StdinOverride = {}
     with ExitStack() as channel:
@@ -423,6 +425,47 @@ def ssh_role_map(arguments: tuple[str, ...], *, machine: str = ROLE_MAP_HOST,
             raise OSError(message)
         raise RemoteCommandRefused(message)
     return result.stdout
+
+
+def _role_map_command_line(arguments: tuple[str, ...]) -> str:
+    return "~/.claude/scripts/lib/py ~/.claude/scripts/accounts/accounts.py " + shlex.join(arguments)
+
+
+@contextmanager
+def hold_role_map_command(arguments: tuple[str, ...]) -> Generator[str]:
+    """Keep the host command open until the caller releases its claims."""
+    timeout = conf.read("accounts").whole("role_map_timeout_seconds")
+    command = ("ssh", "-o", "BatchMode=yes", "-T", "-S", "none", ROLE_MAP_HOST, _role_map_command_line(arguments))
+    with tempfile.TemporaryFile() as errors, subprocess.Popen(
+        command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors,
+    ) as child:
+        assert child.stdin is not None and child.stdout is not None
+        try:
+            deadline = time.monotonic() + timeout
+            output = child.stdout.fileno()
+            readable = select.poll()
+            readable.register(output, select.POLLIN)
+            response = b""
+            while b"\n" not in response:
+                if not readable.poll(max(0, deadline - time.monotonic()) * 1000):
+                    raise subprocess.TimeoutExpired(command, timeout)
+                part = os.read(output, 4096)
+                if not part:
+                    code = child.wait(timeout=max(0, deadline - time.monotonic()))
+                    _ = errors.seek(0)
+                    message = next((line.strip() for line in reversed(errors.read().decode(errors="replace").splitlines())
+                                    if line.strip()), "The role map host did not confirm the swap.")
+                    if code not in (0, 255):
+                        raise RemoteCommandRefused(message)
+                    raise OSError(message)
+                response += part
+            yield response.decode().strip()
+        finally:
+            child.stdin.close()
+            try:
+                _ = child.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                child.kill()
 
 
 def _object(path: Path) -> dict[str, object]:
@@ -808,6 +851,44 @@ def write_role_swap(changes: tuple[RoleMapChange, RoleMapChange], *,
             or first.role == "workers" or second.role == "workers"):
         raise RoleMapWriteRefused("accounts: the role swap requires two Claude roles on the role map host")
     _write_role_changes(changes, f"{first.role} and {second.role}", resolve_legacy_group_source)
+
+
+def recover_role_swap_history(selections: tuple[tuple[ClaudeGroup, str], tuple[ClaudeGroup, str]]) -> bool:
+    """Restore missing history for both current selections before members move."""
+    history = groups_file().with_name("roles.jsonl")
+    with _groups_lock(), worker_names.roles_lock():
+        raw_groups = _object(groups_file())
+        groups = _groups({group: raw_groups[group] for group, _ in selections if group in raw_groups}, _refuse_anomaly)
+        expected: list[RoleHistoryEntry] = []
+        for group, selection_id in selections:
+            selection = cast(str | StoredGroupSelection | None, groups.get(group))
+            if not isinstance(selection, dict) or selection["move_id"] != selection_id:
+                return False
+            if "why" not in selection or "at" not in selection:
+                raise ValueError(f"The saved swap for {group} has no reason or time.")
+            change = RoleMapChange(group, selection["label"], selection["why"], selection["at"], selection_id,
+                                   selection["cause"], selection["window"], selection.get("reset", ""))
+            expected.append(_role_history_entry(change, _numbered_source(selection.get("source_account"), group)))
+        _recover_locked_role_history(history)
+        descriptor = os.open(history, os.O_RDWR | os.O_APPEND | os.O_CREAT, 0o600)
+        with os.fdopen(descriptor, "a+b") as journal:
+            fcntl.flock(journal.fileno(), fcntl.LOCK_EX)
+            _ = journal.seek(0)
+            recorded: set[tuple[str, str]] = set()
+            for line in journal:
+                try:
+                    raw = cast(object, json.loads(line))
+                except ValueError:
+                    continue
+                if isinstance(raw, dict):
+                    row = cast(dict[str, object], raw)
+                    group, selection_id = row.get("group"), row.get("move_id")
+                    if isinstance(group, str) and isinstance(selection_id, str):
+                        recorded.add((group, selection_id))
+            for selection, entry in zip(selections, expected, strict=True):
+                if selection not in recorded:
+                    append_journal_line(journal.fileno(), json.dumps(entry, sort_keys=True), valid_row=lambda _row: True)
+    return True
 
 
 def _write_role_changes(changes: tuple[RoleMapChange, ...], description: str,

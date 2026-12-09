@@ -36,7 +36,7 @@ import tempfile
 import time
 import unittest
 import urllib.request
-from contextlib import AbstractContextManager, ExitStack, contextmanager, redirect_stderr, redirect_stdout
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from dataclasses import FrozenInstanceError, replace
 from datetime import datetime, timedelta, timezone, tzinfo
 from collections.abc import Callable, Generator, Iterator
@@ -4326,6 +4326,171 @@ class AccountsTests(unittest.TestCase):
         self.assertEqual(path.read_bytes(), before)
         self.assertFalse(accounts.roles_history_file().exists())
         moved.assert_not_called()
+
+    @contextmanager
+    def mac_swap_peer(self) -> Generator[None]:
+        ssh = self.root / "ssh"
+        _ = ssh.write_text(f"#!{sys.executable}\n"
+            + "import os, shlex, sys\n"
+            + "arguments = shlex.split(sys.argv[-1])[2:]\n"
+            + f"os.execv(sys.executable, [sys.executable, {str(Path(accounts.__file__).resolve())!r}, *arguments])\n")
+        ssh.chmod(0o700)
+
+        def local_claim(group: accounts.ClaudeGroup, **_: object) -> AbstractContextManager[accounts.GroupSelectionClaim]:
+            return nullcontext(accounts.GroupSelectionClaim(group))
+
+        with (patch.dict(os.environ, {"PATH": str(self.root) + os.pathsep + os.environ["PATH"]}),
+              patch.object(role_map, "is_role_map_host", return_value=False),
+              patch.object(accounts, "claim_group_selection", new=local_claim),
+              patch.object(accounts, "register_group_batch"),
+              patch.object(accounts, "_remote_group_stop", return_value=None)):
+            yield
+
+    def test_mac_role_swap_keeps_both_host_locks_until_the_member_moves_end(self) -> None:
+        _ = self.swap_accounts()
+        runner = replace(fixture_member("showrunner", name="swap-runner"), home=staff.SessionHome(accounts.claude_account_dir("claude3")))
+        unit = replace(fixture_member("unit", name="swap-assignee", parent=runner.id), home=staff.SessionHome(accounts.claude_account_dir("claude1")))
+        locks = tuple(moves.store_file().parent / f"move-{group}.lock" for group in ("units", "showrunners"))
+        attempted: list[accounts.ClaudeGroup] = []
+
+        def members(group: accounts.ClaudeGroup) -> accounts.GroupMoveMembers:
+            return accounts.GroupMoveMembers((), (unit if group == "units" else runner,), False, frozenset())
+
+        def move(ids: tuple[str, ...], target: str, *, intent: moves.SelectedGroupMove, **_: object
+                 ) -> tuple[stop_results.ClaudeUp, ...]:
+            for lock in locks:
+                self.assertEqual(file_lock.probe_existing_exclusive(lock), file_lock.LockAvailability.HELD)
+            attempted.append(intent.group)
+            return (stop_results.ClaudeUp(ids[0], "w1:p1", target),)
+
+        with (self.mac_swap_peer(),
+              patch.object(accounts, "group_move_members", new=members),
+              patch.object(accounts, "move_sessions", new=move),
+              patch("scripts.agents.inventory.showrunner_registrations", return_value=SimpleNamespace(entries=()))):
+            code, output, error = self.run_cli("move", "units", "showrunners")
+        self.assertEqual((code, error), (0, ""))
+        self.assertIn("showrunners: moved from claude3 to claude1.", output)
+        self.assertEqual(attempted, ["units", "showrunners"])
+        for lock in locks:
+            self.assertEqual(file_lock.probe_existing_exclusive(lock), file_lock.LockAvailability.AVAILABLE)
+
+    def test_role_swap_retries_member_discovery_after_an_unreadable_registry(self) -> None:
+        _ = self.swap_accounts()
+        runner = fixture_member("showrunner", name="swap-runner")
+        unit = replace(fixture_member("unit", name="swap-assignee", parent=runner.id), home=staff.SessionHome(accounts.claude_account_dir("claude1")))
+        unreadable = True
+
+        def members(group: accounts.ClaudeGroup) -> accounts.GroupMoveMembers:
+            rows = (unit,) if group == "units" and not unreadable else ()
+            return accounts.GroupMoveMembers((), rows, group == "units" and unreadable, frozenset())
+
+        with (patch.object(accounts, "group_move_members", new=members),
+              patch.object(accounts, "move_sessions", return_value=(stop_results.ClaudeUp(unit.id, "w1:p1", "claude3"),)) as moved,
+              patch("scripts.agents.inventory.showrunner_registrations", return_value=SimpleNamespace(entries=()))):
+            code, output, error = self.run_cli("move", "units", "showrunners")
+            self.assertEqual((code, output), (1, "showrunners: moved from claude3 to claude1.\n"))
+            self.assertIn("the Claude session registry is unreadable", error)
+            self.assertIn("Run agents move units showrunners to retry.", error)
+            moved.assert_not_called()
+            unreadable = False
+            code, output, error = self.run_cli("move", "units", "showrunners")
+        self.assertEqual((code, error), (0, ""))
+        self.assertIn("units: moved from claude1 to claude3.", output)
+        self.assertEqual(moved.call_count, 1)
+        self.assertEqual(moved.call_args.args[:2], ((unit.id,), "claude3"))
+        self.assertEqual(len(accounts.roles_history_file().read_text().splitlines()), 2)
+
+    def test_role_swap_restores_missing_history_before_a_retry_moves_members(self) -> None:
+        runner = fixture_member("showrunner", name="swap-runner")
+        unit = fixture_member("unit", name="swap-assignee", parent=runner.id)
+        history = accounts.roles_history_file()
+        for saved_rows in (0, 1):
+            with self.subTest(saved_rows=saved_rows):
+                path = self.swap_accounts()
+                history.unlink(missing_ok=True)
+                with (patch.object(accounts, "group_move_members", return_value=accounts.GroupMoveMembers((), (), True, frozenset())),
+                      patch.object(accounts, "move_sessions") as moved):
+                    self.assertEqual(self.run_cli("move", "units", "showrunners")[0], 1)
+                    moved.assert_not_called()
+                expected = history.read_bytes()
+                selections = path.read_bytes()
+                _ = history.write_bytes(b"".join(expected.splitlines(keepends=True)[:saved_rows]) + b"{\"at\":")
+
+                def move(ids: tuple[str, ...], target: str, **_: object) -> tuple[stop_results.ClaudeUp, ...]:
+                    self.assertEqual(history.read_bytes(), expected)
+                    return (stop_results.ClaudeUp(ids[0], "w1:p1", target),)
+
+                with (patch.object(accounts, "group_move_members", return_value=accounts.GroupMoveMembers((), (unit,), False, frozenset())),
+                      patch.object(accounts, "move_sessions", new=move),
+                      patch("scripts.agents.inventory.showrunner_registrations", return_value=SimpleNamespace(entries=()))):
+                    self.assertEqual(self.run_cli("move", "units", "showrunners")[0], 0)
+                self.assertEqual(path.read_bytes(), selections)
+                self.assertEqual(history.read_bytes(), expected)
+
+    def test_role_swap_reports_a_handoff_as_active(self) -> None:
+        _ = self.swap_accounts()
+        runner = fixture_member("showrunner", name="swap-runner")
+        unit = fixture_member("unit", name="swap-unit", parent=runner.id)
+
+        def members(group: accounts.ClaudeGroup) -> accounts.GroupMoveMembers:
+            return accounts.GroupMoveMembers((), (unit if group == "units" else runner,), False, frozenset())
+
+        def move(ids: tuple[str, ...], target: str, **_: object
+                 ) -> tuple[stop_results.ClaudeUp | stop_results.MoveHandedOff, ...]:
+            if ids == (unit.id,):
+                return (stop_results.MoveHandedOff(unit.id),)
+            return (stop_results.ClaudeUp(runner.id, "w1:p1", target),)
+
+        with (patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": str(unit.current_session)}),
+              patch.object(accounts, "group_move_members", new=members),
+              patch.object(accounts, "move_sessions", new=move),
+              patch("scripts.agents.inventory.showrunner_registrations", return_value=SimpleNamespace(entries=()))):
+            code, output, error = self.run_cli("move", "units", "showrunners")
+        self.assertEqual(code, 0)
+        self.assertNotIn("retry", error)
+        self.assertNotIn("incomplete", error)
+        self.assertIn("swap-unit: moving now", output)
+        self.assertIn("units: selected claude3. The move is active.", output)
+        self.assertIn("showrunners: moved from claude3 to claude1.", output)
+        self.assertTrue((moves.store_file().parent / "swap-showrunners-units.json").is_file())
+
+    def test_mac_role_swap_checks_both_selections_after_it_loses_the_host_reply(self) -> None:
+        hold = role_map.hold_role_map_command
+        read = role_map.read_authoritative_role_map
+        for evidence, message in (("both", "Both selections remain."), ("one", "Swap unconfirmed:"),
+                                  ("unavailable", "Swap unconfirmed:")):
+            with self.subTest(evidence=evidence):
+                path = self.swap_accounts()
+                lost = False
+
+                @contextmanager
+                def drop_reply(arguments: tuple[str, ...]) -> Generator[str]:
+                    nonlocal lost
+                    with hold(arguments) as response:
+                        if response == "selected":
+                            lost = True
+                            raise OSError("SSH lost the host reply")
+                        yield response
+
+                def verify() -> accounts.RoleMap:
+                    if lost and evidence == "unavailable":
+                        raise role_map.RoleMapUnavailable("The role map host is unavailable.")
+                    observed = read()
+                    if lost and evidence == "one":
+                        observed.groups["units"] = "claude1"
+                    return observed
+
+                with (self.mac_swap_peer(),
+                      patch.object(role_map, "hold_role_map_command", new=drop_reply),
+                      patch.object(role_map, "read_authoritative_role_map", new=verify),
+                      patch.object(accounts, "move_sessions") as moved):
+                    code, output, error = self.run_cli("move", "units", "showrunners")
+                self.assertTrue(lost)
+                self.assertEqual((code, output), (1, ""))
+                self.assertIn(message, error)
+                self.assertNotIn("Swap refused", error)
+                self.assertEqual(stored_group_labels(path), {"units": "claude3", "showrunners": "claude1", "producers": "claude2"})
+                moved.assert_not_called()
 
     def test_move_with_one_role_and_an_account_still_moves_only_that_role(self) -> None:
         path = self.swap_accounts()
