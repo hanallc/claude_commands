@@ -2262,7 +2262,6 @@ class GateWorker:
                         result_listed = False
                         try:
                             etags = self.artifact_etags(bucket, prefix)
-                            transfer_error = None
                             terminal_s3_error = None
                             result_listed = result_key in etags
                             if not checked_instance and (not result_listed or boot_error_key in etags):
@@ -2351,9 +2350,10 @@ class GateWorker:
                         except AwsUnavailable as error:
                             last_answer = now
                             silent_s = 0.0
-                            transfer_error = error
                             if not expired and not s3_outage.retry_after_failure(error, self.clock()):
                                 terminal_s3_error = error
+                            else:
+                                transfer_error = error
                         if not checked_instance:
                             ec2_error = check_instance()
                         # Check S3 once more before ending the gate without a verdict.
