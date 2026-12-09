@@ -2574,6 +2574,8 @@ def _place_step(args: ClientArguments, output: WaitOutput) -> int:
                         if args.token in TOKEN_REQUIRED_CHOICES and args.once and not already_queued else
                         token_prerequisite(args.token) if args.token in TOKEN_REQUIRED_CHOICES else
                         placement.TokenHeld() if args.token == "held" else placement.TokenNotRequired())
+        asked_route = target_config.step_route(local=args.local_only, mac_only=mac_only, target=args.target,
+            writes_tree=args.writes_tree, local_reason=local_reason, mac_queue=args.mac_queue)
         request = wire.PlacementRequest(episode, owner, args.since, local.profile, constraints,
             identity=identity, run=local.run, plan=local.plan if not args.parent_episode else records.NoStepPlan(),
             local=wire.LocalAdmissionContext(local.argv, local.cwd, local.sidecar, local.call,
@@ -2581,9 +2583,8 @@ def _place_step(args: ClientArguments, output: WaitOutput) -> int:
                 memory_kill_retry=args.memory_kill_retry), prerequisite=prerequisite,
             purpose=placement.SpeculativeCopy(args.parent_episode, args.call_started)
                 if args.parent_episode else placement.NormalStep(),
-            route=constrained_step_route(target_config.step_route(
-                local=args.local_only, mac_only=mac_only, target=args.target,
-                writes_tree=args.writes_tree, local_reason=local_reason, mac_queue=args.mac_queue), constraints))
+            route=(route := constrained_step_route(asked_route, constraints)),
+            local_from_configuration=route != asked_route)
         if _PLACEMENT_STARTUP_LOCK is not None:
             # Load the dependencies of cancellation, socket lookup, and estimate refresh.
             for module in ("scripts.build_queue.admission_protocol", "scripts.build_hold.override_guard",

@@ -7832,7 +7832,8 @@ done
         if (current := cache.get(request.episode)) is None:
             from scripts.build_targets.build_targets import current_fixed_eligibility
 
-            current = cache[request.episode] = current_fixed_eligibility(request.constraints, request.route)
+            current = cache[request.episode] = current_fixed_eligibility(
+                request.constraints, request.route, local_from_configuration=request.local_from_configuration)
         return current
 
     @staticmethod

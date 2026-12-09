@@ -645,6 +645,9 @@ class PlacementRequest(CallerCode):
     # Where the caller lets the step run. The queue stores it on the waiter for the Builds page.
     route: target_config.StepRoute = target_config.ANY_ELIGIBLE_TARGET
     plan: records.StepPlan | records.NoStepPlan = field(default_factory=lambda: records.NoStepPlan(), kw_only=True)
+    # True when the caller asked for any machine and the route is local only because the configuration excluded
+    # every other machine at the ask. The queue reads those machines again at each pass (List 2602).
+    local_from_configuration: bool = field(default=False, kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -945,6 +948,9 @@ def _write_wire_record(value: object) -> object:
         return record
     if record.get("plan") == {"kind": "NoStepPlan"}:
         del record["plan"]
+    # An older reader has no List 2602 mark; a route that the caller chose leaves it out.
+    if record.get("kind") == "PlacementRequest" and record.get("local_from_configuration") is False:
+        del record["local_from_configuration"]
     if (record.get("kind") in ("AdmitRequest", "ServiceEstimateRequest")
             and record.get("route") == codec.snapshot_value(records.DIRECT_CARGO)):
         del record["route"]
