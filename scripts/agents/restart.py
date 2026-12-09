@@ -352,6 +352,34 @@ def profile_switch_pane(launch: ProfileSwitchLaunch, client: herdr.Herdr) -> str
     return herdr.open_tab(client.session, launch.workspace, launch.title, str(launch.directory), launch.environment)
 
 
+def find_open_profile_switch_pane(client: herdr.Herdr, title: str) -> ProfileSwitchPane | None:
+    """Find the shell that opened for this saved reservation."""
+    matches = [row for row in client.panes() if row.get("label") == title]
+    if not matches:
+        return None
+    if len(matches) != 1:
+        raise ValueError("the switch reservation matches more than one pane")
+    row = matches[0]
+    pane = row["pane_id"]
+    if not (terminal := row.get("terminal_id")):
+        raise ValueError("the switch reservation has no terminal")
+    if row["session_id"] is not None or not isinstance(client.pane_activity(pane), herdr.PaneAtShell):
+        raise ValueError("the switch reservation does not have an empty shell")
+    return ProfileSwitchPane(client.session, pane, terminal)
+
+
+def verify_unstarted_profile_pane(client: herdr.Herdr, pane: str, terminal: str) -> None:
+    """Check that an old reservation can roll back without a destination stop."""
+    if not pane:
+        return
+    row = client.pane_row(pane)
+    if isinstance(row, herdr.NoPane):
+        return
+    if row["session_id"] is not None or not herdr.check_target(
+            "", action="close", place=herdr.HerdrPlace(client.session, pane), terminal=terminal, pane_info=row, client=client):
+        raise ValueError("the old switch reservation has no proof of an empty shell")
+
+
 def process_account_home(environment: Mapping[str, str], variable: str, kind: str) -> Path:
     directory = environment.get(variable)
     home = Path(directory) if directory else Path(environment.get("HOME", "")) / f".{kind}"
