@@ -633,6 +633,8 @@ if (deadline_case or archive_mode in ('test counts', 'slow progress')
             result = super().communicate(input)
             if '--max-filesize' in self.args:
                 time.elapsed += 1
+            if archive_mode == 'slow progress' and payload is not None and payload.name == 'hana-tests.tar.zst':
+                time.elapsed += 1
             if deadline_case and payload is not None and payload.name == 'finished.json':
                 time.elapsed += 1
                 (root / 'fixture-result-uploaded-at').write_text(str(time.time()))
