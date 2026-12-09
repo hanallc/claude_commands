@@ -454,6 +454,10 @@ Phase 5 connects the endpoint and its recovery. This phase changes the live page
 
 **Acceptance gate:** Run `./scripts/lib/py -m unittest scripts.review_links.test_serve scripts.review_links.test_accounts_page` and the affected gate. Recheck the full control table at 1400 × 900 against the approved mockup.
 
+### Phase 9 — Write the pilot launch code  · status: todo
+
+The code of wednesday Phase 7, specs 2, 3, 4, 5, 8, 9 and 11 (part F, showrunner ruling Dec 7 10:09). The Work Order is in `docs/plans/item1716-plan-wednesday.md` Phase 7. It runs on branch `morticia-pf` from wednesday's Phase 5 join `c6b6802660`. wednesday keeps the live pilot.
+
 ## Sequencing
 
 **Split.** `/producer:to_production` split this plan on 2026-12-05 into the production `familyplan`. The sections Sequencing, Build resources and Daily effects use the source phase numbers from before the split. The table gives the unit and the new number of each source phase. The production doc `docs/plans/familyplan-production-live.md` records the start-order waits.
