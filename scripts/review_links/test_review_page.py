@@ -5573,6 +5573,54 @@ STEPS
             page, {'initial': initial, 'fresh': fresh}, steps)), [[]])
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_answer_survives_an_older_index(self) -> None:
+        key = self.question()
+        question = next(item for item in review_items.read(self.root) if item.key == key)
+        question = replace(question, key='change-1')
+        page, initial = self.browser_snapshot([question])
+        older = replace(question, times=replace(question.times, updated=question.times.updated + timedelta(seconds=1)))
+        current = replace(question, times=replace(question.times, updated=question.times.updated + timedelta(seconds=2)))
+        _, stale = self.browser_snapshot([older])
+        _, card = self.browser_snapshot([current])
+        _, fresh = self.browser_snapshot([])
+        page = re.sub(r'data-refresh-seconds="[^"]+"', 'data-refresh-seconds="0"', page, count=1)
+        steps = r"""
+ const content=document.querySelector('[data-review]'),fixtureFetch=window.fetch;
+ const pendingIndex=Promise.withResolvers();
+ let indexRequested=false;
+ window.fetch=async(url,options={})=>{
+  if(options.method==='POST'){
+   shown='stale';
+   return Response.json({answer:'Use the wide layout.',words_saved:true,state:'Done',detail_closed:true,
+    version:snapshots.fresh.version});
+  }
+  const query=new URL(url,location.href).searchParams;
+  if(query.has('body')) return new Response(snapshots.card.bodies[query.get('body')],
+   {headers:{'X-Review-Version':snapshots.card.version}});
+  if(query.has('index') && shown==='stale'){
+   indexRequested=true;return pendingIndex.promise;
+  }
+  return fixtureFetch(url,options);
+ };
+ row(1).querySelector('.list-toggle').click();
+ const form=await readyReviewCard(row(1));
+ const updated=JSON.parse(snapshots.card.index).index.r[0][8];
+ check(row(1).dataset.updated===updated,'The open card has the later question revision.');
+ check(content.dataset.version===snapshots.initial.version,'The index still shows the initial snapshot.');
+ form.elements.feedback.value='Use the wide layout.';
+ form.requestSubmit(form.querySelector('[value="answer"]'));
+ await until(()=>indexRequested && !row(1),'the refresh after the question leaves');
+ pendingIndex.resolve(new Response(snapshots.stale.index));
+ await until(()=>content.dataset.version===snapshots.stale.version,'the delayed index');
+ check(!row(1),'The delayed index must keep the answered question out.');
+ refresh();
+ await until(()=>content.dataset.version===snapshots.fresh.version,'the index that confirms the answer');
+ check(!row(1),'The confirmed index keeps the answered question out.');
+"""
+        self.assertEqual(self.firefox_probe_results(snapshot_probe_page(
+            page, {'initial': initial, 'stale': stale, 'card': card, 'fresh': fresh}, steps)), [[]])
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_browser_loads_the_new_card_before_or_after_the_index(self) -> None:
         self.use_legacy_change_index()
         _ = self.question()
@@ -6798,7 +6846,7 @@ return (Math.max(ink, fill) + 0.05) / (Math.min(ink, fill) + 0.05);
             (members, PRICE_READ_REQUESTER, PRICE_READ_REQUESTER, PRICE_READ_REQUESTER),
         ):
             with self.subTest(reference=reference, retained_collision=roster is shared_name):
-                item = review_items.for_you_item(replace(action, requester_reference=reference, requested_by=label),
+                item = for_you.review_item(replace(action, requester_reference=reference, requested_by=label),
                                                 roster)
                 self.assertEqual((item.owner, item.source_unit), (expected, expected))
 
@@ -6885,7 +6933,7 @@ return (Math.max(ink, fill) + 0.05) / (Math.min(ink, fill) + 0.05);
                 row = for_you.ForYouRow(f'{kind}/{uuid4()}', kind, 'Check the path', 'pwd',
                     'natedev', '/fixture', label, 'Confirm the folder.', 'The release check',
                     '2026-11-17T15:00:00+00:00', 'open', 'manual', '', requester_reference=requester)
-                item = review_items.for_you_item(row, staff.StaffSnapshot((member,)))
+                item = for_you.review_item(row, staff.StaffSnapshot((member,)))
                 self.assertEqual((item.owner, item.source_unit), (label, label))
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
@@ -6971,7 +7019,7 @@ return (Math.max(ink, fill) + 0.05) / (Math.min(ink, fill) + 0.05);
         service_name = replace(same_name, id=staff.StaffId(str(uuid4())), name=PRICE_READ_REQUESTER,
                                current_session=staff.StaffId(str(uuid4())))
         # An open copy of the old action keeps its stored name; a withdrawn one never shows (nate, Nov 28).
-        action_item = review_items.for_you_item(
+        action_item = for_you.review_item(
             replace(for_you.action_row(store.get(action.key), owner.name), status='open'), members)
         other_id = self.fixture.unit.id
         keys = (question.key, action.key)
@@ -10359,7 +10407,8 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
 
     def test_recovery_alerts_the_showrunner_after_a_failed_send_and_completion_write(self) -> None:
         producer = fixture_member("producer", name="bob")
-        _ = write_config_fixture(conf.path('review_links'), 'unrouted_alert_recipient=page-owner\n')
+        _ = staff.move_duty(staff.Duty.UNROUTED_ALERTS, self.fixture.showrunner_id)
+        _ = write_config_fixture(conf.path('review_links'), 'unrouted_alert_recipient=unrouted-alerts\n')
         question = self.file_sent_question(producer.id)
         open_record = investigation.file(producer.id, "Why did the gate stop?", "Read the gate log.",
                                          waiting_why="The producer checks the gate.")

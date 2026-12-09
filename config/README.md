@@ -130,10 +130,6 @@ It refuses a branch that removes a key that the same source on main still reads.
 
 ## accounts.conf
 
-`codex_workers.move_to_claude` controls automatic fallback to Claude when the Codex worker pool is empty.
-The shipped value and the absent default are `off`. This keeps the saved family.
-Set it to `on` to restore the previous automatic fallback for live roles.
-
 `trust.folders` lists the folders to trust in Claude homes.
 `accounts.py` reads the list before a trust or setup operation.
 Separate paths with a colon. Use absolute paths or paths that start with `~`.
@@ -563,15 +559,15 @@ The ledger records the actual fee for each read.
 The setup probe counts in the same cap.
 The cap prevents more reads until 00:00 UTC on the next day.
 Gate starts use the last good costs.
-The read that reaches the cap sends one notice to `cost_explorer_change_recipient`.
-A failed read starts a failure streak and sends one notice to the same session.
+The read that reaches the cap sends one notice to the holder of the duty in `cost_explorer_change_recipient`.
+A failed read starts a failure streak and sends one notice to the same duty holder.
 If delivery fails, the next failed read retries the same notice.
 A good read ends the failure streak.
 `python3 -m scripts.aws_target.paid_calls` reports natedev's paid S3 requests by UTC day.
 Each page and retry counts separately.
 The count excludes S3 writes from the box.
 The count has no limit or notice.
-`cost_explorer_change_recipient=bob` names the session that receives notices of changes to settled amounts.
+`cost_explorer_change_recipient=aws-cost-changes` also routes notices about changes to settled amounts.
 
 The hourly account refresh and the setup probe read Cost Explorer.
 A gate start and a trial use the saved bills.
@@ -693,7 +689,7 @@ Each decision publishes current totals and current-day intervals.
 Admission computes the current month and the complete periods needed by overlapping reconciliations.
 Atomic publication preserves previous evidence when replacement fails.
 A corrupt or unreadable ledger refuses spending and remains unchanged.
-`notification_recipient` selects the showrunner through the existing message interface.
+`notification_recipient` names the duty that receives spending limit notices.
 `notification_timeout_s` bounds each delivery attempt.
 Each limit event stores a pending or delivered state.
 The guard and a refused gate booking send pending events after releasing the ledger lock.

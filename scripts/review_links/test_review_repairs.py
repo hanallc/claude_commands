@@ -103,7 +103,8 @@ class ReviewRepairsTests(unittest.TestCase):
         producer = fixture_member("producer", name="bob")
         runner = staff.snapshot().by_path("page-owner")
         assert runner is not None
-        _ = write_config_fixture(conf.path("review_links"), "unrouted_alert_recipient=page-owner\n")
+        _ = staff.move_duty(staff.Duty.UNROUTED_ALERTS, runner.id)
+        _ = write_config_fixture(conf.path("review_links"), "unrouted_alert_recipient=unrouted-alerts\n")
         record = investigation.file(producer.id, "Why did the gate stop?", "Read the gate log.",
                                     waiting_why="The owner must complete the investigation.")
         ready = investigation.answer(record.owner, record.id, "The test failed. The repair is ready.")

@@ -3,10 +3,12 @@ from __future__ import annotations
 
 import html
 import json
+import os
 import re
 import secrets
 import shutil
 import stat
+import sys
 import tempfile
 from collections.abc import Iterator
 from datetime import UTC, datetime
@@ -515,3 +517,36 @@ def capture_output(output: Path) -> RegisteredOutput:
         run_process_group([*chrome, f"--window-size={width},{window_height}", f"--screenshot={shot}", page.as_uri()],
                           timeout=30).check_returncode()
         return RegisteredOutput(register_change(shot), sha256(data).hexdigest())
+
+
+def images_root(root: Path) -> Path:
+    return root / IMAGES_FOLDER
+
+
+def records(root: Path, *, include_removed: bool = False,
+            unavailable: set[str] | None = None) -> list[ImageRecord]:
+    """Read registered images in order. Report unreadable records and skip them."""
+    folder = images_root(root)
+    found: list[ImageRecord] = []
+    try:
+        with os.scandir(folder) as listing:
+            entries = sorted(listing, key=lambda entry: entry.name)
+    except FileNotFoundError:
+        return found
+    except OSError:
+        if unavailable is None:
+            raise
+        unavailable.add('image records')
+        return found
+    for entry in entries:
+        try:
+            if IDENTITY.fullmatch(entry.name) and entry.is_dir(follow_symlinks=False):
+                picture = Path(entry.path)
+                if include_removed or not is_removed(picture):
+                    found.append(read_record(picture))
+        except (OSError, ValueError, TypeError, KeyError, RecursionError) as error:
+            print(f"review-links images: {error}", file=sys.stderr)
+            if unavailable is not None:
+                unavailable.add(f'image {entry.name}')
+    # A new image goes to the end, so the cards above it keep their places.
+    return sorted(found, key=lambda record: record["registered_at"])

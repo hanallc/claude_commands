@@ -934,7 +934,7 @@ def build_snapshot(root: Path) -> ReviewSnapshot:
     for row in actions.rows:
         if not row.is_question_card and row.key not in native_keys and row.status not in ('done', 'withdrawn'):
             with guard_source(action_folder, sources, entry=row.key):
-                items.append(review_items.for_you_item(row, members, zone=zone))
+                items.append(for_you.review_item(row, members, zone=zone))
     for item in items:
         path = review_items.source_path(item)
         with guard_source(path, sources, entry=item.id):
@@ -2620,7 +2620,7 @@ def submit_snapshot(root: Path, snapshot: ReviewSnapshot, fields: dict[str, list
                 pass
             else:
                 if action.status == 'done':
-                    item = review_items.for_you_item(for_you.action_row(action, action.requested_by), snapshot.members)
+                    item = for_you.review_item(for_you.action_row(action, action.requested_by), snapshot.members)
                     return ReviewActionSave(change_page.NoMessageDelivery(), 'Done', words_saved=False,
                                             completed_action=item)
         raise review_items.ReviewRecordMissing('This item is no longer on the list.')
@@ -4067,7 +4067,9 @@ function savedEntry(key,result){
  if(result.type) entry.type=result.type;
 }
 function snapshotPrecedesSave(entry,result){
- return entry?.state===result.previousState && entry.updated===result.updated &&
+ if(!entry) return false;
+ if(Date.parse(entry.updated)<Date.parse(result.updated)) return true;
+ return entry.state===result.previousState && entry.updated===result.updated &&
   (result.previousUnreadAnswer===undefined || entry.unreadAnswer===result.previousUnreadAnswer);
 }
 function storeSavedVerdicts(){
