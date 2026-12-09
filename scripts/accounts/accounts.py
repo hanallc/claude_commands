@@ -26,9 +26,9 @@ import sys
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from collections import Counter
-from contextvars import Context, ContextVar
-from collections.abc import Callable, Collection, Generator, Iterable, Iterator, Mapping, Sequence
-from contextlib import ExitStack, closing, contextmanager, nullcontext, redirect_stderr, redirect_stdout
+from contextvars import Context, ContextVar, copy_context
+from collections.abc import Callable, Collection, Generator, Iterable, Mapping, Sequence
+from contextlib import AbstractContextManager, ExitStack, closing, contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from dataclasses import asdict, dataclass, field, replace
 from datetime import date, datetime, timedelta, timezone, tzinfo
 from enum import Enum, auto
@@ -2267,8 +2267,6 @@ def write_role_map(change: RoleMapChange | role_map.WorkersClaudeRouteChange, *,
         if isinstance(change, RoleMapChange) and change.role != "workers" and role_map.is_role_map_host():
             group = change.role
             with moves.group_admission_lock(group):
-                if _swap_claim_busy(group):
-                    raise GroupMoveBusy()
                 if moves.group_stop_request(group, change.move_id, change.move_id) is not None:
                     raise AccountsError(moves.USER_STOP_REASON)
                 groups = read_role_map(fresh=True).groups
@@ -2435,7 +2433,6 @@ def _check_group_admission(group: ClaudeGroup, batch_id: str, selection_id: str)
         if (selection_id and moves.completion_selection_id(groups, group) != selection_id
                 or moves.completion_paused(group, groups)):
             raise moves.GroupAdmissionClosed("The group selection changed before the stop.")
-        _check_swap_admission(group, batch_id, groups)
 
 
 def check_remote_group_admission(intent: moves.SelectedGroupMove, batch_id: str) -> None:
@@ -3686,10 +3683,10 @@ ACQUIRE_GROUP_SELECTION_CLAIM = AcquireGroupSelectionClaim()
 
 @contextmanager
 def claim_group_selection(group: ClaudeGroup, holder: moves.GroupLockHolder = moves.GroupLockHolder.MOVE,
-                          wait: moves.HandMoveWait | moves.ForwardedHandMove | None = None, *, swap_selection: str = ""
+                          wait: moves.HandMoveWait | moves.ForwardedHandMove | None = None
                           ) -> Generator[GroupSelectionClaim]:
     with moves.group_move_lock(group, holder, wait) as claim:
-        if claim is file_lock.LockResult.BUSY or (role_map.is_role_map_host() and _swap_claim_busy(group, swap_selection)):
+        if claim is file_lock.LockResult.BUSY:
             raise GroupMoveBusy()
         yield GroupSelectionClaim(group)
 
@@ -4964,50 +4961,9 @@ def _role_swap_current(plan: RoleSwap, groups: StoredGroupSelections) -> bool:
     return all(moves.selection_id(groups, leg.group) == leg.selection for leg in plan)
 
 
-def _swap_claim_path(first: ClaudeGroup, second: ClaudeGroup) -> Path:
-    return moves.store_file().parent / ("swap-claim-" + "-".join(sorted((first, second))) + ".json")
-
-
-def _swap_claims(group: ClaudeGroup) -> Iterator[tuple[RoleSwap, RoleSwapLeg]]:
-    for other in CLAUDE_GROUPS:
-        if other != group and (plan := _read_role_swap(_swap_claim_path(group, other))) is not None:
-            yield plan, plan[0] if plan[0].group == group else plan[1]
-
-
-def _swap_batch_live(leg: RoleSwapLeg) -> bool:
-    if not isinstance(leg.batch, SwapBatchStarted):
-        return False
+def _claim_swap_role(scope: ExitStack, group: ClaudeGroup) -> None:
     try:
-        record = moves.read_tracked_move(leg.batch.id)
-    except FileNotFoundError:
-        return False
-    return (record.progress.selection_id == leg.selection and isinstance(record.ended, moves.MoveNotEnded)
-            and moves.group_batch_live(record))
-
-
-def _swap_claim_busy(group: ClaudeGroup, selection: str = "") -> bool:
-    for plan, leg in _swap_claims(group):
-        if selection != leg.selection and any(_swap_batch_live(item) for item in plan):
-            groups = read_role_map(fresh=True).groups
-            if any(moves.selection_id(groups, item.group) == item.selection for item in plan):
-                return True
-    return False
-
-
-def _check_swap_admission(group: ClaudeGroup, batch_id: str, groups: StoredGroupSelections) -> None:
-    for plan, leg in _swap_claims(group):
-        if isinstance(leg.batch, SwapBatchStarted) and batch_id == leg.batch.id:
-            if moves.selection_id(groups, group) != leg.selection or not _swap_batch_live(leg):
-                raise moves.GroupAdmissionClosed("The group selection changed before the stop.")
-        elif (any(_swap_batch_live(item) for item in plan)
-              and any(moves.selection_id(groups, item.group) == item.selection for item in plan)):
-            raise moves.GroupAdmissionClosed(moves.GROUP_MOVE_BUSY_REASON)
-
-
-def _claim_swap_role(scope: ExitStack, group: ClaudeGroup, wait: moves.HandMoveWait | moves.ForwardedHandMove,
-                     selection: str = "") -> None:
-    try:
-        _ = scope.enter_context(claim_group_selection(group, wait=wait, swap_selection=selection))
+        _ = scope.enter_context(claim_group_selection(group))
     except GroupMoveBusy as error:
         raise GroupMoveTargetRefused(f"a move for {group} is already in progress.") from error
 
@@ -5045,7 +5001,6 @@ def _publish_role_swap(plan: RoleSwap, now: datetime, *, resume: bool = False,
                 _ = startup.stage(leg.selection, previous=previous, revision=moves.group_revision(groups, leg.group))
             else:
                 moves.register_remote_group_batch(leg.group, batch_id, leg.selection, registrations[index])
-        _save_role_swap(_swap_claim_path(first.group, second.group), plan)
         if not current:
             role_map.write_role_swap((first.change(now), second.change(now)), resolve_legacy_group_source=_legacy_group_source)
     return True
@@ -5087,42 +5042,30 @@ def _accept_role_swap(options: CommandLine) -> int:
             raise ValueError("The role swap request is invalid.")
         with ExitStack() as claims:
             for leg in sorted(plan, key=lambda item: item.group):
-                _claim_swap_role(claims, leg.group, moves.ForwardedHandMove(), leg.selection)
+                _claim_swap_role(claims, leg.group)
             selected = _publish_role_swap(plan, now, resume=options.resume_swap, registrations=registrations)
             print("selected" if selected else "changed", flush=True)
             if selected and options.hold_swap:
                 _ = sys.stdin.buffer.read(1)
-    except moves.QuotaCheckHolds:
-        raise GroupHeldByQuotaCheck() from None
     except (OSError, ValueError) as error:
         raise AccountsError(str(error)) from error
     return 0
 
 
 def _request_role_swap(plan: RoleSwap, now: datetime, claims: ExitStack, registrations: list[str], *,
-                       account_config: conf.ConfigRead, resume: bool) -> bool:
+                       resume: bool) -> bool:
     request = [now.isoformat(), *(leg.document() for leg in plan), *registrations]
     arguments = ("role-swap-select", json.dumps(request), "--hold-swap")
     if resume:
         arguments = (*arguments, "--resume-swap")
-    waiting = False
-    while True:
-        try:
-            with ExitStack() as attempt:
-                response = attempt.enter_context(role_map.hold_role_map_command(arguments))
-                if response == "changed":
-                    return False
-                if response != "selected":
-                    raise AccountsError("The role map host did not confirm the swap.")
-                _ = claims.enter_context(attempt.pop_all())
-                return True
-        except role_map.RemoteCommandRefused as error:
-            if str(error) != moves.QUOTA_CHECK_HOLDS_REASON:
-                raise
-            if not waiting:
-                print("Swap waits for the quota check to end.", file=sys.stderr, flush=True)
-                waiting = True
-            time.sleep(account_config.number("role_map_busy_retry_seconds"))
+    with ExitStack() as attempt:
+        response = attempt.enter_context(role_map.hold_role_map_command(arguments))
+        if response == "changed":
+            return False
+        if response != "selected":
+            raise AccountsError("The role map host did not confirm the swap.")
+        _ = claims.enter_context(attempt.pop_all())
+        return True
 
 
 def _next_role_swap_batch(leg: RoleSwapLeg) -> RoleSwapLeg:
@@ -5133,8 +5076,7 @@ def _next_role_swap_batch(leg: RoleSwapLeg) -> RoleSwapLeg:
 
 
 def _select_role_swap(plan: RoleSwap, now: datetime, claims: ExitStack, *, local: bool,
-                      account_config: conf.ConfigRead, initiator: moves.MoveInitiator,
-                      resume: bool = False) -> RoleSwap | None:
+                      initiator: moves.MoveInitiator, resume: bool = False) -> RoleSwap | None:
     plan = _next_role_swap_batch(plan[0]), _next_role_swap_batch(plan[1])
     startups: list[moves.HandMoveWait] = []
     registrations: list[str] = []
@@ -5152,7 +5094,7 @@ def _select_role_swap(plan: RoleSwap, now: datetime, claims: ExitStack, *, local
                 _ = startup.stage(leg.selection, revision=leg.revision)
                 registrations.append(_encode_local_group_batch(moves.read_tracked_move(startup.batch_id)))
         selected = (_publish_role_swap(plan, now, resume=resume, initiator=initiator) if local else
-                    _request_role_swap(plan, now, attempt, registrations, account_config=account_config, resume=resume))
+                    _request_role_swap(plan, now, attempt, registrations, resume=resume))
         if not selected:
             return None
         _ = unconfirmed.pop_all()
@@ -5209,20 +5151,21 @@ def _run_role_swap(path: Path, plan: RoleSwap, now: datetime, notices: dict[Clau
     from scripts.production import staff
 
     progress = list(plan)
+    progress_lock = Lock()
     handed_off = False
     active: set[ClaudeGroup] = set()
-    order = (0, 1)
-    if caller := os.environ.get("CLAUDE_CODE_SESSION_ID"):
-        try:
-            row = staff.local_snapshot().by_current_session(caller)
-        except staff.StaffUnreadable:
-            row = None
-        if row is not None and row.kind in ("unit", "showrunner", "producer") and moves.member_group(row) == plan[0].group:
-            order = (1, 0)
-    for index in order:
+    _save_role_swap(path, plan)
+
+    def save_state(index: int, leg: RoleSwapLeg) -> None:
+        with progress_lock:
+            progress[index] = leg
+            _save_role_swap(path, (progress[0], progress[1]))
+
+    def run_leg(index: int) -> None:
+        nonlocal handed_off
         leg = plan[index]
         if isinstance(leg.state, SwapLegComplete):
-            continue
+            return
         assert isinstance(leg.batch, SwapBatchStarted)
         batch_id = leg.batch.id
         startup = moves.HandMoveWait(leg.group, leg.target, initiator, batch_id)
@@ -5239,8 +5182,7 @@ def _run_role_swap(path: Path, plan: RoleSwap, now: datetime, notices: dict[Clau
             def remember(rows: tuple[staff.StaffId, ...], incomplete_discovery: bool) -> None:
                 state = (SwapMembersPending(rows) if rows and (pending is not None or not incomplete_discovery)
                          else SwapDiscoveryPending())
-                progress[index] = replace(leg, state=state)
-                _save_role_swap(path, (progress[0], progress[1]))
+                save_state(index, replace(leg, state=state))
 
             result = _run_group_move(leg.group, leg.target, leg.reason, intent, account_config, initiator, (),
                                      pending=pending, before_move=remember)
@@ -5250,14 +5192,14 @@ def _run_role_swap(path: Path, plan: RoleSwap, now: datetime, notices: dict[Clau
                 state = SwapDiscoveryPending()
             else:
                 state = SwapMembersPending(result.unfinished) if result.unfinished else SwapLegComplete()
-            progress[index] = replace(leg, state=state)
-            _save_role_swap(path, (progress[0], progress[1]))
+            save_state(index, replace(leg, state=state))
             _ = sys.stderr.write(result.result.stderr)
             if result.handed_off:
-                handed_off = True
+                with progress_lock:
+                    handed_off = True
+                    if not isinstance(state, SwapDiscoveryPending) and set(result.unfinished) <= set(result.handed_off):
+                        active.add(leg.group)
                 _ = sys.stdout.write(result.result.stdout)
-                if not isinstance(state, SwapDiscoveryPending) and set(result.unfinished) <= set(result.handed_off):
-                    active.add(leg.group)
             for notice in (*checked, *result.notices):
                 print(notice, file=sys.stderr)
             cleanup = _group_move_pin_cleanup(intent, result.test_members, now)
@@ -5265,6 +5207,29 @@ def _run_role_swap(path: Path, plan: RoleSwap, now: datetime, notices: dict[Clau
                 print(cleanup, file=sys.stderr)
         except (AccountsError, OSError, ValueError, subprocess.SubprocessError) as error:
             print(f"{leg.group}: {error}", file=sys.stderr)
+
+    caller_group = None
+    if caller := os.environ.get("CLAUDE_CODE_SESSION_ID"):
+        try:
+            row = staff.local_snapshot().by_current_session(caller)
+        except staff.StaffUnreadable:
+            row = None
+        if row is not None and row.kind in ("unit", "showrunner", "producer"):
+            caller_group = moves.member_group(row)
+    caller_leg = next((index for index, leg in enumerate(plan) if leg.group == caller_group
+                       and not isinstance(leg.state, SwapLegComplete)), None)
+    if caller_leg is None:
+        with ThreadPoolExecutor(max_workers=len(plan)) as pool:
+            jobs = [pool.submit(copy_context().run, run_leg, index) for index in range(len(plan))]
+            for job in jobs:
+                job.result()
+    else:
+        detach = cast(Callable[[], AbstractContextManager[None]],
+                      import_module("scripts.agents.stop_resume").detached_moves)
+        # Start the other role outside the caller's process before the move can stop the caller.
+        with detach():
+            run_leg(1 - caller_leg)
+        run_leg(caller_leg)
 
     incomplete = {leg.group for leg in progress if not isinstance(leg.state, SwapLegComplete)}
     try:
@@ -5307,24 +5272,24 @@ def _swap_roles(first: ClaudeGroup, second: ClaudeGroup, *, dry_run: bool, why: 
     attempted: RoleSwap | None = None
     try:
         with ExitStack() as claims:
-            groups = role_map.read_authoritative_role_map().groups
             if not dry_run:
                 for group in ordered:
-                    other = second if group == first else first
-                    wait = moves.HandMoveWait(group, _previous_group_account(groups, other), initiator)
-                    _claim_swap_role(claims, group, wait)
-                groups = role_map.read_authoritative_role_map().groups
+                    _claim_swap_role(claims, group)
+            groups = role_map.read_authoritative_role_map().groups
+            if not dry_run:
                 saved = _read_role_swap(path)
                 if saved is not None and _role_swap_current(saved, groups):
                     attempted = saved
-                    now = datetime.now(timezone.utc)
                     settled = _settle_role_swap_leg(saved[0]), _settle_role_swap_leg(saved[1])
-                    selected = _select_role_swap(settled, now, claims, local=local, account_config=account_config,
-                                                 initiator=initiator, resume=True)
-                    if selected is not None:
-                        return _run_role_swap(path, selected, now, {}, account_config, initiator)
+                    if all(isinstance(leg.state, SwapLegComplete) for leg in settled):
+                        path.unlink(missing_ok=True)
+                    else:
+                        now = datetime.now(timezone.utc)
+                        selected = _select_role_swap(settled, now, claims, local=local, initiator=initiator, resume=True)
+                        if selected is not None:
+                            return _run_role_swap(path, selected, now, {}, account_config, initiator)
+                        groups = role_map.read_authoritative_role_map().groups
                     attempted = None
-                    groups = role_map.read_authoritative_role_map().groups
             while True:
                 now = datetime.now(timezone.utc)
                 if local:
@@ -5343,8 +5308,7 @@ def _swap_roles(first: ClaudeGroup, second: ClaudeGroup, *, dry_run: bool, why: 
                     return 0
                 _save_role_swap(path, plan)
                 attempted = plan
-                selected = _select_role_swap(plan, now, claims, local=local, account_config=account_config,
-                                             initiator=initiator)
+                selected = _select_role_swap(plan, now, claims, local=local, initiator=initiator)
                 if selected is not None:
                     return _run_role_swap(path, selected, now, notices, account_config, initiator)
                 attempted = None
@@ -10343,8 +10307,7 @@ def _group_move_command(options: CommandLine, account_config: conf.ConfigRead) -
         print("yes" if group_completion_paused(group) else "no")
     elif action == "group-move-check":
         try:
-            with moves.group_admission_lock(group):
-                _check_group_admission(group, options.batch, options.selection_id)
+            _check_group_admission(group, options.batch, options.selection_id)
         except moves.GroupAdmissionClosed as error:
             print(error)
     elif action == "group-move-stopped":
