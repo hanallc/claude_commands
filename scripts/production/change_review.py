@@ -6019,9 +6019,12 @@ def _scan_ready_rows(repo: Path, production: Path, merge_branch: str, review_lis
             scoped.add(doc)
     outside_docs = [row.doc.path for row in record.find(kind="showrunner")
                     if isinstance(row.doc, (staff.LiveDoc, staff.WrappedDoc)) and row.doc.path not in scoped]
-    outside = _reviewed_merge_refs_by_doc(repo, lambda: outside_docs, record=record)
+    # Before a main push every recorded merge of the push gets its entry, whatever branch it came through,
+    # and a checkout can lack the merge branch ref, so the scan reads no other production's branch.
+    adding_only = isinstance(selection, AddBeforePush)
+    outside = {} if adding_only else _reviewed_merge_refs_by_doc(repo, lambda: outside_docs, record=record)
     outside_refs = set(outside.values())
-    foreign = _foreign_merges(repo, outside, production, merge_branch, record)
+    foreign = frozenset[str]() if adding_only else _foreign_merges(repo, outside, production, merge_branch, record)
     rows: list[WrittenReviewRow] = []
     matched_step = False
     exclusions = _Exclusions(repo, [entry.split("\t", 1)[0] for entry in merges], outside_refs)

@@ -863,10 +863,13 @@ owner.verify=verify
             self.doc.unlink()
             self.doc = valid_doc
             self.production_name = "valid-production"
+            from scripts.agents import remote
             from scripts.production import staff
             from scripts.production.staff_test_support import fixture_member, isolated_staff_file
+            # The document is on this host, so its showrunner, and through it its change list, is found on any host.
             with isolated_staff_file(Path(self.env["STAFF_FILE"]), self.env):
-                _ = fixture_member("showrunner", name=self.production_name, doc=staff.LiveDoc("natedev", valid_doc))
+                _ = fixture_member("showrunner", name=self.production_name,
+                                   doc=staff.LiveDoc(remote.local_machine(), valid_doc))
         else:
             _ = self.git("restore", "--staged", "--worktree", "scripts/sample/item.py", cwd=self.unit)
             self.write(self.unit, "local.txt", "unrelated local commit\n")
