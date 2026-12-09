@@ -2257,7 +2257,7 @@ def page(*, document_jobs: DocumentJobSessions | DocumentJobDisplay = DocumentJo
             + page_frame.title("Accounts", "accounts", SCRIPT_VERSION)
             + f'<div data-accounts{endpoint}>{body}</div></main>' + POPUP + move_dialog + QUOTA_PANEL
             + moves_dialog(history, reading.zone, retryable=retryable) + active_faults(reading)
-            + '<div class="model-tooltip" hidden aria-hidden="true"></div>'
+            + '<div class="tooltip model-tooltip" hidden aria-hidden="true"></div>'
             + f"<script>{SCRIPT}</script></body></html>").encode()
 
 
@@ -2390,18 +2390,15 @@ align-items:center;gap:10px;white-space:normal;overflow-wrap:anywhere}
 .account-login-tooltip:not([hidden]){display:flex}
 .account-login-tooltip::before{content:"";position:absolute;inset:0 100% 0 auto;width:10px}
 .account-login-tooltip[data-left]::before{inset:0 auto 0 100%}
-.account-login-tooltip [data-copy-text]{display:inline-flex;align-items:center;flex:none;gap:5px;padding:4px 7px;
-font:inherit;line-height:18px;color:inherit;background:transparent;white-space:nowrap;
-border:1px solid color-mix(in srgb,currentColor 40%,transparent);border-radius:4px;cursor:pointer}
-.account-login-tooltip button:hover{background:color-mix(in srgb,currentColor 10%,transparent)}
+.account-login-tooltip button[data-copy-text]{display:inline-flex;align-items:center;flex:none;gap:5px;padding:4px 7px;
+font:inherit;line-height:18px;color:var(--tooltip-ink);background:var(--tooltip-bg);white-space:nowrap;
+border:1px solid color-mix(in srgb,var(--tooltip-ink) 55%,var(--tooltip-bg));border-radius:4px;cursor:pointer}
+.account-login-tooltip button[data-copy-text]:hover{background:color-mix(in srgb,var(--tooltip-ink) 10%,var(--tooltip-bg))}
 .account-login-tooltip button [hidden]{display:none}
-:is([data-login-trigger],.account-login-tooltip button):focus-visible{outline:2px solid var(--accent);outline-offset:2px}
-.model-tooltip{position:fixed;width:max-content;padding:7px 11px;background:var(--model-tooltip-bg);
-color:var(--model-tooltip-ink);border-radius:6px;
-font-size:12px;font-weight:500;box-shadow:0 3px 12px #0002;z-index:5;white-space:pre;overflow:auto}
-""" + console_theme.palette("--model-tooltip-bg:#192339;--model-tooltip-ink:#fff",
-                          "--model-tooltip-bg:#e4eaf4;--model-tooltip-ink:#10151e",
-                          "--model-tooltip-bg:#ffffff;--model-tooltip-ink:#000000") + """.model-tooltip.role-counts{text-align:right;font-variant-numeric:tabular-nums}
+[data-login-trigger]:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.account-login-tooltip button[data-copy-text]:focus-visible{outline:2px solid var(--tooltip-ink);outline-offset:2px}
+.model-tooltip{position:fixed;width:max-content;white-space:pre;overflow:auto}
+.model-tooltip.role-counts{text-align:right;font-variant-numeric:tabular-nums}
 .model-tooltip.tip-text{white-space:normal;line-height:1.45}
 :is([data-model-sessions],[data-role-counts],[data-tip]):focus-visible{outline:2px solid var(--accent);outline-offset:-2px}
 /* A tooltip word or icon is smaller than a cell, so its ring sits outside it. */
@@ -2750,15 +2747,18 @@ function showLoginTooltip(cell){
  }
  positionLoginTooltip();
 }
+function updateLoginTooltip(){
+ showLoginTooltip(loginTarget(document.activeElement) ?? hoveredLoginCell);
+}
 document.addEventListener('pointerover',event=>{
  const cell=loginTarget(event.target);
- if(cell && cell!==hoveredLoginCell){hoveredLoginCell=cell;showLoginTooltip(cell);}
+ if(cell && cell!==hoveredLoginCell){hoveredLoginCell=cell;updateLoginTooltip();}
 });
 document.addEventListener('pointerout',event=>{
  const cell=loginTarget(event.target);
  if(!cell || cell!==hoveredLoginCell || cell===loginTarget(event.relatedTarget)) return;
  hoveredLoginCell=null;
- if(cell===loginCell) showLoginTooltip(loginTarget(document.activeElement));
+ updateLoginTooltip();
 });
 document.addEventListener('focusin',event=>{
  const cell=loginTarget(event.target);
@@ -2767,16 +2767,33 @@ document.addEventListener('focusin',event=>{
 document.addEventListener('focusout',event=>{
  const cell=loginTarget(event.target);
  if(cell && cell!==loginTarget(event.relatedTarget)) queueMicrotask(()=>{
-  if(cell===loginCell && cell!==loginTarget(document.activeElement)) showLoginTooltip(hoveredLoginCell);
+  if(cell===loginCell && cell!==loginTarget(document.activeElement)) updateLoginTooltip();
  });
 });
 document.addEventListener('keydown',event=>{
  if(event.key!=='Escape' || !loginCell) return;
  if(document.activeElement?.closest('.account-login-tooltip')) loginCell.querySelector('[data-login-trigger]').focus();
+ hoveredLoginCell=null;
  showLoginTooltip(null);
 });
 addEventListener('scroll',positionLoginTooltip,{capture:true,passive:true});
 addEventListener('resize',positionLoginTooltip);
+function refreshedLoginCell(cell,fresh){
+ if(!cell) return null;
+ const trigger=cell.querySelector('[data-login-trigger]');
+ const received=fresh.querySelector('#'+CSS.escape(trigger.id));
+ if(received?.nextElementSibling?.innerHTML!==trigger.nextElementSibling.innerHTML) return null;
+ return loginTarget(received);
+}
+function keepLoginTooltip(fresh){
+ const nextCell=refreshedLoginCell(loginCell,fresh);
+ hoveredLoginCell=refreshedLoginCell(hoveredLoginCell,fresh);
+ if(!nextCell){showLoginTooltip(null);return;}
+ const tip=loginCell.querySelector('.account-login-tooltip');
+ // Keep the button that receives the pending Copy result.
+ loginCell=nextCell;
+ loginCell.append(tip);
+}
 const modelTooltip=document.querySelector('.model-tooltip');
 const countCell=node=>node instanceof Element ? node.closest('[data-model-sessions],[data-role-counts],[data-tip]') : null;
 // A sentence tooltip wraps at this width; a list tooltip keeps one line per item.
@@ -3180,8 +3197,9 @@ async function refresh(supersede=false,current=()=>true,pauseForTyping=()=>{}) {
   const top = scrollY;
   const creditAccount = document.activeElement?.dataset.creditAccount;
   const loginFocused = document.activeElement?.matches('[data-read-logins]');
-  const loginTrigger = loginTarget(document.activeElement)?.querySelector('[data-login-trigger]').id;
-  const copyFocused = document.activeElement?.matches('[data-copy-text]');
+  const loginFocus = document.activeElement;
+  const loginTrigger = loginTarget(loginFocus)?.querySelector('[data-login-trigger]').id;
+  const copyFocused = loginFocus?.matches('[data-copy-text]');
   const restoreFocus = countCell(document.activeElement) ? restoreFocusAfterRefresh() : keepStepFocus() || keepMoveFocus();
   keepOpenSteps(fresh);
   renderMoveReceipts(fresh);
@@ -3195,8 +3213,7 @@ async function refresh(supersede=false,current=()=>true,pauseForTyping=()=>{}) {
    }
   }
   const moving = movePeriod();
-  hoveredLoginCell=null;
-  showLoginTooltip(null);
+  keepLoginTooltip(fresh);
   view.replaceWith(fresh);view = fresh;
   if (movePeriod() !== moving) updates.restart();
   refreshMovesHistory(page);
@@ -3210,10 +3227,14 @@ async function refresh(supersede=false,current=()=>true,pauseForTyping=()=>{}) {
   if(creditAccount) creditSwitches(creditAccount)[0]?.focus({preventScroll:true});
   if(loginFocused) view.querySelector('[data-read-logins]')?.focus({preventScroll:true});
   if(loginTrigger){
-   const trigger=document.getElementById(loginTrigger);
-   trigger?.focus({preventScroll:true});
-   if(copyFocused) loginTarget(trigger)?.querySelector('[data-copy-text]')?.focus({preventScroll:true});
+   if(copyFocused && loginFocus.isConnected) loginFocus.focus({preventScroll:true});
+   else{
+    const trigger=document.getElementById(loginTrigger);
+    trigger?.focus({preventScroll:true});
+    if(copyFocused) loginTarget(trigger)?.querySelector('[data-copy-text]')?.focus({preventScroll:true});
+   }
   }
+  positionLoginTooltip();
   showLoginReadError();
   showCountTooltip(countCell(document.activeElement));
   return pageRefreshFacts(page);

@@ -1969,19 +1969,21 @@ window.fetch=(url,options)=>options?.method==='POST'
 
     def test_account_tooltips_use_disk_logins_for_all_seven_accounts(self) -> None:
         labels = ("claude1", "claude2", "claude3", "claude4", "claude5", "codex1", "codex2")
+        logins = {**{label: f"{label}@example.invalid" for label in labels},
+                  "claude1": 'alex&"<test>@example.invalid', "codex2": ""}
         rows = tuple(replace(status_row(label), tool="claude" if label.startswith("claude") else "codex",
-                             login="" if label == "codex2" else "alex@example.com",
-                             roles=(), role_counts=()) for label in labels)
+                             login=logins[label], roles=(), role_counts=()) for label in labels)
         markup = accounts_page.board(accounts.StatusReading(rows, (), (), timezone.utc, AT))
         for row in rows:
             with self.subTest(account=row.label):
                 target = f"account-login-{row.label}"
                 description = f"{target}-text"
-                text = row.login or "No email in the login record"
+                text = html.escape(row.login or "No email in the login record", quote=True)
                 self.assertIn(f'id="{target}" data-login-trigger tabindex="0" aria-description="{text}"', markup)
                 self.assertIn(f'<template><span class="tooltip account-login-tooltip" hidden><span id="{description}">{text}</span>', markup)
                 self.assertEqual(f'data-copy-text="{description}"' in markup, bool(row.login))
-        self.assertNotIn('title="alex@example.com"', markup)
+                self.assertNotIn(f'title="{text}"', markup)
+        self.assertNotIn(rows[0].login, markup)
 
     def test_malformed_disk_login_shows_the_fallback_in_the_page(self) -> None:
         directory = self.review_root.parent / ".claude1"
@@ -2000,8 +2002,9 @@ window.fetch=(url,options)=>options?.method==='POST'
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
     def test_account_tooltip_stays_open_for_copy_and_shows_the_result(self) -> None:
-        row = replace(status_row("claude1"), login="alex@example.com")
-        reading = accounts.StatusReading((row,), (), (), timezone.utc, AT)
+        row = replace(status_row("claude1"), login='alex&"<test>@example.invalid')
+        other = replace(status_row("claude2"), login="claude2@example.invalid")
+        reading = accounts.StatusReading((row, other), (), (), timezone.utc, AT)
         with patch.object(accounts, "read_status", return_value=reading):
             page = accounts_page.page()
         probe = r"""<script>
@@ -2031,20 +2034,125 @@ window.fetch=(url,options)=>options?.method==='POST'
    'Keyboard focus shows Copy with the copy icon.');
   button.focus();
   check(!tip.hidden && document.activeElement===button,'Copy takes keyboard focus.');
+  const other=document.getElementById('account-login-claude2');
+  other.dispatchEvent(new PointerEvent('pointerover',{bubbles:true}));
+  check(tooltip()===tip && document.activeElement===button && !other.parentElement.querySelector('.account-login-tooltip'),
+   'Hover on another account keeps the focused tooltip open.');
+  other.dispatchEvent(new PointerEvent('pointerout',{bubbles:true}));
   button.click();await Promise.resolve();
-  check(copied==='alex@example.com','Copy writes only the login.');
+  check(copied==='alex&"<test>@example.invalid','Copy writes the original login.');
+  check(trigger.getAttribute('aria-description')===copied &&
+   document.getElementById(button.dataset.copyText).textContent===copied && !tip.querySelector('test'),
+   'The tooltip shows the login as text.');
   check(label.textContent==='Copied' && copyIcon.hasAttribute('hidden') && !checkIcon.hasAttribute('hidden'),
    'Copy shows Copied with a check.');
   navigator.clipboard.writeText=async()=>{throw new Error('Denied');};
   button.click();await Promise.resolve();
   check(label.textContent==='Copy failed' && checkIcon.hasAttribute('hidden'),'A failed copy shows a failure.');
-  button.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}));
+  other.dispatchEvent(new PointerEvent('pointerover',{bubbles:true}));
+  button.blur();await Promise.resolve();
+  check(!tooltip() && other.parentElement.querySelector('.account-login-tooltip'),'Focus leaves Copy and shows the hovered account.');
+  trigger.focus();tooltip().querySelector('button').focus();
+  const focusedCopy=document.activeElement;
+  focusedCopy.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}));
   check(!tooltip() && document.activeElement===trigger,'Escape closes the tooltip and returns focus.');
  }catch(error){failures.push(String(error));}
  await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
 })();</script>"""
         self.assertEqual(firefox_probe_results(page.replace(b"</body>", probe.encode() + b"</body>"),
                                                window_size=(1100, 700)), [[]])
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser colors")
+    def test_account_tooltip_copy_contrast_in_each_theme(self) -> None:
+        reading = accounts.StatusReading((status_row("claude1"),), (), (), timezone.utc, AT)
+        with patch.object(accounts, "read_status", return_value=reading):
+            page = accounts_page.page()
+        probe = r"""<script>
+(async()=>{
+ const failures=[], check=(ok,label)=>{if(!ok) failures.push(label);};
+ try{
+  frameElement.style.width='1100px';frameElement.style.height='700px';
+  await new Promise(resolve=>requestAnimationFrame(resolve));
+  const trigger=document.getElementById('account-login-claude1');
+  trigger.focus();
+  const tip=trigger.parentElement.querySelector('.account-login-tooltip');
+  const button=tip.querySelector('button');button.focus();
+  const canvas=document.createElement('canvas'), context=canvas.getContext('2d');
+  function luminance(value){
+   context.clearRect(0,0,1,1);context.fillStyle=value;context.fillRect(0,0,1,1);
+   const channels=[...context.getImageData(0,0,1,1).data].slice(0,3).map(value=>value/255);
+   const [r,g,b]=channels.map(value=>value<=.04045 ? value/12.92 : ((value+.055)/1.055)**2.4);
+   return .2126*r+.7152*g+.0722*b;
+  }
+  function contrast(a,b){
+   const first=luminance(a), second=luminance(b);
+   return (Math.max(first,second)+.05)/(Math.min(first,second)+.05);
+  }
+  for(const theme of ['light','dark','contrast']){
+   document.documentElement.dataset.theme=theme;
+   const style=getComputedStyle(button), surface=getComputedStyle(tip).backgroundColor;
+   check(contrast(style.color,style.backgroundColor)>=4.5,theme+' Copy text meets 4.5:1.');
+   check(contrast(style.borderTopColor,surface)>=3,theme+' Copy border meets 3:1.');
+   check(style.outlineStyle==='solid' && contrast(style.outlineColor,surface)>=3,
+    theme+' Copy focus outline meets 3:1.');
+  }
+ }catch(error){failures.push(String(error));}
+ await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();</script>"""
+        self.assertEqual(firefox_probe_results(page.replace(b"</body>", probe.encode() + b"</body>"),
+                                               window_size=(1100, 700)), [[]])
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
+    def test_account_tooltip_keeps_a_pending_copy_across_refresh(self) -> None:
+        row = replace(status_row("claude1"), login="alex@example.invalid")
+        reading = accounts.StatusReading((row,), (), (), timezone.utc, AT)
+        with patch.object(accounts, "read_status", return_value=reading):
+            page = accounts_page.page().decode()
+            fresh = accounts_page.AccountsRender(accounts_page.page(), .1, 200).with_recent_times((.1,)).decode()
+        setup = MENU_SETUP.replace("FRESH_PAGE", json.dumps(fresh).replace("</", "<\\/"))
+        probe = r"""<script>
+(async()=>{
+ const failures=[], check=(ok,label)=>{if(!ok) failures.push(label);};
+ const flush=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+ const trigger=()=>document.getElementById('account-login-claude1');
+ const tooltip=()=>trigger().parentElement.querySelector('.account-login-tooltip');
+ async function refreshPage(){
+  const old=trigger();document.dispatchEvent(new Event('visibilitychange'));await flush();
+  check(!old.isConnected && trigger()!==old,'The live refresh replaces the account row.');
+ }
+ try{
+  frameElement.style.width='1100px';frameElement.style.height='700px';await flush();
+  trigger().dispatchEvent(new PointerEvent('pointerover',{bubbles:true}));
+  const tip=tooltip(), button=tip.querySelector('button'), label=button.querySelector('[data-copy-label]');
+  trigger().dispatchEvent(new PointerEvent('pointerout',{bubbles:true,relatedTarget:button}));
+  button.dispatchEvent(new PointerEvent('pointerover',{bubbles:true,relatedTarget:trigger()}));
+  let finishCopy;
+  navigator.clipboard.writeText=()=>new Promise(resolve=>{finishCopy=resolve;});
+  button.click();
+  await refreshPage();
+  check(tooltip()===tip && !tip.hidden && label.textContent==='Copy',
+   'Refresh keeps the hovered tooltip while Copy is pending.');
+  button.focus();await refreshPage();
+  check(tooltip()===tip && document.activeElement===button,'Refresh restores focus to the same Copy button.');
+  finishCopy();await Promise.resolve();
+  check(label.textContent==='Copied' && !button.querySelector('[data-copied-icon]').hasAttribute('hidden'),
+   'The pending Copy updates the visible button.');
+
+  button.click();
+  freshPage=freshPage.replaceAll('alex@example.invalid','new@example.invalid');
+  await refreshPage();
+  const newButton=tooltip().querySelector('button');
+  finishCopy();await Promise.resolve();
+  check(!button.isConnected && newButton!==button && document.activeElement===newButton,
+   'A changed login gets a new Copy button.');
+  check(newButton.querySelector('[data-copy-label]').textContent==='Copy' &&
+   document.getElementById(newButton.dataset.copyText).textContent==='new@example.invalid',
+   'The new login has its own text and Copy result.');
+ }catch(error){failures.push(String(error));}
+ await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();</script>"""
+        page = page.replace("<script>", setup + "<script>", 1).replace("</body>", probe + "</body>")
+        self.assertEqual(firefox_probe_results(page.encode(), window_size=(1100, 700)), [[]])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser colors")
     def test_model_role_headings_use_the_accounts_role_colors(self) -> None:
@@ -4131,6 +4239,7 @@ try{
  const [model,high,total]=table.tBodies[0].rows;
  const count=model.cells[7], tooltip=document.querySelector('.model-tooltip');
  const names=['alpha & "beta"','hana-unit (mac)','zeta'];
+ check(tooltip.matches('.tooltip'),'the model tooltip uses the shared Console style');
  count.scrollIntoView({block:'center'});
  check(count.textContent==='3','the cell contains only the count');
  check(count.tabIndex===0 && !count.hasAttribute('title'),'the tooltip cell supports focus');

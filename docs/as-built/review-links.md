@@ -1763,6 +1763,8 @@ The account swatch column is between **account** and **left**.
 Hover over an account name or give it keyboard focus to open the Console tooltip.
 The tooltip shows the email from the login record.
 Select **Copy** to copy the email. The button shows a check and **Copied** after a successful copy.
+The tooltip stays open when it has focus and the pointer moves to a different account.
+A refresh keeps the open tooltip and the Copy result when the account and login stay the same.
 When the record has no usable email, the tooltip shows **No email in the login record** without a **Copy** button.
 **left** shows the weekly percent left with one decimal place (List 605).
 The readings are whole numbers. Between two readings, **left** estimates usage from the calculated rate and the time since the last change.
