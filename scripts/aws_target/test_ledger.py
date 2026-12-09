@@ -32,6 +32,12 @@ from scripts.buildlog import aws_costs, store
 from scripts.lib import conf, process_stop
 from scripts.lib.atomic_file import AtomicDurabilityUnconfirmed, write_text_atomic
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.production import staff
+from scripts.production.staff_test_support import duty_holder_fixture
+
+SEND_LIMIT_EVENT = ledger.send_limit_event
+COST_HOLDER = duty_holder_fixture(staff.Duty.AWS_COST_CHANGES, "cost-holder")
+LIMIT_HOLDER = duty_holder_fixture(staff.Duty.AWS_NOTICES, "limit-holder")
 
 
 class FixtureEnvironmentTests(unittest.TestCase):
@@ -55,6 +61,7 @@ class LedgerTests(CostFixture):
     @override
     def setUp(self) -> None:
         super().setUp()
+        _ = self.enterContext(staff.supplied_snapshot(staff.StaffSnapshot((COST_HOLDER, LIMIT_HOLDER))))
         self.book = ledger.CostLedger(self.state)
         self.notices = []
         _ = self.enterContext(mock.patch.object(subprocess, "run", side_effect=git_only))
@@ -2503,10 +2510,22 @@ class LedgerTests(CostFixture):
                 mock.patch('scripts.lib.user_zone.user_zone', return_value=ZoneInfo('America/New_York')):
             self.assertTrue(ledger.send_read_limit_notice(settings, 1768521600 + 60, 24, bill))
         argv = cast(list[str], run.call_args.args[0])
+        self.assertEqual(argv[argv.index('--to') + 1], f'staff:{COST_HOLDER.id}')
         self.assertEqual(argv[argv.index('--key') + 1], 'aws-paid-calls-limit:2026-01-16')
         expected = ('AWS paid calls: get-cost-and-usage made 24 calls today (UTC), at the limit of 24. '
                     + 'Later calls today are refused; gate starts use the costs read at 13:00 EST.')
         self.assertEqual(argv[argv.index('--text') + 1], expected)
+
+    def test_spending_limit_notice_goes_to_the_configured_duty_holder(self) -> None:
+        settings = config.read_settings(self.settings)
+        event = ledger.LimitEvent("daily:2026-01-15", self.start, "daily", Decimal(3), Decimal(3),
+                                  settings.notification_recipient, settings.notification_timeout_s)
+        sent = subprocess.CompletedProcess[str]([], 0, "SENT: ok\n", "")
+        with (mock.patch("scripts.aws_target.ledger.subprocess.run", return_value=sent) as sender,
+              mock.patch.object(ledger, "record_limit_alert")):
+            self.assertTrue(SEND_LIMIT_EVENT(event))
+        command = cast(list[str], sender.call_args.args[0])
+        self.assertEqual(command[command.index("--to") + 1], f"staff:{LIMIT_HOLDER.id}")
 
     def test_bill_settlement_requires_a_positive_whole_live_setting(self) -> None:
         key = 'cost_explorer_unchanged_reads'
@@ -2702,7 +2721,7 @@ class LedgerTests(CostFixture):
         self.book = ledger.CostLedger(self.state)
         pending, = self.book.read_snapshot().events
         self.assertEqual(pending.delivery, ledger.DeliveryState.PENDING)
-        self.text_setting("notification_recipient", "live-fixture-recipient")
+        self.text_setting("notification_recipient", "backup-alerts")
         self.replace("notification_timeout_s", "23")
         sends: list[tuple[str, object, str]] = []
 
@@ -2714,12 +2733,14 @@ class LedgerTests(CostFixture):
                           arguments[arguments.index("--text") + 1]))
             return subprocess.CompletedProcess(list(arguments), 0, "SENT: fixture recipient\n", "")
 
-        with mock.patch.object(subprocess, "run", side_effect=message):
+        holder = duty_holder_fixture(staff.Duty.BACKUP_ALERTS, "new-limit-holder")
+        with (staff.supplied_snapshot(staff.StaffSnapshot((COST_HOLDER, LIMIT_HOLDER, holder))),
+              mock.patch.object(subprocess, "run", side_effect=message)):
             self.assertIsInstance(self.book.guard(self.settings, "admission", pending.retry_after),
                                   ledger.SpendingRefused)
 
         (recipient, timeout, message_text), = sends
-        self.assertEqual((recipient, timeout), ("live-fixture-recipient", 23))
+        self.assertEqual((recipient, timeout), (f"staff:{holder.id}", 23))
         self.assertIn("daily limit for 2026-01-15", message_text)
         delivered, = self.saved_events()
         self.assertEqual(delivered["delivery"], "delivered")
@@ -2974,7 +2995,7 @@ class LedgerTests(CostFixture):
             attempts.append(event)
             if len(attempts) == 1:
                 clock[0] += settings.notification_retry_s + 1
-                self.text_setting("notification_recipient", "second-fixture-recipient")
+                self.text_setting("notification_recipient", "backup-alerts")
                 self.replace("notification_timeout_s", "23")
                 return True
             return False
@@ -2993,7 +3014,7 @@ class LedgerTests(CostFixture):
         self.assertEqual(first.retry_after, now + settings.notification_retry_s + 1)
         self.assertEqual(second.retry_after, now + 2 * settings.notification_retry_s + 2)
         self.assertEqual((first.recipient, first.timeout_s), (settings.notification_recipient, settings.notification_timeout_s))
-        self.assertEqual((second.recipient, second.timeout_s), ("second-fixture-recipient", 23))
+        self.assertEqual((second.recipient, second.timeout_s), ("backup-alerts", 23))
         saved = next(event for event in self.saved_events() if event["event_id"] == second.event_id)
         self.assertEqual(saved["delivery"], "pending")
         self.assertEqual(saved["retry_after"], second.retry_after)
@@ -3075,6 +3096,11 @@ class LedgerTests(CostFixture):
 
 
 class SettledChargeWatchTests(CostFixture):
+    @override
+    def setUp(self) -> None:
+        super().setUp()
+        _ = self.enterContext(staff.supplied_snapshot(staff.StaffSnapshot((COST_HOLDER,))))
+
     def test_wider_watch_keeps_the_daily_query_interval_after_nine_days_of_reads(self) -> None:
         self.costs({'cost_explorer_lookback_days': '7', 'cost_explorer_watch_days': '7'})
         book = ledger.CostLedger(self.state)
@@ -3251,7 +3277,7 @@ class SettledChargeWatchTests(CostFixture):
         self.assertEqual(first, retry)
         for command in (first, new):
             self.assertEqual(Path(command[1]).name, 'send.py')
-            self.assertEqual(command[command.index('--to') + 1], 'bob')
+            self.assertEqual(command[command.index('--to') + 1], f'staff:{COST_HOLDER.id}')
         self.assertEqual(first[first.index('--text') + 1].splitlines(), [
             '2026-01-15 changed from USD 7.73 to USD 7.81 (+0.08).',
             '2026-01-16 changed from USD 7.73 to USD 7.90 (+0.17).',
@@ -3596,7 +3622,7 @@ class SpotPriceEvidenceTests(CostFixture):
         first = {'time': 10, 'attempt': 'first', 'result': 'launched'}
         appended = dict(first, time=20, attempt='second')
         store.append_line(path, first)
-        _ = ledger.GateSpendingReader(self.state).read_launch_history()
+        _ = ledger.GateSpendingReader(self.state).read_ranking_launch_history(60, lambda: 30)
         store.append_line(path, appended)
         lock_path = path.with_suffix('.index.lock')
         with (ThreadPoolExecutor(max_workers=1) as pool, lock_path.open('a') as lock,
@@ -3611,6 +3637,27 @@ class SpotPriceEvidenceTests(CostFixture):
         self.assertEqual(snapshot.records, expected)
         self.assertEqual(set(snapshot.index.rows), {'first', 'second'})
 
+    def test_cold_report_reader_leaves_valid_and_damaged_launch_indexes_untouched(self) -> None:
+        path = ledger.CostLedger(self.state).launch_history_path
+        index_path = path.with_suffix('.index.sqlite')
+        row = {'time': 10, 'attempt': 'first', 'result': 'launched'}
+        store.append_line(path, row)
+        reader = ledger.GateSpendingReader(self.state)
+        _ = reader.read_ranking_launch_history(60, lambda: 30)
+        database = index_path.resolve()
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            saved = database.read_bytes()
+            paths = set(self.state.rglob('*'))
+            self.assertEqual(pool.submit(reader.read_launch_history).result().records, (row,))
+            self.assertEqual(set(self.state.rglob('*')), paths)
+            self.assertEqual(database.read_bytes(), saved)
+        damaged = b'damaged launch index'
+        _ = database.write_bytes(damaged)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            self.assertEqual(pool.submit(reader.read_launch_history).result().records, (row,))
+            self.assertEqual(set(self.state.rglob('*')), paths)
+            self.assertEqual(database.read_bytes(), damaged)
+
     def test_cap_pricing_publishes_index_updates_after_ledger_unlock(self) -> None:
         book = ledger.CostLedger(self.state)
         path = book.launch_history_path
@@ -3618,9 +3665,12 @@ class SpotPriceEvidenceTests(CostFixture):
         first = {'time': 10, 'attempt': 'first', 'result': 'launched'}
         second = dict(first, time=20, attempt='second')
         store.append_line(path, first)
+        reader = ledger.GateSpendingReader(self.state)
+        self.assertEqual(reader.read_launch_history().records, (first,))
+        self.assertFalse(index.exists())
 
         with book.locked_snapshot() as state:
-            book.price_gates(state, (), 30)
+            book.price_gates(state, (), 30, publish_index=True)
             self.assertFalse(index.exists())
 
         original_size = path.stat().st_size
@@ -3628,8 +3678,9 @@ class SpotPriceEvidenceTests(CostFixture):
         with closing(sqlite3.connect(index.resolve())) as connection:
             self.assertEqual(connection.execute('SELECT size FROM source').fetchone(), (original_size,))
         store.append_line(path, second)
+        self.assertEqual(reader.read_launch_history().records, (first, second))
         with book.locked_snapshot() as state:
-            book.price_gates(state, (), 30)
+            book.price_gates(state, (), 30, publish_index=True)
             with closing(sqlite3.connect(index.resolve())) as connection:
                 self.assertEqual(connection.execute('SELECT size FROM source').fetchone(), (original_size,))
 
@@ -3641,7 +3692,8 @@ class SpotPriceEvidenceTests(CostFixture):
         index_path = path.with_suffix('.index.sqlite')
         first = {'time': 10, 'attempt': 'first', 'result': 'launched'}
         store.append_line(path, first)
-        _ = ledger.GateSpendingReader(self.state).read_launch_history()
+        reader = ledger.GateSpendingReader(self.state)
+        _ = reader.read_ranking_launch_history(60, lambda: 30)
         inode = index_path.stat().st_ino
         error = sqlite3.DatabaseError('damaged index')
         error.sqlite_errorcode = sqlite3.SQLITE_CORRUPT_INDEX
@@ -3654,7 +3706,7 @@ class SpotPriceEvidenceTests(CostFixture):
 
         with (mock.patch.object(sqlite3, 'connect', side_effect=open_index),
               ThreadPoolExecutor(max_workers=1) as pool):
-            snapshot = pool.submit(ledger.GateSpendingReader(self.state).read_launch_history).result()
+            snapshot = pool.submit(reader.read_ranking_launch_history, 60, lambda: 30).result()
 
         self.assertEqual(snapshot.records, (first,))
         self.assertNotEqual(index_path.stat().st_ino, inode)
@@ -3665,11 +3717,12 @@ class SpotPriceEvidenceTests(CostFixture):
         index = path.with_suffix('.index.sqlite')
         old = {'time': 10, 'attempt': 'old', 'result': 'launched', 'instance_type': 'm7a.4xlarge'}
         new = dict(old, time=20, attempt='new', instance_type='c7a.4xlarge')
+        reader = ledger.GateSpendingReader(self.state)
         with ThreadPoolExecutor(max_workers=1) as pool:
             for change in ('replace', 'cut', 'database', 'segment'):
                 with self.subTest(change=change):
                     write_text_atomic(path, json.dumps(old) + '\n' + json.dumps(new) + '\n')
-                    previous = ledger.GateSpendingReader(self.state).read_launch_history()
+                    previous = reader.read_ranking_launch_history(60, lambda: 30)
                     if change == 'replace':
                         write_text_atomic(path, json.dumps(new) + '\n')
                     elif change == 'cut':
@@ -3680,7 +3733,7 @@ class SpotPriceEvidenceTests(CostFixture):
                         with closing(sqlite3.connect(index)) as connection, connection:
                             connection.execute('UPDATE segments SET rows = ?', (b'{"time": 15}\n',)).close()
                     expected = tuple(reversed(ledger.all_gate_launches(self.state)))
-                    snapshot = pool.submit(ledger.GateSpendingReader(self.state).read_launch_history).result()
+                    snapshot = pool.submit(reader.read_ranking_launch_history, 60, lambda: 30).result()
                     self.assertEqual(snapshot.records, expected)
                     self.assertEqual(set(snapshot.launches), {row['attempt'] for row in expected})
                     self.assertEqual(previous.records, (old, new))
