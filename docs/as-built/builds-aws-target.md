@@ -1300,12 +1300,14 @@ The existing cooldown still applies after token recovery, a retry after an uncer
 The worker logs launch evidence before it reads the instance ID.
 Ranking, cap pricing, and the AWS page use the spending reader's index of `cloud-gate-launches.jsonl`.
 Workers share the index in `cloud-gate-launches.index.sqlite`.
-One reader refreshes the index at a time under `cloud-gate-launches.index.lock`.
+Readers use the last committed index without the update lock.
+The updater skips a write if `cloud-gate-launches.index.lock` is busy.
 The index selects recent rows by time and matches outcomes to launches by attempt ID.
-The index stores the journal identity, byte offset, and up to 4 KiB from each end of the indexed data.
-When the same file grows, the reader checks that both saved sections match and that the old data ends at a newline.
-If they match, the reader decodes only the new journal rows.
-The reader rebuilds from the journal after a replacement, truncation, failed match, or index damage.
+The index stores the file identity, end offset, and SHA-256 digest of the indexed journal bytes.
+When the file grows, the reader verifies the digest through the old end offset.
+The reader decodes only the new journal rows if the digest matches and the previous data ends at a newline.
+The reader reads the source journal after a replacement, truncation, failed match, or index damage.
+The updater publishes a rebuilt index with one atomic rename.
 The launch row records the time for the ranking history read as `read_launch_history` in `local_steps`.
 `launch.json` saves the ranked region, type, subnet, and zone list before the first launch step.
 Resumed launches keep that list and their offset-based ClientToken values.

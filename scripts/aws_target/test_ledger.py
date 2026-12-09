@@ -3355,6 +3355,45 @@ class SpotPriceEvidenceTests(CostFixture):
             self.assertEqual(reader.read_launch_history().records, (first, second))
             self.assertEqual(decode.call_count, 2)
 
+    def test_journal_rebuilds_after_a_middle_row_changes_before_growth(self) -> None:
+        path = ledger.CostLedger(self.state).launch_history_path
+        reader = ledger.GateSpendingReader(self.state)
+        start = json.dumps({'time': 1, 'padding': 'x' * 5000}) + '\n'
+        middle = {'time': 2, 'attempt': 'changed', 'result': 'launched', 'instance_type': 'm7a.4xlarge'}
+        end = json.dumps({'time': 3, 'padding': 'x' * 5000}) + '\n'
+        _ = path.write_text(start + json.dumps(middle) + '\n' + end)
+        before = reader.read_launch_history()
+        inode = path.stat().st_ino
+
+        with path.open('r+b') as stream:
+            _ = stream.seek(len(start))
+            _ = stream.write(json.dumps(dict(middle, instance_type='c7a.4xlarge')).encode())
+        store.append_line(path, {'time': 4, 'result': 'refused'})
+
+        self.assertEqual(path.stat().st_ino, inode)
+        self.assertEqual(before.launches['changed']['instance_type'], 'm7a.4xlarge')
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            fresh = pool.submit(reader.read_launch_history).result()
+        self.assertEqual(fresh.launches['changed']['instance_type'], 'c7a.4xlarge')
+        self.assertEqual(reader.read_launch_history().records, tuple(reversed(ledger.all_gate_launches(self.state))))
+
+    def test_journal_rebuilds_when_append_repairs_an_incomplete_tail(self) -> None:
+        path = ledger.CostLedger(self.state).launch_history_path
+        reader = ledger.GateSpendingReader(self.state)
+        first = {'time': 10, 'attempt': 'first', 'result': 'launched'}
+        discarded = dict(first, time=20, attempt='discarded')
+        _ = path.write_text(json.dumps(first) + '\n' + json.dumps(discarded))
+        before = reader.read_launch_history()
+        version = path.stat()
+        appended = dict(first, time=30, attempt='replacement-after-tail-repair')
+
+        store.append_line(path, appended)
+
+        self.assertEqual(before.records, (first, discarded))
+        self.assertEqual(path.stat().st_ino, version.st_ino)
+        self.assertGreater(path.stat().st_size, version.st_size)
+        self.assertEqual(reader.read_launch_history().records, (first, appended))
+
     def test_concurrent_cold_readers_refresh_only_the_appended_journal_rows(self) -> None:
         path = ledger.CostLedger(self.state).launch_history_path
         first = {'time': 40, 'attempt': 'first', 'result': 'launched', 'instance_type': 'c7a.4xlarge',
@@ -3380,8 +3419,56 @@ class SpotPriceEvidenceTests(CostFixture):
             self.assertEqual(set(snapshot.index.rows), {'first', 'second'})
         decoded = [cast(object, call.args[0]) for call in decode.call_args_list]
         source_reads = [line for line in decoded if isinstance(line, str) and ledger.GATE_CLI_CALLS_FIELD in line]
-        self.assertEqual(source_reads, [json.dumps(appended, separators=(',', ':'))])
+        self.assertLessEqual(len(source_reads), len(snapshots))
+        self.assertEqual(set(source_reads), {json.dumps(appended, separators=(',', ':'))})
         self.assertEqual(len(before.records), 1)
+
+    def test_cold_launch_reader_uses_committed_index_during_an_update(self) -> None:
+        path = ledger.CostLedger(self.state).launch_history_path
+        index_path = path.with_suffix('.index.sqlite')
+        first: dict[str, object] = {'time': 10, 'attempt': 'first', 'result': 'launched', ledger.GATE_CLI_CALLS_FIELD: []}
+        appended = dict(first, time=20, attempt='second')
+        store.append_line(path, first)
+        _ = ledger.GateSpendingReader(self.state).read_launch_history()
+        store.append_line(path, appended)
+        lock_path = path.with_suffix('.index.lock')
+        with (ThreadPoolExecutor(max_workers=1) as pool, lock_path.open('a') as lock,
+              closing(sqlite3.connect(index_path)) as connection,
+              mock.patch.object(json, 'loads', wraps=json.loads) as decode):
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            connection.execute('UPDATE segments SET rows = ?', (b'{"time": 15}\n',)).close()
+            pending = pool.submit(ledger.GateSpendingReader(self.state).read_launch_history)
+            snapshot = pending.result(timeout=2)
+
+        expected = tuple(reversed(ledger.all_gate_launches(self.state)))
+        self.assertEqual(snapshot.records, expected)
+        self.assertEqual(set(snapshot.index.rows), {'first', 'second'})
+        decoded = [cast(object, call.args[0]) for call in decode.call_args_list]
+        source_reads = [line for line in decoded if isinstance(line, str) and ledger.GATE_CLI_CALLS_FIELD in line]
+        self.assertEqual(source_reads, [json.dumps(appended, separators=(',', ':'))])
+
+    def test_shared_launch_index_rebuilds_after_extended_corruption(self) -> None:
+        path = ledger.CostLedger(self.state).launch_history_path
+        index_path = path.with_suffix('.index.sqlite')
+        first = {'time': 10, 'attempt': 'first', 'result': 'launched'}
+        store.append_line(path, first)
+        _ = ledger.GateSpendingReader(self.state).read_launch_history()
+        inode = index_path.stat().st_ino
+        error = sqlite3.DatabaseError('damaged index')
+        error.sqlite_errorcode = sqlite3.SQLITE_CORRUPT_INDEX
+        connect = sqlite3.connect
+
+        def open_index(database: str | Path, *, timeout: float, uri: bool = False) -> sqlite3.Connection:
+            if uri:
+                raise error
+            return connect(database, timeout=timeout)
+
+        with (mock.patch.object(sqlite3, 'connect', side_effect=open_index),
+              ThreadPoolExecutor(max_workers=1) as pool):
+            snapshot = pool.submit(ledger.GateSpendingReader(self.state).read_launch_history).result()
+
+        self.assertEqual(snapshot.records, (first,))
+        self.assertNotEqual(index_path.stat().st_ino, inode)
 
     def test_shared_launch_index_rebuilds_after_replacement_cut_and_damage(self) -> None:
         book = ledger.CostLedger(self.state)
