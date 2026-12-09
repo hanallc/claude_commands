@@ -3103,6 +3103,25 @@ class AnswerSourceTests(unittest.TestCase):
         self.assertEqual((item.state, item.marks),
                          (the_list.ItemState.NEW, {the_list.ItemMark.NEEDS_ME}))
 
+    def test_move_review_wait_preserves_the_requester_for_each_question_direction(self) -> None:
+        fields: update_registration.OutstandingItem = {
+            "since": FILED, "text": "Choose a plan", "question": "Which plan?",
+            "followup": {"text": "Which plan?", "sent": FILED},
+        }
+        staff_key = self.native("staff-wait", fields)
+        request = f"r6-{'3' * 32}-question-{OWNER.id}"
+        nate_key = self.native("nate-wait", {**fields, "review_id": "Q1",
+            "review_submission": new_item_dialog.stored_submission(origin(request))})
+
+        self.assertEqual(len(the_list.move_review_waits(self.review, MEMBERS)), 2)
+        items = {item.report.evidence_key: item for item in the_list.records(KEEPER.id)
+                 if isinstance(item.report, the_list.ListReport)}
+        for key, requester in ((staff_key, ASKER.id), (nate_key, the_list.RequestedBy.NATE)):
+            with self.subTest(key=key):
+                item = items[key]
+                self.assertEqual(item.requested_by, requester)
+                self.assertEqual(next(the_list.log_field_changes(item))["requested_by"], requester)
+
     def test_move_review_wait_question_report_keeps_its_destination_and_ordinary_workflow(self) -> None:
         request = f"r6-{'3' * 32}-question-{OWNER.id}"
         submission = origin(request)

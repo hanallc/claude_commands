@@ -3913,6 +3913,19 @@ the_list.fire_scheduled(timedelta(minutes=2))
         self.assertEqual(the_list.records(MORTY.id), [])
         self.assertEqual(self.notices, [])
 
+    def test_add_records_a_unit_or_showrunner_as_requester(self) -> None:
+        cases = ((OWNER, ("--producer", BOB.name), BOB.id), (RUNNER, (), MORTY.id))
+        for number, (caller, options, producer) in enumerate(cases, 1):
+            with self.subTest(role=caller.kind), patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": caller.current_session}):
+                identity = f"L{number}"
+                self.assertEqual(self.command("add", "--item-type", "Task", "--title", "New item", "--owner", OWNER.id,
+                                              "--source", caller.name, *options), (0, f"{identity}\n", ""))
+                item = the_list.load(MORTY.id, identity)
+                self.assertEqual((item.requested_by, item.producer), (caller.id, producer))
+                added = item.log[0].what
+                assert isinstance(added, the_list.FieldChange)
+                self.assertEqual(added.fields.get("requested_by"), caller.id)
+
     def test_producer_add_refuses_another_producer(self) -> None:
         with patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": BOB.current_session}):
             for options in (("--producer", OTHER.name), ("--producer", OTHER.id)):

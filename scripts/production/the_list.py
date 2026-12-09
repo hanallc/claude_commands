@@ -12009,8 +12009,6 @@ def _cli_add(args: argparse.Namespace, record: staff.StaffSnapshot, session: str
                 or isinstance(caller, staff.StaffOwner) and caller.family == family):
             raise ListError("the current session has no current owner proof")
         filer = caller.row
-        if filer.kind != "producer":
-            raise ListError("the current session must be a producer")
 
     morty = producer_id(record, "morty")
     caller_id = filer.id if isinstance(filer, staff.StaffRow) else filer
@@ -12022,7 +12020,7 @@ def _cli_add(args: argparse.Namespace, record: staff.StaffSnapshot, session: str
     if changes.get("state") is ItemState.DELIVERED:
         raise ListError(DELIVER_COMMAND)
     number = cast(int | None, args.number)
-    if isinstance(filer, staff.StaffRow) and filer.id != morty:
+    if isinstance(filer, staff.StaffRow) and filer.kind == "producer" and filer.id != morty:
         if changes.get("producer", filer.id) != filer.id:
             raise ListError(f"To add an item, use --producer {filer.name} or your staff ID.")
         assigned_to = filer.id

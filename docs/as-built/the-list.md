@@ -199,7 +199,7 @@ The owner or a parent in the staff chain can remove it. A parent supplies `--own
 
 The List stores `nate`, `dwight`, or the fixed staff ID of the requester.
 Studio shows the staff name as plain text. The Added log records the same requester.
-`the_list.py add` uses the producer in the exported session as the default requester.
+`the_list.py add` uses the staff member in the exported session as the default requester.
 It refuses an exported session that has no current staff owner.
 With no exported session, it defaults to `nate`. Use `--requested-by` to set another requester.
 New change rows from a merge use the routed change owner. A manual change uses the staff caller.
@@ -233,6 +233,7 @@ Studio includes the words from the box in the producer's notice.
 Studio Unpause keeps the unread state.
 
 Run `the_list.py move-review-waits` from the Morty session to move open Waiting and Validating Review records.
+For a new List item, the command records the staff asker for a question to Nate and `nate` for a question from Nate.
 The command retains the native record and adds `moved to List item <n>` to its log.
 A repeat run uses the saved List number for an interrupted move.
 The command checks the current state while it holds the source lock.
