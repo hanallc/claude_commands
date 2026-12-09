@@ -32,6 +32,12 @@ from scripts.buildlog import aws_costs, store
 from scripts.lib import conf, process_stop
 from scripts.lib.atomic_file import AtomicDurabilityUnconfirmed, write_text_atomic
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.production import staff
+from scripts.production.staff_test_support import duty_holder_fixture
+
+SEND_LIMIT_EVENT = ledger.send_limit_event
+COST_HOLDER = duty_holder_fixture(staff.Duty.AWS_COST_CHANGES, "cost-holder")
+LIMIT_HOLDER = duty_holder_fixture(staff.Duty.AWS_NOTICES, "limit-holder")
 
 
 class FixtureEnvironmentTests(unittest.TestCase):
@@ -55,6 +61,7 @@ class LedgerTests(CostFixture):
     @override
     def setUp(self) -> None:
         super().setUp()
+        _ = self.enterContext(staff.supplied_snapshot(staff.StaffSnapshot((COST_HOLDER, LIMIT_HOLDER))))
         self.book = ledger.CostLedger(self.state)
         self.notices = []
         _ = self.enterContext(mock.patch.object(subprocess, "run", side_effect=git_only))
@@ -2343,10 +2350,22 @@ class LedgerTests(CostFixture):
                 mock.patch('scripts.lib.user_zone.user_zone', return_value=ZoneInfo('America/New_York')):
             self.assertTrue(ledger.send_read_limit_notice(settings, 1768521600 + 60, 24, bill))
         argv = cast(list[str], run.call_args.args[0])
+        self.assertEqual(argv[argv.index('--to') + 1], f'staff:{COST_HOLDER.id}')
         self.assertEqual(argv[argv.index('--key') + 1], 'aws-paid-calls-limit:2026-01-16')
         expected = ('AWS paid calls: get-cost-and-usage made 24 calls today (UTC), at the limit of 24. '
                     + 'Later calls today are refused; gate starts use the costs read at 13:00 EST.')
         self.assertEqual(argv[argv.index('--text') + 1], expected)
+
+    def test_spending_limit_notice_goes_to_the_configured_duty_holder(self) -> None:
+        settings = config.read_settings(self.settings)
+        event = ledger.LimitEvent("daily:2026-01-15", self.start, "daily", Decimal(3), Decimal(3),
+                                  settings.notification_recipient, settings.notification_timeout_s)
+        sent = subprocess.CompletedProcess[str]([], 0, "SENT: ok\n", "")
+        with (mock.patch("scripts.aws_target.ledger.subprocess.run", return_value=sent) as sender,
+              mock.patch.object(ledger, "record_limit_alert")):
+            self.assertTrue(SEND_LIMIT_EVENT(event))
+        command = cast(list[str], sender.call_args.args[0])
+        self.assertEqual(command[command.index("--to") + 1], f"staff:{LIMIT_HOLDER.id}")
 
     def test_bill_settlement_requires_a_positive_whole_live_setting(self) -> None:
         key = 'cost_explorer_unchanged_reads'
@@ -2542,7 +2561,7 @@ class LedgerTests(CostFixture):
         self.book = ledger.CostLedger(self.state)
         pending, = self.book.read_snapshot().events
         self.assertEqual(pending.delivery, ledger.DeliveryState.PENDING)
-        self.text_setting("notification_recipient", "live-fixture-recipient")
+        self.text_setting("notification_recipient", "backup-alerts")
         self.replace("notification_timeout_s", "23")
         sends: list[tuple[str, object, str]] = []
 
@@ -2554,12 +2573,14 @@ class LedgerTests(CostFixture):
                           arguments[arguments.index("--text") + 1]))
             return subprocess.CompletedProcess(list(arguments), 0, "SENT: fixture recipient\n", "")
 
-        with mock.patch.object(subprocess, "run", side_effect=message):
+        holder = duty_holder_fixture(staff.Duty.BACKUP_ALERTS, "new-limit-holder")
+        with (staff.supplied_snapshot(staff.StaffSnapshot((COST_HOLDER, LIMIT_HOLDER, holder))),
+              mock.patch.object(subprocess, "run", side_effect=message)):
             self.assertIsInstance(self.book.guard(self.settings, "admission", pending.retry_after),
                                   ledger.SpendingRefused)
 
         (recipient, timeout, message_text), = sends
-        self.assertEqual((recipient, timeout), ("live-fixture-recipient", 23))
+        self.assertEqual((recipient, timeout), (f"staff:{holder.id}", 23))
         self.assertIn("daily limit for 2026-01-15", message_text)
         delivered, = self.saved_events()
         self.assertEqual(delivered["delivery"], "delivered")
@@ -2814,7 +2835,7 @@ class LedgerTests(CostFixture):
             attempts.append(event)
             if len(attempts) == 1:
                 clock[0] += settings.notification_retry_s + 1
-                self.text_setting("notification_recipient", "second-fixture-recipient")
+                self.text_setting("notification_recipient", "backup-alerts")
                 self.replace("notification_timeout_s", "23")
                 return True
             return False
@@ -2833,7 +2854,7 @@ class LedgerTests(CostFixture):
         self.assertEqual(first.retry_after, now + settings.notification_retry_s + 1)
         self.assertEqual(second.retry_after, now + 2 * settings.notification_retry_s + 2)
         self.assertEqual((first.recipient, first.timeout_s), (settings.notification_recipient, settings.notification_timeout_s))
-        self.assertEqual((second.recipient, second.timeout_s), ("second-fixture-recipient", 23))
+        self.assertEqual((second.recipient, second.timeout_s), ("backup-alerts", 23))
         saved = next(event for event in self.saved_events() if event["event_id"] == second.event_id)
         self.assertEqual(saved["delivery"], "pending")
         self.assertEqual(saved["retry_after"], second.retry_after)
@@ -2915,6 +2936,11 @@ class LedgerTests(CostFixture):
 
 
 class SettledChargeWatchTests(CostFixture):
+    @override
+    def setUp(self) -> None:
+        super().setUp()
+        _ = self.enterContext(staff.supplied_snapshot(staff.StaffSnapshot((COST_HOLDER,))))
+
     def test_wider_watch_keeps_the_daily_query_interval_after_nine_days_of_reads(self) -> None:
         self.costs({'cost_explorer_lookback_days': '7', 'cost_explorer_watch_days': '7'})
         book = ledger.CostLedger(self.state)
@@ -3091,7 +3117,7 @@ class SettledChargeWatchTests(CostFixture):
         self.assertEqual(first, retry)
         for command in (first, new):
             self.assertEqual(Path(command[1]).name, 'send.py')
-            self.assertEqual(command[command.index('--to') + 1], 'bob')
+            self.assertEqual(command[command.index('--to') + 1], f'staff:{COST_HOLDER.id}')
         self.assertEqual(first[first.index('--text') + 1].splitlines(), [
             '2026-01-15 changed from USD 7.73 to USD 7.81 (+0.08).',
             '2026-01-16 changed from USD 7.73 to USD 7.90 (+0.17).',

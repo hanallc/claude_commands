@@ -2008,7 +2008,6 @@ trap 'finish_tree_watch; finish_hold_wait; release_token' EXIT
     def start_copy_call(self, *words: str, copy: dict[str, str]) -> tuple[ManagedProcess[str], int]:
         """Start a call the busy Mac sends to natedev, where its step compiles
         until cargo-release; return it with the pid of the Mac copy it starts."""
-        from scripts.build_queue import admission_protocol as wire, admission_service as service
         from scripts.build_queue.admission_test_support import caller_admission
         from scripts.mac_test import claim_state
 
@@ -2036,23 +2035,14 @@ trap 'finish_tree_watch; finish_hold_wait; release_token' EXIT
             busy_released = True
 
         self.addCleanup(release_busy)
-        previous = admission.server.handle_request
-
-        def release_after_local_grant(request: wire.Request,
-                connection: service.Connection | service.NoConnection = service.NO_CONNECTION) -> list[wire.Reply]:
-            replies = previous(request, connection)
-            if any(isinstance(reply, wire.LocalPlacementGranted) for reply in replies):
-                release_busy()
-                _ = (self.runner_state / "mac-free").write_text("free\n")
-            return replies
-
-        _ = self.enterContext(mock.patch.object(admission.server, "handle_request", side_effect=release_after_local_grant))
         process = self.start_verify("test", "sample", *words, "--no-cache", extra={
             "TEST_RUNNER_BUSY_UNTIL": str(self.runner_state / "mac-free"),
             "TEST_CARGO_HOLD": "1", **copy})
         self.addCleanup(self.stop_verify, process)
         started = self.runner_state / "copy-started"
-        self.wait_for_path(self.runner_state / "cargo-compiling", (process,))
+        cargo_started = self.runner_state / "cargo-compiling"
+        self.wait_until(lambda: cargo_started.exists() and cargo_started.stat().st_size > 0,
+                        "the natedev Cargo start record", (process,), directory=self.runner_state)
         release_busy()
         _ = (self.runner_state / "mac-free").write_text("free\n")
         self.wait_for_path(started, (process,))

@@ -42,6 +42,7 @@ from scripts.aws_target.config import (
     LimitSettingEvidence, MeasurementUnavailable, SpotPolicy, SpendingConfigurationUnavailable, SpendingSettings, gate_spot_policy, money,
     read_settings,
 )
+from scripts.production import duty_alert
 
 InstanceState = Literal["pending", "running", "stopping", "stopped", "shutting-down", "terminated", "unknown"]
 SpendingPurpose = Literal["deployment", "start", "admission"]
@@ -2236,10 +2237,14 @@ def send_settled_changes(settings: SpendingSettings, changes: Sequence[_UnsentSe
     repeat_minutes = (datetime.max - datetime.min) // timedelta(minutes=1) + 1
     message = '\n'.join(notice.change.display_line(notice.day) for notice in changes)
     try:
+        recipient = duty_alert.recipient(settings.cost_explorer_change_recipient)
         result = subprocess.run(session_send.send_argv(
-            '--to', settings.cost_explorer_change_recipient, '--from', 'aws-settled-watch',
-            '--key', key, '--repeat-minutes', str(repeat_minutes), '--text', message),
+            '--to', recipient.address, '--from', 'aws-settled-watch',
+            '--key', key, '--repeat-minutes', str(repeat_minutes), '--text', recipient.message(message)),
             capture_output=True, text=True, timeout=settings.notification_timeout_s, check=False)
+    except conf.Unusable as error:
+        print(f"ledger: {error}", file=sys.stderr)
+        return False
     except (OSError, subprocess.SubprocessError):
         return False
     return result.returncode == 0 and result.stdout.startswith(('SENT:', 'SKIPPED:'))
@@ -2260,10 +2265,15 @@ def send_read_limit_notice(settings: SpendingSettings, now: int, reads: int,
     else:
         message += '.'
     try:
+        recipient = duty_alert.recipient(settings.cost_explorer_change_recipient)
         result = subprocess.run(session_send.send_argv(
-            '--to', settings.cost_explorer_change_recipient, '--from', 'aws-paid-calls',
-            '--key', f'aws-paid-calls-limit:{day}', '--repeat-minutes', str(repeat_minutes), '--text', message),
+            '--to', recipient.address, '--from', 'aws-paid-calls',
+            '--key', f'aws-paid-calls-limit:{day}', '--repeat-minutes', str(repeat_minutes),
+            '--text', recipient.message(message)),
             capture_output=True, text=True, timeout=settings.notification_timeout_s, check=False)
+    except conf.Unusable as error:
+        print(f"ledger: {error}", file=sys.stderr)
+        return False
     except (OSError, subprocess.SubprocessError):
         return False
     return result.returncode == 0 and result.stdout.startswith(('SENT:', 'SKIPPED:'))
@@ -3096,12 +3106,18 @@ def send_limit_event(event: LimitEvent) -> bool:
     if not switch.allowed(SPENDING_ALERT):
         record_limit_alert(event, notice)
         return True
-    result = subprocess.run(session_send.send_argv("--to", event.recipient, "--from", "aws-spending-guard",
+    try:
+        recipient = duty_alert.recipient(duty_alert.parse("notification_recipient", event.recipient))
+    except conf.Unusable as error:
+        print(f"ledger: {error}", file=sys.stderr)
+        return False
+    notice = recipient.message(notice)
+    result = subprocess.run(session_send.send_argv("--to", recipient.address, "--from", "aws-spending-guard",
                              "--key", f"aws-limit:{event.event_id}", "--repeat-minutes", str(repeat_minutes), "--text",
                              notice), capture_output=True, text=True, timeout=event.timeout_s, check=False)
     delivered = send_result.delivered_or_kept(result.returncode, result.stdout, accept_skipped=True)
     if delivered:
-        record_limit_alert(event, notice)
+        record_limit_alert(replace(event, recipient=recipient.address), notice)
     return delivered
 
 
