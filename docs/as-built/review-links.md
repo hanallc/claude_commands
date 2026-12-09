@@ -1958,8 +1958,8 @@ Codex workers keep their own moves; the menu shows no Codex account.
 
 On the Mac, the page shows the data of the Mac:
 
-- **left** and the dot come from the Mac usage store. Each machine reads usage with its own login token.
-  When the Mac token of an account has expired, the Mac keeps its last good reading and the dot shows it as stale.
+- **left** uses the newest valid weekly reading for the same login from the Mac usage store or the shared account note.
+  The dot also reflects the local read outcome. A failed usage or renewal check leaves the login state unknown.
 - **used / hour** and **empty at** show a dash. The rate reads `~/.local/state/agent-notes/readings.jsonl`, and only the natedev notes job writes that file.
 - Each **next** cell shows `unavailable`, with the title **First targets require the role-map host.** Natedev owns the role map.
 - The Roles and Models counts are local, as on natedev. With no Claude session on the Mac, they show 0.

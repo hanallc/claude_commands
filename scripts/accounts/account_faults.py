@@ -123,13 +123,15 @@ def _cause(key: str) -> str:
 
 
 def faults(notes: Iterable[str], hand_steps: Iterable[str], *, mac_off: bool) -> tuple[Fault, ...]:
-    """A fault is a note that is not a hand step; a Mac that nate turned off makes no fault."""
+    """Find faults in status notes. Skip hand steps, unknown login results, and faults for a Mac that is off."""
     steps = set(hand_steps)
     found: dict[str, Fault] = {}
     for note in notes:
         if note in steps:
             continue
         key = fault_key(note)
+        if re.fullmatch(r"claude[1-9][0-9]*: usage unavailable; a probe session at #:# failed; login state unknown", key):
+            continue
         if mac_off and _names_mac(key):
             continue
         _ = found.setdefault(key, Fault(key, note.removeprefix("* ")))

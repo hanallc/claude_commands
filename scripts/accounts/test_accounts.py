@@ -67,7 +67,7 @@ from scripts.herdr import herdr, worker_panes
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
 from scripts.accounts import moves, worker_names
 from scripts.whoami import account, note_file
-from scripts.whoami import agent_accounts
+from scripts.whoami import agent_accounts, agent_notes
 from scripts.whoami import usage_store
 from scripts.whoami.account_test_support import FABLE_LIMIT, create_claude_account, stored_room
 from scripts.whoami import quota_alert
@@ -3497,6 +3497,86 @@ class AccountsTests(unittest.TestCase):
         _ = self.seed_claude_credit_check()
         usage_store.store_file().unlink()
         self.assertIsInstance(accounts.prepared_account("claude3", resume=False), accounts.PreparedAccount)
+
+    def test_launch_credit_check_uses_local_usage_when_the_shared_note_disagrees(self) -> None:
+        for local_left, shared_left in ((32, 0), (0, 32)):
+            with self.subTest(local_left=local_left, shared_left=shared_left):
+                now, reset = self.seed_claude_credit_check(weekly=local_left, age_minutes=2)
+                note = note_file.read_note(note_file.note_path("claude3"))
+                assert isinstance(note, note_file.Note)
+                report = agent_accounts.Report("Claude", email="credit-check@example.invalid",
+                    quotas=[agent_accounts.Quota("Weekly", 100 - shared_left, reset)])
+                observed = now - timedelta(minutes=1)
+                self.assertTrue(agent_notes.set_fields(note, agent_notes.apply([note], report, observed).updates["claude3"], {}))
+                directory = accounts.account_dir("claude3")
+                if local_left == 0:
+                    with self.assertRaisesRegex(accounts.AccountsError, "no weekly usage left"):
+                        accounts.check_claude_launch_credit(directory, now)
+                else:
+                    accounts.check_claude_launch_credit(directory, now)
+
+    def test_status_uses_the_newer_shared_weekly_reading(self) -> None:
+        login = "credit-check@example.invalid"
+        now, reset = self.seed_claude_credit_check(weekly=32, age_minutes=11)
+        path = note_file.note_path("claude3")
+        observed = now - timedelta(minutes=1)
+        original_store = usage_store.store_file().read_bytes()
+
+        def shared_note(address: str, recorded: datetime, ends: datetime, exact: bool) -> None:
+            exact_reset = f"weekly_usage_resets_at: {ends.isoformat()}\n" if exact else ""
+            _ = path.write_text(f"---\nlogin: {address}\nweekly_remaining_usage: 0\n"
+                + f"weekly_usage_checked_at: {recorded.isoformat()}\nresets: {ends.isoformat()}\n{exact_reset}---\n")
+
+        for address, recorded, ends, exact, shared in (
+            (login.upper(), observed, reset, True, True),
+            (login, now - timedelta(minutes=11), reset, True, False),
+            (login, now - timedelta(minutes=12), reset, True, False),
+            ("other@example.invalid", observed, reset, True, False),
+            (login, observed, now, True, False),
+            (login, observed, reset, False, False),
+        ):
+            with self.subTest(shared=shared, recorded=recorded, ends=ends, address=address, exact=exact):
+                shared_note(address, recorded, ends, exact)
+                reading = accounts.read_status(source=accounts.StoredUsageOnly())
+                row = next(row for row in reading.rows if row.label == "claude3")
+                self.assertEqual(row.weekly_left_percent, 0 if shared else 32)
+                self.assertEqual(row.read_at, observed if shared else now - timedelta(minutes=11))
+        self.assertEqual(usage_store.store_file().read_bytes(), original_store)
+
+    def test_shared_weekly_observation_applies_only_until_the_exact_reset(self) -> None:
+        login = "credit-check@example.invalid"
+        now, _ = self.seed_claude_credit_check(weekly=32, age_minutes=2)
+        reset = now.replace(second=35, microsecond=123456)
+        observed = reset - timedelta(seconds=20)
+        note = note_file.read_note(note_file.note_path("claude3"))
+        assert isinstance(note, note_file.Note)
+        report = agent_accounts.Report("Claude", email=login, quotas=[agent_accounts.Quota("Weekly", 100, reset)])
+        updates = agent_notes.apply([note], report, observed).updates["claude3"]
+        self.assertTrue(agent_notes.set_fields(note, updates, {}))
+        local = usage_store.load()[login].get("weekly")
+        assert local is not None
+        shared = refusals.newer_shared_claude_weekly("claude3", login, local, reset - timedelta(microseconds=1))
+        self.assertEqual(shared, refusals.SharedClaudeWeeklyReading(
+            usage_store.StoredWindow(left=0, at=observed.isoformat(), resets=reset.isoformat())))
+        self.assertIsInstance(refusals.newer_shared_claude_weekly("claude3", login, local, reset),
+                              refusals.NoSharedClaudeWeeklyReading)
+
+    def test_shared_weekly_reading_keeps_fractional_seconds_after_reset(self) -> None:
+        login = "credit-check@example.invalid"
+        now, _ = self.seed_claude_credit_check(weekly=32, age_minutes=2)
+        last_reset = now.replace(second=35, microsecond=123000)
+        observed = last_reset.replace(microsecond=500000)
+        note = note_file.read_note(note_file.note_path("claude3"))
+        assert isinstance(note, note_file.Note)
+        report = agent_accounts.Report("Claude", email=login,
+            quotas=[agent_accounts.Quota("Weekly", 100, last_reset + timedelta(days=7))])
+        updates = agent_notes.apply([note], report, observed).updates["claude3"]
+        self.assertTrue(agent_notes.set_fields(note, updates, {}))
+        local = usage_store.load()[login].get("weekly")
+        assert local is not None
+        self.assertIsInstance(refusals.newer_shared_claude_weekly("claude3", login, local, observed),
+                              refusals.SharedClaudeWeeklyReading)
+        self.assertEqual(note.get("weekly_usage_checked_at"), observed.isoformat())
 
     def test_launch_allows_fresh_weekly_zero_with_credit_use_on(self) -> None:
         _ = self.seed_claude_credit_check(setting="claude3")
@@ -8485,7 +8565,7 @@ with path.with_name(path.name + ".lock").open("a") as lock:
         self.live_reads.assert_not_called()
 
     @patch.object(accounts, "is_test_login", new=provider_fixture_login)
-    def test_missing_login_token_has_an_actionable_cause_in_table_and_json_on_both_machines(self) -> None:
+    def test_missing_login_token_status_with_and_without_a_failed_probe_on_both_machines(self) -> None:
         self.login_directory("claude2", "idle@example.invalid")
         at = datetime(2026, 10, 22, 15, 11, tzinfo=timezone.utc)
         usage_store.save([agent_accounts.Report("Claude", email="idle@example.invalid",
@@ -8496,14 +8576,14 @@ with path.with_name(path.name + ".lock").open("a") as lock:
                 path.parent.mkdir(parents=True, exist_ok=True)
                 _ = path.write_text(json.dumps({"claude2": {"at": at.isoformat(), "outcome": "failed",
                     "detail": "probe exited with status 7"}} if failed else {}))
-                cause = "no login token" + ("; a probe session at 08:11 failed" if failed else "")
-                step = "Run claude2 login in a terminal." if failed else "start a session on it"
-                expected = f"claude2: usage unavailable; {cause}; {step}"
+                detail = ("a probe session at 08:11 failed; login state unknown" if failed
+                          else "no login token; start a session on it")
                 for flags in ((), ("--json",)):
                     with self.subTest(platform=platform, failed=failed, flags=flags), patch.object(sys, "platform", platform):
                         code, output, error = self.run_cli("status", "--stored", *flags)
                         self.assertEqual((code, error), (0, ""))
-                        self.assertIn(expected, output)
+                        self.assertIn(f"claude2: usage unavailable; {detail}", output)
+                        self.assertNotIn("Run claude2 login in a terminal.", output)
                         self.assertNotIn("next try", output)
                         self.assertNotIn("next notes pass", output)
         self.live_reads.assert_not_called()
@@ -8532,11 +8612,12 @@ with path.with_name(path.name + ".lock").open("a") as lock:
         self.login_directory("claude2", "idle@example.invalid")
         at = datetime(2026, 10, 22, 15, 11, tzinfo=timezone.utc)
         usage_store.save([agent_accounts.Report("Claude", email="idle@example.invalid",
-            usage_read_outcome=agent_accounts.UsageReadOutcome.STALE_TOKEN)], at)
+            usage_read_outcome=agent_accounts.UsageReadOutcome.STALE_TOKEN,
+            login_ends_at=agent_accounts.LoginEndKnown(at - timedelta(minutes=11)))], at)
         path = accounts.login_renewals_file()
         path.parent.mkdir(parents=True, exist_ok=True)
         _ = path.write_text(json.dumps({"claude2": {"at": at.isoformat(), "outcome": "failed", "detail": "probe exited with status 7"}}))
-        note = ("claude2: usage unavailable; login token expired; a probe session at 08:11 failed; "
+        note = ("claude2: usage unavailable; login ended at 10-22 08:00; a probe session at 08:11 failed; "
                 "Run claude2 login in a terminal.")
         code, output, error = self.run_cli("status", "--stored")
         self.assertEqual((code, error), (0, ""))
@@ -8546,6 +8627,112 @@ with path.with_name(path.name + ".lock").open("a") as lock:
         code, output, error = self.run_cli("status", "--stored", "--json")
         self.assertEqual((code, error), (0, ""))
         self.assertIn(note, cast(list[str], cast(dict[str, object], json.loads(output))["problems"]))
+        self.live_reads.assert_not_called()
+
+    @patch.object(accounts, "is_test_login", new=provider_fixture_login)
+    def test_failed_login_probe_keeps_unknown_and_future_ends_out_of_hand_steps(self) -> None:
+        login = "idle@example.invalid"
+        self.login_directory("claude2", login)
+        now = datetime.now(timezone.utc)
+        path = accounts.login_renewals_file()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        attempt = accounts.LoginRenewalAttempt(now, accounts.LoginRenewalFailed("timed out"))
+        _ = path.write_text(json.dumps({"claude2": accounts.login_renewal_record(attempt)}))
+        for outcome in (agent_accounts.UsageReadOutcome.STALE_TOKEN, agent_accounts.UsageReadOutcome.NO_LOGIN_TOKEN):
+            for end in (agent_accounts.LoginEndUnknown(), agent_accounts.LoginEndKnown(now + timedelta(days=1))):
+                with self.subTest(outcome=outcome, end=end):
+                    usage_store.save([agent_accounts.Report("Claude", email=login, login_ends_at=end,
+                        usage_read_outcome=outcome)], now)
+                    reading = accounts.read_status(source=accounts.StoredUsageOnly())
+                    self.assertTrue(any("failed; login state unknown" in note for note in reading.notes))
+                    self.assertFalse(any("claude2 login" in note for note in (*reading.notes, *reading.hand_steps)))
+        self.live_reads.assert_not_called()
+
+    @patch.object(accounts, "is_test_login", new=provider_fixture_login)
+    def test_explicit_probe_expiry_is_a_hand_step_without_a_stored_end(self) -> None:
+        login = "idle@example.invalid"
+        self.login_directory("claude2", login)
+        now = datetime.now(timezone.utc)
+        usage_store.save([agent_accounts.Report("Claude", email=login,
+            usage_read_outcome=agent_accounts.UsageReadOutcome.STALE_TOKEN)], now)
+        with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess(
+                [], 1, b"Login expired. Please run /login.\n", b"private detail")) as probe:
+            lines = refusal_watch.renew_expired_logins(now, False)
+        probe.assert_called_once()
+        self.assertEqual(lines, ["claude2 login renewal failed: login expired"])
+        self.assertEqual(accounts.login_renewal_attempts()["claude2"].result, accounts.LoginProbeExpired(login=login))
+        reading = accounts.read_status(source=accounts.StoredUsageOnly())
+        self.assertIn("* claude2: usage unavailable; the probe reports an expired login; "
+                      + "Run claude2 login in a terminal.", reading.hand_steps)
+        self.live_reads.assert_not_called()
+
+    def test_probe_and_relay_distinguish_expiry_from_authentication_failure(self) -> None:
+        from scripts.message import send
+        from scripts.whoami.mac_fallback_token import RelayLogin
+
+        login = "idle@example.invalid"
+        self.login_directory("claude2", login)
+        for message, expected_probe in (
+            ("Login reached its time limit. Please run /login.", accounts.LoginProbeExpired(login)),
+            ("API Error: 401 Unauthorized", accounts.LoginRenewalFailed("probe exited with status 1")),
+        ):
+            with self.subTest(message=message), patch.object(subprocess, "run", return_value=subprocess.CompletedProcess(
+                    [], 1, b"", message.encode())):
+                self.assertEqual(accounts.renew_login("claude2"), expected_probe)
+                events = (
+                    {"type": "assistant", "message": {"content": [{"type": "text", "text": "started"}]}},
+                    {"type": "result", "is_error": True, "result": message},
+                )
+                response = send.RelayTransportResponse(1, "\n".join(map(json.dumps, events)),
+                    "", "fixture", send.RelayRequestNotForwarded())
+                self.assertEqual(send._relay_token_login(response), RelayLogin.FAILED)  # pyright: ignore[reportPrivateUsage]
+        self.live_reads.assert_not_called()
+
+    @patch.object(accounts, "is_test_login", new=provider_fixture_login)
+    def test_newer_future_login_end_supersedes_probe_expiry(self) -> None:
+        login = "idle@example.invalid"
+        self.login_directory("claude2", login)
+        now = datetime.now(timezone.utc)
+        old_end = agent_accounts.LoginEndKnown(now + timedelta(days=1))
+        stale_report = agent_accounts.Report("Claude", email=login, login_ends_at=old_end,
+            usage_read_outcome=agent_accounts.UsageReadOutcome.STALE_TOKEN)
+        usage_store.save([stale_report], now - timedelta(days=1))
+        with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 1, b"Login expired", b"")):
+            _ = refusal_watch.renew_expired_logins(now - timedelta(hours=1), False)
+        expired = accounts.read_status(source=accounts.StoredUsageOnly())
+        self.assertTrue(any("Run claude2 login" in step for step in expired.hand_steps))
+        new_end = agent_accounts.LoginEndKnown(now + timedelta(days=7))
+        usage_store.save([replace(stale_report, login_ends_at=new_end)], now)
+        renewed = accounts.read_status(source=accounts.StoredUsageOnly())
+        self.assertFalse(any("Run claude2 login" in step for step in renewed.hand_steps))
+        self.assertFalse(any("the probe reports an expired login" in note for note in renewed.notes))
+        usage_store.save([agent_accounts.Report("Claude", email=login,
+            usage_read_outcome=agent_accounts.UsageReadOutcome.NO_LOGIN_TOKEN)], now + timedelta(seconds=1))
+        self.assertNotIn("login_ends_at", usage_store.load()[usage_store.key("Claude", login)])
+        missing = accounts.read_status(source=accounts.StoredUsageOnly())
+        self.assertFalse(any("Run claude2 login" in step for step in missing.hand_steps))
+        self.live_reads.assert_not_called()
+
+    @patch.object(accounts, "is_test_login", new=provider_fixture_login)
+    def test_past_stored_login_end_is_a_hand_step_even_when_the_probe_is_refused(self) -> None:
+        login = "idle@example.invalid"
+        self.login_directory("claude2", login)
+        now = datetime.now(timezone.utc)
+        end = agent_accounts.LoginEndKnown(now - timedelta(hours=1))
+        usage_store.save([self.reading(login, None, agent_accounts.Quota("Weekly", 100, now + timedelta(days=1)))], now)
+        usage_store.save([agent_accounts.Report("Claude", email=login, login_ends_at=end,
+            usage_read_outcome=agent_accounts.UsageReadOutcome.STALE_TOKEN)], now)
+        path = accounts.login_renewals_file()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        attempt = accounts.LoginRenewalAttempt(now, accounts.LoginProbeRefused("quota refused"))
+        _ = path.write_text(json.dumps({"claude2": accounts.login_renewal_record(attempt)}))
+        reading = accounts.read_status(source=accounts.StoredUsageOnly())
+        self.assertTrue(any("login ended at" in step and "Run claude2 login" in step for step in reading.hand_steps))
+        code, output, error = self.run_cli("status", "--stored", "--json")
+        self.assertEqual((code, error), (0, ""))
+        document = cast(accounts.StatusDocument, json.loads(output))
+        row, = (row for row in document["accounts"] if row["label"] == "claude2")
+        self.assertFalse(row["read_ok"])
         self.live_reads.assert_not_called()
 
     @patch.object(accounts, "is_test_login", new=provider_fixture_login)
