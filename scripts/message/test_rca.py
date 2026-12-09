@@ -87,6 +87,7 @@ class RcaTests(unittest.TestCase):
 
     root: Path = Path()
     log: Path = Path()
+    fallback_owner_id: staff.StaffId = staff.StaffId("")
     owner_processes: list[bool] = []
 
     @override
@@ -110,6 +111,8 @@ class RcaTests(unittest.TestCase):
             clear=True))
         _ = self.enterContext(isolated_staff_file(self.root / "staff.json", {}))
         _ = (self.root / "staff.json").write_text(json.dumps({"schema": 2, "rows": []}))
+        self.fallback_owner_id = fixture_member("producer", name="message-owner").id
+        _ = staff.move_duty(staff.Duty.MESSAGE_OWNER_NOTICES, self.fallback_owner_id)
         timers = self.root / "notifiers"
         _ = self.enterContext(mock.patch.object(showrunners, "NOTIFIER_STATE_DIR", timers))
         document = self.root / "cargo-production.md"
@@ -311,7 +314,7 @@ subprocess.run([sys.executable, '-c',
         self.assertEqual(self.case("261023-1")["alerts"], 2)
         self.assertEqual(self.case("261023-2")["alerts"], 2)
 
-    def test_the_owner_is_natedev_without_a_running_showrunner_and_the_mark_names_the_production(self) -> None:
+    def test_owner_uses_the_duty_without_a_running_showrunner(self) -> None:
         _ = rca.open_case(HANDLER._replace(production=""), OPENED)
         stopped_doc = self.root / "stopped-production.md"
         _ = stopped_doc.write_text("# Stopped production\n")
@@ -330,7 +333,8 @@ subprocess.run([sys.executable, '-c',
         with (mock.patch.dict(os.environ, {"SHOWRUNNER_" + "UNIT": "cargo-liner"}),
               mock.patch.object(showrunners, "NOTIFIER_STATE_DIR", timers)):
             _ = rca.open_case(HANDLER._replace(session="marked", production=""), OPENED)
-        self.assertEqual([flags(argv)["--to"] for argv in self.sends()], ["natedev", "natedev", SHOWRUNNER])
+        fallback = f"staff:{self.fallback_owner_id}"
+        self.assertEqual([flags(argv)["--to"] for argv in self.sends()], [fallback, fallback, SHOWRUNNER])
         self.assertEqual(self.case("261023-3")["production"], "cargo-liner")
 
     def test_native_identity_uses_the_shared_member_resolver(self) -> None:

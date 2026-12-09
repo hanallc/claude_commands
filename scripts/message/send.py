@@ -153,7 +153,7 @@ from scripts.agents import worker_lifecycle
 from scripts.herdr import herdr_types, message_proof as _message_proof
 from scripts.lib import process_group, transcripts
 from scripts.message.address import CODEX_PREFIX, SESSION_PREFIX, SOCKET_PREFIX, STAFF_PREFIX, USER as USER, WORKER_PREFIX
-from scripts.production import session_staff, staff, unit_lookup, unit_names
+from scripts.production import duty_alert, session_staff, staff, unit_lookup, unit_names
 from scripts.production.development_roles import is_test_role
 from scripts.lib import agent_program, conf, file_lock, machines, operation_deadline, process_start, session_folder
 from scripts.lib.atomic_file import AtomicDurabilityUnconfirmed, AtomicPublicationFailed, sync_folder, write_bytes_atomic
@@ -9239,12 +9239,12 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot,
     return result._replace(receiver="")
 
 
-def repeat_notice_owner(sender: str) -> str:
-    """Follow staff parents to the sender's showrunner."""
+def repeat_notice_owner(sender: str) -> str | duty_alert.Recipient:
+    """Use the sender's showrunner or the owner notice duty."""
     membership = staff.snapshot()
     member = resolve_staff_recipient(sender, membership)
     if isinstance(member, NoStaffRecipient) or isinstance(member, staff.StaffRow) and member.kind in ("producer", "session"):
-        return rca.owner_address("")
+        return duty_alert.recipient(staff.Duty.MESSAGE_OWNER_NOTICES, membership)
     if isinstance(member, RecipientLookupFailed):
         usage_error(member.reason)
     visited: set[staff.StaffId] = set()
@@ -9267,7 +9267,15 @@ def deliver_repeat_notice(state: repeat_guard.SenderState, notice: repeat_guard.
     text = (f"Message flood from {state.sender} on {state.host}: {notice.copies} copies to "
             + f"{notice.receivers} sessions, first {first}, last {last}.\n"
             + f"Text: {notice.text}\nRepeated copies are held; distinct texts still arrive. Find the sender's cause.")
-    arguments = [sys.executable, str(Path(__file__).resolve()), "--to", repeat_notice_owner(state.sender), "--from", repeat_guard.NOTICE_SENDER,
+    try:
+        owner = repeat_notice_owner(state.sender)
+    except conf.Unusable as error:
+        print(f"repeat notice {notice.kind}: {error}", file=sys.stderr)
+        return "failed"
+    if isinstance(owner, duty_alert.Recipient):
+        text = owner.message(text)
+        owner = owner.address
+    arguments = [sys.executable, str(Path(__file__).resolve()), "--to", owner, "--from", repeat_guard.NOTICE_SENDER,
                  "--text", text]
     arguments += ["--key", "repeat:" + notice.id + ":" + notice.kind, "--repeat-minutes", "0"]
     code, out, err = run(arguments, "", limits.notice_timeout_seconds)

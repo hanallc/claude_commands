@@ -68,6 +68,7 @@ class Duty(StrEnum):
     BACKUP_ALERTS = "backup-alerts"
     PROMPT_LEDGER_ALERTS = "prompt-ledger-alerts"
     UNROUTED_ALERTS = "unrouted-alerts"
+    MESSAGE_OWNER_NOTICES = "message-owner-notices"
     UNIT_ANOMALIES = "unit-anomalies"
     SHOWRUNNER_FAULTS = "showrunner-faults"
     SETTINGS_KEY_NOTICES = "settings-key-notices"
