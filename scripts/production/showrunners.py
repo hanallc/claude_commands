@@ -46,7 +46,7 @@ class ShowrunnerSettings(TypedDict):
     threshold_percent: float
     stall_minutes: float
     faults_to: staff.Duty
-    always: list[str]
+    always: staff.Duty
 
 
 @dataclass(frozen=True)
@@ -173,7 +173,7 @@ def load_settings_from(source: Path | str) -> ShowrunnerSettings:
         threshold_percent=settings.number("threshold_percent"),
         stall_minutes=settings.number("stall_minutes"),
         faults_to=duty_alert.parse("faults_to", settings.text("faults_to")),
-        always=settings.values("always")["always"].split())
+        always=duty_alert.parse("always", settings.text("always")))
 
 
 def socket_for(target: str, *, deadline: float = math.inf) -> str | None:

@@ -6,7 +6,7 @@ The governor starts a job when its expected memory fits and a CPU slot is free.
 With no job running, the governor always starts one job.
 Memory samples update the queue reservation and the recorded peaks.
 A module above the governor's memory limit stops and runs again alone.
-gate.conf sets the memory retry count. Each stop sends a message to sdlc.
+gate.conf sets the memory retry count. Each stop sends a message to the gate-alerts duty holder.
 A job still running at the module time limit fails the gate (default 1800 s).
 After the parallel pass, up to eight failed test modules run once more, alone.
 A rerun names only the failed tests when each failure is inside a named test.
@@ -20,7 +20,7 @@ WholeMachine reruns failures for named or selected modules, or when the caller e
 Merge and tests-only runs omit type checks.
 A daily --types-only run checks all scripts, including hooks.
 A nightly type failure reports the checker output without requiring full test runs.
-The daily service records a red type check and notifies sdlc.
+The daily service records a red type check and notifies the production owner.
 The nightly run sends type diagnostics to the units that changed the code.
 The user receives one result push if the daily failure stays unassigned past the assignment window.
 A failure before the checks start sends the reason and the next run time.
@@ -97,7 +97,7 @@ from scripts.lib.build_steps import (
 )
 from scripts.lib.waiting_rows import matching_worktree_entries
 from scripts.lint import memory_admit
-from scripts.production import affected_modules, showrunners, staff  # noqa: E402
+from scripts.production import affected_modules, duty_alert, showrunners, staff  # noqa: E402
 from scripts.production.gate_modules import GateRefused, discover_test_modules, is_test_module, test_module_name
 from scripts.production.gate_routes import (
     ALL_MODULES as ALL_MODULES, AllModules as AllModules, GatePlacementIncomplete, GateResultUnknown, GateTookNoRun,
@@ -563,7 +563,8 @@ def tell_memory_stop(repo: Path, job: RunningGateJob, limit_gib: float,
         text = (f"{mode.value} gate {branch} checkpoint {checkpoint}.\n"
                 f"{job.suite}/{job.module} stopped at {job.peak_memory_mib / 1024:.3f} GiB; "
                 f"limit {limit_gib:g} GiB; {action}.")
-        sent = subprocess.run(session_send.send_argv("--to", "sdlc", "--from", "gate", "--text", text),
+        recipient = duty_alert.recipient(staff.Duty.GATE_ALERTS)
+        sent = subprocess.run(session_send.send_argv("--to", recipient.address, "--from", "gate", "--text", recipient.message(text)),
                               stdin=subprocess.DEVNULL, capture_output=True, text=True,
                               check=False, timeout=send_budget.seconds())
         if sent.returncode:
@@ -3519,7 +3520,7 @@ def nightly_type_summary(result: GateRun) -> str:
 
 @dataclass(frozen=True)
 class NightlyNoticeUnreceived:
-    """sdlc has no confirmed delivery of this result."""
+    """The production owner has no confirmed delivery of this result."""
 
 
 @dataclass(frozen=True)
@@ -5104,13 +5105,13 @@ def time_limit_notice(run: GateRun, output: str) -> str:
 
 
 def tell_time_limit(owner: str, repo: Path, run: GateRun) -> None:
-    """Use the failed gate owner message path for a stopped run."""
+    """Report a stopped run to its owner."""
     from scripts.message import send_budget, session_send
 
     if not switch.allowed(GATE_TIME_ALERT):
         return
     try:
-        # The text goes on stdin: an argument has a size limit that a long report passes.
+        # Use stdin because a long report can exceed the argument size limit.
         sent = subprocess.run(session_send.send_argv("--to", owner, "--from", "gate",
                               "--key", f"gate-time-limit:{repo}"),
                               input=time_limit_notice(run, gate_output_path()), capture_output=True, text=True,

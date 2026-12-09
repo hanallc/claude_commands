@@ -199,6 +199,28 @@ class MergeGateSuitesTests(GateSuitesFixture):
                 self.assertEqual(run.jobs, (rerun,))
                 self.assertNotIn("passed on rerun alone", output.getvalue())
 
+    def test_memory_stop_uses_the_console_owner_when_the_duty_is_missing(self) -> None:
+        from scripts.production import staff
+
+        identity = staff.StaffId("gate-fallback")
+        owner = staff.StaffRow(identity, "producer", "fallback", staff.StaffRoot(), current_session=identity)
+        configuration = Path(self.environment["CONF_DIR"])
+        _ = write_config_fixture(configuration / "console.conf", f"owner.default={identity}\n")
+        job = gate.RunningGateJob("hooks", Path("test_busy.py"), mock.Mock(), 0, 0, io.StringIO(),
+                                  self.root / "gate.log", "test_busy.py", peak_memory_mib=5120)
+        with (mock.patch.dict(os.environ, self.environment),
+              mock.patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((owner,))),
+              mock.patch.object(gate, "checked_git", side_effect=["test", "abc123"]),
+              mock.patch.object(subprocess, "run", return_value=
+                                subprocess.CompletedProcess([], 0, "SENT: fixture owner", "")) as delivery,
+              contextlib.redirect_stdout(io.StringIO())):
+            gate.tell_memory_stop(self.checkout, job, 4, gate.SuiteMode.GATE, False)
+        delivery.assert_called_once()
+        arguments = cast(list[str], delivery.call_args.args[0])
+        missing = "No staff row holds gate-alerts; run agents duty move gate-alerts --to STAFF.\n"
+        self.assertEqual(arguments[2:4], ["--to", f"staff:{identity}"])
+        self.assertTrue(arguments[-1].startswith(missing + "gate gate test checkpoint abc123."))
+
     def test_time_limit_notice_resolves_staff_ids_and_unit_names(self) -> None:
         from scripts.message import roster, send
         from scripts.production import staff

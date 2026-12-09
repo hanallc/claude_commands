@@ -841,7 +841,7 @@ def write_settings(config: quota_alert.Config) -> None:
     _ = conf.path("showrunners").write_text(
         f"# range: 0..\nthreshold_percent={config['threshold_percent']}\n"
         + f"# range: 0..\nstall_minutes={config['stall_minutes']}\n"
-        + f"faults_to={config['faults_to']}\nalways={' '.join(config['always'])}\n")
+        + f"faults_to={config['faults_to']}\nalways={config['always']}\n")
 
 
 class QuotaAlertTests(support.SeededQuotaReminderFixture):
@@ -916,14 +916,14 @@ threshold_percent=7
 # range: 0..
 stall_minutes=9
 faults_to=showrunner-faults
-always=always-there
+always=quota-notices
 """), encoding="utf-8")
 
         with mock.patch.dict(os.environ, {"CONF_DIR": str(folder)}):
             config = quota_alert.load_config()
 
         self.assertEqual(config["threshold_percent"], 7)
-        self.assertEqual(config["always"], ["always-there"])
+        self.assertIs(config["always"], staff.Duty.QUOTA_NOTICES)
         # Read showrunners from the staff record.
         self.assertNotIn("showrunners", config)
 
@@ -1063,43 +1063,60 @@ always=always-there
         with mock.patch.object(quota_alert, "registered_showrunners", return_value=partial):
             self.assertEqual(quota_alert.showrunners_now(), [])
 
-    def test_retained_notice_recipients_include_configured_sessions_and_showrunners_once(self) -> None:
+    def test_retained_notice_recipients_include_the_quota_holder_and_showrunners_once(self) -> None:
         from scripts.production.staff_test_support import fixture_member
 
         members = [fixture_member("producer", name=name) for name in ("natedev", "boss of bosses", "new director")]
+        _ = staff.move_duty(staff.Duty.QUOTA_NOTICES, members[0].id)
         with (mock.patch.object(quota_alert, "recipients", REAL_RECIPIENTS),
               mock.patch.object(quota_alert, "registered_showrunners",
                   return_value=running("natedev", "boss of bosses", "new director"))):
-            self.assertEqual(quota_alert.recipients(quota_alert.load_config()), [str(row.id) for row in members])
-            self.assertEqual(quota_alert.recipients(quota_alert.load_config(), "natedev"),
+            self.assertEqual([row.address for row in quota_alert.recipients(quota_alert.load_config())],
+                             [f"staff:{members[0].id}", *(str(row.id) for row in members[1:])])
+            self.assertEqual([row.address for row in quota_alert.recipients(quota_alert.load_config(), "natedev")],
                              [str(row.id) for row in members[1:]])
 
     def test_recipient_identity_merges_ids_names_and_the_here_exclusion(self) -> None:
         from scripts.message import sessions
-        from scripts.production import staff
         from scripts.production.staff_test_support import fixture_member, fixture_runtime_id
 
         owner = fixture_member("producer", name="natedev")
         current = fixture_runtime_id("notice-current-session")
         owner = staff.update_current_session(owner.current_session, staff.native_id(current))
+        _ = staff.move_duty(staff.Duty.QUOTA_NOTICES, owner.id)
         config = quota_alert.load_config()
-        config["always"] = [str(owner.id), f"session:{current}", "natedev"]
         with (mock.patch.object(quota_alert, "recipients", REAL_RECIPIENTS),
               mock.patch.object(sessions, "read_registry", side_effect=AssertionError("no registry name lookup")),
               mock.patch.object(quota_alert, "registered_showrunners", return_value=running("natedev"))):
-            self.assertEqual(quota_alert.recipients(config), [str(owner.id)])
-            for here in (str(owner.id), f"session:{current}", "natedev"):
+            self.assertEqual([row.address for row in quota_alert.recipients(config)], [f"staff:{owner.id}"])
+            for here in (str(owner.id), f"staff:{owner.id}", f"session:{current}", "natedev"):
                 with self.subTest(here=here):
                     self.assertEqual(quota_alert.recipients(config, here), [])
             owner = staff.rename(owner.id, "renamed-owner")
             with self.assertRaisesRegex(ValueError, "natedev: no staff recipient"):
                 _ = quota_alert.recipients(config)
         with (mock.patch.object(quota_alert, "recipients", REAL_RECIPIENTS),
-              mock.patch.object(quota_alert, "registered_showrunners", return_value=running("renamed-owner"))):
-            config["always"] = [str(owner.id), "renamed-owner"]
-            self.assertEqual(quota_alert.recipients(config), [str(owner.id)])
-            config["always"] = [f"session:{current}", "uds:/private.sock"]
-            self.assertEqual(quota_alert.recipients(config), [f"session:{current}", "uds:/private.sock"])
+              mock.patch.object(quota_alert, "registered_showrunners", return_value=running("renamed-owner", "uds:/private.sock"))):
+            self.assertEqual([row.address for row in quota_alert.recipients(config)], [f"staff:{owner.id}", "uds:/private.sock"])
+
+    def test_blocked_move_names_the_missing_quota_duty_only_to_the_console_owner(self) -> None:
+        from scripts.production.staff_test_support import fixture_member
+
+        fallback = fixture_member("producer", name="console-owner")
+        runner = fixture_member("showrunner", name="runner")
+        _ = write_config_fixture(conf.path("console"), f"owner.default={fallback.id}\n")
+        reason = quota_alert.TargetIsCurrentAccount()
+        with (mock.patch.object(quota_alert, "recipients", REAL_RECIPIENTS),
+              mock.patch.object(quota_alert, "registered_showrunners", return_value=running(runner.name)),
+              mock.patch.object(quota_alert, "deliver_notice", return_value=True) as deliver):
+            self.assertTrue(quota_alert.notify_blocked_next_move("units", "claude2", "fixture", reason, self.now))
+        text = quota_alert.blocked_next_move_line("units", "claude2", "fixture", reason)
+        deliver.assert_called_once_with([
+            quota_alert.Job("", f"staff:{fallback.id}",
+                            "No staff row holds quota-notices; run agents duty move quota-notices --to STAFF.\n" + text,
+                            "account move blocked"),
+            quota_alert.Job("", str(runner.id), text, "account move blocked"),
+        ], self.now.isoformat())
 
     def test_low_recovery_closes_the_episode_without_telling_sessions(self) -> None:
         _ = self.alert([self.note("codex1.md", "active", "1")], self.now)

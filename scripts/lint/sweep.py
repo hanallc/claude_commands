@@ -70,7 +70,7 @@ from scripts.message.session_send import session_send_argv
 from scripts.lib import file_lock, process_group
 from scripts.lib.file_lock import PROC_LOCKS as PROC_LOCKS
 from scripts.lib import build_folders, conf, finished_output, git_files, removal_guard
-from scripts.production import staff
+from scripts.production import duty_alert, staff
 from scripts.worktree import finished_worktrees, worktree_records, worktrees
 from scripts.lib.display_text import display_field
 from scripts.lib.free_space import free_bytes as free_bytes
@@ -5593,9 +5593,10 @@ SWEEP_NOTICES: ContextVar[SweepNotices | NoSweepNotices] = ContextVar("SWEEP_NOT
 
 
 def send_sweep_keep(path: Path, key: str, reason: str) -> None:
+    recipient = duty_alert.recipient(staff.Duty.BUILD_FOLDER_SWEEP_ALERTS)
     detail = removal_guard.single_line(reason).rstrip(".")
     message = f"{path} kept: {detail}. It needs a person before removal."
-    result = subprocess.run(session_send.send_argv("--to", "bob", "--from", "sweep", "--text", message,
+    result = subprocess.run(session_send.send_argv("--to", recipient.address, "--from", "sweep", "--text", recipient.message(message),
                                                   "--key", key, "--once-per-key"),
                             capture_output=True, text=True, check=False, timeout=send_budget.seconds())
     if result.returncode not in (0, 1):
@@ -5865,7 +5866,9 @@ def sweep_unused_folders_all_machines() -> int:
             print(detail, flush=True)
             if switch.allowed(NIGHTLY_SWEEP_ALERT):
                 try:
-                    _ = subprocess.run(session_send.send_argv("--to", "builds", "--from", "nightly"), input=detail,
+                    recipient = duty_alert.recipient(staff.Duty.BUILD_FOLDER_SWEEP_ALERTS)
+                    _ = subprocess.run(session_send.send_argv("--to", recipient.address, "--from", "nightly"),
+                                       input=recipient.message(detail),
                                        check=True, capture_output=True, text=True, timeout=send_budget.seconds())
                 except (Exception, KeyboardInterrupt) as notice_error:
                     print(f"Nightly build folder sweep on {machine}: notice failed: "

@@ -74,6 +74,11 @@ class Duty(StrEnum):
     SETTINGS_KEY_NOTICES = "settings-key-notices"
     AWS_SPENDING_GUARD_ALERTS = "aws-spending-guard-alerts"
     VAULT_SAVE_ALERTS = "vault-save-alerts"
+    ACCOUNT_LAUNCH_WARNINGS = "account-launch-warnings"
+    BUILD_FOLDER_SWEEP_ALERTS = "build-folder-sweep-alerts"
+    GATE_ALERTS = "gate-alerts"
+    TEMPLATE_FIX_NOTICES = "template-fix-notices"
+    QUOTA_NOTICES = "quota-notices"
 
 
 @dataclass(frozen=True)

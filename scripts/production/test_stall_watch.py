@@ -539,7 +539,7 @@ threshold_percent=1
 # range: 0..
 stall_minutes={stall_minutes}
 faults_to=showrunner-faults
-always=natedev
+always=quota-notices
 """))
         for session, units in runners.items():
             parent = showrunner_relationship(session)

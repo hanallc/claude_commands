@@ -6141,16 +6141,8 @@ def template_fix_notice(record: dict[str, object]) -> None:
                 return
             if stamp.exists():
                 return
-            recipient = "natedev"
-            try:
-                for line in review.NOTIFY_CONFIG.read_text(encoding="utf-8").splitlines():
-                    name, separator, value = line.partition("#")[0].partition("=")
-                    if separator and name.strip() == "TEMPLATE_FIX_SESSION" and value.strip():
-                        recipient = value.strip()
-            except OSError:
-                pass
             text = "Fix registry push " + text_id + " today: it was sent despite failed review.\n" + json.dumps(record, ensure_ascii=False)
-            command = [str(Path(__file__).resolve().parents[1] / "lib/py"), str(Path(__file__).resolve()), "template-fix-deliver", text_id, recipient, text]
+            command = [str(Path(__file__).resolve().parents[1] / "lib/py"), str(Path(__file__).resolve()), "template-fix-deliver", text_id, text]
             # Delivery and its error record run in the detached child.
             _ = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                  stderr=subprocess.DEVNULL, start_new_session=True)
@@ -6171,15 +6163,18 @@ def log_template_fix_error(text_id: str, error: str) -> None:
         pass
 
 
-def deliver_template_fix(text_id: str, recipient: str, text: str) -> None:
+def deliver_template_fix(text_id: str, text: str) -> None:
     """Record recipient refusals as well as transport failures, with no retry."""
-    command = [sys.executable, str(Path(__file__).resolve()), "--to", recipient, "--from", "push template review",
-               "--summary", "Fix push template " + text_id, "--text", text]
+    from scripts.production import duty_alert
+
     try:
+        recipient = duty_alert.recipient(staff.Duty.TEMPLATE_FIX_NOTICES)
+        command = [sys.executable, str(Path(__file__).resolve()), "--to", recipient.address, "--from", "push template review",
+                   "--summary", "Fix push template " + text_id, "--text", recipient.message(text)]
         code, out, err = run(command, "", send_budget.seconds())
         if code != 0:
             log_template_fix_error(text_id, (err or out).strip() or ("timed out" if code is None else f"exit {code}"))
-    except OSError as error:
+    except (OSError, ValueError) as error:
         log_template_fix_error(text_id, str(error))
 
 
@@ -9436,8 +9431,8 @@ def main(argv: list[str]) -> int:
             print(deliver_repeat_notice(state, notice, limits))
         case ["template-fix", failure_json]:
             template_fix_notice(as_dict(loads(failure_json)))
-        case ["template-fix-deliver", text_id, recipient, text]:
-            deliver_template_fix(text_id, recipient, text)
+        case ["template-fix-deliver", text_id, text] | ["template-fix-deliver", text_id, _, text]:
+            deliver_template_fix(text_id, text)
         case ["retire", *arguments]:
             request = parse_retire(arguments)
             if request.to == USER:

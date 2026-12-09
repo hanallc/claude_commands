@@ -51,7 +51,7 @@ class WorkersFamilyPolicyTests(unittest.TestCase):
             with self.subTest(marked=marked), ExitStack() as scope:
                 case = set_up_fixture(scope.callback, support.CodexZeroEpisodeFixture())
                 _ = scope.enter_context(mock.patch("socket.gethostname", return_value=role_map.ROLE_MAP_HOST))
-                live = fixture_member("showrunner", name="live-quota-runner")
+                _ = fixture_member("showrunner", name="live-quota-runner")
                 role = support.manual_role_name("runner") if marked else ""
                 _ = cast(object, scope.enter_context(mock.patch.dict(os.environ, {"QUOTA_TEST_ROLE": role})))
                 self.assertEqual(quota_alert.quota_test_role(), role)
@@ -73,9 +73,10 @@ class WorkersFamilyPolicyTests(unittest.TestCase):
                 self.assertEqual(push.values["outcome"], "Codex workers are paused.")
                 if marked:
                     test_runner = fixture_member("showrunner", name=role)
+                    _ = staff.move_duty(staff.Duty.QUOTA_NOTICES, test_runner.id)
                     config = quota_alert.load_config()
-                    config["always"] = [live.name, test_runner.name]
-                    self.assertEqual(quota_alert.recipients(config), [str(test_runner.id)])
+                    with mock.patch.object(quota_alert, "registered_showrunners", return_value=support.running("live-quota-runner")):
+                        self.assertEqual([recipient.address for recipient in quota_alert.recipients(config)], [f"staff:{test_runner.id}"])
                     with quota_alert.state_file() as state:
                         state["no_worker_stop_at"] = (case.now - timedelta(days=1)).isoformat()
                     broadcast, stop = case.broadcasts.commands
@@ -599,7 +600,7 @@ class CodexZeroEpisodeTests(support.CodexZeroEpisodeFixture):
     def test_stale_workers_head_blocks_a_fresh_later_entry_and_notifies_once(self) -> None:
         head = next_moves.add_next_move("workers", 1, "codex3")
         later = next_moves.add_next_move("workers", 1, "codex2")
-        with (mock.patch.object(quota_alert, "recipients", return_value=["director"]),
+        with (mock.patch.object(quota_alert, "recipients", return_value=[quota_alert.QuotaRecipient("director")]),
               mock.patch.object(accounts, "check_codex_target", wraps=accounts.check_codex_target) as check,
               redirect_stdout(io.StringIO()) as output):
             for minute in (0, 2):
@@ -643,7 +644,7 @@ class CodexZeroEpisodeTests(support.CodexZeroEpisodeFixture):
     def test_queued_workers_head_blocks_a_credits_off_fallback_swap(self) -> None:
         head = next_moves.add_next_move("workers", 1, "codex3")
         notes = [self.note(1, "off"), self.note(2), self.note(3)]
-        with (mock.patch.object(quota_alert, "recipients", return_value=["director"]),
+        with (mock.patch.object(quota_alert, "recipients", return_value=[quota_alert.QuotaRecipient("director")]),
               redirect_stdout(io.StringIO())):
             _ = quota_alert.alert(notes, self.now,
                 selection=ClaudeAccountsInUse(agent_accounts.UnreadableIdentity(
@@ -669,7 +670,7 @@ class CodexZeroEpisodeTests(support.CodexZeroEpisodeFixture):
 
     def test_workers_target_allowance_changes_below_the_same_threshold_send_one_notice(self) -> None:
         head = next_moves.add_next_move("workers", 20, "codex3")
-        with mock.patch.object(quota_alert, "recipients", return_value=["director"]):
+        with mock.patch.object(quota_alert, "recipients", return_value=[quota_alert.QuotaRecipient("director")]):
             for minute, left in ((0, 10), (2, 9)):
                 now = self.now + timedelta(minutes=minute)
                 readings = self.readings(now, left=1, spare_accounts=((3, left, "0"),))
@@ -963,7 +964,7 @@ class CodexZeroEpisodeTests(support.CodexZeroEpisodeFixture):
     def test_failed_workers_blocked_head_delivery_retries_until_it_is_delivered(self) -> None:
         head = next_moves.add_next_move("workers", 1, "codex1")
         self.relay.side_effect = ["fixture recipient unavailable", None]
-        with mock.patch.object(quota_alert, "recipients", return_value=["director"]):
+        with mock.patch.object(quota_alert, "recipients", return_value=[quota_alert.QuotaRecipient("director")]):
             for minute in (0, 2, 4):
                 now = self.now + timedelta(minutes=minute)
                 _ = quota_alert.run_workers_next_moves(self.readings(now), now)

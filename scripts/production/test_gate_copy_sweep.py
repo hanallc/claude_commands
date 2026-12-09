@@ -190,18 +190,22 @@ class NightlyCopySweepTests(unittest.TestCase):
 
     @contextmanager
     def sweep_alerts(self) -> Generator[list[str]]:
+        from scripts.production.staff_test_support import duty_holder_fixture
+
+        holder = duty_holder_fixture(staff.Duty.BUILD_FOLDER_SWEEP_ALERTS)
         notices: list[str] = []
 
         def send(argv: Sequence[str], **options: object) -> subprocess.CompletedProcess[str]:
             self.assertTrue(argv[1].endswith("send.py"))
-            self.assertEqual(list(argv[2:]), ["--to", "builds", "--from", "nightly"])
+            self.assertEqual(list(argv[2:]), ["--to", f"staff:{holder.id}", "--from", "nightly"])
             self.assertIs(options["check"], True)
             detail = options["input"]
             assert isinstance(detail, str)
             notices.append(detail)
             return subprocess.CompletedProcess(argv, 0, "", "")
 
-        with mock.patch.object(subprocess, "run", side_effect=send):
+        with (mock.patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((holder,))),
+              mock.patch.object(subprocess, "run", side_effect=send)):
             yield notices
 
     def test_local_sweep_failure_reports_once_and_keeps_the_nightly_result(self) -> None:

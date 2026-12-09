@@ -806,20 +806,22 @@ class ShowrunnerRegistryTests(ShowrunnerFixture):
             del os.environ["CONF_DIR"]
             self.assertEqual(showrunners.load_settings()["stall_minutes"], 12)
 
-    def test_settings_read_the_fault_duty_and_standing_staff_ids(self) -> None:
-        row = fixture_member("showrunner", name="director")
+    def test_settings_read_the_fault_and_quota_duties(self) -> None:
         _ = self.config.write_text("# range: 0..100\nthreshold_percent=2\n"
                                    + "# range: 0..\nstall_minutes=5\n"
-                                   + f"faults_to=showrunner-faults\nalways={row.id}\n")
+                                   + "faults_to=showrunner-faults\nalways=quota-notices\n")
         settings = showrunners.load_settings_from(self.config)
-        self.assertEqual(settings["always"], [str(row.id)])
+        self.assertIs(settings["always"], staff.Duty.QUOTA_NOTICES)
         self.assertIs(settings["faults_to"], staff.Duty.SHOWRUNNER_FAULTS)
+        _ = self.config.write_text(self.config.read_text().replace("always=quota-notices", "always=old-session"))
+        with self.assertRaisesRegex(ValueError, "always=.*old-session.*unknown staff duty"):
+            _ = showrunners.load_settings_from(self.config)
 
     def test_settings_ignore_the_removed_repeat_interval(self) -> None:
         settings = ("# range: 0..100\nthreshold_percent=2\n"
-                    + "# range: 0..\nstall_minutes=5\nfaults_to=showrunner-faults\nalways=\n")
+                    + "# range: 0..\nstall_minutes=5\nfaults_to=showrunner-faults\nalways=quota-notices\n")
         expected = showrunners.ShowrunnerSettings(threshold_percent=2, stall_minutes=5,
-                                                 faults_to=staff.Duty.SHOWRUNNER_FAULTS, always=[])
+                                                 faults_to=staff.Duty.SHOWRUNNER_FAULTS, always=staff.Duty.QUOTA_NOTICES)
         for extra in ("", "# range: 0..\nrepeat_minutes=30\n", "# range: 0..\nrepeat_minutes=invalid\n"):
             with self.subTest(extra=extra):
                 _ = self.config.write_text(settings + extra)

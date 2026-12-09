@@ -21,11 +21,12 @@ from scripts.whoami.agent_accounts import Report, observe_workers_home
 from scripts.whoami import account
 from scripts.production import staff
 from scripts.whoami.quota_alert import (PROTOCOL, load_config, recipients, relay, showrunners_now,
-                         CodexAlertPassReadings, ReadCurrentCodexReadings, READ_CURRENT_CODEX_READINGS,
+                         CodexAlertPassReadings, QuotaRecipient, ReadCurrentCodexReadings, READ_CURRENT_CODEX_READINGS,
                          codex_alert_pass, selected_codex_report, codex_swap_line)
 
 from scripts.alerts import switch  # noqa: E402
 from scripts.message import escalate, session_send  # noqa: E402
+from scripts.message.address import STAFF_PREFIX
 # Percent of the five-hour window left at which the alert list is told.
 THRESHOLD = 20
 # The Five-hour limit row on the Alerts page (scripts/alerts/registry.py).
@@ -207,7 +208,7 @@ def watch(reports: list[Report], *,
             name = selected.label
             identity = hashlib.sha256(f"{selected.home}\0{selected.login.casefold()}".encode()).hexdigest()[:24]
             key += "-" + identity
-            cancel_outgoing_notices(key, recipients(load_config()))
+            cancel_outgoing_notices(key, [recipient.address for recipient in recipients(load_config())])
         elif report.tool.lower() == "claude":
             if not report.email:
                 continue
@@ -254,25 +255,30 @@ def watch(reports: list[Report], *,
             if isinstance(claimed, NoticeNotClaimed):
                 continue
             delivery: WarningDelivery = claimed
-            names = recipients(config)
+            # Keep the staff ID as the receipt key for notices saved before duties.
+            targets = {recipient.address.removeprefix(STAFF_PREFIX): recipient for recipient in recipients(config)}
+            names = list(targets)
             # A switched-off alert records each recipient as told, so it never sends later.
             if not old_hold_closed and switch.allowed(FIVE_HOUR_ALERT):
-                owed = [recipient for recipient in names if recipient not in delivery.delivered]
+                owed = [name for name in names if name not in delivery.delivered]
                 text = (f"5-hour limit: {news}\nTell the user in one line and change nothing else."
                         + f"\nProtocol: {PROTOCOL}")
 
-                def send_notice(recipient: str) -> str | None:
-                    problem = relay(recipient, text, f"5-hour {name}")
+                def send_notice(identity: str) -> str | None:
+                    recipient: QuotaRecipient = targets[identity]
+                    problem = relay(recipient.address, recipient.message(text), f"5-hour {name}")
                     if not problem:
-                        record_recipient(key, delivery, recipient)
+                        record_recipient(key, delivery, identity)
                     return problem
 
                 with ThreadPoolExecutor() as pool:
                     problems = list(pool.map(send_notice, owed))
                 membership = staff.snapshot()
-                lines += [f"5-hour limit: {name} {left:.0f}% left -> "
-                          + (owner.name if (owner := membership.by_id(staff.StaffId(recipient))) is not None else recipient)
-                          + (f": NOT sent: {problem}" if problem else "") for recipient, problem in zip(owed, problems)]
+                for identity, problem in zip(owed, problems, strict=True):
+                    owner = membership.by_id(staff.StaffId(identity))
+                    display = owner.name if owner is not None else targets[identity].address
+                    lines.append(f"5-hour limit: {name} {left:.0f}% left -> {display}"
+                                 + (f": NOT sent: {problem}" if problem else ""))
             else:
                 for recipient in names:
                     record_recipient(key, delivery, recipient)

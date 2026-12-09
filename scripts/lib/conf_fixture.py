@@ -788,7 +788,7 @@ TEST_CONFIG_DEFAULTS = {
         "token_expiry.hana_macos_runner_query.ends=2027-11-22\n"
         "mac_token.account=claude2\n"
         "mac_token.gpg_recipient=7E1AAF076B73678BCD8FB72C633FE655092420F1\n"
-        "always=96b016bf-87cf-4a19-af7a-77425852c2e2\n"
+        "always=quota-notices\n"
     ),
     "shutdown.conf": (
         "stop_grace_seconds=2\n"

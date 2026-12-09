@@ -218,8 +218,8 @@ class RefusalWatchTests(unittest.TestCase):
         self.notifications = []
         _ = self.enterContext(patch.object(refusal_watch, "_notify_no_room", side_effect=self.notified))
         self.head_deliveries = []
-        _ = self.enterContext(patch.object(quota_alert, "load_config", return_value={"always": ["fixture-showrunner"]}))
-        _ = self.enterContext(patch.object(quota_alert, "recipients", return_value=["fixture-showrunner"]))
+        _ = self.enterContext(patch.object(quota_alert, "load_config", return_value={"always": staff.Duty.QUOTA_NOTICES}))
+        _ = self.enterContext(patch.object(quota_alert, "recipients", return_value=[quota_alert.QuotaRecipient("fixture-showrunner")]))
         _ = self.enterContext(patch.object(quota_alert, "deliver_and_record", side_effect=self.deliver_head_notice))
         _ = self.enterContext(patch.object(quota_alert, "STATE", self.home / "quota_alert.json"))
         self.moves.calls = []

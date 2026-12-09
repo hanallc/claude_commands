@@ -37,7 +37,7 @@ from typing import TYPE_CHECKING, Literal, NamedTuple, NotRequired, TypedDict, c
 from scripts.alerts import switch
 from scripts.lib.process_failure import failure_detail
 from scripts.production.showrunners import load_settings
-from scripts.production import staff
+from scripts.production import duty_alert, staff
 from scripts.message import send_budget, session_send
 from scripts.notify import push_texts
 from scripts.notify import push_reference
@@ -491,7 +491,9 @@ def _cancel_outgoing_codex_holds(home: Path, login: str) -> None:
             relays = held.relays if isinstance(held, HeldMessage) else ()
             if not relays:
                 try:
-                    names = [*load_settings()["always"], *(f"session:{row.current_session}" for row in staff.active(staff.snapshot(), "showrunner"))]
+                    membership = staff.snapshot()
+                    recipient = duty_alert.recipient(load_settings()["always"], membership)
+                    names = [recipient.address, *(f"session:{row.current_session}" for row in staff.active(membership, "showrunner"))]
                 except (OSError, ValueError):
                     continue
                 label = held.owner.label if isinstance(held, HeldMessage) and isinstance(held.owner, KnownCodexAccount) else "Codex"

@@ -42,7 +42,7 @@ from scripts.whoami import usage_store
 from scripts.whoami.agent_notes import local_reset
 from scripts.whoami.note_file import read_note
 from scripts.accounts import accounts, moves, next_moves, role_map, worker_names
-from scripts.production import codex_hard_stop, showrunners
+from scripts.production import codex_hard_stop, showrunners, staff
 from scripts.production.codex_hard_stop_test_support import isolated_hard_stop
 from scripts.production.staff_test_support import isolated_staff_file, fixture_member
 
@@ -287,9 +287,9 @@ def running(*names: str) -> list[quota_alert.Showrunner]:
                                    zone="America/Los_Angeles", doc="") for name in names]
 
 
-def configured_recipients(config: quota_alert.Config, here: str | None = None) -> list[str]:
+def configured_recipients(config: quota_alert.Config, here: str | None = None) -> list[quota_alert.QuotaRecipient]:
     del config
-    return [name for name in ("natedev", "boss of bosses") if name != here]
+    return [quota_alert.QuotaRecipient(name) for name in ("natedev", "boss of bosses") if name != here]
 
 
 def setUpModule() -> None:
@@ -402,7 +402,7 @@ threshold_percent=1
 # range: 0..
 stall_minutes=5
 faults_to=showrunner-faults
-always=natedev
+always=quota-notices
 """))
         _ = write_registry(self.root / "config/models.conf", base_text=REGISTRY)
         write_quota_cli_fixture(self.root / "config/cli.conf")
@@ -610,7 +610,8 @@ class CodexZeroEpisodeFixture(unittest.TestCase):
         _ = self.enterContext(mock.patch.object(accounts, "_launch_worker_moves", return_value=None))
         _ = self.enterContext(isolated_staff_file(self.root / "staff.json", {}))
         _ = (self.root / "staff.json").write_text('{"schema":2,"rows":[]}\n')
-        _ = fixture_member("producer", name="director")
+        director = fixture_member("producer", name="director")
+        _ = staff.move_duty(staff.Duty.QUOTA_NOTICES, director.id)
         _ = fixture_member("showrunner", name="runner")
         self.now = datetime.now(timezone.utc).replace(microsecond=0)
         registry = select_fixture_registry(self, self.root)
@@ -630,7 +631,7 @@ threshold_percent=1
 # range: 0..
 stall_minutes=5
 faults_to=showrunner-faults
-always=director
+always=quota-notices
 """))
         _ = write_registry(registry, base_text=REGISTRY)
         write_quota_cli_fixture(registry.with_name("cli.conf"))

@@ -916,7 +916,7 @@ def live_owners(*, only: frozenset[str] = NO_SESSION_FILTER) -> list[inventory_m
 def _notify_no_room(text: str, now: datetime) -> bool:
     from scripts.whoami import quota_alert
     config = quota_alert.load_config()
-    return quota_alert.deliver_notice([quota_alert.Job("", recipient, text, "refusal")
+    return quota_alert.deliver_notice([quota_alert.Job("", recipient.address, recipient.message(text), "refusal")
         for recipient in quota_alert.recipients(config)], now.isoformat())
 
 

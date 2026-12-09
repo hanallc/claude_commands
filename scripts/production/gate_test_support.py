@@ -562,6 +562,11 @@ class MergeGateFixture(unittest.TestCase):
         self.admission = caller_admission(self, self.root, self.environment)
         self.admission_started = True
 
+    @property
+    def gate_alert_address(self) -> str:
+        record = staff.StaffSnapshot.decode(Path(self.environment["STAFF_FILE"]).read_text())
+        return f"staff:{staff.require_duty_holder(record, staff.Duty.GATE_ALERTS).id}"
+
     def restore_fixture(self, folders: tuple[str, ...]) -> None:
         """Restore a clean private tree with only the test folders this case needs."""
         restart_admission = self.admission_started
@@ -820,7 +825,8 @@ class MergeGateFixture(unittest.TestCase):
         # A production with no Change review line: a gate always names one, and these write no rows.
         self.write(self.quiet_production, "# Quiet production\n")
         with isolated_staff_file(Path(self.environment["STAFF_FILE"]), self.environment):
-            _ = fixture_member("showrunner", name="quiet", doc=staff.LiveDoc(remote.local_machine(), self.quiet_production))
+            owner = fixture_member("showrunner", name="quiet", doc=staff.LiveDoc(remote.local_machine(), self.quiet_production))
+            _ = staff.move_duty(staff.Duty.GATE_ALERTS, owner.id)
         _ = self.git(self.root, "init", "--bare", str(self.origin))
         _ = self.git(self.root, "init", "-b", "main", str(self.checkout))
         with (self.checkout / ".git/info/exclude").open("a", encoding="utf-8") as stream:

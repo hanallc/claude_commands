@@ -62,6 +62,7 @@ from scripts.buildlog import index as build_index
 from scripts.buildlog import repository
 from scripts.copies.copies_test_support import copies_environment
 from scripts.production import staff
+from scripts.production.staff_test_support import duty_holder_fixture
 from scripts.worktree import finished_worktrees, worktree_records, worktrees
 if TYPE_CHECKING:
     from scripts.copies import copies
@@ -507,10 +508,44 @@ class DepInfoTests(SweepCase):
 
 
 class AllMachineSweepTests(unittest.TestCase):
+    alert_holder: ClassVar[staff.StaffRow] = duty_holder_fixture(staff.Duty.BUILD_FOLDER_SWEEP_ALERTS)
+
     @override
     def setUp(self) -> None:
         # The live Mac switch must not decide a test. A test that needs it off patches it again.
         _ = self.enterContext(mock.patch.object(sweep, "_mac_switched_off", return_value=False))
+        _ = self.enterContext(mock.patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((self.alert_holder,))))
+
+    def test_kept_folder_sends_to_the_duty_holder(self) -> None:
+        with (mock.patch.object(send_budget, "seconds", return_value=5),
+              mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as sender):
+            sweep.send_sweep_keep(Path("/fixture/kept"), "fixture-key", "Folder kept.")
+        sender.assert_called_once_with(session_send.send_argv(
+            "--to", f"staff:{self.alert_holder.id}", "--from", "sweep", "--text",
+            "/fixture/kept kept: Folder kept. It needs a person before removal.", "--key", "fixture-key", "--once-per-key"),
+            check=False, capture_output=True, text=True, timeout=5)
+
+    def test_sweep_alerts_name_the_missing_duty_to_the_console_owner(self) -> None:
+        owner = replace(self.alert_holder, duties=())
+        with tempfile.TemporaryDirectory() as directory:
+            _ = write_config_fixture(Path(directory) / "console.conf", f"owner.default={owner.id}\n")
+            with (mock.patch.dict(os.environ, {"CONF_DIR": directory}),
+                  mock.patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((owner,))),
+                  mock.patch.object(sweep, "main", return_value=1),
+                  mock.patch.object(sweep, "_mac_switched_off", return_value=True),
+                  mock.patch.object(switch, "allowed", return_value=True),
+                  mock.patch.object(send_budget, "seconds", return_value=5),
+                  mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as sender,
+                  redirect_stdout(io.StringIO())):
+                sweep.send_sweep_keep(Path("/fixture/kept"), "fixture-key", "Folder kept.")
+                self.assertEqual(sweep.sweep_unused_folders_all_machines(), 1)
+        kept, nightly = sender.call_args_list
+        for call in (kept, nightly):
+            self.assertEqual(call.args[0][2:4], ["--to", f"staff:{owner.id}"])
+        kept_command = cast(list[str], kept.args[0])
+        lead = "No staff row holds build-folder-sweep-alerts;"
+        self.assertTrue(kept_command[kept_command.index("--text") + 1].startswith(lead))
+        self.assertTrue(cast(str, nightly.kwargs["input"]).startswith(lead))
 
     def process(self, status: int = 0, stdout: str = "", stderr: str = "") -> mock.MagicMock:
         process = mock.MagicMock()
@@ -647,7 +682,7 @@ class AllMachineSweepTests(unittest.TestCase):
         local.assert_called_once()
         allowed.assert_called_once_with(sweep.NIGHTLY_SWEEP_ALERT)
         self.assertEqual(output.getvalue().strip(), detail)
-        sender.assert_called_once_with(session_send.send_argv("--to", "builds", "--from", "nightly"),
+        sender.assert_called_once_with(session_send.send_argv("--to", f"staff:{self.alert_holder.id}", "--from", "nightly"),
                                        input=detail, check=True, capture_output=True, text=True, timeout=5)
         command.assert_called_once()
         assert command.call_args is not None
@@ -682,7 +717,7 @@ class AllMachineSweepTests(unittest.TestCase):
         detail = output.getvalue().strip()
         self.assertTrue(detail.startswith("Nightly build folder sweep on Mac failed:"))
         self.assertTrue(detail.endswith("Mac queue queue refused"))
-        sender.assert_called_once_with(session_send.send_argv("--to", "builds", "--from", "nightly"),
+        sender.assert_called_once_with(session_send.send_argv("--to", f"staff:{self.alert_holder.id}", "--from", "nightly"),
                                        input=detail, check=True, capture_output=True, text=True, timeout=5)
 
     def test_large_mac_failure_report_goes_to_the_sender_on_stdin(self) -> None:
@@ -697,7 +732,7 @@ class AllMachineSweepTests(unittest.TestCase):
               redirect_stdout(io.StringIO()) as output):
             self.assertEqual(sweep.sweep_unused_folders_all_machines(), 1)
         self.assertEqual(start.call_count, 2)
-        self.assertEqual(start.call_args_list[1].args[0], session_send.send_argv("--to", "builds", "--from", "nightly"))
+        self.assertEqual(start.call_args_list[1].args[0], session_send.send_argv("--to", f"staff:{self.alert_holder.id}", "--from", "nightly"))
         detail = output.getvalue().strip()
         self.assertTrue(detail.endswith(queue_output.strip()))
         cast(mock.Mock, sender.communicate).assert_called_once_with(detail, timeout=5)

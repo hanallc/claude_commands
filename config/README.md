@@ -256,8 +256,25 @@ Both callers read the value when they use it.
 Both values are read at use. The module limit must be a whole number of at least one.
 `memory_stop_reruns=1` sets the reruns alone after a module exceeds `gate_memory_limit_gib` from `build_admission.conf`.
 The gate reads the retry count at use. It must be a whole number of at least zero.
-Each memory stop sends sdlc the module, peak, limit, gate, and next action.
+Each memory stop sends the module, peak, limit, gate, and next action to the `gate-alerts` duty holder.
+A gate that reaches its time limit sends its report to the same duty holder.
 An exhausted retry count fails the gate. A failed message does not change the result.
+
+## Staff duties for alerts
+
+Use `agents duty move DUTY --to STAFF` to change the holder.
+If the duty has no holder, the console owner in `console.conf` under `owner.default` receives the alert.
+The alert names the missing duty.
+
+| Duty | Alerts |
+| --- | --- |
+| `account-launch-warnings` | Accounts page launch warnings. |
+| `build-folder-sweep-alerts` | Build folders that need manual removal and failures in the nightly sweep. |
+| `gate-alerts` | Gate memory stops and time limits. |
+| `template-fix-notices` | Push templates that need a fix after failed review. |
+| `quota-notices` | Quota notices in addition to the notices to showrunners. |
+
+In `showrunners.conf`, `always=quota-notices` selects the duty for the standing quota recipient.
 
 ## behavior_check.conf
 

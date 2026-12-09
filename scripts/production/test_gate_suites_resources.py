@@ -88,7 +88,7 @@ class MergeGateResourcesTests(GateSuitesFixture):
         self.assertIn("peak memory 2.500 GiB exceeds the memory limit of 2 GiB", output.getvalue())
         messages = [call for call in self.calls() if call["tool"] == "send.py"]
         self.assertEqual(len(messages), 1)
-        self.assertEqual(messages[0]["args"][:2], ["--to", "sdlc"])
+        self.assertEqual(messages[0]["args"][:2], ["--to", self.gate_alert_address])
         text = messages[0]["args"][messages[0]["args"].index("--text") + 1]
         for detail in ("lib/test_first.py", "2.500 GiB", "limit 2 GiB", "gate", "integration", "runs again alone"):
             self.assertIn(detail, text)

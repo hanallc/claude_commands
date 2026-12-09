@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import io
 from contextlib import redirect_stdout
+from dataclasses import replace
 import tempfile
 import subprocess
 import os
@@ -22,6 +23,8 @@ from scripts.whoami.agent_accounts import KnownCodexAccount, UnknownCodexAccount
 from scripts.whoami import five_hour
 from scripts.whoami.agent_accounts import CodexHomeSource, CodexRateLimits, Quota, Report
 from scripts.accounts import accounts, role_map
+from scripts.alerts import switch
+from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import staff
 from scripts.production.staff_test_support import isolated_staff_file, recorded_showrunner, fixture_member, fixture_runtime_id
 
@@ -35,9 +38,10 @@ from scripts.notify.user_action import NoActionRequired
 
 NOW = datetime(2026, 10, 15, 18, 20, tzinfo=timezone.utc)
 RESETS = NOW.replace(hour=21)
-CONFIG = Config(threshold_percent=2, stall_minutes=5, faults_to=staff.Duty.SHOWRUNNER_FAULTS, always=["natedev"])
+CONFIG = Config(threshold_percent=2, stall_minutes=5, faults_to=staff.Duty.SHOWRUNNER_FAULTS, always=staff.Duty.QUOTA_NOTICES)
 SHOWRUNNERS = [Showrunner(session="hana", socket="/hana.sock", name="hana", zone="America/Los_Angeles", doc="")]
 NATE_ID = fixture_runtime_id("producer::natedev")
+NATE_ADDRESS = f"staff:{NATE_ID}"
 RUNNER_ID = fixture_runtime_id("showrunner::hana")
 CLAUDE_LOGIN = "claude-fixture@example.invalid"
 
@@ -60,7 +64,8 @@ class WatchTests(unittest.TestCase):
         self.sent = []
         self.state = Path(self.enterContext(tempfile.TemporaryDirectory()))
         _ = self.enterContext(isolated_staff_file(self.state / "staff.json", {}))
-        _ = fixture_member("producer", name="natedev", runtime_id=NATE_ID)
+        holder = fixture_member("producer", name="natedev", runtime_id=NATE_ID)
+        _ = staff.move_duty(staff.Duty.QUOTA_NOTICES, holder.id)
         _ = fixture_member("showrunner", name="hana", runtime_id=RUNNER_ID)
         _ = cast(object, self.enterContext(patch.dict(os.environ, {"HOME": str(self.state), "AGENT_NOTES_DIR": str(self.state)})))
         _ = self.enterContext(patch.object(note_file, "AGENTS_DIR", self.state))
@@ -111,7 +116,7 @@ class WatchTests(unittest.TestCase):
                 self.assertFalse(any("back above" in line for line in lines))
                 self.assertEqual(five_hour.notice_path(claude_notice_key(login)).read_text(), "claude3")
             self.assertCountEqual([(recipient, key) for recipient, _, key in self.sent],
-                                  [(NATE_ID, "5-hour claude3"), (RUNNER_ID, "5-hour claude3")])
+                                  [(NATE_ADDRESS, "5-hour claude3"), (RUNNER_ID, "5-hour claude3")])
             self.assertTrue(all(text.startswith("5-hour limit: claude3 has 18% of its 5-hour limit left;")
                                 for _, text, _ in self.sent))
             self.assertFalse(five_hour.notice_path(claude_notice_key("high@example.invalid")).exists())
@@ -124,7 +129,7 @@ class WatchTests(unittest.TestCase):
                              ["5-hour limit: claude3 18% left -> natedev", "5-hour limit: claude3 18% left -> hana"])
             self.assertEqual(self.watch([low, high]), [])
         self.assertCountEqual([(recipient, key) for recipient, _, key in self.sent],
-                              [(NATE_ID, "5-hour claude3"), (RUNNER_ID, "5-hour claude3")] * 2)
+                              [(NATE_ADDRESS, "5-hour claude3"), (RUNNER_ID, "5-hour claude3")] * 2)
         self.assertEqual(five_hour.notice_path(claude_notice_key("low@example.invalid")).read_text(), "claude3")
 
     def test_claude_notice_without_a_matching_note_never_discloses_the_login(self) -> None:
@@ -156,7 +161,7 @@ class WatchTests(unittest.TestCase):
         self.assertEqual(lines, ["5-hour limit: Claude 18% left -> natedev",
                                  "5-hour limit: Claude 18% left -> hana: NOT sent: QUEUED: no live session"])
         self.assertEqual([(name, key) for name, _, key in self.sent],
-                         [(NATE_ID, "5-hour Claude"), (RUNNER_ID, "5-hour Claude")])
+                         [(NATE_ADDRESS, "5-hour Claude"), (RUNNER_ID, "5-hour Claude")])
         self.assertEqual(self.sent[0][1],
                          "5-hour limit: Claude has 18% of its 5-hour limit left; it resets at 14:20 PDT.\n"
                          + "Tell the user in one line and change nothing else.\n"
@@ -166,11 +171,27 @@ class WatchTests(unittest.TestCase):
         with patch.object(five_hour, "relay", side_effect=self.successful_relay):
             retried = self.watch([report("Claude", 90)])
         self.assertEqual(retried, ["5-hour limit: Claude 10% left -> hana"])
-        self.assertEqual([name for name, _, _ in self.sent], [NATE_ID, RUNNER_ID, RUNNER_ID])
+        self.assertEqual([name for name, _, _ in self.sent], [NATE_ADDRESS, RUNNER_ID, RUNNER_ID])
         self.assertEqual(len(self.sent), 3)
         self.assertEqual(five_hour.notice_path(claude_notice_key()).read_text(), "Claude")
         self.assertEqual(self.watch([report("Claude", 90)]), [])
         self.assertEqual(len(self.sent), 3)
+
+    def test_five_hour_notice_names_the_missing_quota_duty_to_the_console_owner(self) -> None:
+        fallback = fixture_member("producer", name="console owner")
+        rows = tuple(replace(row, duties=()) for row in staff.snapshot().rows)
+        configuration = self.state / "quota notice config"
+        _ = write_config_fixture(configuration / "console.conf", f"owner.default={fallback.id}\n")
+        _ = write_config_fixture(configuration / "accounts.conf", "usage_stale_minutes=10\n")
+        with (patch.dict(os.environ, {"CONF_DIR": str(configuration)}),
+              patch.object(staff, "snapshot", return_value=staff.StaffSnapshot(rows)),
+              patch.object(switch, "allowed", return_value=True),
+              patch.object(five_hour, "relay", side_effect=self.successful_relay)):
+            _ = self.watch([report("Claude", 90)])
+        texts = {recipient: text for recipient, text, _ in self.sent}
+        self.assertEqual(set(texts), {f"staff:{fallback.id}", RUNNER_ID})
+        self.assertTrue(texts[f"staff:{fallback.id}"].startswith("No staff row holds quota-notices;"))
+        self.assertTrue(texts[RUNNER_ID].startswith("5-hour limit:"))
 
     def test_recovery_during_relay_rearms_the_next_low_spell(self) -> None:
         recoveries: list[list[str]] = []
@@ -179,28 +200,28 @@ class WatchTests(unittest.TestCase):
             self.successful_relay(recipient, text, key)
             recoveries.append(self.watch([report("Claude", 3)]))
 
-        with (patch.object(five_hour, "recipients", return_value=[NATE_ID]),
+        with (patch.object(five_hour, "recipients", return_value=[quota_alert.QuotaRecipient(NATE_ADDRESS)]),
               patch.object(five_hour, "relay", side_effect=relay)):
             self.assertEqual(self.watch([report("Claude", 90)]),
                              ["5-hour limit: Claude 10% left -> natedev"])
         self.assertEqual(len(recoveries), 1)
         self.assertFalse(five_hour.notice_path(claude_notice_key()).exists())
-        with (patch.object(five_hour, "recipients", return_value=[NATE_ID]),
+        with (patch.object(five_hour, "recipients", return_value=[quota_alert.QuotaRecipient(NATE_ADDRESS)]),
               patch.object(five_hour, "relay", side_effect=self.successful_relay)):
             self.assertEqual(self.watch([report("Claude", 90)]),
                              ["5-hour limit: Claude 10% left -> natedev"])
             self.assertEqual(self.watch([report("Claude", 90)]), [])
-        self.assertEqual([name for name, _, _ in self.sent], [NATE_ID, NATE_ID])
+        self.assertEqual([name for name, _, _ in self.sent], [NATE_ADDRESS, NATE_ADDRESS])
         self.assertEqual(five_hour.notice_path(claude_notice_key()).read_text(), "Claude")
 
     def test_repeated_failed_relay_retries_only_the_recipient_still_owed(self) -> None:
         for _ in range(3):
             _ = self.watch([report("Claude", 90)])
-        self.assertEqual([name for name, _, _ in self.sent], [NATE_ID, RUNNER_ID, RUNNER_ID, RUNNER_ID])
+        self.assertEqual([name for name, _, _ in self.sent], [NATE_ADDRESS, RUNNER_ID, RUNNER_ID, RUNNER_ID])
         self.assertFalse(five_hour.notice_path(claude_notice_key()).exists())
         with patch.object(five_hour, "relay", side_effect=self.successful_relay):
             self.assertEqual(self.watch([report("Claude", 90)]), ["5-hour limit: Claude 10% left -> hana"])
-        self.assertEqual([name for name, _, _ in self.sent], [NATE_ID, RUNNER_ID, RUNNER_ID, RUNNER_ID, RUNNER_ID])
+        self.assertEqual([name for name, _, _ in self.sent], [NATE_ADDRESS, RUNNER_ID, RUNNER_ID, RUNNER_ID, RUNNER_ID])
         self.assertEqual(self.watch([report("Claude", 90)]), [])
         self.assertEqual(five_hour.notice_path(claude_notice_key()).read_text(), "Claude")
 
@@ -216,11 +237,11 @@ class WatchTests(unittest.TestCase):
         with patch.object(five_hour, "relay", side_effect=relay):
             with self.assertRaises(Killed):
                 _ = self.watch([report("Claude", 90)])
-        self.assertEqual([name for name, _, _ in self.sent], [NATE_ID])
+        self.assertEqual([name for name, _, _ in self.sent], [NATE_ADDRESS])
         self.assertFalse(five_hour.notice_path(claude_notice_key()).exists())
         with patch.object(five_hour, "relay", side_effect=self.successful_relay):
             self.assertEqual(self.watch([report("Claude", 90)]), ["5-hour limit: Claude 10% left -> hana"])
-        self.assertEqual([name for name, _, _ in self.sent], [NATE_ID, RUNNER_ID])
+        self.assertEqual([name for name, _, _ in self.sent], [NATE_ADDRESS, RUNNER_ID])
         self.assertEqual(five_hour.notice_path(claude_notice_key()).read_text(), "Claude")
 
     def test_recovery_clears_partial_delivery_for_the_next_low_spell(self) -> None:
@@ -229,7 +250,7 @@ class WatchTests(unittest.TestCase):
         with patch.object(five_hour, "relay", side_effect=self.successful_relay):
             self.assertEqual(self.watch([report("Claude", 90)]),
                              ["5-hour limit: Claude 10% left -> natedev", "5-hour limit: Claude 10% left -> hana"])
-        self.assertEqual([name for name, _, _ in self.sent], [NATE_ID, RUNNER_ID, NATE_ID, RUNNER_ID])
+        self.assertEqual([name for name, _, _ in self.sent], [NATE_ADDRESS, RUNNER_ID, NATE_ADDRESS, RUNNER_ID])
         self.assertEqual(five_hour.notice_path(claude_notice_key()).read_text(), "Claude")
 
     def test_interrupted_recovery_ends_the_previous_spell_after_a_stopped_finish(self) -> None:
@@ -255,7 +276,7 @@ class WatchTests(unittest.TestCase):
                         _ = self.watch([report("Claude", 90)])
                 self.assertEqual(marker.read_text(), "Claude")
                 self.assertTrue(pending.exists())
-                self.assertCountEqual([name for name, _, _ in self.sent], [NATE_ID, RUNNER_ID])
+                self.assertCountEqual([name for name, _, _ in self.sent], [NATE_ADDRESS, RUNNER_ID])
                 self.assertEqual(self.watch([report("Claude", 90)]), [])
 
                 def stop_recovery_cleanup(path: Path, missing_ok: bool = False) -> None:
@@ -270,7 +291,7 @@ class WatchTests(unittest.TestCase):
                 self.assertEqual(self.watch([report("Claude", 90)]),
                                  ["5-hour limit: Claude 10% left -> natedev", "5-hour limit: Claude 10% left -> hana"])
                 self.assertEqual(self.watch([report("Claude", 90)]), [])
-                self.assertCountEqual([name for name, _, _ in self.sent], [NATE_ID, RUNNER_ID])
+                self.assertCountEqual([name for name, _, _ in self.sent], [NATE_ADDRESS, RUNNER_ID])
                 self.assertEqual(marker.read_text(), "Claude")
                 self.assertFalse(pending.exists())
 
@@ -296,7 +317,7 @@ class WatchTests(unittest.TestCase):
             self.sent.append((recipient, text, key))
             concurrent.append(self.watch([report("Claude", 90)]))
 
-        with (patch.object(five_hour, "recipients", return_value=[NATE_ID]),
+        with (patch.object(five_hour, "recipients", return_value=[quota_alert.QuotaRecipient(NATE_ADDRESS)]),
               patch.object(five_hour, "relay", side_effect=relay),
               redirect_stdout(io.StringIO()) as output):
             self.assertEqual(self.watch([report("Claude", 90)]),
@@ -385,7 +406,8 @@ class AccountHoldTests(unittest.TestCase):
         _ = self.enterContext(patch.object(escalate, "schedule"))
         _ = self.enterContext(patch.object(escalate, "load_settings", return_value=CONFIG))
         _ = self.enterContext(isolated_staff_file(self.root / "staff.json", {}))
-        _ = fixture_member("producer", name="natedev", runtime_id=NATE_ID)
+        holder = fixture_member("producer", name="natedev", runtime_id=NATE_ID)
+        _ = staff.move_duty(staff.Duty.QUOTA_NOTICES, holder.id)
         document = self.root / "show-production.md"
         _ = document.write_text("# Show production\n", encoding="utf-8")
         _ = recorded_showrunner("hana", document)
