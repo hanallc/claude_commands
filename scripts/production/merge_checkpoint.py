@@ -33,6 +33,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import datetime
 from functools import partial
+from itertools import groupby
 from pathlib import Path, PurePath, PurePosixPath
 from types import FrameType
 from typing import IO, Literal, NamedTuple, Never, cast, overload, override
@@ -130,6 +131,7 @@ from scripts.aws_target.daily_limit import (OUTSIDE_DAILY_LIMIT_FLAG, CountedInD
                                            daily_limit_scope)
 from scripts.buildlog import record as build_record, store as build_store
 from scripts.copies import copies
+from scripts.build_queue.admission_records import ItemRecord
 from scripts.lib import build_folders, cancellation, code_pin, git_files, git_merge_tree, merged_branch
 from scripts.lib.atomic_file import is_staging_file_name, prepared_replacement, sync_folder, write_text_atomic
 from scripts.lib.build_steps import GATE_PRELAUNCH_REFUSED_STATUS
@@ -309,6 +311,7 @@ class MergeRequest(NamedTuple):
     staff_record: staff.StaffSnapshot | None = None
     staff_parent: Production | StaffParentIsDestination = StaffParentIsDestination()
     batch_argument_line: str = ""
+    list_item: str | None = None
 
     @property
     def parent_production(self) -> Production:
@@ -711,7 +714,8 @@ def request_from(args: argparse.Namespace) -> MergeRequest:
                         tuple(cast(list[str], args.trailer)), review_trial, delivers or "",
                         cast(bool, args.cancel_prior), cast(str, args.started),
                         cast(str, args.regime), cast(int, args.holds), cast(int, args.merge_defects),
-                        cast(str | None, args.excluded) or "", bump, record, parent_production)
+                        cast(str | None, args.excluded) or "", bump, record, parent_production,
+                        list_item=cast(str | None, getattr(args, "list_item", None)))
 
 
 class MergedCheckpoint(NamedTuple):
@@ -1357,10 +1361,15 @@ def merge(request: MergeRequest, *, batch_checkout: BatchGateRun | NoBatchGateRu
     if request.trailer:
         message += "\n\n" + "\n".join(request.trailer)
     try:
-        _ = merge_records.delivery_items(checkout, merge_records.DeliveryKind.MERGE, request.commit, "HEAD",
-                                         phase=request.phase, subject=message)
+        items = merge_records.delivery_items(checkout, merge_records.DeliveryKind.MERGE, request.commit, "HEAD",
+                                             phase=request.phase, subject=message)
     except merge_records.MergeRecordRefused as error:
         raise checkpoint_gate.Stop("merge", "held", str(error), "name the List item, then send the checkpoint again") from error
+    item = request.list_item or (items[0] if len(items) == 1 and not merge_records.phase_item(request.phase) else "")
+    if item:
+        trailer = f"{change_review.WORK_ITEM_TRAILER}: {item}"
+        if trailer not in message.splitlines():
+            message += f"\n\n{trailer}"
     with build_folders.tool_folder("merge-message") as directory:
         message_path = Path(directory) / f"merge_{short}.msg"
         _ = message_path.write_text(message + "\n", encoding="utf-8")
@@ -1417,6 +1426,20 @@ def undo_unpushed_merge(production: ProductionDocument, merge_head: str, before_
     _ = good(git(checkout, "reset", "--keep", before_merge_tip or f"{merge_head}^1"), "red")
 
 
+def _merge_job_item(list_item: str | None, checkout: Path, commit: str, owner: staff.StaffId, *,
+                    phase: str = "") -> ItemRecord:
+    try:
+        return copies.resolve_item(list_item, owner=str(owner), merge_source=checkout, commit=commit, phase=phase,
+                                   inherit=False)
+    except copies.CopyError as error:
+        raise checkpoint_gate.Stop("test", "blocked", str(error), "Resubmit the checkpoint with --list-item.") from error
+
+
+def _checkpoint_item(request: MergeRequest) -> ItemRecord:
+    return _merge_job_item(request.list_item, request.production.checkout, request.commit, request.unit.staff_id,
+                           phase=request.phase)
+
+
 def tests(request: MergeRequest, paths: tuple[str, ...], merge_head: str) -> str:
     if not isinstance(request.kind, CodeCheckpoint):
         checkpoint_gate.report("test", "ok", f"{'shrink' if isinstance(request.kind, ShrinkCommit) else 'as-built'} has no package tests")
@@ -1426,21 +1449,23 @@ def tests(request: MergeRequest, paths: tuple[str, ...], merge_head: str) -> str
     before_merge_tip = good(git(checkout, "rev-parse", f"{merge_head}^1"), "test")
     return checkpoint_tests(request.production, paths, request.commit, request.merge_tests,
                             request.flakes, request.scratch, test_tip, request.flaky_tests,
-                            before_merge_tip=before_merge_tip, ledger=request.parent_production)
+                            before_merge_tip=before_merge_tip, ledger=request.parent_production,
+                            item=_checkpoint_item(request))
 
 
 def checkpoint_tests(production: ProductionDocument, paths: tuple[str, ...], checkpoint: str,
                      merge_tests: tuple[tuple[str, ...], ...], flakes: frozenset[str], scratch: Path,
                      merge_head: str, flaky_tests: frozenset[str], *, before_merge_tip: str = "",
-                     ledger: ProductionDocument | None = None) -> str:
+                     ledger: ProductionDocument | None = None, item: ItemRecord | None = None) -> str:
     scratch.mkdir(parents=True, exist_ok=True)
     log = scratch / f"merge_{checkpoint[:7]}_test.log"
     _ = log.write_text("", encoding="utf-8")
     # A resumed merge resets to a pushed tip that holds the checkpoint, so that tip is no base to compare.
     has_base = bool(before_merge_tip) and git(production.checkout, "merge-base", "--is-ancestor",
                                                 checkpoint, before_merge_tip).returncode == 1
-    return run_checkpoint_tests(production, paths, merge_tests, flakes, flaky_tests, log, merge_head, before_merge_tip,
-                                checkpoint=checkpoint, base_tip=before_merge_tip if has_base else "", ledger=ledger)
+    with copies.export_item(item) if item is not None else nullcontext():
+        return run_checkpoint_tests(production, paths, merge_tests, flakes, flaky_tests, log, merge_head, before_merge_tip,
+                                    checkpoint=checkpoint, base_tip=before_merge_tip if has_base else "", ledger=ledger)
 
 
 def run_checkpoint_tests(production: ProductionDocument, paths: tuple[str, ...],
@@ -2365,13 +2390,14 @@ def start_gate(request: MergeRequest, paths: tuple[str, ...], merge_head: str, t
                         checkpoint_gate.report("bump gate", "held", live.reason)
                         return
         if not resume_delivery:
+            environment = {**os.environ, **copies.item_environment(_checkpoint_item(request))}
             checkpoint_gate.save_record(path, record)
             with log.open("a", encoding="utf-8") as output:
                 try:
                     process = subprocess.Popen(
                         [PYTHON, str(Path(__file__).with_name("bump_gate.py").resolve()), "--record", str(path)],
                         cwd=request.production.checkout, stdin=subprocess.DEVNULL,
-                        stdout=output, stderr=subprocess.STDOUT, start_new_session=True,
+                        stdout=output, stderr=subprocess.STDOUT, start_new_session=True, env=environment,
                     )
                     record["pid"] = process.pid
                     record["proc_start"] = sessions.process_start(process.pid) or ""
@@ -2455,10 +2481,11 @@ def publish_checkpoint(request: MergeRequest, log_folder: Path, tested_tip: str)
     """Publish the tested tip through the production's selected push command."""
     if isinstance(request.push, GitPush):
         return push_git(request.production, tested_tip)
-    return push_validate(request.production,
-                         f"ci({request.production.name}): format fixes after {request.unit.name} phase {request.phase}",
-                         log_folder / f"merge_{request.commit[:7]}_push.log", request.cancel_prior,
-                         tested_tip=tested_tip)
+    with copies.export_item(_checkpoint_item(request)):
+        return push_validate(request.production,
+                             f"ci({request.production.name}): format fixes after {request.unit.name} phase {request.phase}",
+                             log_folder / f"merge_{request.commit[:7]}_push.log", request.cancel_prior,
+                             tested_tip=tested_tip)
 
 
 def finish_checkpoint(request: MergeRequest, merge_head: str, tests_green: str) -> None:
@@ -2673,13 +2700,15 @@ def run(request: MergeRequest, *, push_scope: StandaloneCheckpointPush | Resumed
                         if isinstance(pushed, PushedTip):
                             tests_green = checkpoint_tests(request.production, paths, request.commit, request.merge_tests,
                                                            request.flakes, request.scratch, test_tip, request.flaky_tests,
-                                                           before_merge_tip=pushed.tip, ledger=request.parent_production)
+                                                           before_merge_tip=pushed.tip, ledger=request.parent_production,
+                                                           item=_checkpoint_item(request))
                         else:
                             tests_green = tests(request, paths, merge_head)
                 elif main_moved:
                     tests_green = checkpoint_tests(production, paths, request.commit, request.merge_tests,
                                                    request.flakes, request.scratch, test_tip, request.flaky_tests,
-                                                   before_merge_tip=before_merge_tip, ledger=request.parent_production)
+                                                   before_merge_tip=before_merge_tip, ledger=request.parent_production,
+                                                   item=_checkpoint_item(request))
                 else:
                     tests_green = tests(request, paths, merge_head)
             except (OSError, ValueError) as error:
@@ -3141,9 +3170,21 @@ def _group_no_verdict(reason: str, commit: str = "", tree: str = "") -> merge_bi
     return merge_bisect.GateResult(commit, tree, (), {}, no_verdict=merge_bisect.NoVerdict(reason))
 
 
+def _test_item_groups(steps: Iterable[checkpoint_gate.CheckpointTestStep],
+                      item_for_step: Callable[[checkpoint_gate.CheckpointTestStep], ItemRecord] | None
+                      ) -> Iterator[tuple[ItemRecord | None, tuple[checkpoint_gate.CheckpointTestStep, ...]]]:
+    steps = tuple(steps)
+    if item_for_step is None or not steps:
+        yield None, steps
+        return
+    for item, group in groupby(steps, key=item_for_step):
+        yield item, tuple(group)
+
+
 def _test_group_tip(production: ProductionDocument, paths: tuple[str, ...],
                     merge_tests: tuple[tuple[str, ...], ...], tip: str, base: str,
-                    log: Path) -> merge_bisect.GateResult:
+                    log: Path, *, item_for_step: Callable[[checkpoint_gate.CheckpointTestStep], ItemRecord] | None = None
+                    ) -> merge_bisect.GateResult:
     checkout = production.checkout
     tree = ""
     try:
@@ -3178,9 +3219,12 @@ def _test_group_tip(production: ProductionDocument, paths: tuple[str, ...],
     except (checkpoint_gate.Stop, OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as error:
         return _group_no_verdict(str(error), tip, tree)
     selected = tuple(by_command)
+    runs: list[checkpoint_gate.CommandRun] = []
     try:
-        runs = checkpoint_gate.run_test_steps(production, tuple(by_command.values()), frozenset(), frozenset(), log,
-                                              retry_failed_steps=False, merge_head=tip, run_to_end=True)
+        for item, group in _test_item_groups(by_command.values(), item_for_step):
+            with copies.export_item(item) if item is not None else nullcontext():
+                runs.extend(checkpoint_gate.run_test_steps(production, group, frozenset(), frozenset(), log,
+                                                           retry_failed_steps=False, merge_head=tip, run_to_end=True))
     except (checkpoint_gate.Stop, OSError, ValueError) as error:
         if not selected:
             return _group_no_verdict(str(error), tip, tree)
@@ -3192,7 +3236,8 @@ def _test_group_tip(production: ProductionDocument, paths: tuple[str, ...],
 
 def run_tree(run: merge_bisect.Run, scope: frozenset[str], checkout: Path, *,
              merge_tests: tuple[tuple[str, ...], ...] = (), log: Path | None = None,
-             row_commits: Mapping[str, str] | None = None) -> merge_bisect.GateResult | merge_bisect.MergeConflict:
+             row_commits: Mapping[str, str] | None = None,
+             item: ItemRecord | None = None) -> merge_bisect.GateResult | merge_bisect.MergeConflict:
     """Build and test a group run in its private checkout."""
     try:
         checkout = checkout.resolve()
@@ -3230,7 +3275,8 @@ def run_tree(run: merge_bisect.Run, scope: frozenset[str], checkout: Path, *,
     except (checkpoint_gate.Stop, OSError, ValueError, KeyError) as error:
         return _group_no_verdict(str(error))
     production = ProductionDocument(checkout, checkout.name, "", checkout, log, ZoneInfo("UTC"))
-    return _test_group_tip(production, tuple(sorted(scope)), merge_tests, tip, base, log)
+    with copies.export_item(item) if item is not None else nullcontext():
+        return _test_group_tip(production, tuple(sorted(scope)), merge_tests, tip, base, log)
 
 
 @overload
@@ -3249,10 +3295,6 @@ def run_batch_tests(reference: MergeRequest, paths: tuple[str, ...],
                     requests: Iterable[MergeRequest], paths_for_row: Callable[[MergeRequest], tuple[str, ...]],
                     log: Path, rollback: BatchGateRun, *, run_to_end: bool = False) -> str | merge_bisect.GateResult:
     require_drop_absent(rollback, rollback.expected_tip)
-    if run_to_end:
-        return _test_group_tip(reference.production, paths, reference.merge_tests, rollback.expected_tip,
-                               rollback.start_tip, log)
-    steps = checkpoint_gate.test_steps(reference.production, paths, reference.merge_tests)
     row_paths: dict[str, tuple[str, ...]] = {}
     row_commands: list[tuple[MergeRequest, frozenset[CheckpointCommand] | UnknownRowCommands]] = []
     for row in requests:
@@ -3264,12 +3306,34 @@ def run_batch_tests(reference: MergeRequest, paths: tuple[str, ...],
             except Exception as error:
                 commands = UnknownRowCommands(" ".join(str(error).splitlines()))
         row_commands.append((row, commands))
+    command_rows: dict[CheckpointCommand, list[MergeRequest]] = {}
+    for row, commands in row_commands:
+        if not isinstance(commands, UnknownRowCommands):
+            for command in commands:
+                command_rows.setdefault(command, []).append(row)
+    resolved_items: dict[str, ItemRecord] = {}
+
+    def item_for_step(step: checkpoint_gate.CheckpointTestStep) -> ItemRecord:
+        rows = command_rows.get((tuple(step.command), step.folder), ())
+        request = rows[0] if len(rows) == 1 else reference
+        if request.commit not in resolved_items:
+            resolved_items[request.commit] = _checkpoint_item(request)
+        return resolved_items[request.commit]
+
+    if run_to_end:
+        return _test_group_tip(reference.production, paths, reference.merge_tests, rollback.expected_tip,
+                               rollback.start_tip, log, item_for_step=item_for_step)
+    steps = checkpoint_gate.test_steps(reference.production, paths, reference.merge_tests)
     main = git(reference.production.checkout, "rev-parse", "--verify", "refs/remotes/origin/main")
     main_tip = main.stdout.strip() if main.returncode == 0 else ""
     try:
-        return checkpoint_gate.run_test_steps(reference.parent_production, steps, reference.flakes,
-                                              reference.flaky_tests, log, retry_failed_steps=False,
-                                              merge_head=rollback.expected_tip)
+        reports: list[str] = []
+        for item, group in _test_item_groups(steps, item_for_step):
+            with copies.export_item(item) if item is not None else nullcontext():
+                reports.append(checkpoint_gate.run_test_steps(reference.parent_production, group, reference.flakes,
+                                                              reference.flaky_tests, log, retry_failed_steps=False,
+                                                              merge_head=rollback.expected_tip))
+        return ", ".join(reports)
     except checkpoint_gate.Stop as error:
         _ = require_tested_tip(reference.production, rollback.expected_tip)
         if not isinstance(error, checkpoint_gate.RedCheckpointTests):
@@ -3317,7 +3381,10 @@ def run_batch_probes(red: BatchRed, commits: Sequence[str]) -> tuple[subprocess.
         owner = copies.source_owner(showrunner_checkout(red.rollback.production))
         with ExitStack() as held:
             probes: list[tuple[str, checkpoint_gate.CheckpointTestStep, checkpoint_gate.GateStepLaunch]] = []
+            rows = {notice.request.commit: notice.request for notice in red.notices}
+            reference = next(iter(rows.values()))
             for commit in commits:
+                item = _checkpoint_item(rows[commit] if commit else reference)
                 before = copies.COMMAND_LOCKS.get()
                 merge = copies.MergeRevision(commit) if commit else copies.NO_MERGE
                 tree = held.enter_context(copies.standing(owner, checkout, copies.CommittedSource(red.main_tip),
@@ -3330,7 +3397,8 @@ def run_batch_probes(red: BatchRed, commits: Sequence[str]) -> tuple[subprocess.
                 _ = checkpoint_gate.checkpoint_gate_targets(command, tree)
                 submitted = checkpoint_gate.gate_step_command(command, tree, locks)
                 probes.append((commit, checkpoint_gate.CheckpointTestStep("batch module probe", command, tree),
-                               checkpoint_gate.GateStepLaunch(submitted, tree, locks, dict(os.environ))))
+                               checkpoint_gate.GateStepLaunch(submitted, tree, locks,
+                                                              {**os.environ, **copies.item_environment(item)})))
             results = checkpoint_gate.run_gate_step_commands([launch for _, _, launch in probes])
             with red.log.open("a", encoding="utf-8") as output:
                 for (commit, _, _), result in zip(probes, results, strict=True):
@@ -4186,6 +4254,7 @@ class ChildHandoffRequest(NamedTuple):
     flaky_tests: frozenset[str]
     scratch: Path
     staff_record: staff.StaffSnapshot
+    list_item: str | None = None
 
 
 def child_runner(action: str, *arguments: str) -> str:
@@ -4230,7 +4299,8 @@ def child_request(args: argparse.Namespace) -> ChildHandoffRequest:
     scratch = Path(os.environ.get("MERGE_CHECKPOINT_SCRATCH") or tempfile.gettempdir()).expanduser()
     return ChildHandoffRequest(production, child, checkpoint, policy.push, policy.merge_tests,
                                cast(str, args.started), policy.promotion,
-                               root_self, policy.flakes, policy.flaky_tests, scratch, record)
+                               root_self, policy.flakes, policy.flaky_tests, scratch, record,
+                               list_item=cast(str | None, getattr(args, "list_item", None)))
 
 
 def merge_evidence(production: ProductionDocument, checkpoint: str) -> str:
@@ -4375,7 +4445,8 @@ def run_handoff(request: ChildHandoffRequest) -> int:
             with child_handoff_wait(request.child.name, checkpoint):
                 _ = checkpoint_tests(request.production, paths, checkpoint, request.merge_tests,
                                      request.flakes, request.scratch, test_tip, request.flaky_tests,
-                                     before_merge_tip=before_merge_tip)
+                                     before_merge_tip=before_merge_tip,
+                                     item=_merge_job_item(request.list_item, checkout, checkpoint, request.child.owner.id))
         except (OSError, ValueError) as error:
             raise checkpoint_gate.Stop("red", "failed", str(error), "repair the test logging failure and send a new checkpoint") from error
 
@@ -4412,10 +4483,12 @@ def run_handoff(request: ChildHandoffRequest) -> int:
     if isinstance(delivery, NotMerged):
         tree = good(git(checkout, "merge-tree", "--write-tree", "HEAD", checkpoint), "conflicts")
         require_live_files_clear(showrunner_checkout(production), tree, "merge")
-        subject = f"Merge {request.child.name} hand-off ({checkpoint[:7]}) into {branch}"
+        message = f"Merge {request.child.name} hand-off ({checkpoint[:7]}) into {branch}"
+        if request.list_item:
+            message += f"\n\n{change_review.WORK_ITEM_TRAILER}: {request.list_item}"
         pending_tests.parent.mkdir(parents=True, exist_ok=True)
         pending_tests.touch()
-        _ = good(git(checkout, "merge", "--no-overwrite-ignore", "--no-ff", "-m", subject, checkpoint), "merge")
+        _ = good(git(checkout, "merge", "--no-overwrite-ignore", "--no-ff", "-m", message, checkpoint), "merge")
         merge_head = good(git(checkout, "rev-parse", "HEAD"), "merge")
     else:
         merge_head = delivery.merge_head
@@ -4439,9 +4512,10 @@ def run_handoff(request: ChildHandoffRequest) -> int:
             if isinstance(request.push, GitPush):
                 tip = push_git(request.production, candidate.tip)
             else:
-                tip = push_validate(request.production,
-                                    f"ci({request.production.name}): format fixes after {request.child.name} style hand-off",
-                                    request.scratch / f"merge_{checkpoint[:7]}_push.log", tested_tip=candidate.tip)
+                with copies.export_item(_merge_job_item(request.list_item, checkout, checkpoint, request.child.owner.id)):
+                    tip = push_validate(request.production,
+                                        f"ci({request.production.name}): format fixes after {request.child.name} style hand-off",
+                                        request.scratch / f"merge_{checkpoint[:7]}_push.log", tested_tip=candidate.tip)
             advance_showrunner_checkout(production, tip)
             report_pushed_worktrees(request.production, present=True)
             published = promote_handoff(request, merge_head, tip)
@@ -4468,6 +4542,13 @@ class SavedBatchItemParser(argparse.ArgumentParser):
         raise Refusal(f"invalid saved batch item: {message}")
 
 
+def _checkpoint_item_option(value: str) -> str:
+    try:
+        return copies.submitted_item(value).item
+    except copies.CopyError as error:
+        raise argparse.ArgumentTypeError("Use --list-item L<number> to name the List item.") from error
+
+
 def checkpoint_parser(*, batch_item: bool = False, saved_item: bool = False) -> argparse.ArgumentParser:
     """Define each item flag once for single commands and batch lines."""
     parser = (SavedBatchItemParser(add_help=False) if saved_item
@@ -4482,6 +4563,7 @@ def checkpoint_parser(*, batch_item: bool = False, saved_item: bool = False) -> 
     _ = parser.add_argument("hash", nargs="?")
     _ = parser.add_argument("--from-child")
     _ = parser.add_argument("--checkpoint")
+    _ = parser.add_argument("--list-item", metavar="LNNNN", type=_checkpoint_item_option)
     _ = parser.add_argument("--root-self", action="store_true")
     _ = parser.add_argument("--shrink", action="store_true")
     _ = parser.add_argument("--as-built", action="store_true")
@@ -4534,6 +4616,8 @@ def main() -> int:
     args = parser.parse_args()
     batch = cast(Path | None, args.batch)
     if batch is not None:
+        if cast(str | None, args.list_item) is not None:
+            parser.error("Put --list-item on each batch line.")
         if any((cast(str | None, args.unit), cast(str | None, args.phase), cast(str | None, args.hash))):
             parser.error("--batch is separate from positional item arguments")
         requests: tuple[MergeRequest, ...] = ()

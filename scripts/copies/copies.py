@@ -53,7 +53,7 @@ from scripts.buildlog.store import host_name
 from scripts.buildlog import treekey
 from scripts.build_queue.admission_records import (
     ACTIVE_GATES as ACTIVE_GATES, COPY_ERROR_STATUS as COPY_ERROR_STATUS, OWNER,
-    ActiveGate, CopyAdmissionRefused as CopyAdmissionRefused, CopyError as CopyError, checked_owner,
+    ActiveGate, CopyAdmissionRefused as CopyAdmissionRefused, CopyError as CopyError, ItemRecord, checked_owner,
     copy_owner_admission, default_owner, precheck_copy_owner as precheck_copy_owner, recorded_owner as recorded_owner,
 )
 from scripts.production.staff import CopyOwner, RoleCopyOwner, StaffCopyOwner, StaffRow, copy_owner
@@ -519,6 +519,164 @@ def caller_owner_row() -> StaffRow:
     if row is None:
         raise CopyError("calling session has no staff row or unit owner")
     return row
+
+
+def submitted_item(value: str) -> ItemRecord:
+    try:
+        return ItemRecord(value, "SUBMITTED")
+    except ValueError as error:
+        raise CopyError(str(error)) from error
+
+
+class StandingJob(Enum):
+    NIGHTLY = "item.standing.nightly"
+    MAIN_REPAIR = "item.standing.main_repair"
+    MAINTENANCE = "item.standing.maintenance"
+
+
+def inherited_job_item() -> ItemRecord | None:
+    from scripts.build_queue.admission_client import ITEM_ENV, ITEM_SOURCE_ENV
+
+    if inherited := os.environ.get(ITEM_ENV):
+        try:
+            return ItemRecord.from_source(inherited, os.environ.get(ITEM_SOURCE_ENV) or "SUBMITTED")
+        except ValueError as error:
+            raise CopyError(f"{error} Use --item L<number>.") from error
+    return None
+
+
+def delivery_job_item(revision: str) -> ItemRecord | None:
+    from scripts.production import delivery_store
+
+    items = {record.item for record in delivery_store.records() if revision in (record.source, record.merge)}
+    if len(items) == 1:
+        try:
+            return ItemRecord(items.pop(), "DELIVERY_RECORD")
+        except ValueError as error:
+            raise CopyError(str(error)) from error
+    return None
+
+
+def commit_job_item(message: str) -> ItemRecord | None:
+    from scripts.production import merge_records
+
+    subject = message.partition("\n")[0]
+    phase = re.fullmatch(r"Merge .+ phase (\S+)(?: shrink| as-built)? \([0-9a-f]+\) into \S+", subject)
+    items = merge_records.resolve_items("", (message,), (subject,))
+    if len(items) == 1:
+        return submitted_item(items[0])
+    if not items and phase and (item := merge_records.phase_item(phase[1])):
+        return ItemRecord(item, "PHASE")
+    return None
+
+
+def unresolved_job_item(standing: StandingJob | None = None, *, warn: bool = True) -> ItemRecord:
+    """Read the standing item or apply the rule for a job without an item."""
+    settings = conf.read_or_repository("build_admission", missing_keys_from_repository=True)
+    keys = set(settings.keys())
+    unset = [job.value for job in StandingJob if settings.effective_key(job.value) not in keys]
+    detail = ""
+    if standing is not None and standing.value not in unset:
+        try:
+            return ItemRecord(settings.text(standing.value, recover_invalid=False), "STANDING")
+        except (conf.Unusable, ValueError) as error:
+            detail = f" {error}"
+    if not unset:
+        raise CopyError(f"Use --item L<number> to name the List item.{detail}")
+    if warn:
+        key = standing.value if standing is not None and standing.value in unset else unset[0]
+        print(f"List item key {key} is unset. The job will run with MISSING.", file=sys.stderr)
+    return ItemRecord("", "STANDING" if standing is not None else "MISSING")
+
+
+def standing_job(owner: str, command: Sequence[str]) -> StandingJob | None:
+    job = command_job(command)
+    if owner == "nightly" or isinstance(job, StepJob) and job.step == "test-nightly":
+        return StandingJob.NIGHTLY
+    if owner.replace("-", "_") == "main_repair":
+        return StandingJob.MAIN_REPAIR
+    if owner == "maintenance":
+        return StandingJob.MAINTENANCE
+    return None
+
+
+def verify_item_options(arguments: Sequence[str], item: str | None, run: Path | None) -> tuple[str | None, Path | None]:
+    from scripts.build_queue.queue_wait import verify_value_options
+
+    options = verify_value_options()
+    words = iter(arguments)
+    for word in words:
+        if word == "--item":
+            item = next(words, "")
+        elif word == "--session-dir":
+            run = Path(next(words, ""))
+        elif word in options:
+            _ = next(words, "")
+    return item, run
+
+
+def resolve_item(value: str | None, command: Sequence[str] = (), *, owner: str = "", run: Path | None = None,
+                 merge_source: Path | None = None, commit: str = "", phase: str = "", inherit: bool = True,
+                 merge: str = "") -> ItemRecord:
+    """Resolve the List item before the caller requests admission."""
+    from scripts.direct import recorder_state
+    from scripts.production import merge_records, staff
+
+    if value is not None:
+        return submitted_item(value)
+    inherited = inherited_job_item() if inherit else None
+    if inherited is not None and inherited.source == "SUBMITTED":
+        return inherited
+    warn = inherited is None or bool(inherited.item)
+    if standing := standing_job(owner, command):
+        return unresolved_job_item(standing, warn=warn)
+    if not merge and inherited is not None and inherited.item and command_program(command) in GATE_SCRIPTS:
+        return inherited
+    revision = ""
+    if merge_source is not None and (merge or commit):
+        revision = commit_at(merge_source, merge or commit)
+        if item := delivery_job_item(revision):
+            return item
+    if inherited is not None and inherited.item:
+        return inherited
+    if item := merge_records.phase_item(phase):
+        return ItemRecord(item, "PHASE")
+    if run is None and (reference := owner or os.environ.get("BUILDLOG_OWNER_STAFF_ID") or staff.caller_identity()):
+        with suppress(staff.StaffUnreadable):
+            row = staff.local_snapshot().owner_of(reference)
+            if row is not None and isinstance(row.run, staff.OpenRun):
+                run = row.run.path
+    if run is not None:
+        with suppress(ValueError, recorder_state.OldRecorderState):
+            items = {item for name in recorder_state.read_open_phase_ids(run) if (item := merge_records.phase_item(name))}
+            if len(items) == 1:
+                return ItemRecord(items.pop(), "PHASE")
+    if merge_source is not None and revision:
+        message = git(merge_source, "show", "-s", "--format=%B", revision, "--").decode(errors="replace")
+        if item := commit_job_item(message):
+            return item
+    return unresolved_job_item(warn=warn)
+
+
+def item_environment(item: ItemRecord) -> dict[str, str]:
+    from scripts.build_queue.admission_client import ITEM_ENV, ITEM_SOURCE_ENV
+
+    return {ITEM_ENV: item.item or "MISSING", ITEM_SOURCE_ENV: item.source}
+
+
+@contextmanager
+def export_item(item: ItemRecord) -> Generator[None]:
+    values = item_environment(item)
+    previous = {key: os.environ.get(key) for key in values}
+    os.environ.update(values)
+    try:
+        yield
+    finally:
+        for key, value in previous.items():
+            if value is None:
+                _ = os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
 
 
 type GitSettings = dict[str, list[str]]
@@ -4343,16 +4501,24 @@ def run_copy(args: CopyArguments, command: Sequence[str], policy: SourcePolicy, 
                 tests_only="--tests-only" in arguments, affected="--affected" in arguments)
             if error:
                 raise CopyError(error)
-    owner = checked_owner(args.owner) if args.owner else caller_owner()
     source = Path(args.repo or "").expanduser().resolve()
-    check_source = gate_command_source_check(command, numbered_copy=True)
     verification = verify_command(command)
+    value, run = args.item, None
+    if isinstance(verification, VerifyCommand):
+        value, run = verify_item_options(verification.arguments, value, run)
+    item = resolve_item(value, command, owner=args.owner, run=run,
+                        commit=policy.revision if not isinstance(policy, StagedSource) else "",
+                        merge_source=source, merge=merge.revision if isinstance(merge, MergeRevision) else "")
+    owner = checked_owner(args.owner) if args.owner else caller_owner()
+    assignments = {**assignments, **item_environment(item)}
+    check_source = gate_command_source_check(command, numbered_copy=True)
     replaces = replaced_runs(args.replaces)
     if replaces and isinstance(verification, VerifyCommand):
         raise CopyError("--replace takes a gate or program run; a verify run takes its place in verify.sh")
     with ExitStack() as scope:
         # Enter first so the handler stays in place until the queue place and the copy are released.
         scope.enter_context(term_ends_run())
+        scope.enter_context(export_item(item))
         starting_directory = Path.cwd()
 
         def release_source(snapshot: Path) -> None:
@@ -4466,6 +4632,8 @@ def run_gate_step(args: CopyArguments, command: Sequence[str]) -> int:
     command, assignments = supervised_command(list(command))
     if command_program(command) not in GATE_SCRIPTS:
         raise CopyError("gate-step requires a gate command")
+    item = resolve_item(args.item, command, merge_source=source, commit="HEAD")
+    assignments.update(item_environment(item))
     paths = command_write_paths(source, {**os.environ, **assignments})
 
     def check_checkout() -> None:
@@ -4482,6 +4650,7 @@ def run_gate_step(args: CopyArguments, command: Sequence[str]) -> int:
         return run_prepared_gate(command, cwd=source, descriptors=descriptors, environment=environment)
 
     with ExitStack() as held:
+        held.enter_context(export_item(item))
         try:
             checkout_fd = os.open(source, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         except OSError as error:
@@ -4921,6 +5090,8 @@ class CopyArguments(argparse.Namespace):
     cleanup_machine: str = ""
     repo: str | None = None
     commit: str = ""
+    item: str | None = None
+    session_dir: Path | None = None
     apply_uncommitted: str | None = None
     merge: str | None = None
     publish: list[str] = []
@@ -4998,6 +5169,7 @@ def parse_copy_arguments(argv: list[str] | None) -> CopyArguments:
     run = commands.add_parser("run", help="run a command in a private source copy")
     gate = commands.add_parser("gate-step", help="place a gate in a prepared checkout")
     _ = gate.add_argument("--repo", required=True)
+    _ = gate.add_argument("--item", metavar="LNNNN")
     _ = gate.add_argument("--targets", default="")
     _ = gate.add_argument("--lease-fd", action="append", type=int, default=[])
     _ = gate.add_argument("command", nargs=argparse.REMAINDER)
@@ -5020,6 +5192,7 @@ def parse_copy_arguments(argv: list[str] | None) -> CopyArguments:
     _ = remove.add_argument("--copy", default="", metavar="PATH",
                             help="remove an owned numbered copy, leftover folder pair, ended test run or empty copy parent")
     _ = run.add_argument("--commit", required=True)
+    _ = run.add_argument("--item", metavar="LNNNN")
     _ = run.add_argument("--owner", default="", help="select a fixed owner or staff member ID")
     _ = run.add_argument("--apply-uncommitted")
     _ = run.add_argument("--merge")
@@ -5032,9 +5205,13 @@ def parse_copy_arguments(argv: list[str] | None) -> CopyArguments:
     _ = commands.add_parser("list", help="list standing trees and their busy state")
     types = commands.add_parser("basedpyright", help="type check origin/<branch> through the queue")
     _ = types.add_argument("--repo", required=True)
+    _ = types.add_argument("--item", metavar="LNNNN")
     _ = types.add_argument("--branch", default=CopyArguments.branch)
     _ = types.add_argument("--production", required=True, help="the production staff id or name that gets a red")
     _ = types.add_argument("--owner", default="", help="select a fixed owner or staff member ID (default: nightly)")
+    item = commands.add_parser("resolve-item", help="resolve the List item for a build command")
+    _ = item.add_argument("--item", metavar="LNNNN")
+    _ = item.add_argument("--session-dir", type=Path)
     return parser.parse_args(argv, namespace=CopyArguments())
 
 
@@ -5208,6 +5385,10 @@ def main(argv: list[str] | None = None) -> int:
                 return GATE_PRELAUNCH_REFUSED_STATUS
         if args.action == "basedpyright":
             return run_type_check(args)
+        if args.action == "resolve-item":
+            item = resolve_item(args.item, run=args.session_dir)
+            print(item.item or "MISSING", item.source)
+            return 0
         if args.action == "list":
             list_trees()
         elif args.copy:

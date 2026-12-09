@@ -30,6 +30,7 @@ from zoneinfo import ZoneInfo
 
 from scripts.aws_target.daily_limit import (COUNTED_IN_DAILY_LIMIT, OUTSIDE_DAILY_LIMIT_FLAG, OutsideDailyLimit,
                                            command_daily_limit)
+from scripts.build_queue import admission_client, admission_records, ci_cargo_front
 from scripts.build_queue.admission_test_support import caller_admission
 from scripts.production import merge_checkpoint
 from scripts.direct import phase_reservation
@@ -294,6 +295,21 @@ class MergeCheckpointTests(MergeCheckpointFixture):
             self.assertEqual(merge_checkpoint.push_git(production, tip), tip)
         self.assertEqual(self.git("rev-parse", "main", cwd=self.origin), tip)
         submit.assert_called_once_with(self.promote)
+
+    def test_unnumbered_checkpoint_merge_keeps_the_item_for_ci(self) -> None:
+        checkpoint = self.checkpoint(
+            subject="Checkpoint work\n\nChange-Review: none — fixture\nChange-Review-Item: L2467")
+        result = self.run_checkpoint(checkpoint, phase="2")
+        self.assertEqual(result.process.returncode, 0, result.process.stdout + result.process.stderr)
+        merge = self.git("rev-parse", "refs/heads/production", cwd=self.origin)
+        self.assertEqual(self.git("rev-parse", f"{merge}^2", cwd=self.origin), checkpoint)
+        with mock.patch.dict(os.environ, {
+            "GITHUB_SHA": merge, "GITHUB_ACTIONS": "true", "HISTORY_DIR": str(self.root / "runner-history"),
+            admission_client.ITEM_ENV: "", admission_client.ITEM_SOURCE_ENV: "",
+        }):
+            item = ci_cargo_front.ci_job_item(["cargo", "test"], str(self.origin))
+        self.assertEqual(item, admission_records.ItemRecord("L2467", "SUBMITTED"))
+        self.assertIn("Change-Review-Item: L2467", self.git("show", "-s", "--format=%B", merge, cwd=self.origin))
 
     def test_checkpoint_protects_enrolled_live_files_before_publication(self) -> None:
         for path, content, allowed, merge_on_main in (

@@ -3294,12 +3294,16 @@ def merge_checkpoint(args: GateArguments, target: GateTarget) -> int:
         raise GateRefused(f"{change_review.refusal_summary(refused)}. {change_review.HELD_NEXT_STEP}")
     from scripts.production import merge_records
 
-    delivery_message = f"Merge {args.unit} {args.phase} ({args.checkpoint}) into {args.merge_branch}\n\n{args.body}"
+    message = f"Merge {args.unit} {args.phase} ({args.checkpoint}) into {args.merge_branch}\n\n{args.body}"
     try:
-        _ = merge_records.delivery_items(repo, merge_records.DeliveryKind.MERGE, checkpoint, pre_merge,
-                                         phase=str(args.phase), subject=delivery_message)
+        items = merge_records.delivery_items(repo, merge_records.DeliveryKind.MERGE, checkpoint, pre_merge,
+                                             phase=str(args.phase), subject=message)
     except merge_records.MergeRecordRefused as error:
         raise GateRefused(str(error)) from error
+    if len(items) == 1:
+        trailer = f"{change_review.WORK_ITEM_TRAILER}: {items[0]}"
+        if trailer not in message.splitlines():
+            message += f"\n\n{trailer}"
     producer = change_review.unit_producer(args.unit)
     if review_list is not None:
         try:
@@ -3317,7 +3321,6 @@ def merge_checkpoint(args: GateArguments, target: GateTarget) -> int:
             behavior_check.require_review(change)
         except (behavior_check.BehaviorCheckError, OSError) as error:
             raise GateRefused(str(error)) from error
-    subject = f"Merge {args.unit} {args.phase} ({args.checkpoint}) into {args.merge_branch}"
     recovery = ACTIVE_GATE_RECOVERY.get()
     merged = ""
     if isinstance(recovery, GateRecovery):
@@ -3328,7 +3331,6 @@ def merge_checkpoint(args: GateArguments, target: GateTarget) -> int:
     try:
         hold.wait_until_free()
         receipt = push_record_path(repo, "checkpoint", origin + ":" + checkpoint)
-        message = f"{subject}\n\n{args.body}"
         merged = merge_for_gate(repo, checkpoint, message)
         if isinstance(recovery, GateRecovery):
             recovery.rollback_head = merged
@@ -3336,16 +3338,18 @@ def merge_checkpoint(args: GateArguments, target: GateTarget) -> int:
         if isinstance(producer, str):
             change_review.record_merge_producer(change_review.KnownMergeProducer(merged, producer))
         try:
-            _ = merge_records.record_delivery(repo, merge_records.DeliveryKind.MERGE, checkpoint, f"{merged}^1", merged,
-                                              str(args.merge_branch), phase=str(args.phase), subject=message)
+            deliveries = merge_records.record_delivery(repo, merge_records.DeliveryKind.MERGE, checkpoint,
+                f"{merged}^1", merged, str(args.merge_branch), phase=str(args.phase), subject=message)
         except merge_records.MergeRecordRefused as error:
             raise GateRefused(str(error)) from error
+        item = admission_records.ItemRecord(deliveries[0].item, "DELIVERY_RECORD")
         if merged != baseline:
             write_push_record(receipt, RecordedPush(baseline, merged, checkpoint))
         previous_unit = os.environ.get(admission_records.BUILDLOG_UNIT)
         os.environ[admission_records.BUILDLOG_UNIT] = args.unit
         try:
-            with admission_records.default_owner(args.unit), gate_suite_target(args, repo, target) as assigned:
+            with (copies.export_item(item), admission_records.default_owner(args.unit),
+                  gate_suite_target(args, repo, target) as assigned):
                 suites = run_gate_suites(repo, module_time_limit_s=float(args.module_time_limit_s),
                                          source="checkpoint", full=args.full, gate_job=args.gate_job, target=assigned,
                                          daily_limit=daily_limit_scope(args.daily_limit_words))

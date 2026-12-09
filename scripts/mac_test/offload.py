@@ -515,8 +515,9 @@ class DirectOffloadRequest:
 
 @dataclass(frozen=True)
 class AssignedOffloadRequest:
-    """The remote request holds its placement assignment."""
+    """The remote request holds its placement assignment and List item."""
     assignment: placement.PlacementAssignment
+    item: records.ItemRecord | None = None
 
 
 @dataclass(frozen=True)
@@ -3642,11 +3643,15 @@ def remote_test_command(
     environment = "".join(f"{name}={shlex.quote(value)} " for name, value in request.environment)
     run_id = f"BUILDLOG_RUN={shlex.quote(request.run_id)} " if request.run_id else ""
     clear_environment = clear_environment + " && " if clear_environment else ""
-    # The Mac cargo gate passes a placed run; its folder stays ahead of the real cargo.
-    mac_placement = (
-        "MAC_PLACEMENT=" + shlex.quote(request.placement.assignment.episode + "/" + request.placement.assignment.attempt) + " "
-        if isinstance(request.placement, AssignedOffloadRequest) else ""
-    )
+    mac_placement = ""
+    item_environment = ""
+    if isinstance(request.placement, AssignedOffloadRequest):
+        assignment = request.placement.assignment
+        mac_placement = f"MAC_PLACEMENT={shlex.quote(assignment.episode + '/' + assignment.attempt)} "
+        item = request.placement.item
+        if item is not None:
+            item_environment = (f"BUILDLOG_ITEM={shlex.quote(item.item or 'MISSING')} "
+                                f"BUILDLOG_ITEM_SOURCE={shlex.quote(item.source)} ")
     capture = ""
     if request.verb == "nextest":
         limits = nextest_log.output_limits(config.settings)
@@ -3673,7 +3678,7 @@ def remote_test_command(
         f"cd {shlex.quote(folder)} && {target_check}"
         f"{abandoned_sessions}{clear_fetch}{clear_environment}{capture}{environment}"
         f'PATH="{MAC_CARGO_GATE_BIN}:$HOME/.cargo/bin:$PATH" '
-        f"{mac_placement}{run_id}{cargo_output}"
+        f"{mac_placement}{item_environment}{run_id}{cargo_output}"
         "BUILDLOG_CALLER=verify-mac "
         f"BUILDLOG_PINNED_TARGET={shlex.quote(os.environ.get('BUILDLOG_PINNED_TARGET', ''))} "
         f"{repo_identity}"
@@ -5675,7 +5680,7 @@ def request_from_arguments(arguments: CliArguments) -> OffloadRequest:
         saved = admission_client.read_assignment(Path(arguments.assignment_file))
         if not isinstance(saved, wire.Assignment):
             raise ValueError("offload requires a remote assignment")
-        assigned = AssignedOffloadRequest(saved.assignment)
+        assigned = AssignedOffloadRequest(saved.assignment, saved.item)
         if saved.assignment.destination.target != "mac" or arguments.target:
             arguments.target = saved.assignment.destination.target
     return OffloadRequest(
@@ -5800,7 +5805,7 @@ def submit_direct_placement(request: OffloadRequest, since: float,
             return replace(request, target=(request.target if reply.assignment.destination.target == "mac"
                                             else reply.assignment.destination.target),
                            slot=reply.assignment.destination.slot or 1,
-                           placement=AssignedOffloadRequest(reply.assignment))
+                           placement=AssignedOffloadRequest(reply.assignment, reply.item))
         if not isinstance(reply, wire.PlacementWait):
             raise wire.AdmissionUnavailable("the fixed remote assignment did not permit execution")
         time.sleep(records.read_memory_config().waiting_pass_seconds)

@@ -1399,6 +1399,32 @@ Path({str(marker)!r}).write_text(merge)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(observed, ["fixture"])
 
+    def test_direct_checkpoint_gate_submits_its_recorded_delivery_item(self) -> None:
+        checkpoint = self.checkpoint_commit(
+            "Checkpoint work\n\nChange-Review: none — fixture\nChange-Review-Item: L2467")
+        self.environment.update(copies.item_environment(admission_records.MISSING_ITEM))
+        expected = admission_records.ItemRecord("L2467", "DELIVERY_RECORD")
+        assignment = placed("natedev")
+
+        @contextmanager
+        def admit(*_arguments: object, **_options: object) -> Generator[object]:
+            self.assertEqual(copies.inherited_job_item(), expected)
+            yield mock.Mock(spec=first_step.FirstStepAdmission, grant=first_step.InheritedGatePlacement(assignment))
+
+        def suites(*_arguments: object, **_options: object) -> gate.GateRun:
+            self.assertEqual(copies.inherited_job_item(), expected)
+            return gate.GateRun((), 0, 0, tests_reused=True)
+
+        with (mock.patch.object(gate, "run_suites", side_effect=suites) as run,
+              mock.patch.object(first_step, "gate_targets", return_value=caller_gate_targets(("natedev",))),
+              mock.patch.object(first_step, "admitted_run", side_effect=admit) as admitted,
+              mock.patch.object(gate, "current_gate_placement", side_effect=[gate.NO_GATE_ASSIGNMENT, assignment])):
+            result = self.run_gate("--phase", "2", checkpoint=checkpoint)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        admitted.assert_called_once()
+        run.assert_called_once()
+        self.assertIn("Change-Review-Item: L2467", self.git(self.checkout, "log", "-1", "--format=%B"))
+
     def test_only_a_main_checkpoint_push_submits_the_sweep(self) -> None:
         def publish_legacy(args: gate.GateArguments) -> Path:
             args.legacy_direct_main = args.merge_branch == "main"
