@@ -81,14 +81,14 @@ Select **Next** in the Accounts table or **Move** on the matching Role profiles 
 For a group of test members, both controls open the same form after the pilot data loads.
 If a group has a live member, **Next** opens the account form immediately.
 Select **Move** on a test member line to move that member.
-Select the family, search for a model, and select the effort.
-For **Now**, the account list shows capacity for the selected model and selects the account that the Accounts picker chooses.
-If the picker uses a fallback because it has no fresh readings, the dialog selects that fallback.
+Search **Model** for a Claude or Codex model and select the effort.
+The form dims accounts that cannot run the selected model.
+If the selected account cannot run the model, select a compatible account before you save.
+Selecting an account in the other family selects that family's default profile.
 For Fable, the list shows the Fable percent left.
-Keep the profile unchanged to use the existing account move choices.
+Keep the current profile and select an account in the same family to move only the account.
 A profile move saves the family, model, effort, and destination account together.
 Choose Now, the destination account's weekly reset, or a percent of the all models or Fable quota.
-For a scheduled move, the account list offers destinations that the account queue accepts.
 The queue checks capacity when the move is due.
 After a destination reset, the queue refreshes that account's quota before it checks capacity.
 The move stays pending until a reading from after the reset is available.

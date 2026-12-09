@@ -2602,9 +2602,7 @@ font:inherit;font-weight:600;cursor:pointer}
 .move-dialog[data-profile-mode]:not([data-profile-fable]) .move-fable{display:none}
 .move-profile-fields{display:grid;grid-template-columns:minmax(0,max-content) minmax(max-content,1fr);
 align-items:start;gap:8px 6px;margin:0 0 14px}
-.move-profile-fields:has([data-pilot-job-family]:not([hidden])){
-grid-template-columns:minmax(max-content,1fr) minmax(0,max-content) minmax(max-content,1fr)}
-.move-profile-fields[hidden],.move-profile-fields label[hidden]{display:none}
+.move-profile-fields[hidden]{display:none}
 .move-profile-fields label{display:grid;gap:4px;min-width:0}
 .move-profile-fields :is(select,input){box-sizing:border-box;width:100%;min-width:0;padding:5px 6px;font:inherit;
 color:var(--ink);background:var(--card);border:1px solid var(--ink-2);border-radius:4px;color-scheme:inherit}
@@ -2619,7 +2617,6 @@ color:var(--ink);background:var(--card);border:1px solid var(--ink-2);border-rad
 .move-model-options{grid-column:1/-1;width:max-content;max-width:100%;max-height:min(165px,32dvh);
 box-sizing:border-box;overflow:auto;list-style:none;margin:-4px 0 0;padding:3px;background:var(--card);border:1px solid var(--line);
 border-radius:5px;box-shadow:0 3px 12px var(--edge)}
-.move-profile-fields:has([data-pilot-job-family]:not([hidden])) .move-model-options{grid-column:2/-1}
 .move-model-options li{padding:6px 4px;overflow-wrap:anywhere;cursor:pointer}
 .move-model-options li[aria-selected=true],.move-model-options li:hover{background:var(--hover)}
 .move-model-options mark{background:transparent;color:var(--accent)}
@@ -2692,7 +2689,6 @@ maxlength="7" spellcheck="false" autocomplete="off" required>
 
 MOVE_PROFILE_FIELDS = """<fieldset class="move-group move-profile-fields" data-pilot-fields hidden disabled>
 <legend class="sr-only">Role profile</legend>
-<label data-pilot-job-family hidden>Family<select data-pilot-family></select></label>
 <div class="move-model-field"><label>Model<span class="move-model-input">
 <span class="move-model-width" data-model-width aria-hidden="true"></span>
 <input type="text" role="combobox" data-pilot-model
@@ -2972,7 +2968,6 @@ const moveEndpoint=servedMoveForm ? {
 const movePreview=moveForm.querySelector('[data-move-preview]');
 const movePreviewRows=movePreview?.querySelector('[data-move-preview-rows]');
 const pilotFields=moveForm.querySelector('[data-pilot-fields]');
-const pilotFamily=pilotFields?.querySelector('[data-pilot-family]');
 const pilotModel=pilotFields?.querySelector('[data-pilot-model]');
 const pilotEffort=pilotFields?.querySelector('[data-pilot-effort]');
 const modelOptions=pilotFields?.querySelector('[role=listbox]');
@@ -3362,10 +3357,10 @@ function moveAccountName(label,color){
 function moveClearLabel(){
  return moveAccountButton?.hasAttribute('data-move-auto') ? 'auto' : 'No next move';
 }
-function moveChoice([label,left,color,tone,fable,fableTone],target){
+function moveChoice([label,left,color,tone,fable,fableTone],target,disabled=false){
  const choice=document.createElement('label'), radio=document.createElement('input');
  choice.className='move-choice';radio.type='radio';radio.name='target';radio.value=label;
- radio.checked=label===target;
+ radio.disabled=disabled;radio.checked=!disabled && label===target;
  choice.append(radio, label ? moveAccountName(label,color) : moveClearLabel());
  if(label){
   for(const [text,column,shade] of [[left,'move-all',tone],[fable,'move-fable',fableTone]]){
@@ -3557,9 +3552,12 @@ function configurePilotMove(button,accountRole){
  const nextAccount=savedTarget==='claude' && role.group==='workers' ?
   JSON.parse(card.dataset.nextSettings)?.workers?.[4] : savedTarget;
  const account=member?.account || moveAccountButton?.dataset.moveAccount;
- const target=pending?.target.account ?? (pilotAccountFamily(nextAccount) ? nextAccount : undefined);
+ const nextAccountFamily=pilotAccountFamily(nextAccount);
+ const queuedAccount=nextAccountFamily && (nextAccountFamily===family || role.group==='workers') ?
+  nextAccount : undefined;
+ const target=pending?.target.account ?? queuedAccount;
  pilotEntry={entry,member,role,profile,family,profileMembers,scope,targetFamily:nextFamily,
-  account:target,
+  account:target,profileEdited:Boolean(pending?.target.profile),
   groupTiming:false,groupDraft:null,retry:pending,timing:'now'};
  moveDialog.setAttribute('data-profile-mode','');
  moveForm.querySelector('#move-title').textContent=key ? 'Next '+(member?.name ?? key)+' job' :
@@ -3569,13 +3567,6 @@ function configurePilotMove(button,accountRole){
  const [familyName,model,effort]=profileDisplay(profile);
  current.textContent='Current · '+[account || familyName,model,effort].join(' · ');
  pilotFields.hidden=entry==='remove';pilotFields.disabled=pilotFields.hidden;
- pilotFamily.closest('[data-pilot-job-family]').hidden=!key;
- pilotFamily.disabled=!key;
- if(key){
-  pilotFamily.replaceChildren(...['claude','codex'].map(family=>
-   moveOption(profileParts(family)[0],family)));
-  pilotFamily.value=nextFamily;
- }
  const targetFamily=pilotAccountFamily(target) ?? nextFamily;
  if(targetFamily===nextFamily) selectPilotModel(nextModel,nextEffort);
  else selectPilotFamily(targetFamily);
@@ -3591,14 +3582,15 @@ function modelMatch(name,search){
  for(const letter of letters) if(letter[0]===search[marks.length]) marks.push(letter.index);
  return {score:marks.length===search.length ? 2 : Infinity,marks};
 }
-function pilotModels(query=''){
+function pilotModels(query='',onlyFamily=''){
  const models=new Map();
  for(const value of moveEndpoint.profiles){
   const [family,wire,effort]=value.split(':');
-  if(family!==pilotEntry.targetFamily) continue;
+  if(onlyFamily && family!==onlyFamily) continue;
   const label=moveEndpoint.model_labels[family+':'+wire] ?? wire;
-  if(!models.has(label)) models.set(label,{label,words:new Map()});
-  const model=models.get(label);
+  const key=family+':'+label;
+  if(!models.has(key)) models.set(key,{family,label,words:new Map()});
+  const model=models.get(key);
   if(!model.words.has(wire)) model.words.set(wire,[]);
   model.words.get(wire).push(effort);
  }
@@ -3617,9 +3609,9 @@ function closeModelOptions(){
  pilotModel.value=pilotModel.defaultValue;
 }
 function selectPilotModel(wire,effort=pilotEffort.value,useFirst=false){
- const models=pilotModels();
+ const models=pilotModels('',pilotEntry.targetFamily);
  const model=models.find(model=>model.words.has(wire) || model.label===wire) ?? (useFirst ? models[0] : undefined);
- pilotFields.querySelector('[data-model-width]').replaceChildren(...models.map(({label})=>{
+ pilotFields.querySelector('[data-model-width]').replaceChildren(...pilotModels().map(({label})=>{
   const name=document.createElement('span');name.textContent=label;return name;
  }));
  pilotModelKey=model ? model.words.has(wire) ? wire : model.words.keys().next().value : '';
@@ -3670,6 +3662,9 @@ function setActiveModelOption(index){
 function chooseModelOption(index){
  const model=modelMatches[index];
  if(!model) return;
+ pilotEntry.account=moveChoices.querySelector(':checked:not(:disabled)')?.value;
+ pilotEntry.targetFamily=model.family;
+ pilotEntry.profileEdited=true;
  selectPilotModel(model.label);
  pilotEntry.retry=null;
  refreshPilotMove();
@@ -3679,6 +3674,10 @@ function selectedPilotProfile(){
 }
 function keepsPilotProfile(profile){
  return Boolean(profile) && profileDisplay(profile).join(':')===profileDisplay(pilotEntry.profile).join(':');
+}
+function editedPilotProfile(){
+ const profile=selectedPilotProfile();
+ return pilotEntry.profileEdited && !keepsPilotProfile(profile) ? profile : '';
 }
 function roleAccountMove({scope,target}){
  return scope.role && target.account && !target.profile;
@@ -3693,16 +3692,16 @@ function pilotSelection(){
  const target={};
  if(entry==='remove') target.remove_override=true;
  else{
-  let account=moveChoices.querySelector(':checked')?.value ?? '';
-  const selected=selectedPilotProfile();
-  if(selected && !keepsPilotProfile(selected)) target.profile=selected;
-  if(target.profile && member && !account && member.family===pilotEntry.targetFamily) account=member.account;
+  const selected=moveChoices.querySelector(':checked:not(:disabled)')?.value;
+  const account=selected==='' ? member?.account : selected;
+  const profile=editedPilotProfile();
+  if(profile) target.profile=profile;
   // The controller selects the account-only role members from their live profiles.
   const roleAccountOnly=scope.role && role.group && !target.profile;
   if(!scope.profile_key && account &&
      (target.profile || roleAccountOnly || profileMembers.some(member=>member.account!==account))) target.account=account;
  }
- const validProfile=Boolean(pilotModelKey && pilotEffort.value);
+ const validProfile=!pilotEntry.profileEdited || Boolean(selectedPilotProfile());
  const needAccount=target.profile && !scope.profile_key;
  const timing=pilotEntry.timing;
  return {scope,target,key:JSON.stringify(timing==='now' ? [scope,target] : [scope,target,timing]),
@@ -3734,10 +3733,11 @@ function showPilotReset(){
 }
 function refreshPilotMove(){
  if(!pilotEntry || moveSaving) return;
- const {entry,scope,account,member,role,targetFamily}=pilotEntry;
- const profile=selectedPilotProfile(), unchanged=keepsPilotProfile(profile);
- const groupTiming=Boolean(moveAccountButton && (targetFamily==='claude' || role.role==='worker') &&
-  unchanged && !pilotEntry.retry);
+ const {entry,scope,account,member,role,family,targetFamily}=pilotEntry;
+ if(keepsPilotProfile(selectedPilotProfile())) pilotEntry.profileEdited=false;
+ const profile=editedPilotProfile();
+ const groupTiming=Boolean(moveAccountButton && (family==='claude' && targetFamily==='claude' || role.role==='worker') &&
+  !profile && !pilotEntry.retry);
  if(groupTiming){
   if(!pilotEntry.groupTiming){
    movePreviewRequest++;moveDraft=null;
@@ -3763,7 +3763,7 @@ function refreshPilotMove(){
  moveForm.querySelector('[data-move-instructions]').hidden=false;
  moveWhen.hidden=Boolean(scope.profile_key);
  moveWhen.disabled=false;
- const showTiming=!scope.profile_key && entry!=='remove' && !unchanged;
+ const showTiming=!scope.profile_key && entry!=='remove' && Boolean(profile);
  if(!showTiming) moveWhenChoice('now').checked=true;
  pilotEntry.timing=moveWhen.querySelector('[name=when]:checked')?.value ?? 'now';
  moveReset.closest('label').hidden=moveReset.disabled=!showTiming;
@@ -3778,20 +3778,25 @@ function refreshPilotMove(){
  source.textContent=sourceAccount || 'The current account';
  source.style.color=moveTargets.find(([label])=>label===sourceAccount)?.[2] ?? '';
  const ready=moveEndpoint.capacity[targetFamily+':'+pilotModelKey] ?? [];
- const preferred=ready.find(choice=>choice.picked)?.label;
+ const compatible=new Set(ready.map(choice=>choice.label));
+ const canRun=label=>!profile || compatible.has(label) || pilotEntry.retry?.target.account===label;
+ const preferred=profile ? undefined : ready.find(choice=>choice.picked)?.label;
  const choices=entry==='remove' || scope.profile_key ? [] : moveTargets;
  const selected=account ?? preferred ?? '';
  const field=moveChoices.closest('fieldset');
  const fable=choices.some(choice=>choice[4]);
  moveDialog.toggleAttribute('data-profile-fable',fable);
  field.hidden=entry==='remove' || Boolean(scope.profile_key);field.disabled=field.hidden;
- moveChoices.replaceChildren(...choices.map(choice=>moveChoice(choice,selected)));
+ moveChoices.replaceChildren(...choices.map(choice=>moveChoice(choice,selected,!canRun(choice[0]))));
  if(member && !field.hidden){
-  const keep=moveChoice(['','','','default'],selected);
+  const keep=moveChoice(['','','','default'],selected,!canRun(member.account));
   keep.lastChild.textContent='Keep current account';moveChoices.append(keep);
  }
  showPilotReset();
- showMoveCapacityNote(field.hidden || choices.length ? '' : 'No target account is available.');
+ if(profile && !moveChoices.querySelector(':checked')) pilotEntry.account=undefined;
+ showMoveCapacityNote(field.hidden ? '' : !choices.length ? 'No target account is available.' :
+  profile && !choices.some(([label])=>canRun(label)) ?
+   moveEndpoint.capacity_error || 'No account has capacity for this model.' : '');
  void previewMove();
 }
 
@@ -3891,7 +3896,8 @@ async function previewMove(){
   const count=profileMembers.length;
   renderPilotMembers(profileMembers,count+' '+(count===1 ? 'member moves' : 'members move'));
  }
- moveHint.textContent=pilotEntry.entry==='remove' ? 'Save removes the override.' : pilotModelKey ? '' : 'Choose a model.';
+ moveHint.textContent=pilotEntry.entry==='remove' ? 'Save removes the override.' :
+  selection.target.profile && !scope.profile_key && !selection.target.account ? 'Choose an account that can run this model.' : '';
  moveSubmit.disabled=true;
  if(selection.unchanged){
   moveHint.textContent='There are no changes to save.';
@@ -4191,7 +4197,7 @@ function openMoveDialog(button){
   refreshPilotMove();
  }else showAccountMove();
  moveDialog.showModal();positionMoveDialog();
- const focus=pilotEntry ? (pilotFields.hidden ? moveCancel : pilotFamily.disabled ? pilotModel : pilotFamily) :
+ const focus=pilotEntry ? (pilotFields.hidden ? moveCancel : pilotModel) :
   moveChoices.querySelector(':checked') ?? moveCancel;
  focus.focus({preventScroll:true});
  updates.abandon();
@@ -4347,6 +4353,7 @@ moveChoices.addEventListener('change',()=>{
   const family=account ? pilotAccountFamily(account) : pilotEntry.family;
   if(family && family!==pilotEntry.targetFamily){
    selectPilotFamily(family);
+   pilotEntry.profileEdited=true;
    refreshPilotMove();
    [...moveChoices.querySelectorAll('input')].find(input=>input.value===account)?.focus({preventScroll:true});
    return;
@@ -4358,12 +4365,11 @@ moveChoices.addEventListener('change',()=>{
  }
  updateMoveWhen();
 });
-pilotFamily?.addEventListener('change',()=>{
- pilotEntry.retry=null;
- selectPilotFamily(pilotFamily.value);
+pilotEffort?.addEventListener('change',()=>{
+ pilotEntry.account=moveChoices.querySelector(':checked:not(:disabled)')?.value;
+ pilotEntry.profileEdited=true;pilotEntry.retry=null;
  refreshPilotMove();
 });
-pilotEffort?.addEventListener('change',()=>{pilotEntry.retry=null;refreshPilotMove();});
 pilotModel?.addEventListener('click',()=>showModelOptions(pilotModel.value===pilotModel.defaultValue ? '' : pilotModel.value));
 pilotModel?.addEventListener('blur',closeModelOptions);
 pilotModel?.addEventListener('input',()=>showModelOptions(pilotModel.value));

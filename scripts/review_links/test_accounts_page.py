@@ -809,7 +809,9 @@ class AccountsPageTests(unittest.TestCase):
             self.test_document_jobs_show_local_counts_and_names_independently_of_the_peer.__name__,
             self.test_served_profile_dialog_uses_the_shared_account_frame.__name__,
             self.test_pilot_model_search_fits_the_next_dialog.__name__,
-            self.test_pilot_family_change_lists_its_accounts.__name__,
+            self.test_pilot_account_selects_its_family_default.__name__,
+            self.test_pilot_model_disables_incompatible_accounts.__name__,
+            self.test_pilot_move_without_model_edit_keeps_the_account_request.__name__,
             self.test_changed_profile_submits_each_when_choice.__name__,
             self.test_lost_now_result_blocks_scheduling_until_the_same_request_returns.__name__,
             self.test_workers_next_schedules_a_test_group_profile_change.__name__,
@@ -5279,9 +5281,9 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
 
     def pilot_form_fixture(self, *, duplicate_names: bool = False, include_workers_choice: bool = False,
                            delay_move_data: bool = False, pilot_workers: bool = False,
-                           mixed_showrunners: bool = False) -> str:
+                           mixed_showrunners: bool = False, all_targets: bool = False) -> str:
         self.write_login_notes("claude2", "codex1", "codex2")
-        if not include_workers_choice:
+        if not include_workers_choice or all_targets:
             self.write_login_notes("claude1", "claude3", "codex3")
         codex1 = replace(status_row("codex1"), tool="codex", weekly_left_percent=74)
         entries: tuple[next_moves.NextMove, ...] = (claude_move("units", "claude2"),)
@@ -5433,7 +5435,7 @@ window.fetch=async(path,options)=>{
  const flush=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
  const dialog=document.querySelector('[data-move-dialog]'), find=selector=>document.querySelector(selector);
  const field=selector=>dialog.querySelector(selector), visible=node=>Boolean(node?.getClientRects().length);
- const family=field('[data-pilot-family]'), model=field('[data-pilot-model]'), submit=field('[data-move-submit]');
+ const model=field('[data-pilot-model]'), submit=field('[data-move-submit]');
  const cancel=field('[data-move-cancel]'), title=field('#move-title'), preview=field('[data-move-preview]');
  const change=(select,value)=>{select.value=value;select.dispatchEvent(new Event('change',{bubbles:true}));};
  const key=(input,key)=>input.dispatchEvent(new KeyboardEvent('keydown',{key,bubbles:true,cancelable:true}));
@@ -5459,7 +5461,7 @@ window.fetch=async(path,options)=>{
   openNext().click();await flush();
   check(!dialog.open && !openRole(),'Next waits for the pilot roster.');
   releaseMoveData();await flush();
-  check(dialog.open && visible(family) && title.textContent==='Move units' && openRole(),
+  check(dialog.open && visible(model) && title.textContent==='Move units' && openRole(),
    'An early Next opens the pilot form when the roster arrives.');
   cancel.click();
   const baseline=openNext().outerHTML;
@@ -5472,8 +5474,8 @@ window.fetch=async(path,options)=>{
   ]){
    launch().click();
    check(dialog.open && dialog.querySelector('form')===form && dialog.hasAttribute('data-profile-mode') &&
-    submit.textContent==='Save' && title.textContent==='Move units' && visible(family) &&
-    family.value==='claude' && model.value==='claude-opus-5-5' &&
+    submit.textContent==='Save' && title.textContent==='Move units' && visible(model) &&
+    model.value==='claude-opus-5-5' &&
     field('[data-pilot-effort]').value==='high','Next and Move open the same form.');
    check([when('now'),when('reset'),when('percent'),percent,measure('all-models'),measure('fable')]
     .every(input=>visible(input) && !input.matches(':disabled')) && !visible(timingNote),
@@ -5494,11 +5496,11 @@ window.fetch=async(path,options)=>{
   check(openNext().outerHTML===baseline && !requests.length,
    'The account form uses no profile requests.');
   const open=openRole();open.focus();open.click();
-  check(dialog.open && title.textContent==='Move units' && family.value==='claude' &&
+  check(dialog.open && title.textContent==='Move units' &&
    model.value==='claude-opus-5-5' && visible(field('[data-move-accounts]')) &&
    visible(field('[data-move-when]')) && when('percent').checked && field('[name=target]:checked').value==='claude2',
    'Role Move opens the form with the saved account and timing.');
-  check(accountChoices().join(',')==='claude1,claude2,claude3,' &&
+  check(accountChoices().join(',')==='claude1,claude2,claude3,codex1,codex2,codex3,' &&
    field('[name=target][value=""]').closest('label').textContent.trim()==='No next move',
    'Role Move lists the current account and can clear the next move.');
   const priorTheme=document.documentElement.dataset.theme;
@@ -5528,15 +5530,15 @@ window.fetch=async(path,options)=>{
    visible(field('[data-move-scroll-cue]')),'The member list scrolls and shows its cue.');
   frameElement.style.width='390px';frameElement.style.height='490px';await flush();
   check(submit.getBoundingClientRect().bottom<=innerHeight,'The footer stays visible in a narrow viewport.');
-  check(visible(field('[data-move-accounts]')) && requests.at(-1).target.account==='claude1',
+  check(visible(field('[data-move-accounts]')) && requests.at(-1).target.account==='claude2',
    'A model change keeps the capacity list and includes the chosen account.');
-  change(family,'codex');choose('g62sl');await flush();
+  choose('g62sl');await flush();
   check(everyWhen(),'A family change offers every timing choice.');
   const quotas=[...dialog.querySelectorAll('[data-move-choices] .move-all')].map(row=>row.textContent);
-  check(accountChoices().join(',')==='codex1,codex2' && quotas.join(',')==='74.0%,42.0%' &&
-   field('[name=target]:checked')?.value==='codex1' && !submit.disabled &&
-   requests.at(-1).target.account==='codex1',
-   'The form lists eligible Codex accounts and previews the picker choice.');
+  check(accountChoices().join(',')==='claude1,claude2,claude3,codex1,codex2,codex3' &&
+   quotas.join(',')==='60.0%,60.0%,60.0%,74.0%,42.0%,0.0%' &&
+   !field('[name=target]:checked') && submit.disabled,
+   'The form keeps all accounts and clears an incompatible selection.');
   const capacityField=field('[data-move-accounts]');
   check(capacityField.scrollWidth===capacityField.clientWidth,'The capacity list fits the dialog width.');
   field('[name=target][value=codex2]').click();await flush();
@@ -5575,7 +5577,7 @@ window.fetch=async(path,options)=>{
   check(!dialog.open && requests.length===beforeMember,'Save sends no request for an unchanged member.');
   memberMove('test-unit-1').click();
   const keepAccount=field('[name=target][value=""]');
-  check(accountChoices().join(',')==='claude1,claude2,claude3,' &&
+  check(accountChoices().join(',')==='claude1,claude2,claude3,codex1,codex2,codex3,' &&
    keepAccount?.closest('label').textContent.trim()==='Keep current account',
    'Member Move offers Keep current account.');
   keepAccount?.click();choose('sonnt');await flush();
@@ -5595,18 +5597,19 @@ window.fetch=async(path,options)=>{
    'A member change keeps the role default and the other member.');
 
   memberMove('test-worker').click();
-  change(family,'claude');choose('fbl51');await flush();
-  check(accountChoices().join(',')==='claude2' && field('[name=target]:checked')?.value==='claude2' &&
+  choose('fbl51');await flush();
+  check(accountChoices().join(',')==='claude1,claude2,claude3,codex1,codex2,codex3,' &&
+   [...dialog.querySelectorAll('[name=target]:enabled')].map(input=>input.value).join(',')==='claude2' &&
    field('[data-move-accounts]').innerText.includes('68%') &&
-   field('[data-move-accounts]').innerText.includes('Fable'),'Fable lists only Fable capacity with its percent.');
+   field('[data-move-accounts]').innerText.includes('Fable'),'Fable enables only the account with Fable capacity.');
   cancel.click();
 
   const workers=find('[data-next-button][data-move-group=workers]');
   const posts=accountPosts.length, profileRequests=requests.length;
   workers.click();
   check(dialog.open && !dialog.hasAttribute('data-shared-move') && !dialog.hasAttribute('data-profile-mode') &&
-   !visible(family) && title.textContent==='Next move of workers','The workers line uses its next-choice controls.');
-  check(accountChoices().join(',')==='claude2,codex2,' && field('[name=target]:checked')?.value==='claude2',
+   !visible(model) && title.textContent==='Next move of workers','The workers line uses its next-choice controls.');
+  check(accountChoices().join(',')==='claude1,claude2,claude3,codex2,codex3,' && field('[name=target]:checked')?.value==='claude2',
    'The workers line offers both families and selects the legacy Claude account.');
   submit.click();
   check(!dialog.open && accountPosts.length===posts,'Save preserves the unchanged legacy choice.');
@@ -5662,7 +5665,8 @@ window.fetch=async(path,options)=>{
   const beforeCodexPosts=accountPosts.length;
   for(const launch of [openNext,openRole]){
    launch().click();await flush();
-   check(family.value==='codex' && model.value==='gpt-6.2-sol' && accountChoices().join(',')==='codex1,codex2' &&
+   check(model.value==='gpt-6.2-sol' &&
+    accountChoices().join(',')==='claude1,claude2,claude3,codex1,codex2,codex3' &&
     when('now').checked && !visible(when('percent')) && !visible(when('reset')) &&
     !visible(timingNote),'An unchanged Codex pilot keeps its account-only move.');
    field('[name=target][value=codex2]').click();await flush();
@@ -5677,7 +5681,8 @@ window.fetch=async(path,options)=>{
  await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
 })();
 </script>"""
-        page = self.pilot_form_fixture(duplicate_names=True, include_workers_choice=True, delay_move_data=True)
+        page = self.pilot_form_fixture(duplicate_names=True, include_workers_choice=True,
+                                       delay_move_data=True, all_targets=True)
         page = page.replace("</body>", probe + "</body>")
         reset = json.dumps((AT + timedelta(days=1)).isoformat())
         self.assertEqual(firefox_probe_results(page.replace("RESET", reset).encode()), [[]])
@@ -5690,7 +5695,7 @@ window.fetch=async(path,options)=>{
  const flush=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
  const dialog=document.querySelector('[data-move-dialog]'),field=selector=>dialog.querySelector(selector);
  const next=group=>document.querySelector('[data-next-button][data-move-group='+group+']');
- const family=field('[data-pilot-family]'),model=field('[data-pilot-model]'),effort=field('[data-pilot-effort]');
+ const model=field('[data-pilot-model]'),effort=field('[data-pilot-effort]');
  const list=field('#move-model-options'),active=()=>list.querySelector('[aria-selected=true]');
  const key=key=>model.dispatchEvent(new KeyboardEvent('keydown',{key,bubbles:true,cancelable:true}));
  const search=query=>{model.value=query;model.dispatchEvent(new Event('input',{bubbles:true}));};
@@ -5702,28 +5707,21 @@ window.fetch=async(path,options)=>{
   check(dialog.open && Math.abs(nextWidth-330)<1,'The account Next dialog width is '+nextWidth+' px.');
   field('[data-move-cancel]').click();
   next('units').click();await flush();
-  function checkFamilyWidth(name){
-   const sample=family.cloneNode(true);
-   sample.style.cssText='position:absolute;visibility:hidden;width:max-content';
-   family.after(sample);
-   const needed=sample.getBoundingClientRect().width;
-   sample.remove();
-   check(family.selectedOptions[0].textContent===name && family.getBoundingClientRect().width>=needed,
-    'The Family field fits '+name+' and the select arrow.');
-  }
-  checkFamilyWidth('Claude');
+  check(!field('[data-pilot-family]'),'The pilot has no Family field.');
+  model.click();
+  const names=[...list.children].map(row=>row.textContent);
+  check(names.includes('claude-opus-5-5') && names.includes('gpt-6.2-sol'),
+   'Model search offers both families.');
   search('opus');
   const match=new Range();
   match.selectNodeContents(active());
   check(new Set([...match.getClientRects()].map(rect=>rect.top)).size===1,
    'The Opus match fits on one line.');
-  family.value='codex';family.dispatchEvent(new Event('change',{bubbles:true}));
-  checkFamilyWidth('Codex');
-  const [familyBox,modelBox,effortBox]=[family,model,effort].map(input=>input.getBoundingClientRect());
+  key('Escape');
+  const [modelBox,effortBox]=[model,effort].map(input=>input.getBoundingClientRect());
   check(dialog.open && dialog.getBoundingClientRect().width===nextWidth &&
    dialog.scrollWidth===dialog.clientWidth,'The pilot dialog fits the account Next width.');
-  check(familyBox.top===modelBox.top && modelBox.top===effortBox.top &&
-   familyBox.right<modelBox.left && modelBox.right<effortBox.left,'The profile fields share one row.');
+  check(modelBox.top===effortBox.top && modelBox.right<effortBox.left,'The profile fields share one row.');
   const text=new Range();
   const nameWidth=Math.max(...[...field('[data-model-width]').children].map(name=>{
    text.selectNodeContents(name);return text.getBoundingClientRect().width;
@@ -5752,26 +5750,100 @@ window.fetch=async(path,options)=>{
         self.assertEqual(firefox_probe_results(page.replace("</body>", probe + "</body>").encode()), [[]])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
-    def test_pilot_family_change_lists_its_accounts(self) -> None:
+    def test_pilot_account_selects_its_family_default(self) -> None:
         probe = r"""<script>
 (async()=>{
  const failures=[],check=(ok,words)=>{if(!ok) failures.push(words);};
+ const flush=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
  const dialog=document.querySelector('[data-move-dialog]'),field=selector=>dialog.querySelector(selector);
- const family=field('[data-pilot-family]'),model=field('[data-pilot-model]'),effort=field('[data-pilot-effort]');
- const change=value=>{family.value=value;family.dispatchEvent(new Event('change',{bubbles:true}));};
- const labels=()=>[...dialog.querySelectorAll('[data-move-choices] .move-name')].map(row=>row.textContent).join(',');
+ const model=field('[data-pilot-model]'),effort=field('[data-pilot-effort]');
+ const select=account=>field('[name=target][value='+account+']').click();
  try{
-  await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+  await flush();
   document.querySelector('[data-next-button][data-move-group=units]').click();
-  check(dialog.open && family.value==='claude' && labels()==='claude1,claude2,claude3',
-   'Next opens with the Claude accounts.');
-  change('codex');
-  check(model.value==='gpt-6.2-astra' && effort.value==='xhigh' && labels()==='codex1,codex2',
-   'Changing to Codex selects its first model and shows its accounts at once.');
-  change('claude');
-  check(model.value==='claude-opus-5-5' && effort.value==='high' && labels()==='claude1,claude2,claude3',
-   'Changing back selects the Claude role default and shows the Claude accounts at once.');
-  check(!submits.length && !accountPosts.length,'Changing Family does not submit a move.');
+  check(model.value==='claude-opus-5-5' && effort.value==='high','Next opens with the current Claude profile.');
+  select('codex1');
+  check(model.value==='gpt-6.2-astra' && effort.value==='xhigh','A Codex account selects its default profile.');
+  select('codex2');
+  check(model.value==='gpt-6.2-astra' && effort.value==='xhigh','A same-family account keeps the model and effort.');
+  select('codex1');await flush();
+  field('[data-move-submit]').click();await flush();
+  check(!dialog.open && submits.length===1 && !accountPosts.length &&
+   submits[0].target.profile==='codex:astra:xhigh' && submits[0].target.account==='codex1',
+   'Save sends the default Codex profile and account without a manual model choice.');
+ }catch(error){failures.push(String(error));}
+ await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>"""
+        page = self.pilot_form_fixture()
+        self.assertEqual(firefox_probe_results(page.replace("</body>", probe + "</body>").encode()), [[]])
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
+    def test_pilot_model_disables_incompatible_accounts(self) -> None:
+        probe = r"""<script>
+(async()=>{
+ const failures=[],check=(ok,words)=>{if(!ok) failures.push(words);};
+ const flush=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+ const dialog=document.querySelector('[data-move-dialog]'),field=selector=>dialog.querySelector(selector);
+ const model=field('[data-pilot-model]'),save=field('[data-move-submit]');
+ const radios=()=>[...dialog.querySelectorAll('[name=target]')].filter(input=>input.value);
+ const choose=query=>{
+  model.value=query;model.dispatchEvent(new Event('input',{bubbles:true}));
+  model.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true}));
+ };
+ try{
+  await flush();
+  document.querySelector('[data-next-button][data-move-group=units]').click();
+  choose('g62sl');
+  check(radios().map(row=>row.value).join(',')==='claude1,claude2,claude3,codex1,codex2,codex3',
+   'All six accounts stay visible.');
+  check(radios().filter(row=>row.disabled).map(row=>row.value).join(',')==='claude1,claude2,claude3,codex3' &&
+   radios().filter(row=>row.disabled).every(row=>getComputedStyle(row.closest('label')).opacity==='0.5'),
+   'The form dims incompatible accounts and disables their radios.');
+  field('[name=target][value=claude2]').click();
+  check(!field('[name=target]:checked') && save.disabled && !requests.length,
+   'The form clears an incompatible selection and blocks Save.');
+  field('[name=target][value=codex2]').click();await flush();
+  check(!save.disabled && JSON.stringify(requests.at(-1).target)==='{"profile":"codex:sol:high","account":"codex2"}',
+   'A compatible account and the selected model form the request.');
+  choose('g62astra');await flush();
+  check(field('[name=target]:checked')?.value==='codex2','A compatible account stays selected.');
+  choose('fbl51');await flush();
+  check(radios().filter(row=>!row.disabled).map(row=>row.value).join(',')==='claude2' &&
+   !field('[name=target]:checked') && save.disabled,'Fable checks capacity within the Claude family.');
+  choose('opus');
+  const effort=field('[data-pilot-effort]');
+  effort.value='high';effort.dispatchEvent(new Event('change',{bubbles:true}));
+  await flush();
+  check(radios().filter(row=>row.disabled).map(row=>row.value).join(',')==='claude1',
+   'The account form disables only the current account after restoring the profile.');
+  field('[name=target][value=claude3]').click();field('[name=when][value=now]').click();
+  save.click();await flush();
+  check(!dialog.open && !submits.length && accountPosts.at(-1)?.move_now==='claude3',
+   'Save uses the account request after restoring the current profile.');
+ }catch(error){failures.push(String(error));}
+ await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>"""
+        page = self.pilot_form_fixture()
+        self.assertEqual(firefox_probe_results(page.replace("</body>", probe + "</body>").encode()), [[]])
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
+    def test_pilot_move_without_model_edit_keeps_the_account_request(self) -> None:
+        probe = r"""<script>
+(async()=>{
+ const failures=[],check=(ok,words)=>{if(!ok) failures.push(words);};
+ const flush=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+ const dialog=document.querySelector('[data-move-dialog]'),field=selector=>dialog.querySelector(selector);
+ try{
+  await flush();
+  document.querySelector('[data-next-button][data-move-group=units]').click();
+  check(['claude2','claude3','codex1','codex2','codex3'].every(label=>
+   !field('[name=target][value='+label+']').disabled),'The model does not disable any destination at open.');
+  field('[name=target][value=claude3]').click();field('[name=when][value=now]').click();
+  field('[data-move-submit]').click();await flush();
+  check(!dialog.open && JSON.stringify(accountPosts.at(-1))==='{"group":"units","move_now":"claude3"}' &&
+   !requests.length,'Save sends the existing account request when Model and Effort are untouched.');
  }catch(error){failures.push(String(error));}
  await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
 })();
@@ -5799,19 +5871,17 @@ window.fetch=async(path,options)=>{
   await flush();
   for(const [when,measure,expected,words] of cases){
    document.querySelector('[data-next-button][data-move-group=units]').click();
-   const family=field('[data-pilot-family]');
-   family.value='codex';family.dispatchEvent(new Event('change',{bubbles:true}));
    const model=field('[data-pilot-model]');
    model.value='g62sl';model.dispatchEvent(new Event('input',{bubbles:true}));
    model.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true}));
-   check(!field('[name=target][value=codex3]'),'Now omits the exhausted account.');
+   check(field('[name=target][value=codex3]').disabled,'Now disables the exhausted account.');
    field('[name=target][value=codex1]').click();
    const percent=field('[name=percent]');
    percent.value='7';
    field('[name=measure][value='+measure+']').click();
    field('[name=when][value='+when+']').click();
    await flush();
-   if(when!=='now') check(field('[name=target][value=codex3]'),'Scheduling offers the exhausted account.');
+   if(when!=='now') check(field('[name=target][value=codex3]').disabled,'Timing keeps the model constraint.');
    check(field('[data-move-hint]').textContent===summary+words,'Show the '+when+' summary.');
    field('[data-move-submit]').click();await flush();
    const applied=submits.at(-1);
@@ -5821,11 +5891,10 @@ window.fetch=async(path,options)=>{
   check(submits.length===4 && !accountPosts.length,'Use only the profile requests.');
   members.filter(member=>member.role==='unit').forEach(member=>{member.account='claude2';});
   document.querySelector('[data-next-button][data-move-group=units]').click();
-  const family=field('[data-pilot-family]');
-  family.value='codex';family.dispatchEvent(new Event('change',{bubbles:true}));
   const model=field('[data-pilot-model]');
   model.value='g62sl';model.dispatchEvent(new Event('input',{bubbles:true}));
   model.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true}));
+  field('[name=target][value=codex1]').click();
   field('[name=when][value=percent]').click();await flush();
   check(field('[data-move-source]').textContent==='claude1','Use the selected group account instead of the member pin.');
   loseSchedule=true;field('[data-move-submit]').click();await flush();
@@ -5857,8 +5926,6 @@ window.fetch=async(path,options)=>{
  try{
   await flush();
   document.querySelector('[data-next-button][data-move-group=units]').click();
-  const family=field('[data-pilot-family]');
-  family.value='codex';family.dispatchEvent(new Event('change',{bubbles:true}));
   const model=field('[data-pilot-model]');
   model.value='g62sl';model.dispatchEvent(new Event('input',{bubbles:true}));
   model.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true}));
@@ -5900,11 +5967,10 @@ window.fetch=async(path,options)=>{
   await flush();
   document.querySelector('[data-next-button][data-move-group=workers]').click();
   check(field('#move-title').textContent==='Move workers','Next opens the test workers form.');
-  const family=field('[data-pilot-family]');
-  family.value='claude';family.dispatchEvent(new Event('change',{bubbles:true}));
   const model=field('[data-pilot-model]');
   model.value='fbl51';model.dispatchEvent(new Event('input',{bubbles:true}));
   model.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true}));
+  field('[name=target][value=claude2]').click();
   const fable=field('[name=measure][value=fable]');
   check(fable.disabled && !fable.getClientRects().length && field('[name=measure][value=all-models]').checked,
    'A Codex source offers only all models.');
@@ -5937,7 +6003,8 @@ window.fetch=async(path,options)=>{
             replace(status_row("codex2"), tool="codex", roles=("spare",), role_counts=(accounts.NoRoleCount(),)),
         ), (), (), timezone.utc, AT, first_next_moves=first_moves(
             next_moves.ClaudeGroupMove(f"{prefix}-saved-move", "units", 4.5, 0, "claude2", AT)))
-        with (patch.dict(os.environ, {"STAFF_FILE": str(registry)}),
+        with (patch.dict(os.environ, {"STAFF_FILE": str(registry),
+                                     moves.PROFILE_PILOT_REGISTRY_ENV: os.environ["MODELS_CONFIG_FILE"]}),
               patch.object(accounts, "read_status", return_value=reading)):
             models = Path(os.environ["MODELS_CONFIG_FILE"])
             _ = models.write_text(profiles.format(effort="xhigh"), encoding="utf-8")
