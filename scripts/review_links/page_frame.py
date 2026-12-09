@@ -524,20 +524,30 @@ SAVE_TIMEOUT_SCRIPT = r'''function saveTimeoutWords(error,seconds=pageRequestSec
 '''
 # The HTML parser discards an incomplete marker start tag.
 STUDIO_DETAIL_END = '<meta data-studio-detail-complete="">'
-DETAIL_END_SCRIPT = '\nconst studioDetailEnd=' + json.dumps(STUDIO_DETAIL_END) + r''';
+_DETAIL_END = STUDIO_DETAIL_END.encode()
+_DETAIL_BODY_START = b'<body>'
+_DETAIL_SUFFIX = _DETAIL_BODY_START + _DETAIL_END
+DETAIL_END_SCRIPT = ('\nconst studioDetailEnd=' + json.dumps(STUDIO_DETAIL_END)
+                     + ';\nconst studioDetailSuffix=' + json.dumps(_DETAIL_SUFFIX.decode()) + r''';
 function hasDetailEnd(text){return text.endsWith(studioDetailEnd);}
 async function readCompleteDetail(response,unavailable){
  const text=await response.text();
  if(!hasDetailEnd(text)) throw new Error(unavailable);
- return text.slice(0,-studioDetailEnd.length);
+ const suffix=text.endsWith(studioDetailSuffix) ? studioDetailSuffix : studioDetailEnd;
+ return text.slice(0,-suffix.length);
 }
-'''
+''')
 
 
 def complete_detail(content: bytes) -> bytes:
     """Mark the end of a complete HTML response."""
-    end = STUDIO_DETAIL_END.encode()
-    return content if content.endswith(end) else content + end
+    if content.endswith(_DETAIL_SUFFIX):
+        return content
+    trimmed = content.rstrip(b' \t\r\n\f')
+    if trimmed.endswith(_DETAIL_END):
+        content = trimmed[:-len(_DETAIL_END)].removesuffix(_DETAIL_BODY_START) + content[len(trimmed):]
+    # A body start keeps the marker in the body of a title-only page.
+    return content + _DETAIL_SUFFIX
 
 
 TYPING_QUIET_SCRIPT = r'''function pageTypingPause(seconds){

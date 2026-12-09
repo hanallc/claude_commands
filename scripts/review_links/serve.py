@@ -2215,8 +2215,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             headers = self.gzip_headers() if file.suffix.lower() in GZIP_FILE_SUFFIXES else {}
             compressed = "Content-Encoding" in headers
             encoding = "-gzip" if compressed else ""
-            # The marked HTML has a different ETag from the file served without the marker.
-            representation = "-html-end" if is_html else ""
+            # Use a new ETag for HTML with the marker in the body.
+            representation = "-html-body-end" if is_html else ""
             etag = (f'"{stat.st_dev:x}-{stat.st_ino:x}-{stat.st_size:x}'
                     f'-{stat.st_mtime_ns:x}-{stat.st_ctime_ns:x}{representation}{encoding}"')
             modified = stat.st_mtime_ns // 1_000_000_000

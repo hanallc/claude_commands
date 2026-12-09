@@ -8861,16 +8861,18 @@ addEventListener('DOMContentLoaded', async () => {
 
     def test_console_html_accepts_wildcard_unless_gzip_is_excluded(self) -> None:
         marker = page_frame.STUDIO_DETAIL_END.encode()
-        page = b"<main><h1>The List</h1></main>" + marker
+        html_body = b"<main><h1>The List</h1></main>"
+        page = html_body + marker + b"\n"
+        expected = html_body + b"\n<body>" + marker
         with patch.object(list_page, "render", return_value=page):
             reply = self.request(studio_page.PAGE_PATH, headers={"Accept-Encoding": "identity;q=0, *;q=1"})
             refused = self.request(studio_page.PAGE_PATH, headers={"Accept-Encoding": "*;q=1, gzip;q=0"})
         self.assertEqual(reply.status, 200)
         self.assertEqual(reply.headers.get("content-encoding"), "gzip")
         self.assertEqual(reply.headers.get("vary"), "Accept-Encoding")
-        self.assertEqual(gzip.decompress(reply.body), page)
+        self.assertEqual(gzip.decompress(reply.body), expected)
         self.assertNotIn("content-encoding", refused.headers)
-        self.assertEqual(refused.body, page)
+        self.assertEqual(refused.body, expected)
 
     def test_review_attachment_errors_use_gzip(self) -> None:
         path = review_page.ATTACHMENT_PATH
@@ -21548,9 +21550,14 @@ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,d
 
     def test_flat_and_legacy_snapshot_urls_both_keep_serving_their_files(self) -> None:
         unmarked = b"<title>Review snapshot</title>"
-        marked = unmarked + page_frame.STUDIO_DETAIL_END.encode()
-        for folder, content in (("k3x9qa", unmarked), ("da928300/20261029T151117462923Z-review-46806d56e97e", marked)):
+        marker = page_frame.STUDIO_DETAIL_END.encode()
+        legacy = unmarked + marker + b"\n"
+        for folder, content, trailing in (
+            ("k3x9qa", unmarked, b""),
+            ("da928300/20261029T151117462923Z-review-46806d56e97e", legacy, b"\n"),
+        ):
             with self.subTest(folder=folder):
+                marked = unmarked + trailing + b"<body>" + marker
                 snapshot = self.root / folder
                 snapshot.mkdir(parents=True)
                 _ = (snapshot / "draft.html").write_bytes(content)
@@ -21558,7 +21565,7 @@ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,d
                 identity = self.request(path)
                 self.assertEqual((identity.status, identity.body), (200, marked))
                 self.assertEqual(identity.headers["content-length"], str(len(marked)))
-                old_etag = identity.headers["etag"].replace("-html-end", "")
+                old_etag = identity.headers["etag"].replace("-html-body-end", "-html-end")
                 self.assertEqual(self.request(path, headers={"If-None-Match": old_etag}).status, 200)
                 encoding = {"Accept-Encoding": "gzip"}
                 reply = self.request(path, headers=encoding)

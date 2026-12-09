@@ -6930,7 +6930,7 @@ window.fetch=()=>new Promise(resolve=>{
         _ = the_list.link(MORTY.id, item.id, (review_items.investigation_record_key(review),), source="morty")
         with self.studio_review_server() as origin:
             _ = (self.root / "reviews" / "snapshot.html").write_bytes(
-                b'<!doctype html><title>Snapshot</title><main><h1>Review snapshot</h1></main>')
+                b'<!doctype html><title>Review snapshot</title>')
             self.open_studio_review_fixture(origin)
             self.studio_review_check(r"""
  const link=()=>row(1)?.querySelector('a[data-list-review-card]');
@@ -6940,9 +6940,9 @@ window.fetch=()=>new Promise(resolve=>{
  const loaded=new Promise(resolve=>frame.addEventListener('load',resolve,{once:true}));
  frame.contentWindow.location.href='/snapshot.html';
  await loaded;
- const title=frame.contentDocument?.querySelector('h1');
+ const doc=frame.contentDocument;
  check(dialog.open && frame.isConnected && getComputedStyle(frame).visibility==='visible' &&
-   title?.textContent==='Review snapshot' && title.getClientRects().length,
+   doc?.title==='Review snapshot' && doc.body?.lastElementChild?.matches('meta[data-studio-detail-complete]'),
    'The static snapshot stays visible in the Review frame.');
  check(row(1).querySelector('[data-record-link-notice]').hidden &&
    document.querySelector('[data-review-refresh-error]').hidden,
