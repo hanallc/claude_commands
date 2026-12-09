@@ -2955,6 +2955,27 @@ def record_commits(merge: str, commits: Sequence[Commit], covered: Collection[st
     return found
 
 
+def close_confirmed_hidden(path: Path, written: Iterable[str], merge: str, production: Path, day: date) -> None:
+    """List 2607: a No visible change entry that its reviewer confirmed goes to Reviewed as a closed entry."""
+    from scripts.production import delivery_store
+
+    confirmed = [saved for saved in delivery_store.records_for_merge(merge)
+                 if saved.no_visible_change is not None and saved.no_visible_change.reviewer]
+    for markdown in written:
+        cells = _cells(markdown)
+        if len(cells) < 2 or not _plain(cells[1]).startswith(delivery_store.NO_VISIBLE_CHANGE):
+            continue
+        for saved in confirmed:
+            hidden = saved.no_visible_change
+            if hidden is None or _plain(cells[1]) != _record_cell(f"{delivery_store.NO_VISIBLE_CHANGE}: {hidden.reason}"):
+                continue
+            if not re.search(rf"\b{saved.item}\b", markdown):
+                continue
+            _ = record_verdict(path, cells[0], f"works: {delivery_store.NO_VISIBLE_CHANGE}, confirmed by {hidden.reviewer}",
+                               day, production)
+            break
+
+
 def named_work_items(messages: Iterable[str], subjects: Iterable[str]) -> frozenset[str]:
     """Items named by trailers or review lines, else by List N in the subjects (List 2607)."""
     named = _checkpoint_explicit_items(messages)
@@ -5738,6 +5759,7 @@ def _scan_ready_rows(repo: Path, production: Path, merge_branch: str, review_lis
             except (ChangeReviewError, OSError, UnicodeError) as error:
                 raise ReviewListWriteFailed(path, rows, error) from error
             rows.extend(WrittenReviewRow(target, row) for row in written)
+            close_confirmed_hidden(target, written, merge, production, stamp.date())
     if isinstance(selection, CompletedStep) and not matched_step:
         raise ChangeReviewError(f"{selection.merged}: no change waits for step {selection.step!r}; no row added")
     return rows

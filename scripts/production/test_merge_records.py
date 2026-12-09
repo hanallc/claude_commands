@@ -6,6 +6,7 @@ import os
 import subprocess
 import tempfile
 import unittest
+from datetime import date
 from pathlib import Path
 from typing import cast, override
 from unittest import mock
@@ -183,6 +184,18 @@ class MergeRecordTests(unittest.TestCase):
         line = found.message.splitlines()[-1]
         self.assertEqual(line, f"Change-Review: work for List 12 (merge {merge[:10]}) | {delivery_store.ENTRY_CHECK} | "
                                + f"{delivery_store.ENTRY_SEE} | item L12 | image abc123")
+
+    def test_a_confirmed_hidden_entry_closes_as_reviewed(self) -> None:
+        source, merge = self.unit_merge("runner work\n\nChange-Review: none — test runner only", phase="l14")
+        _ = merge_records.record_delivery(self.repo, DeliveryKind.MERGE, source, f"{merge}^1", merge, "main", phase="l14")
+        _ = merge_records.confirm_no_visible_change(source, "L14", "test runner only", "astra")
+        rows = [f"| C7 | {delivery_store.NO_VISIBLE_CHANGE}: test runner only | {delivery_store.HIDDEN_CHECK} | L14 |",
+                "| C8 | Clear numbers | Open the page | L15 |"]
+        with mock.patch.object(change_review, "record_verdict") as verdict:
+            change_review.close_confirmed_hidden(self.root / "list.md", rows, merge, self.root, date(2026, 12, 9))
+        verdict.assert_called_once_with(self.root / "list.md", "C7",
+                                        f"works: {delivery_store.NO_VISIBLE_CHANGE}, confirmed by astra",
+                                        date(2026, 12, 9), self.root)
 
     def test_a_failed_picture_still_gives_the_entry(self) -> None:
         source, merge = self.unit_merge("work for List 13")
