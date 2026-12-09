@@ -11,7 +11,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Collection, Generator, Sequence
-from contextlib import ExitStack, contextmanager, suppress
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from hashlib import sha256
@@ -1045,7 +1045,7 @@ def _write_profile_submission(saved: ProfileSubmission) -> None:
 
 @contextmanager
 def claim_profile_submission(request_id: str, inputs: str, preview_id: str, preview: str, *, operation_id: str = "",
-                             digest: bool = False
+                             digest: bool = False, admission: AbstractContextManager[None] | None = None
                              ) -> Generator[ProfileSubmission]:
     """Claim one submission and release the filesystem lock before executing it."""
     path = _profile_submission_path(request_id)
@@ -1058,7 +1058,8 @@ def claim_profile_submission(request_id: str, inputs: str, preview_id: str, prev
             if saved.owner is not None and _claim_owner_is_live(saved.owner):
                 raise ValueError("the profile move request is in progress")
             saved = replace(saved, owner=own_claim_owner())
-            _write_profile_submission(saved)
+            with admission if admission is not None else nullcontext():
+                _write_profile_submission(saved)
     try:
         yield saved
     finally:

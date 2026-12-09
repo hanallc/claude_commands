@@ -426,6 +426,7 @@ class ReviewLinksServerTests(unittest.TestCase):
             self.test_served_accounts_form_retries_named_removal_after_failed_receipt_write.__name__,
             self.test_served_accounts_form_retries_pending_removal_after_reload.__name__,
             self.test_accounts_http_shows_the_test_pin_cleanup_failure.__name__,
+            self.test_accounts_http_saves_and_cancels_a_queued_profile.__name__,
         )
         if worker_move or profile_form or self._testMethodName in (
             self.test_accounts_post_saves_and_clears_a_producers_next_move.__name__,
@@ -19141,8 +19142,9 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
             return cast(dict[str, object], json.loads(response.read()))
 
     def accounts_move_preview(self, scope: dict[str, str], target: Mapping[str, object], *,
-                              port: int | None = None) -> dict[str, object]:
-        fields: dict[str, object] = {"action": "preview", "scope": scope, "target": dict(target), "request_id": uuid4().hex}
+                              port: int | None = None, scheduled: bool = False) -> dict[str, object]:
+        request_id = ("timed-" if scheduled else "") + uuid4().hex
+        fields: dict[str, object] = {"action": "preview", "scope": scope, "target": dict(target), "request_id": request_id}
         status, preview = self.accounts_move_post(fields, port=port)
         self.assertEqual(status, 200, preview)
         self.assertEqual(preview["request_id"], fields["request_id"])
@@ -19155,7 +19157,6 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         from scripts.lib.test_models_registry import write_registry
         from scripts.review_links.test_accounts_page import status_row
 
-        self.accounts_form_config(Path(os.environ["CONF_DIR"]))
         registry = self.root / "pilot.conf"
         _ = write_registry(registry, {"roles": {"unit.model": "claude:opus:high"}},
                            base_text=MODEL_CONFIG_FIXTURE + APPROVED_MODEL_PROFILES)
@@ -19164,11 +19165,10 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         prefix = f"i1716-{uuid4().hex[:12]}-5"
         parent = fixture_member("showrunner", name=prefix + "-parent")
         director = fixture_member("unit", name=prefix + "-director", parent=parent.id)
-        _ = staff.set_home(director.id, staff.SessionHome(self.root / ".claude1"))
+        _ = staff.set_home(director.id, staff.SessionHome(self.root / ".claude2"))
         reading = accounts.StatusReading((replace(status_row("claude1"), selected_roles=("units",), read_at=now),
                                          replace(status_row("codex2"), tool="codex", resets_at=reset, read_at=now)),
                                          (), (), timezone.utc, now)
-        choice = accounts.PickReason("codex2", accounts.NoWindow(), accounts.NoWindow(), "picked", has_room=True)
         routes = role_map.RoleMap(role_map.StoredGroupSelections(units="claude1"), "codex2")
         queue = self.root / "next_moves.json"
         with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
@@ -19176,7 +19176,8 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
               patch.object(next_moves, "next_moves_file", return_value=queue),
               patch.object(accounts, "read_status", return_value=reading),
               patch.object(accounts, "read_authoritative_role_map", return_value=routes),
-              patch.object(accounts, "profile_account_capacity", return_value=accounts.ProfileAccountCapacity("codex2", (choice,))),
+              patch.object(accounts, "validate_workers_move_target") as destination,
+              patch.object(accounts, "profile_account_capacity", return_value=accounts.ProfileAccountCapacity("", ())),
               patch.object(accounts, "apply_move", side_effect=AssertionError("Scheduling started a move.")),
               patch.dict(os.environ, {"HOME": str(self.root), "MODELS_CONFIG_FILE": str(registry),
                                      moves.PROFILE_PILOT_REGISTRY_ENV: str(registry)})):
@@ -19184,7 +19185,9 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
             target = {"profile": "codex:sol:high", "account": "codex2"}
             wrong_reset = (reset + timedelta(hours=1)).isoformat()
             before = registry.read_bytes()
-            submit = self.accounts_move_preview(scope, target)
+            immediate = self.accounts_move_preview(scope, target)
+            self.assertEqual(self.accounts_move_post({**immediate, "when": {"reset": reset.isoformat()}})[0], 409)
+            submit = self.accounts_move_preview(scope, target, scheduled=True)
             status, reply = self.accounts_move_post({**submit, "when": {"reset": wrong_reset}})
             self.assertEqual(status, 409, reply)
             status, reply = self.accounts_move_post({**submit,
@@ -19192,11 +19195,21 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
             self.assertEqual(status, 400, reply)
             self.assertIn("requires a Claude source", str(reply["reason"]))
             self.assertEqual(next_moves.read_profile_next_moves(), ())
-            for trigger in ({"reset": reset.isoformat()}, {"source": "claude1", "percent": 5, "measure": "fable"}):
+            group_submit = self.accounts_move_preview({"role": "unit"}, target, scheduled=True)
+            status, reply = self.accounts_move_post({**group_submit,
+                "when": {"source": "claude2", "percent": 5, "measure": "fable"}})
+            self.assertEqual(status, 409, reply)
+            self.assertIn("source account", str(reply["reason"]))
+            for trigger, scheduled_submit in (
+                    ({"reset": reset.isoformat()}, submit),
+                    ({"source": "claude1", "percent": 5, "measure": "fable"}, group_submit),
+                    ({"source": "claude2", "percent": 5, "measure": "fable"},
+                     self.accounts_move_preview(scope, target, scheduled=True))):
                 with self.subTest(trigger=trigger):
-                    request = {**submit, "when": trigger}
+                    request = {**scheduled_submit, "when": trigger}
                     self.assertEqual(self.accounts_move_post(request), (200, {"state": "scheduled"}))
                     self.assertEqual(self.accounts_move_post(request), (200, {"state": "scheduled"}))
+                    self.assertEqual(self.accounts_move_post(scheduled_submit)[0], 409)
                     saved, = next_moves.read_profile_next_moves()
                     self.assertEqual(saved.trigger, next_moves.parse_profile_trigger(trigger))
                     self.assertEqual(saved.target, moves.ProfileMoveTarget("sol", "high", "codex2"))
@@ -19206,6 +19219,8 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
                     self.assertEqual(self.accounts_move_post({"action": "cancel-profile-next", "request_id": saved.id}),
                                      (200, {"state": "saved"}))
                     self.assertEqual(next_moves.read_profile_next_moves(), ())
+                    self.assertEqual(self.accounts_move_post(request)[0], 409)
+            destination.assert_called_with("codex2")
             self.assertEqual(registry.read_bytes(), before)
 
     def test_accounts_http_refuses_invalid_json_submissions(self) -> None:

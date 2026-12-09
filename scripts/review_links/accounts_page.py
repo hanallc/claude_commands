@@ -930,7 +930,8 @@ FABLE_DIM_TITLE = "Dimmed: this account has {limit}% or less left."
 def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, list[accounts.BoardRow]],
                     labels: dict[str, accounts.BoardSpan], alerts: Mapping[str, QuotaAlert],
                     colors: Mapping[str, str],
-                    role_arrivals: Sequence[run_out.RoleArrival], *, pilot_groups: Sequence[str] = ()) -> str:
+                    role_arrivals: Sequence[run_out.RoleArrival], *, pilot_groups: Sequence[str] = (),
+                    pilot_enabled: bool = False) -> str:
     settings = conf.read("accounts")
     fable_dim_left = conf.read("review_links").whole(FABLE_DIM_LEFT_KEY)
     now = reading.checked_at
@@ -950,6 +951,7 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
         for lines in rows_by_account.values() for line in lines)
     targets: list[MoveTarget] = []
     workers_targets: list[MoveTarget] = []
+    scheduled_targets: list[MoveTarget] = []
     for label, lines in rows_by_account.items():
         row, cells = facts[label], lines[0]["cells"]
         dot = "Current reading" if cells["dot"][0]["tone"] == "success" else "Reading unavailable or stale"
@@ -1036,7 +1038,8 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
         color = accounts.account_color(labels[label].get("color", ""))
         weekly_reset = row.resets_at if isinstance(row.resets_at, datetime) and row.resets_at > now else None
         workers_target = workers_picker and accounts.has_move_target(label, row.tool)
-        if row.tool == "claude" or workers_target:
+        scheduled_target = pilot_enabled and (workers_target or accounts.has_move_target(label, row.tool))
+        if row.tool == "claude" or workers_target or scheduled_target:
             target: MoveTarget = (label, "".join(span["text"] for span in left_spans),
                                   color.css if isinstance(color, accounts.AccountColor) else "", left_tone,
                                   fable_left if row.tool == "claude" else "",
@@ -1047,6 +1050,8 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
                 targets.append(target)
             if workers_target:
                 workers_targets.append(target)
+            if scheduled_target:
+                scheduled_targets.append(target)
         name = _spans(cells["label"], title=_account_login_title(row.login))
         account_start = (
             _cell(f'<span title="{dot}" aria-label="{dot}">{_spans(cells["dot"])}</span>')
@@ -1079,6 +1084,7 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
     steps = "".join(f"<li>{html.escape(note.removeprefix('* '))}</li>" for note in reading.hand_steps)
     targets_json = html.escape(json.dumps(targets), quote=True)
     workers_targets_json = html.escape(json.dumps(workers_targets), quote=True)
+    scheduled_targets_json = html.escape(json.dumps(scheduled_targets), quote=True)
     first = reading.first_next_moves
     percent = next_moves.format_next_move_percent(next_moves.console_next_move_percent())
     # A reset entry offers the configured percent for the percent choice.
@@ -1110,6 +1116,7 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
                        attributes=(f' data-detail-columns="{ACCOUNT_DETAIL_COLUMNS}"'
                                    + f' data-move-percent="{percent}" data-move-targets="{targets_json}"'
                                    + f' data-workers-targets="{workers_targets_json}" data-next-settings="{settings_json}"'
+                                   + f' data-scheduled-targets="{scheduled_targets_json}"'
                                    + pilot_next),
                        after=f'<h2>Steps for you</h2><ul class="hand-steps">{steps}</ul>' if steps else "")
 
@@ -1516,7 +1523,7 @@ def _document_role_row(row: accounts.StatusRow, observed: accounts.LocalRoleSess
 
 def _board(reading: accounts.StatusReading, alerts: Mapping[str, QuotaAlert] | None,
            role_arrivals: Sequence[run_out.RoleArrival], context: RoleContextWindows | RoleCountsOnly, *,
-           pilot_groups: Sequence[str] = ()) -> str:
+           pilot_groups: Sequence[str] = (), pilot_enabled: bool = False) -> str:
     lines = accounts.status_board(reading, include_empty_total=True)["rows"]
     rows_by_account: dict[str, list[accounts.BoardRow]] = {}
     labels: dict[str, accounts.BoardSpan] = {}
@@ -1534,7 +1541,8 @@ def _board(reading: accounts.StatusReading, alerts: Mapping[str, QuotaAlert] | N
     selected = {row.label: row.selected_roles for row in reading.rows}
     colors = accounts.role_colors()
     samples = role_activity.read(reading.checked_at)
-    return (_accounts_table(reading, rows_by_account, labels, alerts or {}, colors, role_arrivals, pilot_groups=pilot_groups)
+    return (_accounts_table(reading, rows_by_account, labels, alerts or {}, colors, role_arrivals,
+                            pilot_groups=pilot_groups, pilot_enabled=pilot_enabled)
             + _roles_table(reading, groups, labels, selected, lines[-1], colors, samples, context))
 
 
@@ -2248,7 +2256,10 @@ def _pilot_next_groups(record: staff.StaffSnapshot, snapshot: models_registry.Re
         snapshot.path, snapshot.text, registry_rows.configuration_rows(snapshot.text), frozen_catalog=True)
     ready: list[str] = []
     for role, group, _, _ in moves.PROFILE_ROLES:
-        if groups[group] != 1 or not any(moves.is_test_profile_member(row, role) for row in record.rows):
+        if groups[group] != 1 or role not in ("unit", "showrunner", "producer"):
+            continue
+        members = staff.active(record, role)
+        if not members or not all(moves.is_test_profile_member(row, role) for row in members):
             continue
         owner = models_registry.resolve_profile_owner(role, "", record)
         try:
@@ -2275,8 +2286,9 @@ def page(*, document_jobs: accounts.LocalRoleSessions | staff.StaffSnapshot | Do
         reading = accounts.read_status(source=accounts.StoredUsageOnly(), include_models=True, include_upcoming_move_lines=False)
     private_move = serve_move_form or not isinstance(document_jobs, DocumentJobDisplay) or isinstance(profile_revision, int)
     record = document_jobs if isinstance(document_jobs, staff.StaffSnapshot) else None
+    pilot_enabled = serve_move_form and moves.is_profile_pilot_registry(snapshot.path)
     pilot_groups = (_pilot_next_groups(record if record is not None else staff.initial_snapshot(), snapshot)
-                    if serve_move_form and moves.is_profile_pilot_registry(snapshot.path) else ())
+                    if pilot_enabled else ())
     if record is not None:
         document_jobs = _move_form_document_jobs(reading, record)
     if isinstance(document_jobs, accounts.LocalRoleSessions):
@@ -2296,7 +2308,8 @@ def page(*, document_jobs: accounts.LocalRoleSessions | staff.StaffSnapshot | Do
     body = (moves_board(history, reading.checked_at, reading.zone, retryable=retryable)
             + logins_board(reading)
             + github_unlock_board(reading, notice_days=accounts.github_unlock_notice_days())
-            + _board(reading, alerts, accounts.read_role_arrivals(history, reading.checked_at), context, pilot_groups=pilot_groups)
+            + _board(reading, alerts, accounts.read_role_arrivals(history, reading.checked_at), context,
+                     pilot_groups=pilot_groups, pilot_enabled=pilot_enabled)
             + profiles + models_board(reading) + tokens_board(reading))
     settings = conf.read("review_links")
     refresh_seconds = settings.number("page_refresh_seconds")
@@ -3323,7 +3336,7 @@ popup.querySelector('[data-color-save]').addEventListener('click',()=>{
 });
 addEventListener('resize',position);addEventListener('scroll',position,{passive:true});
 function closeMoveDialog(){
- if(!moveButton || moveSaving) return;
+ if(!moveButton || moveSaving || moveDraft?.unknownSchedule) return;
  const button=moveButton;
  moveButton=null;moveAccountButton=null;moveDraft=null;movePreviewRequest++;
  moveDialog.close();button.setAttribute('aria-expanded','false');
@@ -3530,7 +3543,7 @@ function configurePilotMove(button,accountRole){
   JSON.stringify(request.scope)===JSON.stringify(scope) &&
   Boolean(request.target.remove_override)===(entry==='remove'));
  pilotEntry={entry,member,role,profile,family,profileMembers,scope,account:pending?.target.account,
-  unchangedAccount:undefined,groupTiming:false,groupDraft:null,retry:pending};
+  unchangedAccount:undefined,groupTiming:false,groupDraft:null,retry:pending,timing:'now'};
  moveDialog.setAttribute('data-profile-mode','');
  moveForm.querySelector('#move-title').textContent=key ? 'Next '+(member?.name ?? key)+' job' :
   'Move '+(member?.name ?? role.name);
@@ -3661,7 +3674,8 @@ function pilotSelection(){
  }
  const validProfile=Boolean(pilotModelKey && pilotEffort.value);
  const needAccount=target.profile && !scope.profile_key;
- return {scope,target,key:JSON.stringify([scope,target]),
+ const timing=pilotEntry.timing;
+ return {scope,target,key:JSON.stringify(timing==='now' ? [scope,target] : [scope,target,timing]),
   ready:entry==='remove' || (validProfile && (!needAccount || Boolean(target.account))),
   unchanged:!Object.keys(target).length && validProfile};
 }
@@ -3690,7 +3704,7 @@ function showPilotReset(){
 }
 function refreshPilotMove(){
  if(!pilotEntry || moveSaving) return;
- const {entry,scope,family,account,member,profileMembers}=pilotEntry;
+ const {entry,scope,family,account,member,role}=pilotEntry;
  const profile=selectedPilotProfile(), unchanged=keepsPilotProfile(profile);
  const groupTiming=Boolean(moveAccountButton && (family==='claude' || pilotEntry.role.role==='worker') &&
   unchanged && !pilotEntry.retry);
@@ -3721,14 +3735,14 @@ function refreshPilotMove(){
  moveForm.querySelector('[data-move-instructions]').hidden=false;
  moveWhen.hidden=Boolean(scope.profile_key);
  moveWhen.disabled=false;
- const showTiming=entry!=='remove' && !unchanged;
+ const showTiming=!scope.profile_key && entry!=='remove' && !unchanged;
  if(!showTiming) moveWhenChoice('now').checked=true;
+ pilotEntry.timing=moveWhen.querySelector('[name=when]:checked')?.value ?? 'now';
  moveReset.closest('label').hidden=moveReset.disabled=!showTiming;
  moveWhen.querySelector('[data-move-reset-reason]').hidden=true;
  moveWhenChoice('percent').closest('.move-percent').hidden=!showTiming;
- const groupAccount=moveAccountButton?.dataset.moveAccount;
- const sourceAccounts=profileMembers.map(member=>member.account).filter(Boolean);
- const sourceAccount=sourceAccounts.includes(groupAccount) ? groupAccount : sourceAccounts[0] ?? groupAccount;
+ const sourceAccount=member ? member.account : moveAccountButton?.dataset.moveAccount ??
+  [...view.querySelectorAll('[data-next-button]')].find(button=>button.dataset.moveGroup===role.group)?.dataset.moveAccount;
  const fableMeasure=moveWhen.querySelector('input[name=measure][value=fable]');
  fableMeasure.closest('label').hidden=fableMeasure.disabled=!sourceAccount?.startsWith('claude');
  if(fableMeasure.disabled) moveForm.elements.namedItem('measure').value='all-models';
@@ -3736,10 +3750,14 @@ function refreshPilotMove(){
  source.textContent=sourceAccount || 'The current account';
  source.style.color=moveTargets.find(([label])=>label===sourceAccount)?.[2] ?? '';
  const changed=pilotFamily.value!==family, key=pilotFamily.value+':'+pilotModelKey;
- const choices=entry==='remove' || scope.profile_key ? [] : moveEndpoint.capacity[key] ?? [];
+ const ready=moveEndpoint.capacity[key] ?? [];
+ const scheduled=showTiming && pilotEntry.timing!=='now';
+ const choices=entry==='remove' || scope.profile_key ? [] : scheduled ?
+  JSON.parse(card.dataset.scheduledTargets).filter(([label])=>label.startsWith(pilotFamily.value))
+   .map(([label,left,,,fable])=>({label,left,fable,picked:ready.some(choice=>choice.label===label && choice.picked)})) : ready;
  const preferred=unchanged && !pilotEntry.retry ? pilotEntry.unchangedAccount : account;
  const selected=choices.some(choice=>choice.label===preferred) ? preferred :
-  preferred==='' && !changed ? '' : choices.find(choice=>choice.picked)?.label ?? '';
+  preferred==='' && !changed && !scheduled ? '' : choices.find(choice=>choice.picked)?.label ?? (scheduled ? choices[0]?.label : '') ?? '';
  const field=moveChoices.closest('fieldset');
  const fable=choices.some(choice=>choice.fable);
  moveDialog.toggleAttribute('data-profile-fable',fable);
@@ -3749,12 +3767,13 @@ function refreshPilotMove(){
   row[1]=left;row[4]=fable;
   return moveChoice(row,selected);
  }));
- if(member && !field.hidden && !changed){
+ if(member && !field.hidden && !changed && !scheduled){
   const keep=moveChoice(['','','','default'],selected);
   keep.lastChild.textContent='Keep current account';moveChoices.append(keep);
  }
  showPilotReset();
  showMoveCapacityNote(field.hidden || !pilotModelKey ? '' :
+  scheduled ? (choices.length ? '' : 'No account is available for this timing.') :
   moveEndpoint.capacity_error || (choices.length ? '' : 'No account has capacity for this model.'));
  void previewMove();
 }
@@ -3785,7 +3804,7 @@ function describePilotMove(preview){
  if(noChange) moveHint.textContent='There are no changes to save.';
  else if(!eligible) moveHint.textContent=destination?.reason || 'No member can move.';
  else if(invalid) moveHint.textContent=invalid;
- else if(account && !target.profile) moveHint.textContent='Save moves '+subject+' to '+account+'.';
+ else if(account && !target.profile) moveHint.textContent='Save moves '+subject+' to '+account+' now.';
  else{
   const action=target.remove_override ? 'Save removes the override for '+name+' and uses ' :
    rows.length ? 'Save moves '+subject+' to ' : 'Save sets '+name+' to ';
@@ -3866,7 +3885,8 @@ async function previewMove(){
  try{
   let preview=moveRequests.get(key);
   if(!preview){
-   const request_id=Array.from(crypto.getRandomValues(new Uint8Array(16)),
+   const prefix=pilotEntry.timing==='now' ? '' : 'timed-';
+   const request_id=prefix+Array.from(crypto.getRandomValues(new Uint8Array(16)),
     byte=>byte.toString(16).padStart(2,'0')).join('');
    const result=await moveEndpoint.preview_move({scope,target,request_id});
    preview={key,scope,target,request_id,preview_id:result.preview_id,members:result.members};
@@ -3981,7 +4001,8 @@ function renderQueuedProfiles(){
   const timing=entry.when.reset ? ' when '+entry.to+' resets' :
    ' when '+source+' has '+percent+'% left of '+(measure==='fable' ? 'Fable' : 'all models');
   row.textContent=name+' → '+profile+' · '+entry.to+timing+' ';
-  if(entry.started) row.append('Move started.');
+  if(entry.outcome==='refused') row.append(entry.reason || 'Move refused.');
+  else if(entry.started) row.append('Move started.');
   else{
    cancel.type='button';cancel.textContent='Cancel move';cancel.dataset.cancelProfileNext=entry.id;
    row.append(cancel);
@@ -4340,8 +4361,10 @@ modelOptions?.addEventListener('click',event=>{
 });
 for(const kind of ['input','change','click']){
  moveWhen.addEventListener(kind,event=>{
+  if(moveSaving || moveDraft?.unknownSchedule) return;
   if(event.target.closest('[data-move-percent-body]')) moveWhenChoice('percent').checked=true;
   if(!pilotEntry || pilotEntry.groupTiming) updateMoveHint();
+  else if(moveWhen.querySelector('[name=when]:checked')?.value!==pilotEntry.timing) refreshPilotMove();
   else if(moveDraft) describePilotMove(moveDraft);
  });
 }
@@ -4367,16 +4390,19 @@ async function submitSharedMove(){
  const draft=moveDraft;
  if(!draft) return;
  const {key,scope,target,preview_id,request_id}=draft;
- const when=profileWhen();
+ const when=draft.unknownSchedule ?? profileWhen();
  if(!when) moveRequests.set(key,draft);
  moveError.hidden=true;moveSaving=true;moveForm.setAttribute('aria-busy','true');
- const controls=[...moveForm.querySelectorAll('fieldset:not(:disabled),button:not(:disabled)')];
+ const controls=draft.unknownControls ?? [...moveForm.querySelectorAll('fieldset:not(:disabled),button:not(:disabled)')];
  for(const control of controls) control.disabled=true;
  let accepted=false, reason='';
  let refused=false;
  try{
   const result=await moveEndpoint.apply_move({scope,target,preview_id,request_id,...(when ? {when} : {})});
-  if(when && result.state==='scheduled'){accepted=true;return;}
+  if(when){
+   if(result.state!=='scheduled') throw new Error('The schedule result is unavailable.');
+   delete draft.unknownSchedule;accepted=true;return;
+  }
   const members=result.members ?? [];
   const receipts=members.filter(member=>member.operation_id).map(member=>{
    const key=moveReceiptKey(member);
@@ -4399,11 +4425,16 @@ async function submitSharedMove(){
  }catch(error){
   reason=error?.reason || (moveEndpoint ? 'The move result is unavailable. Try again.' : '');
   if(error?.refused){
+   delete draft.unknownSchedule;
    moveRequests.delete(key);moveDraft=null;movePreview.hidden=true;refused=true;
    if(pilotEntry) pilotEntry.retry=null;
+  }else if(when){
+   draft.unknownSchedule=when;
+   draft.unknownControls=controls;
+   reason='The schedule result is unavailable. Select Save to check the same request.';
   }
  }finally{
-  for(const control of controls) control.disabled=false;
+  for(const control of controls) control.disabled=Boolean(draft.unknownSchedule) && control!==moveSubmit;
   if(refused) moveSubmit.disabled=true;
   moveSaving=false;moveForm.removeAttribute('aria-busy');
   if(accepted){
@@ -4418,6 +4449,7 @@ async function submitSharedMove(){
 }
 async function submitMoveDialog(){
  if(!moveButton || moveSaving || moveSubmit.disabled) return;
+ if(moveDraft?.unknownSchedule){await submitSharedMove();return;}
  if(pilotEntry && !pilotEntry.groupTiming){
   const selection=pilotSelection();
   if(selection.unchanged || selection.key===moveDraft?.key && unchangedRoleAccount(moveDraft)){

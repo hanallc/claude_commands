@@ -28,7 +28,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from collections import Counter
 from contextvars import Context, ContextVar
 from collections.abc import Callable, Collection, Generator, Iterable, Mapping, Sequence
-from contextlib import ExitStack, closing, contextmanager, nullcontext, redirect_stderr, redirect_stdout
+from contextlib import AbstractContextManager, ExitStack, closing, contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from dataclasses import asdict, dataclass, field, replace
 from datetime import date, datetime, timedelta, timezone, tzinfo
 from enum import Enum, auto
@@ -2103,26 +2103,27 @@ def profile_preview_account(routes: RoleMap, family: member_launch.Family, group
 
 class ProfileMoveController(Protocol):
     def preview_move(self, scope: moves.ProfileMoveScope, target: moves.ProfileMoveTarget,
-                     request_id: str, *, pilot: bool = False) -> moves.ModelPreview: ...
+                     request_id: str, *, pilot: bool = False, scheduled: bool = False) -> moves.ModelPreview: ...
 
     def apply_move(self, preview_id: str, request_id: str, *, scope: moves.ProfileMoveScope,
                    target: moves.ProfileMoveTarget, digest: bool = False, family: str = "",
-                   pilot: bool = False) -> moves.ProfileMoveResult: ...
+                   pilot: bool = False, admission: AbstractContextManager[None] | None = None) -> moves.ProfileMoveResult: ...
 
 
 def preview_move(scope: moves.ProfileMoveScope, target: moves.ProfileMoveTarget,
-                 request_id: str, *, pilot: bool = False) -> moves.ModelPreview:
+                 request_id: str, *, pilot: bool = False, scheduled: bool = False) -> moves.ModelPreview:
     """Use the operator profile controller for an Accounts preview."""
     controller = cast(ProfileMoveController, cast(object, import_module("scripts.agents.set_model")))
-    return controller.preview_move(scope, target, request_id, pilot=pilot)
+    return controller.preview_move(scope, target, request_id, pilot=pilot, scheduled=scheduled)
 
 
 def apply_move(preview_id: str, request_id: str, *, scope: moves.ProfileMoveScope,
                target: moves.ProfileMoveTarget, digest: bool = False, family: str = "",
-               pilot: bool = False) -> moves.ProfileMoveResult:
+               pilot: bool = False, admission: AbstractContextManager[None] | None = None) -> moves.ProfileMoveResult:
     """Submit the same bound request as the operator interface."""
     controller = cast(ProfileMoveController, cast(object, import_module("scripts.agents.set_model")))
-    return controller.apply_move(preview_id, request_id, scope=scope, target=target, digest=digest, family=family, pilot=pilot)
+    return controller.apply_move(preview_id, request_id, scope=scope, target=target, digest=digest,
+                                 family=family, pilot=pilot, admission=admission)
 
 
 def queued_profile_due(entry: next_moves.ProfileNextMove, now: datetime, rows: Iterable[StatusRow],
@@ -2156,6 +2157,12 @@ def _apply_queued_profile_move(entry: next_moves.ProfileNextMove) -> bool:
     request = entry.controller_request
     saved = moves.profile_submission_for_request(request)
     if saved is None:
+        configuration = models_registry.preview_snapshot()
+        settings = models_registry.requested_model(entry.target.model, entry.target.effort, configuration)
+        known = refusals.registry_families(models_registry.parse_registry(configuration.text))
+        capacity = profile_account_capacity(settings.kind, settings.model, known, datetime.now(timezone.utc))
+        if not any(choice.label == entry.target.account for choice in capacity.choices):
+            raise ValueError(f"{entry.target.account}: no capacity for {settings.model}")
         preview = preview_move(entry.scope, entry.target, request, pilot=True)
         if not preview["eligible"] or preview["profile"]["family"] != entry.family:
             raise ValueError(preview["reason"] or "The queued profile is unavailable.")
@@ -2163,7 +2170,7 @@ def _apply_queued_profile_move(entry: next_moves.ProfileNextMove) -> bool:
     else:
         preview_id = saved.preview_id
     _ = apply_move(preview_id, request, scope=entry.scope, target=entry.target,
-                   family=entry.family, pilot=True)
+                   family=entry.family, pilot=True, admission=next_moves.profile_queue_admission(entry))
     saved = moves.profile_submission_for_request(request)
     return saved is not None and bool(saved.result)
 
@@ -2184,11 +2191,11 @@ def run_queued_profile_moves(now: datetime, *, dry_run: bool = False,
     entries = next_moves.read_profile_next_moves()
     if not entries:
         return []
-    settings = read_account_settings(account_config)
-    stale_after = timedelta(minutes=settings.whole("usage_stale_minutes"))
+    account_config = read_account_settings(account_config)
+    stale_after = timedelta(minutes=account_config.whole("usage_stale_minutes"))
     rows: tuple[StatusRow, ...] = ()
     if any(not entry.started and isinstance(entry.trigger, next_moves.ProfilePercent) for entry in entries):
-        rows = read_status(source=StoredUsageOnly(), include_upcoming_move_lines=False, account_config=settings).rows
+        rows = read_status(source=StoredUsageOnly(), include_upcoming_move_lines=False, account_config=account_config).rows
     due = [entry for entry in entries if entry.started or queued_profile_due(entry, now, rows, stale_after=stale_after)]
     if dry_run:
         return [f"{entry.scope.role}: would run profile move to {entry.target.account}" for entry in due]
@@ -2199,21 +2206,24 @@ def run_queued_profile_moves(now: datetime, *, dry_run: bool = False,
         if locked is file_lock.LockResult.BUSY:
             return []
         for entry in due:
-            with next_moves.next_moves_lock():
-                if entry not in next_moves.read_profile_next_moves():
-                    continue
-                if not entry.started:
-                    started = replace(entry, started=True)
-                    next_moves.update_profile_next_move(entry, started)
-                    entry = started
+            if entry not in next_moves.read_profile_next_moves():
+                continue
             result = _run_queued_profile_move(entry)
+            reason = result.stderr.strip()
+            with next_moves.next_moves_lock():
+                current = next((item for item in next_moves.read_profile_next_moves() if item.id == entry.id), None)
+                if current is None:
+                    continue
+                if result.returncode == 0:
+                    next_moves.update_profile_next_move(current, replace(current, outcome="completed"))
+                elif result.returncode == 3:
+                    next_moves.update_profile_next_move(current, replace(current, outcome="refused", reason=reason))
+                elif not current.started and moves.profile_submission_for_request(entry.controller_request) is not None:
+                    next_moves.update_profile_next_move(current, replace(current, started=True))
             if result.returncode == 0:
-                with next_moves.next_moves_lock():
-                    next_moves.update_profile_next_move(entry, None)
                 lines.append(f"{entry.scope.role}: ran profile move to {entry.target.account}")
             else:
-                reason = result.stderr.strip() or "The profile move is pending."
-                lines.append(f"{entry.scope.role}: {reason}")
+                lines.append(f"{entry.scope.role}: {reason or 'The profile move is pending.'}")
     return lines
 
 
@@ -3273,6 +3283,13 @@ def profile_account_capacity(tool: member_launch.Family, model: str, model_famil
     picked = result.label if isinstance(result, PickedAccount) else ""
     choices = tuple(reason for reason in result.reasons if reason.has_room or reason.label == picked)
     return ProfileAccountCapacity(picked, choices)
+
+
+def scheduled_profile_destination(label: str, family: member_launch.Family) -> str:
+    """Use the account queue's destination checks without a quota check."""
+    _ = numbered_account_label(label, family)
+    validate_workers_move_target(label)
+    return label
 
 
 def codex_destination_uses_credits(chosen: PickedAccount, now: datetime) -> bool:
@@ -10045,20 +10062,50 @@ def shared_recovery_move(row: staff.StaffRow) -> moves.PendingMoveRequest | move
         moves.LatestMoveRequest(operation, target, explicit_group_scope=True, source_account=source))
 
 
+def _edit_profile_queue(argv: list[str]) -> int:
+    if not role_map.is_role_map_host():
+        return 2
+    try:
+        if argv[0] == "next-profile-write" and len(argv) == 2:
+            next_moves.add_profile_next_move(next_moves.decode_profile_next_move(argv[1]))
+        elif argv[0] == "next-profile-cancel" and len(argv) == 3:
+            next_moves.cancel_profile_next_move(Path(argv[1]), argv[2])
+        else:
+            raise next_moves.NextMoveError("Select one queued profile move.")
+    except ValueError as error:
+        print(str(error), file=sys.stderr)
+        return 1
+    except OSError as error:
+        print(str(error), file=sys.stderr)
+        return 255
+    return 0
+
+
+def _run_one_queued_profile(argv: list[str]) -> int:
+    from scripts.production import staff
+
+    if len(argv) != 2 or not role_map.is_role_map_host():
+        return 2
+    entry = None
+    try:
+        entry = next((entry for entry in next_moves.read_profile_next_moves() if entry.id == argv[1]), None)
+        return 0 if entry is not None and _apply_queued_profile_move(entry) else 1
+    except (ValueError, staff.StaffRefused) as error:
+        print(str(error), file=sys.stderr)
+        return 3 if entry is not None and not entry.started and (
+            moves.profile_submission_for_request(entry.controller_request) is None) else 1
+    except OSError as error:
+        print(str(error), file=sys.stderr)
+        return 1
+
+
 @role_map.role_map_command
 def main(argv: list[str], *, account_config: conf.ConfigRead | ReadCurrentAccountSettings = CURRENT_ACCOUNT_SETTINGS,
          move_initiator: moves.MoveInitiator = moves.MoveInitiator.HAND) -> int:
+    if argv[:1] in (["next-profile-write"], ["next-profile-cancel"]):
+        return _edit_profile_queue(argv)
     if argv[:1] == ["run-queued-profile"]:
-        from scripts.production import staff
-
-        if len(argv) != 2 or not role_map.is_role_map_host():
-            return 2
-        try:
-            entry = next((entry for entry in next_moves.read_profile_next_moves() if entry.id == argv[1]), None)
-            return 0 if entry is not None and entry.started and _apply_queued_profile_move(entry) else 1
-        except (OSError, ValueError, staff.StaffRefused) as error:
-            print(str(error), file=sys.stderr)
-            return 1
+        return _run_one_queued_profile(argv)
     if argv[:1] == ["member-move-claim"]:
         from scripts.production import staff
 

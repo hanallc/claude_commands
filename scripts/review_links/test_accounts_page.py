@@ -5275,22 +5275,30 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
                 self.assert_shared_move_form(source.format(role="designer"), profiles)
 
     def pilot_form_fixture(self, *, duplicate_names: bool = False, include_workers_choice: bool = False,
-                           delay_move_data: bool = False, pilot_workers: bool = False) -> str:
+                           delay_move_data: bool = False, pilot_workers: bool = False,
+                           mixed_showrunners: bool = False) -> str:
+        self.write_login_notes("claude2", "codex1", "codex2")
+        if not include_workers_choice:
+            self.write_login_notes("claude1", "claude3", "codex3")
         codex1 = replace(status_row("codex1"), tool="codex", weekly_left_percent=74)
         entries: tuple[next_moves.NextMove, ...] = (claude_move("units", "claude2"),)
         if include_workers_choice:
-            self.write_login_notes("claude2", "codex1", "codex2")
             codex1 = replace(codex1, roles=("workers",), selected_roles=("workers",))
             entries += (next_moves.WorkersMove("workers-fixture", 2.5, next_moves.WorkersToClaude(), AT),)
         rows = (replace(status_row("claude1"), selected_roles=("units",), fable_left_percent=65),
                 replace(status_row("claude2"), fable_left_percent=68),
                 replace(status_row("claude3"), roles=("showrunners",), selected_roles=("showrunners",)),
                 codex1, replace(status_row("codex2"), tool="codex", weekly_left_percent=42),
-                replace(status_row("codex3"), tool="codex"))
+                replace(status_row("codex3"), tool="codex", weekly_left_percent=0))
         reading = accounts.StatusReading(rows, (), (), timezone.utc, AT, first_next_moves=first_moves(*entries))
         unit = staff.StaffRow(staff.StaffId("test-unit-0"), "unit", "i1716-fixture-unit", staff.StaffRoot(),
                               current_session=staff.StaffId("fixture-unit-session"))
         roster = (unit,)
+        if mixed_showrunners:
+            roster += (staff.StaffRow(staff.StaffId("test-showrunner"), "showrunner", "i1716-fixture-showrunner",
+                                     staff.StaffRoot(), current_session=staff.StaffId("test-showrunner-session")),
+                       staff.StaffRow(staff.StaffId("live-showrunner"), "showrunner", "live-showrunner",
+                                     staff.StaffRoot(), current_session=staff.StaffId("live-showrunner-session")))
         if pilot_workers:
             worker = staff.StaffRow(staff.StaffId("test-worker"), "worker", "i1716-fixture-worker", staff.ReportsTo(unit.id),
                                     current_session=staff.StaffId("fixture-worker-session"),
@@ -5324,6 +5332,7 @@ const capacity={'claude:opus':claudeCapacity,'claude:sonnet':claudeCapacity,'cod
  'claude:fable':[{label:'claude2',left:'60.0%',fable:'68%',picked:true}]};
 const reply=data=>({ok:true,json:async()=>data});
 let fresh=PAGE, receipts=[], delayPreview=false, delaySubmit=false, rejectSubmit=false, respondSubmit;
+let loseSchedule=false;
 let releaseMoveData, failMoveData=false;
 const moveDataGate=DELAY_MOVE_DATA ? new Promise(resolve=>{releaseMoveData=resolve;}) : null;
 function getRows({scope,target}){
@@ -5357,7 +5366,10 @@ window.fetch=async(path,options)=>{
   return reply(data);
  }
  submits.push(request);
- if(request.when) return reply({state:'scheduled'});
+ if(request.when){
+  if(loseSchedule){loseSchedule=false;throw new Error('Fixture connection closed.');}
+  return reply({state:'scheduled'});
+ }
  if(rejectSubmit){rejectSubmit=false;throw new Error('Fixture connection closed.');}
  if(delaySubmit) await new Promise(resolve=>{respondSubmit=resolve;});
  const result=getRows(request);
@@ -5407,7 +5419,7 @@ window.fetch=async(path,options)=>{
  await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
 })();
 </script>"""
-        page = self.pilot_form_fixture(include_workers_choice=True, delay_move_data=True)
+        page = self.pilot_form_fixture(include_workers_choice=True, delay_move_data=True, mixed_showrunners=True)
         self.assertEqual(firefox_probe_results(page.replace("</body>", probe + "</body>").encode()), [[]])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
@@ -5625,7 +5637,7 @@ window.fetch=async(path,options)=>{
    workerPreview.target.account==='codex1' && workerRows.join(',')==='test-worker,codex-override' &&
    !submit.disabled,'The account preview includes the same-family override.');
   const retained=id=>preview.querySelector('[data-move-member-id="'+id+'"] p')?.textContent;
-  check(field('[data-move-hint]').textContent==='Save moves 2 workers · implement to codex1.' &&
+  check(field('[data-move-hint]').textContent==='Save moves 2 workers · implement to codex1 now.' &&
    retained('test-worker')==='Keeps Codex · gpt-6.2-sol · high' &&
    retained('codex-override')==='Keeps Codex · gpt-6.2-astra · xhigh',
    'The account summary names the account and each row keeps its profile.');
@@ -5745,12 +5757,14 @@ window.fetch=async(path,options)=>{
    const model=field('[data-pilot-model]');
    model.value='g62sl';model.dispatchEvent(new Event('input',{bubbles:true}));
    model.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true}));
+   check(!field('[name=target][value=codex3]'),'Now omits the exhausted account.');
    field('[name=target][value=codex1]').click();
    const percent=field('[name=percent]');
    percent.value='7';
    field('[name=measure][value='+measure+']').click();
    field('[name=when][value='+when+']').click();
    await flush();
+   if(when!=='now') check(field('[name=target][value=codex3]'),'Scheduling offers the exhausted account.');
    check(field('[data-move-hint]').textContent===summary+words,'Show the '+when+' summary.');
    field('[data-move-submit]').click();await flush();
    const applied=submits.at(-1);
@@ -5758,6 +5772,25 @@ window.fetch=async(path,options)=>{
     JSON.stringify(applied.when)===JSON.stringify(expected),'Send the '+when+' profile request.');
   }
   check(submits.length===4 && !accountPosts.length,'Use only the profile requests.');
+  members.filter(member=>member.role==='unit').forEach(member=>{member.account='claude2';});
+  document.querySelector('[data-next-button][data-move-group=units]').click();
+  const family=field('[data-pilot-family]');
+  family.value='codex';family.dispatchEvent(new Event('change',{bubbles:true}));
+  const model=field('[data-pilot-model]');
+  model.value='g62sl';model.dispatchEvent(new Event('input',{bubbles:true}));
+  model.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true}));
+  field('[name=when][value=percent]').click();await flush();
+  check(field('[data-move-source]').textContent==='claude1','Use the selected group account instead of the member pin.');
+  loseSchedule=true;field('[data-move-submit]').click();await flush();
+  const saved=submits.at(-1);
+  check(dialog.open && saved.request_id.startsWith('timed-') &&
+   field('[name=when][value=now]').matches(':disabled'),'Lock the timing while the result is unknown.');
+  field('[name=when][value=now]').click();
+  dialog.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));
+  check(dialog.open,'Keep the same draft open until the result is known.');
+  field('[data-move-submit]').click();await flush();
+  check(!dialog.open && JSON.stringify(submits.at(-1))===JSON.stringify(saved),
+   'Replay the same schedule and request ID.');
  }catch(error){failures.push(String(error));}
  await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
 })();

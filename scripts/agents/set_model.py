@@ -9,13 +9,15 @@ import re
 import subprocess
 import sys
 import time
+from contextlib import AbstractContextManager
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from enum import StrEnum
 from functools import partial
 from hashlib import sha256
 from pathlib import Path
-from typing import TYPE_CHECKING, TypedDict, cast
+from typing import TYPE_CHECKING, NotRequired, TypedDict, cast
 from uuid import uuid4
 
 from scripts.accounts import accounts, moves, refusals, role_map
@@ -683,7 +685,8 @@ def _profile_preview(request: ModelRequest, role: Role, owner: models_registry.P
                      actual: models_registry.ResolvedProfile, desired: models_registry.LaunchSettings,
                      key: str, source: str,
                      configuration: models_registry.RegistryEditBase, *, preserved_account: str = "",
-                     actual_account: str = "", pilot: bool = False, saved_preview: ModelPreview | None = None) -> ModelPreview:
+                     actual_account: str = "", pilot: bool = False, scheduled: bool = False,
+                     saved_preview: ModelPreview | None = None) -> ModelPreview:
     """Resolve the requested profile and account against frozen inputs."""
     ad_hoc = request.role in DESIGN_TASKS.values()
     account, reason, account_revision = "", "", ""
@@ -695,7 +698,9 @@ def _profile_preview(request: ModelRequest, role: Role, owner: models_registry.P
             account_revision = role_map.encode_role_map(replace(routes, upcoming_moves=()))
             before_family = saved_preview["actual_profile"]["family"] if saved_preview is not None else actual.settings.kind
             destination = _settings_from_profile(saved_preview["profile"]) if saved_preview is not None else desired
-            if pilot and request.account and before_family != destination.kind:
+            if scheduled:
+                account = accounts.scheduled_profile_destination(request.account, destination.kind)
+            elif pilot and request.account and before_family != destination.kind:
                 account = _pilot_profile_account(request.account, destination, configuration)
             else:
                 try:
@@ -715,6 +720,8 @@ def _profile_preview(request: ModelRequest, role: Role, owner: models_registry.P
     if actual_account:
         preview["actual_account"] = actual_account
     fields: list[object] = [preview, request.model, request.effort]
+    if scheduled:
+        fields.append("scheduled")
     if isinstance(owner, (models_registry.AdHocProfileOwner, models_registry.EnrolledProfileOwner)):
         enrolled = isinstance(owner, models_registry.EnrolledProfileOwner)
         preview["member"] = owner.name
@@ -889,7 +896,7 @@ def _require_continuing_profile_member(record: staff.StaffSnapshot, member: str,
 def _prepare_profile_move(selection: ProfileMoveScope, desired: ProfileMoveTarget, request_id: str,
                           preview_id: str = "", *, test_worker_group: bool = True,
                           member_record: staff.StaffSnapshot | None = None, pilot: bool = False,
-                          saved_preview: ModelPreview | None = None) -> PreparedProfileMove:
+                          scheduled: bool = False, saved_preview: ModelPreview | None = None) -> PreparedProfileMove:
     role, ad_hoc_role = _profile_role(selection.role)
     member = selection.member
     model, effort, account, remove_override = desired.model, desired.effort, desired.account, desired.remove_override
@@ -940,7 +947,8 @@ def _prepare_profile_move(selection: ProfileMoveScope, desired: ProfileMoveTarge
     if not pin and not account and native_family == target.kind:
         pin = actual_account
     preview = _profile_preview(request, role, owner, actual, target, key, source, configuration,
-                               preserved_account=pin, actual_account=actual_account, pilot=pilot, saved_preview=saved_preview)
+                               preserved_account=pin, actual_account=actual_account, pilot=pilot, scheduled=scheduled,
+                               saved_preview=saved_preview)
     if remove_override:
         preview["preview_id"] = _removal_binding(request, owner, configuration, key) + preview["preview_id"]
     members: list[PreparedProfileMember] = []
@@ -988,13 +996,14 @@ def _prepare_profile_move(selection: ProfileMoveScope, desired: ProfileMoveTarge
                                already_removed, tuple(members), pilot)
 
 
-def preview_move(scope: ProfileMoveScope, target: ProfileMoveTarget, request_id: str, *, pilot: bool = False) -> ModelPreview:
+def preview_move(scope: ProfileMoveScope, target: ProfileMoveTarget, request_id: str, *, pilot: bool = False,
+                 scheduled: bool = False) -> ModelPreview:
     """Read and bind the profile and account without changing saved state."""
     if not target.model and target.account and not target.remove_override:
         return _preview_account_move(scope, target, request_id)
     target = _with_default_effort(target)
     _validate_profile_target(scope, target)
-    return _prepare_profile_move(scope, target, request_id, pilot=pilot).preview
+    return _prepare_profile_move(scope, target, request_id, pilot=pilot, scheduled=scheduled).preview
 
 
 def _account_member_state(row: staff.StaffRow, record: staff.StaffSnapshot,
@@ -1414,6 +1423,7 @@ class ProfileMoveProgress(TypedDict):
     rollback_rows: dict[str, ProfileRowRollback]
     group_exports: list[ProfileGroupExport]
     group_parents: dict[staff.StaffId, staff.StaffId | None]
+    idle_account_moves: NotRequired[list[str]]
 
 
 def _profile_move_progress(saved: moves.ProfileSubmission) -> tuple[ProfileMoveProgress, bool]:
@@ -1531,7 +1541,8 @@ def _profile_switch_outcome(result: ProfileMemberResult, switched: stop_resume.P
 def _apply_profile_member(member: PreparedProfileMember, expected: ProfileMemberResult, prepared: PreparedProfileMove,
                           target: ProfileMoveTarget, operation: ProfileSwitchOperation,
                           rollback_rows: dict[str, ProfileRowRollback], *, submission: moves.ProfileSubmission,
-                          published: bool, retain_claim: bool, legacy_group: bool
+                          published: bool, retain_claim: bool, legacy_group: bool, idle_account_move: bool,
+                          save_idle_account_move: Callable[[staff.StaffId], None]
                           ) -> ProfileMemberResult | StagedProfileMember:
     from scripts.accounts import pane_moves
     from scripts.agents import stop_results, stop_resume
@@ -1565,13 +1576,16 @@ def _apply_profile_member(member: PreparedProfileMember, expected: ProfileMember
                                     if claim.request.operation in (operation.id, operation.previous)
                                     else "the member has an admitted move")
                 return result
-        _ = _publish_named_edit(member.edit, member.profile_role)
+        if not target.account or before.kind != settings.kind:
+            _ = _publish_named_edit(member.edit, member.profile_role)
         if target.account:
             group = role_map.member_account_role(moves.member_group(row), settings.kind)
             action = moves.MemberPinAction.PROFILE if prepared.pilot else moves.MemberPinAction.MOVE
             if not moves.pin_member(row.id, group, expected["account"], test_pin=True, action=action):
                 result["status"], result["reason"] = "pending", "the destination account changed"
                 return result
+            if before.kind == settings.kind:
+                _ = _publish_named_edit(member.edit, member.profile_role)
         result["observed_profile"] = expected["actual_profile"]
         result["status"] = "scheduled"
         return result
@@ -1591,6 +1605,34 @@ def _apply_profile_member(member: PreparedProfileMember, expected: ProfileMember
         assert not isinstance(switched, stop_resume.ProfileSwitchStopped)
         return _profile_switch_outcome(result, switched)
     else:
+        if target.account and not idle_account_move:
+            proof = _profile_account_proof(row, settings)
+            if proof.account != expected["account"]:
+                proof = _profile_account_proof(row, before)
+            if proof.account != expected["account"]:
+                if prepared.pilot and settings.kind == "codex":
+                    selection = moves.member_move_revision("workers", member=row.id)
+                    if not selection or not moves.pin_member(row.id, "workers", expected["account"], test_pin=True,
+                                                             action=moves.MemberPinAction.PROFILE, expected_revision=selection):
+                        result["status"], result["reason"] = "pending", "the destination account changed"
+                        return result
+                moved = accounts.move_profile_account(row, prepared.record, expected["account"], operation.id,
+                                                      expected.get("actual_account", ""))
+                if isinstance(moved, accounts.SessionIdlePaneClosed):
+                    save_idle_account_move(row.id)
+                    idle_account_move = True
+                elif not isinstance(moved, stop_results.ClaudeUp):
+                    result["status"], result["reason"] = "pending", accounts.move_result_line(moved)
+                    return result
+                else:
+                    proof = _profile_account_proof(row, before)
+                    if proof.state is not SessionState.CONFIRMED or proof.account != expected["account"]:
+                        result["status"], result["reason"] = "pending", proof.reason or "the native account is unconfirmed"
+                        return result
+        if idle_account_move:
+            _ = _publish_named_edit(member.edit, member.profile_role)
+            result["status"], result["reason"] = "scheduled", ""
+            return result
         publication = submission if target.model and not target.account and len(prepared.members) == 1 else None
         code = _apply_named_edit(member.edit, member.profile_role, prepared.preview, prepared.record, report=False,
                                  submission=publication)
@@ -1598,22 +1640,6 @@ def _apply_profile_member(member: PreparedProfileMember, expected: ProfileMember
             result["status"], result["reason"] = "pending", "the native profile is unconfirmed"
             return result
         proof = _profile_account_proof(row, settings)
-        if target.account and proof.account != expected["account"]:
-            if prepared.pilot and settings.kind == "codex":
-                selection = moves.member_move_revision("workers", member=row.id)
-                if not selection or not moves.pin_member(row.id, "workers", expected["account"], test_pin=True,
-                                                         action=moves.MemberPinAction.PROFILE, expected_revision=selection):
-                    result["status"], result["reason"] = "pending", "the destination account changed"
-                    return result
-            moved = accounts.move_profile_account(row, prepared.record, expected["account"], operation.id,
-                                                  expected.get("actual_account", ""))
-            if isinstance(moved, accounts.SessionIdlePaneClosed):
-                result["status"], result["reason"] = "scheduled", ""
-                return result
-            if not isinstance(moved, stop_results.ClaudeUp):
-                result["status"], result["reason"] = "pending", accounts.move_result_line(moved)
-                return result
-            proof = _profile_account_proof(row, settings)
         if proof.state is SessionState.ABSENT and not target.account:
             result["status"], result["reason"] = "scheduled", ""
             return result
@@ -1693,9 +1719,15 @@ def _apply_profile_members(prepared: PreparedProfileMove, expected: dict[str, Pr
         progress, legacy_group = _profile_move_progress(submission)
         retain_claim = not legacy_group
     else:
-        saved_rows = cast(dict[str, ProfileRowRollback], json.loads(submission.progress)) if submission.progress else {}
-        progress = ProfileMoveProgress(rollback_rows=saved_rows, group_exports=[], group_parents={})
+        progress, _ = _profile_move_progress(submission)
     rollback_rows = progress["rollback_rows"]
+    idle_account_moves = progress.get("idle_account_moves", [])
+
+    def save_idle_account_move(owner: staff.StaffId) -> None:
+        nonlocal submission
+        idle_account_moves.append(owner)
+        progress["idle_account_moves"] = idle_account_moves
+        submission = moves.record_profile_submission_progress(submission, json.dumps(progress, sort_keys=True))
     if not submission.progress:
         rollback_rows.update({str(member.row.id): _profile_row_rollback(member.edit, expected[member.row.id], resumed=resumed)
                               for member in prepared.members if _profile_family_changes(expected[member.row.id])})
@@ -1743,14 +1775,17 @@ def _apply_profile_members(prepared: PreparedProfileMove, expected: dict[str, Pr
             else:
                 staged.append(_apply_profile_member(member, expected_result, prepared, target, operation, rollback_rows,
                                                     submission=submission, published=published,
-                                                    retain_claim=retain_claim, legacy_group=legacy_group))
+                                                    retain_claim=retain_claim, legacy_group=legacy_group,
+                                                    idle_account_move=member.row.id in idle_account_moves,
+                                                    save_idle_account_move=save_idle_account_move))
         completed, submission = _complete_profile_group(staged, operation.id, submission, progress)
         outcomes.update((item["owner"], item) for item in completed)
     return [outcomes[member.row.id] for member in prepared.members], submission
 
 
 def apply_move(preview_id: str, request_id: str, *, scope: ProfileMoveScope, target: ProfileMoveTarget,
-               digest: bool = False, family: str = "", pilot: bool = False) -> ProfileMoveResult:
+               digest: bool = False, family: str = "", pilot: bool = False,
+               admission: AbstractContextManager[None] | None = None) -> ProfileMoveResult:
     """Apply the bound submission or return its saved terminal result."""
     if not preview_id or not request_id:
         raise ValueError("a preview ID and a request ID are required")
@@ -1830,7 +1865,7 @@ def apply_move(preview_id: str, request_id: str, *, scope: ProfileMoveScope, tar
                 raise ValueError("the profile move target has changed")
     frozen = json.dumps(preview, sort_keys=True)
     with moves.claim_profile_submission(request_id, inputs, preview_id, frozen, operation_id=published_operation,
-                                        digest=digest) as submission:
+                                        digest=digest, admission=admission) as submission:
         if submission.result:
             result = cast(ModelPreview, json.loads(submission.result))
             _finish_group_profile_switch(scope, result, submission)

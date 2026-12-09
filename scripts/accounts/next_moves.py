@@ -343,6 +343,8 @@ class ProfileNextMove:
     trigger: ProfilePercent | TargetReset
     added_at: datetime
     started: bool = False
+    outcome: Literal["", "completed", "cancelled", "refused"] = ""
+    reason: str = ""
 
     def __post_init__(self) -> None:
         _check_move_input(0, self.added_at)
@@ -361,10 +363,10 @@ def encode_profile_next_move(entry: ProfileNextMove) -> dict[str, object]:
     trigger = entry.trigger
     when = ({"reset": trigger.at.isoformat()} if isinstance(trigger, TargetReset) else
             {"source": trigger.source, "percent": trigger.percent, "measure": trigger.measure.value})
-    return dict(kind="profile", id=entry.id, registry=str(entry.registry), role=entry.scope.role,
+    return dict(group="profile-moves", kind="profile", id=entry.id, registry=str(entry.registry), role=entry.scope.role,
                 member=entry.scope.member, to=entry.target.account, family=entry.family,
                 model=entry.target.model, effort=entry.target.effort, when=when,
-                added_at=entry.added_at.isoformat(), started=entry.started)
+                added_at=entry.added_at.isoformat(), started=entry.started, outcome=entry.outcome, reason=entry.reason)
 
 
 def _decode_profile_next_move(fields: dict[str, object]) -> ProfileNextMove:
@@ -378,11 +380,23 @@ def _decode_profile_next_move(fields: dict[str, object]) -> ProfileNextMove:
     if family not in ("claude", "codex"):
         raise NextMoveError("Invalid queued profile family.")
     started = fields.get("started", False)
-    if not isinstance(started, bool):
+    outcome = word("outcome")
+    if not isinstance(started, bool) or outcome not in ("", "completed", "cancelled", "refused"):
         raise NextMoveError("Invalid queued profile state.")
     return ProfileNextMove(word("id"), Path(word("registry")), moves.ProfileMoveScope(word("role"), word("member")),
                            moves.ProfileMoveTarget(word("model"), word("effort"), word("to")), family,
-                           parse_profile_trigger(fields.get("when")), datetime.fromisoformat(word("added_at")), started)
+                           parse_profile_trigger(fields.get("when")), datetime.fromisoformat(word("added_at")),
+                           started, outcome, word("reason"))
+
+
+def decode_profile_next_move(text: str) -> ProfileNextMove:
+    decoded = _decode_next_moves(text)
+    if len(decoded.profiles) != 1 or decoded.entries or decoded.unknown_groups:
+        raise NextMoveError("Send one queued profile move.")
+    entry, = decoded.profiles
+    if entry.started or entry.outcome or entry.reason:
+        raise NextMoveError("Send a new queued profile move.")
+    return entry
 
 
 def parse_profile_trigger(value: object) -> ProfilePercent | TargetReset:
@@ -562,14 +576,13 @@ def profile_moves_run_lock() -> Generator[file_lock.LockResult]:
         yield locked
 
 
-def read_profile_next_moves() -> tuple[ProfileNextMove, ...]:
+def read_profile_next_moves(*, include_finished: bool = False) -> tuple[ProfileNextMove, ...]:
     """Read profile entries from the same queue as account entries."""
-    if role_map.is_role_map_host():
-        return _decode_next_moves(read_next_move_log_text()).profiles
     try:
-        return _decode_next_moves(role_map.ssh_role_map(("next-read",))).profiles
+        raw = read_next_move_log_text() if role_map.is_role_map_host() else role_map.ssh_role_map(("next-read",))
     except (OSError, subprocess.TimeoutExpired) as error:
-        raise NextMoveError(f"next: cannot read profile moves: {error}") from error
+        raise OSError(f"next: cannot read profile moves: {error}") from error
+    return tuple(entry for entry in _decode_next_moves(raw).profiles if include_finished or not entry.outcome)
 
 
 def write_next_moves(entries: tuple[NextMove, ...], *, profiles: tuple[ProfileNextMove, ...] | None = None) -> None:
@@ -592,21 +605,35 @@ def write_next_moves(entries: tuple[NextMove, ...], *, profiles: tuple[ProfileNe
         Path(temporary).unlink(missing_ok=True)
 
 
+def matches_profile_next_move(saved: ProfileNextMove, entry: ProfileNextMove) -> bool:
+    if saved.id != entry.id:
+        return False
+    if replace(saved, added_at=entry.added_at, started=False, outcome="", reason="") != entry:
+        raise NextMoveError("This request ID belongs to another move.")
+    if saved.outcome in ("refused", "cancelled"):
+        raise NextMoveError(saved.reason or "The queued move was cancelled.")
+    return True
+
+
+def _send_profile_queue_edit(*arguments: str) -> None:
+    try:
+        _ = role_map.ssh_role_map(arguments)
+    except role_map.RemoteCommandRefused as error:
+        raise NextMoveError(str(error)) from error
+
+
 def add_profile_next_move(entry: ProfileNextMove) -> None:
     """Save the whole profile move in one queue entry."""
+    if not role_map.is_role_map_host():
+        _send_profile_queue_edit("next-profile-write", json.dumps([encode_profile_next_move(entry)]))
+        return
     with next_moves_lock():
-        saved_submission = moves.profile_submission_for_request(entry.controller_request)
-        if saved_submission is not None:
-            if saved_submission.inputs != moves.profile_submission_inputs(entry.scope, entry.target):
-                raise NextMoveError("This request ID belongs to another move.")
-            return
         current = _decode_next_moves(read_next_move_log_text())
         for saved in current.profiles:
-            if saved.id == entry.id:
-                if replace(saved, added_at=entry.added_at, started=False) != entry:
-                    raise NextMoveError("This request ID belongs to another move.")
+            if matches_profile_next_move(saved, entry):
                 return
-            if (saved.registry, saved.scope) == (entry.registry, entry.scope):
+        for saved in current.profiles:
+            if not saved.outcome and (saved.registry, saved.scope) == (entry.registry, entry.scope):
                 raise NextMoveError("Cancel the queued move before you schedule another one.")
         if any(saved.id == entry.id for saved in current.entries):
             raise NextMoveError("This request ID belongs to another move.")
@@ -615,15 +642,29 @@ def add_profile_next_move(entry: ProfileNextMove) -> None:
 
 def cancel_profile_next_move(registry: Path, request_id: str) -> None:
     """Cancel one profile move before the controller starts it."""
+    if not registry.is_absolute() or not re.fullmatch(r"[A-Za-z0-9-]{1,64}", request_id):
+        raise NextMoveError("Select one queued profile move.")
+    if not role_map.is_role_map_host():
+        _send_profile_queue_edit("next-profile-cancel", str(registry), request_id)
+        return
     with next_moves_lock():
-        current = _decode_next_moves(read_next_move_log_text())
-        for saved in current.profiles:
-            if (saved.registry, saved.id) != (registry, request_id):
-                continue
-            if saved.started:
-                raise NextMoveError("The queued move has started.")
-            write_next_moves(current.entries, profiles=tuple(entry for entry in current.profiles if entry != saved))
-            return
+        for saved in read_profile_next_moves():
+            if (saved.registry, saved.id) == (registry, request_id):
+                if saved.started or moves.profile_submission_for_request(saved.controller_request) is not None:
+                    raise NextMoveError("The queued move has started.")
+                update_profile_next_move(saved, replace(saved, outcome="cancelled"))
+                return
+
+
+@contextmanager
+def profile_queue_admission(entry: ProfileNextMove) -> Generator[None]:
+    """Keep cancellation and the controller's first receipt in order."""
+    with next_moves_lock():
+        if entry not in read_profile_next_moves():
+            raise NextMoveError("The queued move was cancelled or changed.")
+        yield
+        if not entry.started:
+            update_profile_next_move(entry, replace(entry, started=True))
 
 
 def update_profile_next_move(entry: ProfileNextMove, replacement: ProfileNextMove | None) -> None:

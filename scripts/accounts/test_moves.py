@@ -2575,14 +2575,19 @@ class ProfileWorkerGroupTests(unittest.TestCase):
         _ = staff.set_hold(worker.id, staff.Paused(now.isoformat(), "", "Fixture pause."))
         choice = accounts.PickReason("codex2", accounts.NoWindow(), accounts.NoWindow(), "picked", has_room=True)
         entry = next_moves.ProfileNextMove("queued-fixture", registry, moves.ProfileMoveScope("worker", worker.id),
-            moves.ProfileMoveTarget("gpt-test", "high", "codex2"), "codex", next_moves.TargetReset(now), now,
-            started=True)
+            moves.ProfileMoveTarget("gpt-test", "high", "codex2"), "codex", next_moves.TargetReset(now), now)
         with (patch.object(next_moves, "next_moves_file", return_value=fixture.root / "next_moves.json"),
-              patch.object(accounts, "profile_account_capacity", return_value=accounts.ProfileAccountCapacity("codex2", (choice,))),
+              patch.object(accounts, "profile_account_capacity", return_value=accounts.ProfileAccountCapacity("", ())) as capacity,
               patch.object(stop_resume, "stop", side_effect=AssertionError("The fixture worker is paused.")),
               patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry), moves.PROFILE_PILOT_REGISTRY_ENV: str(registry)})):
             with next_moves.next_moves_lock():
                 next_moves.write_next_moves((), profiles=(entry,))
+            with redirect_stderr(io.StringIO()) as errors:
+                self.assertEqual(accounts.main(["run-queued-profile", entry.id]), 3)
+            self.assertIn("no capacity", errors.getvalue())
+            self.assertIsNone(moves.profile_submission_for_request(entry.controller_request))
+            self.assertEqual(next_moves.read_profile_next_moves(), (entry,))
+            capacity.return_value = accounts.ProfileAccountCapacity("codex2", (choice,))
             self.assertEqual(accounts.main(["run-queued-profile", entry.id]), 0)
             saved = moves.profile_submission_for_request(entry.controller_request)
             self.assertIsNotNone(saved)
@@ -2591,6 +2596,57 @@ class ProfileWorkerGroupTests(unittest.TestCase):
             self.assertEqual(moves.profile_submission_for_request(entry.controller_request), saved)
             launch = member_launch.configured_launch(worker.id)
         self.assertEqual((launch.account.label, launch.model, launch.effort), ("codex2", "gpt-test", "high"))
+
+    def test_same_family_profile_waits_for_the_account_and_recovers_publication(self) -> None:
+        from scripts.accounts.test_accounts import PaneWorkerMoveTests
+        from scripts.agents import set_model
+
+        fixture = set_up_fixture(self.addCleanup, PaneWorkerMoveTests())
+        worker = fixture.worker("i1716-fixture-combined-worker")
+        fixture.dispatch(worker, status="active")
+        registry = self.profile_registry(fixture, "claude")
+        before = registry.read_bytes()
+        _ = staff.set_home(worker.id, staff.SessionHome(fixture.account_home("claude1")))
+        scope = moves.ProfileMoveScope("worker", worker.id)
+        target = moves.ProfileMoveTarget("opus", "medium", "claude2")
+        nonce = "same-family-fixture"
+        route = role_map.RoleMap(role_map.StoredGroupSelections(showrunners="claude2"), "codex2")
+        old_account = set_model.SessionResult(set_model.SessionState.CONFIRMED, account="claude1")
+        new_account = replace(old_account, account="claude2")
+        with (patch.object(accounts, "read_authoritative_role_map", return_value=route),
+              patch.object(accounts, "check_profile_switch_account"),
+              patch.object(set_model, "_profile_account_proof", return_value=old_account) as proof,
+              patch.object(set_model, "_apply_named_edit") as publish,
+              patch.object(accounts, "move_profile_account",
+                           return_value=accounts.SessionMoveRefused(worker.id, "Fixture stop refused.")) as move):
+            preview = accounts.preview_move(scope, target, nonce)
+            self.assertTrue(preview["eligible"], preview)
+
+            def submit() -> moves.ProfileMoveResult:
+                return accounts.apply_move(preview["preview_id"], nonce, scope=scope, target=target)
+
+            refused = submit()
+            self.assertEqual(refused.report.get("status"), "pending")
+            publish.assert_not_called()
+            self.assertEqual(registry.read_bytes(), before)
+
+            def move_account(*_: object) -> stop_results.ClaudeUp:
+                self.assertEqual(registry.read_bytes(), before)
+                proof.return_value = new_account
+                return stop_results.ClaudeUp(worker.id, "w1:p1", "claude2")
+
+            move.side_effect = move_account
+            publish.side_effect = OSError("Fixture publication interrupted.")
+            with self.assertRaisesRegex(OSError, "publication interrupted"):
+                _ = submit()
+            self.assertEqual(move.call_count, 2)
+            publish.side_effect = None
+            publish.return_value = 0
+            recovered = submit()
+            self.assertEqual(recovered.report.get("status"), "confirmed")
+            self.assertEqual(recovered.report.get("observed_account"), "claude2")
+            self.assertEqual(move.call_count, 2)
+            self.assertEqual(submit(), recovered)
 
     def test_profile_account_move_uses_native_proof_and_keeps_completed_work(self) -> None:
         from scripts.accounts.test_accounts import PaneWorkerMoveTests

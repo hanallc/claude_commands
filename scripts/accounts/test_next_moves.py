@@ -86,7 +86,7 @@ class NextMovesTests(unittest.TestCase):
                                  fable_left_percent=3, fable_observation_time=accounts.FableObservationTime(NOW, reset))
         for measure in (next_moves.QuotaMeasure.ALL_MODELS, next_moves.QuotaMeasure.FABLE):
             with self.subTest(measure=measure):
-                entry = self.profile_entry(next_moves.ProfilePercent("claude1", 5, measure))
+                entry = replace(self.profile_entry(next_moves.ProfilePercent("claude1", 5, measure)), id=measure.value)
                 next_moves.add_profile_next_move(entry)
                 fresh = accounts.StatusReading((row,), (), (), timezone.utc, NOW)
                 with (patch.object(accounts, "read_status", return_value=fresh) as status,
@@ -97,7 +97,7 @@ class NextMovesTests(unittest.TestCase):
                         self.assertEqual(next_moves.read_profile_next_moves(), (entry,))
                         status.return_value = replace(fresh, rows=(replace(row, weekly_left_percent=5),))
                         _ = self.run_profile_queue(NOW)
-                    run.assert_called_once_with(replace(entry, started=True))
+                    run.assert_called_once_with(entry)
                 self.assertEqual(next_moves.read_profile_next_moves(), ())
 
     def test_profile_reset_runs_at_the_destination_reset(self) -> None:
@@ -108,7 +108,7 @@ class NextMovesTests(unittest.TestCase):
             _ = self.run_profile_queue(NOW)
             run.assert_not_called()
             _ = self.run_profile_queue(at)
-            run.assert_called_once_with(replace(entry, started=True))
+            run.assert_called_once_with(entry)
         self.assertEqual(next_moves.read_profile_next_moves(), ())
 
     def test_profile_percent_refuses_fable_from_codex(self) -> None:
@@ -128,10 +128,21 @@ class NextMovesTests(unittest.TestCase):
     def test_profile_queue_survives_reload_and_legacy_edits(self) -> None:
         entry = self.profile_entry(next_moves.TargetReset(NOW))
         next_moves.add_profile_next_move(entry)
-        with patch.object(accounts, "_run_queued_profile_move", return_value=CompletedProcess([], 1, "", "")):
+        def run_profile(entry: next_moves.ProfileNextMove) -> CompletedProcess[str]:
+            with next_moves.profile_queue_admission(entry):
+                pass
+            return CompletedProcess([], 1, "", "")
+
+        with patch.object(accounts, "_run_queued_profile_move", side_effect=run_profile):
             _ = self.run_profile_queue(NOW)
         started = replace(entry, started=True)
         saved = next_moves.next_moves_file().read_bytes()
+        # Main treats a group it does not know as an opaque record.
+        legacy_fields = next_moves.encode_profile_next_move(started)
+        self.assertEqual(legacy_fields.pop("kind"), "profile")
+        with redirect_stderr(io.StringIO()) as notes:
+            self.assertEqual(next_moves.decode_next_moves(json.dumps([legacy_fields])), ())
+        self.assertIn("skipped entries for unknown groups 'profile-moves'", notes.getvalue())
         restarted = self.home / "restart" / "next_moves.json"
         restarted.parent.mkdir()
         _ = restarted.write_bytes(saved)
@@ -147,6 +158,46 @@ class NextMovesTests(unittest.TestCase):
                 run.assert_called_once_with(started)
             self.assertEqual(next_moves.read_profile_next_moves(), ())
             self.assertEqual(next_moves.read_next_moves(), (account,))
+
+    def test_profile_queue_cancels_before_admission_and_records_a_refusal(self) -> None:
+        entry = self.profile_entry(next_moves.TargetReset(NOW))
+        next_moves.add_profile_next_move(entry)
+
+        def cancel_before_admission(request: next_moves.ProfileNextMove) -> CompletedProcess[str]:
+            self.assertEqual(request, entry)
+            next_moves.cancel_profile_next_move(request.registry, request.id)
+            with self.assertRaisesRegex(next_moves.NextMoveError, "cancelled"):
+                with next_moves.profile_queue_admission(request):
+                    self.fail("The cancelled controller obtained admission.")
+            return CompletedProcess([], 3, "", "The move was cancelled.")
+
+        with patch.object(accounts, "_run_queued_profile_move", side_effect=cancel_before_admission):
+            self.assertEqual(self.run_profile_queue(NOW), [])
+        refused = replace(entry, id="refused-profile")
+        next_moves.add_profile_next_move(refused)
+        with patch.object(accounts, "_run_queued_profile_move",
+                          return_value=CompletedProcess([], 3, "", "No account capacity.")) as controller:
+            self.assertEqual(self.run_profile_queue(NOW), ["unit: No account capacity."])
+            self.assertEqual(self.run_profile_queue(NOW), [])
+            controller.assert_called_once_with(refused)
+        records = next_moves.read_profile_next_moves(include_finished=True)
+        self.assertEqual(records, (replace(entry, outcome="cancelled"),
+                                   replace(refused, outcome="refused", reason="No account capacity.")))
+
+    def test_remote_profile_edits_go_to_the_queue_host(self) -> None:
+        entry = self.profile_entry(next_moves.TargetReset(NOW))
+
+        def ssh(arguments: tuple[str, ...]) -> str:
+            with patch.object(role_map, "is_role_map_host", return_value=True):
+                self.assertEqual(accounts.main(list(arguments)), 0)
+            return ""
+
+        with (patch.object(role_map, "is_role_map_host", return_value=False),
+              patch.object(role_map, "ssh_role_map", side_effect=ssh) as remote):
+            next_moves.add_profile_next_move(entry)
+            next_moves.cancel_profile_next_move(entry.registry, entry.id)
+        self.assertEqual([call.args[0][0] for call in remote.call_args_list], ["next-profile-write", "next-profile-cancel"])
+        self.assertEqual(next_moves.read_profile_next_moves(include_finished=True), (replace(entry, outcome="cancelled"),))
 
     def test_legacy_log_defaults_to_all_models_and_fable_round_trips(self) -> None:
         legacy = {"id": "old", "group": "units", "at_percent": 7, "to": "claude2", "added_at": NOW.isoformat()}

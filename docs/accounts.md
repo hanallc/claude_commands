@@ -78,23 +78,28 @@ Run account operations in a terminal with `~/.claude/scripts/lib/py ~/.claude/sc
 Open Accounts with `?view=move-form` to use the profile pilot.
 Set `ACCOUNTS_PROFILE_PILOT_REGISTRY` to the absolute path of the pilot listener's registry to enable role default changes.
 Select **Next** in the Accounts table or **Move** on the matching Role profiles line.
-Both controls open the same form for the pilot group after the pilot data loads.
-Outside the pilot, **Next** opens the account form without waiting for pilot data.
-The workers line opens the pilot form when every active worker is a test worker.
+For a group of test members, both controls open the same form after the pilot data loads.
+If a group has a live member, **Next** opens the account form immediately.
 Select **Move** on a test member line to move that member.
 Select the family, search for a model, and select the effort.
-The account list shows capacity for the selected model and selects the account that the Accounts picker chooses.
+For **Now**, the account list shows capacity for the selected model and selects the account that the Accounts picker chooses.
 If the picker uses a fallback because it has no fresh readings, the dialog selects that fallback.
 For Fable, the list shows the Fable percent left.
 Keep the profile unchanged to use the existing account move choices.
 A profile move saves the family, model, effort, and destination account together.
 Choose Now, the destination account's weekly reset, or a percent of the all models or Fable quota.
-At a percent, the form names the account whose quota starts the move.
+For a scheduled move, the account list offers destinations that the account queue accepts.
+The queue checks capacity when the move is due.
+A group percent trigger reads the account selected for the group.
+A member percent trigger reads the member's current account.
 Fable timing is available only when the source account is Claude.
 The queue can store a profile move to a Codex account for any pilot group.
-The queue runs the saved change through the same controller as Now.
-Open **Queued profile moves** to see a pending request after a restart.
-Select **Cancel move** to remove its profile change and account move together before the move starts.
+The queue host saves the request and uses the same controller as **Now**.
+Open **Queued profile moves** to see pending requests and terminal refusals after a restart.
+Select **Cancel move** before the controller accepts the request.
+If the schedule result is unavailable, select **Save** to check the same request before you change the timing.
+For a same-family move, the controller verifies the destination account before it publishes the new profile.
+If publication is interrupted, the same request resumes from the verified account.
 If you restore the original profile, the form restores your account and timing choices.
 Review the test members and select **Save**.
 For a scoped account move, each member keeps its own profile.
