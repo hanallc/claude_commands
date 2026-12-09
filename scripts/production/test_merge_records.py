@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import cast, override
 from unittest import mock
 
-from scripts.production import change_review, delivery_store, merge_records, the_list
+from scripts.production import change_review, delivery_store, merge_records, showrunners, staff, the_list
 from scripts.production.merge_records import DeliveryKind, MergeRecordRefused
 
 
@@ -277,12 +277,16 @@ class MergeRecordTests(unittest.TestCase):
         update = [f"refs/heads/main {tip} refs/heads/main {'b' * 40}"]
         url = "git@example.invalid:o/r"
         doc = self.root / "production.md"
-        with (mock.patch.object(change_review, "unadded_merges", return_value=[tip]),
+        with (mock.patch.object(change_review, "recorded_merges", return_value=[tip]),
+              mock.patch.object(change_review, "unadded_merges", return_value=[tip]),
               mock.patch.object(change_review, "add_changes", return_value=[]) as add):
-            with mock.patch.object(change_review, "production_doc", return_value=doc):
+            with (mock.patch.object(staff, "runtime_id", return_value="session-1") as caller,
+                  mock.patch.object(showrunners, "production_of", return_value=doc)):
                 self.assertEqual(merge_records.add_pushed_changes(self.repo, url, update), [])
+            # Opus read tip 2c, point 4: the hook asks for a proved caller, never an exported Codex thread id.
+            caller.assert_called_once_with(proved=True)
             add.assert_called_once_with(self.repo, doc, "main", tip)
-            with mock.patch.object(change_review, "production_doc", side_effect=change_review.ChangeReviewError("none")):
+            with mock.patch.object(staff, "runtime_id", return_value=""):
                 refused = merge_records.add_pushed_changes(self.repo, url, update)
             self.assertEqual(add.call_count, 1)
             self.assertIn(f"  {tip[:10]}", refused)
@@ -290,6 +294,16 @@ class MergeRecordTests(unittest.TestCase):
             self.assertEqual(merge_records.add_pushed_changes(self.repo, str(self.root / "origin"), update), [])
         with mock.patch.object(change_review, "unadded_merges", side_effect=change_review.ChangeReviewError("fetch failed")):
             self.assertEqual(merge_records.add_pushed_changes(self.repo, url, update), ["pre-push: main refused: fetch failed"])
+
+    def test_a_proved_caller_ignores_an_exported_codex_thread_id(self) -> None:
+        """Opus read tip 2c, point 4: any process can export CODEX_THREAD_ID, so the proved caller skips it."""
+        def native(value: str) -> str:
+            return f"native-{value}"
+
+        with mock.patch.dict(os.environ, {"CODEX_THREAD_ID": "thread-exported-by-anyone"}), \
+                mock.patch.object(staff, "native_id", side_effect=native):
+            self.assertEqual(staff.runtime_id(), "native-thread-exported-by-anyone")
+            self.assertNotIn("thread-exported-by-anyone", staff.runtime_id(proved=True))
 
     def test_the_merge_checkpoint_fetch_takes_main_with_the_merge_branch(self) -> None:
         from types import SimpleNamespace

@@ -243,7 +243,8 @@ A hash outside `origin/main` takes the same refusal as `add --merged`.
 ## add-changes
 
 The git pre-push hook adds the entries of a main push for the calling showrunner's production.
-With no calling showrunner, the hook refuses the push and names this command:
+The hook knows the caller only from a Claude session found by its process.
+A Codex caller, or a caller that is no showrunner, gets a refusal that names this command:
 
 ```sh
 … add-changes --repo <checkout> --production <showrunner> --merged <tip>

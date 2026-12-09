@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import cast
 
 from scripts.lib import conf
-from scripts.production import change_review
+from scripts.production import change_review, showrunners, staff
 from scripts.production.delivery_store import NO_VISIBLE_CHANGE as NO_VISIBLE_CHANGE
 from scripts.production.delivery_store import DeliveryKind as DeliveryKind
 from scripts.production.delivery_store import DeliveryRecord as DeliveryRecord
@@ -434,9 +434,11 @@ def add_pushed_changes(repo: Path, url: str, updates: Iterable[str]) -> list[str
             # A push with no recorded merge reads no production and fetches nothing.
             if not change_review.recorded_merges(repo, tip):
                 continue
-            try:
-                production = change_review.production_doc("")
-            except change_review.ChangeReviewError:
+            # Opus read tip 2c, point 4: only a Claude session proved by its registry pid names the production.
+            # An exported Codex thread id is no proof, so that caller runs add-changes with --production.
+            identity = staff.runtime_id(proved=True)
+            production = showrunners.production_of(identity) if identity else None
+            if production is None:
                 # Opus read tip 2c, point 5: one fetch of origin main for each push, in add_changes or here.
                 if not (pending := change_review.unadded_merges(repo, tip)):
                     continue
