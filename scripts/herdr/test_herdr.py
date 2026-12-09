@@ -110,6 +110,17 @@ def native_process_commands(pid: int, *, generations: tuple[herdr.AgentProcessId
         yield
 
 
+
+def capture_sourced(client: herdr.Herdr) -> list[str]:
+    """Record the text of each launch script file the pane shell sources; the launch removes the file."""
+    sourced: list[str] = []
+
+    def source(_pane: str, command: list[str], **_options: str) -> None:
+        sourced.append(Path(command[1]).read_text(encoding="utf-8"))
+
+    cast(Mock, client.run_in_pane).side_effect = source
+    return sourced
+
 class ClaudeForegroundSocket(NamedTuple):
     """A fixture socket response that identifies one foreground Claude process."""
 
@@ -3492,6 +3503,7 @@ class LaunchDestinationTests(StaffTestCase):
         cast(Mock, client.command_terminal).return_value = "fork-terminal"
         started = cast(Mock, client.start_agent)
         started.return_value = herdr.PromptSubmissionNotRequired()
+        sourced = capture_sourced(client)
         prepared = herdr.PreparedAgentEnvironment(self.root, {"HOME": str(self.root)},
                                                   frozenset({"CLAUDE_CONFIG_DIR"}))
         arguments = ["--resume", source, "--fork-session", "-n", "clone"]
@@ -3508,8 +3520,9 @@ class LaunchDestinationTests(StaffTestCase):
         setup = cast(Mock, client.run_in_pane).call_args
         assert setup is not None
         self.assertEqual(setup.kwargs["terminal"], "fork-terminal")
-        command = shlex.join(cast(list[str], setup.args[1]))
-        result = subprocess.run([BASH_BINARY, "-c", command + '\nprintf "%s" "${CLAUDE_CONFIG_DIR-unset}"'],
+        self.assertEqual(cast(list[str], setup.args[1])[0], ".")
+        command = sourced[-1]
+        result = subprocess.run([BASH_BINARY, "-c", command + 'printf "%s" "${CLAUDE_CONFIG_DIR-unset}"'],
                                 env={"CLAUDE_CONFIG_DIR": "/server/account"}, text=True,
                                 capture_output=True, check=True)
         self.assertEqual(result.stdout, "unset")
@@ -3690,6 +3703,31 @@ class LaunchDestinationTests(StaffTestCase):
                 self.assertEqual(prepared.env, expected)
                 self.assertEqual(prepared.unset_environment & removed, removals)
 
+    def test_a_long_environment_with_a_quote_reaches_the_pane_shell(self) -> None:
+        value = "it's " + "x" * 20_000
+        environment = {"PATH": os.defpath, "LONG_FIXTURE": value}
+        client = Mock(spec=herdr.Herdr)
+        cast(Mock, client.panes).return_value = [{"pane_id": "launched-pane", "terminal_id": "terminal"}]
+        typed: list[str] = []
+        sourced: list[str] = []
+
+        def run_in_pane(_pane: str, command: list[str], **_options: str) -> None:
+            typed.append(shlex.join(command))
+            sourced.append(Path(command[1]).read_text(encoding="utf-8"))
+
+        cast(Mock, client.run_in_pane).side_effect = run_in_pane
+        with (patch.object(herdr, "Herdr", return_value=client),
+              patch.object(herdr, "start_agent", return_value=herdr.PromptSubmissionNotRequired())):
+            _ = herdr.launch_prepared_agent("agents", herdr.ExistingPane("launched-pane", "terminal"),
+                herdr.PreparedAgentEnvironment(self.root, environment), "codex", [],
+                herdr.NoOpeningPrompt(), 5000, agent="existing")
+        self.assertLess(len(typed[0]), 512)
+        self.assertFalse(Path(shlex.split(typed[0])[1]).exists())
+        shell = subprocess.run([shutil.which("zsh") or "/bin/zsh", "-dfi"],
+            input=f'{sourced[0]}\nprint -r -- "$LONG_FIXTURE"\n', cwd=self.root,
+            env={**environment, **fixture_zsh_environment()}, capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
+        self.assertIn(value, shell.stdout.splitlines(), shell.stderr)
+
     def test_every_launch_keeps_the_shell_after_the_agent_returns(self) -> None:
         for kind in ("claude", "codex"):
             purposes = ("worker", "unit", "side", "existing") if kind == "codex" else ("worker", "unit", "side")
@@ -3713,6 +3751,7 @@ class LaunchDestinationTests(StaffTestCase):
                         client = Mock(spec=herdr.Herdr)
                         cast(Mock, client.result).return_value = {"pane": {"pane_id": "launched-pane"}}
                         cast(Mock, client.panes).return_value = [{"pane_id": "launched-pane", "terminal_id": "terminal"}]
+                        sourced = capture_sourced(client)
                         with (patch.dict(os.environ, inherited if purpose == "side" else {}),
                               patch.object(herdr, "Herdr", return_value=client),
                               patch.object(herdr, "open_tab", return_value="launched-pane") as opened,
@@ -3726,9 +3765,7 @@ class LaunchDestinationTests(StaffTestCase):
                         if kind == "codex" and isinstance(destination, herdr.SplitPane):
                             options = cast(tuple[str, ...], cast(Mock, client.result).call_args.args)
                             self.assertFalse(any(option.startswith(("TMPDIR=", "CLAUDE_SESSION_FOLDER=")) for option in options))
-                        script = cast(list[str], cast(Mock, client.run_in_pane).call_args.args[1])[1]
-                        command = shlex.join(["eval", script])
-                        setup = (command + "\n") * setups
+                        setup = (sourced[-1] + "\n") * setups
                         shell = subprocess.run([shutil.which("zsh") or "/bin/zsh", "-dfi"],
                             input=(f'{kind}() {{ print agent-returned; '
                                    'print -r -- "$TMPDIR $CLAUDE_SESSION_FOLDER"; return 23; }\n'
@@ -3951,7 +3988,10 @@ with open({str(published)!r}, 'w') as output:
                     return {"pane": {"pane_id": "worker-pane"}}
                 cast(Mock, client.result).side_effect = process_info
                 def run_command(pane: str, command: list[str], *, terminal: str = "") -> None:
+                    if command[0] == ".":
+                        sourced.append(Path(command[1]).read_text(encoding="utf-8"))
                     run_in_pane(cast(herdr.Herdr, client), pane, command, terminal=terminal)
+                sourced: list[str] = []
                 cast(Mock, client.run_in_pane).side_effect = run_command
                 def start(*_args: object, **_kwargs: object) -> herdr.PromptSubmissionNotRequired:
                     events.append("start")
@@ -3992,27 +4032,26 @@ with open({str(published)!r}, 'w') as output:
                     self.assertEqual(cast(Mock, client.result).call_args_list,
                                      [call("pane", "process-info", "--pane", "worker-pane")])
                     self.assertEqual(events, ["process-info", "start"])
-                    command = cast(list[str], cast(Mock, client.run_in_pane).call_args.args[1])
-                    self.assertIn("CODEX_HOME=/account", command[1])
-                    self.assertIn("cd -- /tmp", command[1])
+                    self.assertIn("CODEX_HOME=/account", sourced[-1])
+                    self.assertIn("cd -- /tmp", sourced[-1])
 
     def test_existing_pane_removes_legacy_labels_in_a_private_shell(self) -> None:
         client = Mock(spec=herdr.Herdr)
         cast(Mock, client.panes).return_value = [{"pane_id": "worker", "terminal_id": "terminal-one"}]
+        sourced = capture_sourced(client)
         prepared = herdr.PreparedAgentEnvironment(self.root, {
             "CODEX_THREAD_ID": "replacement-native-id", "KEPT_SETTING": "kept"})
         with (patch.object(herdr, "Herdr", return_value=client),
               patch.object(herdr, "start_agent", return_value=herdr.PromptSubmissionNotRequired())):
             _ = herdr.launch_prepared_agent("agents", herdr.ExistingPane("worker", "terminal-one"),
                 prepared, "codex", [], herdr.NoOpeningPrompt(), 5000, agent="worker")
-        command = cast(list[str], cast(Mock, client.run_in_pane).call_args.args[1])
         legacy = "SHOWRUNNER_" + "UNIT"
         unit_id = legacy + "_ID"
         shell_environment = {"PATH": os.environ["PATH"], legacy: "old production", unit_id: "old",
                              "SHOWRUNNER_EXTRA": "old value=with spaces", "CODEX_THREAD_ID": "old-native-id"}
         query = (f"; printf '%s\\n' \"${{{legacy}-unset}}\" \"${{{unit_id}-unset}}\" "
                  '"${SHOWRUNNER_EXTRA-unset}" "$CODEX_THREAD_ID" "$KEPT_SETTING"')
-        result = subprocess.run([shutil.which("sh") or "/bin/sh", "-c", command[1] + query],
+        result = subprocess.run([shutil.which("sh") or "/bin/sh", "-c", sourced[-1].rstrip("\n") + query],
                                 env=shell_environment, capture_output=True, text=True, check=False)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.splitlines(), ["unset", "unset", "unset", "replacement-native-id", "kept"])
@@ -4071,20 +4110,20 @@ with open({str(published)!r}, 'w') as output:
         cast(Mock, client.pane_activity).return_value = herdr.PaneAtShell()
         cast(Mock, client.startup_processes).return_value = herdr.PaneStartupObservation(herdr.PaneShell(123), herdr.PaneAtShell())
         lock = "STAFF_ROW_FD_0e8d7a1b-61d3-464c-98df-92de4ec0114c"
+        sourced = capture_sourced(client)
         with (patch.dict(os.environ, {lock: "99"}), patch.object(herdr, "Herdr", return_value=client), patch.object(herdr.nix_env, "ensure", return_value=herdr.nix_env.NoEnvrc({"PATH": "/bin", "CLAUDE_CONFIG_DIR": str(self.root / "account"), lock: "99"})), patch.object(herdr, "start_agent", return_value=herdr.PromptSubmissionNotRequired())):
             prepared = herdr.prepare_agent_environment("/tmp", {}, frozenset({"EXCLUDED_TOKEN"}))
             self.assertIsInstance(prepared, herdr.PreparedAgentEnvironment)
             _ = herdr.launch_prepared_agent("agents", herdr.ExistingPane("worker", "terminal-one"),
                 cast(herdr.PreparedAgentEnvironment, prepared), "claude", [], herdr.NoOpeningPrompt(), 5000, agent="worker")
-        command = cast(list[str], cast(Mock, client.run_in_pane).call_args.args[1])
-        removed = command[1].split("unset ", 1)[1].split(" && export", 1)[0].split()
+        removed = sourced[-1].split("unset ", 1)[1].split(" && export", 1)[0].split()
         self.assertNotIn(lock, removed)
         self.assertNotIn(lock, herdr.child_environment({lock: "99"}))
         self.assertIn("EXCLUDED_TOKEN", removed)
         self.assertIn("CLAUDE_CODE_OAUTH_TOKEN", removed)
         check = "import os; print(os.environ.get('EXCLUDED_TOKEN', 'absent'), os.environ.get('CLAUDE_CODE_OAUTH_TOKEN', 'absent'), os.environ.get('HERDR_PANE_ID', 'absent'), os.environ.get('CLAUDE_CONFIG_DIR', 'absent'))"
         probe = shlex.join([sys.executable, "-c", check])
-        script = "claude() { " + probe + "; }\nalias claude=" + shlex.quote("CLAUDE_CONFIG_DIR=/wrong " + probe) + "\n" + command[1] + "\nclaude\n"
+        script = "claude() { " + probe + "; }\nalias claude=" + shlex.quote("CLAUDE_CONFIG_DIR=/wrong " + probe) + "\n" + sourced[-1] + "claude\n"
         shell = subprocess.run(["zsh", "-c", script],
             env={**os.environ, "EXCLUDED_TOKEN": "stale", "CLAUDE_CODE_OAUTH_TOKEN": "stale", "HERDR_PANE_ID": "worker"},
             capture_output=True, text=True, check=True)
@@ -6612,12 +6651,21 @@ class HerdrTests(unittest.TestCase):
         prepared = herdr.PreparedAgentEnvironment(self.root,
             {"TERM": "dumb", "COLORTERM": "", "KEPT_SETTING": "kept"},
             frozenset({"TERM", "COLORTERM", "REMOVED_SETTING"}))
-        launched = herdr.launch_prepared_agent("fixture", herdr.ExistingPane("w1:p1", "terminal-one"),
-            prepared, "claude", [], herdr.NoOpeningPrompt(), 5000, agent="worker")
+        write_script = herdr._launch_script_file  # pyright: ignore[reportPrivateUsage]
+        sourced: list[str] = []
+
+        def keep_text(script: str) -> Path:
+            path = write_script(script)
+            sourced.append(path.read_text(encoding="utf-8"))
+            return path
+
+        with patch.object(herdr, "_launch_script_file", side_effect=keep_text):
+            launched = herdr.launch_prepared_agent("fixture", herdr.ExistingPane("w1:p1", "terminal-one"),
+                prepared, "claude", [], herdr.NoOpeningPrompt(), 5000, agent="worker")
         self.assertIsInstance(launched.outcome, herdr.PromptSubmissionNotRequired)
-        command, = [command for command in self.commands()
-                    if command[2:4] == ["pane", "run"] and command[5].startswith("eval ")]
-        script = shlex.split(command[5])[1]
+        _command, = [command for command in self.commands()
+                     if command[2:4] == ["pane", "run"] and command[5].startswith(". ")]
+        script, = sourced
         exports = shlex.split(script.split(" && export ", 1)[1])
         removals = shlex.split(script.rsplit("unset ", 1)[1].split(" && export ", 1)[0])
         self.assertIn("KEPT_SETTING=kept", exports)
