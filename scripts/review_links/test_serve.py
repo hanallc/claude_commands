@@ -21565,7 +21565,7 @@ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,d
                 identity = self.request(path)
                 self.assertEqual((identity.status, identity.body), (200, marked))
                 self.assertEqual(identity.headers["content-length"], str(len(marked)))
-                old_etag = identity.headers["etag"].replace("-html-body-end", "-html-end")
+                old_etag = identity.headers["etag"].replace("-html-inner-end", "-html-body-end")
                 self.assertEqual(self.request(path, headers={"If-None-Match": old_etag}).status, 200)
                 encoding = {"Accept-Encoding": "gzip"}
                 reply = self.request(path, headers=encoding)
@@ -22324,12 +22324,13 @@ class ServerStartupTests(unittest.TestCase):
         send = server.send_holds._send  # pyright: ignore[reportPrivateUsage]
         write = server.send_holds._write  # pyright: ignore[reportPrivateUsage]
         schedule = server.send_holds._schedule  # pyright: ignore[reportPrivateUsage]
+        studio_page_body = b"<p>Private Studio</p>"
 
         def studio(_query: str) -> bytes:
             check_hold_lock.set()
             studio_started.set()
             self.assertTrue(finish_studio.wait(TEST_HANG_GUARD_SECS))
-            return b"Private Studio"
+            return studio_page_body
 
         def observe_send(hold_id: str) -> bool:
             if action == "replay":
@@ -22410,7 +22411,8 @@ class ServerStartupTests(unittest.TestCase):
                     self.assertEqual(json.loads(pending)["state"], "pending")
                 self.assertEqual(the_list.load(keeper, item.id).state, item.state)
                 finish_studio.set()
-                self.assertEqual(reading.result(timeout=TEST_HANG_GUARD_SECS), (200, b"Private Studio"))
+                self.assertEqual(reading.result(timeout=TEST_HANG_GUARD_SECS),
+                                 (200, page_frame.complete_detail(studio_page_body)))
                 if expiring is not None:
                     expiring.result(timeout=TEST_HANG_GUARD_SECS)
                 if undo_error != "none":
