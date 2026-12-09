@@ -1919,7 +1919,8 @@ esac
 
                         with (mock.patch.dict(os.environ, self.env),
                               mock.patch.object(log_backup, "run_process_group", run_backup_command)):
-                            self.assertEqual(log_backup.backup_all(backups, state, staff.snapshot(), backup_mirror, 10), 1)
+                            # The Mac mirror is missing: the local backup is saved, and that failure alone sends no alert.
+                            self.assertEqual(log_backup.backup_all(backups, state, staff.snapshot(), backup_mirror, 10), 0)
                         tip = self.git("rev-parse", "HEAD", cwd=repository)
                         self.assertFalse(mirror.exists())
                         edit = b"\r\nAdded during CI.\r\n"
