@@ -8316,7 +8316,6 @@ class LocalRoleSessions:
 
 
 def _observed_document_jobs(membership: staff.StaffSnapshot, identities: set[str]) -> dict[str, DocumentJobSession]:
-    from scripts.astra import astra_work
     from scripts.production import staff
 
     jobs: dict[str, DocumentJobSession] = {}
@@ -8324,6 +8323,8 @@ def _observed_document_jobs(membership: staff.StaffSnapshot, identities: set[str
         active = staff.resolve_document_job(membership, identity)
         if not isinstance(active, staff.ActiveDocumentJob) or active.owner.row.kind != "worker":
             continue
+        from scripts.astra import astra_work
+
         job_id = active.binding.job_id
         try:
             # The pending record also locates reviews stored outside the standard job folder.

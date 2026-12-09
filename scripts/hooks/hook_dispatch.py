@@ -38,7 +38,6 @@ except FileNotFoundError:
     pass
 
 import gc
-import hashlib
 import importlib.util
 import io
 import json
@@ -673,10 +672,14 @@ def codex_stop_receipts() -> Path:
 
 
 def codex_stop_key(session: str, turn: str) -> str:
+    import hashlib
+
     return hashlib.sha256(json.dumps([session, turn]).encode()).hexdigest()
 
 
 def codex_stop_directory(root: Path, session: str) -> Path:
+    import hashlib
+
     return root / hashlib.sha256(session.encode()).hexdigest()
 
 
@@ -780,7 +783,10 @@ def main() -> NoReturn:
     event = sys.argv[1]
     output_event, registered_hooks = CODEX_EVENTS[event] if event in CODEX_EVENTS else (event, EVENTS[event])
     payload = sys.stdin.read()
-    parsed = hook_input_fields(payload) or {}
+    try:
+        parsed = _mapping(cast(object, json.loads(payload)))
+    except ValueError:
+        parsed = {}
     session = parsed.get("session_id")
     if event == "stop" and isinstance(session, str):
         from scripts.hooks import staff_start

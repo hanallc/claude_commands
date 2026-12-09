@@ -416,8 +416,18 @@ class ReviewLinksServerTests(unittest.TestCase):
         # The class owns its configuration folder, so a subclass in another module writes no live configuration.
         configuration = temporary / "config"
         seed = self.configuration_seed
-        if self._testMethodName == self.test_accounts_http_profile_actions_use_current_registry_after_reload.__name__:
+        worker_move = self._testMethodName in (
+            self.test_accounts_http_retries_one_account_move_and_reloads_native_proof.__name__,
+            self.test_accounts_http_waits_for_combined_worker_move_authority.__name__,
+        )
+        if worker_move or self._testMethodName == self.test_accounts_http_profile_actions_use_current_registry_after_reload.__name__:
             _ = write_accounts_console_config(configuration)
+            if worker_move:
+                self.accounts_form_config(configuration)
+                with (configuration / "accounts.conf").open("a", encoding="utf-8") as settings:
+                    _ = settings.write("# whole: 1..\nremote_group_registration_expiry_seconds=600\n"
+                                       + "# range: 0..\nrole_map_busy_retry_seconds=0\n"
+                                       + "# whole: 1..\ntranscript_chunk_bytes=65536\n")
         elif seed is None:
             configuration.mkdir()
             _ = write_server_config(configuration)
@@ -19860,10 +19870,11 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         from scripts.accounts.test_moves import ProfileWorkerGroupTests, WorkerGroupAdmissionTests
         from scripts.agents import restart
         from scripts.herdr.test_worker_panes import PaneWorld
-        from scripts.lib.fixture_test_support import set_up_fixture
+        from scripts.lib.fixture_test_support import FixtureConfiguration, set_up_fixture
         from scripts.review_links.test_accounts_page import status_row
 
-        fixture = set_up_fixture(self.addCleanup, PaneWorkerMoveTests())
+        configuration_fixture = FixtureConfiguration.capture(Path(os.environ["CONF_DIR"]))
+        fixture = set_up_fixture(self.addCleanup, PaneWorkerMoveTests(configuration=configuration_fixture))
         world = cast(object, fixture.world)
         assert isinstance(world, PaneWorld)
         _ = self.enterContext(world.process_starts())
@@ -19961,20 +19972,19 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         from scripts.agents import restart, set_model
         from scripts.herdr import herdr
         from scripts.herdr.test_worker_panes import PaneWorld
-        from scripts.lib.fixture_test_support import set_up_fixture
+        from scripts.lib.fixture_test_support import FixtureConfiguration, set_up_fixture
         from scripts.message import codex_daemon
         from scripts.production import session_staff, unit_lookup
         from scripts.review_links.test_accounts_page import status_row
 
-        fixture = set_up_fixture(self.addCleanup, PaneWorkerMoveTests())
+        configuration_fixture = FixtureConfiguration.capture(Path(os.environ["CONF_DIR"]))
+        fixture = set_up_fixture(self.addCleanup, PaneWorkerMoveTests(configuration=configuration_fixture))
         world = cast(object, fixture.world)
         assert isinstance(world, PaneWorld)
         _ = self.enterContext(world.process_starts())
         prefix = f"i1716-{uuid4().hex[:12]}-5"
         worker = fixture.worker(prefix + "-worker")
         fixture.dispatch(worker)
-        _ = write_config_fixture(fixture.root / "conf/set_model.conf")
-        _ = write_config_fixture(fixture.root / "conf/review_links.conf")
         registry = ProfileWorkerGroupTests.profile_registry(fixture, "claude")
         _ = cast(object, self.enterContext(patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry)})))
         WorkerGroupAdmissionTests.record_pane_receipts(fixture, worker, "claude2")

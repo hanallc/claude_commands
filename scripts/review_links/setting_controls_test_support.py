@@ -135,6 +135,13 @@ status.accounts.age_limit_seconds=45
 """,
         "machines": ("aliases=natedev mac\nnatedev.platform=linux\nmac.platform=darwin\n"
                      + "natedev.hosts=natedev\nmac.hosts=fixture-mac\n"),
+        "staff": ("# range: 0.01..60\noperation_lock_seconds=5\n"
+                  + "# range: 0.01..60\nremote_seconds=5\n"
+                  + f"producer_workspace=producers\nproducer_folder_root={folder / 'docs'}\n"),
+        "build_folders": (f"roots.build={folder / 'build'}\nroots.session={folder / 'sessions'}\n"
+                          + f"roots.workspace={folder / 'worktrees'}\n"
+                          + "# range: 0..\nlocks.probe_wait_seconds=0.25\n"
+                          + "# range: 0.001..\nlocks.probe_retry_seconds=0.005\n"),
         "showrunners": "mac_token.account=\n",
         "statusline": "",
         "user_zone": "zone=America/New_York\n",
