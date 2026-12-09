@@ -1546,7 +1546,7 @@ def check_claude_launch_credit(home: Path | agent_accounts.ClaudeConfigHome, now
         if not isinstance(credits, agent_accounts.CreditsOff):
             return
         try:
-            reading = refusals.stored_reading("claude", identity.login, now)
+            reading = refusals.stored_reading("claude", identity.login, now, claude_label=identity.label)
         except conf.Unusable:
             return
     reset = refusals.claude_weekly_credit_block(credits, reading, now)
@@ -6508,6 +6508,9 @@ def _status_row(
         read_at = _read_at(usage) or StatusUnavailable()
         held = usage or usage_store.StoredUsage()
         window = held.get("weekly")
+        if tool == "claude" and (shared := refusals.newer_shared_claude_weekly(status.label, login, window, now)) is not None:
+            window = shared
+            read_at = _stored_time(shared["at"]) or StatusUnavailable()
         if window is not None:
             stored_weekly_reset = _stored_time(window["resets"]) or NoResetKnown()
         if isinstance(status, CodexStatus) and isinstance(status.startup, agent_accounts.CodexStartupFailure):
@@ -7214,7 +7217,7 @@ def _read_failure_problem(row: StatusRow, zone: tzinfo,
                 if isinstance(row.read_at, datetime) else "no reading is stored yet")
     last_attempt = (f"last read attempted at {stamp(row.attempted_at)}"
                     if isinstance(row.attempted_at, datetime) else "the attempt time is not recorded")
-    kind: ProblemKind = "usage"
+    failed_probe = ""
     waits_for_reset = False
     match row.read_outcome:
         case agent_accounts.UsageReadOutcome.STALE_TOKEN | agent_accounts.UsageReadOutcome.NO_LOGIN_TOKEN:
@@ -7222,14 +7225,14 @@ def _read_failure_problem(row: StatusRow, zone: tzinfo,
             cause = ("no login token" if row.read_outcome == agent_accounts.UsageReadOutcome.NO_LOGIN_TOKEN
                      else "login token expired")
             if attempt is not None and isinstance(attempt.result, LoginRenewalFailed):
-                cause += f"; a probe session at {attempt.at.astimezone(zone):%H:%M} failed"
-                # Only nate can repair an ended login: a hand step with its command, not a fault.
-                kind, step = "signed out", claude_login_cli.step(row.label)
+                failed_probe = f"a probe session at {attempt.at.astimezone(zone):%H:%M} failed"
+                cause, step = f"{failed_probe}; login state unknown", ""
             elif renewal_waits_for_reset(row.label, row.read_outcome):
-                # The login did not end and nate has nothing to do: the first probe after the weekly reset renews it.
                 waits_for_reset, step = True, ""
             else:
                 step = "start a session on it"
+        case agent_accounts.UsageReadOutcome.LOGIN_EXPIRED:
+            cause, step = "the usage check reports an expired login", ""
         case agent_accounts.UsageReadOutcome.REFUSED_401:
             cause = "the usage service did not accept this login"
             step = "start a session on it to check it"
@@ -7255,13 +7258,24 @@ def _read_failure_problem(row: StatusRow, zone: tzinfo,
             return reading_problems
     if waits_for_reset:
         return reading_problems
+    end = row.login_ends_at
+    past_end = end.at if isinstance(end, agent_accounts.LoginEndKnown) and end.at <= now else None
+    if row.tool == "claude" and _label_is(row.label, "claude") and (
+            past_end is not None or row.read_outcome == agent_accounts.UsageReadOutcome.LOGIN_EXPIRED):
+        if past_end is not None:
+            cause = f"login ended at {stamp(past_end)}"
+        if failed_probe:
+            cause += f"; {failed_probe}"
+        return [*reading_problems, StatusProblem(subject, "usage unavailable", ProblemCause("signed out", cause),
+            ProblemStep(claude_login_cli.step(row.label)), True)]
     if row.read_outcome in (agent_accounts.UsageReadOutcome.OK, agent_accounts.UsageReadOutcome.HELD):
         if isinstance(row.read_at, datetime) and _reading_is_old(row.read_at, now, account_config=account_config):
             reading_problems.append(StatusProblem(subject, "usage reading is old",
                 ProblemCause("usage", f"last good read at {stamp(row.read_at)}"),
                 ProblemStep("run accounts.py status to refresh usage"), True))
         return reading_problems
-    return [*reading_problems, StatusProblem(subject, "usage unavailable", ProblemCause(kind, cause), ProblemStep(step), True)]
+    return [*reading_problems, StatusProblem(subject, "usage unavailable", ProblemCause("usage", cause),
+        ProblemStep(step) if step else NoUserStep(), True)]
 
 
 def render_status_table(reading: StatusReading, *, account_config: conf.ConfigRead | ReadCurrentAccountSettings = CURRENT_ACCOUNT_SETTINGS) -> str:

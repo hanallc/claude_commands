@@ -3484,6 +3484,37 @@ class AccountsTests(unittest.TestCase):
         usage_store.store_file().unlink()
         self.assertIsInstance(accounts.prepared_account("claude3", resume=False), accounts.PreparedAccount)
 
+    def test_status_and_probe_credit_check_use_the_newer_shared_weekly_reading(self) -> None:
+        login = "credit-check@example.invalid"
+        now, reset = self.seed_claude_credit_check(weekly=32, age_minutes=11)
+        path = note_file.note_path("claude3")
+        observed = now - timedelta(minutes=1)
+        original_store = usage_store.store_file().read_bytes()
+
+        def shared_note(address: str, recorded: datetime, ends: datetime) -> None:
+            _ = path.write_text(f"---\nlogin: {address}\nweekly_remaining_usage: 0\n"
+                + f"weekly_usage_checked_at: {recorded.isoformat()}\nresets: {ends.isoformat()}\n---\n")
+
+        for address, recorded, ends, shared in (
+            (login.upper(), observed, reset, True),
+            (login, now - timedelta(minutes=11), reset, False),
+            (login, now - timedelta(minutes=12), reset, False),
+            ("other@example.invalid", observed, reset, False),
+            (login, observed, now, False),
+        ):
+            with self.subTest(shared=shared, recorded=recorded, ends=ends, address=address):
+                shared_note(address, recorded, ends)
+                reading = accounts.read_status(source=accounts.StoredUsageOnly())
+                row = next(row for row in reading.rows if row.label == "claude3")
+                self.assertEqual(row.weekly_left_percent, 0 if shared else 32)
+                self.assertEqual(row.read_at, observed if shared else now - timedelta(minutes=11))
+                if shared:
+                    with self.assertRaisesRegex(accounts.AccountsError, "no weekly usage left"):
+                        accounts.check_claude_launch_credit(accounts.account_dir("claude3"), now)
+                else:
+                    accounts.check_claude_launch_credit(accounts.account_dir("claude3"), now)
+        self.assertEqual(usage_store.store_file().read_bytes(), original_store)
+
     def test_launch_allows_fresh_weekly_zero_with_credit_use_on(self) -> None:
         _ = self.seed_claude_credit_check(setting="claude3")
         self.assertIsInstance(accounts.prepared_account("claude3", resume=False), accounts.PreparedAccount)
@@ -8518,11 +8549,12 @@ with path.with_name(path.name + ".lock").open("a") as lock:
         self.login_directory("claude2", "idle@example.invalid")
         at = datetime(2026, 10, 22, 15, 11, tzinfo=timezone.utc)
         usage_store.save([agent_accounts.Report("Claude", email="idle@example.invalid",
-            usage_read_outcome=agent_accounts.UsageReadOutcome.STALE_TOKEN)], at)
+            usage_read_outcome=agent_accounts.UsageReadOutcome.STALE_TOKEN,
+            login_ends_at=agent_accounts.LoginEndKnown(at - timedelta(minutes=11)))], at)
         path = accounts.login_renewals_file()
         path.parent.mkdir(parents=True, exist_ok=True)
         _ = path.write_text(json.dumps({"claude2": {"at": at.isoformat(), "outcome": "failed", "detail": "probe exited with status 7"}}))
-        note = ("claude2: usage unavailable; login token expired; a probe session at 08:11 failed; "
+        note = ("claude2: usage unavailable; login ended at 10-22 08:00; a probe session at 08:11 failed; "
                 "Run claude2 login in a terminal.")
         code, output, error = self.run_cli("status", "--stored")
         self.assertEqual((code, error), (0, ""))
@@ -8532,6 +8564,48 @@ with path.with_name(path.name + ".lock").open("a") as lock:
         code, output, error = self.run_cli("status", "--stored", "--json")
         self.assertEqual((code, error), (0, ""))
         self.assertIn(note, cast(list[str], cast(dict[str, object], json.loads(output))["problems"]))
+        self.live_reads.assert_not_called()
+
+    @patch.object(accounts, "is_test_login", new=provider_fixture_login)
+    def test_failed_login_probe_keeps_unknown_and_future_ends_out_of_hand_steps(self) -> None:
+        login = "idle@example.invalid"
+        self.login_directory("claude2", login)
+        now = datetime.now(timezone.utc)
+        path = accounts.login_renewals_file()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        attempt = accounts.LoginRenewalAttempt(now, accounts.LoginRenewalFailed("timed out"))
+        _ = path.write_text(json.dumps({"claude2": accounts.login_renewal_record(attempt)}))
+        for outcome in (agent_accounts.UsageReadOutcome.STALE_TOKEN, agent_accounts.UsageReadOutcome.NO_LOGIN_TOKEN):
+            for end in (agent_accounts.LoginEndUnknown(), agent_accounts.LoginEndKnown(now + timedelta(days=1))):
+                with self.subTest(outcome=outcome, end=end):
+                    usage_store.save([agent_accounts.Report("Claude", email=login, login_ends_at=end,
+                        usage_read_outcome=outcome)], now)
+                    reading = accounts.read_status(source=accounts.StoredUsageOnly())
+                    self.assertTrue(any("failed; login state unknown" in note for note in reading.notes))
+                    self.assertFalse(any("claude2 login" in note for note in (*reading.notes, *reading.hand_steps)))
+        self.live_reads.assert_not_called()
+
+    @patch.object(accounts, "is_test_login", new=provider_fixture_login)
+    def test_explicit_expired_login_is_a_hand_step_without_a_date_or_probe(self) -> None:
+        login = "idle@example.invalid"
+        self.login_directory("claude2", login)
+        with usage_store.read_lock():
+            _ = usage_store.store_file().write_text(json.dumps({login: {"read_outcome": "login_expired"}}))
+        reading = accounts.read_status(source=accounts.StoredUsageOnly())
+        self.assertIn("* claude2: usage unavailable; the usage check reports an expired login; "
+                      + "Run claude2 login in a terminal.", reading.hand_steps)
+        self.live_reads.assert_not_called()
+
+    @patch.object(accounts, "is_test_login", new=provider_fixture_login)
+    def test_past_stored_login_end_is_a_hand_step_without_a_probe(self) -> None:
+        login = "idle@example.invalid"
+        self.login_directory("claude2", login)
+        now = datetime.now(timezone.utc)
+        end = agent_accounts.LoginEndKnown(now - timedelta(hours=1))
+        usage_store.save([agent_accounts.Report("Claude", email=login, login_ends_at=end,
+            usage_read_outcome=agent_accounts.UsageReadOutcome.ERROR)], now)
+        reading = accounts.read_status(source=accounts.StoredUsageOnly())
+        self.assertTrue(any("login ended at" in step and "Run claude2 login" in step for step in reading.hand_steps))
         self.live_reads.assert_not_called()
 
     @patch.object(accounts, "is_test_login", new=provider_fixture_login)

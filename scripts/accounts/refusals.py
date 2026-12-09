@@ -14,7 +14,7 @@ from typing import Literal, NotRequired, TypedDict, cast
 
 
 from scripts.lib import conf, models_registry, registry_rows
-from scripts.whoami import agent_accounts, run_out, usage_store  # noqa: E402
+from scripts.whoami import agent_accounts, note_file, run_out, usage_store  # noqa: E402
 
 @dataclass(frozen=True)
 class KnownReset:
@@ -122,9 +122,39 @@ def _reading_window(window: usage_store.StoredWindow) -> ReadingWindow:
     return ReadingWindow(window["left"], reset, at)
 
 
-def stored_reading(tool: Literal["claude", "codex"], login: str, now: datetime) -> FreshReading | StaleReading | NoReading:
+def newer_shared_claude_weekly(label: str, login: str, local: usage_store.StoredWindow | None,
+                              now: datetime) -> usage_store.StoredWindow | None:
+    """Use a newer weekly observation for the same login from the shared account note."""
+    parsed = note_file.parse_account_label(label)
+    if not isinstance(parsed, note_file.NumberedAccountLabel) or parsed.tool != "claude" or not login:
+        return None
+    try:
+        note = note_file.read_note(note_file.note_path(parsed.label))
+    except conf.Unusable:
+        return None
+    if not isinstance(note, note_file.Note) or (note.get("login") or "").casefold() != login.casefold():
+        return None
+    left = note_file.remaining(note)
+    observed = agent_accounts.parse_reset(note.get("weekly_usage_checked_at"))
+    reset = agent_accounts.parse_reset(note.get("resets"))
+    if (left is None or not 0 <= left <= 100 or observed is None or observed.tzinfo is None
+            or reset is None or reset.tzinfo is None or not reset - run_out.WEEK <= observed <= now < reset):
+        return None
+    local_at = agent_accounts.parse_reset(local["at"]) if local is not None else None
+    if local_at is not None and local_at.tzinfo is not None and observed <= local_at:
+        return None
+    return usage_store.StoredWindow(left=left, resets=reset.isoformat(), at=observed.isoformat())
+
+
+def stored_reading(tool: Literal["claude", "codex"], login: str, now: datetime, *,
+                   claude_label: str = "") -> FreshReading | StaleReading | NoReading:
     """Read saved usage with the configured age limit."""
     stale_after = timedelta(minutes=conf.read("accounts").whole("usage_stale_minutes"))
+    if tool == "claude" and claude_label:
+        held = usage_store.load().get(usage_store.key("Claude", login), {})
+        if (shared := newer_shared_claude_weekly(claude_label, login, held.get("weekly"), now)) is not None:
+            return usage_reading_with_age(tool, {"weekly": shared}, now, stale_after)
+        return usage_reading_with_age(tool, held, now, stale_after)
     return stored_reading_with_age(tool, login, now, stale_after)
 
 

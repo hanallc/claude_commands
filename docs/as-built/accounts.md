@@ -160,6 +160,8 @@ The probe attempt file `login_renewals.json` tracks attempts to recover expired 
 Each attempt is `renewed`, `failed` or `refused`.
 The launch check records `refused` when credit use is off and no weekly usage is left.
 Only a `failed` attempt adds the step `Run <label> login in a terminal.` to the blocked move line.
+On the Accounts page, a failed probe leaves the login state unknown.
+The page gives a login step when the stored login end has passed or the stored check explicitly reports expiry.
 With a `refused` attempt and an expired or missing token, `renewal_waits_for_reset` makes the row reading current: no problem line, no `*` on the read time, and `read_ok` true.
 An observation removes a named record only when the same machine and account have a different known end date.
 A missing date keeps the named record.
@@ -1115,6 +1117,9 @@ The usage reader takes the date from `claudeAiOauth.refreshTokenExpiresAt` in th
 Both live paths use this source, so the disk identity shortcut still avoids a Claude process start.
 The usage store and the timer cache preserve the date without storing other credential fields.
 An accepted reading without a date removes the stored date.
+The Accounts board and the Claude launch credit check prefer a newer weekly observation from the shared account note.
+The observation must match the local login and describe an open weekly window.
+The shared observation supplies the weekly percent, reset, and read time. The local store supplies login evidence.
 Both renderers use the same problem lines from `StatusReading.notes`, including shared-home repairs.
 JSON `problems` matches the text board's problem lines, with only the `* ` footnote prefix removed.
 Each account row exports `sessions` beside `role_counts`.
