@@ -5335,7 +5335,8 @@ window.fetch=()=>new Promise(resolve=>{
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_studio_change_thumb_down_saves_and_clears_item_words(self) -> None:
-        with self.studio_linked_changes_fixture() as (item, page, _status, deliveries):
+        with (self.studio_linked_changes_fixture() as (item, page, _status, deliveries),
+              self.delay_change_delivery_until_report(('C3', 'C4'))):
             self.check_studio_linked_changes(r"""
  await openRow(row(1));
  const itemWords=()=>recordDetails(row(1)).querySelector('[data-feedback-form]').elements.words;
@@ -5366,20 +5367,30 @@ window.fetch=()=>new Promise(resolve=>{
   const previousDraft=changeDraft();
   edit(changeDraft(),'Keep the words in the change card.');
   edit(itemWords(),sent);
-  let releaseReceipt,receiveReceipt;
+  let releaseReceipt,receiveReceipt,confirmReceipt,sawPending=false;
   const delayReceipt=new Promise(resolve=>{releaseReceipt=resolve;});
   const receiptReady=new Promise(resolve=>{receiveReceipt=resolve;});
+  const receiptApplied=new Promise(resolve=>{confirmReceipt=resolve;});
+  const form=itemWords().form,capture=form.captureWords;
+  form.captureWords=()=>{
+   const draft=capture();
+   return {...draft,clear:()=>{draft.clear();confirmReceipt();}};
+  };
+  const changeRow='sdlc/C'+number;
   window.fetch=async(url,options)=>{
-   const response=await fetchPage(url,options);
-   if(url===reviewSaveFailurePath && options.body.get('row')==='sdlc/C'+number){
-    // Under load the first check can reach the server before the save is recorded; the page checks again.
+   if(url===reviewSaveFailurePath && options.body.get('row')===changeRow){
+    const response=await fetchPage(url,{...options,headers:{'X-Fixture-Change':'C'+number}});
     const receipt=await response.clone().json();
+    if(receipt?.outcome==='pending') sawPending=true;
     if(['saved','refused','missing','undone'].includes(receipt?.outcome)){
      receiveReceipt(receipt);
      await delayReceipt;
     }
-   }else if((url===reviewPagePath || url.startsWith(SEND_HOLD_PATH+'/')) && response.ok &&
-            (await response.clone().json()).words_saved===true){
+    return response;
+   }
+   const response=await fetchPage(url,options);
+   if(url===studioCardPath && options?.method==='POST' && options.body.get('row')===changeRow && response.ok &&
+      (await response.clone().json()).words_saved===true){
     return Response.json(null);
    }
    return response;
@@ -5391,12 +5402,15 @@ window.fetch=()=>new Promise(resolve=>{
    check(itemWords().value===sent,'Keep the item words until the receipt arrives.');
    if(newer) edit(itemWords(),newer);
    const receipt=await receiptReady;
+   check(sawPending,'The first report found delivery pending.');
    check(receipt?.outcome==='saved' && receipt.words_saved,'The server saved the submitted words.');
+   releaseReceipt();
+   if(receipt?.outcome==='saved' && receipt.words_saved) await receiptApplied;
   }finally{
    releaseReceipt();
+   form.captureWords=capture;
    window.fetch=fetchPage;
   }
-  await paint();
   await refreshList();
   await ready(()=>thumb(number,'not works').getAttribute('aria-pressed')==='true','the saved verdict');
   await openChange(number);

@@ -10666,6 +10666,7 @@ document.addEventListener('click',event=>{
  if(listCard) clearListOverlay();
  const frame=document.createElement('iframe');
  frame.title='Review card';
+ frame.consoleLinkHandler=window.frameElement?.consoleLinkHandler;
  frame.style.visibility='hidden';
  frame.linkedReviewDrafts=linkedReviewDrafts;
  frame.linkedReviewSaveReports=linkedReviewSaveReports;

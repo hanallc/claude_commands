@@ -1701,6 +1701,32 @@ window.fixtureRefreshList=async()=>{
                 {'name': 'prefers-reduced-motion', 'value': 'reduce'}]}, browser.session)
             yield item, page, status, deliveries
 
+    @contextmanager
+    def delay_change_delivery_until_report(self, rows: tuple[str, ...]) -> Generator[None]:
+        reported = {row: threading.Event() for row in rows}
+        report = serve.ReviewLinksHandler.review_failure_post
+        deliver = change_page.deliver_with_outcome
+
+        def report_then_release(handler: serve.ReviewLinksHandler, query: str) -> None:
+            report(handler, query)
+            event = reported.get(handler.headers.get('X-Fixture-Change', ''))
+            if event is not None:
+                event.set()
+
+        def deliver_after_report(message: change_page.MessageDelivery | change_page.NoMessageDelivery,
+                                 status: change_page.DeliveryStatus) -> change_page.DeliveryOutcome:
+            if isinstance(message, change_page.MessageDelivery) and (event := reported.get(message.row)) is not None:
+                self.assertTrue(event.wait(TEST_HANG_GUARD_SECS), f"No save report for {message.row}.")
+            return deliver(message, status)
+
+        with (patch.object(serve.ReviewLinksHandler, 'review_failure_post', report_then_release),
+              patch.object(change_page, 'deliver_with_outcome', deliver_after_report)):
+            try:
+                yield
+            finally:
+                for event in reported.values():
+                    event.set()
+
     def check_studio_linked_changes(self, steps: str) -> None:
         self.studio_review_check(r"""
  const change=number=>document.querySelector('[data-studio-change="sdlc/C'+number+'"]');
