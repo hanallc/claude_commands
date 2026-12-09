@@ -1712,7 +1712,13 @@ class LoginProbeRefused:
     detail: str
 
 
-LoginRenewalResult = LoginRenewed | LoginRenewalFailed | LoginProbeRefused
+@dataclass(frozen=True)
+class LoginProbeExpiryRetired:
+    """A later login end supersedes the probe expiry."""
+
+
+LoginProbeResult = LoginRenewed | LoginRenewalFailed | LoginProbeRefused
+LoginRenewalResult = LoginProbeResult | LoginProbeExpiryRetired
 _RENEWAL_OUTCOMES: dict[str, type[LoginRenewalFailed] | type[LoginProbeRefused]] = {
     "failed": LoginRenewalFailed, "refused": LoginProbeRefused}
 
@@ -1727,6 +1733,8 @@ def login_renewal_record(attempt: LoginRenewalAttempt) -> dict[str, str]:
     """Encode one probe result for login_renewals.json."""
     if isinstance(attempt.result, LoginRenewed):
         return {"at": attempt.at.isoformat(), "outcome": "renewed", "detail": ""}
+    if isinstance(attempt.result, LoginProbeExpiryRetired):
+        return {"at": attempt.at.isoformat(), "outcome": "expiry_retired", "detail": ""}
     if isinstance(attempt.result, LoginProbeExpired):
         record = {"at": attempt.at.isoformat(), "outcome": "login_expired", "detail": attempt.result.detail,
                   "login": attempt.result.login}
@@ -1761,6 +1769,8 @@ def login_renewal_attempts() -> dict[str, LoginRenewalAttempt]:
             result: LoginRenewalResult
             if outcome == "renewed":
                 result = LoginRenewed()
+            elif outcome == "expiry_retired":
+                result = LoginProbeExpiryRetired()
             elif outcome == "login_expired":
                 login = item.get("login")
                 if not isinstance(login, str) or not login:
@@ -1776,6 +1786,23 @@ def login_renewal_attempts() -> dict[str, LoginRenewalAttempt]:
         return {}
 
 
+def save_login_renewal_attempt(label: str, attempt: LoginRenewalAttempt, *,
+                               replaces: LoginRenewalAttempt | None = None) -> None:
+    """Save one attempt without overwriting another writer's update."""
+    path = login_renewals_file()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with file_lock.exclusive(path.with_suffix(".lock")):
+        attempts = login_renewal_attempts()
+        current = attempts.get(label)
+        if replaces is not None and current != replaces:
+            return
+        if current is not None and current.at > attempt.at:
+            return
+        attempts[label] = attempt
+        recorded = {name: login_renewal_record(item) for name, item in attempts.items()}
+        atomic_file.write_locked_atomic(path, json.dumps(recorded, sort_keys=True) + "\n", mode=0o600)
+
+
 class ClaudeLoginExpiry(Enum):
     UNPROVEN = auto()
     STORED_END = auto()
@@ -1787,34 +1814,33 @@ CLAUDE_LOGIN_TOKEN_UNAVAILABLE = (agent_accounts.UsageReadOutcome.STALE_TOKEN,
                                   agent_accounts.UsageReadOutcome.NO_LOGIN_TOKEN)
 
 
-def claude_login_expiry(login: str, end: agent_accounts.LoginEndKnown | agent_accounts.LoginEndUnknown,
+def claude_login_expiry(label: str, login: str, end: agent_accounts.LoginEndKnown | agent_accounts.LoginEndUnknown,
                         outcome: agent_accounts.UsageReadOutcome, attempt: LoginRenewalAttempt | None,
-                        now: datetime) -> ClaudeLoginExpiry:
+                        now: datetime, *, retire_probe: bool = True) -> ClaudeLoginExpiry:
     """Check the saved login end and explicit expiry reports for this login."""
+    probe = attempt.result if attempt is not None and isinstance(attempt.result, LoginProbeExpired) else None
+    if probe is not None and probe.login.casefold() != login.casefold():
+        probe = None
+    if (attempt is not None and probe is not None and isinstance(end, agent_accounts.LoginEndKnown)
+            and end.at > now and (isinstance(probe.previous_end, agent_accounts.LoginEndUnknown)
+                                  or end.at > probe.previous_end.at)):
+        if retire_probe:
+            try:
+                save_login_renewal_attempt(label, LoginRenewalAttempt(attempt.at, LoginProbeExpiryRetired()),
+                                           replaces=attempt)
+            except OSError as error:
+                print(f"accounts: could not retire the login probe for {label}: {error}", file=sys.stderr)
+        probe = None
     if isinstance(end, agent_accounts.LoginEndKnown) and end.at <= now:
         return ClaudeLoginExpiry.STORED_END
     if outcome == agent_accounts.UsageReadOutcome.LOGIN_EXPIRED:
         return ClaudeLoginExpiry.USAGE_CHECK
-    if (outcome in CLAUDE_LOGIN_TOKEN_UNAVAILABLE and attempt is not None
-            and isinstance(attempt.result, LoginProbeExpired) and attempt.result.login.casefold() == login.casefold()):
-        previous = attempt.result.previous_end
-        if isinstance(end, agent_accounts.LoginEndKnown) and (
-                isinstance(previous, agent_accounts.LoginEndUnknown) or end.at > previous.at):
-            return ClaudeLoginExpiry.UNPROVEN
+    if outcome in CLAUDE_LOGIN_TOKEN_UNAVAILABLE and probe is not None:
         return ClaudeLoginExpiry.PROBE
     return ClaudeLoginExpiry.UNPROVEN
 
 
-_LOGIN_EXPIRED_LINE = re.compile(r"^[ \t]*(?:login expired|login reached its time limit)\b", re.IGNORECASE | re.MULTILINE)
-
-
-def claude_reports_login_expiry(output: bytes | str | None) -> bool:
-    """Check Claude output for an explicit report that the login ended."""
-    message = output.decode(errors="replace") if isinstance(output, bytes) else output or ""
-    return _LOGIN_EXPIRED_LINE.search(message) is not None
-
-
-def renew_login(label: str, *, account_config: conf.ConfigRead | ReadCurrentAccountSettings = CURRENT_ACCOUNT_SETTINGS) -> LoginRenewalResult:
+def renew_login(label: str, *, account_config: conf.ConfigRead | ReadCurrentAccountSettings = CURRENT_ACCOUNT_SETTINGS) -> LoginProbeResult:
     """Run a quiet probe, then keep its new usage reading. Never expose probe output."""
     account_config = read_account_settings(account_config)
     parsed = numbered_account_label(label, "claude")
@@ -1837,7 +1863,7 @@ def renew_login(label: str, *, account_config: conf.ConfigRead | ReadCurrentAcco
             line = (probe.stderr or b"").rstrip(b"\r\n").rsplit(b"\n", 1)[-1].rstrip(b"\r")
             if _CLAUDE_WEEKLY_CREDIT_LINE.fullmatch(line):
                 return LoginProbeRefused(line.decode("ascii"))
-        if claude_reports_login_expiry(probe.stdout) or claude_reports_login_expiry(probe.stderr):
+        if claude_login_cli.reports_expiry(probe.stdout) or claude_login_cli.reports_expiry(probe.stderr):
             return LoginProbeExpired(expected.login, previous_end)
         if probe.returncode == 2:
             try:
@@ -4641,7 +4667,13 @@ def _move_target_login_end(directory: Path) -> agent_accounts.LoginEndKnown | ag
         return agent_accounts.LoginEndUnknown()
 
 
-def move_target_sign_in(destination: NamedAccount, now: datetime) -> agent_accounts.NumberedAccount | MoveRefused:
+@dataclass(frozen=True)
+class MoveTargetSignedIn:
+    identity: agent_accounts.NumberedAccount
+    login_end: agent_accounts.LoginEndKnown
+
+
+def move_target_sign_in(destination: NamedAccount, now: datetime) -> MoveTargetSignedIn | MoveRefused:
     """Check the local identity and the available token's expiry."""
     checked = _check_move_target_directory(destination)
     if isinstance(checked, MoveRefused):
@@ -4658,7 +4690,7 @@ def move_target_sign_in(destination: NamedAccount, now: datetime) -> agent_accou
         return refusal
     if isinstance(login_end, agent_accounts.LoginEndUnknown):
         return MoveRefused(f"{refusal.reason}. Login end date is unknown.")
-    return identity if login_end.at > now else refusal
+    return MoveTargetSignedIn(identity, login_end) if login_end.at > now else refusal
 
 
 def claude_move_usage_refusal(label: str, reading: FreshReading, now: datetime) -> MoveRefused | TargetCanWork:
@@ -4677,10 +4709,10 @@ def check_move_target(target: str, now: datetime, *, repair: bool = True, accoun
     destination = _move_target(target, now, repair=repair)
     if isinstance(destination, MoveRefused):
         return destination
-    identity = move_target_sign_in(destination, now)
-    if isinstance(identity, MoveRefused):
-        return identity
-    reading = refusals.stored_reading("claude", identity.login, now)
+    sign_in = move_target_sign_in(destination, now)
+    if isinstance(sign_in, MoveRefused):
+        return sign_in
+    reading = refusals.stored_reading("claude", sign_in.identity.login, now)
     if isinstance(reading, FreshReading):
         usage = claude_move_usage_refusal(destination.label, reading, now)
         if isinstance(usage, MoveRefused):
@@ -7297,9 +7329,10 @@ def _read_failure_problem(row: StatusRow, zone: tzinfo,
                     if isinstance(row.attempted_at, datetime) else "the attempt time is not recorded")
     failed_probe = ""
     waits_for_reset = False
-    attempt = login_renewal_attempts().get(row.label) if row.read_outcome in CLAUDE_LOGIN_TOKEN_UNAVAILABLE else None
     end = row.login_ends_at
-    expiry = claude_login_expiry(row.login, end, row.read_outcome, attempt, now)
+    attempt = (login_renewal_attempts().get(row.label) if row.tool == "claude" and (
+        row.read_outcome in CLAUDE_LOGIN_TOKEN_UNAVAILABLE or isinstance(end, agent_accounts.LoginEndKnown)) else None)
+    expiry = claude_login_expiry(row.label, row.login, end, row.read_outcome, attempt, now)
     match row.read_outcome:
         case agent_accounts.UsageReadOutcome.STALE_TOKEN | agent_accounts.UsageReadOutcome.NO_LOGIN_TOKEN:
             cause = ("no login token" if row.read_outcome == agent_accounts.UsageReadOutcome.NO_LOGIN_TOKEN

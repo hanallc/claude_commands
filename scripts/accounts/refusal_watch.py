@@ -1773,12 +1773,16 @@ def _choose_auto_move_target(rule: AutoMoveRule, current_account: str, now: date
         if isinstance(sign_in, accounts.MoveRefused):
             blocked.append((candidate, TargetPreparationRefused(sign_in.reason)))
             continue
-        target_usage = usage_store.load().get(usage_store.key("Claude", sign_in.login), {})
+        login = sign_in.identity.login
+        target_usage = usage_store.load().get(usage_store.key("Claude", login), {})
         checked_at = max(checked_at, datetime.now(timezone.utc))
         outcome = usage_store.latest_read_outcome(target_usage)
-        attempt = accounts.login_renewal_attempts().get(label) if outcome in accounts.CLAUDE_LOGIN_TOKEN_UNAVAILABLE else None
-        login_end = agent_accounts.login_end_from_iso(target_usage.get("login_ends_at"))
-        expiry = accounts.claude_login_expiry(sign_in.login, login_end, outcome, attempt, checked_at)
+        attempt = accounts.login_renewal_attempts().get(label)
+        stored_end = agent_accounts.login_end_from_iso(target_usage.get("login_ends_at"))
+        login_end = (stored_end if isinstance(stored_end, agent_accounts.LoginEndKnown)
+                     and stored_end.at > sign_in.login_end.at else sign_in.login_end)
+        expiry = accounts.claude_login_expiry(label, login, login_end, outcome, attempt, checked_at,
+                                             retire_probe=not dry_run)
         if expiry is not accounts.ClaudeLoginExpiry.UNPROVEN:
             blocked.append((candidate, TargetLoginExpired()))
             continue
@@ -1794,7 +1798,7 @@ def _choose_auto_move_target(rule: AutoMoveRule, current_account: str, now: date
             if dry_run or _target_read_completed_in_pass(target_usage, now, checked_at):
                 blocked.append((candidate, TargetReadingUnavailable(last_read)))
                 continue
-            refreshed = _read_reset_target(sign_in, max(passed_resets), checked_at, stale_after)
+            refreshed = _read_reset_target(sign_in.identity, max(passed_resets), checked_at, stale_after)
             if isinstance(refreshed, refusals.NoReading):
                 blocked.append((candidate, TargetReadingUnavailable(last_read)))
                 continue
@@ -1817,7 +1821,7 @@ def _choose_auto_move_target(rule: AutoMoveRule, current_account: str, now: date
                 reason = TargetAtOrBelowThreshold(window.left, rule.when.percent)
             elif target.weekly.left <= 0:
                 reason = TargetAtOrBelowThreshold(0, 0)
-            elif refusals.blocking(held_refusals, "claude", sign_in.login, family, target, checked_at) is not None:
+            elif refusals.blocking(held_refusals, "claude", login, family, target, checked_at) is not None:
                 reason = TargetUnresolvedRefusal()
             elif isinstance(usage := accounts.claude_move_usage_refusal(label, target, checked_at), accounts.MoveRefused):
                 reason = TargetPreparationRefused(usage.reason)
@@ -1966,9 +1970,9 @@ def _apply_auto_move_check(rule: AutoMoveRule, selection: GroupSelection, check:
         destination = accounts.NamedAccount(action.to, accounts.account_dir(action.to))
         checked_at = datetime.now(timezone.utc)
         admission = accounts.move_target_sign_in(destination, checked_at)
-        if isinstance(admission, agent_accounts.NumberedAccount):
+        if isinstance(admission, accounts.MoveTargetSignedIn):
             stale_after = timedelta(minutes=account_config.whole("usage_stale_minutes"))
-            reading = refusals.stored_reading_with_age("claude", admission.login, checked_at, stale_after)
+            reading = refusals.stored_reading_with_age("claude", admission.identity.login, checked_at, stale_after)
             admission = (accounts.claude_move_usage_refusal(action.to, reading, checked_at)
                          if isinstance(reading, refusals.FreshReading) else accounts.TargetCanWork())
         if isinstance(admission, accounts.MoveRefused):
@@ -2126,9 +2130,7 @@ def renew_expired_logins(now: datetime, dry_run: bool, *, account_config: conf.C
             lines.append(f"would renew {named.label}")
             continue
         result = accounts.renew_login(named.label, account_config=account_config)
-        attempts[named.label] = accounts.LoginRenewalAttempt(now, result)
-        _atomic_json(accounts.login_renewals_file(),
-                     {label: accounts.login_renewal_record(attempt) for label, attempt in attempts.items()})
+        accounts.save_login_renewal_attempt(named.label, accounts.LoginRenewalAttempt(now, result))
         lines.append(f"{named.label} login renewed" if isinstance(result, accounts.LoginRenewed)
                      else f"{named.label} login renewal failed: {result.detail}"
                      if isinstance(result, accounts.LoginRenewalFailed)

@@ -8635,22 +8635,26 @@ with path.with_name(path.name + ".lock").open("a") as lock:
                       + "Run claude2 login in a terminal.", reading.hand_steps)
         self.live_reads.assert_not_called()
 
-    def test_probe_and_relay_recognize_only_explicit_login_expiry(self) -> None:
+    def test_probe_and_relay_distinguish_expiry_from_authentication_failure(self) -> None:
         from scripts.message import send
         from scripts.whoami.mac_fallback_token import RelayLogin
 
         login = "idle@example.invalid"
         self.login_directory("claude2", login)
-        for message, expected_probe, expected_relay in (
-            ("Login reached its time limit. Please run /login.", accounts.LoginProbeExpired(login), RelayLogin.FAILED),
-            ("API Error: 401 Unauthorized", accounts.LoginRenewalFailed("probe exited with status 1"), RelayLogin.UNCONFIRMED),
+        for message, expected_probe in (
+            ("Login reached its time limit. Please run /login.", accounts.LoginProbeExpired(login)),
+            ("API Error: 401 Unauthorized", accounts.LoginRenewalFailed("probe exited with status 1")),
         ):
             with self.subTest(message=message), patch.object(subprocess, "run", return_value=subprocess.CompletedProcess(
                     [], 1, b"", message.encode())):
                 self.assertEqual(accounts.renew_login("claude2"), expected_probe)
-                response = send.RelayTransportResponse(1, json.dumps({
-                    "type": "result", "is_error": True, "result": message}), "", "fixture", send.RelayRequestNotForwarded())
-                self.assertEqual(send._relay_token_login(response), expected_relay)  # pyright: ignore[reportPrivateUsage]
+                events = (
+                    {"type": "assistant", "message": {"content": [{"type": "text", "text": "started"}]}},
+                    {"type": "result", "is_error": True, "result": message},
+                )
+                response = send.RelayTransportResponse(1, "\n".join(map(json.dumps, events)),
+                    "", "fixture", send.RelayRequestNotForwarded())
+                self.assertEqual(send._relay_token_login(response), RelayLogin.FAILED)  # pyright: ignore[reportPrivateUsage]
         self.live_reads.assert_not_called()
 
     @patch.object(accounts, "is_test_login", new=provider_fixture_login)
@@ -8671,6 +8675,11 @@ with path.with_name(path.name + ".lock").open("a") as lock:
         renewed = accounts.read_status(source=accounts.StoredUsageOnly())
         self.assertFalse(any("Run claude2 login" in step for step in renewed.hand_steps))
         self.assertFalse(any("the probe reports an expired login" in note for note in renewed.notes))
+        usage_store.save([agent_accounts.Report("Claude", email=login,
+            usage_read_outcome=agent_accounts.UsageReadOutcome.NO_LOGIN_TOKEN)], now + timedelta(seconds=1))
+        self.assertNotIn("login_ends_at", usage_store.load()[usage_store.key("Claude", login)])
+        missing = accounts.read_status(source=accounts.StoredUsageOnly())
+        self.assertFalse(any("Run claude2 login" in step for step in missing.hand_steps))
         self.live_reads.assert_not_called()
 
     @patch.object(accounts, "is_test_login", new=provider_fixture_login)

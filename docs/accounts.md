@@ -823,7 +823,8 @@ If a probe fails and blocks a move, the usual relay sends the blocked line to th
 Status asks you to start a session when the login token is missing or expired and no probe result is available.
 A generic probe failure shows the probe time and leaves the login state unknown.
 Status and the Accounts page show `Run <label> login in a terminal.` when the stored login end has passed or a check reports expiry.
-A later, future login end supersedes an earlier probe expiry.
+A later login end that is still in the future retires an earlier probe expiry.
+Before a queued move, the live sign-in check can confirm a later login end.
 Blocked move notices use the same evidence before they give a login step.
 The launch check refuses a probe when credit use is off and no weekly usage is left.
 It records the attempt as `refused` and logs “login probe refused”.

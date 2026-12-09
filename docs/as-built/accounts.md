@@ -163,7 +163,9 @@ The Accounts page and move notices use the same evidence to decide if the login 
 A generic probe failure leaves the login state unknown.
 The page and move notices give a login step when the stored login end has passed or a check explicitly reports expiry.
 An explicit probe expiry applies to the login that the probe checked.
-The probe saves the previous login end so a later, future end can supersede the probe expiry.
+The probe saves the previous login end for comparison.
+A later login end that is still in the future retires the probe expiry and keeps the retry time.
+The move check compares the login end from the live sign-in check with the usage store and uses the later date.
 If the probe was refused and the stored login end has passed, the page still shows the login step.
 For other refused probes with an expired or missing token, status omits the problem line and the `*` and marks `read_ok` true.
 An observation removes a named record only when the same machine and account have a different known end date.
