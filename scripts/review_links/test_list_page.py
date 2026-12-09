@@ -1448,7 +1448,7 @@ window.fetch=(path,options)=>new URL(path,location.href).searchParams.has('org-c
                 _ = response.read()
             self.assertEqual(failure.exception.partial, b"")
         self.assertEqual(len(sizes), 1)
-        self.assertRegex(errors.getvalue(), re.escape(f"Studio detail write failed for {key}: render ")
+        self.assertRegex(errors.getvalue(), re.escape(f"Detail write failed for {key}: render ")
                          + r"\d+\.\d{3}" + re.escape(f" s, body {sizes[0]} bytes: The fixture disconnected."))
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
@@ -6805,17 +6805,17 @@ window.fetch=()=>new Promise(resolve=>{
         key = review_items.investigation_record_key(review)
         item = self.add("Open the linked Review", number=1)
         _ = the_list.link(MORTY.id, item.id, (key,), source="morty")
-        respond = serve.ReviewLinksHandler.review_response
+        respond = serve.ReviewLinksHandler.send_encoded_response
 
-        def cut_card(handler: serve.ReviewLinksHandler, body: bytes, media: str, prepared: bytes = b"", *,
-                     version: str = "", status: int = 200) -> None:
+        def cut_card(handler: serve.ReviewLinksHandler, status: int, body: bytes, media: str,
+                     headers: dict[str, str], prepared: bytes, *, cache_gzip: bool = False) -> None:
             if urlsplit(handler.path).path == list_page.STUDIO_CARD_PATH and status == 200:
                 body = body[:-1]
-            respond(handler, body, media, prepared, version=version, status=status)
+            respond(handler, status, body, media, headers, prepared, cache_gzip=cache_gzip)
 
         with self.studio_review_server() as origin:
             self.open_studio_review_fixture(origin)
-            with patch.object(serve.ReviewLinksHandler, "review_response", cut_card):
+            with patch.object(serve.ReviewLinksHandler, "send_encoded_response", cut_card):
                 self.studio_review_check(r"""
  const link=()=>row(1)?.querySelector('a[data-list-review-card]');
  const notice=()=>dialog.querySelector('[data-review-refresh-error]:not([hidden])');
@@ -6827,6 +6827,17 @@ window.fetch=()=>new Promise(resolve=>{
  check(dialog.open && notice()?.textContent==='The item could not load. Close and open it to try again.' &&
    notice().getClientRects().length && !dialog.querySelector('iframe'),
    'A cut Review card shows the existing load error.');
+ Object.defineProperty(frame,'contentWindow',{get(){throw new Error('The failed iframe still has a reference.');}});
+""")
+                _ = self.add("Item from the next Studio refresh", number=2)
+                self.studio_review_check(r"""
+ const link=()=>row(1)?.querySelector('a[data-list-review-card]');
+ const notice=()=>dialog.querySelector('[data-review-refresh-error]:not([hidden])');
+ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
+ await until(()=>row(2));
+ await paint();
+ check(dialog.open && notice() && document.querySelector('[data-page-status]').dataset.state!=='Failed',
+  'Studio refresh preserves the load error and leaves the removed iframe alone.');
  close();
  check(!dialog.open && document.activeElement===link(),'Close returns focus to the Review link.');
 """)
@@ -6846,14 +6857,14 @@ window.fetch=()=>new Promise(resolve=>{
         item = self.add("Open the linked Review", number=1)
         _ = the_list.link(MORTY.id, item.id, (review_items.investigation_record_key(review),), source="morty")
         release_image = threading.Event()
-        respond = serve.ReviewLinksHandler.review_response
+        respond = serve.ReviewLinksHandler.send_encoded_response
         get = serve.ReviewLinksHandler.do_GET
 
-        def add_image(handler: serve.ReviewLinksHandler, body: bytes, media: str, prepared: bytes = b"", *,
-                      version: str = "", status: int = 200) -> None:
+        def add_image(handler: serve.ReviewLinksHandler, status: int, body: bytes, media: str,
+                      headers: dict[str, str], prepared: bytes, *, cache_gzip: bool = False) -> None:
             if urlsplit(handler.path).path == list_page.STUDIO_CARD_PATH and status == 200:
                 body = body.replace(b'</body>', b'<img src="/slow-proof.png" alt="Proof"></body>', 1)
-            respond(handler, body, media, prepared, version=version, status=status)
+            respond(handler, status, body, media, headers, prepared, cache_gzip=cache_gzip)
 
         def serve_image(handler: serve.ReviewLinksHandler) -> None:
             if handler.path == '/slow-proof.png':
@@ -6863,7 +6874,7 @@ window.fetch=()=>new Promise(resolve=>{
             else:
                 get(handler)
 
-        with (patch.object(serve.ReviewLinksHandler, "review_response", add_image),
+        with (patch.object(serve.ReviewLinksHandler, "send_encoded_response", add_image),
               patch.object(serve.ReviewLinksHandler, "do_GET", serve_image),
               self.studio_review_server() as origin):
             self.open_studio_review_fixture(origin)

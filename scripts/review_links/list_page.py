@@ -9373,7 +9373,9 @@ function applyStudioDelta(list,shown,delta){
 function finishListRefresh(){
  void loadListCounts();
  loadClosedRowsWhenShown();
- activeReview()?.frame.contentWindow?.postMessage('console-shown',location.origin);
+ const review=activeReview();
+ const view=review && review.frame && review.frame.contentWindow;
+ if(view) view.postMessage('console-shown',location.origin);
  if(!reviewDialog.contains(reviewRefreshError)) showActionFailure(reviewRefreshError);
 }
 async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}){
@@ -9711,7 +9713,7 @@ function listEditorOpen(scope=document){
 }
 function closeReviewCard(){
  const card=activeReview();
- if(!card || card.frame.hasAttribute('data-saving')) return;
+ if(!card || (card.frame && card.frame.hasAttribute('data-saving'))) return;
  reviewMotion.finish();
  if(activeDialogCard!==card) return;
  removeReviewFrame(card);
@@ -9724,9 +9726,11 @@ function removeReviewFrame(card){
   showActionFailure(reviewRefreshError);
   content.before(reviewRefreshError);
  }
- card.frame.reviewDraft?.hide(reviewRefreshError);
- card.frame.reviewDraft?.release();
- card.frame.remove();
+ if(card.frame){
+  card.frame.reviewDraft?.hide(reviewRefreshError);
+  card.frame.reviewDraft?.release();
+  card.frame.remove();
+ }
 }
 async function refreshSavedReview(){
  if(saving || refreshingReview || !savedReviews.size) return;
@@ -9750,7 +9754,8 @@ async function refreshSavedReview(){
 }
 if(listHost) new MutationObserver(()=>{
  if(!listHost.hidden) return;
- if(!activeReview()?.frame.reviewDraft?.hasDraft()) closeReviewCard();
+ const review=activeReview();
+ if(review && (!review.frame || !review.frame.reviewDraft?.hasDraft())) closeReviewCard();
 }).observe(listHost,{attributes:true,attributeFilter:['hidden']});
 function closeActiveDialogCard(options){
  if(activeDialogCard?.kind==='list') closeListCard(options);
@@ -9901,7 +9906,7 @@ async function readListRow(key,signal=listRequestSignal()){
 
 async function showListCard(key,label,returnFocus,{readMissing=false}={}){
  const previous=activeDialogCard,previousReview=activeReview();
- if(previousReview?.frame.hasAttribute('data-saving')) return;
+ if(previousReview && previousReview.frame && previousReview.frame.hasAttribute('data-saving')) return;
  const removePreviousReview=()=>{
   if(!previousReview) return;
   reviewMotion.finish();
@@ -10671,6 +10676,7 @@ document.addEventListener('click',event=>{
  }
  let parsed;
  const showParsedCard=()=>{
+  if(card.frame!==frame) return;
   const doc=frame.contentDocument;
   if(doc && doc===parsed) return;
   parsed=doc;
@@ -10678,6 +10684,7 @@ document.addEventListener('click',event=>{
    if(activeDialogCard===card){
     reviewDialog.insertBefore(reviewRefreshError,frame);
     frame.remove();
+    card.frame=null;
     showStudioDetailFailure(reviewRefreshError);
    }
    return;

@@ -1983,6 +1983,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             if 'body' in fields and fields.get('view') == [review_page.ReviewBodyView.STUDIO_INLINE.value]:
                 self.write_studio_card(fields['body'][0], item=fields.get('item', [''])[0], legacy=True)
                 return None
+            started = time.monotonic()
             try:
                 delivery = server.item_delivery_pending(fields.get('delivery', [''])[0])
                 snapshot = server.review_cache.get()
@@ -2011,20 +2012,20 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                             else review_page.ReviewBodyView.TABLE)
                     if view is review_page.ReviewBodyView.CARD and fields.get('from') == ['studio-question']:
                         view = review_page.ReviewBodyView.STUDIO_QUESTION
+                    key = fields['body'][0]
+                    status = 200
                     try:
-                        key = fields['body'][0]
                         snapshot = review_page.refresh_card_owner(root, snapshot, key)
                         include_done = view is not review_page.ReviewBodyView.TABLE or fields.get('saved') == ['1']
                         legacy = fields.get('legacy', [''])[0]
                         content = (snapshot.linked_card(root, key, view=view, legacy=legacy)
                                    if include_done else snapshot.body(key))
                     except LookupError as error:
+                        status = 404
                         message = str(error)
                         content = (change_page.document(page_frame.action_failure("review-card-failure", message), 'Review card')
                                    if view is not review_page.ReviewBodyView.TABLE else html.escape(message).encode())
-                        self.review_response(content, 'text/html; charset=utf-8', version=snapshot.version, status=404)
-                    else:
-                        self.review_response(content, 'text/html; charset=utf-8', version=snapshot.version)
+                    self.send_detail(key, content, started, status=status, version=snapshot.version)
                     return None
                 elif 'version' in fields and 'index' not in fields:
                     payload = {'version': snapshot.version, 'script': review_page.SCRIPT_VERSION,
@@ -2041,7 +2042,11 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                     content = snapshot.render(show=show or 'open')
             except (OSError, ValueError) as error:
                 print(f"review-links review: {error}", file=sys.stderr)
-                self.html_response(503, change_page.document("<p>The Review page is not available.</p>"))
+                content = change_page.document("<p>The Review page is not available.</p>")
+                if 'body' in fields:
+                    self.send_detail(fields['body'][0], content, started, status=503)
+                else:
+                    self.html_response(503, content)
                 return None
             owned = owned_document(content, "review")
             prepared = snapshot.page_gzip if content is snapshot.page and owned is content else b""
@@ -2263,6 +2268,21 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         """Serve the Review response with any prepared gzip bytes."""
         headers = {"X-Review-Version": version} if version else {}
         self.encoded_response(status, content, content_type, headers, prepared)
+
+    def send_detail(self, key: str, content: bytes, started: float, *, status: int = 200,
+                    version: str = "", delivery_pending: bool | None = None,
+                    content_type: str = "text/html; charset=utf-8") -> None:
+        """Send a built detail response. Log a write failure and close the connection."""
+        headers = {"X-Review-Version": version} if version else {}
+        if delivery_pending is not None:
+            headers["X-Item-Delivery-Pending"] = str(delivery_pending).lower()
+        render_seconds = time.monotonic() - started
+        try:
+            self.encoded_response(status, content, content_type, headers)
+        except OSError as error:
+            self.close_connection = True
+            self.log_error("Detail write failed for %s: render %.3f s, body %d bytes: %s",
+                           key, render_seconds, len(content), error)
 
     def encoded_response(self, status: int, content: bytes, content_type: str,
                          headers: dict[str, str], prepared: bytes = b"", *, cache_gzip: bool = False) -> None:
@@ -3482,15 +3502,16 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         started = time.monotonic()
         version = ""
         status = 200
+        media = "text/html; charset=utf-8"
         try:
             snapshot = server.review_cache.get()
             version = snapshot.version
             if item is not None:
                 body, version = server.review_cache.studio_inline_body(snapshot, key, item)
+                body += list_page.STUDIO_DETAIL_END.encode()
             else:
                 body = snapshot.linked_card(server.review_cache.root, key, view=review_page.ReviewBodyView.STUDIO_QUESTION,
                                             allow_shown_id=allow_shown_id)
-            body += list_page.STUDIO_DETAIL_END.encode()
         except LookupError as error:
             status = 404
             if legacy:
@@ -3499,19 +3520,15 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 version = ""
                 body = change_page.document(page_frame.action_failure("review-card-failure", str(error)), "Review card")
         except (OSError, ValueError) as error:
+            status = 503
+            version = ""
+            self.log_error("Studio card build failed for %s: %s", key, error)
             if legacy:
-                self.log_error("Studio card build failed for %s: %s", key, error)
-                self.html_response(503, change_page.document("<p>The Review page is not available.</p>"))
+                body = change_page.document("<p>The Review page is not available.</p>")
             else:
-                self.browser_failure(503, "The card is not available.", error)
-            return
-        render_seconds = time.monotonic() - started
-        try:
-            self.review_response(body, "text/html; charset=utf-8", version=version, status=status)
-        except OSError as error:
-            self.close_connection = True
-            self.log_error("Studio card write failed for %s: render %.3f s, body %d bytes: %s",
-                           key, render_seconds, len(body), error)
+                body = json.dumps({"reason": "The card is not available."}).encode()
+                media = "application/json; charset=utf-8"
+        self.send_detail(key, body, started, version=version, status=status, content_type=media)
 
     def list_document(self, path: str, query: str) -> None:
         """Serve the Studio document and the List read routes."""
@@ -3524,17 +3541,27 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             return
         fields = parse_qs(query)
         if "change-card" in fields:
+            started = time.monotonic()
+            keys = fields["change-card"]
+            key = keys[0]
+            status = 200
+            media = "text/html; charset=utf-8"
             try:
-                (key,) = fields["change-card"]
+                if len(keys) != 1:
+                    raise ValueError("Open one linked change.")
                 (item,) = fields.get("item", [])
                 with server.list_store_access(), server.staff_read_scope():
-                    body = list_page.linked_change_card(server.root, item, key)
+                    card = list_page.linked_change_card(server.root, item, key)
+                content = (card + list_page.STUDIO_DETAIL_END).encode()
             except (review_items.ReviewRecordChanged, ValueError):
-                self.html_response(404, b"The change is unavailable.")
+                status = 404
+                content = b"The change is unavailable."
             except OSError as error:
-                self.browser_failure(503, "The change cannot be read. Try again.", error)
-            else:
-                self.html_response(200, (body + list_page.STUDIO_DETAIL_END).encode())
+                self.log_error("Studio change build failed for %s: %s", key, error)
+                status = 503
+                media = "application/json; charset=utf-8"
+                content = json.dumps({"reason": "The change cannot be read. Try again."}).encode()
+            self.send_detail(key, content, started, status=status, content_type=media)
             return
         if "item-state" in fields:
             self.list_action_state(fields)
@@ -3656,18 +3683,13 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                         review_records=server.list_review_records(), held_unlinks=server.send_holds.sequence_unlinks())
         except (OSError, ValueError) as error:
             self.log_error("Studio detail build failed for %s: %s", key, error)
-            self.html_response(503, change_page.document(f"<p>{studio_page.TITLE} page is not available.</p>"))
+            content = change_page.document(f"<p>{studio_page.TITLE} page is not available.</p>")
+            self.send_detail(key, content, started, status=503)
             return
         if content is None:
             self.send_error(404)
             return
-        render_seconds = time.monotonic() - started
-        try:
-            self.html_response(200, content, delivery_pending=delivery)
-        except OSError as error:
-            self.close_connection = True
-            self.log_error("Studio detail write failed for %s: render %.3f s, body %d bytes: %s",
-                           key, render_seconds, len(content), error)
+        self.send_detail(key, content, started, delivery_pending=delivery)
 
     def studio_avatar(self, relative: str) -> BinaryIO | None:
         """Serve one Studio picture from the avatar root."""

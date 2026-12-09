@@ -11697,8 +11697,8 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertIn("Use the wide layout.", exchange.answer.text)
 
 
-    def filed_studio_team_question(self) -> tuple[test_review_page.ReviewPageTests, str, list_page.ListRecord]:
-        case = self.review_fixture()
+    def filed_studio_team_question(self, *, changes: int = 0) -> tuple[test_review_page.ReviewPageTests, str, list_page.ListRecord]:
+        case = self.review_fixture(changes=changes)
         key = case.question()
         members = staff.snapshot()
         source = review_page.build_snapshot(case.root).records[key].source
@@ -11806,18 +11806,31 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertEqual(exchange.answer.text, "Use the wide layout.")
         self.assertEqual(self.request(fragment).status, 404)
 
-    def test_legacy_studio_question_write_failure_logs_the_started_response(self) -> None:
-        _, key, row = self.filed_studio_team_question()
-        path = review_page.PAGE_PATH + "?" + urlencode({"body": key, "view": "studio-inline", "item": row.key})
-        statuses: list[int] = []
+    def test_detail_write_failures_log_each_started_response_once(self) -> None:
+        case, question, row = self.filed_studio_team_question(changes=1)
+        change = "page-owner/C1"
+        linked = the_list.add(row.keeper, "Check the linked change", owner=the_list.UnassignedOwner.NATE,
+                              source="nate", changes={})
+        change_review.save_item_link(case.fixture.review_list, "C1", linked.id, case.fixture.production)
+        _ = the_list.link(row.keeper, linked.id, (change,), source="nate")
+        linked_item = f"{row.keeper}/{linked.id}"
+        routes = (
+            (review_page.card_url(change), change),
+            (review_page.card_url(question, studio_question=True), question),
+            (review_page.PAGE_PATH + "?" + urlencode({"body": change, "version": "1"}), change),
+            (list_page.STUDIO_CARD_PATH + "?" + urlencode({"body": change}), change),
+            (list_page.STUDIO_CARD_PATH + "?" + urlencode({"body": question, "item": row.key}), question),
+            (review_page.PAGE_PATH + "?" + urlencode(
+                {"body": question, "view": "studio-inline", "item": row.key}), question),
+            (studio_page.PAGE_PATH + "?" + urlencode({"detail": "1", "item": row.key}), row.key),
+            (studio_page.PAGE_PATH + "?" + urlencode({"change-card": change, "item": linked_item}), change),
+        )
+        attempts: list[tuple[int, int]] = []
         send = serve.ReviewLinksHandler.send_encoded_response
 
         def disconnect(handler: serve.ReviewLinksHandler, status: int, content: bytes, media: str,
                        headers: dict[str, str], prepared: bytes, *, cache_gzip: bool = False) -> None:
-            if handler.path != path:
-                send(handler, status, content, media, headers, prepared, cache_gzip=cache_gzip)
-                return
-            statuses.append(status)
+            attempts.append((status, len(content)))
             write = handler.wfile.write
 
             def write_headers(data: bytes) -> int:
@@ -11828,18 +11841,27 @@ addEventListener('DOMContentLoaded', async () => {
             with patch.object(handler.wfile, "write", write_headers):
                 send(handler, status, content, media, headers, prepared, cache_gzip=cache_gzip)
 
-        errors = io.StringIO()
-        with (patch.object(serve.ReviewLinksHandler, "send_encoded_response", disconnect), redirect_stderr(errors),
-              closing(HTTPConnection("127.0.0.1", self.port, timeout=TEST_HANG_GUARD_SECS)) as connection):
-            connection.request("GET", path)
-            response = connection.getresponse()
-            self.assertEqual(response.status, 200)
-            with self.assertRaises(IncompleteRead) as failure:
-                _ = response.read()
-            self.assertEqual(failure.exception.partial, b"")
-        self.assertEqual(statuses, [200])
-        self.assertRegex(errors.getvalue(), re.escape(f"Studio card write failed for {key}: render ")
-                         + r"\d+\.\d{3} s, body [1-9]\d* bytes: The fixture disconnected\.")
+        with (patch.object(self.server, "root", case.root),
+              patch.object(serve, "tailscale_ip", return_value="127.0.0.1")):
+            for path, key in routes:
+                with self.subTest(path=path):
+                    attempts.clear()
+                    errors = io.StringIO()
+                    with (patch.object(serve.ReviewLinksHandler, "send_encoded_response", disconnect),
+                          redirect_stderr(errors),
+                          closing(HTTPConnection("127.0.0.1", self.port, timeout=TEST_HANG_GUARD_SECS)) as connection):
+                        connection.request("GET", path)
+                        response = connection.getresponse()
+                        self.assertEqual(response.status, 200, errors.getvalue())
+                        size = int(response.getheader("Content-Length", "0"))
+                        self.assertGreater(size, 0)
+                        with self.assertRaises(IncompleteRead) as failure:
+                            _ = response.read()
+                        self.assertEqual(failure.exception.partial, b"")
+                    self.assertEqual(attempts, [(200, size)])
+                    self.assertEqual(errors.getvalue().count("The fixture disconnected."), 1)
+                    self.assertRegex(errors.getvalue(), re.escape(f"Detail write failed for {key}: render ")
+                                     + r"\d+\.\d{3}" + re.escape(f" s, body {size} bytes: The fixture disconnected."))
 
     def assert_studio_question_message(self, send: Mock, row: list_page.ListRecord, words: str) -> None:
         send.assert_called_once()

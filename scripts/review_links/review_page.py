@@ -71,10 +71,8 @@ FRONT_MATTER = re.compile(r'\A\ufeff?---[ \t]*\r?\n.*?\r?\n---[ \t]*(?:\r?\n|\Z)
 CARD_ERROR = b'<p role="status" data-review-card-unavailable>This card is not available.</p>'
 # The HTML parser discards an incomplete marker start tag.
 STUDIO_DETAIL_END = '<meta data-studio-detail-complete="">'
-# The Studio route appends its marker after the Review document.
-REVIEW_CARD_END = '<meta data-review-card-complete="">'
 DETAIL_END_SCRIPT = '\nconst studioDetailEnd=' + json.dumps(STUDIO_DETAIL_END) + r''';
-function hasDetailEnd(text,end=studioDetailEnd){return text.endsWith(end);}
+function hasDetailEnd(text){return text.endsWith(studioDetailEnd);}
 '''
 NO_SEND_RECEIVERS: Mapping[str, page_frame.SendReceiver] = MappingProxyType({})
 NO_LINKED_CHANGE_KEYS: frozenset[str] = frozenset()
@@ -2429,7 +2427,6 @@ def render_card(snapshot: ReviewSnapshot, entry: ReviewIndexEntry, body: str, *,
                + '<div class="review-card-status" data-review-card-updates>'
                + '<span role="status" data-review-card-notice></span>'
                + '<button type="button" data-show-record-updates hidden>Show updates</button></div></div>'
-               + '<script>' + page_frame.ACTION_STATUS_SCRIPT + DETAIL_END_SCRIPT + CARD_START_SCRIPT + '</script>'
                + record_table.STYLE + record_table.DATE_TIME_STYLE + STYLE + CARD_VIEW_STYLE
                + '<template data-card-body>' + body + '</template>' + page_frame.LIST_ITEM_DIALOG
                + '<div data-card-settings hidden>' + html.escape(settings) + '</div>'
@@ -2437,7 +2434,11 @@ def render_card(snapshot: ReviewSnapshot, entry: ReviewIndexEntry, body: str, *,
                + page_frame.CARD_SUBMIT_SCRIPT + page_frame.SAVE_TIMEOUT_SCRIPT + page_frame.TYPING_QUIET_SCRIPT
                + record_table.DETAIL_SCRIPT + REVIEW_CARD_SCRIPT + CARD_VIEW_SCRIPT
                + page_frame.LIST_ITEM_DIALOG_SCRIPT + '</script>')
-    return change_page.document(content, 'Review card') + REVIEW_CARD_END.encode()
+    # Register the load check before the title so it runs if the card body never arrives.
+    start = ('<style>:root{color-scheme:light dark;font:17px/1.55 system-ui,sans-serif}'
+             + ':root[data-theme="dark"]{color-scheme:dark}:root[data-theme="light"]{color-scheme:light}</style>'
+             + '<script>' + page_frame.ACTION_STATUS_SCRIPT + DETAIL_END_SCRIPT + CARD_START_SCRIPT + '</script>').encode()
+    return change_page.document(content, 'Review card').replace(b'<title>', start + b'<title>', 1) + STUDIO_DETAIL_END.encode()
 
 
 def render_shell(snapshot: ReviewSnapshot, index: str, started: float, read_at: float) -> bytes:
@@ -3613,12 +3614,20 @@ async function saveReviewAction(data,{
 
 REVIEW_CARD_SCRIPT = REVIEW_CARD_BODY_SCRIPT + REVIEW_FORM_SCRIPT
 
-CARD_START_SCRIPT = '\nconst cardDetailEnd=location.pathname===' + json.dumps(review_actions.STUDIO_CARD_PATH) + r'''
- ? studioDetailEnd : ''' + json.dumps(REVIEW_CARD_END) + r''';
-let startReviewCard;
+CARD_START_SCRIPT = r'''let startReviewCard;
 document.addEventListener('DOMContentLoaded',()=>{
- if(hasDetailEnd(document.body.lastElementChild?.outerHTML ?? '',cardDetailEnd)) startReviewCard?.();
- else showActionFailure(document.querySelector('[data-review-card-notice]'),'The card is unavailable.');
+ if(hasDetailEnd(document.body.lastElementChild?.outerHTML ?? '')) startReviewCard?.();
+ else{
+  let notice=document.querySelector('[data-review-card-notice]');
+  if(!notice){
+   notice=document.createElement('p');
+   notice.className='action-failure';
+   notice.setAttribute('role','alert');
+   notice.dataset.reviewCardNotice='';
+   (document.querySelector('main') ?? document.body).append(notice);
+  }
+  showActionFailure(notice,'The card is unavailable.');
+ }
  window.frameElement?.dispatchEvent(new Event('review-card-parsed'));
 },{once:true});
 '''
@@ -3667,7 +3676,7 @@ async function readCard(){
  const response=await reviewFetch(location.href,{cache:'no-store',signal:reviewRequestSignal()});
  if(!response.ok) throw new Error('HTTP '+response.status);
  const text=await response.text();
- if(!hasDetailEnd(text,cardDetailEnd)) throw new Error('The card is unavailable.');
+ if(!hasDetailEnd(text)) throw new Error('The card is unavailable.');
  const template=document.createElement('template');
  template.innerHTML=text;
  const page=template.content;

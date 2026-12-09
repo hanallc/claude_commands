@@ -5470,21 +5470,25 @@ STEPS
         key = self.change_with_unread_answer()
         place = review_page.card_url(key)
         card = review_page.build_snapshot(self.root).body(key, view=review_page.ReviewBodyView.CARD)
-        probe = br"""<script>
-document.addEventListener('DOMContentLoaded',()=>{
+        probe = br"""<iframe></iframe><script>
+const frame=document.querySelector('iframe');
+frame.addEventListener('load',()=>{
  const failures=[];
- const form=document.querySelector('[data-review-form]');
- const notice=document.querySelector('[data-review-card-notice]');
- if(CUT ? form || notice.textContent!=='The card is unavailable.' : !form || notice.textContent)
+ const form=frame.contentDocument.querySelector('[data-review-form]');
+ const notice=frame.contentDocument.querySelector('[data-review-card-notice]');
+ if(CUT ? form || notice?.textContent!=='The card is unavailable.' : !form || notice?.textContent)
   failures.push('The bookmark must mount only a complete card.');
  void fetch('/results',{method:'POST',body:JSON.stringify(failures)});
 },{once:true});
+frame.src=PLACE;
 </script>"""
-        for cut in (True, False):
-            with self.subTest(cut=cut):
-                script = probe.replace(b'CUT', json.dumps(cut).encode())
-                page = (card[:-1] if cut else card).replace(b'</body>', script + b'</body>', 1)
-                self.assertEqual(window_probe_results({review_page.PAGE_PATH: page}, place, 'firefox'), [[]])
+        title = card.index(b'</title>') + len(b'</title>')
+        for end in (title, len(card) - 1, len(card)):
+            with self.subTest(end=end):
+                script = probe.replace(b'CUT', json.dumps(end < len(card)).encode())
+                script = script.replace(b'PLACE', json.dumps(place).encode())
+                self.assertEqual(window_probe_results(
+                    {review_page.PAGE_PATH: card[:end], '/probe': script}, '/probe', 'firefox'), [[]])
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_studio_refresh_keeps_the_pending_show_updates_action(self) -> None:

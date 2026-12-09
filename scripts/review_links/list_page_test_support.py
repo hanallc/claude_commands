@@ -70,7 +70,7 @@ def without_scripts(markup: str) -> str:
 
 
 def complete_studio_detail(markup: str) -> str:
-    return markup + list_page.STUDIO_DETAIL_END
+    return markup if markup.endswith(list_page.STUDIO_DETAIL_END) else markup + list_page.STUDIO_DETAIL_END
 
 
 class FixtureCardFields(TypedDict):
@@ -1442,7 +1442,7 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
             _ = the_list.link(MORTY.id, item.id, (key,), source="morty")
             snapshot = review_page.build_snapshot(root)
             page = self.render_card_fixture(root, include_counts=False, review_records=snapshot.records)
-            card = snapshot.body(key, view=review_page.ReviewBodyView.CARD) + list_page.STUDIO_DETAIL_END.encode()
+            card = complete_studio_detail(snapshot.body(key, view=review_page.ReviewBodyView.CARD).decode()).encode()
         return page, card
 
     def check_linked_response_with_later_words(self, *, readable: bool) -> None:
