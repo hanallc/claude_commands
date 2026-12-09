@@ -468,8 +468,9 @@ def merged_on_main(merged_cell: str) -> bool:
 class MainReader:
     """List 2607: read "on main" from main for the row's own merge, never True by default (Opus read points 3, 6).
 
-    The delivery record of a merge names its repo. A merge with no record is a row from before the records,
-    or a row whose record a re-merge replaced; the reader looks for it in each main checkout of this host.
+    The delivery record of a merge names its repo, which is read first. A merge with no record is a row from
+    before the records, or a row whose record a re-merge replaced. When the named repos do not hold the merge,
+    the reader looks in each main checkout of this host, so one stale or unreadable repo never decides.
     A main tip is read again only when its ref files change (_main_tip); one reader reads each repo once.
     """
 
@@ -491,7 +492,10 @@ class MainReader:
             if not merge.startswith(short):
                 break
             repos.append(repo)
-        return any(self._has(repo, short) for repo in (dict.fromkeys(repos) or self._all_checkouts()))
+        # The record's repo comes first. A repo that cannot be read, or whose origin/main is behind, does not
+        # decide alone: the main checkouts of the host are read next (Opus read round 2, point 5).
+        return (any(self._has(repo, short) for repo in dict.fromkeys(repos))
+                or any(self._has(repo, short) for repo in self._all_checkouts() if repo not in repos))
 
     def _all_checkouts(self) -> tuple[str, ...]:
         if not self._checkouts:
@@ -529,7 +533,10 @@ def _main_tip(repo: str) -> str:
     if repo not in _COMMON_DIRS:
         result = subprocess.run(["git", "-C", repo, "rev-parse", "--path-format=absolute", "--git-common-dir"],
                                 capture_output=True, text=True, check=False)
-        _COMMON_DIRS[repo] = Path(result.stdout.strip()) if result.returncode == 0 else Path()
+        if result.returncode != 0:
+            # A failed read is not kept, so a repo that comes back is read at the next call.
+            return ""
+        _COMMON_DIRS[repo] = Path(result.stdout.strip())
     common = _COMMON_DIRS[repo]
     stamp: list[int] = []
     for name in ("refs/remotes/origin/main", "packed-refs"):

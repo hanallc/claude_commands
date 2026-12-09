@@ -1991,6 +1991,22 @@ class ReadyListTests(ProducerFixture):
         self.assertIn(entry, lines[0])
         self.assertNotIn(entry, [pending["#"] for pending in change_review.pending(self.listing)])
 
+    def test_an_unreadable_record_repo_does_not_decide_on_main_alone(self) -> None:
+        """Opus read round 2, point 5: the host main checkouts answer when the record's repo cannot be read."""
+        from dataclasses import replace
+
+        from scripts.lib import build_folders
+        from scripts.production import delivery_store
+
+        _, merged = self.recorded_merge("Work whose record repo moved", "moved-branch")
+        self.promote()
+        _ = self.git("fetch", "origin", "main")
+        record, = delivery_store.records_for_merge(merged)
+        delivery_store.save(replace(record, repo=str(self.repo.parent / "moved-away")))
+        short = merged[:change_review.SHORT]
+        with mock.patch.object(build_folders, "verified_main_checkouts", return_value={"repo": self.repo}):
+            self.assertTrue(change_review.merged_on_main(short), "a host main checkout holds the merge")
+
     def test_a_rerun_after_a_take_back_adds_the_entry_again(self) -> None:
         """Opus read tip 2b round 2: a withdrawn entry links nothing, so the rerun of the same merge adds a new one."""
         item, merged = self.recorded_merge("Work taken back, then pushed again")
