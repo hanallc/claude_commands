@@ -355,16 +355,11 @@ Sync refuses incoming paths that overlap the live document, LOG, or notes.
      No `*test*.py` file in the checkpoint or destination can name the path.
      Git checks both paths in a rename.
      Shrink, as-built, and child hand-off checkpoints use the same rule.
-     A batch skips the gate when every checkpoint meets the rule.
-     The merge reports the number of changed Markdown files.
-     If any checkpoint is docs-only, run the role terms audit and model name scan in the merge checkout.
-     The checkout must have the publication tree and no tracked or untracked changes.
-     A mixed batch runs both scans and the merge test gate.
-     The role terms audit uses `scripts/production/role_terms.toml` when the repository has that file.
-     The model name scan uses `scripts/agents/test_no_old_model_names.py`.
-     The scans require no queue admission. A scan failure stops publication.
+     A docs-only row skips all checks in the merge test step.
+     In a mixed batch, only rows that require tests select gate checks.
+     If all rows are docs-only, the merge reports the number of changed Markdown files.
+     The full gate includes the role terms audit and the model name scan.
      Main changes do not affect gate selection.
-     Run the scans once per tree, including a new tree from a main merge or validation fix.
      When tests run, the merge selects every changed path from before the checkpoint merge through the prepared tip.
      Packages run through `verify.sh test`, and changed examples run through `verify.sh example`.
      Then each configured Merge tests command runs without a shell.

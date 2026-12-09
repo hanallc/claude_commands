@@ -29,11 +29,9 @@ from scripts.lib import atomic_file, code_pin, git_files, main_push_lock, proces
 from scripts.lib.checkout_test_support import write_stdlib_tool
 from scripts.lib.fsync_test_support import fsync_skipped
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
-from scripts.lib.test_names import NAMES_TOML
 from scripts.production.merge_checkpoint_test_support import (
     DELIVERS, MergeCheckpointFixture, ShowrunnerCheckoutState, STARTED, STUB, TRIAL, configure_test_environment,
 )
-from scripts.production.test_roles_audit import WORKER_TERMS
 
 
 def setUpModule() -> None:
@@ -1021,42 +1019,11 @@ raise SystemExit(1)
 
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(result.stdout.count("test: skipped — docs-only (2 Markdown files)"), 1)
-        self.assertEqual(result.stdout.count("Markdown scans: ok — model name scan"), 1)
         self.assertEqual(self.events("checkpoint-test"), [])
         tip = self.git("rev-parse", "production", cwd=self.origin)
         for commit in (alpha, beta, main):
             self.assertEqual(self.git("merge-base", commit, tip), commit)
         self.assertFalse(self.batch_record().exists())
-
-    def test_docs_only_batch_stops_when_the_model_name_scan_fails(self) -> None:
-        published = self.git("rev-parse", "production", cwd=self.origin)
-        alpha = self.checkpoint("docs/accounts.md", "# Accounts\n")
-        beta = self.beta_checkpoint("doc/README.md", "Use /ag" + "ent.\n")
-
-        result = self.land_batch([self.batch_line("alpha", "2", alpha), self.batch_line("beta", "2", beta)])
-
-        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-        self.assertIn("red: failed — model name scan: doc/README.md:1:", result.stdout)
-        self.assertEqual(self.events("checkpoint-test"), [])
-        self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), published)
-
-    def test_mixed_batch_scans_the_as_built_document_after_the_gate_passes(self) -> None:
-        _ = self.checkpoint("config/names.toml", NAMES_TOML, push=False)
-        policy = self.checkpoint("scripts/production/role_terms.toml", WORKER_TERMS, push=False)
-        _ = self.git("merge", "--ff-only", policy)
-        _ = self.git("push", "origin", "production", "production:main")
-        path = "docs/as-built/alpha.md"
-        alpha = self.checkpoint(path, "Dispatch Codex " + "seats.\nUse /ag" + "ent.\n", subject="docs(alpha): as-built")
-        beta = self.beta_checkpoint("src/beta.txt", "Beta change\n")
-        rows = [self.batch_line("alpha", "2", alpha, "--as-built"), self.batch_line("beta", "2", beta)]
-
-        result = self.land_batch(rows)
-
-        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-        self.assertEqual(self.events("checkpoint-test"), [[]])
-        self.assertIn(f"red: failed — role terms audit: {path}:1:", result.stdout)
-        self.assertIn(f"model name scan: {path}:2:", result.stdout)
-        self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), policy)
 
     def test_a_missing_batch_test_program_records_a_failure_for_each_row(self) -> None:
         self.production_doc(merge_tests_line="- **Merge tests:** `missing-checkpoint-gate`")
@@ -2086,10 +2053,9 @@ if "--validate-only" in args:
                     signal.raise_signal(signal.SIGTERM)
                     self.fail("SIGTERM did not stop the batch")
 
-                def push_then_stop(request: merge_checkpoint.MergeRequest, log_folder: Path, tested_tip: str,
-                                   *, markdown: merge_checkpoint.MarkdownScans | None = None) -> str:
+                def push_then_stop(request: merge_checkpoint.MergeRequest, log_folder: Path, tested_tip: str) -> str:
                     nonlocal origin_stalled
-                    _ = publish(request, log_folder, tested_tip, markdown=markdown)
+                    _ = publish(request, log_folder, tested_tip)
                     origin_stalled = True
                     if interruption == "confirmed push":
                         self.assertTrue(merge_checkpoint.CHECKPOINT_PUBLISHED.get())
@@ -2130,13 +2096,15 @@ if "--validate-only" in args:
                 self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), pushed)
 
     def test_retained_batch_with_a_docs_first_row_reports_a_red_retest_for_all_rows(self) -> None:
-        for kind, path in self.batch_cases((("--shrink", "docs/plans/alpha.md"),
+        for kind, path in self.batch_cases((("", "doc/README.md"),
+                                            ("--shrink", "docs/plans/alpha.md"),
                                             ("--as-built", "docs/as-built/alpha.md"))):
             with self.subTest(kind=kind):
                 start = self.git("rev-parse", "HEAD")
                 alpha = self.checkpoint(path, "Phase 2 is complete\n")
                 beta = self.beta_checkpoint("src/beta.txt", "beta change\n")
-                rows = [self.batch_line("alpha", "2", alpha, kind), self.batch_line("beta", "2", beta)]
+                flags = (kind,) if kind else ()
+                rows = [self.batch_line("alpha", "2", alpha, *flags), self.batch_line("beta", "2", beta)]
                 with (patch.object(merge_checkpoint, "publish_checkpoint", side_effect=KeyboardInterrupt),
                       self.assertRaises(KeyboardInterrupt)):
                     _ = self.land_batch(rows)

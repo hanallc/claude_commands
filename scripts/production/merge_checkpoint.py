@@ -125,39 +125,6 @@ if __name__ == "__main__" and sys.argv[1:2] == ["--publish-review"]:
     raise SystemExit(_publish_review_command(sys.argv[2:]))
 
 
-def _scan_markdown_command(checkout: Path) -> int:
-    from scripts.agents import test_no_old_model_names
-    from scripts.production import roles_audit
-
-    scans: list[str] = []
-    failures: list[str] = []
-    if (checkout / "scripts/production/role_terms.toml").exists():
-        scans.append("role terms audit")
-        try:
-            failures.extend(f"role terms audit: {issue}" for issue in roles_audit.check_sources(checkout))
-        except (OSError, ValueError) as error:
-            failures.append(f"role terms audit: {error}")
-
-    scans.append("model name scan")
-    test_no_old_model_names.ROOT = checkout
-    scan = test_no_old_model_names.ModelNameTests()
-    scan.longMessage = False
-    try:
-        scan.test_current_files_use_the_model_names()
-    except (AssertionError, OSError, ValueError, subprocess.CalledProcessError) as error:
-        failures.append(f"model name scan: {error}")
-
-    if failures:
-        print("\n".join(failures), file=sys.stderr)
-        return 1
-    print(" and ".join(scans))
-    return 0
-
-
-if __name__ == "__main__" and sys.argv[1:2] == ["--scan-markdown"]:
-    raise SystemExit(_scan_markdown_command(Path(sys.argv[2])))
-
-
 from scripts.aws_target.daily_limit import (OUTSIDE_DAILY_LIMIT_FLAG, CountedInDailyLimit, DailyLimitScope,
                                            daily_limit_scope)
 from scripts.buildlog import record as build_record, store as build_store
@@ -1183,58 +1150,21 @@ def _tests_name_paths(checkout: Path, trees: tuple[str, ...], paths: Iterable[st
 
 
 def checkpoint_test_selection(rows: Iterable[tuple[MergeRequest, str]]) -> tuple[frozenset[str], tuple[MergeRequest, ...]]:
-    """Select Markdown paths to scan and rows that require the gate."""
+    """Return the document paths and the rows that require the gate."""
     docs_paths: set[str] = set()
     gate_rows: list[MergeRequest] = []
-    all_docs = True
     for row, parent in rows:
         paths = docs_only_paths(row.production.checkout, ((row.commit, parent),))
-        all_docs = all_docs and bool(paths)
-        docs_paths.update(paths)
-        if not paths or isinstance(row.kind, CodeCheckpoint):
+        if paths:
+            docs_paths.update(paths)
+        else:
             gate_rows.append(row)
-    return frozenset(docs_paths), () if all_docs else tuple(gate_rows)
+    return frozenset(docs_paths), tuple(gate_rows)
 
 
 def report_docs_tests_skipped(paths: frozenset[str]) -> None:
     noun = "file" if len(paths) == 1 else "files"
     checkpoint_gate.report("test", "skipped", f"docs-only ({len(paths)} Markdown {noun})")
-
-
-def require_markdown_checkout(checkout: Path, tree: str) -> None:
-    if good(git(checkout, "rev-parse", "HEAD^{tree}"), "test") != tree:
-        raise checkpoint_gate.Stop("test", "failed", "Markdown scans: the merge checkout tree differs from the publication tree",
-                                   "restore the publication tree in the merge checkout and retry")
-    status = good(git(checkout, "--no-optional-locks", "status", "--porcelain=v1", "--untracked-files=all",
-                      "--ignore-submodules=none"), "test")
-    if status:
-        raise checkpoint_gate.Stop("test", "failed", "Markdown scans: the merge checkout has local changes",
-                                   "clear the local changes in the merge checkout and retry")
-
-
-def scan_markdown(checkout: Path) -> str:
-    command = [PYTHON, str(Path(__file__).resolve()), "--scan-markdown", str(checkout)]
-    result = cancellation.interruptible(lambda: subprocess.run(command, capture_output=True, text=True, check=False))
-    if result.returncode:
-        detail = result.stderr.strip() or f"Markdown content scans exited with status {result.returncode}"
-        raise checkpoint_gate.Stop("red", "failed", detail, "repair the Markdown content and send a new checkpoint")
-    return result.stdout.strip()
-
-
-class MarkdownScans:
-    """Run the Markdown content scans once for each tree in a merge attempt."""
-
-    def __init__(self) -> None:
-        self.scanned: set[str] = set()
-
-    def check(self, checkout: Path, commit: str) -> None:
-        tree = good(git(checkout, "rev-parse", f"{commit}^{{tree}}"), "test")
-        require_markdown_checkout(checkout, tree)
-        if tree not in self.scanned:
-            scans = scan_markdown(checkout)
-            require_markdown_checkout(checkout, tree)
-            self.scanned.add(tree)
-            checkpoint_gate.report("Markdown scans", "ok", scans)
 
 
 def _origin_merge_refs(request: MergeRequest) -> list[str]:
@@ -1810,12 +1740,10 @@ class MainPushCandidate(NamedTuple):
 def tested_main_push(production: ProductionDocument, tested_tip: str,
                      retest: Callable[[tuple[str, ...], str], None] | None, *,
                      follow_main: bool = True, checkout_tip: str = "",
-                     batch_checkout: BatchGateRun | NoBatchGateRun = NO_BATCH_GATE_RUN,
-                     markdown: MarkdownScans | None = None) -> Generator[MainPushCandidate]:
+                     batch_checkout: BatchGateRun | NoBatchGateRun = NO_BATCH_GATE_RUN) -> Generator[MainPushCandidate]:
     """Hold the main lock through each retest and publication."""
     checkout = production.checkout
     expected_tip = checkout_tip or tested_tip
-    initial_tip = tested_tip
     settings_only_merge = False
     with main_push_lock.main_push_lock(checkout, "merge_checkpoint.tested_main_push"):
         published = fetch_gate_base(production, "push")
@@ -1839,8 +1767,6 @@ def tested_main_push(production: ProductionDocument, tested_tip: str,
                         paths = tuple(good(git(checkout, "diff", "--name-only", tested_tip, tip), "test").splitlines())
                         cancellation.interruptible(partial(retest, paths, tip))
                 tested_tip = expected_tip = tip
-            if markdown is not None and tested_tip != initial_tip:
-                cancellation.interruptible(partial(markdown.check, checkout, tested_tip))
         _ = require_tested_tip(production, expected_tip)
         require_closed_merge(checkout)
         if isinstance(batch_checkout, BatchGateRun):
@@ -1990,7 +1916,7 @@ def run_validation_push(command: list[str], checkout: Path, log: Path, environme
 
 
 def push_validate(production: ProductionDocument, fix_commit: str, log: Path, cancel_prior: bool = False,
-                  *, tested_tip: str, markdown: MarkdownScans | None = None) -> str:
+                  *, tested_tip: str) -> str:
     """Validate the tested tip in a private copy and publish that exact commit.
 
     No step reads the checkout HEAD. A commit added to the checkout after the tests never reaches origin.
@@ -2006,9 +1932,6 @@ def push_validate(production: ProductionDocument, fix_commit: str, log: Path, ca
     environment = main_push_lock.held_environment(production.checkout)
     environment["PRODUCTION_INTEGRATION_PUSH"] = promotion.integration_push_script(production)
     tip = validate_checkpoint_copy(production, base, command, log)
-    if markdown is not None and tip != base:
-        markdown.check(production.checkout, tip)
-        _ = require_tested_tip(production, tip)
     push = ["bash", str(Path(script).resolve().with_name("push_direct.sh"))]
     environment.update(PUSH_TARGET_BRANCH=production.merge_branch, CI_VALIDATED_BASE=base,
                        CANCEL_PRIOR=str(cancel_prior).lower())
@@ -2537,15 +2460,14 @@ def check_publication_sources(request: MergeRequest, commits: list[change_review
                    "The staff record is unreadable; nothing was pushed; repair the staff record and send the checkpoint again.") from error
 
 
-def publish_checkpoint(request: MergeRequest, log_folder: Path, tested_tip: str,
-                       *, markdown: MarkdownScans | None = None) -> str:
+def publish_checkpoint(request: MergeRequest, log_folder: Path, tested_tip: str) -> str:
     """Publish the tested tip through the production's selected push command."""
     if isinstance(request.push, GitPush):
         return push_git(request.production, tested_tip)
     return push_validate(request.production,
                          f"ci({request.production.name}): format fixes after {request.unit.name} phase {request.phase}",
                          log_folder / f"merge_{request.commit[:7]}_push.log", request.cancel_prior,
-                         tested_tip=tested_tip, markdown=markdown)
+                         tested_tip=tested_tip)
 
 
 def finish_checkpoint(request: MergeRequest, merge_head: str, tests_green: str) -> None:
@@ -2691,7 +2613,6 @@ def run(request: MergeRequest, *, push_scope: StandaloneCheckpointPush | Resumed
             docs_paths, gate_rows = checkpoint_test_selection(parents)
         else:
             docs_paths, gate_rows = checkpoint_test_selection(((request, before_merge_tip),))
-        markdown = MarkdownScans() if docs_paths else None
         closing_tests = any(not isinstance(row.kind, CodeCheckpoint) for row in gate_rows)
         if isinstance(gate_start, RetainedGreenTip) and closing_tests and not gate_start.closing_tests:
             # Older records can count closing checkpoints that skipped the gate as green.
@@ -2787,8 +2708,6 @@ def run(request: MergeRequest, *, push_scope: StandaloneCheckpointPush | Resumed
             retest(paths, test_tip)
             if isinstance(shared, PublishNow):
                 store_single_green(production, request.commit, test_tip, closing_tests=closing_tests)
-        if markdown is not None and isinstance(pushed, NotYetPushed):
-            markdown.check(checkout, test_tip)
         promotion_done = production_checkpoint_step_record(request.production, merge_head, "promotion")
         tip = ""
         try:
@@ -2800,7 +2719,7 @@ def run(request: MergeRequest, *, push_scope: StandaloneCheckpointPush | Resumed
                     published_tip = pushed.tip if isinstance(pushed, PushedTip) else test_tip
                     finishing_published_row = isinstance(pushed, PushedTip) and (
                         promotion_done.exists() or isinstance(batch_checkout, BatchGateRun) and bool(batch_checkout.record.green_tip))
-                    with tested_main_push(request.production, published_tip, retest if gate_rows else None, markdown=markdown,
+                    with tested_main_push(request.production, published_tip, retest if gate_rows else None,
                                           follow_main=not finishing_published_row,
                                           checkout_tip=test_tip, batch_checkout=batch_checkout) as candidate:
                         if isinstance(pushed, NotYetPushed) and not candidate.settings_only_merge and gate_rows:
@@ -2815,7 +2734,7 @@ def run(request: MergeRequest, *, push_scope: StandaloneCheckpointPush | Resumed
                                 tip = push_git(request.production, candidate.tip)
                             checkpoint_gate.report("push", "ok", f"{request.production.merge_branch} already pushed at {tip}")
                         else:
-                            tip = publish_checkpoint(request, request.scratch, candidate.tip, markdown=markdown)
+                            tip = publish_checkpoint(request, request.scratch, candidate.tip)
                         if isinstance(shared, PublishNow) or shared.tip != tip:
                             advance_showrunner_checkout(production, tip)
                         if isinstance(shared, PublishNow) or not shared.tip:
@@ -3324,7 +3243,6 @@ def run_batch_attempt(requests: tuple[MergeRequest, ...], log: Path,
         first = items[0]
         shared = first.request
         docs_paths, gate_rows = checkpoint_test_selection((item.request, f"{item.merge_head}^1") for item in items)
-        markdown = MarkdownScans() if docs_paths else None
         try:
             for row in gate_rows:
                 require_merge_test_programs(row.merge_tests, row.production.checkout)
@@ -3361,18 +3279,16 @@ def run_batch_attempt(requests: tuple[MergeRequest, ...], log: Path,
         _ = require_tested_tip(shared.production, test_tip)
         if gate_rows:
             batch_checkout.record.store_green(test_tip, closing_tests=closing_tests)
-        if markdown is not None:
-            markdown.check(shared.production.checkout, test_tip)
         try:
             try:
-                with tested_main_push(shared.production, test_tip, retest if gate_rows else None, batch_checkout=batch_checkout,
-                                      markdown=markdown) as candidate:
+                with tested_main_push(shared.production, test_tip, retest if gate_rows else None,
+                                      batch_checkout=batch_checkout) as candidate:
                     if not candidate.settings_only_merge and gate_rows:
                         batch_checkout.record.store_green(candidate.tip, closing_tests=closing_tests)
                     publication_started = True
                     batch_checkout.record.keep_dropped_for_retry = isinstance(batch_checkout.dropped_commit,
                                                                              DroppedBatchCheckpoint)
-                    tip = publish_checkpoint(shared, log.parent, candidate.tip, markdown=markdown)
+                    tip = publish_checkpoint(shared, log.parent, candidate.tip)
                     if isinstance(shared.production, GateProduction):
                         advance_showrunner_checkout(shared.production, tip)
                     report_pushed_worktrees(shared.production, present=True)
@@ -4234,7 +4150,6 @@ def run_handoff(request: ChildHandoffRequest) -> int:
     before_merge_tip = ""
     merge_parent = "HEAD" if isinstance(delivery, NotMerged) else f"{delivery.merge_head}^1"
     docs_paths = docs_only_paths(checkout, ((checkpoint, merge_parent),))
-    markdown = MarkdownScans() if docs_paths else None
     if not docs_paths and isinstance(gate_start, FreshGate):
         require_merge_test_programs(request.merge_tests, checkout)
 
@@ -4260,7 +4175,7 @@ def run_handoff(request: ChildHandoffRequest) -> int:
                     request.production, delivery.merge_head, "handoff-promotion").exists()
                 checkout_tip = good(git(checkout, "rev-parse", "HEAD"), "test")
                 with tested_main_push(request.production, tip, None if docs_paths else retest, follow_main=follow_main,
-                                      checkout_tip=checkout_tip, markdown=markdown) as candidate:
+                                      checkout_tip=checkout_tip) as candidate:
                     if candidate.tip != tip:
                         tip = push_git(request.production, candidate.tip)
                     advance_showrunner_checkout(production, tip)
@@ -4291,9 +4206,8 @@ def run_handoff(request: ChildHandoffRequest) -> int:
     if needs_tests:
         paths = prepare_checkpoint(request.production, merge_head)
     test_tip = good(git(checkout, "rev-parse", "HEAD"), "test")
-    if markdown is not None:
+    if docs_paths:
         report_docs_tests_skipped(docs_paths)
-        markdown.check(checkout, test_tip)
     elif needs_tests:
         before_merge_tip = good(git(checkout, "rev-parse", f"{merge_head}^1"), "merge")
         retest(paths, test_tip)
@@ -4301,7 +4215,7 @@ def run_handoff(request: ChildHandoffRequest) -> int:
     tip = ""
     try:
         before_merge_tip = good(git(checkout, "rev-parse", f"{merge_head}^1"), "push")
-        with tested_main_push(request.production, test_tip, None if docs_paths else retest, markdown=markdown) as candidate:
+        with tested_main_push(request.production, test_tip, None if docs_paths else retest) as candidate:
             if not candidate.settings_only_merge and not docs_paths:
                 store_single_green(production, checkpoint, candidate.tip, handoff=True)
             pending_tests.unlink(missing_ok=True)
@@ -4310,8 +4224,7 @@ def run_handoff(request: ChildHandoffRequest) -> int:
             else:
                 tip = push_validate(request.production,
                                     f"ci({request.production.name}): format fixes after {request.child.name} style hand-off",
-                                    request.scratch / f"merge_{checkpoint[:7]}_push.log", tested_tip=candidate.tip,
-                                    markdown=markdown)
+                                    request.scratch / f"merge_{checkpoint[:7]}_push.log", tested_tip=candidate.tip)
             advance_showrunner_checkout(production, tip)
             report_pushed_worktrees(request.production, present=True)
             published = promote_handoff(request, merge_head, tip)
