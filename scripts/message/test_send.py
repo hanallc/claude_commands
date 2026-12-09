@@ -2588,7 +2588,8 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
     def test_pending_repeat_notice_from_nonstaff_sender_reaches_duty_holder(self) -> None:
         holder = replace(duty_holder_fixture(staff.Duty.MESSAGE_OWNER_NOTICES), kind="showrunner")
         self.session(holder.current_session, holder.name)
-        self.staff_rows = {holder.id: holder}
+        self.staff_rows = {holder.id: replace(holder, duties=())}
+        _ = write_config_fixture(self.root / "config/console.conf", f"owner.default={holder.id}\n")
         limits = repeat_guard.configuration()
         assert isinstance(limits, repeat_guard.Limits)
         at = 2 * limits.notice_retry_seconds
@@ -2608,11 +2609,31 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
             return send.EXIT[result.outcome], f"{result.outcome.upper()}: {result.detail}", ""
 
         with mock.patch.object(send, "run", side_effect=deliver):
-            repeat_guard.drain(root, send.deliver_repeat_notice, at + limits.notice_retry_seconds)
+            retry_at = at + limits.notice_retry_seconds
+            errors = io.StringIO()
+            with redirect_stderr(errors):
+                repeat_guard.drain(root, send.deliver_repeat_notice, retry_at)
+            self.assertEqual(repeat_guard.decode(path.read_text()).notices[0].status, "pending")
+            self.assertIn("No staff row holds message-owner-notices", errors.getvalue())
+            self.assertEqual(self.relayed, [])
+
+            self.staff_rows[holder.id] = holder
+            repeat_guard.drain(root, send.deliver_repeat_notice, retry_at + limits.notice_retry_seconds)
 
         self.assertEqual(repeat_guard.decode(path.read_text()).notices[0].status, "delivered")
         self.assertEqual([message.to for message in self.relayed], [f"uds:{self.root / (holder.current_session + '.sock')}"])
         self.assertIn(notice.text, self.relayed[0].text)
+
+    def test_failed_repeat_notice_attempt_reports_the_subprocess_error(self) -> None:
+        limits = repeat_guard.configuration()
+        assert isinstance(limits, repeat_guard.Limits)
+        notice = repeat_guard.Notice("owner", "Repeated alert", 1, 1, 3, 1, id="flood")
+        state = repeat_guard.SenderState("fixture", "natedev", 1, notices=[notice])
+        diagnostic = "repeat notice owner: owner socket rejected the notice"
+        with (mock.patch.object(send, "run", return_value=(0, "failed\n", diagnostic + "\n")),
+              redirect_stderr(io.StringIO()) as errors):
+            self.assertEqual(send.attempt_repeat_notice(state, notice, limits), "failed")
+        self.assertIn(diagnostic, errors.getvalue())
 
     def test_parent_showrunner_path_uses_staff_current_session(self) -> None:
         self.session("runner-current", "wrong registry label")

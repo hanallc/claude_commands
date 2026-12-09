@@ -12,6 +12,7 @@ A permission alert to the user opens a case: stall_watch.py opens one after its 
 after an auto_mode.refused push. A new case sends its owner one message with the steps. An open or started
 case for the same session and the same commands counts one more alert instead. The production's showrunner
 gets the notice when its socket is available. Otherwise, the message-owner-notices duty sets the recipient.
+The notice stays pending if the duty has no holder.
 The --production option or the session's production mark identifies the production.
 The case's transcript belongs to the affected session:
 --transcript, else the newest transcript of the live session on this machine that --session names, else none.
@@ -60,7 +61,8 @@ from scripts.lib import conf
 
 from scripts.notify import push_texts  # noqa: E402
 from scripts.message import session_send, sessions  # noqa: E402
-from scripts.production import duty_alert, showrunners  # noqa: E402
+from scripts.message.address import STAFF_PREFIX
+from scripts.production import showrunners  # noqa: E402
 from scripts.lib.user_zone import user_zone  # noqa: E402
 from scripts.production import staff  # noqa: E402
 from scripts.production.stall_watch_config import PROMPT_ALERT_SOURCE, prompt_observations_during_retirement  # noqa: E402
@@ -306,12 +308,10 @@ def tell_owner(case: Case, *, reminder: bool = False, deadline: float = math.inf
     try:
         record = staff.snapshot()
         address = showrunner_address(case["production"], record, deadline=deadline)
-        text = owner_message(case, reminder=reminder)
         if address is None:
-            recipient = duty_alert.recipient(staff.Duty.MESSAGE_OWNER_NOTICES, record)
-            address = recipient.address
-            text = recipient.message(text)
-        argv = ["--to", address, "--from", SENDER, "--key", key, "--text", text]
+            holder = staff.require_duty_holder(record, staff.Duty.MESSAGE_OWNER_NOTICES)
+            address = f"{STAFF_PREFIX}{holder.id}"
+        argv = ["--to", address, "--from", SENDER, "--key", key, "--text", owner_message(case, reminder=reminder)]
         STATE.mkdir(parents=True, exist_ok=True)
         with open(STATE / OWNER_LOG, "a", encoding="utf-8") as log:
             _ = log.write(f"{now().isoformat()} {key}\n")
@@ -327,7 +327,7 @@ def tell_owner(case: Case, *, reminder: bool = False, deadline: float = math.inf
                     else:
                         current["owner_told"] = True
                     save(current)
-    except (OSError, conf.Unusable) as error:
+    except (OSError, conf.Unusable, staff.StaffRefused) as error:
         return str(error)
     return "" if sent else outcome or "send.py failed"
 

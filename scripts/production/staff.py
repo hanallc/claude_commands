@@ -1548,6 +1548,14 @@ def duty_holder(record: StaffSnapshot, duty: Duty) -> StaffRow | NoDutyHolder:
     return holders[0] if holders else NoDutyHolder()
 
 
+def require_duty_holder(record: StaffSnapshot, duty: Duty) -> StaffRow:
+    """Require a current holder for the duty."""
+    holder = duty_holder(record, duty)
+    if isinstance(holder, NoDutyHolder):
+        raise StaffRefused(f"No staff row holds {duty}.")
+    return holder
+
+
 def showrunner_owner(reference: str, record: StaffSnapshot | None = None) -> StaffRow:
     """Find the showrunner row for a staff ID or production name."""
     record = record if record is not None else snapshot()

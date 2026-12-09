@@ -23,6 +23,7 @@ from unittest import mock
 
 from scripts.lib.process_supervisor import launch as launch_process
 from scripts.lib.socket_test_support import short_socket_directory
+from scripts.lint.memory_test_support import write_config_fixture
 from scripts.message.process_test_support import OwnedTestProcesses
 from scripts.notify import push_texts  # noqa: E402
 from scripts.message import rca  # noqa: E402
@@ -336,6 +337,23 @@ subprocess.run([sys.executable, '-c',
         fallback = f"staff:{self.fallback_owner_id}"
         self.assertEqual([flags(argv)["--to"] for argv in self.sends()], [fallback, fallback, SHOWRUNNER])
         self.assertEqual(self.case("261023-3")["production"], "cargo-liner")
+
+    def test_owner_notice_stays_pending_until_the_duty_has_a_holder(self) -> None:
+        console = Path(os.environ["CONF_DIR"]) / "console.conf"
+        _ = write_config_fixture(console, f"owner.default={self.fallback_owner_id}\n")
+        record = staff.snapshot()
+        unassigned = replace(record, rows=tuple(replace(row, duties=()) for row in record.rows))
+        _ = rca.open_case(HANDLER._replace(production=""), OPENED, defer_owner=True)
+        with (mock.patch.object(staff, "snapshot", return_value=unassigned),
+              redirect_stderr(io.StringIO()) as errors):
+            rca.remind(OPENED)
+        self.assertFalse(self.case("261023-1").get("owner_told"))
+        self.assertIn("No staff row holds message-owner-notices", errors.getvalue())
+        self.assertEqual(self.sends(), [])
+
+        rca.remind(OPENED)
+        self.assertTrue(self.case("261023-1").get("owner_told"))
+        self.assertEqual([flags(argv)["--to"] for argv in self.sends()], [f"staff:{self.fallback_owner_id}"])
 
     def test_native_identity_uses_the_shared_member_resolver(self) -> None:
         from scripts.production import unit_lookup
