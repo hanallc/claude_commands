@@ -1349,7 +1349,8 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                     outcome = worker.execute(folder, request, self.deployment)
                 self.assertTrue(fake.terminated)
                 self.assertFalse(fake.read_timeouts)
-                reads = {'time-limit': 4, 'spot-deadline': 3, 'ec2-recovered': 9}
+                reads = {'time-limit': 4, 'spot-deadline': 3, 'spot-list-timeout': 3,
+                         'list-timeout': 4, 'ec2-recovered': 10}
                 self.assertEqual(sum('list-objects-v2' in command for command in fake.commands),
                                  reads.get(attempt, 2 if stopped else 3))
                 if attempt == 'spot-boot-log-timeout':
@@ -1481,7 +1482,8 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
             connection.execute("""INSERT INTO gate_runs
                 (id, started_at, step, vcpus, max_jobs, status, aborted, selection, wall_s, modules_run)
                 VALUES ('normal', '2026-01-01', 'gate', 32, 32, 0, 0, 'full', 1, 1)""").close()
-        for arrival in ('before-poll', 'at-stop', 'at-stop-log-timeout', 'ec2-timeout', 'at-deadline',
+        for arrival in ('before-poll', 'at-stop', 'at-stop-log-timeout', 'at-stop-first-list-timeout',
+                        'at-spot-notice', 'ec2-timeout', 'at-deadline',
                         'ec2-outage-limit', 'boot-and-result', 'box-lifetime', 'rounded-lifetime', 'box-time-limit'):
             with self.subTest(arrival=arrival):
                 _ = journal.write_bytes(startup_history)
@@ -1517,13 +1519,18 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                     if arrival == 'boot-and-result':
                         fake.boot_error = 'fixture boot failed'
                         fake.log += 'fixture boot failed\n'
-                    if arrival in ('at-stop', 'at-stop-log-timeout'):
+                    if arrival in ('at-stop', 'at-stop-log-timeout', 'at-stop-first-list-timeout'):
                         fake.state = 'shutting-down'
                         fake.state_reason = {'Code': 'Server.SpotInstanceTermination'}
                     if arrival == 'at-stop-log-timeout':
                         fake.log += 'fixture/test_ok.py exit=0 seconds=1.00\n'
+                    if arrival == 'at-spot-notice':
+                        fake.log += gate_box.SPOT_NOTICE_PREFIX + '{"action": "terminate"}\n'
 
                 def transport(arguments: Sequence[str], **options: object) -> subprocess.CompletedProcess[str]:
+                    if (arrival == 'at-stop-first-list-timeout' and pauses and not fake.has_result
+                            and 'list-objects-v2' in arguments):
+                        fake.read_timeouts = ['list-objects-v2']
                     if (arrival == 'at-stop-log-timeout' and pauses and 'get-object' in arguments
                             and arguments[arguments.index('--key') + 1].endswith('/gate.log')
                             and not (folder / cloud_gate.RESULT_FILE).exists()):
@@ -1557,8 +1564,9 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                     outcome = worker.execute(folder, request, self.deployment)
                 self.assertEqual(pauses, [poll_s])
                 self.assertFalse(fake.describe_errors)
-                self.assertEqual(sum('list-objects-v2' in command for command in fake.commands),
-                                 3 if arrival in ('at-stop', 'at-stop-log-timeout', 'at-deadline') else 2)
+                if arrival not in ('at-stop-first-list-timeout', 'at-spot-notice'):
+                    self.assertEqual(sum('list-objects-v2' in command for command in fake.commands),
+                                     3 if arrival in ('at-stop', 'at-stop-log-timeout', 'at-deadline') else 2)
                 self.assertTrue(fake.terminated)
                 if arrival == 'box-time-limit':
                     stop.assert_called_once_with(limit_stops.ConfigLimit('gate', 'gate_time_limit_factor'), 2.0, 'gate commit')
@@ -3018,7 +3026,10 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
 
                 with redirect_stdout(StringIO()), mock.patch.object(time, 'monotonic', side_effect=lambda: self.now):
                     outcome = self.outage_worker(outage).execute(self.folder, request, self.deployment)
-                self.assertEqual(failed_checks, list(range(0, 181, interval)))
+                expected_checks = list(range(0, 181, interval))
+                if operation == 'list-objects-v2':
+                    expected_checks.append(180)
+                self.assertEqual(failed_checks, expected_checks)
                 self.assertEqual(instance_checks, list(range(0, 181, 30)))
                 self.assertEqual(outcome['status'], 'machine-lost')
                 self.assertIn('Could not connect to the endpoint', str(outcome['reason']))

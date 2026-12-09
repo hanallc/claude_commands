@@ -635,7 +635,7 @@ The result also records `result_summary`, `log_collection`, and `log_put` start 
 Each pair uses the suffixes `_started_at` and `_finished_at`.
 The guest sets `result_put_started_at` after it encodes and filters the result and before it starts the PUT.
 The controller checks for the final result before the periodic EC2 status checks.
-It checks S3 again before it ends a silent box or reports a stop without a verdict.
+It checks S3 again before it ends a box for log silence, a Spot notice, or an EC2 stop without a verdict.
 The controller saves `result_received_at` in the local result after it validates the result and downloads the final log.
 If this write fails, the controller completes the gate with the downloaded result.
 The controller reports the write error when stderr is available.

@@ -2255,106 +2255,116 @@ class GateWorker:
                     silent_s = 0.0
                     ec2_error: AwsUnavailable | None = None
                     transfer_error: AwsUnavailable | subprocess.TimeoutExpired | None = None
-                    try:
-                        etags = self.artifact_etags(bucket, prefix)
-                        if result_key not in etags or boot_error_key in etags:
-                            ec2_error = check_instance()
-                            observed_at = time.monotonic()
-                            silence_due = (watch_silence and now < test_deadline
-                                and etags.get(log_key, '') == seen_log_etag and observed_at - last_answer >= unreachable_wait_s)
-                            # Check for a result before declaring the box lost.
-                            if (not expired and result_key not in etags and boot_error_key not in etags
-                                    and (silence_due or checked_instance and (stop_reason or ec2_error is not None
-                                         or observed_at >= result_deadline or self.clock() >= expires))):
-                                etags = self.artifact_etags(bucket, prefix)
-                                now = observed_at
-                        log_etag = etags.get(log_key, '')
-                        log_changed = bool(log_etag and log_etag != downloaded_log_etag)
-                        if log_etag != seen_log_etag:
-                            seen_log_etag = log_etag
-                            last_answer = now
-                        elif watch_silence:
-                            silent_s = now - last_answer
-                        if (not expired and boot_error_key in etags
-                                and self.download(bucket, boot_error_key, folder / 'boot-error.json')):
-                            reason = ledger.text(read(folder / 'boot-error.json'), 'error')
-                            if log_changed:
+                    terminal_s3_error: AwsUnavailable | None = None
+                    for final_check in (False, True):
+                        if final_check:
+                            now = time.monotonic()
+                        result_listed = False
+                        try:
+                            etags = self.artifact_etags(bucket, prefix)
+                            result_listed = result_key in etags
+                            if not checked_instance and (not result_listed or boot_error_key in etags):
+                                ec2_error = check_instance()
+                            log_etag = etags.get(log_key, '')
+                            log_changed = bool(log_etag and log_etag != downloaded_log_etag)
+                            if log_etag != seen_log_etag:
+                                seen_log_etag = log_etag
+                                last_answer = now
+                                silent_s = 0.0
+                            elif watch_silence:
+                                silent_s = time.monotonic() - last_answer
+                            if (not expired and boot_error_key in etags
+                                    and self.download(bucket, boot_error_key, folder / 'boot-error.json')):
+                                reason = ledger.text(read(folder / 'boot-error.json'), 'error')
+                                if log_changed:
+                                    try:
+                                        if self.download(bucket, log_key, folder / 'gate.log'):
+                                            self.publish_log(folder)
+                                    except subprocess.TimeoutExpired:
+                                        pass
+                                return {'status': RetryableCloudFailure.BOX.value, 'reason': reason}
+                            if result_listed and self.download(bucket, result_key, folder / RESULT_FILE):
+                                received_at = self.clock()
                                 try:
-                                    if self.download(bucket, log_key, folder / 'gate.log'):
-                                        self.publish_log(folder)
-                                except subprocess.TimeoutExpired:
-                                    pass
-                            return {'status': RetryableCloudFailure.BOX.value, 'reason': reason}
-                        if result_key in etags and self.download(bucket, result_key, folder / RESULT_FILE):
-                            received_at = self.clock()
-                            try:
-                                result = read(folder / RESULT_FILE)
-                                validate_result(result, request, instance=instance)
-                            except LogUploadFailed as error:
-                                _ = check_instance()
-                                return {'status': RetryableCloudFailure.BOX.value, 'reason': str(error)}
-                            except (ValueError, KeyError, TypeError) as error:
-                                raise GateMachineLost(str(error)) from error
-                            guest_error = not paired and result.get('verdict') == 'error'
-                            if guest_error:
-                                with suppress(AwsUnavailable, OSError, subprocess.SubprocessError):
-                                    _ = self.download(bucket, log_key, folder / 'gate.log')
-                            elif not self.download(bucket, log_key, folder / 'gate.log'):
-                                raise GateMachineLost('The final log is absent')
-                            if paired:
-                                if any(sample['instance_type'] != arguments['InstanceType']
-                                       for sample in ledger.rows(result, 'runs')):
-                                    raise ValueError('The sample instance type differs from the launch')
-                                # Validation names the box in each sample; the outcome reads this file.
-                                save(folder / RESULT_FILE, result)
-                            row = result
-                            result_seen_at = int(received_at)
-                            if not paired and 'result_put_started_at' in result:
-                                try:
-                                    save(folder / RESULT_FILE, {**result, 'result_received_at': received_at})
-                                except OSError as error:
-                                    with suppress(OSError):
-                                        detail = ' '.join(str(error).split())
-                                        print(f'Cannot save the cloud gate result receipt. {detail}',
-                                              file=sys.stderr, flush=True)
-                            if next_instance_check is None:
-                                # Keep the initial runtime observation after the receipt.
-                                _ = check_instance()
-                            if not guest_error:
-                                self.record_launch(request, ledger.text(arguments, 'InstanceType'), '', 'finished',
-                                                   gate_s=float(str(result['gate_s'])))
+                                    result = read(folder / RESULT_FILE)
+                                    validate_result(result, request, instance=instance)
+                                except LogUploadFailed as error:
+                                    _ = check_instance()
+                                    return {'status': RetryableCloudFailure.BOX.value, 'reason': str(error)}
+                                except (ValueError, KeyError, TypeError) as error:
+                                    raise GateMachineLost(str(error)) from error
+                                guest_error = not paired and result.get('verdict') == 'error'
+                                if guest_error:
+                                    with suppress(AwsUnavailable, OSError, subprocess.SubprocessError):
+                                        _ = self.download(bucket, log_key, folder / 'gate.log')
+                                elif not self.download(bucket, log_key, folder / 'gate.log'):
+                                    raise GateMachineLost('The final log is absent')
+                                if paired:
+                                    if any(sample['instance_type'] != arguments['InstanceType']
+                                           for sample in ledger.rows(result, 'runs')):
+                                        raise ValueError('The sample instance type differs from the launch')
+                                    # Validation names the box in each sample; the outcome reads this file.
+                                    save(folder / RESULT_FILE, result)
+                                row = result
+                                result_seen_at = int(received_at)
+                                if not paired and 'result_put_started_at' in result:
+                                    try:
+                                        save(folder / RESULT_FILE, {**result, 'result_received_at': received_at})
+                                    except OSError as error:
+                                        with suppress(OSError):
+                                            detail = ' '.join(str(error).split())
+                                            print(f'Cannot save the cloud gate result receipt. {detail}',
+                                                  file=sys.stderr, flush=True)
+                                if next_instance_check is None:
+                                    # Keep the initial runtime observation after the receipt.
+                                    _ = check_instance()
+                                if not guest_error:
+                                    self.record_launch(request, ledger.text(arguments, 'InstanceType'), '', 'finished',
+                                                       gate_s=float(str(result['gate_s'])))
+                                    self.publish_log(folder)
+                                break
+                            if (not expired and not result_listed and log_changed and (final_check or not stop_reason)
+                                    and self.download(bucket, log_key, folder / 'gate.log')):
+                                downloaded_log_etag = log_etag
                                 self.publish_log(folder)
-                            break
-                        if (not expired and result_key not in etags and log_changed
-                                and self.download(bucket, log_key, folder / 'gate.log')):
-                            downloaded_log_etag = log_etag
-                            self.publish_log(folder)
-                            if (not interruption_code and not paired
-                                    and (notice_code := spot_notice_code((folder / 'gate.log').read_text()))):
-                                # AWS ends the box in two minutes, so the next box starts now.
-                                stop_reason = f'The box received the AWS Spot interruption notice ({notice_code})'
-                            if limit and test_deadline == float('inf') and 'Runner: ' in (folder / 'gate.log').read_text():
-                                test_deadline = time.monotonic() + limit
-                                # The guest needs time to stop its tests and upload the final log and result.
-                                result_deadline = test_deadline + result_margin_s
-                                if next_instance_check is not None:
-                                    next_instance_check = min(next_instance_check, test_deadline)
-                        s3_outage.reset()
-                    except GateMachineLost:
-                        _ = check_instance()
-                        raise
-                    except subprocess.TimeoutExpired as error:
-                        # Time when S3 cannot be read is not silence from the box.
-                        last_answer = now
-                        transfer_error = error
-                    except AwsUnavailable as error:
-                        last_answer = now
-                        if not expired and not s3_outage.retry_after_failure(error, self.clock()):
+                                if (not interruption_code and not notice_code and not paired
+                                        and (notice_code := spot_notice_code((folder / 'gate.log').read_text()))):
+                                    # AWS ends the box in two minutes, so the next box starts now.
+                                    stop_reason = f'The box received the AWS Spot interruption notice ({notice_code})'
+                                if limit and test_deadline == float('inf') and 'Runner: ' in (folder / 'gate.log').read_text():
+                                    test_deadline = time.monotonic() + limit
+                                    # The guest needs time to stop its tests and upload the final log and result.
+                                    result_deadline = test_deadline + result_margin_s
+                                    if next_instance_check is not None:
+                                        next_instance_check = min(next_instance_check, test_deadline)
+                            s3_outage.reset()
+                        except GateMachineLost:
                             _ = check_instance()
                             raise
-                        transfer_error = error
-                    if not checked_instance:
-                        ec2_error = check_instance()
+                        except subprocess.TimeoutExpired as error:
+                            # Time when S3 cannot be read is not silence from the box.
+                            last_answer = now
+                            silent_s = 0.0
+                            transfer_error = error
+                        except AwsUnavailable as error:
+                            last_answer = now
+                            silent_s = 0.0
+                            transfer_error = error
+                            if not expired and not s3_outage.retry_after_failure(error, self.clock()):
+                                terminal_s3_error = error
+                        if not checked_instance:
+                            ec2_error = check_instance()
+                        # Check S3 once more before ending the gate without a verdict.
+                        if final_check or expired or result_listed:
+                            break
+                        if not (stop_reason or ec2_error is not None or terminal_s3_error is not None
+                                or now < test_deadline and silent_s >= unreachable_wait_s
+                                or checked_instance and (time.monotonic() >= result_deadline or self.clock() >= expires)):
+                            break
+                    if row:
+                        break
+                    if terminal_s3_error is not None:
+                        raise terminal_s3_error
                     if expired:
                         break
                     if ec2_error is not None and not interruption_code:
