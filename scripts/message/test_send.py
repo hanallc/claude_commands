@@ -7020,6 +7020,41 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
                 self.assertEqual(result.outcome, "skipped" if confirmed else "pending")
                 self.assertEqual(delivered.read_text(encoding="utf-8").splitlines(), ["Continue where you stopped."])
 
+    def test_pause_relay_accepts_only_the_transcript_from_its_saved_relay(self) -> None:
+        files = review_hold.PauseFiles(staff.StaffId("director"), "agents-resume:director:pause")
+        files.sealed_path.parent.mkdir(parents=True, exist_ok=True)
+        _ = files.sealed_path.write_text("Held message.")
+        address = "session:recipient"
+        attempt = send.PendingDelivery(
+            started="2026-12-08T18:29:34+00:00", limit_seconds=40, once_per_key=True,
+            recipient={"kind": "conversation", "machine": send.machine(), "conversation": "recipient"},
+            postmaster=send.RelayAcceptanceUnconfirmed(
+                stage="relay-unconfirmed", entry_id="f" * 32, owner_pid=123, owner_start="456"))
+        send.write_key_states({files.continuation_key: {"last": {}, "pending": {address: attempt}}})
+        source = self.root / ".claude2/projects/original/recipient.jsonl"
+        source.parent.mkdir(parents=True)
+        body = f"{review_hold.PAUSE_CONTINUATION}\n\n{review_hold.PAUSE_FILE_NOTICE}{files.sealed_path}."
+        origin: dict[str, str | int] = {
+            "kind": "peer", "name": "relay/shutdown", "verifiedPeerPid": 123,
+            "verifiedPeerProcStart": "wrong-lifetime", "body": body,
+        }
+        record: dict[str, object] = {"type": "attachment", "sessionId": "recipient", "attachment": {
+            "type": "queued_command", "commandMode": "prompt", "isMeta": True, "origin": origin,
+        }}
+        options = local_options(["--to", address, "--from", "shutdown", "--summary", "agents lifecycle",
+                                 "--key", files.continuation_key, "--once-per-key",
+                                 "--text", review_hold.PAUSE_CONTINUATION])
+        _ = source.write_text(stream(record))
+        self.assertEqual(send.send(options).outcome, "pending")
+        self.assertFalse(send.once_accepted(files.continuation_key))
+
+        origin["verifiedPeerProcStart"] = "456"
+        _ = source.write_text(stream(record))
+        self.assertEqual(send.send(options), send.Result("skipped", send.ONCE_ACCEPTED))
+        self.assertTrue(send.once_accepted(files.continuation_key))
+        self.assertEqual(send.send(options), send.Result("skipped", send.ONCE_ACCEPTED))
+        self.assertEqual(self.relayed, [])
+
     def test_once_send_allows_matching_message_and_recipient_keys(self) -> None:
         self.session("recipient", "Recipient")
         options = local_options(["--to", "session:recipient", "--key", "once", "--recipient-key", "once",

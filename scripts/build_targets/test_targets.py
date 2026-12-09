@@ -340,7 +340,7 @@ class EligibilityTests(IsolatedTargetTest):
         excluded = targets.ExcludedTarget(local, "off")
         for configured in ((local,), (mac, local)):
             with (self.subTest(configured=configured), mock.patch.object(targets, "read_targets", return_value=configured),
-                  mock.patch.object(build_targets, "local_command_eligibility", return_value=excluded) as decide):
+                  mock.patch.object(eligibility, "local_command_eligibility", return_value=excluded) as decide):
                 result = targets.target_eligibility(self.root, "hana", targets.LocalRequired("fixture local route"))
                 self.assertEqual(result[-1], excluded)
                 decide.assert_called_once_with(local, self.root)
