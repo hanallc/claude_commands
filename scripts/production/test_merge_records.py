@@ -1,0 +1,108 @@
+"""Tests for the delivery records that every merge writes before main moves (List 2607)."""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from typing import cast, override
+from unittest import mock
+
+from scripts.production import merge_records
+from scripts.production.merge_records import DeliveryKind, MergeRecordRefused
+
+
+class MergeRecordTests(unittest.TestCase):
+    root: Path = Path()
+    repo: Path = Path()
+
+    @override
+    def setUp(self) -> None:
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name)
+        self.repo = self.root / "repo"
+        self.repo.mkdir()
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"UNIT_HISTORY_DIR": str(self.root / "history")})))
+        _ = self.git("init", "-q", "-b", "main")
+        _ = self.git("config", "user.name", "Record Test")
+        _ = self.git("config", "user.email", "record@example.invalid")
+        # A tune is no delivery, so the first commit leaves the count empty.
+        _ = self.commit("base.txt", "tune(setup): base")
+
+    def git(self, *arguments: str) -> str:
+        return subprocess.run(["git", "-C", str(self.repo), *arguments], capture_output=True, text=True,
+                              check=True).stdout.strip()
+
+    def commit(self, name: str, subject: str) -> str:
+        _ = (self.repo / name).write_text(subject + "\n", encoding="utf-8")
+        _ = self.git("add", name)
+        _ = self.git("commit", "-q", "-m", subject)
+        return self.git("rev-parse", "HEAD")
+
+    def unit_merge(self, subject: str, phase: str = "2") -> tuple[str, str]:
+        """A unit branch with one commit, merged into main the way merge_checkpoint does."""
+        _ = self.git("checkout", "-q", "-b", f"unit-{phase}")
+        source = self.commit(f"{phase}.txt", subject)
+        _ = self.git("checkout", "-q", "main")
+        _ = self.git("merge", "-q", "--no-ff", "-m", f"Merge alpha phase {phase} ({source[:7]}) into main", source)
+        return source, self.git("rev-parse", "HEAD")
+
+    def test_the_phase_record_names_the_item_first(self) -> None:
+        self.assertEqual(merge_records.resolve_items("l2607", ["Change-Review-Item: L5"], ["List 9"]), ("L2607",))
+
+    def test_an_item_trailer_comes_before_list_words_in_the_subjects(self) -> None:
+        self.assertEqual(merge_records.resolve_items("2", ["work\n\nChange-Review-Item: L5\n"], ["List 9"]), ("L5",))
+        self.assertEqual(merge_records.resolve_items("2", ["work"], ["fix the gate (List 9)"]), ("L9",))
+
+    def test_a_merge_that_names_no_item_is_refused_with_its_fix(self) -> None:
+        _ = self.git("checkout", "-q", "-b", "unit")
+        source = self.commit("a.txt", "plain work")
+        with self.assertRaisesRegex(MergeRecordRefused, "names no List item; nothing was pushed. Fix: use a phase id"):
+            _ = merge_records.delivery_items(self.repo, DeliveryKind.MERGE, source, "main", phase="2")
+
+    def test_a_retry_replaces_its_record_and_keeps_one_per_source_and_item(self) -> None:
+        source, merge = self.unit_merge("work for List 12")
+        _ = merge_records.record_delivery(self.repo, DeliveryKind.MERGE, source, f"{merge}^1", merge, "main")
+        saved = merge_records.record_delivery(self.repo, DeliveryKind.MERGE, source, f"{merge}^1", merge, "main")
+        self.assertEqual([row.item for row in saved], ["L12"])
+        self.assertEqual(len(merge_records.records()), 1)
+        record = merge_records.records()[0]
+        self.assertEqual((record.source, record.merge), (source, merge))
+        self.assertEqual(record.words(), f"work for List 12 (merge {merge[:10]})")
+
+    def test_the_count_names_each_missing_delivery_once_and_skips_tunes(self) -> None:
+        source, merge = self.unit_merge("work for List 12")
+        fast = self.commit("fast.txt", "fast-track(alpha): List 13 fix")
+        revert = self.commit("revert.txt", "Revert the alpha merge (List 12)")
+        _ = self.commit("tune.txt", "tune(build): lanes 1 -> 0")
+        first = merge_records.count(self.repo, "2000-01-01", branch="main")
+        self.assertEqual(first.deliveries, 3)
+        self.assertEqual({row.commit for row in first.missing}, {merge, fast, revert})
+        _ = merge_records.record_delivery(self.repo, DeliveryKind.MERGE, source, f"{merge}^1", merge, "main")
+        _ = merge_records.record_delivery(self.repo, DeliveryKind.FAST_TRACK, fast, f"{fast}^1", fast, "main")
+        _ = merge_records.record_delivery(self.repo, DeliveryKind.REVERT, revert, f"{revert}^1", revert, "main")
+        second = merge_records.count(self.repo, "2000-01-01", branch="main")
+        self.assertEqual((second.deliveries, second.entries, second.no_visible, second.bad()), (3, 3, 0, 0))
+
+    def test_no_visible_change_waits_for_its_reviewer(self) -> None:
+        source, merge = self.unit_merge("tooling for List 14\n\nChange-Review: none — test runner only")
+        saved = merge_records.record_delivery(self.repo, DeliveryKind.MERGE, source, f"{merge}^1", merge, "main")
+        self.assertEqual(saved[0].no_visible_change, merge_records.NoVisibleChange("test runner only"))
+        waiting = merge_records.count(self.repo, "2000-01-01", branch="main")
+        self.assertEqual(len(waiting.unresolved), 1)
+        _ = merge_records.confirm_no_visible_change(source, "L14", "test runner only", "astra")
+        done = merge_records.count(self.repo, "2000-01-01", branch="main")
+        self.assertEqual((done.no_visible, done.bad()), (1, 0))
+
+    def test_a_record_that_cannot_be_written_stops_the_merge(self) -> None:
+        source, merge = self.unit_merge("work for List 12")
+        _ = (self.root / "history").write_text("not a folder", encoding="utf-8")
+        with self.assertRaisesRegex(MergeRecordRefused, "the delivery record was not written"):
+            _ = merge_records.record_delivery(self.repo, DeliveryKind.MERGE, source, f"{merge}^1", merge, "main")
+
+
+if __name__ == "__main__":
+    _ = unittest.main()

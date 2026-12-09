@@ -2923,6 +2923,14 @@ def _named_list_items(text: str) -> Iterable[str]:
             yield f"L{number[0]}"
 
 
+def named_work_items(messages: Iterable[str], subjects: Iterable[str]) -> frozenset[str]:
+    """Items named by trailers or review lines, else by List N in the subjects (List 2607)."""
+    named = _checkpoint_explicit_items(messages)
+    if named:
+        return frozenset(item.identity for item in named)
+    return frozenset(item for subject in subjects for item in _named_list_items(subject))
+
+
 class _PublishedListMove(Protocol):
     @property
     def destination_writes(self) -> Mapping[Path, bytes]: ...

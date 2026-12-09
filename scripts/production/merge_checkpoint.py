@@ -1346,11 +1346,18 @@ def merge(request: MergeRequest, *, batch_checkout: BatchGateRun | NoBatchGateRu
         raise checkpoint_gate.Stop("merge", "held", f"staged paths in merge checkout: {staged.replace(chr(10), ', ')}",
                    "the showrunner will clear unrelated staged paths, then rerun the checkpoint")
     short = request.commit[:7]
+    from scripts.production import merge_records
+
     message = merge_subject(request) + "\n\n" + ("Phase plan shrink." if isinstance(request.kind, ShrinkCommit)
                                                   else "Closing as-built docs." if isinstance(request.kind, AsBuiltCommit)
                                                   else request.delivers)
     if request.trailer:
         message += "\n\n" + "\n".join(request.trailer)
+    try:
+        _ = merge_records.delivery_items(checkout, merge_records.DeliveryKind.MERGE, request.commit, "HEAD",
+                                         phase=request.phase, subject=message)
+    except merge_records.MergeRecordRefused as error:
+        raise checkpoint_gate.Stop("merge", "held", str(error), "name the List item, then send the checkpoint again") from error
     with build_folders.tool_folder("merge-message") as directory:
         message_path = Path(directory) / f"merge_{short}.msg"
         _ = message_path.write_text(message + "\n", encoding="utf-8")
@@ -1367,7 +1374,14 @@ def merge(request: MergeRequest, *, batch_checkout: BatchGateRun | NoBatchGateRu
     if isinstance(batch_checkout, BatchGateRun):
         batch_checkout.finish_merge(head)
     change_review.record_merge_producer(change_review.KnownMergeProducer(head, request.unit.staff_id))
-    checkpoint_gate.report("merge", "ok", f"merged as {head}")
+    try:
+        saved = merge_records.record_delivery(checkout, merge_records.DeliveryKind.MERGE, request.commit, f"{head}^1", head,
+                                              request.production.merge_branch, phase=request.phase, subject=message)
+    except merge_records.MergeRecordRefused as error:
+        if not isinstance(batch_checkout, BatchGateRun):
+            _ = git(checkout, "reset", "--keep", f"{head}^1")
+        raise checkpoint_gate.Stop("merge", "failed", str(error), "repair the record store, then send the checkpoint again") from error
+    checkpoint_gate.report("merge", "ok", f"merged as {head}; delivery record " + ", ".join(row.item for row in saved))
     return head
 
 
