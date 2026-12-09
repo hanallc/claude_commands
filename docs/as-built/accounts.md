@@ -1357,6 +1357,7 @@ The card and dialog read the same move progress records during each refresh.
 The Moves icon shows an accent dot and the title `Moves: N running` while moves run.
 Each running row's result cell shows **Show** and a compact progress bar.
 While a move waits for the quota check, the card and row show the same wait message.
+For a role swap, the wait record closes when the quota wait ends.
 **Close** hides the card in the open page. **Show** opens the card for that move again.
 The page keeps the card closed across refreshes.
 When the move ends, the dialog replaces progress with the result and enables **Clear**.

@@ -492,7 +492,7 @@ The same command also accepts `producers` as either role.
 Both accounts must pass the normal group move checks.
 The command saves both selections before it moves any member.
 The roles move in parallel.
-The swap waits for a quota check as a single move does.
+The swap releases any role locks it holds before it waits for a quota check.
 Each role releases its lock when its part of the swap ends.
 Use `agents stop-move ROLE` to stop either role as soon as the host saves the swap.
 The other role can continue if its own selection and move batch remain current.

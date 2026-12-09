@@ -4274,11 +4274,13 @@ class AccountsTests(unittest.TestCase):
         path = self.swap_accounts()
         begin = moves.HandMoveWait.begin
         waited: list[accounts.ClaudeGroup] = []
+        first_lock = moves.store_file().parent / "move-showrunners.lock"
         with ExitStack() as quota:
             _ = quota.enter_context(accounts.claim_group_selection("units", moves.GroupLockHolder.QUOTA_CHECK))
 
             def wait(startup: moves.HandMoveWait, holder: str) -> None:
                 self.assertEqual(stored_group_labels(path)["units"], "claude1")
+                self.assertEqual(file_lock.probe_existing_exclusive(first_lock), file_lock.LockAvailability.AVAILABLE)
                 begin(startup, holder)
                 waited.append(startup.group)
                 quota.close()
@@ -4291,6 +4293,39 @@ class AccountsTests(unittest.TestCase):
         self.assertEqual(waited, ["units"])
         self.assertIn("units: waits for the quota check to end.", error)
         self.assertIn("units: moved from claude1 to claude3.", output)
+
+    def test_role_swap_clears_the_quota_wait_from_the_moves_card_before_discovery(self) -> None:
+        from scripts.review_links import accounts_page
+
+        _ = self.swap_accounts()
+        begin = moves.HandMoveWait.begin
+        wait_text = "Waits for the quota check to end."
+
+        def card() -> str:
+            return accounts_page.moves_board(moves.read_move_progress(), datetime.now(timezone.utc), timezone.utc,
+                                            wait_seconds=60, shown_after_end=timedelta(minutes=10))
+
+        with ExitStack() as quota:
+            _ = quota.enter_context(accounts.claim_group_selection("showrunners", moves.GroupLockHolder.QUOTA_CHECK))
+
+            def wait(startup: moves.HandMoveWait, holder: str) -> None:
+                begin(startup, holder)
+                self.assertIn(wait_text, card())
+                quota.close()
+
+            def members(group: accounts.ClaudeGroup) -> accounts.GroupMoveMembers:
+                if group == "showrunners":
+                    board = card()
+                    self.assertNotIn(wait_text, board)
+                    self.assertIn("showrunners → claude1", board)
+                return accounts.GroupMoveMembers((), (), False, frozenset())
+
+            with (patch.object(moves.HandMoveWait, "begin", new=wait),
+                  patch.object(accounts, "group_move_members", new=members),
+                  patch("scripts.agents.inventory.showrunner_registrations", return_value=SimpleNamespace(entries=()))):
+                code, output, error = self.run_cli("move", "units", "showrunners")
+        self.assertEqual(code, 0, error)
+        self.assertIn("showrunners: moved from claude3 to claude1.", output)
 
     def test_automatic_move_can_claim_a_role_when_its_swap_leg_ends(self) -> None:
         path = self.swap_accounts()

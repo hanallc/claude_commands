@@ -4968,6 +4968,25 @@ def _claim_swap_role(scope: ExitStack, group: ClaudeGroup, wait: moves.HandMoveW
         raise GroupMoveTargetRefused(f"a move for {group} is already in progress.") from error
 
 
+def _claim_swap_roles(waits: Sequence[moves.HandMoveWait], claims: Mapping[ClaudeGroup, ExitStack]) -> None:
+    while True:
+        with ExitStack() as attempt:
+            scopes: dict[ClaudeGroup, ExitStack] = {wait.group: attempt.enter_context(ExitStack()) for wait in waits}
+            for wait in waits:
+                try:
+                    _ = scopes[wait.group].enter_context(claim_group_selection(wait.group))
+                except GroupMoveBusy:
+                    attempt.close()
+                    # Wait on this role alone. Its wait record closes before the next attempt.
+                    with ExitStack() as waiting:
+                        _claim_swap_role(waiting, wait.group, wait)
+                    break
+            else:
+                for group, scope in scopes.items():
+                    _ = claims[group].enter_context(scope.pop_all())
+                return
+
+
 def _publish_role_swap(plan: RoleSwap, now: datetime, *, resume: bool = False,
                        registrations: tuple[str, str] | None = None,
                        initiator: moves.MoveInitiator = moves.MoveInitiator.HAND,
@@ -5349,10 +5368,9 @@ def _swap_roles(first: ClaudeGroup, second: ClaudeGroup, *, dry_run: bool, why: 
             claims: dict[ClaudeGroup, ExitStack] = {first: first_claim, second: second_claim}
             groups = role_map.read_authoritative_role_map().groups
             if not dry_run:
-                for group in ordered:
-                    other = second if group == first else first
-                    wait = moves.HandMoveWait(group, _previous_group_account(groups, other), initiator)
-                    _claim_swap_role(claims[group], group, wait)
+                waits = tuple(moves.HandMoveWait(group, _previous_group_account(groups, other), initiator)
+                              for group, other in zip(ordered, reversed(ordered)))
+                _claim_swap_roles(waits, claims)
                 groups = role_map.read_authoritative_role_map().groups
                 saved = _read_role_swap(path)
                 if saved is not None and _role_swap_current(saved, groups):
