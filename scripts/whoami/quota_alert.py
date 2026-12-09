@@ -12,6 +12,7 @@ try:
 except FileNotFoundError:
     pass
 
+import argparse
 import fcntl
 import asyncio
 import copy
@@ -30,7 +31,7 @@ import time
 import uuid
 from collections.abc import Callable, Collection, Generator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone, tzinfo
 from enum import Enum
@@ -3763,4 +3764,33 @@ def current_session() -> str | None:
         except ValueError:
             return None
     return None
+
+
+class ConsoleMoveArguments(argparse.Namespace):
+    log: Path = Path()
+    label: str = ""
+
+
+@role_map.role_map_command
+def main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser()
+    command = parser.add_subparsers(required=True).add_parser("console-group-move")
+    _ = command.add_argument("--log", type=Path, required=True)
+    _ = command.add_argument("--requester", default="", help=argparse.SUPPRESS)
+    _ = command.add_argument("group", choices=("workers",))
+    _ = command.add_argument("label")
+    options = parser.parse_args(argv, namespace=ConsoleMoveArguments())
+    label = note_file.canonical_label(options.label)
+    with (options.log.open("a", encoding="utf-8") as output,
+          redirect_stdout(output), redirect_stderr(output)):
+        try:
+            move_workers_now(label, initiator=f"nate: {moves.MoveInitiator.CONSOLE.value}")
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            print(error, file=sys.stderr)
+            return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))
 
