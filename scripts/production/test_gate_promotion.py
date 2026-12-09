@@ -118,7 +118,7 @@ class MergeGatePromotionTests(MergeGateFixture):
         _ = self.enterContext(mock.patch.object(
             showrunners, "SHOWRUNNER_STATE_DIR", Path(self.environment["SHOWRUNNER_STATE_DIR"])))
 
-    def test_failed_main_push_leaves_rows_unlisted_until_promote_only_succeeds(self) -> None:
+    def test_failed_main_push_keeps_the_entry_not_on_main_until_promote_only_succeeds(self) -> None:
         review, _ = self.review_list()
         before = review.read_bytes()
         checkpoint = self.checkpoint_commit("checkpoint(fixture): ready\n\nChange-Review: Published | Read | Ready | image 012345abcdef")
@@ -128,9 +128,9 @@ class MergeGatePromotionTests(MergeGateFixture):
         hook.chmod(0o755)
         failed = self.run_gate("--promote", "--production", "fixture-showrunner", checkpoint=checkpoint)
         self.assertNotEqual(failed.returncode, 0, failed.stdout + failed.stderr)
-        self.assertEqual(review.read_bytes(), before)
         self.assertEqual(self.git(self.origin, "rev-parse", "main"), self.base)
         published = self.git(self.origin, "rev-parse", "integration")
+        self.assert_only_the_entry(review, before, published)
         hook.unlink()
         retried = self.run_promote_only("--production", "fixture-showrunner")
         self.assertEqual(retried.returncode, 0, retried.stdout + retried.stderr)
@@ -141,16 +141,24 @@ class MergeGatePromotionTests(MergeGateFixture):
         self.assertEqual(self.run_promote_only("--production", "fixture-showrunner").returncode, 0)
         self.assertEqual(review.read_bytes(), written)
 
-    def test_failed_mac_pull_leaves_rows_unlisted_until_the_next_good_promotion(self) -> None:
+    def assert_only_the_entry(self, review: Path, before: bytes, published: str) -> None:
+        """List 2607: the merge added its change to its item before main moved; nothing else changed."""
+        self.assertNotEqual(review.read_bytes(), before)
+        old, entry = change_review.pending(review)
+        self.assertEqual(old["Change"], "old")
+        self.assertTrue(change_review.record_entry(entry[change_review.CHECK]), entry)
+        self.assertEqual(entry["Merged"].split(" · ")[1], published[:8])
+
+    def test_failed_mac_pull_keeps_the_entry_until_the_next_good_promotion(self) -> None:
         review, _ = self.review_list()
         before = review.read_bytes()
         checkpoint = self.checkpoint_commit("checkpoint(fixture): live\n\nChange-Review: Installed | Read | Live | image 012345abcdef")
         self.write(self.state / "mac-answer", "ff_rc=1\nfixture-head\n")
         failed = self.run_gate("--promote", "--production", "fixture-showrunner", checkpoint=checkpoint)
         self.assertNotEqual(failed.returncode, 0, failed.stdout + failed.stderr)
-        self.assertEqual(review.read_bytes(), before)
         published = self.git(self.origin, "rev-parse", "integration")
         self.assertEqual(self.git(self.origin, "rev-parse", "main"), published)
+        self.assert_only_the_entry(review, before, published)
         self.write(self.state / "mac-answer", "ff_rc=0\nfixture-head\n")
         retried = self.run_promote_only("--production", "fixture-showrunner")
         self.assertEqual(retried.returncode, 0, retried.stdout + retried.stderr)

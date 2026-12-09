@@ -1776,7 +1776,10 @@ def append_rows(path: Path, changes: Sequence[Visible | PublicationChange], day:
     publication: _ItemPublicationIntent | None = None
     journal: _PublicationJournal = {"bindings": [], "reported_warnings": []}
 
+    filled: list[str] = []
+
     def write(lines: list[str]) -> list[str]:
+        filled.clear()
         if request_id:
             for candidate in (path, *(other for other in path.parent.glob(f"{PREFIX}*.md") if other != path)):
                 try:
@@ -1801,7 +1804,9 @@ def append_rows(path: Path, changes: Sequence[Visible | PublicationChange], day:
                 if isinstance(change.item.readiness, AfterStep) and on_hold is not None:
                     on_hold(change)
                     continue
-                if not change.item.from_record and _enrich_entry(path, lines, change.item, merged):
+                if not change.item.from_record and (fill := _enrich_entry(path, lines, change.item, merged)) is not None:
+                    if fill:
+                        filled.append(fill)
                     continue
                 existing.append({"Change": change.item.change, "Merged": merged})
             selected.append(index)
@@ -1896,7 +1901,7 @@ def append_rows(path: Path, changes: Sequence[Visible | PublicationChange], day:
         try:
             write_text_atomic(path, text)
         except AtomicDurabilityUnconfirmed as error:
-            visible = [WrittenReviewRow(path, row) for row in pending_rows]
+            visible = [WrittenReviewRow(path, row) for row in [*filled, *pending_rows]]
             raise ReviewListDurabilityUnconfirmed(path, visible, error) from error
         if publication is not None and pending_rows:
             binding = bind(text, pending_rows, work_items, journal, publication.path)
@@ -1935,7 +1940,8 @@ def append_rows(path: Path, changes: Sequence[Visible | PublicationChange], day:
         raise
     for name in sorted(unregistered):
         print(f"change review: no staff row for unit {name}; Producer stays empty")
-    return pending_rows
+    # A unit line that filled the entry its merge added before the push reports that row as written.
+    return [*filled, *pending_rows]
 
 
 @dataclass(frozen=True)
@@ -2121,6 +2127,10 @@ def _merge_covered(rows: list[dict[str, str]], changes: Sequence[PublicationChan
     covered: list[PublicationChange] = []
     used: set[int] = set()
     for change in changes:
+        if change.item.from_record and _entry_row(rows, change.item, merged):
+            # The entry may already carry the unit's own words; it stays the one row of its item.
+            covered.append(change)
+            continue
         for index, row in enumerate(rows):
             if _covered([row], change, repo):
                 covered.append(change)
@@ -2139,7 +2149,7 @@ def _merge_covered(rows: list[dict[str, str]], changes: Sequence[PublicationChan
     for index, row in enumerate(rows):
         found = _HASH.search(row.get("Merged", ""))
         # A record entry pairs with the unit's line by item, through _enrich_entry, not by position.
-        entry = _record_entry(row.get(CHECK, ""))
+        entry = record_entry(row.get(CHECK, ""))
         if (index not in used and not entry and found is not None
                 and (found[0].startswith(merged) or merged.startswith(found[0]))):
             candidates = remaining.get(row.get(PRODUCER, ""))
@@ -2148,7 +2158,18 @@ def _merge_covered(rows: list[dict[str, str]], changes: Sequence[PublicationChan
     return covered
 
 
-def _record_entry(check: str, *, hidden: bool = True) -> bool:
+def _entry_row(rows: Iterable[dict[str, str]], item: Visible, merged: str) -> bool:
+    """Whether a row of this merge is on the item of a record entry, or on the empty cell of an unknown item."""
+    named = item.work_item.identity if isinstance(item.work_item, WorkListItem) else ""
+    for row in rows:
+        found = _HASH.search(row.get("Merged", ""))
+        if (found is not None and (found[0].startswith(merged) or merged.startswith(found[0]))
+                and _plain(row.get(ITEM, "")) in {named, ""}):
+            return True
+    return False
+
+
+def record_entry(check: str, *, hidden: bool = True) -> bool:
     """Whether a CHECK cell is the text of a record entry; the cell goes on with the You see words."""
     from scripts.production import delivery_store
 
@@ -2156,15 +2177,16 @@ def _record_entry(check: str, *, hidden: bool = True) -> bool:
     return _plain(check).startswith(words)
 
 
-def _enrich_entry(path: Path, lines: list[str], item: Visible, merged: str) -> bool:
+def _enrich_entry(path: Path, lines: list[str], item: Visible, merged: str) -> str | None:
     """List 2607: the unit's own line goes on the entry that the merge added before the push, never a second row.
 
     The entry is the row of this merge with the record's check words, on the line's item; with no item cell,
     the one such row of this merge. In To review the line's words and picture replace the entry's text.
-    In Reviewed the row keeps its text and verdict. Return whether an entry took the line.
+    In Reviewed the row keeps its text and verdict. Return the filled To review row, an empty text for a
+    Reviewed entry, or None when no entry takes the line.
     """
     if not merged:
-        return False
+        return None
     named = item.work_item.identity if isinstance(item.work_item, WorkListItem) else ""
     for section in (SECTION, REVIEWED):
         if not any(line.strip() == section for line in lines):
@@ -2177,7 +2199,7 @@ def _enrich_entry(path: Path, lines: list[str], item: Visible, merged: str) -> b
             cells = dict(zip(columns, _table_cells(lines[index], columns)))
             hashed = _HASH.search(cells.get("Merged", ""))
             if (hashed is None or not (merged.startswith(hashed[0]) or hashed[0].startswith(merged))
-                    or not _record_entry(cells.get(CHECK, ""), hidden=False)):
+                    or not record_entry(cells.get(CHECK, ""), hidden=False)):
                 continue
             if not named or _plain(cells.get(ITEM, "")) == named:
                 found.append((index, cells))
@@ -2189,12 +2211,16 @@ def _enrich_entry(path: Path, lines: list[str], item: Visible, merged: str) -> b
                 _add_column(path, lines, SECTION, IMAGE)
                 columns, _, _ = _table(path, lines, SECTION)
                 cells = dict(zip(columns, _table_cells(lines[index], columns)))
-            cells.update({"Change": _cell(item.change), CHECK: _cell(item.how())})
+            # The writer's hash form wins: review code that moved with the promotion writes the cell it now writes.
+            cells.update({"Change": _cell(item.change), CHECK: _cell(item.how()),
+                          "Merged": _HASH.sub(lambda _: merged, cells.get("Merged", ""), count=1)})
             if item.image:
                 cells[IMAGE] = _row_image(item.image, cells.get("#", ""))
-            lines[index] = _row(path, columns, cells) + ("\n" if lines[index].endswith("\n") else "")
-        return True
-    return False
+            filled = _row(path, columns, cells)
+            lines[index] = filled + ("\n" if lines[index].endswith("\n") else "")
+            return filled
+        return ""
+    return None
 
 
 def _held(columns: list[str], rows: list[str], changes: list[Visible], merged: str) -> str:
@@ -3094,8 +3120,10 @@ def add_changes(repo: Path, production: Path, merge_branch: str, tip: str,
     """
     from scripts.production import delivery_store
 
+    have = entry_keys()
+    # A merge whose items all have a row already (a rerun, or the unit's lines) adds nothing.
     pending = [sha for sha in _git(repo, "rev-list", "--first-parent", tip, "^origin/main", "--").split()
-               if delivery_store.records_for_merge(sha)]
+               if any(not entry_added(have, saved.item, sha) for saved in delivery_store.records_for_merge(sha))]
     if not pending or list_path(production, record=record) is None:
         # A production with no Change review line has no list for the change; the merge goes on as before.
         return []
@@ -3118,7 +3146,7 @@ def remove_changes(merge: str, production: Path) -> list[str]:
         for row in review_snapshot(path).pending:
             found = _HASH.search(row.get("Merged", ""))
             if (found is None or not (found[0].startswith(short) or short.startswith(found[0]))
-                    or not _record_entry(row.get(CHECK, ""))):
+                    or not record_entry(row.get(CHECK, ""))):
                 continue
             if withdraw_row(path, row["#"], "The change did not reach main, so it is taken off its item",
                             datetime.now(UTC), production):

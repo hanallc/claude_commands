@@ -2101,7 +2101,7 @@ def promote(request: MergeRequest | ChildHandoffRequest, tip: str, *, local_only
     return promote_targets(checkpoint_destinations(request), request.production.merge_branch, tip,
                            source=source, approval=promotion.CollectedCi(request.production.doc),
                            label=promotion_label(request), local_only=local_only,
-                           enrolled_main=main if isinstance(main, Path) else None)
+                           enrolled_main=main if isinstance(main, Path) else None, record=request.staff_record)
 
 
 def checkpoint_destinations(request: MergeRequest | ChildHandoffRequest) -> production_doc.NoPromotion | production_doc.PromoteTo:
@@ -2122,7 +2122,7 @@ def finish_promotion(request: MergeRequest | ChildHandoffRequest, result: Checkp
 def promote_targets(destinations: production_doc.NoPromotion | production_doc.PromoteTo,
                     branch: str, tip: str, *, source: Path, approval: promotion.PromotionApproval,
                     label: str, local_only: bool = False,
-                    enrolled_main: Path | None = None) -> CheckpointPublication:
+                    enrolled_main: Path | None = None, record: staff.StaffSnapshot | None = None) -> CheckpointPublication:
     """Publish an approved commit at the production's destinations."""
     if isinstance(destinations, production_doc.NoPromotion):
         checkpoint_gate.report("promote", "ok", "no promotion configured")
@@ -2152,9 +2152,9 @@ def promote_targets(destinations: production_doc.NoPromotion | production_doc.Pr
             checkpoint_gate.report("promote", "ok", detail)
 
     if promotion.is_main_branch(branch) and enrolled_main is None and isinstance(approval, promotion.CollectedCi):
-        published = promotion.publish_legacy_main(source, tip, install, approval.document)
+        published = promotion.publish_legacy_main(source, tip, install, approval.document, record=record)
     else:
-        published = promotion.publish(approval, source, branch, tip, install)
+        published = promotion.publish(approval, source, branch, tip, install, record=record)
     # The merge gate run of this exact commit counts for main red results only now that the push succeeded.
     gate.record_pushed_main(source, published.sha)
     if not local_only:

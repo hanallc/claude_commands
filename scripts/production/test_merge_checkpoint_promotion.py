@@ -297,7 +297,7 @@ class MergeCheckpointTests(MergeCheckpointFixture):
                          (0, f"hand-off {checkpoint[:7]} already merged as {merge_head[:7]}\n", ""))
         self.assertEqual(self.receipts(), receipts)
 
-    def test_failed_main_push_adds_no_row_and_a_good_retry_adds_it_once(self) -> None:
+    def test_failed_main_push_keeps_one_entry_and_a_good_retry_fills_it_once(self) -> None:
         self.promotions = str(self.promote)
         review = Path(self.env["HOME"]) / "rust/hanadocs/change-review/change-review - example.md"
         self.production_doc(change_review=review)
@@ -307,8 +307,10 @@ class MergeCheckpointTests(MergeCheckpointFixture):
                         + ' if [ "$ref" = refs/heads/main ]; then exit 1; fi\ndone\n')
         failed = self.run_checkpoint(checkpoint)
         self.assertNotEqual(failed.process.returncode, 0, failed.process.stdout + failed.process.stderr)
-        self.assertEqual(change_review.pending(review), [])
         published = self.git("rev-parse", "production", cwd=self.origin)
+        entry, = change_review.pending(review)
+        self.assertTrue(change_review.record_entry(entry[change_review.CHECK]), entry)
+        self.assertEqual(entry["Merged"].split(" · ")[1], published[:8])
         receipt, = self.receipts()
         self.assertEqual(receipt["merge_commit"], published)
         self.assertEqual(len(self.events("style_sync.py")), 1)
@@ -448,7 +450,8 @@ class MergeCheckpointTests(MergeCheckpointFixture):
             receipt, = self.receipts()
             self.assertEqual(receipt["source_checkpoint"], checkpoint)
             self.assertEqual(receipt["merge_commit"], merge_head)
-            self.assertEqual(change_review.pending(review), [], "a failed promotion must not add a row")
+            self.assertTrue(all(change_review.record_entry(row[change_review.CHECK]) for row in change_review.pending(review)),
+                            "a failed promotion adds only the entry that its merge added before main moved")
             notices = self.events("style_sync.py")
             self.assertEqual(len(notices), 1, "promotion retries must not duplicate the publication notice")
             self.assertIn(merge_head, notices[0])

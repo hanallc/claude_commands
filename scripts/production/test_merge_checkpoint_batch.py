@@ -331,13 +331,21 @@ print("still waiting for memory: src/alpha.txt", file=sys.stderr, flush=True)
                             if outcome == "publisher exits before writing":
                                 self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
                                 self.assertIn(f"change review: failed — {review}:", result.stdout)
-                                self.assertFalse(review.exists())
+                                self.assertTrue(all(change_review.record_entry(row.get(change_review.CHECK, "")) for row in change_review.pending(review)))
                                 result = self.land_batch(batch)
                     finally:
                         sys.meta_path[:] = [finder for finder in sys.meta_path
                                             if not isinstance(finder, code_pin.PinnedCode) or finder.root != code_checkout]
                 else:
                     result = self.land_batch(batch)
+                if outcome == "second list fails":
+                    # List 2607: a change that cannot go on its item stops the promotion before main moves.
+                    self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                    self.assertEqual(self.git("rev-parse", "main", cwd=self.origin), start)
+                    self.assertEqual(beta_review.read_text(), "# Incomplete list\n")
+                    self.assertIn(f"{beta_review} has no `## To review` section", result.stdout)
+                    self.assertEqual(result.stdout.count("main did not move"), 2, result.stdout)
+                    continue
                 if push_failed:
                     self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
                     self.assertEqual(self.showrunner_state(), showrunner)
@@ -384,13 +392,7 @@ print("still waiting for memory: src/alpha.txt", file=sys.stderr, flush=True)
                     if outcome == "stop before staff delivery":
                         self.assertEqual(reviews_at_stop, [review.read_text()])
                     self.assertIn("Alpha changes", review.read_text())
-                    if outcome == "second list fails":
-                        self.assertEqual(beta_review.read_text(), "# Incomplete list\n")
-                        self.assertIn(f"1 row(s) added to {review}; | C1 | Alpha changes |", result.stdout)
-                        self.assertIn(f"change review: failed — {beta_review} not written:", result.stdout)
-                        self.assertNotIn(f"{review} not written", result.stdout)
-                    else:
-                        self.assertIn("Beta changes", beta_review.read_text())
+                    self.assertIn("Beta changes", beta_review.read_text())
                     if updated_reader:
                         self.assertIn(f" · {merges[1][:9]} |", beta_review.read_text(), result.stdout + result.stderr)
                     self.assertIn("alpha phase 2", self.log.read_text())
@@ -508,7 +510,7 @@ with open(sys.argv[1], "a") as lock:
                 report = f"change review: failed — {review}: {reason}"
                 self.assertIn(report, failed.stdout)
                 self.assertLess(failed.stdout.index("publisher output"), failed.stdout.index(report))
-                self.assertFalse(review.exists())
+                self.assertTrue(all(change_review.record_entry(row.get(change_review.CHECK, "")) for row in change_review.pending(review)))
                 completed = self.checkout / self.git("rev-parse", "--git-path", "checkpoint-completed")
                 self.assertEqual(list(completed.glob("*/promotion")), [])
                 if outcome == "deadline":
