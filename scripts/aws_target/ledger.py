@@ -1292,6 +1292,10 @@ class LedgerUnavailable(ValueError):
     """Evidence cannot establish a safe spending decision."""
 
 
+class _GateBookingExpired(LedgerUnavailable):
+    """The booking expired before the launch cap check."""
+
+
 class SpendingInputsChanged(LedgerUnavailable):
     """A cost file changed while the spending check read it, so a new read gives the answer."""
 
@@ -3866,8 +3870,10 @@ class CostLedger:
 
     def _gate_booking_cap(self, state: LedgerEvidence, settings_path: Path, attempt: str, now: int) -> str:
         booking = self._launchable_gate(state, attempt)
-        if not isinstance(booking.state, GateLaunchPending) or booking.expires <= now:
+        if not isinstance(booking.state, GateLaunchPending):
             raise LedgerUnavailable('The gate booking cannot launch a box')
+        if booking.expires <= now:
+            raise _GateBookingExpired('The gate booking cannot launch a box')
         settings = read_settings(settings_path)
         prior = replace(state, gate_reservations=[row for row in state.gate_reservations if row is not booking])
         costs = _charges(prior, settings, now, current_window=True, require_fresh=False)
@@ -3899,7 +3905,11 @@ class CostLedger:
 
             def recheck_gate_booking(settings_path: Path, attempt: str, now: int) -> str:
                 _ = self.reconcile_gpu_closure_copies(state, now)
-                return self._gate_booking_cap(state, settings_path, attempt, now)
+                try:
+                    return self._gate_booking_cap(state, settings_path, attempt, now)
+                except _GateBookingExpired as error:
+                    # Close the booking and save the copy settlements together.
+                    return str(error)
 
             yield GateLaunchTransaction(close_gate, recheck_gate_booking)
 

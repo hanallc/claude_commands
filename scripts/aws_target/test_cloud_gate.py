@@ -46,7 +46,7 @@ from scripts.aws_target import machines
 from scripts.aws_target.test_gate_box import unpack_boot_script
 from scripts.aws_target.test_machines import machine_entries
 from scripts.aws_target.controller_lock import control_lock
-from scripts.aws_target.daily_limit import OUTSIDE_DAILY_LIMIT, OutsideDailyLimit
+from scripts.aws_target.daily_limit import COUNTED_IN_DAILY_LIMIT, OUTSIDE_DAILY_LIMIT, OutsideDailyLimit
 from scripts.aws_target.gate_pin import BOX_TYPE_PIN, REGION_PIN, gate_pin
 from scripts.aws_target.ledger_test_support import (
     CostFixture, account_fixture_path, account_reply, install_aws_fixture_settings, install_cost_settings, instant,
@@ -446,6 +446,38 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         booking, = self.book.gate_claim_reservations(attempt)
         self.assertIsInstance(booking.state, ledger.GateAbsent)
         self.assertEqual(booking.region, worker.box_region)
+
+    def test_assigned_worker_saves_copy_settlement_when_booking_expires_during_launch(self) -> None:
+        attempt = ledger.text(self.request, 'attempt')
+        expires = ledger.instant(self.request, 'expires')
+        self.request['placement_claim'] = attempt
+        cloud_gate.save(self.folder / 'request.json', self.request)
+        copy = ledger.GpuClosureCopy('copy', ledger.GateTrialBudget('trial', Decimal(2)), 'bucket', 'key',
+            ledger.GpuBundleTransfer(100, Decimal('.10')), expires - 1, COUNTED_IN_DAILY_LIMIT,
+            state=ledger.GpuClosureCopyPending(100))
+        with self.book.transaction() as state:
+            state.gpu_closure_copies.append(copy)
+
+        worker = cloud_gate.GateWorker(AwsCli('build-scaler', 'fixture-region', 1, execute=self.fake),
+            self.book, self.settings, self.folder / 'reservation.cgroup', clock=lambda: self.now, pause=self.advance)
+
+        def expire() -> None:
+            self.assertLess(self.now, expires)
+            self.now = expires
+            save.reset_mock()
+
+        with (mock.patch.object(worker, 'publish_use', side_effect=expire),
+              mock.patch.object(ledger, 'write_text_atomic', wraps=atomic_file.write_text_atomic) as save):
+            outcome = worker.execute(self.folder, self.request, self.deployment)
+            save.assert_called_once()
+            self.assertEqual(save.call_args.args[0], self.book.path)
+        self.assertEqual(outcome, {'status': 'fallback', 'reason': 'The gate booking cannot launch a box'})
+        self.assertEqual(self.fake.launches, [])
+        state = self.book.read_snapshot()
+        booking, = state.gate_reservations
+        settled, = state.gpu_closure_copies
+        self.assertEqual(booking.state, ledger.GateAbsent(expires))
+        self.assertEqual(settled.state, ledger.GpuClosureCopyCompleted(expires))
 
     def test_confirmed_scaler_decline_closes_the_booking_without_a_terminal_report(self) -> None:
         assignment = aws_gate_assignment().assignment
