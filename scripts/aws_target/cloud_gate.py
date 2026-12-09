@@ -3189,6 +3189,19 @@ def read_split(folder: Path, outcome: dict[str, object]) -> CloudSplitRequired:
                                      tuple(cast(list[str], second['modules']))))
 
 
+def split_gate_finished(root: Path, folder: Path) -> bool:
+    if _outcome_imported(folder):
+        return True
+    # Older controllers marked the failed part instead of the plan.
+    for number in (1, 2):
+        with suppress(FileNotFoundError):
+            part = read(folder / f'part-{number}.json')
+            if _outcome_imported(root / ledger.text(part, 'attempt')):
+                save(folder / 'imported.json', {'id': 'gate-' + folder.name})
+                return True
+    return False
+
+
 def complete_split_gate(folder: Path, first: CloudPartCompleted, second: CloudPartCompleted, mode: gate.SuiteMode,
                         dispatch: AssignedCloudGate | UnassignedCloudGate) -> CloudCompleted:
     parts = (first, second)
@@ -3280,6 +3293,7 @@ def run_cloud(repo: Path, *, mode: gate.SuiteMode, full: bool, module_time_limit
                     return CloudMachineFailure(reason, outcome.decline_kind)
                 return replace(outcome, reason=reason)
             if not isinstance(outcome, CloudPartCompleted):
+                save(folder / 'imported.json', {'id': 'gate-' + folder.name})
                 return outcome
             completed.append(outcome)
         first, second = completed
@@ -3310,8 +3324,9 @@ def run_cloud_request(repo: Path, root: Path, current: Path, identity: dict[str,
         if not same_request or not isinstance(retry_missing_verdict(folder, book, str(error)), CloudMachineFailure):
             raise
         saved_result = read(result_path)
-    if (same_request and saved_result.get('status') == SPLIT_REQUIRED and not _outcome_imported(folder)
-            and ('parts' in saved_result or (folder / 'split-plan.json').exists())):
+    if (same_request and saved_result.get('status') == SPLIT_REQUIRED
+            and ('parts' in saved_result or (folder / 'split-plan.json').exists())
+            and not split_gate_finished(root, folder)):
         attempt.identifier = folder.name
         return read_split(folder, saved_result)
     ended = same_request and saved_result.get('status') != 'complete' and book.path.exists() and any(
@@ -3700,7 +3715,9 @@ def _complete_outcome(repo: Path, folder: Path, request: dict[str, object],
     if isinstance(dispatch, AssignedCloudGate):
         dispatch.outcome = completed
     if record is None:
-        save(folder / 'imported.json', {'id': 'gate-' + folder.name})
+        # The caller marks the whole split plan after a part ends the gate.
+        if request.get('deadline_part') is not True:
+            save(folder / 'imported.json', {'id': 'gate-' + folder.name})
         print(f'AWS gate failed: {guest_error}', file=sys.stderr, flush=True)
     else:
         import_record(folder, {**row, 'record': record, 'gate': gate_box.encode_run(completed.run)})

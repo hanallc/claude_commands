@@ -1272,6 +1272,8 @@ If the slow estimate cannot fit a request or split, the worker logs the fallback
 A confirmed refusal from a later variant still permits the worker to try a deferred variant.
 The caller joins both results and reports each box and test time.
 One red part makes the joined result red.
+If a guest error ends a part, the caller marks the split plan complete and returns a red result.
+An identical request then starts a new plan and runs both parts again.
 The joined record keeps all module times and omits the vCPU count for single-box timing.
 If a request cannot start or split within the time budget, the worker returns `The gate request expired before launch`.
 If an earlier send is uncertain, it keeps the booking for reconciliation.

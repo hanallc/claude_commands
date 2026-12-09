@@ -6905,6 +6905,8 @@ print('200', end='')
 
     def run_gate_with_slow_history(self, seconds: float, *, red_part: int = 0, missing_history: bool = False,
                                   interrupted_boxes: Sequence[int] = (), guest_error: str = '',
+                                  guest_error_part: int = 1,
+                                  repeat_after_error: Literal['current', 'legacy'] | None = None,
                                   timed_out_replacement: Literal['terminated', 'absent'] | None = None,
                                   ) -> tuple[cloud_gate.CloudDeclined | cloud_gate.CloudCompleted, list[list[str]], str]:
         size = 'c7a.4xlarge'
@@ -6953,7 +6955,7 @@ print('200', end='')
                                gate=gate_box.encode_run(run), gate_s=run.seconds,
                                record=gate_box.completion_record(run, folder.name, ledger.text(request, 'commit'),
                                    ledger.text(request, 'tree'), 'fixture-guest', now + number, now + 2 * number, 'gate'))
-            if guest_error and request.get('deadline_part') is True:
+            if guest_error and request.get('deadline_part') is True and number == guest_error_part:
                 fake.result.update(verdict='error', error=guest_error, log_error='The log PUT timed out')
                 for key in ('gate', 'gate_s', 'record'):
                     del fake.result[key]
@@ -7002,6 +7004,21 @@ print('200', end='')
               mock.patch.object(cloud_gate, 'gate_startup_seconds', return_value=cloud_gate.GateStartupUnmeasured()),
               redirect_stdout(StringIO()) as output):
             outcome = self._run_gate_for_resume(service)
+            if repeat_after_error:
+                root = Path(gate.checked_git(self.repo, 'rev-parse', '--path-format=absolute', '--git-path', 'cloud-gates'))
+                current = root / 'current.json'
+                first_plan = root / ledger.text(cloud_gate.read(current), 'attempt')
+                marker = first_plan / 'imported.json'
+                if repeat_after_error == 'legacy':
+                    part = cloud_gate.read(first_plan / f'part-{guest_error_part}.json')
+                    failed_part = root / ledger.text(part, 'attempt')
+                    cloud_gate.save(failed_part / 'imported.json', {'id': 'gate-' + failed_part.name})
+                    marker.unlink()
+                repeated = self._run_gate_for_resume(service)
+                assert isinstance(repeated, cloud_gate.CloudCompleted)
+                self.assertTrue(repeated.run.passed)
+                self.assertNotEqual(ledger.text(cloud_gate.read(current), 'attempt'), first_plan.name)
+                self.assertEqual(cloud_gate.read(marker)['id'], 'gate-' + first_plan.name)
             if timed_out_replacement is not None:
                 self.assertIsInstance(outcome, cloud_gate.CloudMachineFailure)
                 (pending_replacement, fake), = pending_replacements
@@ -7056,6 +7073,20 @@ print('200', end='')
         self.assertEqual([len(box) for box in boxes], [12])
         job, = outcome.run.jobs
         self.assertEqual((job.kind, job.returncode, job.output), (gate.GateJobKind.RUNNER_FAILURE, 1, error))
+
+    def test_split_part_two_guest_error_starts_a_new_plan_on_repeat(self) -> None:
+        error = 'The fixture guest failed before the tests ran'
+        for marker in ('current', 'legacy'):
+            with self.subTest(marker=marker):
+                fixture = self if marker == 'current' else self.retry_fixture()
+                outcome, boxes, _ = fixture.run_gate_with_slow_history(
+                    900, guest_error=error, guest_error_part=2, repeat_after_error=marker)
+                assert isinstance(outcome, cloud_gate.CloudCompleted)
+                self.assertFalse(outcome.run.passed)
+                first, second, new_first, new_second = boxes
+                self.assertEqual((new_first, new_second), (first, second))
+                job, = outcome.run.jobs
+                self.assertEqual((job.kind, job.output), (gate.GateJobKind.RUNNER_FAILURE, error))
 
     def test_split_keeps_an_oversized_estimate_when_one_module_has_no_history(self) -> None:
         outcome, boxes, _ = self.run_gate_with_slow_history(900, missing_history=True)
