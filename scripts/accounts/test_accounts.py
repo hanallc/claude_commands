@@ -4313,7 +4313,7 @@ class AccountsTests(unittest.TestCase):
         def members(group: accounts.ClaudeGroup) -> accounts.GroupMoveMembers:
             return accounts.GroupMoveMembers((), (unit if group == "units" else runner,), False, frozenset())
 
-        def move(ids: tuple[str, ...], target: str, *, intent: moves.SelectedGroupMove, **_: object
+        def move(ids: tuple[str, ...], target: str, *, intent: moves.SelectedGroupMove, **_kwargs: object
                  ) -> tuple[stop_results.ClaudeUp, ...]:
             if intent.group == "showrunners":
                 self.assertTrue(released.wait(timeout=5))
@@ -4467,7 +4467,7 @@ class AccountsTests(unittest.TestCase):
         def members(group: accounts.ClaudeGroup) -> accounts.GroupMoveMembers:
             return accounts.GroupMoveMembers((), (unit if group == "units" else runner,), False, frozenset())
 
-        def move(ids: tuple[str, ...], target: str, *, intent: moves.SelectedGroupMove, **_: object
+        def move(ids: tuple[str, ...], target: str, *, intent: moves.SelectedGroupMove, **_kwargs: object
                  ) -> tuple[stop_results.ClaudeUp, ...]:
             for lock in locks:
                 self.assertEqual(file_lock.probe_existing_exclusive(lock), file_lock.LockAvailability.HELD)

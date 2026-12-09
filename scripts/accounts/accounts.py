@@ -5149,7 +5149,7 @@ def _select_role_swap(plan: RoleSwap, now: datetime, claims: Mapping[ClaudeGroup
     startups: list[moves.HandMoveWait] = []
     registrations: list[str] = []
     with ExitStack() as attempts, ExitStack() as unconfirmed:
-        role_claims = {leg.group: attempts.enter_context(ExitStack()) for leg in plan}
+        role_claims: dict[ClaudeGroup, ExitStack] = {leg.group: attempts.enter_context(ExitStack()) for leg in plan}
         for leg in plan:
             if isinstance(leg.state, SwapLegComplete) or not isinstance(leg.batch, SwapBatchStarted):
                 registrations.append("")
@@ -5346,7 +5346,7 @@ def _swap_roles(first: ClaudeGroup, second: ClaudeGroup, *, dry_run: bool, why: 
     attempted: RoleSwap | None = None
     try:
         with ExitStack() as first_claim, ExitStack() as second_claim:
-            claims = {first: first_claim, second: second_claim}
+            claims: dict[ClaudeGroup, ExitStack] = {first: first_claim, second: second_claim}
             groups = role_map.read_authoritative_role_map().groups
             if not dry_run:
                 for group in ordered:
