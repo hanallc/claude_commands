@@ -53,11 +53,10 @@ class DutyReceiver:
     recipient: duty_alert.Recipient
     name: str
 
-    @property
-    def tooltip(self) -> str:
-        if self.recipient.missing_duty is not None:
-            return f"No agent holds the duty {self.duty}"
-        return f"{self.name} holds the duty {self.duty}"
+
+@dataclass(frozen=True)
+class DutyWithoutReceiver:
+    duty: staff.Duty
 
 
 @dataclass(frozen=True)
@@ -151,36 +150,52 @@ def move_receiver(number: str, expected_duty: str, recipient: str) -> staff.Duty
     return staff.move_duty(duty, recipient)
 
 
-def _receiver(alert: registry.Alert, configs: registry.Configs,
-              record: staff.StaffSnapshot | ReceiverUnavailable) -> str | DutyReceiver | ReceiverUnavailable:
+def _receiver(
+    alert: registry.Alert, configs: registry.Configs, record: staff.StaffSnapshot | ReceiverUnavailable,
+) -> str | DutyReceiver | DutyWithoutReceiver | ReceiverUnavailable:
     if not isinstance(alert.goes_to, registry.DutyRoute):
         return registry.row_text(alert.goes_to, configs)
     if isinstance(record, ReceiverUnavailable):
         return record
     try:
         duty = _route_duty(alert.goes_to, configs)
-        recipient = duty_alert.recipient(duty, record)
-        return DutyReceiver(duty, recipient, record.page_name(recipient.staff_id))
+        try:
+            recipient = duty_alert.recipient(duty, record)
+        except duty_alert.FallbackUnavailable:
+            return DutyWithoutReceiver(duty)
     except (KeyError, OSError, ValueError, staff.StaffRefused) as error:
         print(f"alerts receiver {alert.number}: {error}", file=sys.stderr)
         return ReceiverUnavailable()
+    return DutyReceiver(duty, recipient, record.page_name(recipient.staff_id))
 
 
-def _receiver_html(number: int, receiver: str | DutyReceiver | ReceiverUnavailable) -> tuple[str, str]:
+def _receiver_html(
+    number: int, receiver: str | DutyReceiver | DutyWithoutReceiver | ReceiverUnavailable,
+) -> tuple[str, str]:
     if isinstance(receiver, str):
         return receiver, html.escape(receiver)
     if isinstance(receiver, ReceiverUnavailable):
         return "Receiver unavailable", '<span class="receiver-empty">Receiver unavailable</span>'
-    current = html.escape(receiver.recipient.staff_id)
-    holder = current if receiver.recipient.missing_duty is None else ""
-    empty = '<span class="receiver-empty" data-no-holder>No duty holder</span>' if not holder else ""
+    missing = ""
+    if isinstance(receiver, DutyWithoutReceiver):
+        name = "No duty holder"
+        current = holder = ""
+        label_style = ' class="receiver-empty"'
+    else:
+        name = receiver.name
+        current = html.escape(receiver.recipient.staff_id)
+        label_style = ""
+        holder = current if receiver.recipient.missing_duty is None else ""
+        if not holder:
+            missing = '<span class="receiver-empty" data-no-holder>No duty holder</span>'
+    tip = f"{name} holds the duty {receiver.duty}" if holder else f"No agent holds the duty {receiver.duty}"
     notice = f'alert-receiver-failure-{number}'
     button = (f'<button type="button" class="receiver-control" data-receiver="{number}" data-duty="{receiver.duty}"'
-              f' data-holder="{holder}" data-current="{current}" data-receiver-tip="{html.escape(receiver.tooltip)}"'
+              f' data-holder="{holder}" data-current="{current}" data-receiver-tip="{html.escape(tip)}"'
               ' aria-haspopup="dialog" aria-expanded="false" aria-controls="alert-receiver-menu"'
               f' aria-describedby="alert-receiver-tip {notice}">'
-              f'<span data-receiver-name>{html.escape(receiver.name)}</span>{RECEIVER_CHEVRON}</button>')
-    return receiver.name, button + empty + page_frame.action_failure(notice)
+              f'<span data-receiver-name{label_style}>{html.escape(name)}</span>{RECEIVER_CHEVRON}</button>')
+    return name, button + missing + page_frame.action_failure(notice)
 
 
 def _receiver_menu(record: staff.StaffSnapshot | ReceiverUnavailable) -> str:
@@ -522,7 +537,8 @@ function updateReceivers(duty,recipient,name){
   button.dataset.holder=recipient;
   button.dataset.current=recipient;
   button.dataset.receiverTip=name+' holds the duty '+duty;
-  button.querySelector('[data-receiver-name]').textContent=name;
+  const label=button.querySelector('[data-receiver-name]');
+  label.textContent=name;label.classList.remove('receiver-empty');
   button.parentElement.querySelector('[data-no-holder]')?.remove();
   button.closest('tr').dataset.sortTo=name.toLowerCase();
  }

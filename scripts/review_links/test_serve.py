@@ -1671,10 +1671,16 @@ addEventListener('DOMContentLoaded', async () => {
         _ = write_config_fixture(conf.path("production_backup"), "failure_alert_recipient=backup-alerts\n")
         _ = write_config_fixture(conf.path("prompt_ledger"), "alert_to=prompt-ledger-alerts\n")
         _ = write_config_fixture(conf.path("settings"), "local_key_notice_to=settings-key-notices\n")
-        _ = staff.move_duty(duty, first.id)
+        _ = write_config_fixture(conf.path("console"), "owner.default=missing-owner\n")
+        unassigned = self.request(alerts_page.PAGE_PATH)
+        self.assertIn(b'data-receiver="21" data-duty="aws-notices" data-holder="" data-current=""', unassigned.body)
+        initial = urlencode({"alert": 21, "duty": duty, "recipient": first.id})
+        self.assertEqual(self.post(alerts_page.PAGE_PATH, initial, origin=origin)[0], 403)
+        with patch.object(serve, "tailscale_ip", return_value="127.0.0.1"):
+            status, body = self.post(alerts_page.PAGE_PATH, initial, origin=origin)
+        self.assertEqual((status, json.loads(body)), (200, {"receiver": first.name}))
         request = urlencode({"alert": 21, "duty": duty, "recipient": second.id})
         self.assertIn(b"first-receiver holds the duty aws-notices", self.request(alerts_page.PAGE_PATH).body)
-        self.assertEqual(self.post(alerts_page.PAGE_PATH, request, origin=origin)[0], 403)
         with patch.object(serve, "tailscale_ip", return_value="127.0.0.1"):
             self.assertEqual(self.post(alerts_page.PAGE_PATH, request)[0], 403)
             stale = request.replace("aws-notices", "backup-alerts")

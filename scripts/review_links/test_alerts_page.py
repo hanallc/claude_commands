@@ -171,6 +171,17 @@ class AlertsPageTests(unittest.TestCase):
             self.assertIn('data-receiver-tip="bob holds the duty aws-cost-changes"',
                           self.row(alerts_page.render().decode(), 21))
 
+    def test_unassigned_duty_keeps_the_move_control_when_the_console_owner_is_missing(self) -> None:
+        record = staff.StaffSnapshot((member("builds", "showrunner"),))
+        with patch.object(staff, "snapshot", return_value=record):
+            body = alerts_page.render().decode()
+        row = self.row(body, 21)
+        self.assertIn('data-receiver="21" data-duty="aws-notices"', row)
+        self.assertIn('data-holder="" data-current=""', row)
+        self.assertIn('data-receiver-tip="No agent holds the duty aws-notices"', row)
+        self.assertIn('>No duty holder</span>', row)
+        self.assertIn('data-recipient="builds"', body)
+
     def test_every_receiver_matches_the_route_before_the_alerts_control(self) -> None:
         record = staff.StaffSnapshot((
             replace(member("builds", "showrunner"), duties=(staff.Duty.AWS_NOTICES,)),
