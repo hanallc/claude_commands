@@ -2059,6 +2059,8 @@ class ReadyListTests(ProducerFixture):
         # The rerun after the repair links the change on its item, and then main can move.
         _ = change_review.add_changes(self.repo, self.doc, "integration", merged)
         self.assertIn((item, short), change_review.entry_keys())
+        rows = [row for row in change_review.pending(self.listing) if short in row["Merged"]]
+        self.assertEqual([row[change_review.ITEM] for row in rows], [item], "the rerun links the same row, no second row")
 
     def test_add_list_ready_and_live_fill_optional_cells_in_the_pending_table(self) -> None:
         _ = self.listing.write_text("""## To review

@@ -8,10 +8,7 @@ except FileNotFoundError:
     pass
 
 import re
-import signal
-import threading
-from collections.abc import Callable, Generator
-from contextlib import contextmanager
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -211,47 +208,26 @@ def publish_waiting_rows(source: Path) -> None:
         checkpoint_gate.report("settings", "warning" if published.failed else "ok", "; ".join(published.lines))
 
 
-class _AddTimedOut(Exception):
-    pass
-
-
-@contextmanager
-def _time_limit(seconds: int) -> Generator[None]:
-    """Raise _AddTimedOut after seconds. Only the main thread gets signals, so another thread runs with no limit."""
-    if threading.current_thread() is not threading.main_thread():
-        yield
-        return
-
-    def expire(_signal: int, _frame: object) -> None:
-        raise _AddTimedOut
-
-    previous = signal.signal(signal.SIGALRM, expire)
-    _ = signal.setitimer(signal.ITIMER_REAL, seconds)
-    try:
-        yield
-    finally:
-        _ = signal.setitimer(signal.ITIMER_REAL, 0)
-        _ = signal.signal(signal.SIGALRM, previous)
-
-
 def add_changes(source: Path, document: Path, branch: str, tip: str,
                 record: staff.StaffSnapshot | None = None) -> None:
     """List 2607: add each change to its item before main moves; a change not added stops the push.
 
-    The add runs inside the main push lock, so it has the review publication time limit
-    (merge_checkpoint.conf review_publication_timeout_seconds; Opus read point 7). A List lock that
-    another writer holds then stops this push, and main stays free for the next one.
+    The add runs inside the main push lock, so each of its file lock waits has the review publication time
+    limit (merge_checkpoint.conf review_publication_timeout_seconds; Opus read point 7). A lock that another
+    writer holds then stops this push before a write, and main stays free for the next one. The limit is
+    a context value, so it holds in any thread: the merge checkpoint, gate.py and fast_track call this from the
+    thread of their command.
     """
-    from scripts.lib import conf
+    from scripts.lib import conf, file_lock
     from scripts.production import change_review
 
     limit = conf.read_or_repository("merge_checkpoint", missing_keys_from_repository=True).whole(
         "review_publication_timeout_seconds")
     try:
-        with _time_limit(limit):
+        with file_lock.wait_limit(limit):
             added = change_review.add_changes(source, document, branch, tip, record)
-    except _AddTimedOut as error:
-        raise checkpoint_gate.Stop("promote", "failed", f"adding the changes took more than {limit} seconds",
+    except file_lock.LockWaitExpired as error:
+        raise checkpoint_gate.Stop("promote", "failed", f"a List lock stayed held past {limit} seconds: {error}",
                                    "rerun this checkpoint when the List is free; main did not move") from error
     except (change_review.ChangeReviewError, OSError, UnicodeError) as error:
         raise checkpoint_gate.Stop("promote", "failed", str(error),

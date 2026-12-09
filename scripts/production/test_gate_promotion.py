@@ -6,13 +6,13 @@ from scripts.production.staff_test_support import foreign_hostname
 
 import ast
 import contextlib
+from concurrent.futures import ThreadPoolExecutor
 import unittest
 
 import json
 import io
 import os
 from pathlib import Path
-import signal
 import subprocess
 import sys
 import tempfile
@@ -28,7 +28,7 @@ from scripts.production import (behavior_check, change_review, checkpoint_gate, 
 from scripts.production.staff_test_support import isolated_staff_file, recorded_showrunner
 from scripts.production.gate_modules import GateRefused
 from scripts.production.gate_test_support import MergeGateFixture, wait_for_file
-from scripts.lib import land_main, main_push_lock, waiting_rows
+from scripts.lib import file_lock, land_main, main_push_lock, waiting_rows
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.main_push_lock_test_support import publish_after_contender
@@ -140,25 +140,33 @@ class ProductionPublicationBoundaryTests(unittest.TestCase):
 
 @final
 class AddChangesTimeLimitTests(unittest.TestCase):
-    def test_an_add_that_waits_past_the_limit_stops_the_push_and_restores_the_alarm(self) -> None:
-        previous = signal.getsignal(signal.SIGALRM)
+    def test_a_lock_held_past_the_limit_stops_the_push_before_a_write_in_any_thread(self) -> None:
+        """Opus read tip 2c, point 3: the limit is on the lock waits, so no write stops halfway."""
         with tempfile.TemporaryDirectory() as folder:
             _ = (Path(folder) / "merge_checkpoint.conf").write_text("# whole: 1..\nreview_publication_timeout_seconds=1\n")
+            lock = Path(folder) / "list.lock"
+            writes: list[str] = []
 
             def blocked(*_arguments: object) -> list[str]:
-                time.sleep(TEST_HANG_GUARD_SECS)
+                with file_lock.exclusive(lock):
+                    writes.append("row")
                 return []
 
+            def add() -> None:
+                with (mock.patch.dict(os.environ, {"CONF_DIR": folder}),
+                      mock.patch.object(change_review, "add_changes", side_effect=blocked),
+                      self.assertRaises(checkpoint_gate.Stop) as stopped):
+                    promotion.add_changes(Path(folder), Path(folder) / "doc.md", "main", "0" * 40)
+                self.assertIn("past 1 seconds", stopped.exception.detail)
+                self.assertIn("main did not move", stopped.exception.message)
+
             started = time.monotonic()
-            with (mock.patch.dict(os.environ, {"CONF_DIR": folder}),
-                  mock.patch.object(change_review, "add_changes", side_effect=blocked),
-                  self.assertRaises(checkpoint_gate.Stop) as stopped):
-                promotion.add_changes(Path(folder), Path(folder) / "doc.md", "main", "0" * 40)
+            with file_lock.exclusive(lock):
+                add()
+                with ThreadPoolExecutor(1) as pool:
+                    pool.submit(add).result(timeout=TEST_HANG_GUARD_SECS)
         self.assertLess(time.monotonic() - started, TEST_HANG_GUARD_SECS)
-        self.assertIn("more than 1 seconds", stopped.exception.detail)
-        self.assertIn("main did not move", stopped.exception.message)
-        self.assertIs(signal.getsignal(signal.SIGALRM), previous)
-        self.assertEqual(signal.getitimer(signal.ITIMER_REAL), (0.0, 0.0))
+        self.assertEqual(writes, [])
 
 
 @final
