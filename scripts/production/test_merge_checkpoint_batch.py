@@ -29,9 +29,11 @@ from scripts.lib import atomic_file, code_pin, git_files, main_push_lock, proces
 from scripts.lib.checkout_test_support import write_stdlib_tool
 from scripts.lib.fsync_test_support import fsync_skipped
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.lib.test_names import NAMES_TOML
 from scripts.production.merge_checkpoint_test_support import (
     DELIVERS, MergeCheckpointFixture, ShowrunnerCheckoutState, STARTED, STUB, TRIAL, configure_test_environment,
 )
+from scripts.production.test_roles_audit import WORKER_TERMS
 
 
 def setUpModule() -> None:
@@ -1037,6 +1039,24 @@ raise SystemExit(1)
         self.assertIn("red: failed — model name scan: doc/README.md:1:", result.stdout)
         self.assertEqual(self.events("checkpoint-test"), [])
         self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), published)
+
+    def test_mixed_batch_scans_the_as_built_document_after_the_gate_passes(self) -> None:
+        _ = self.checkpoint("config/names.toml", NAMES_TOML, push=False)
+        policy = self.checkpoint("scripts/production/role_terms.toml", WORKER_TERMS, push=False)
+        _ = self.git("merge", "--ff-only", policy)
+        _ = self.git("push", "origin", "production", "production:main")
+        path = "docs/as-built/alpha.md"
+        alpha = self.checkpoint(path, "Dispatch Codex " + "seats.\nUse /ag" + "ent.\n", subject="docs(alpha): as-built")
+        beta = self.beta_checkpoint("src/beta.txt", "Beta change\n")
+        rows = [self.batch_line("alpha", "2", alpha, "--as-built"), self.batch_line("beta", "2", beta)]
+
+        result = self.land_batch(rows)
+
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(self.events("checkpoint-test"), [[]])
+        self.assertIn(f"red: failed — role terms audit: {path}:1:", result.stdout)
+        self.assertIn(f"model name scan: {path}:2:", result.stdout)
+        self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), policy)
 
     def test_a_missing_batch_test_program_records_a_failure_for_each_row(self) -> None:
         self.production_doc(merge_tests_line="- **Merge tests:** `missing-checkpoint-gate`")

@@ -1745,21 +1745,42 @@ raise SystemExit(1)
         self.assertEqual(self.events("checkpoint-test"), [])
         self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), published)
 
+    def test_docs_only_scans_read_the_commit_after_a_local_edit(self) -> None:
+        path = "docs/accounts.md"
+        contents = "# Accounts\n"
+        checkpoint = self.checkpoint(path, contents)
+        prepare = merge_checkpoint.prepare_checkpoint
+        edited = "Use /ag" + "ent.\n"
+
+        def prepare_then_edit(production: production_doc.ProductionDocument, merge_head: str, *,
+                              batch_checkout: merge_checkpoint.BatchGateRun | merge_checkpoint.NoBatchGateRun) -> tuple[str, ...]:
+            paths = prepare(production, merge_head, batch_checkout=batch_checkout)
+            self.write(production.checkout, path, edited)
+            return paths
+
+        with mock.patch.object(merge_checkpoint, "prepare_checkpoint", side_effect=prepare_then_edit):
+            result = self.run_checkpoint(checkpoint).process
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("Markdown scans: ok — model name scan", result.stdout)
+        self.assertEqual(self.events("checkpoint-test"), [])
+        self.assertEqual((self.gate_checkout / path).read_text(encoding="utf-8"), edited)
+        self.assertEqual(self.git("show", f"production:{path}", cwd=self.origin), contents.strip())
+
     def test_docs_only_checkpoint_scans_the_tree_after_main_settings_move(self) -> None:
         self.add_markdown_scan_policy()
         published = self.git("rev-parse", "production", cwd=self.origin)
         checkpoint = self.checkpoint("docs/accounts.md", "Ask a worker for help.\n")
         names = NAMES_TOML.replace('worker = ["worker"]', 'worker = ["helper", "worker"]')
-        scan = cast("Callable[[Path], None] | None", getattr(merge_checkpoint, "scan_markdown", None))
+        scan = merge_checkpoint.scan_markdown
         scanned: list[str] = []
 
-        def scan_then_move_main(checkout: Path) -> None:
-            scanned.append(self.git("rev-parse", "HEAD^{tree}", cwd=checkout))
-            assert scan is not None
-            scan(checkout)
+        def scan_then_move_main(checkout: Path, commit: str) -> None:
+            scanned.append(self.git("rev-parse", f"{commit}^{{tree}}", cwd=checkout))
+            scan(checkout, commit)
             _ = self.push_main_change("config/names.toml", names, "tune(names): rename the worker role")
 
-        with mock.patch.object(merge_checkpoint, "scan_markdown", side_effect=scan_then_move_main, create=True):
+        with mock.patch.object(merge_checkpoint, "scan_markdown", side_effect=scan_then_move_main):
             result = self.run_checkpoint(checkpoint)
 
         output = result.process.stdout
