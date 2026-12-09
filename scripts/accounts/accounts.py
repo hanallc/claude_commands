@@ -7985,20 +7985,19 @@ def _launch_warning_record() -> Path:
     return _accounts_state_dir() / "launch_warnings.json"
 
 
-def _stored_launch_warning_time(text: str, day: date) -> datetime:
+def _stored_launch_warning_time(text: str, day: date, *, legacy: bool) -> datetime:
     seen_at = _stored_time(text)
     if seen_at is None:
         raise ValueError("invalid launch warning time")
-    if seen_at.date() == day:
-        return seen_at
-    # Older records saved UTC times under a fixed PST date.
-    try:
-        if (seen_at.utcoffset() == timedelta(0)
-                and seen_at.astimezone(_LEGACY_LAUNCH_WARNING_ZONE).date() == day):
-            return seen_at
-    except OverflowError as error:
-        raise ValueError("invalid launch warning time") from error
-    raise ValueError("launch warning time does not match its saved day")
+    if legacy:
+        # Older records saved UTC times under a fixed PST date.
+        try:
+            seen_at = seen_at.astimezone(_LEGACY_LAUNCH_WARNING_ZONE)
+        except OverflowError as error:
+            raise ValueError("invalid launch warning time") from error
+    if seen_at.date() != day:
+        raise ValueError("launch warning time does not match its saved day")
+    return seen_at
 
 
 def _load_launch_warning_record(path: Path, day: date) -> LaunchWarningRecord:
@@ -8009,6 +8008,9 @@ def _load_launch_warning_record(path: Path, day: date) -> LaunchWarningRecord:
     if not isinstance(raw, dict):
         raise ValueError("expected a launch warning record")
     fields = cast(dict[str, object], raw)
+    schema = fields.get("schema", 1)
+    if type(schema) is not int or schema not in (1, 2):
+        raise ValueError("unknown launch warning record schema")
     stored_day, past = fields.get("day"), fields.get("pending", {})
     if not isinstance(stored_day, str) or not isinstance(past, dict):
         raise ValueError("expected a day and pending launch warnings")
@@ -8031,8 +8033,8 @@ def _load_launch_warning_record(path: Path, day: date) -> LaunchWarningRecord:
             if not (isinstance(line, str) and isinstance(first, str) and isinstance(last, str)
                     and isinstance(count, int) and not isinstance(count, bool) and count > 0 and isinstance(reported, bool)):
                 raise ValueError("invalid launch warning observation")
-            first_seen = _stored_launch_warning_time(first, observed_day)
-            last_seen = _stored_launch_warning_time(last, observed_day)
+            first_seen = _stored_launch_warning_time(first, observed_day, legacy=schema == 1)
+            last_seen = _stored_launch_warning_time(last, observed_day, legacy=schema == 1)
             if first_seen > last_seen:
                 raise ValueError("invalid launch warning times")
             example = kind.stored_example(line)
@@ -8053,7 +8055,7 @@ def _save_launch_warning_record(path: Path, record: LaunchWarningRecord) -> None
         }
     day = record.day.isoformat()
     current = days.pop(day, {})
-    data: dict[str, object] = {"day": day, "warnings": current}
+    data: dict[str, object] = {"schema": 2, "day": day, "warnings": current}
     if days:
         data["pending"] = days
     atomic_file.write_text_atomic(path, json.dumps(data) + "\n", new_file_mode=0o600)

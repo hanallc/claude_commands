@@ -424,14 +424,14 @@ class LaunchWarningTests(unittest.TestCase):
         _ = self.read(self.start, first, first, second, unrelated)
         _ = self.read(later, second, first)
         _ = self.read(later + timedelta(seconds=1))
-        self.assertEqual(cast(object, json.loads(self.record.read_text())), {"day": "2026-11-25", "warnings": {
+        self.assertEqual(cast(object, json.loads(self.record.read_text())), {"schema": 2, "day": "2026-11-25", "warnings": {
             "ROW_PANE_STARTING": {"first_line": first, "first_seen": self.start.astimezone(self.zone).isoformat(),
                                   "last_seen": later.astimezone(self.zone).isoformat(), "read_count": 2, "reported": True},
             "CODEX_PANE_STARTING": {"first_line": unrelated, "first_seen": self.start.astimezone(self.zone).isoformat(),
                                     "last_seen": self.start.astimezone(self.zone).isoformat(), "read_count": 1, "reported": True},
         }})
         _ = self.read(midnight, second)
-        self.assertEqual(cast(object, json.loads(self.record.read_text())), {"day": "2026-11-26", "warnings": {
+        self.assertEqual(cast(object, json.loads(self.record.read_text())), {"schema": 2, "day": "2026-11-26", "warnings": {
             "ROW_PANE_STARTING": {"first_line": second, "first_seen": midnight.astimezone(self.zone).isoformat(),
                                   "last_seen": midnight.astimezone(self.zone).isoformat(), "read_count": 1, "reported": True},
         }})
@@ -489,6 +489,16 @@ class LaunchWarningTests(unittest.TestCase):
         self.assertIn("Observed in 1 status read.", self.reports[1].text)
         self.assertIn('"read_count": 1', self.record.read_text())
 
+    def test_utc_dates_use_the_capture_day(self) -> None:
+        after_midnight = self.start.replace(hour=0, minute=1)
+        with patch.dict(os.environ, {"USER_ZONE": "UTC"}):
+            _ = self.read(after_midnight, self.warnings[0])
+            _ = self.read(after_midnight + timedelta(minutes=1), self.warnings[0])
+
+        report, = self.reports
+        self.assertEqual(report.day.isoformat(), "2026-11-26")
+        self.assertIn('"read_count": 2', self.record.read_text())
+
     def test_legacy_pending_report_keeps_its_key_after_rollover(self) -> None:
         stamp = self.start.isoformat()
         _ = self.record.write_text(json.dumps({"day": "2026-11-25", "warnings": {"ROW_PANE_STARTING": {
@@ -506,7 +516,7 @@ class LaunchWarningTests(unittest.TestCase):
 
     def test_a_report_with_an_unformattable_time_does_not_block_other_reports(self) -> None:
         damaged = "9999-12-31T23:59:00+00:00"
-        valid = "9999-12-31T00:00:00+00:00"
+        valid = "9999-12-31T08:00:00+00:00"
         _ = self.record.write_text(json.dumps({"day": "9999-12-31", "warnings": {
             "ROW_PANE_STARTING": {"first_line": self.warnings[0], "first_seen": damaged, "last_seen": damaged,
                                   "read_count": 1, "reported": False},
@@ -519,11 +529,12 @@ class LaunchWarningTests(unittest.TestCase):
 
         report, = self.reports
         self.assertEqual(report.kind, accounts.LaunchWarningKind.CODEX_PANE_STARTING)
-        self.assertIn("first seen 9999-12-31 08:00:00 HKT.", report.text)
+        self.assertIn("first seen 9999-12-31 16:00:00 HKT.", report.text)
         self.assertIn("could not report to brain", errors.getvalue())
-        record = cast(dict[str, dict[str, dict[str, object]]], json.loads(self.record.read_text()))
-        self.assertIs(record["warnings"]["ROW_PANE_STARTING"]["reported"], False)
-        self.assertIs(record["warnings"]["CODEX_PANE_STARTING"]["reported"], True)
+        record = cast(dict[str, object], json.loads(self.record.read_text()))
+        warnings = cast(dict[str, dict[str, object]], record["warnings"])
+        self.assertIs(warnings["ROW_PANE_STARTING"]["reported"], False)
+        self.assertIs(warnings["CODEX_PANE_STARTING"]["reported"], True)
 
     def test_failed_brain_report_retries_on_the_next_read(self) -> None:
         line = self.warnings[1]
@@ -591,7 +602,7 @@ class LaunchWarningTests(unittest.TestCase):
         _ = self.read(midnight + timedelta(seconds=1))
         _ = self.read(midnight + timedelta(seconds=2))
         self.assertEqual(self.reports, [self.reports[0]] * 4)
-        self.assertEqual(cast(object, json.loads(self.record.read_text())), {"day": "2026-11-26", "warnings": {}})
+        self.assertEqual(cast(object, json.loads(self.record.read_text())), {"schema": 2, "day": "2026-11-26", "warnings": {}})
 
     def test_example_drops_the_free_reason_and_unvalidated_location(self) -> None:
         email = "fixture@example.invalid"
@@ -666,7 +677,7 @@ class LaunchWarningTests(unittest.TestCase):
               patch.object(accounts, "_launch_warning_now", side_effect=lambda: now)):
             stream = accounts.LaunchWarningStream(io.StringIO())
             _ = stream.write(self.warnings[0] + "\n")
-            self.assertEqual(cast(object, json.loads(self.record.read_text())), {"day": "2026-11-25", "warnings": {
+            self.assertEqual(cast(object, json.loads(self.record.read_text())), {"schema": 2, "day": "2026-11-25", "warnings": {
                 "ROW_PANE_STARTING": {"first_line": self.warnings[0], "first_seen": captured.astimezone(self.zone).isoformat(),
                                       "last_seen": captured.astimezone(self.zone).isoformat(), "read_count": 1, "reported": False},
             }})
