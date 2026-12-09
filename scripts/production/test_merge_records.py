@@ -104,17 +104,31 @@ class MergeRecordTests(unittest.TestCase):
         _ = self.git("checkout", "-q", "-b", "unit")
         _ = self.git("checkout", "-q", "main")
         _ = self.commit("fast.txt", "fast-track(alpha): fix\n\nChange-Review-Item: L13")
-        _ = self.git("update-ref", "refs/remotes/origin/main", "HEAD")
+        newer = self.git("rev-parse", "HEAD")
         _ = self.git("reset", "-q", "--hard", "HEAD^")
         _ = self.git("checkout", "-q", "unit")
         own = self.commit("unit.txt", "unit work for List 12")
-        _ = self.git("merge", "-q", "--no-ff", "-m", "Merge origin/main into unit", "origin/main")
+        _ = self.git("merge", "-q", "--no-ff", "-m", "Merge origin/main into unit", newer)
         source = self.git("rev-parse", "HEAD")
         _ = self.git("checkout", "-q", "main")
         _ = self.git("merge", "-q", "--no-ff", "-m", f"Merge alpha phase 2 ({source[:7]}) into main", source)
         merge = self.git("rev-parse", "HEAD")
         saved, = merge_records.record_delivery(self.repo, DeliveryKind.MERGE, source, f"{merge}^1", merge, "main")
         self.assertEqual((saved.item, [sha for sha, _ in saved.commits]), ("L12", [own]))
+
+    def test_a_resume_after_main_holds_the_merge_keeps_the_record_byte_for_byte(self) -> None:
+        for phase, subject in (("l12", "work"), ("2", "work for List 12")):
+            with self.subTest(phase=phase):
+                _ = self.git("checkout", "-q", "main")
+                source, merge = self.unit_merge(subject, phase=phase)
+                saved, = merge_records.record_delivery(self.repo, DeliveryKind.MERGE, source, f"{merge}^1", merge, "main",
+                                                       phase=phase)
+                before = delivery_store.record_path(source, saved.item).read_bytes()
+                _ = self.git("update-ref", "refs/remotes/origin/main", merge)
+                again = merge_records.record_delivery(self.repo, DeliveryKind.MERGE, source, f"{merge}^1", merge, "main",
+                                                      phase="repair")
+                self.assertEqual(again, (saved,))
+                self.assertEqual(delivery_store.record_path(source, saved.item).read_bytes(), before)
 
     def test_a_retry_keeps_the_confirmed_reviewer(self) -> None:
         source, merge = self.unit_merge("tooling for List 14\n\nChange-Review: none — test runner only")

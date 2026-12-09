@@ -24,10 +24,11 @@ from scripts.production.delivery_store import DeliveryKind as DeliveryKind
 from scripts.production.delivery_store import DeliveryRecord as DeliveryRecord
 from scripts.production.delivery_store import MergeRecordRefused as MergeRecordRefused
 from scripts.production.delivery_store import NoVisibleChange as NoVisibleChange
-from scripts.production.delivery_store import load, record_path, save
+from scripts.production.delivery_store import load, record_path, records_for_merge, save
 from scripts.production.delivery_store import records as records
 _PHASE_ITEM = re.compile(r"^l([1-9][0-9]*)(?![0-9])", re.IGNORECASE)
-PUBLISHED = "origin/main"
+# A merge of main into a branch: "Merge origin/main into linus", "Merge main e42c959226 into the tip", merge(...).
+_SYNC = re.compile(r"^(?:Merge (?:origin/)?main\b|merge\()")
 _UNIT_MERGE = re.compile(r"^Merge \S+ (?:phase )?\S+(?: shrink| as-built)? \([0-9a-f]{7,40}\) into \S+$")
 _REVERT = re.compile(r"^Revert\b")
 _FAST_TRACK = re.compile(r"^fast-track\(")
@@ -44,22 +45,20 @@ def _git(repo: Path, *arguments: str) -> str:
     return result.stdout
 
 
-def _published(repo: Path) -> tuple[str, ...]:
-    """origin/main when the checkout has it: a unit branch that merged a newer main brings commits that are not its own."""
-    found = subprocess.run(["git", "-C", str(repo), "rev-parse", "--verify", "-q", f"{PUBLISHED}^{{commit}}"],
-                           capture_output=True, text=True, check=False)
-    return (f"^{PUBLISHED}",) if found.returncode == 0 else ()
-
-
 def _commits(repo: Path, source: str, base: str) -> list[tuple[str, str, str]]:
-    """The incoming commits as (hash, subject, message), oldest first, without commits main already has."""
-    log = _git(repo, "log", "--reverse", "--no-merges", "--format=%x1e%H%x1f%s%x1f%B", source, f"^{base}",
-               *_published(repo), "--")
-    rows: list[tuple[str, str, str]] = []
-    for entry in log.split("\x1e")[1:]:
-        sha, subject, message = entry.split("\x1f", 2)
-        rows.append((sha, subject, message))
-    return rows
+    """The incoming commits as (hash, subject, message), oldest first, without those a sync merge of main brought.
+
+    The cut reads only the commit graph, so each write of one merge lists the same commits.
+    """
+    log = _git(repo, "log", "--reverse", "--format=%x1e%H%x1f%P%x1f%s%x1f%B", source, f"^{base}", "--")
+    rows = [entry.split("\x1f", 3) for entry in log.split("\x1e")[1:]]
+    brought: set[str] = set()
+    for _, parents, subject, _ in rows:
+        parent = parents.split()
+        if len(parent) > 1 and _SYNC.match(subject):
+            brought.update(_git(repo, "rev-list", parent[1], f"^{parent[0]}", f"^{base}", "--").split())
+    return [(sha, subject, message) for sha, parents, subject, message in rows
+            if len(parents.split()) < 2 and sha not in brought]
 
 
 def phase_item(phase: str) -> str:
@@ -130,9 +129,14 @@ def delivery_items(repo: Path, kind: DeliveryKind, source: str, base: str, *, ph
 
 def record_delivery(repo: Path, kind: DeliveryKind, source: str, base: str, merge: str, branch: str, *,
                     phase: str = "", subject: str = "") -> tuple[DeliveryRecord, ...]:
-    """Write one durable record per List item before main moves. Raise MergeRecordRefused to stop the merge."""
+    """Write one durable record per List item before main moves. Raise MergeRecordRefused to stop the merge.
+
+    Records that already name this merge stay as they are, so a resume never rewrites them.
+    """
     source = _git(repo, "rev-parse", "--verify", f"{source}^{{commit}}").strip()
     merge = _git(repo, "rev-parse", "--verify", f"{merge}^{{commit}}").strip()
+    if kept := tuple(record for record in records_for_merge(merge) if record.source == source):
+        return kept
     incoming = _incoming(repo, source, base)
     messages = [message for _, _, message in incoming]
     items = resolve_items(phase, messages, [subject, *(row[1] for row in incoming)])
