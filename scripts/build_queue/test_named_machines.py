@@ -1,7 +1,10 @@
 """List 845, List 2602: only a producer session can ask the queue for a run on named machines."""
 from __future__ import annotations
 
+from contextlib import redirect_stderr
 from dataclasses import dataclass, field, replace
+from functools import cached_property
+import io
 import json
 import os
 from pathlib import Path
@@ -38,6 +41,8 @@ def staff_row(kind: staff.Kind, name: str, session: str) -> staff.StaffRow:
 
 
 SHOWRUNNER_SESSION = str(uuid.UUID(int=4))
+REFUSAL_HEAD = ("This run may not name a machine; the queue chooses the machine. "
+                + "Only a producer can authorize a named machine; ask your producer. ")
 ROWS = {PRODUCER_SESSION: staff_row("producer", "bob", PRODUCER_SESSION),
         SHOWRUNNER_SESSION: staff_row("showrunner", "builds", SHOWRUNNER_SESSION),
         UNIT_SESSION: staff_row("unit", "verify", UNIT_SESSION)}
@@ -99,13 +104,14 @@ class CallerRoleTests(unittest.TestCase):
         chain = self.chain()
         chain.claude(UNIT_SESSION)
         write_process(chain.proc, TOOL_PID, parent=CLAUDE_PID, name="python3")
-        self.assertEqual(chain.role(TOOL_PID), named_machines.NotProducer("the unit verify"))
+        self.assertEqual(chain.role(TOOL_PID), named_machines.NotProducer("the unit verify", str(ROWS[UNIT_SESSION].id)))
 
     def test_a_showrunner_session_is_not_a_producer(self) -> None:
         chain = self.chain()
         chain.claude(SHOWRUNNER_SESSION)
         write_process(chain.proc, TOOL_PID, parent=CLAUDE_PID, name="python3")
-        self.assertEqual(chain.role(TOOL_PID), named_machines.NotProducer("the showrunner builds"))
+        self.assertEqual(chain.role(TOOL_PID), named_machines.NotProducer(
+            "the showrunner builds", str(ROWS[SHOWRUNNER_SESSION].id)))
 
     def test_a_codex_worker_below_a_producer_is_refused(self) -> None:
         chain = self.chain()
@@ -119,7 +125,7 @@ class CallerRoleTests(unittest.TestCase):
         verify = str(ROWS[UNIT_SESSION].id)
         cases: dict[str, tuple[str, int, str, named_machines.CallerRole]] = {
             "a producer run": (bob, SUPERVISOR_PID, "700", named_machines.ProducerCaller("bob")),
-            "a unit run": (verify, SUPERVISOR_PID, "700", named_machines.NotProducer("the unit verify")),
+            "a unit run": (verify, SUPERVISOR_PID, "700", named_machines.NotProducer("the unit verify", verify)),
             "no staff row": (str(uuid.UUID(int=9)), SUPERVISOR_PID, "700",
                              named_machines.NotProducer("a detached run with no staff row")),
             "a record of another supervisor": (bob, SUPERVISOR_PID + 1, "700", named_machines.NotProducer(
@@ -232,7 +238,7 @@ class ServiceCase:
 
 
 def named_refusals(replies: list[wire.Reply]) -> list[str]:
-    return [reply.reason for reply in replies if isinstance(reply, wire.Refused) and "needs a producer" in reply.reason]
+    return [reply.reason for reply in replies if isinstance(reply, wire.Refused) and "may not name a machine" in reply.reason]
 
 
 class NamedMachineServiceTests(unittest.TestCase):
@@ -243,9 +249,8 @@ class NamedMachineServiceTests(unittest.TestCase):
         case = self.service()
         case.role_for(named_machines.NotProducer("the unit verify"))
         self.assertEqual(case.replies(case.request(caller_supplied=True)), [wire.Refused(
-            "List 845: a named machine needs a producer. This run names natedev, mac-linux, "
-            + "and the caller is the unit verify. Drop the machine names to use the configured machines, "
-            + "or ask your producer for this run.")])
+            REFUSAL_HEAD
+            + "This run names natedev, mac-linux, and the caller is the unit verify.")])
         self.assertEqual(case.peers, [os.getpid()])
 
     def test_a_verify_target_pin_is_a_named_machine(self) -> None:
@@ -253,18 +258,16 @@ class NamedMachineServiceTests(unittest.TestCase):
         case.role_for(named_machines.NotProducer("a Codex worker"))
         request = case.request(names=None, route=target_config.PinnedTarget("mac-linux"))
         self.assertEqual(case.replies(request), [wire.Refused(
-            "List 845: a named machine needs a producer. This run names mac-linux, "
-            + "and the caller is a Codex worker. Drop the machine names to use the configured machines, "
-            + "or ask your producer for this run.")])
+            REFUSAL_HEAD
+            + "This run names mac-linux, and the caller is a Codex worker.")])
 
     def test_the_mac_queue_route_passes_only_from_mac_queue_run(self) -> None:
         mac_queue = target_config.step_route(local=False, mac_only=False, target="mac", writes_tree=False, mac_queue=True)
         self.assertIsInstance(mac_queue, target_config.MacQueueRoute)
         verify_pin = target_config.step_route(local=False, mac_only=False, target="mac", writes_tree=False)
         refused = [wire.Refused(
-            "List 845: a named machine needs a producer. This run names mac, "
-            + "and the caller is the unit verify. Drop the machine names to use the configured machines, "
-            + "or ask your producer for this run.")]
+            REFUSAL_HEAD
+            + "This run names mac, and the caller is the unit verify.")]
         with self.subTest("the nightly Mac sweep: mac_queue_run.py on the chain, no Claude session"):
             case = self.service()
             case.role_for(named_machines.NotProducer("no Claude session on its process chain"))
@@ -333,6 +336,80 @@ class NamedMachineServiceTests(unittest.TestCase):
         case.role_for(named_machines.NotProducer("the unit verify"))
         self.assertEqual(named_refusals(case.fixture.server.handle_request(case.request(caller_supplied=True))), [])
         self.assertEqual(case.peers, [])
+
+
+class MachinePermissionTests(unittest.TestCase):
+    """List 2602: a producer lets the next run of one staff member name machines."""
+
+    showrunner: staff.StaffRow = staff_row("showrunner", "builds", SHOWRUNNER_SESSION)
+
+    @cached_property
+    def case(self) -> ServiceCase:
+        case = ServiceCase(self.enterContext(AdmissionFixture()))
+        case.fixture.member_row = lambda reference: self.showrunner if reference == "builds" else None
+        path = case.fixture.root / "build_admission.conf"
+        _ = path.write_text(path.read_text() + "# whole: 1..1440\nnamed_machine_permission.unused_minutes=60\n")
+        case.fixture.restart()
+        return case
+
+    def allow(self, member: str = "builds", machines: tuple[str, ...] = ("mac",),
+              words: str = "Mac proof for List 2602") -> list[wire.Reply]:
+        self.case.role_for(named_machines.ProducerCaller("bob"))
+        peer, other = socket.socketpair()
+        with peer, other:
+            return self.case.fixture.server.handle_request(
+                wire.MachinePermissionRequest(uuid.uuid4().hex, member, machines, words), service.Connection(peer))
+
+    def as_showrunner(self) -> None:
+        self.case.role_for(named_machines.NotProducer("the showrunner builds", str(self.showrunner.id)))
+
+    def mac_request(self, run: wire.RunIdentity | wire.NoRun | None = None) -> wire.PlacementRequest:
+        request = self.case.request(caller_supplied=True, names=("mac",))
+        return request if run is None else replace(request, run=run)
+
+    def test_a_showrunner_run_with_permission_is_admitted_and_its_later_steps_keep_it(self) -> None:
+        self.assertEqual(self.allow(), [wire.MachinePermissionGranted("builds", ("mac",), self.case.fixture.clock.now() + 3600)])
+        self.as_showrunner()
+        first = self.mac_request()
+        stderr = io.StringIO()
+        with redirect_stderr(stderr):
+            self.assertEqual(named_refusals(self.case.replies(first)), [])
+        written = stderr.getvalue()
+        self.assertIn("admitted: builds names mac; producer bob allowed this run: Mac proof for List 2602", written)
+        self.assertEqual(named_refusals(self.case.replies(self.mac_request(first.run))), [], "a later step of the same run")
+        refusal, = named_refusals(self.case.replies(self.mac_request()))
+        self.assertTrue(refusal.startswith(REFUSAL_HEAD))
+
+    def test_the_permission_covers_only_the_machines_it_names(self) -> None:
+        _ = self.allow()
+        self.as_showrunner()
+        self.assertEqual(len(named_refusals(self.case.replies(self.case.request(caller_supplied=True)))), 1)
+
+    def test_an_unused_permission_ends_after_the_configured_minutes(self) -> None:
+        _ = self.allow()
+        self.case.fixture.clock.advance(3600)
+        self.as_showrunner()
+        self.assertEqual(len(named_refusals(self.case.replies(self.mac_request()))), 1)
+        self.assertEqual(self.case.fixture.server.machine_permissions, {})
+
+    def test_only_a_producer_gives_a_permission_to_a_known_member(self) -> None:
+        peer, other = socket.socketpair()
+        with peer, other:
+            self.as_showrunner()
+            self.assertEqual(self.case.fixture.server.handle_request(
+                wire.MachinePermissionRequest("r", "builds", ("mac",), "proof"), service.Connection(peer)),
+                [wire.Refused("only a producer can give a machine permission; the caller is the showrunner builds")])
+        self.assertEqual(self.allow(member="nobody"), [wire.Refused("no staff member is named nobody")])
+        self.assertEqual(self.allow(words=" "), [wire.Refused(
+            "a machine permission needs a staff member, at least one machine and the reason in words")])
+        self.assertEqual(self.case.fixture.server.machine_permissions, {})
+
+    def test_the_permission_survives_a_service_restart(self) -> None:
+        _ = self.allow()
+        self.case.fixture.restart()
+        self.as_showrunner()
+        self.assertEqual(named_refusals(self.case.replies(self.mac_request())), [])
+
 
 if __name__ == "__main__":
     _ = unittest.main()

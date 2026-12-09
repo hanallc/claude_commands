@@ -1484,6 +1484,7 @@ class ServiceState:
     mac_outages: dict[str, MacOutageFence] = field(default_factory=dict, kw_only=True)
     planned_slots: dict[str, records.BetweenStepsSlot] = field(default_factory=dict, kw_only=True)
     ended_step_plans: dict[str, wire.RunIdentity] = field(default_factory=dict, kw_only=True)
+    machine_permissions: dict[str, wire.MachinePermission] = field(default_factory=dict, kw_only=True)
     pending_guest_cleanup_actions: tuple[str, ...] = field(default=(), kw_only=True)
     guest_reconcile_starts: dict[str, float] = field(default_factory=dict, kw_only=True)
 
@@ -3197,7 +3198,8 @@ class AdmissionServer:
                  job_start_reader: Callable[[wire.Owner], records.CiJobStart] | None = None,
                  scaler_reader: ScalerReader | None = None,
                  caller_role: Callable[[int], named_machines.CallerRole] | None = None,
-                 mac_queue_caller: Callable[[int], bool] | None = None) -> None:
+                 mac_queue_caller: Callable[[int], bool] | None = None,
+                 member_row: Callable[[str], staff.StaffRow | None] | None = None) -> None:
         from scripts.mac_test import offload
 
         state_dir = state_dir.resolve()
@@ -3214,6 +3216,9 @@ class AdmissionServer:
         # List 845: a request that names machines needs a producer session on the peer's process chain.
         self.caller_role: Callable[[int], named_machines.CallerRole] = (caller_role if caller_role is not None
             else lambda pid: named_machines.local_caller_role(pid, proc.path))
+        # List 2602: the staff row that a producer names to hold a machine permission.
+        self.member_row: Callable[[str], staff.StaffRow | None] = (member_row if member_row is not None
+            else lambda reference: staff.local_snapshot().by_member_reference(reference))
         # A Mac queue route passes List 845 only from the nightly service with this tree's mac_queue_run.py on the chain.
         self.mac_queue_caller: Callable[[int], bool] = (mac_queue_caller if mac_queue_caller is not None
             else lambda pid: named_machines.nightly_mac_queue_run(pid, proc=proc.path))
@@ -3314,6 +3319,8 @@ class AdmissionServer:
         self.caller_versions: dict[str, str] = {}
         self.slots: dict[str, records.RunSlot] = {}
         self.ended_step_plans: dict[str, wire.RunIdentity] = {}
+        # List 2602: producer permissions to name machines, by the staff id that holds each one.
+        self.machine_permissions: dict[str, wire.MachinePermission] = {}
         self.progress_history: progress.ProfileHistory = progress.ProfileHistory(state_dir / "progress_profiles")
         self.progress_captures: progress.CaptureReader = progress.CaptureReader(capture_root)
         try:
@@ -3447,6 +3454,8 @@ class AdmissionServer:
             self.run_places = state.run_places
             self.slots.update((key, slot) for key, slot in state.planned_slots.items() if self._run_alive(slot.run))
             self.ended_step_plans = {key: run for key, run in state.ended_step_plans.items() if self._run_alive(run)}
+            self.machine_permissions = {key: permission for key, permission in state.machine_permissions.items()
+                                        if not isinstance(permission.run, wire.RunIdentity) or self._run_alive(permission.run)}
             self.held_places = state.held_places
             self.verify_run_slots = saved_verify_run_slots(state)
             for pending in state.lifecycle_outbox:
@@ -3658,7 +3667,8 @@ class AdmissionServer:
             held_places=self.held_places, placement_replacements=self.placement_replacements,
             mac_outages=self.mac_outages, pending_guest_cleanup_actions=tuple(sorted(self.pending_guest_cleanup_actions)),
             remote_verify_slots=self.remote_verify_slots,
-            planned_slots=self.planned_slots, ended_step_plans=self.ended_step_plans)
+            planned_slots=self.planned_slots, ended_step_plans=self.ended_step_plans,
+            machine_permissions=self.machine_permissions)
         encodings: dict[tuple[str, str], DurableRecordEncoding] = {}
         changed = False
 
@@ -9891,7 +9901,78 @@ done
                 and self.mac_queue_caller(pid)):
             return ""
         role = self.caller_role(pid)
-        return named_machines.refusal(machines, role) if isinstance(role, named_machines.NotProducer) else ""
+        if not isinstance(role, named_machines.NotProducer) or self._use_machine_permission(request, machines, role):
+            return ""
+        return named_machines.refusal(machines, role)
+
+    def _permission_unused_seconds(self) -> float | None:
+        configuration = self.last_usable_configuration
+        if not isinstance(configuration, records.MemoryConfig):
+            return None
+        setting = configuration.named_machine_permission
+        return setting.unused_seconds if isinstance(setting, records.NamedMachinePermission) else None
+
+    def _use_machine_permission(self, request: wire.Request, machines: tuple[str, ...],
+                                role: named_machines.NotProducer) -> bool:
+        """True when a producer let this run name these machines; the first run that names them takes the permission."""
+        permission = self.machine_permissions.get(role.member_id) if role.member_id else None
+        if permission is None or not set(machines) <= set(permission.machines):
+            return False
+        run = request.run if isinstance(request, (wire.PlacementRequest, wire.AdmitRequest)) else wire.NO_RUN
+        if isinstance(permission.run, wire.RunIdentity):
+            if run == permission.run:
+                return True
+            if self._run_alive(permission.run):
+                return False
+            del self.machine_permissions[role.member_id]
+            self.persist()
+            return False
+        unused_seconds = self._permission_unused_seconds()
+        if unused_seconds is None or self.clock.now() >= permission.granted_at + unused_seconds:
+            del self.machine_permissions[role.member_id]
+            self.persist()
+            return False
+        if isinstance(run, wire.RunIdentity):
+            self.machine_permissions[role.member_id] = replace(permission, run=run)
+        else:
+            # A step outside a run uses the permission one time.
+            del self.machine_permissions[role.member_id]
+        print(f"memory admission: admitted: {permission.member} names {', '.join(machines)}; "
+              + f"producer {permission.producer} allowed this run: {permission.words}", file=sys.stderr, flush=True)
+        self.persist()
+        return True
+
+    def _grant_machine_permission(self, request: wire.MachinePermissionRequest,
+                                  connection: Connection | NoConnection) -> wire.MachinePermissionGranted | wire.Refused:
+        """A producer lets the next run of one staff member name machines (List 2602)."""
+        unused_seconds = self._permission_unused_seconds()
+        if unused_seconds is None:
+            return wire.Refused(f"the configuration has no {records.NAMED_MACHINE_PERMISSION_KEY}, so no permission was given")
+        words = request.words.strip()
+        machines = tuple(dict.fromkeys(name.strip() for name in request.machines if name.strip()))
+        if not words or not machines:
+            return wire.Refused("a machine permission needs a staff member, at least one machine and the reason in words")
+        if isinstance(connection, NoConnection):
+            return wire.Refused("a machine permission needs a local connection")
+        pid, _, _ = struct.unpack("3i", connection.socket.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+        role = self.caller_role(pid)
+        if isinstance(role, named_machines.NotProducer):
+            return wire.Refused(f"only a producer can give a machine permission; the caller is {role.reason}")
+        try:
+            row = self.member_row(request.member)
+        except staff.StaffUnreadable as error:
+            return wire.Refused(f"the staff record cannot be read, so no permission was given: {error}")
+        if row is None:
+            return wire.Refused(f"no staff member is named {request.member}")
+        if row.kind == "producer":
+            return wire.Refused(f"{row.name} is a producer and needs no permission")
+        now = self.clock.now()
+        self.machine_permissions[str(row.id)] = wire.MachinePermission(
+            str(row.id), row.name, role.name, machines, words, now)
+        print(f"memory admission: producer {role.name} lets the next run of {row.name} name {', '.join(machines)}: {words}",
+              file=sys.stderr, flush=True)
+        self.persist()
+        return wire.MachinePermissionGranted(row.name, machines, now + unused_seconds)
 
     def _authorize(self, request: wire.Request, uid: int) -> str:
         if isinstance(request, (status_wire.PlacementStatusRequest, status_wire.ParentGateTargets)):
@@ -9919,6 +10000,8 @@ done
             return "ending a kept place requires the service account"
         if isinstance(request, wire.ServiceReloadRequest):
             return "a service reload requires the service account"
+        if isinstance(request, wire.MachinePermissionRequest):
+            return "a machine permission requires the service account"
         if isinstance(request, wire.RunWithdrawRequest):
             return "a run withdraw requires the service account"
         if isinstance(request, (wire.BuildHistoryRequest, wire.ViewRequest, wire.ExplainRequest, wire.MineRequest)):
@@ -10200,6 +10283,8 @@ done
             return self._end_kept_place(request)
         if isinstance(request, wire.ServiceReloadRequest):
             return [self._request_reload(request, connection)]
+        if isinstance(request, wire.MachinePermissionRequest):
+            return [self._grant_machine_permission(request, connection)]
         if isinstance(request, wire.RunWithdrawRequest):
             return self._withdraw_run(request)
         if isinstance(request, wire.EndStepPlanRequest):
