@@ -3049,8 +3049,8 @@ The client and the queue explanation retain the pressure failure reason.
 An unreadable host memory reading retains its recorded reason too.
 The service reads host memory from `meminfo_path` and pressure from `memory_pressure_path` in `build_admission.conf`.
 The defaults are `/proc/meminfo` and `/proc/pressure/memory`. A test fixture names its own file in `BUILDLOG_MEMINFO` or `BUILDLOG_MEMORY_PRESSURE`.
-If an unreadable reading holds queued starts for `reading_alert_seconds`, currently 300 seconds, the service sends one message to `reading_alert_to`, currently `natedev`.
-The message names the path and the hold time. The recipient owns machine recovery and any later phone alert.
+If an unreadable reading holds queued starts for `reading_alert_seconds`, currently 300 seconds, the service sends one message to the holder of the `build-reading-alerts` staff duty (`duty_alert.py`).
+The message names the path and the hold time. The duty holder owns machine recovery and any later phone alert.
 The service measures the hold with its clock. A daemon thread sends the message without delaying admission.
 The sender reuses `scripts.message.session_send.session_send_argv` with sender `build-admission` and sends the text through stdin.
 The `build-admission-reading` claim prevents repeated delivery during the same unreadable stretch.
