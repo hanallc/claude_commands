@@ -112,15 +112,26 @@ class LedgerTests(CostFixture):
                 with self.book.transaction() as state:
                     state.gate_reservations = [booking]
                     state.gpu_closure_copies = [copy]
+                    state.events.clear()
                 with (mock.patch.object(Path, 'read_text', autospec=True, side_effect=Path.read_text) as read,
-                      mock.patch.object(ledger, 'write_text_atomic', wraps=write_text_atomic) as save):
+                      mock.patch.object(ledger, 'write_text_atomic', wraps=write_text_atomic) as save,
+                      mock.patch.object(self.book, 'start_limit_notice_delivery') as dispatch):
                     with self.book.gate_launch_transaction(booking.attempt, 'us-east-2') as launch:
                         self.assertEqual(launch.check_launch_booking(self.settings, booking.attempt, self.start), reason)
                         save.assert_not_called()
+                        dispatch.assert_not_called()
                     self.assertEqual(read.call_args_list.count(mock.call(self.book.path)), 1)
                     save.assert_called_once()
                     self.assertEqual(save.call_args.args[0], self.book.path)
                 state = self.book.read_snapshot()
+                if reason:
+                    dispatch.assert_called_once_with(self.settings, self.start, daemon=False)
+                    event, = state.events
+                    self.assertEqual(event.period, reason.removesuffix('_limit'))
+                    self.assertIs(event.delivery, ledger.DeliveryState.PENDING)
+                else:
+                    dispatch.assert_not_called()
+                    self.assertEqual(state.events, [])
                 saved, = state.gate_reservations
                 self.assertEqual(saved.region, 'us-east-2')
                 self.assertEqual(saved.state, ledger.GateAbsent(self.start) if reason else booking.state)
