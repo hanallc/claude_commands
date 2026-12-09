@@ -1425,6 +1425,8 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
     def test_finished_result_wins_when_polling_crosses_the_time_limit(self) -> None:
         import sqlite3
         self.record_gate_startup()
+        journal = self.book.launch_history_path
+        startup_history = journal.read_bytes()
         with closing(sqlite3.connect(index.index_path())) as connection, connection:
             connection.execute("""INSERT INTO gate_runs
                 (id, started_at, step, vcpus, max_jobs, status, aborted, selection, wall_s, modules_run)
@@ -1432,6 +1434,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         for arrival in ('before-poll', 'at-stop', 'at-stop-log-timeout', 'ec2-timeout', 'at-deadline',
                         'ec2-outage-limit', 'boot-and-result', 'box-lifetime', 'rounded-lifetime', 'box-time-limit'):
             with self.subTest(arrival=arrival):
+                _ = journal.write_bytes(startup_history)
                 folder = self.root / arrival
                 folder.mkdir()
                 request = {**self.request, 'attempt': arrival, 'source_key': '', 'expires': int(self.now) + 1200}
@@ -1869,6 +1872,34 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.assertEqual(worker.rank_variants(variants, 'gate', prices, live_policy=policy), [dearer])
         self.advance(1)
         self.assertEqual(worker.rank_variants(variants, 'gate', prices, live_policy=policy), [cheaper, other_type, dearer])
+
+    def test_retry_can_launch_in_a_previously_cooled_zone(self) -> None:
+        text_setting(self.root / 'cloud_gate.conf', 'machines', machine_entries(('m7a.8xlarge',)))
+        numeric_settings(self.root / 'cloud_gate.conf', {'capacity_cooldown_seconds': '30'})
+        cloud_gate.append_launch(self.state, {'attempt': 'earlier', 'time': self.now,
+            'result': run_cost.SPOT_INTERRUPTED_RESULT, 'region': 'fixture-region', 'availability_zone': 'a',
+            'instance_type': 'm7a.8xlarge', 'error_code': 'Server.SpotInstanceTermination'},
+            gate_job=GATE_JOB_NOT_RECORDED)
+        self.fake.has_result = False
+        self.fake.state = 'terminated'
+        self.assertEqual(self.execute()['status'], 'machine-lost')
+        first = cloud_gate.read(self.folder / 'launch.json')
+        self.assertEqual(first['zone'], 'b')
+        self.assertEqual([row['zone'] for row in ledger.rows(first, 'variants')], ['b', 'a'])
+
+        self.advance(31)
+        self.fake.terminated = False
+        folder = self.root / 'retry'
+        folder.mkdir()
+        request = {**self.request, 'attempt': 'retry',
+            'retry_launch': {'variants': first['variants'], 'variant': ledger.instant(first, 'variant') + 1}}
+        cloud_gate.save(folder / 'request.json', request)
+        worker = cloud_gate.GateWorker(AwsCli('fixture', 'fixture-region', 1, execute=self.fake),
+            self.book, self.settings, folder / 'reservation.cgroup', clock=lambda: self.now, pause=self.advance)
+        self.assertEqual(worker.execute(folder, request, self.deployment)['status'], 'machine-lost')
+        second = cloud_gate.read(folder / 'launch.json')
+        self.assertEqual((second['zone'], second['variant']), ('a', 1))
+        self.assertEqual([row['ClientToken'] for row in self.fake.launches], ['attempt-0', 'retry-1'])
 
     def test_variant_prices_prefer_the_cheapest_zone_and_preserve_equal_price_order(self) -> None:
         worker, variants = self.steering_fixture()
@@ -4622,6 +4653,33 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.assertEqual(len(descriptions), 3)
         self.assertTrue(self.fake.terminated)
 
+    def test_resumed_worker_keeps_the_first_spot_cooldown_time(self) -> None:
+        self.fake.has_result = False
+        self.fake.state = 'shutting-down'
+        code = 'Server.SpotInstanceTermination'
+        self.fake.state_reason = {'Code': code}
+        with (mock.patch.object(cloud_gate.GateWorker, 'terminate', side_effect=SystemExit),
+              self.assertRaises(SystemExit)):
+            _ = self.execute()
+        self.assert_spot_cooldown_recorded(code)
+        stopped_at = self.now
+        self.advance(10)
+
+        self.assertEqual(self.execute()['status'], 'interrupted')
+        self.assert_spot_cooldown_recorded(code)
+        self.assertEqual([row['time'] for row in self.book.launches()
+                          if row['result'] == run_cost.SPOT_INTERRUPTED_RESULT], [stopped_at])
+
+    def test_confirmed_spot_stop_records_cooldown_before_a_mismatched_result(self) -> None:
+        self.fake.state = 'terminated'
+        code = 'Server.SpotInstanceTermination'
+        self.fake.state_reason = {'Code': code}
+        self.fake.result['attempt'] = 'other-attempt'
+
+        self.assertEqual(self.execute(), {'status': 'interrupted', 'interruption_code': code,
+                                        'reason': 'The result differs from the current attempt'})
+        self.assert_spot_cooldown_recorded(code)
+
     def test_cleanup_keeps_the_spot_reason_when_the_instance_disappears(self) -> None:
         self.fake.has_result = False
         self.fake.state = 'shutting-down'
@@ -4641,13 +4699,13 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.assertIsInstance(booking.state, ledger.GateTerminated)
         self.assertEqual(booking.termination_reason_code, code)
 
-    def test_a_spot_notice_in_the_box_log_ends_the_box_as_an_interruption_before_aws_does(self) -> None:
+    def test_a_spot_notice_in_the_box_log_can_start_a_retry_without_cooling_the_zone(self) -> None:
         self.fake.has_result = False
         self.fake.log += gate_box.SPOT_NOTICE_PREFIX + '{"action": "terminate", "time": "2026-11-30T19:00:00Z"}\n'
         code = 'Server.SpotInstanceTermination'
         self.assertEqual(self.execute(), {'status': 'interrupted', 'interruption_code': code,
             'reason': f'The box received the AWS Spot interruption notice ({code})'})
-        self.assert_spot_cooldown_recorded(code)
+        self.assertEqual([row['result'] for row in self.book.launches()], ['launched'])
         self.assertTrue(self.fake.terminated)
         self.assertEqual(cloud_gate.spot_notice_code('Spot notice: {"action": "stop"}\n'), 'Server.SpotInstanceShutdown')
         self.assertEqual(cloud_gate.spot_notice_code('Spot notice: not json\nfixture/test_a.py exit=0 seconds=1.00\n'), '')
@@ -4707,6 +4765,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         outcome = self.execute()
         self.assertEqual(outcome['status'], 'complete')
         self.assertFalse(gate_box.decode_run(cloud_gate.outcome_result(self.folder, outcome)['gate']).passed)
+        self.assert_spot_cooldown_recorded('Server.SpotInstanceTermination')
 
     def test_expired_instance_without_result_uses_the_machine_loss_retry(self) -> None:
         self.fake.has_result = False

@@ -496,9 +496,15 @@ def _saved_gate_job(record: dict[str, object]) -> StepJob | GateJobNotRecorded:
 def append_launch(directory: Path, row: dict[str, object], *, gate_job: StepJob | GateJobNotRecorded) -> None:
     """Append one launch event with the queue's job record."""
     journal = 'cpu-gate-trial-launches.jsonl' if row.get('mode') == CPU_TRIAL_MODE else 'cloud-gate-launches.jsonl'
+    path = directory / journal
     directory.mkdir(parents=True, exist_ok=True)
     with exclusive(directory / ledger.LAUNCH_JOURNAL_LOCK):
-        with store.locked_append(directory / journal) as handle:
+        if row.get('result') == run_cost.SPOT_INTERRUPTED_RESULT:
+            result = run_cost.SPOT_INTERRUPTED_RESULT.encode()
+            for event in store.streamed_rows(path, lambda line: result in line):
+                if event.get('result') == run_cost.SPOT_INTERRUPTED_RESULT and event.get('attempt') == row['attempt']:
+                    return
+        with store.locked_append(path) as handle:
             store.append_locked(handle, {**row, 'gate_job': snapshot_codec.snapshot_value(gate_job)})
 
 
@@ -1410,7 +1416,8 @@ class GateWorker:
                       live_prices: Sequence[ledger.RegionalSpotPrice] = (), *,
                       outside_daily_limit: bool = False,
                       request_expiry: int | None = None,
-                      live_policy: SpotPolicy | None = None) -> list[GateLaunchVariant]:
+                      live_policy: SpotPolicy | None = None,
+                      deferred_cooldowns: list[GateLaunchVariant] | None = None) -> list[GateLaunchVariant]:
         """Prefer available capacity, then a type with few runs, then the lowest Spot USD per hour, then the type order.
 
         A type with fewer than min_runs_per_instance_type finished runs of this kind in run_cost_days comes first, so
@@ -1431,8 +1438,12 @@ class GateWorker:
         cap = values.whole('max_gate_minutes')
         evidence = history.run_history.evidence
         eligibility = run_cost.gate_variant_eligibility(variants, evidence, mode, max_gate_minutes=cap)
-        eligible = tuple(variant for variant in eligibility.variants
-                         if (variant.region, variant.zone) not in history.interrupted_zones)
+        eligible: list[GateLaunchVariant] = []
+        for variant in eligibility.variants:
+            if (variant.region, variant.zone) not in history.interrupted_zones:
+                eligible.append(variant)
+            elif deferred_cooldowns is not None:
+                deferred_cooldowns.append(variant)
         for size, region in sorted(eligibility.expired_types):
             print(f'Cloud gate skips {size} in {region}: its latest run expired without a final result.', flush=True)
         for (size, region), box in sorted(eligibility.slow_box_seconds.items()):
@@ -1577,14 +1588,17 @@ class GateWorker:
         readings = self.live_spot_prices(candidates)
         live_prices = [price for reading in readings if reading.used for price in reading.prices]
         history_mode = CPU_TRIAL_MODE if self.cpu_trial_type else mode
-        eligible = self.rank_variants(candidates, history_mode, live_prices, request_expiry=expires, live_policy=offer_policy)
+        deferred_cooldowns: list[GateLaunchVariant] = []
+        eligible = self.rank_variants(candidates, history_mode, live_prices, request_expiry=expires,
+                                      live_policy=offer_policy, deferred_cooldowns=deferred_cooldowns)
         if not eligible:
             self.book.resolve_gate(attempt, ledger.GateAbsent(int(self.clock())))
             if self.clock() >= expires:
                 return CloudDeclined(GATE_REQUEST_EXPIRED_BEFORE_LAUNCH)
             return CloudDeclined('No gate variant has a live Spot offer within the cap and available capacity')
-        # Preserve sent request indices. Rank the unsent variants with the new live prices.
-        variants = (*variants[:next_variant], *eligible)
+        # Preserve sent indices and keep cooled variants for the next retry.
+        variants = (*variants[:next_variant], *eligible, *deferred_cooldowns)
+        launch_end = next_variant + len(eligible)
         launch.update(variant=next_variant, variants=[asdict(row) for row in variants],
                       spot_price_reads=[dict(region=row.region, seconds=row.seconds, used=row.used) for row in readings])
         save(path, launch)
@@ -1618,7 +1632,7 @@ class GateWorker:
             return gate.read_time_limit(vcpus, cast(list[str], request['modules']), vcpus, targeted)
 
         skipped_for_time = False
-        for offset in range(index, len(variants)):
+        for offset in range(index, launch_end):
             earlier_call_may_have_launched = False
             variant = variants[offset]
             pool = ledger.SpotQuotaPool(variant.region, ledger.spot_quota_class(variant.instance_type))
@@ -1803,7 +1817,7 @@ class GateWorker:
                     launch = {**saved_order, 'variant': offset + 1}
                     save(path, launch)
                     continue
-                if not_sent(str(error)) and any(row.region != self.box_region for row in variants[offset + 1:]):
+                if not_sent(str(error)) and any(row.region != self.box_region for row in variants[offset + 1:launch_end]):
                     # No box exists, so the next region can launch; this region's other variants would fail the same way.
                     print(f'Cloud gate skips {self.box_region}: {launch_error_code(str(error)) or str(error)}', flush=True)
                     unreachable.add(self.box_region)
@@ -1811,7 +1825,7 @@ class GateWorker:
                     save(path, launch)
                     continue
                 if launch_error_code(str(error)) == 'UnauthorizedOperation' and any(
-                        row.instance_type not in (size, *unauthorized) for row in variants[offset + 1:]):
+                        row.instance_type not in (size, *unauthorized) for row in variants[offset + 1:launch_end]):
                     # The stack policy names its types, so another type can still launch.
                     unauthorized.append(size)
                     saved_order['unauthorized_types'] = unauthorized
@@ -1996,7 +2010,7 @@ class GateWorker:
                     now = time.monotonic()
                     result_deadline_reached = now >= result_deadline
                     stop_reason = ''
-                    stop_code = ''
+                    notice_code = ''
                     silent_s = 0.0
                     ec2_error: AwsUnavailable | None = None
                     transfer_error: AwsUnavailable | subprocess.TimeoutExpired | None = None
@@ -2018,6 +2032,10 @@ class GateWorker:
                                     record_gate_runtime(self.book, attempt, instance, observation)
                                 reason = ledger.mapping(stopped.get('StateReason', {}))
                                 stop_code = str(reason.get('Code', ''))
+                                if stop_code in SPOT_INTERRUPTION_CODES:
+                                    interruption_code = stop_code
+                                    self.record_launch(request, size, self.box_zone,
+                                                       run_cost.SPOT_INTERRUPTED_RESULT, stop_code)
                                 detail = ': '.join(ledger.text(reason, key) for key in ('Code', 'Message') if reason.get(key))
                                 stop_reason = 'The instance stopped without a final result' + (f' ({detail})' if detail else '')
                             ec2_outage.reset()
@@ -2085,9 +2103,9 @@ class GateWorker:
                                 and self.download(bucket, log_key, folder / 'gate.log')):
                             downloaded_log_etag = log_etag
                             self.publish_log(folder)
-                            if request.get('task') != 'paired' and (notice_code := spot_notice_code((folder / 'gate.log').read_text())):
+                            if (not interruption_code and not paired
+                                    and (notice_code := spot_notice_code((folder / 'gate.log').read_text()))):
                                 # AWS ends the box in two minutes, so the next box starts now.
-                                stop_code = notice_code
                                 stop_reason = f'The box received the AWS Spot interruption notice ({notice_code})'
                             if limit and test_deadline == float('inf') and 'Runner: ' in (folder / 'gate.log').read_text():
                                 test_deadline = time.monotonic() + limit
@@ -2109,9 +2127,8 @@ class GateWorker:
                     if ec2_error is not None:
                         raise ec2_error
                     if stop_reason:
-                        if stop_code in SPOT_INTERRUPTION_CODES:
-                            interruption_code = stop_code
-                            self.record_launch(request, size, self.box_zone, run_cost.SPOT_INTERRUPTED_RESULT, stop_code)
+                        if notice_code:
+                            interruption_code = notice_code
                         raise GateMachineLost(stop_reason)
                     if now < test_deadline and silent_s >= unreachable_wait_s:
                         raise GateMachineLost(f'unreachable: the box sent no log for {silent_s:.0f} seconds '

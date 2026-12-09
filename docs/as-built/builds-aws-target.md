@@ -1285,8 +1285,11 @@ Missing or stale prices follow fresh prices.
 `capacity_cooldown_seconds=1800` sets the cooldown for placement evidence.
 The launch worker ranks fresh offers by price and skips offers that this launch already tried.
 `InsufficientInstanceCapacity`, `InsufficientSpotCapacity`, and `SpotMaxPriceTooLow` affect one region, type, and zone.
-The worker records a confirmed Spot interruption when the guest reports an AWS notice or EC2 reports a Spot stop code.
+The worker records one cooldown per attempt when EC2 reports a Spot stop code.
+The worker records the cooldown before it checks the result file.
+A notice in the box log can start a retry before EC2 reports the stop.
 New launches skip all machine types in that zone during the cooldown.
+Each retry checks the current cooldown for unused variants in the saved list.
 Placement reports AWS unavailable while every deployed variant with current Spot quota room is in a zone cooldown.
 The window starts at the recorded refusal or interruption time and ends after `capacity_cooldown_seconds`.
 Placement reads this evidence from `cloud-gate-launches.jsonl`.
