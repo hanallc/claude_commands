@@ -43,7 +43,7 @@ def exit_trap() -> str:
 def hold_trap_and_lookup() -> str:
     """The hold-wait EXIT trap through the cached-pass exit."""
     match = re.search(
-        r"(?ms)^trap 'hold_status=.*?^if \[\[ \"\$MAC_ONLY\" == 0 \]\] && cache_lookup; then\n.*?^fi\n", SOURCE,
+        r"(?ms)^trap 'hold_status=.*?^if \[\[ \"\$\{NEEDS_MACOS:-0\}\" == 0 \]\] && cache_lookup; then\n.*?^fi\n", SOURCE,
     )
     if match is None:
         raise AssertionError("missing the hold-wait trap and cache lookup in verify.sh")
@@ -166,7 +166,7 @@ finish_verify_script_pin() {{ :; }}
 initialize_step_record() {{ :; }}
 note_event() {{ :; }}
 cache_lookup() {{ LOOKUP_STATUS=0; printf 'verify.sh: recorded pass\\n'; }}
-HOLD_WAIT_DIR=$1 HOLD_WAITER_PID="" MAC_ONLY=0 BUILD_FOLDERS_SCRIPT=build_folders.py
+HOLD_WAIT_DIR=$1 HOLD_WAITER_PID="" NEEDS_MACOS=0 BUILD_FOLDERS_SCRIPT=build_folders.py
 """
         script += hold_trap_and_lookup() + "printf 'no cached exit\\n'\n"
         return run_bash(script, str(temporary_folder(self)))

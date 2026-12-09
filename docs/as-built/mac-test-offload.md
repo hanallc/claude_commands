@@ -12,7 +12,7 @@ Unpinned build and final steps retain their local rules.
 A pinned final keeps its clean-tree check and saves no local pass.
 A remote build prints its target and binary path.
 `linux_only.<repo>` keeps tests, builds, examples and finals off the Mac.
-`check`, `lint` and `doc` steps ignore it for every selection: default, `--mac`, `--target mac` and a pinned Mac.
+`check`, `lint` and `doc` steps ignore it for every selection: default, `--macos`, `--target mac` and a pinned Mac.
 These steps only compile, and only the Mac compiles macOS code, such as the macOS files of `hana_video`.
 `eligibility.COMPILE_ONLY_STEP_KINDS` and `eligibility.linux_only_applies` hold this rule.
 A step with a named package checks only that package against `linux_only.<repo>`.
@@ -685,7 +685,7 @@ Omit the package to select named tests across two packages in one call.
 The call must match a test. Its filtered result never supplies a full package pass.
 Its saved-result key includes `--run-ignored only`.
 
-`test [<package>] --mac "<why>"` runs only on the Mac. The reason is required and appears only in the first routing line.
+`test [<package>] --macos "<why>"` runs only on the Mac. The reason is required and appears only in the first routing line.
 A busy Mac waits in `waiting_mac`. The wait uses a Bash sleep and the current target reservation checks.
 Each poll reads the runner result again. All other declines refuse the call with exit 2 and name the cause.
 A retry backoff does not refuse at once. `build_targets.py probe-backoff --target mac` probes the Mac one time.
@@ -696,7 +696,7 @@ Each target gets at most one recovery probe per waiting pass interval.
 A Mac-only call never runs on natedev, takes a local build token, enters memory admission, or starts a copy watcher.
 TERM, INT and HUP end the wait and record the caller's signal.
 
-`--env NAME` and `--fetch <folder>` require `--mac`. These flags can appear anywhere after the verb.
+`--env NAME` and `--fetch <folder>` require `--macos`. These flags can appear anywhere after the verb.
 Verify removes these flags before constructing Cargo arguments and call records.
 Test verdict keys include each `--env` value. Build keys exclude these values.
 Variable names must be valid and exported by the caller. Empty values are allowed.
@@ -718,7 +718,7 @@ These values enter test verdict and tree-content keys.
 Unset and empty values differ. These new inputs leave build keys and other command keys unchanged.
 A remote nextest run clears each selected name the call did not set, then applies the call's values.
 Mac and SSH nextest runs receive these values and `RUST_LOG`, `RUST_BACKTRACE`, and `RUST_LIB_BACKTRACE`.
-The same rule applies to unpinned runs, `--mac`, `--target`, and copy runs.
+The same rule applies to unpinned runs, `--macos`, `--target`, and copy runs.
 Other remote verbs receive no new values.
 
 A Mac-only call reuses only a Mac pass. Forwarding or fetch disables cache reads and writes.
@@ -728,7 +728,7 @@ A test failure retains the runner's status. No forwarded name, value or folder i
 A new admission wait clears an inherited queue identity. A rejoining step restores its own identity after sourcing the gate.
 An interrupted run stops and reaps both log readers after recording its result. This also handles a blocked output pipe.
 
-- `--local "<why>"` pins execution to natedev and records `declined` / `local_flag` with `BUILDLOG_LOCAL_REASON`.
+- `--this-host "<why>"` pins execution to natedev and records `declined` / `local_flag` with `BUILDLOG_LOCAL_REASON`.
   The reason must be present, nonblank, and must not start with `--`.
   Reservation words also refuse with exit 2 before work starts.
   The words are reserve, reserved, reservation, hold, holds, held, blocked, claim, claims, busy, showrunner, and ruling.
@@ -737,7 +737,7 @@ An interrupted run stops and reaps both log readers after recording its result. 
   `compose_nextest_args` constructs nextest arguments for `try_mac_test`.
   `VERIFY_MAC_RUNNER` supplies a runner stand-in in tests.
 
-- `declined` and `lost` allow a local run. No usable result is recorded as `declined` / `runner`. While natedev waits for memory or a hold, each temporary result keeps the Mac leave hook. Routing and local waits share `remember_mac_retry` and `mac_retry_hook`: `busy` and `blocked` use the normal poll; other temporary results, including `lost` and `runner`, set a monotonic deadline 180 s after the attempt ends. Each repeated result sets a new deadline. One stderr line explains the delay per call. A local step that can start proceeds at once. Permanent exclusions (`no_tests`, `off`, `repo`, `linux_only`, `local_flag`) stop Mac retries. A target excluded by configuration is never tried. A `passed` ends the call (`verify.sh: PASS on the Mac (macOS), so nothing ran on natedev.`), exit 0, recorded as `passed_full`, or `passed_filter` on a `--filter` run. Its output is captured and kept as the call's pass record, marked `host=mac` and judged on the tree read just before the Mac run; an edit made meanwhile leaves nothing recorded. A `--local` call does not reuse a `host=mac` record; its natedev pass replaces it. `failed` records the call and exits with the runner's status.
+- `declined` and `lost` allow a local run. No usable result is recorded as `declined` / `runner`. While natedev waits for memory or a hold, each temporary result keeps the Mac leave hook. Routing and local waits share `remember_mac_retry` and `mac_retry_hook`: `busy` and `blocked` use the normal poll; other temporary results, including `lost` and `runner`, set a monotonic deadline 180 s after the attempt ends. Each repeated result sets a new deadline. One stderr line explains the delay per call. A local step that can start proceeds at once. Permanent exclusions (`no_tests`, `off`, `repo`, `linux_only`, `local_flag`) stop Mac retries. A target excluded by configuration is never tried. A `passed` ends the call (`verify.sh: PASS on the Mac (macOS), so nothing ran on natedev.`), exit 0, recorded as `passed_full`, or `passed_filter` on a `--filter` run. Its output is captured and kept as the call's pass record, marked `host=mac` and judged on the tree read just before the Mac run; an edit made meanwhile leaves nothing recorded. A `--this-host` call does not reuse a `host=mac` record; its natedev pass replaces it. `failed` records the call and exits with the runner's status.
 - `verify.sh` and `invoke.sh` create a missing `$TMPDIR` before temp files are made. The lint CLI gets the same setup when it sources `invoke.sh`.
 - A signal is forwarded to the runner by `forward_mac_runner_signal()` and waited for; the exit is 128 plus the signal, and the interrupted call writes its last Mac result to the call record. INT goes to the runner as TERM. The handler and `cancel_tree_run` find the runner through `find_mac_runner_pid`, which also sees a runner started before `MAC_RUNNER_PID` is set.
   `find_mac_runner_pid` runs in the calling shell.
@@ -835,7 +835,7 @@ The CI settings are `ci_repo=hanallc/hana`, `ci_variable=MACOS_CI`, `ci_workflow
 ## Invariants
 
 - Mac trouble other than the tests' own result permits local fallback only when natedev is eligible and not held; otherwise routing waits. The reach and resource probes are bounded by their timeout.
-- Before CI either machine answers a test. A Mac pass writes a pass record marked `host=mac`, which every call but `--local` reuses.
+- Before CI either machine answers a test. A Mac pass writes a pass record marked `host=mac`, which every call but `--this-host` reuses.
 - A confirmed verdict survives an SSH failure. Reach and control checks require their own `rc=<n>` answer.
 - Tests run nothing on the Mac: stand-in `ssh`, `rsync`, `gh` on `PATH`, state under `MAC_TEST_STATE_DIR`, config under `MAC_TEST_CONFIG`. Tests set these variables for a checkout's scripts; installed scripts refuse to run with either set. A test reaching the footer sets `MAC_TEST_STATE_DIR` too.
 - The Mac stores offload source in the fixed checkout under `~/build`.
@@ -869,7 +869,7 @@ The CI settings are `ci_repo=hanallc/hana`, `ci_variable=MACOS_CI`, `ci_workflow
 
 A remote result ends the step without a local confirmation run.
 CI checks platform differences.
-`--local` selects tests that require Linux.
+`--this-host` selects tests that require Linux.
 
 A repository claim protects the checkout and build output from concurrent runs of that repository.
 Different repositories can share the Mac because they use separate checkouts and output.

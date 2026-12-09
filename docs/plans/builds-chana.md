@@ -146,8 +146,8 @@ The timing round runs one box at a time, so it fits.
   Check each file size first. Read line by line under `systemd-run --user --scope --collect -p MemoryMax=2G`. Never load the 16 GB AWS build record whole (bob, 14:49 EST).
 - Get the last `hana-gpu` run record from builds. No passed live run is known: the 11-18 pilot was refused in 3 s with no AWS call.
 - Run one pinned GPU route run. This run is also the proof of the route.
-  A run that names a machine needs a showrunner (List 845). chana sends the command; builds submits it after nate's yes.
-  From `~/rust/hana`: `~/.claude/scripts/direct/verify.sh test hana_mimesis_tools --test shader_variants --target hana-gpu`
+  Ask the producer to run this named-machine command from `~/rust/hana` after Nate approves.
+  `~/.claude/scripts/direct/verify.sh test hana_mimesis_tools --test shader_variants --target hana-gpu`
 - Record each stage time: box request, boot, source transfer, cold build, test and result return.
 - Cost: about USD 0.15 to 0.60 at the current price. The reservation is about USD 2.
 - If the run fails, find the cause with aws before a second run.

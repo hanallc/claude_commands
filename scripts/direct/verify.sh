@@ -4,7 +4,7 @@
 # Usage:
 #   verify <command> [<package>] [flags]
 #   verify test,lint,doc [<package>] [--gpu-tests only|none]
-#   verify check + lint + test <package> + doc --mac "<reason>"
+#   verify check + lint + test <package> + doc --macos "<reason>"
 #
 # A verb list accepts test, lint, and doc once each, in any order.
 # Give one package or omit it for the workspace.
@@ -14,12 +14,12 @@
 #
 # Commands:
 #   check [<package>]      check every workspace target, test code included
-#   test [<package>]       run package tests; try the Mac, else natedev
+#   test [<package>]       run package tests on an eligible target
 #   lint [<package>]       repair and format code; check TOML and run Clippy
 #   doc [<package>]        document the staged workspace; deny warnings
 #   example [<package>]    run Clippy on examples on an eligible target
 #   build [<package>]      build binaries on an eligible target; print paths
-#   final [<package>]      check workspace targets; run tests on natedev
+#   final [<package>]      check workspace targets, then run tests
 #   help <command>       show details for one command
 #
 # Flags:
@@ -34,9 +34,9 @@
 #   --features <list>    check, test, doc, build: enable Cargo features
 #   --no-cache           test, lint: ignore saved results
 #   --attached           build: stay in the foreground; never detach
-#   --target <name>      pin movable steps to one configured target
-#   --mac "<reason>"     pin movable steps to the Mac
-#   --local "<reason>"   pin steps to natedev
+#   --target <name>      select one configured target with producer permission
+#   --macos "<reason>"   require macOS for movable steps
+#   --this-host "<reason>"  require this host
 #   --session-dir <dir>  use a worker session; put this before the command
 # End usage.
 #
@@ -51,7 +51,7 @@
 # Without a package, pass feature names unchanged.
 # Add workspace.metadata.dev.features to the requested features.
 # Try eligible targets in config/build_targets.conf order.
-# --target, --mac and --local pin movable steps to one target.
+# Use --macos or --this-host to specify a step requirement.
 # Always run this check; do not reuse a saved result.
 # End help.
 #
@@ -77,11 +77,13 @@
 # Cargo builds the package's test targets and workspace libraries as needed.
 # A full package run refuses examples that contain tests or set test = true.
 #
-# --mac "<reason>" waits for the Mac without a local fallback.
-# With --mac, repeat --env NAME to forward named environment variables.
+# --macos "<reason>" requires macOS.
+# With --macos, repeat --env NAME to forward named environment variables.
 # --fetch <folder> retrieves one ignored folder from the Mac.
-# --local "<reason>" runs on natedev for a test that cannot pass on macOS.
-# --target <name> selects one configured target, including natedev.
+# Use --this-host "<reason>" if the test needs this host.
+# --target <name> selects one configured target with producer permission.
+# A producer uses this command to give the next run permission.
+# admission_client.py allow-machines <member> <machines> "<reason>"
 # The command waits for that target without a fallback.
 # With --target hana-gpu, --outside-daily-limit "<nate's words>" puts the run
 # outside daily_limit_usd.
@@ -130,7 +132,7 @@
 # Keep the real index unchanged.
 # Always run rustdoc, even with doc=off in config/lint.conf.
 # Try eligible targets in config/build_targets.conf order.
-# --target, --mac and --local pin movable steps to one target.
+# Use --macos or --this-host to specify a step requirement.
 # A named package owns feature names without a slash.
 # Also add workspace.metadata.dev.features.
 #
@@ -144,7 +146,7 @@
 # Usage: verify example [<package>] [--name <name>]
 #
 # Run Clippy on examples on the first eligible target. Deny warnings.
-# --target, --mac and --local pin movable steps to one target.
+# Use --macos or --this-host to specify a step requirement.
 # Without --name, check all examples in the selection.
 # Enable the example's required features for the named package.
 # Cargo resolves features for the whole workspace.
@@ -156,8 +158,8 @@
 # Usage: verify build [<package>] [--bin <name> | --example <name>]
 #                     [--release] [--features <list>] [--attached]
 #
-# Build binaries on an eligible target. --target or --mac pins the step.
-# --local pins the step to natedev.
+# Build binaries on an eligible target.
+# Use --macos or --this-host to specify a step requirement.
 # --bin selects one binary. --example selects one example.
 # Enable the example's required features when building an example.
 # --release selects the release profile.
@@ -175,7 +177,7 @@
 # Help final:
 # Usage: verify final [<package>] [--saved] [--tree <tree>]
 #
-# Check all workspace targets, then run selected tests with nextest on natedev.
+# Check all workspace targets. Then run selected tests with nextest.
 # Add workspace.metadata.dev.features to both steps.
 # --gpu-tests only selects Hana GPU tests and uses only GPU targets for nextest.
 # --gpu-tests none selects all other tests.
@@ -186,9 +188,8 @@
 # The unit director uses this command for the final workspace gate.
 # A clean, unchanged workspace gets a saved pass when both steps succeed.
 # A named package runs its tests and saves no pass.
-# --target or --mac pins both steps and saves no pass.
-# --local pins both steps to natedev and saves no pass.
-# A pinned final still requires a clean tree.
+# --target, --macos and --this-host apply to both steps and save no pass.
+# A final run with any of these flags still requires a clean tree.
 # --saved reads a saved workspace pass; --tree selects its tree.
 # Return 0 for a matching pass, or 1 when the pass is absent or differs.
 # Save it under ~/.local/state/verify/final_pass/<tree>.json.
@@ -259,9 +260,9 @@ command_help() {
 # Remove routing flags before constructing command words and records.
 parse_routing_arguments() {
     NO_CACHE=0
-    LOCAL_ONLY=0
+    NEEDS_THIS_HOST=0
     LOCAL_REASON=""
-    MAC_ONLY=0
+    NEEDS_MACOS=0
     MAC_REASON=""
     MAC_ENV_NAMES=()
     VERIFY_MAC_ENVIRONMENT=()
@@ -306,12 +307,12 @@ parse_routing_arguments() {
                 fi
                 GPU_RUN_FLAGS+=("$1" "$2")
                 ;;
-            --mac)
+            --macos)
                 if [[ $# -lt 2 || "${2:-}" =~ ^[[:space:]]*$ || "${2:-}" == --* ]]; then
-                    echo 'verify.sh: --mac needs a reason: --mac "<why this command must run on macOS>".' >&2
+                    echo 'verify.sh: --macos needs a reason. Explain why the command needs macOS.' >&2
                     exit 2
                 fi
-                MAC_ONLY=1 MAC_REASON=$2
+                NEEDS_MACOS=1 MAC_REASON=$2
                 ;;
             --env)
                 name=${2:-}
@@ -332,18 +333,18 @@ parse_routing_arguments() {
                 fi
                 MAC_FETCH_GIVEN=1 MAC_FETCH=${2%/}
                 ;;
-            --local)
+            --this-host)
                 if [[ $# -lt 2 || "${2:-}" =~ ^[[:space:]]*$ || "${2:-}" == --* ]]; then
-                    echo 'verify.sh: --local needs a reason: --local "<why this command must run on natedev>". Leave it off to run on the Mac.' >&2
+                    echo 'verify.sh: --this-host needs a reason. Explain why the command needs this host.' >&2
                     exit 2
                 fi
-                # A reservation used as a --local reason never ends.
+                # A reservation used as a --this-host reason never ends.
                 # Use a Mac hold to keep tests off the Mac (user, 2026-10-18).
                 if [[ "$(printf '%s' "$2" | tr '[:upper:]' '[:lower:]')" =~ (^|[^[:alpha:]])(reserve|reserved|reservation|hold|holds|held|blocked|claim|claims|busy|showrunner|ruling)([^[:alpha:]]|$) ]]; then
-                    printf 'verify.sh: --local requires a test that cannot pass on macOS ("%s"). To reserve the Mac, use /build:mac block <why>. Tests skip a held Mac. /build:status shows the hold. The hold ends at its expiry. Omit --local.\n' "$2" >&2
+                    echo 'verify.sh: Explain why the command needs this host. To reserve a macOS target, use /build:mac block <why>. Tests skip a held target. /build:status shows the hold. Omit --this-host.' >&2
                     exit 2
                 fi
-                LOCAL_ONLY=1
+                NEEDS_THIS_HOST=1
                 LOCAL_REASON=$2
                 ;;
             *)
@@ -354,12 +355,12 @@ parse_routing_arguments() {
         esac
         shift 2
     done
-    if [[ "$MAC_ONLY" == 1 && "$LOCAL_ONLY" == 1 ]]; then
-        echo 'verify.sh: --mac and --local cannot be used together.' >&2
+    if [[ "${NEEDS_MACOS:-0}" == 1 && "${NEEDS_THIS_HOST:-0}" == 1 ]]; then
+        echo 'verify.sh: --macos and --this-host cannot be used together.' >&2
         exit 2
     fi
-    if [[ "$MAC_ONLY" == 0 && ( ${#MAC_ENV_NAMES[@]} -gt 0 || "$MAC_FETCH_GIVEN" == 1 ) ]]; then
-        echo 'verify.sh: --env and --fetch need --mac "<why>".' >&2
+    if [[ "${NEEDS_MACOS:-0}" == 0 && ( ${#MAC_ENV_NAMES[@]} -gt 0 || "$MAC_FETCH_GIVEN" == 1 ) ]]; then
+        echo 'verify.sh: --env and --fetch need --macos "<why>".' >&2
         exit 2
     fi
     for name in ${MAC_ENV_NAMES[@]+"${MAC_ENV_NAMES[@]}"}; do
@@ -397,8 +398,8 @@ parse_routing_arguments() {
         exit 2
     fi
     if [[ -n "$PINNED_TARGET" ]]; then
-        if [[ "$LOCAL_ONLY" == 1 || "$MAC_ONLY" == 1 ]]; then
-            echo 'verify.sh: --target cannot combine with --local or --mac.' >&2
+        if [[ "${NEEDS_THIS_HOST:-0}" == 1 || "${NEEDS_MACOS:-0}" == 1 ]]; then
+            echo 'verify.sh: --target cannot combine with --this-host or --macos.' >&2
             exit 2
         fi
         NO_CACHE=1
@@ -408,10 +409,10 @@ parse_routing_arguments() {
 
 
 # The queue reads this case pattern to find the options that take a value.
-# The pattern includes the old box flags for saved commands on the Builds page.
+# Keep retired flags for saved commands on the Builds page.
 verify_option_takes_value() {
     case "$1" in
-        --tree|--test|--name|--run-ignored|--features|--filter|--gpu-tests|--bin|--example|--target|--env|--fetch|--mac|--local|--box-type|--region|--outside-daily-limit)
+        --tree|--test|--name|--run-ignored|--features|--filter|--gpu-tests|--bin|--example|--target|--env|--fetch|--macos|--this-host|--mac|--local|--box-type|--region|--outside-daily-limit)
             return 0 ;;
         *) return 1 ;;
     esac
@@ -513,8 +514,8 @@ parse_verify_step_list() {
 
 # Validate GPU arguments before reading the configuration.
 read_gpu_test_options() {
-    local verb=${1:-} saved=0
-    GPU_TEST_MODE="" GPU_TEST_PIN=""
+    local verb=${1:-}
+    GPU_TEST_MODE="" PINNED_TARGET=""
     (( $# )) || return 0
     shift
     while (( $# )); do
@@ -530,14 +531,12 @@ read_gpu_test_options() {
                 fi
                 GPU_TEST_MODE=$2
                 ;;
-            --target) GPU_TEST_PIN=${2:-} ;;
-            --mac) GPU_TEST_PIN=mac ;;
-            --local) GPU_TEST_PIN=natedev ;;
-            --saved) saved=1 ;;
+            --target) PINNED_TARGET=${2:-} ;;
+            --mac|--mac=*) echo "verify.sh: use --macos in place of --mac." >&2; exit 2 ;;
+            --local|--local=*) echo "verify.sh: use --this-host in place of --local." >&2; exit 2 ;;
         esac
         if (( $# >= 2 )) && verify_option_takes_value "$1"; then shift 2; else shift; fi
     done
-    if [[ "$verb" == final && "$saved" == 0 && -z "$GPU_TEST_PIN" ]]; then GPU_TEST_PIN=natedev; fi
 }
 
 read_gpu_test_config() {
@@ -612,7 +611,7 @@ VERIFY_START_DIR="$(cd -- "$VERIFY_START_DIR" && pwd -P)"
 VERIFY_VERBS=()
 VERIFY_COMMA_PACKAGE=()
 VERIFY_COMMA_GPU_ARGS=()
-GPU_TEST_MODE="" GPU_TEST_PIN=""
+GPU_TEST_MODE="" PINNED_TARGET=""
 GPU_TEST_SELECTION="" GPU_TEST_TARGETS="" GPU_TEST_KEY=""
 gpu_step_options=()
 if [[ "${VERIFY_QUERY_ARGS[0]:-}" == *,* ]]; then
@@ -652,7 +651,7 @@ elif (( ${#VERIFY_STEP_LENGTHS[@]} )); then
     offset=0
     for length in "${VERIFY_STEP_LENGTHS[@]}"; do
         read_gpu_test_options "${VERIFY_STEP_WORDS[@]:offset:length}"
-        if [[ -n "$GPU_TEST_MODE" ]]; then gpu_step_options+=("$GPU_TEST_MODE" "$GPU_TEST_PIN"); fi
+        if [[ -n "$GPU_TEST_MODE" ]]; then gpu_step_options+=("$GPU_TEST_MODE" "$PINNED_TARGET"); fi
         offset=$((offset + length))
     done
 else
@@ -1126,7 +1125,7 @@ if (( ${#VERIFY_STEP_LENGTHS[@]} )); then
         read_gpu_test_config "${gpu_step_options[offset]}" "${gpu_step_options[offset+1]}"
     done
 elif [[ -n "$GPU_TEST_MODE" ]]; then
-    read_gpu_test_config "$GPU_TEST_MODE" "$GPU_TEST_PIN"
+    read_gpu_test_config "$GPU_TEST_MODE" "$PINNED_TARGET"
 fi
 prepare_verify_python_trace
 if (( VERIFY_FINAL_QUERY )); then
@@ -1710,7 +1709,9 @@ run_step() {
             finish_hana_gpu_cost
             if [[ "$STEP_RAN_ON_MAC" == 1 ]]; then
                 rm -f "$step_log"
-                if (( coverage_candidate )) && [[ "${LINT_MAC_FIX:-0}" == 0 ]] && needs_natedev_followup; then
+                # A judgment with a coverage source already has a local follow-up.
+                if (( coverage_candidate )) && [[ "${LINT_MAC_FIX:-0}" == 0 && -z "${coverage_source_key:-}" ]] \
+                        && needs_natedev_followup; then
                     local mac_target=$BUILDLOG_TARGET
                     step_state local_noncompiling
                     PLACEMENT_EPISODE="" PLACEMENT_OUTCOME=""
@@ -1739,7 +1740,7 @@ run_step() {
             step_state local_noncompiling
         fi
         export BUILDLOG_TARGET=natedev
-        if [[ "${VERIFY_SESSION_TEMP_REQUESTED:-0}" == 1 && "${MAC_ONLY:-0}" == 0 ]] && buildlog_step_compiles "$@"; then
+        if [[ "${VERIFY_SESSION_TEMP_REQUESTED:-0}" == 1 && "${NEEDS_MACOS:-0}" == 0 ]] && buildlog_step_compiles "$@"; then
             open_verify_session_temp
         fi
         started="$(date '+%Y-%m-%d %H:%M:%S %z')"
@@ -2397,7 +2398,7 @@ VERIFY_STEP_COUNT=$(verify_step_count "$CMD")
 parse_routing_arguments "$@"
 parse_command_arguments "${ARGS[@]}"
 set -- ${COMMAND_ARGS[@]+"${COMMAND_ARGS[@]}"}
-if [[ "$CMD" == final && -z "$VERIFY_PACKAGE" && -z "$PINNED_TARGET" && "$MAC_ONLY" == 0 && "$LOCAL_ONLY" == 0 ]]; then
+if [[ "$CMD" == final && -z "$VERIFY_PACKAGE" && -z "$PINNED_TARGET" && "${NEEDS_MACOS:-0}" == 0 && "${NEEDS_THIS_HOST:-0}" == 0 ]]; then
     if [[ -n "$GPU_TEST_MODE" ]]; then
         export VERIFY_STATE_DIR="${VERIFY_STATE_DIR:-$HOME/.local/state/verify}/gpu-tests-$GPU_TEST_MODE-$GPU_TEST_KEY"
     fi
@@ -2435,7 +2436,7 @@ fi
 if [[ "$CMD" == test ]]; then
     for VERIFY_ENV_ENTRY in ${VERIFY_TEST_ENVIRONMENT[@]+"${VERIFY_TEST_ENVIRONMENT[@]}"}; do export "$VERIFY_ENV_ENTRY"; done
 fi
-if [[ "$LOCAL_ONLY" -eq 1 ]]; then
+if [[ "${NEEDS_THIS_HOST:-0}" -eq 1 ]]; then
     export BUILDLOG_LOCAL_REASON="$LOCAL_REASON"
 else
     unset BUILDLOG_LOCAL_REASON
@@ -2809,7 +2810,7 @@ export BUILDLOG_TARGET=""
 if [[ "$CMD" == test && ( -n "$GPU_TEST_MODE" || " ${ARGS[*]} " == *" --filter "* || " ${ARGS[*]} " == *" --run-ignored "* ) ]]; then
     FILTER_RUN=1
 fi
-if [[ "$CMD" == test && "$LOCAL_ONLY" -eq 1 ]]; then
+if [[ "$CMD" == test && "${NEEDS_THIS_HOST:-0}" -eq 1 ]]; then
     BUILDLOG_MAC=declined
     BUILDLOG_MAC_REASON=local_flag
 fi
@@ -3132,7 +3133,7 @@ MAC_RUNNER_LAUNCHING=0
 MAC_RUNNER_PRIOR_JOB=""
 # The queue owns host selection and retry deadlines.
 step_can_retry() {
-    [[ "${STEP_WRITES_TREE:-0}" == 0 && "${LOCAL_ONLY:-0}" == 0 && "$STEP_RUNS_ON" == any_target ]]
+    [[ "${STEP_WRITES_TREE:-0}" == 0 && "${NEEDS_THIS_HOST:-0}" == 0 && "$STEP_RUNS_ON" == any_target ]]
 }
 
 MAC_LEAVE_SETTINGS=""
@@ -3461,7 +3462,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         passed)
             if [[ "$MAC_FETCH_GIVEN" == 1 && "$result_fetch" != fetched ]]; then
                 if [[ "$FILTER_RUN" == 1 ]]; then BUILDLOG_MAC=passed_filter; else BUILDLOG_MAC=passed_full; fi
-                printf 'verify.sh: FAIL: the tests passed on the Mac, but --fetch %s brought nothing back (%s).\n' "$MAC_FETCH" "$result_fetch" >&2
+                printf 'verify.sh: The tests passed on macOS. --fetch %s failed (%s).\n' "$MAC_FETCH" "$result_fetch" >&2
                 exec 9>&-
                 rm -f "$MAC_LOG_FILE"
                 MAC_LOG_FILE=""
@@ -3474,7 +3475,11 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                 rm -f "$MAC_LOG_FILE"
                 MAC_LOG_FILE=""
                 if [[ "$selected_target" == hana-gpu && "${HANA_GPU_LOCAL_LINT:-0}" == 0 ]]; then
-                    printf 'verify.sh: %s passed on %s.\n' "$MAC_VERB" "$selected_target"
+                    if [[ "${NEEDS_MACOS:-0}" == 1 ]]; then
+                        printf 'verify.sh: %s passed on macOS.\n' "$MAC_VERB"
+                    else
+                        printf 'verify.sh: %s passed on %s.\n' "$MAC_VERB" "$selected_target"
+                    fi
                 fi
                 return 0
             fi
@@ -3499,7 +3504,11 @@ finish_mac_pass() {
         BUILDLOG_MAC=passed_full
     fi
     record_mac_pass "$1" "$2"
-    echo "verify.sh: PASS on the Mac (macOS), so nothing ran on natedev."
+    if [[ "${NEEDS_MACOS:-0}" == 1 ]]; then
+        echo 'verify.sh: PASS on macOS.'
+    else
+        echo "verify.sh: PASS on the Mac (macOS), so nothing ran on natedev."
+    fi
     note_event ran "${SECONDS}" 0 "" 0 0
     exit 0
 }
@@ -3530,8 +3539,8 @@ initialize_step_record() {
     if [[ "$CMD" == final ]]; then arguments+=(--remote-kinds-file "$HOLD_WAIT_DIR/remote-step-kinds"); fi
     PKG="${ARGS[0]:-}"
     arguments+=(--package "$PKG")
-    if [[ "$MAC_ONLY" == 1 ]]; then arguments+=(--mac); fi
-    if [[ "$LOCAL_ONLY" == 1 ]]; then arguments+=(--local "$LOCAL_REASON"); fi
+    if [[ "${NEEDS_MACOS:-0}" == 1 ]]; then arguments+=(--mac); fi
+    if [[ "${NEEDS_THIS_HOST:-0}" == 1 ]]; then arguments+=(--local "$LOCAL_REASON"); fi
     if [[ -n "$PINNED_TARGET" ]]; then arguments+=(--target "$PINNED_TARGET"); fi
     if [[ "$CMD" == test && "${GPU_TEST_MODE:-}" == only ]]; then
         arguments+=(--gpu-test-targets "$GPU_TEST_TARGETS")
@@ -3606,14 +3615,14 @@ initialize_step_record() {
     fi
     export BUILDLOG_MEM_WAIT_SINCE="$(< "$BUILDLOG_MEM_WAIT_FIRST_FILE")"
     export BUILDLOG_CALL_ID
-    if [[ "$MAC_ONLY" == 1 ]]; then
-        printf 'verify.sh: Mac only (%s): route movable steps to the Mac.\n' "$MAC_REASON" >&2
+    if [[ "${NEEDS_MACOS:-0}" == 1 ]]; then
+        printf 'verify.sh: macOS required (%s).\n' "$MAC_REASON" >&2
     fi
 
 }
 
 needs_natedev_followup() {
-    [[ "$STEP_ASSIGNED_PLATFORM" == macos && "$MAC_ONLY" == 0 && "$LOCAL_ONLY" == 0 && -z "$PINNED_TARGET" ]] || return 1
+    [[ "$STEP_ASSIGNED_PLATFORM" == macos && "${NEEDS_MACOS:-0}" == 0 && "${NEEDS_THIS_HOST:-0}" == 0 && -z "$PINNED_TARGET" ]] || return 1
     local decision
     decision=$(verify_helper "$BUILD_TARGETS_SCRIPT" natedev-coverage --assignment-file "$PLACEMENT_ASSIGNMENT_FILE" \
         --settings "$STEP_ASSIGNED_SETTINGS" --repo-root "$(git rev-parse --show-toplevel)" --package "$PKG") || {
@@ -3678,8 +3687,8 @@ judge_coverage_tree() {
 }
 
 run_natedev_followup() {
-    local LOCAL_ONLY=1 LOCAL_REASON='the package has Linux-only code'
-    local STEP_FORCE_MAC=0 LINT_MEMORY_JUDGMENT=0 natedev_followup=1
+    local NEEDS_THIS_HOST=1 LOCAL_REASON='the package has Linux-only code'
+    local LINT_NEEDS_MACOS=0 LINT_MEMORY_JUDGMENT=0 natedev_followup=1
     local -x BUILDLOG_LOCAL_REASON="$LOCAL_REASON"
     "$@"
 }
@@ -3762,7 +3771,7 @@ route_compiling_step() {
     if [[ "$MAC_PASSED" == 1 ]]; then
         STEP_RAN_ON_MAC=1
         BUILDLOG_PLACEMENT_PREPARED=0
-    elif [[ "$CMD" == test && "${LOCAL_ONLY:-0}" == 0 && -z "${COPY_WATCH_PID:-}" ]]; then
+    elif [[ "$CMD" == test && "${NEEDS_THIS_HOST:-0}" == 0 && -z "${COPY_WATCH_PID:-}" ]]; then
         start_copy_watch
     fi
 }
@@ -3860,6 +3869,9 @@ pinned_target_refuse() {
     if [[ "$PINNED_TARGET" == hana-gpu && "$reason" == off ]]; then
         reason='cloud gates are off (enabled.hana-gpu=off in build_targets.conf)'
     fi
+    if [[ "$reason" == 'This run may not name a machine; the queue chooses the machine.'* ]]; then
+        reason+=' A producer can give the next run permission with admission_client.py allow-machines <member> <machines> "<reason>".'
+    fi
     printf 'verify.sh: target %s refused: %s\n' "$PINNED_TARGET" "$reason" >&2
     note_event failed "$SECONDS" 0 "" 0 2
     finish_hana_gpu_cost
@@ -3871,27 +3883,23 @@ pinned_target_refuse() {
 mac_only_refuse() {
     local reason=$1 text
     case "$reason" in
-        blocked) text="the Mac is blocked (/build:status names the holder and when it lifts)" ;;
-        unreachable) text="the Mac cannot be reached (/build:status --probe)" ;;
-        backoff) text="the Mac was unreachable a short time ago (retry backoff)" ;;
-        disk) text="the Mac is below its free-space floor" ;;
-        off) text="Mac offload is off" ;;
-        repo) text="this repository has no Mac setting" ;;
-        linux_only) text="the step covers a package that is Linux only on the Mac" ;;
-        state) text="the Mac claim state cannot be read" ;;
-        copy) text="the tree copy to the Mac failed" ;;
-        no_tests) text="no test matched on the Mac" ;;
-        lost) text="the link to the Mac dropped during the run" ;;
-        runner) text="the Mac runner gave no usable result" ;;
-        command) text="the Mac cannot run this command" ;;
+        blocked) text="the macOS target is blocked (/build:status shows the hold)" ;;
+        unreachable) text="the macOS target is unreachable (/build:status --probe)" ;;
+        backoff) text="the macOS target is in retry backoff" ;;
+        disk) text="the macOS target has insufficient free space" ;;
+        off) text="macOS offload is off" ;;
+        repo) text="this repository has no macOS settings" ;;
+        linux_only) text="the step includes a Linux-only package" ;;
+        state) text="cannot read the macOS claim state" ;;
+        copy) text="the copy to the macOS target failed" ;;
+        no_tests) text="no test matched on macOS" ;;
+        lost) text="the link to the macOS target dropped" ;;
+        runner) text="the macOS runner gave no usable result" ;;
+        command) text="the macOS target cannot run this command" ;;
         *) text=$reason ;;
     esac
     export BUILDLOG_TARGET=""
-    if [[ "$CMD" == lint ]]; then
-        printf 'verify.sh: %s --mac refused: %s.\n' "$CMD" "$text" >&2
-    else
-        printf 'verify.sh: %s --mac refused: %s; nothing ran on natedev.\n' "$CMD" "$text" >&2
-    fi
+    printf 'verify.sh: %s requires macOS. %s.\n' "$CMD" "$text" >&2
     note_event failed "$SECONDS" 0 "" 0 2
     exit 2
 }
@@ -4010,31 +4018,35 @@ placement_once() {
     # route_test released any token before placement; a local grant takes it.
     if [[ "${TOKEN_USED:-0}" == 1 ]]; then token=after-grant; fi
     export LINT_QUEUE_LEAVE_HOOK BUILDLOG_MAC_IDLE_HOOK
-    local placement_args=(place-step --once --wait-events --episode "$PLACEMENT_EPISODE" --since "$PLACEMENT_SINCE"
-        --pid "${BUILDLOG_FIRST_STEP_PID:-${PLACEMENT_OWNER_PID:-$$}}" --repo-root "$repository" --package "$PKG"
-        --kind "$CMD" --source-key "$PLACEMENT_SOURCE_KEY" --session-id "$PLACEMENT_SESSION"
-        --sidecar "${BUILDLOG_PEAK:+$BUILDLOG_PEAK.cgroup}" --token "$token"
-        --assignment-file "$PLACEMENT_ASSIGNMENT_FILE" --shell-state "$PLACEMENT_GRANT_FILE")
+    local placement_kind=$CMD gpu_test_step=0
     if [[ "${GPU_TEST_MODE:-}" == only && ( "${PLACEMENT_COMMAND[0]:-} ${PLACEMENT_COMMAND[1]:-}" == 'cargo nextest'
             || "${PLACEMENT_COMMAND[0]:-} ${PLACEMENT_COMMAND[1]:-}" == 'env HANA_GPU_TEST_MODE=only' ) ]]; then
-        placement_args+=(--gpu-test-targets "$GPU_TEST_TARGETS")
+        gpu_test_step=1
+        if [[ "$CMD" == final ]]; then placement_kind="test"; fi
     fi
+    local placement_args=(place-step --once --wait-events --episode "$PLACEMENT_EPISODE" --since "$PLACEMENT_SINCE"
+        --pid "${BUILDLOG_FIRST_STEP_PID:-${PLACEMENT_OWNER_PID:-$$}}" --repo-root "$repository" --package "$PKG"
+        --kind "$placement_kind" --source-key "$PLACEMENT_SOURCE_KEY" --session-id "$PLACEMENT_SESSION"
+        --sidecar "${BUILDLOG_PEAK:+$BUILDLOG_PEAK.cgroup}" --token "$token"
+        --assignment-file "$PLACEMENT_ASSIGNMENT_FILE" --shell-state "$PLACEMENT_GRANT_FILE")
+    if (( gpu_test_step )); then placement_args+=(--needs gpu); fi
     # An adopted copy replays the parent's request with its original owner.
     if [[ -n "$parent_run" && ( -z "${VERIFY_COPY_SOURCE:-}" || "${PLACEMENT_ADOPTED_ASSIGNMENT:-0}" == 0 ) ]]; then
         placement_args+=(--run "$parent_run")
     fi
     if [[ -n "${PINNED_TARGET:-}" ]]; then
         placement_args+=(--target "$PINNED_TARGET")
-    elif [[ "${STEP_FORCE_MAC:-0}" != 0 ]]; then
-        placement_args+=(--target mac)
     fi
-    [[ "${LOCAL_ONLY:-0}" == 0 ]] || placement_args+=(--local-only --local-reason "$LOCAL_REASON")
+    if [[ "${NEEDS_THIS_HOST:-0}" == 1 ]]; then
+        placement_args+=(--needs this-host --local-reason "$LOCAL_REASON")
+    elif [[ "${NEEDS_MACOS:-0}" == 1 || ( "${LINT_NEEDS_MACOS:-0}" == 1 && -z "${PINNED_TARGET:-}" ) ]]; then
+        placement_args+=(--needs macos)
+    fi
     # The Hana GPU assignment holds capacity for local lint. It does not send the repair to the box.
     if [[ "${STEP_WRITES_TREE:-0}" == 1 && "${HANA_GPU_LOCAL_LINT:-0}" == 0 ]]; then
         placement_args+=(--writes-tree)
     fi
     [[ "${RUN_MEMORY_KILL_RETRY:-0}" == 0 ]] || placement_args+=(--memory-kill-retry)
-    [[ "${MAC_ONLY:-0}" == 0 ]] || placement_args+=(--mac-only)
     if [[ -n "${BUILDLOG_FIRST_STEP_REQUEST:-}" ]]; then
         if (( ${verify_step_numbered:-1} == 0 )); then record_verify_step_plan || return $?; fi
         verify_helper "$BUILDLOG_MEM_ADMIT_SCRIPT" "${placement_args[@]}" \
@@ -4098,7 +4110,7 @@ placement_once() {
                         && ( "${last_decline:-}" == unreachable || "${last_decline:-}" == busy ) ]]; then
                     refusal=$last_decline
                 fi
-                if [[ ( "${MAC_ONLY:-0}" == 1 || "${PINNED_TARGET:-}" == mac )
+                if [[ ( "${NEEDS_MACOS:-0}" == 1 || "${PINNED_TARGET:-}" == mac )
                         && ( "$refusal" == unreachable || "$refusal" == backoff || "$refusal" == busy
                             || "$refusal" == 'retry deadline has not passed'
                             || "$refusal" == 'the Mac must answer before the run can start' ) ]]; then
@@ -4118,7 +4130,8 @@ placement_once() {
                 if [[ -n "${PINNED_TARGET:-}" ]]; then
                     pinned_target_refuse "$refusal"
                 fi
-                if [[ "${LINT_MAC_FIX:-0}" == 1 ]]; then
+                if [[ "${LINT_MAC_FIX:-0}" == 1 || ( "${LINT_NEEDS_MACOS:-0}" == 1
+                        && "${NEEDS_MACOS:-0}" == 0 ) ]]; then
                     LAST_TARGET_OUTCOME=declined LAST_TARGET_REASON=$refusal
                     status=$LINT_LEFT_QUEUE_STATUS
                     continue
@@ -4235,7 +4248,12 @@ take_local_placement() {
         return "$token_status"
     fi
     record_token_wait
-    if [[ "$CMD" == test ]]; then echo 'verify.sh: running on natedev'; fi
+    if [[ "$CMD" == test ]]; then
+        local destination=natedev
+        if [[ "${NEEDS_THIS_HOST:-0}" == 1 ]]; then destination='this host'; fi
+        # The EXIT trap sees the preceding status if this write gets SIGPIPE.
+        printf 'verify.sh: running on %s\n' "$destination"
+    fi
     export BUILDLOG_SELECTED_LOCAL_GRANT="$PLACEMENT_GRANT_FILE"
     export BUILDLOG_PLACEMENT_FILE="$PLACEMENT_ASSIGNMENT_FILE"
 }
@@ -4245,7 +4263,7 @@ route_test() {
     while IFS=$'\t' read -r name eligibility reason settings platform; do
         if [[ "$eligibility" == excluded && "$settings" != - && "$platform" == macos && "${natedev_followup:-0}" == 0 ]]; then
             BUILDLOG_MAC=declined
-            if [[ "$LOCAL_ONLY" == 0 && "$MAC_ONLY" == 0 ]]; then
+            if [[ "${NEEDS_THIS_HOST:-0}" == 0 && "${NEEDS_MACOS:-0}" == 0 ]]; then
                 BUILDLOG_MAC_REASON=$reason
                 export BUILDLOG_LOCAL_REASON="$reason"
             fi
@@ -4300,7 +4318,7 @@ route_test() {
             require_nextest
         fi
         collect_routing_wait
-        if [[ "$MAC_ONLY" == 1 ]] && cache_lookup; then exit "$LOOKUP_STATUS"; fi
+        if [[ "${NEEDS_MACOS:-0}" == 1 ]] && cache_lookup; then exit "$LOOKUP_STATUS"; fi
         if [[ "$PLACEMENT_PROVIDER" == local ]]; then
             if [[ -n "${HOLD_WAIT_DIR:-}" && -s "$HOLD_WAIT_DIR/ssh-reservation.identity" ]]; then
                 release_wait_claim || return $?
@@ -4409,7 +4427,7 @@ route_test() {
             return "$LINT_LEFT_QUEUE_STATUS"
         fi
         last_decline=${LAST_TARGET_REASON:-}
-        if (( admission == 10 )) && [[ "$STEP_ASSIGNED_PLATFORM" == macos \
+        if (( admission == 10 )) && [[ "${NEEDS_MACOS:-0}" == 0 && "$STEP_ASSIGNED_PLATFORM" == macos \
                 && ( "$last_decline" == busy || "$last_decline" == blocked ) \
                 && "$wait_reason" != "$last_decline" ]]; then
             printf "verify.sh: waiting for the Mac (%s) or natedev's release.\n" "$last_decline" >&2
@@ -4420,13 +4438,17 @@ route_test() {
                 && ( "$PINNED_TARGET" != mac || "${LAST_TARGET_REASON:-}" != unreachable ) ]]; then
             pinned_target_refuse "${LAST_TARGET_REASON:-runner}"
         fi
-        if [[ "$MAC_ONLY" == 1 && "${LAST_TARGET_REASON:-}" != busy && "${LAST_TARGET_REASON:-}" != unreachable ]]; then
+        if [[ "${NEEDS_MACOS:-0}" == 1 && "${LAST_TARGET_REASON:-}" != busy && "${LAST_TARGET_REASON:-}" != unreachable ]]; then
             mac_only_refuse "${LAST_TARGET_REASON:-runner}"
         fi
         if [[ "$STEP_ASSIGNED_PLATFORM" == macos && "$last_decline" == busy \
                 && -n "$BUILDLOG_MAC_HOLDER" && "$BUILDLOG_MAC_HOLDER" != "$wait_holder" ]]; then
-            echo 'verify.sh: the Mac is busy.' >&2
-            printf 'verify.sh: Mac holder: %s.\n' "$BUILDLOG_MAC_HOLDER" >&2
+            if [[ "${NEEDS_MACOS:-0}" == 1 ]]; then
+                printf 'verify.sh: The macOS target is busy. Holder: %s.\n' "$BUILDLOG_MAC_HOLDER" >&2
+            else
+                echo 'verify.sh: the Mac is busy.' >&2
+                printf 'verify.sh: Mac holder: %s.\n' "$BUILDLOG_MAC_HOLDER" >&2
+            fi
             wait_holder=$BUILDLOG_MAC_HOLDER
         fi
         if [[ "${LAST_TARGET_REASON:-}" == source_changed ]]; then
@@ -4560,7 +4582,7 @@ cache_lookup() {
     # A shared lint record cannot show that both platforms passed.
     [[ "$CMD" != lint || ( ! -s "${NATEDEV_FOLLOWUP_FILE:-}" && "${LINT_USED_DUAL_JUDGMENT:-0}" == 0 ) ]] || return 1
     # The lint key identifies the local cargo-mend binary.
-    if [[ "$CMD" == lint && ( "$MAC_ONLY" == 1 || "${PINNED_TARGET:-natedev}" != natedev ) ]]; then
+    if [[ "$CMD" == lint && ( "${NEEDS_MACOS:-0}" == 1 || "${PINNED_TARGET:-natedev}" != natedev ) ]]; then
         return 1
     fi
     local record kind record_text first_line host status_line saved_s line outcome="" word recheck_mend=0
@@ -4587,7 +4609,7 @@ cache_lookup() {
         done <<< "$record_text"
         if [[ "$kind" == pass ]]; then
             # Pass records must match the requested host.
-            if [[ ( "$LOCAL_ONLY" == 1 && "$host" == mac ) || ( "$MAC_ONLY" == 1 && "$host" != mac ) ]]; then
+            if [[ ( "${NEEDS_THIS_HOST:-0}" == 1 && "$host" == mac ) || ( "${NEEDS_MACOS:-0}" == 1 && "$host" != mac ) ]]; then
                 continue
             fi
             outcome=reused word=PASS
@@ -4641,7 +4663,7 @@ build_seconds() {
 # (VERDICT_KEY; lint's rewrites are part of it), before the token is released
 # so a peer queued on the same call finds it. A record replaces the other kind
 # on the same tree. A third word `mac` marks a pass the Mac ran (`host=mac`),
-# which a --local call does not reuse. Fails when there is nothing to record,
+# which a --this-host call does not reuse. Fails when there is nothing to record,
 # or when the tree has changed since that verdict.
 # The time in the user's zone setting, with its label; UTC (labeled) when the setting cannot be read.
 user_clock() {
@@ -4801,7 +4823,7 @@ hold_interrupted() {
     if [[ -n "$HOLD_WAITER_PID" ]]; then
         # A background Bash sleep inherits ignored INT. End that waiter with
         # TERM for every caller signal; keep the caller's status in the record.
-        if [[ "$MAC_ONLY" == 1 ]]; then signal_name=TERM; fi
+        if [[ "${NEEDS_MACOS:-0}" == 1 ]]; then signal_name=TERM; fi
         collect_child "$HOLD_WAITER_PID" "$signal_name"
     fi
     # interrupt_hold_wait stops a placement request before it starts a new helper.
@@ -4814,7 +4836,7 @@ trap 'hold_interrupted INT 130' INT
 trap 'hold_interrupted TERM 143' TERM
 trap 'hold_interrupted HUP 129' HUP
 initialize_step_record
-if [[ "$MAC_ONLY" == 0 ]] && cache_lookup; then
+if [[ "${NEEDS_MACOS:-0}" == 0 ]] && cache_lookup; then
     exit "${LOOKUP_STATUS}"
 fi
 if [[ "$CMD" == test ]]; then compose_nextest_args; fi
@@ -5471,7 +5493,7 @@ build_hold_wait_local() {
 
 # Again before the first step: a peer running this same call on this tree may
 # have recorded its result since the first lookup.
-if [[ "$MAC_ONLY" == 0 ]] && cache_lookup --after-wait; then
+if [[ "${NEEDS_MACOS:-0}" == 0 ]] && cache_lookup --after-wait; then
     if ! release_token && (( LOOKUP_STATUS == 0 )); then
         LOOKUP_STATUS=1
     fi
@@ -5844,10 +5866,10 @@ lint_fix_tree_key() {
 # Each machine compiles only its own cfg code, so a clippy failure is cleared
 # only by a pass on the machine that found it.
 invoke_judging_clippy() {
-    local LOCAL_ONLY=${LOCAL_ONLY:-0} LOCAL_REASON=${LOCAL_REASON:-} STEP_FORCE_MAC=${STEP_FORCE_MAC:-0} status=0
+    local NEEDS_THIS_HOST=${NEEDS_THIS_HOST:-0} LOCAL_REASON=${LOCAL_REASON:-} LINT_NEEDS_MACOS=${LINT_NEEDS_MACOS:-0} status=0
     case "$LINT_HELD_CLIPPY_TARGET" in
-        natedev) LOCAL_ONLY=1 LOCAL_REASON='clippy failed on natedev before the lint repair' STEP_FORCE_MAC=0 ;;
-        mac) STEP_FORCE_MAC=1 ;;
+        natedev) NEEDS_THIS_HOST=1 LOCAL_REASON='clippy failed on natedev before the lint repair' LINT_NEEDS_MACOS=0 ;;
+        mac) LINT_NEEDS_MACOS=1 ;;
     esac
     invoke_clippy "$@" || status=$?
     if (( status == 0 )) && [[ -n "$LINT_HELD_CLIPPY_TARGET" && "${BUILDLOG_TARGET:-}" != "$LINT_HELD_CLIPPY_TARGET" \
@@ -5925,7 +5947,7 @@ run_lint_judgment() {
 
 judge_formatted_mac_fix() {
     # The fix pass judged the Mac copy before natedev formatted the returned files.
-    local PINNED_TARGET=$1 LINT_MAC_FIX=0
+    local LINT_NEEDS_MACOS=1 LINT_MAC_FIX=0
     lint_compile_judgment || return $?
     PINNED_TARGET="" run_natedev_followup lint_compile_judgment
 }
@@ -5941,7 +5963,7 @@ lint_compile_judgment() {
 # The Mac runs mend --fix and then clippy on its copy in one run. offload.py
 # returns fixes only if the worktree still matches the copied tree.
 run_mac_lint_fix() {
-    local STEP_FORCE_MAC=1 LINT_MAC_FIX=1 fix_status=0 fix_target
+    local LINT_NEEDS_MACOS=1 LINT_MAC_FIX=1 fix_status=0
     local followup=0 source
     MAC_FIX_RESULT=""
     echo 'verify.sh: mend found findings on the Mac; running the fix pass there.'
@@ -5958,7 +5980,6 @@ run_mac_lint_fix() {
         echo 'verify.sh: the Mac fix pass did not finish; natedev repairs the tree.'
         return 1
     fi
-    fix_target=$BUILDLOG_TARGET
     if needs_natedev_followup; then followup=1; fi
     # Format the returned files with natedev's rustfmt, then judge this tree.
     lint_copy_begin
@@ -5966,7 +5987,7 @@ run_mac_lint_fix() {
     lint_copy_return || exit 1
     if (( followup )); then
         source=$(current_coverage_source) || coverage_source_unavailable
-        judge_coverage_tree "$source" judge_formatted_mac_fix "$fix_target" || exit "$?"
+        judge_coverage_tree "$source" judge_formatted_mac_fix || exit "$?"
     fi
     if [[ -n "${RUN_LOG}" ]]; then
         set_verdict_keys
@@ -5975,7 +5996,7 @@ run_mac_lint_fix() {
 }
 
 run_lint_held_sequence() {
-    local STEP_FORCE_MAC=${1:-0}
+    local LINT_NEEDS_MACOS=${1:-0}
     LINT_HELD_CLIPPY_FAILED=0
     # Format locally; the Mac judges the resulting tree without fixes.
     lint_copy_begin
@@ -6257,7 +6278,7 @@ case "$CMD" in
         fi
         ;;
     final)
-        if [[ -n "$PINNED_TARGET" || "$MAC_ONLY" == 1 || "$LOCAL_ONLY" == 1 ]]; then
+        if [[ -n "$PINNED_TARGET" || "${NEEDS_MACOS:-0}" == 1 || "${NEEDS_THIS_HOST:-0}" == 1 ]]; then
             (
                 [[ -z "${VERIFY_EXIT_STDERR_FD:-}" ]] || close_verify_exit_stderr
                 VERIFY_PY_HELPER=FINAL_CLEAN_TREE_PY exec "$PY" -c '

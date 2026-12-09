@@ -113,7 +113,7 @@ class RestartFixture(ProofHost, ProofClock):
         number = len(self.tests)
         if number >= 2 and not self.restarted:
             raise AssertionError("the proof submitted a new test before the restart")
-        identity = (NativeVerifyCall(f"verify test --mac 'Mac restart proof {number}'")
+        identity = (NativeVerifyCall(f"verify test --macos 'Mac restart proof {number}'")
                     if command.target == "mac" else execution_identity.RunIdentity(number + 1, str(number)))
         result = SubmittedTest(command.target, identity, TestLifetime(lambda: self.status(number)))
         self.tests.append(result)
@@ -164,7 +164,7 @@ class RestartFixture(ProofHost, ProofClock):
         )
         owner = test.identity
         if isinstance(owner, NativeVerifyCall):
-            call = "verify test --mac 'Another request'" if self.failure == "unrelated-native" else owner.text
+            call = "verify test --macos 'Another request'" if self.failure == "unrelated-native" else owner.text
             return replace(row, verify=admission_records.VerifyCall("test", call, 1, 1))
         start_time = "different-start" if self.failure == "unrelated-guest" else owner.start_time
         return replace(row, owner_run=LiveBuildRun(owner.pid, start_time, 0))

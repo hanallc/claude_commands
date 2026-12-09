@@ -253,12 +253,9 @@ Your text to nate while he is away follows this import:
     let a showrunner give the Mac to a unit with a hold.
     On his request, run `/build:mac block <why> [hours N]` with his quoted
     words in `<why>`, or direct the unit to run it.
-    Tests skip a held Mac by themselves,
-    `/build:status` shows the hold, and it ends at its expiry. Never tell
-    units "make no Mac claim" or to run tests with `--local`: nothing records
-    that, and nothing ends it. On 2026-10-18 such a ruling, a day old, kept a
-    unit's tests waiting on a held natedev while the Mac was free. `verify.sh`
-    refuses a `--local` reason that names a reservation (user, 2026-10-18).
+    Tests skip a held Mac. `/build:status` shows the hold and its expiry.
+    Never tell units to avoid the Mac to reserve it.
+    `verify.sh` refuses a reservation reason for `--this-host`.
   - **Your wrap holds while a lower showrunner still runs** and reports to
     you: its showrunner wraps first, or you detach it
     (`showrunners.py detach <child>`). Once it runs, wrap removes your link

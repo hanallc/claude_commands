@@ -1,4 +1,4 @@
-"""Only a showrunner session can ask the queue for a run on named machines (List 845).
+"""Only a producer session can ask the queue for a run on named machines (List 845, List 2602).
 
 The kernel names the peer process of each request. The service walks the parent
 chain from that process to the Claude session that started it, and the staff
@@ -30,27 +30,31 @@ CODEX_PROCESS_PREFIX = "codex"
 DETACHED_RECORD_ENVIRONMENT = "UNIT_DETACHED_RECORD"
 # The Mac queue route passes List 845 only from this tree's mac_queue_run.py. The live service runs from the installed tree.
 MAC_QUEUE_RUN = Path(__file__).resolve().parents[1] / "mac_test" / "mac_queue_run.py"
-# Only the nightly timer runs the Mac queue route with no showrunner. A session process is never in its cgroup.
+# Only the nightly timer runs the Mac queue route with no producer. A session process is never in its cgroup.
 NIGHTLY_SERVICE = f"{NIGHTLY_UNIT}.service"
 # Python options that take the next word as their value.
 _PYTHON_VALUE_OPTIONS = frozenset("WX")
 
 
 @dataclass(frozen=True)
-class ShowrunnerCaller:
-    """A showrunner session started the request."""
+class ProducerCaller:
+    """A producer session started the request."""
 
     name: str
 
 
 @dataclass(frozen=True)
-class NotShowrunner:
-    """No showrunner session is proved for the request."""
+class NotProducer:
+    """No producer session is proved for the request.
+
+    member_id names the caller's staff row when the chain proves one; a producer permission can be held by it (List 2602).
+    """
 
     reason: str
+    member_id: str = ""
 
 
-type CallerRole = ShowrunnerCaller | NotShowrunner
+type CallerRole = ProducerCaller | NotProducer
 type MemberReader = Callable[[str], staff.StaffRow | None]
 
 
@@ -73,9 +77,9 @@ def requested_machines(request: wire.Request) -> tuple[str, ...]:
     return ()
 
 
-def refusal(machines: tuple[str, ...], role: NotShowrunner) -> str:
-    return (f"{wire.NAMED_MACHINES_RULE} This run names {', '.join(machines)}, and the caller is {role.reason}. "
-            + "Drop the machine names to use the configured machines, or ask your showrunner for this run.")
+def refusal(machines: tuple[str, ...], role: NotProducer) -> str:
+    return (f"{wire.NAMED_MACHINES_RULE} Only a producer can authorize a named machine; ask your producer. "
+            + f"This run names {', '.join(machines)}, and the caller is {role.reason}.")
 
 
 def _process_stat(proc: Path, pid: int) -> _ProcessStat | None:
@@ -106,10 +110,10 @@ def _session_id(sessions: Path, pid: int, start: str) -> str:
 
 def _role(row: staff.StaffRow | None, missing: str) -> CallerRole:
     if row is None:
-        return NotShowrunner(missing)
-    if row.kind != "showrunner":
-        return NotShowrunner(f"the {row.kind} {row.name}")
-    return ShowrunnerCaller(row.name)
+        return NotProducer(missing)
+    if row.kind != "producer":
+        return NotProducer(f"the {row.kind} {row.name}", str(row.id))
+    return ProducerCaller(row.name)
 
 
 def _environment_value(proc: Path, pid: int, name: str) -> str:
@@ -125,15 +129,15 @@ def _detached_role(proc: Path, chain: dict[int, str], owner: MemberReader) -> Ca
     """The staff row of the detached run whose supervisor is on this chain."""
     path = next(filter(None, (_environment_value(proc, pid, DETACHED_RECORD_ENVIRONMENT) for pid in chain)), "")
     if not path:
-        return NotShowrunner("no Claude session on its process chain")
+        return NotProducer("no Claude session on its process chain")
     try:
         record = detached_run_record.read_detached_record_if_present(Path(path))
     except (SystemExit, worker_lifecycle.WorkerStateUnreadable):
         record = None
     if record is None:
-        return NotShowrunner("a detached run with no readable run record")
+        return NotProducer("a detached run with no readable run record")
     if chain.get(record["pid"]) != record.get("supervisor_started"):
-        return NotShowrunner("a detached run whose supervisor is not on its process chain")
+        return NotProducer("a detached run whose supervisor is not on its process chain")
     return _role(owner(record["staff_id"]), "a detached run with no staff row")
 
 
@@ -212,15 +216,15 @@ def caller_role(pid: int, *, proc: Path, sessions: Path, member: MemberReader, o
     while current > 1 and current not in chain:
         process = _process_stat(proc, current)
         if process is None:
-            return NotShowrunner("a process that is gone or unreadable")
+            return NotProducer("a process that is gone or unreadable")
         chain[current] = process.start
         if process.name.startswith(CODEX_PROCESS_PREFIX):
-            return NotShowrunner("a Codex worker")
+            return NotProducer("a Codex worker")
         try:
             session = _session_id(sessions, current, process.start)
         except (OSError, ValueError) as error:
             # A failed read refuses this caller only; the service keeps serving.
-            return NotShowrunner(f"unproved: the session registry is unreadable ({error})")
+            return NotProducer(f"unproved: the session registry is unreadable ({error})")
         if session:
             return _role(member(session), "a session with no staff row")
         current = process.parent
@@ -232,6 +236,6 @@ def local_caller_role(pid: int, proc: Path) -> CallerRole:
     try:
         members = staff.local_snapshot()
     except staff.StaffUnreadable as error:
-        return NotShowrunner(f"unproved: the staff record is unreadable ({error})")
+        return NotProducer(f"unproved: the staff record is unreadable ({error})")
     return caller_role(pid, proc=proc, sessions=sessions_directory(), member=members.by_current_session,
                        owner=lambda staff_id: members.by_id(staff.StaffId(staff_id)))

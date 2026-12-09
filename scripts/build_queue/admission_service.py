@@ -104,6 +104,8 @@ class ProviderConfiguration:
     files: dict[Path, conf.ConfigurationBytes | OSError] = field(default_factory=dict)
     targets: dict[str, target_config.Target | records.UnregisteredTarget | conf.Unusable] = field(default_factory=dict)
     generations: dict[tuple[str, placement.ProviderSettings], str] = field(default_factory=dict)
+    # The live fixed eligibility of each waiting request, read once per pass (List 2602).
+    fixed_eligibility: dict[str, dict[str, placement.AllowedHost | placement.FixedExclusion]] = field(default_factory=dict)
 
     def registered_target(self, name: str) -> target_config.Target | records.UnregisteredTarget:
         if name not in self.targets:
@@ -1482,6 +1484,7 @@ class ServiceState:
     mac_outages: dict[str, MacOutageFence] = field(default_factory=dict, kw_only=True)
     planned_slots: dict[str, records.BetweenStepsSlot] = field(default_factory=dict, kw_only=True)
     ended_step_plans: dict[str, wire.RunIdentity] = field(default_factory=dict, kw_only=True)
+    machine_permissions: dict[str, wire.MachinePermission] = field(default_factory=dict, kw_only=True)
     pending_guest_cleanup_actions: tuple[str, ...] = field(default=(), kw_only=True)
     guest_reconcile_starts: dict[str, float] = field(default_factory=dict, kw_only=True)
 
@@ -3198,7 +3201,8 @@ class AdmissionServer:
                  job_start_reader: Callable[[wire.Owner], records.CiJobStart] | None = None,
                  scaler_reader: ScalerReader | None = None,
                  caller_role: Callable[[int], named_machines.CallerRole] | None = None,
-                 mac_queue_caller: Callable[[int], bool] | None = None) -> None:
+                 mac_queue_caller: Callable[[int], bool] | None = None,
+                 member_row: Callable[[str], staff.StaffRow | None] | None = None) -> None:
         from scripts.mac_test import offload
 
         state_dir = state_dir.resolve()
@@ -3212,9 +3216,12 @@ class AdmissionServer:
         self.job_start_reader: Callable[[wire.Owner], records.CiJobStart] = (job_start_reader if job_start_reader is not None
             else lambda owner: ci_job_start.read_queue_job_start(owner.pid, owner.start_time, proc.path))
         self.fault: Callable[[str], None] = fault
-        # List 845: a request that names machines needs a showrunner session on the peer's process chain.
+        # List 845: a request that names machines needs a producer session on the peer's process chain.
         self.caller_role: Callable[[int], named_machines.CallerRole] = (caller_role if caller_role is not None
             else lambda pid: named_machines.local_caller_role(pid, proc.path))
+        # List 2602: the staff row that a producer names to hold a machine permission.
+        self.member_row: Callable[[str], staff.StaffRow | None] = (member_row if member_row is not None
+            else lambda reference: staff.local_snapshot().by_member_reference(reference))
         # A Mac queue route passes List 845 only from the nightly service with this tree's mac_queue_run.py on the chain.
         self.mac_queue_caller: Callable[[int], bool] = (mac_queue_caller if mac_queue_caller is not None
             else lambda pid: named_machines.nightly_mac_queue_run(pid, proc=proc.path))
@@ -3315,6 +3322,8 @@ class AdmissionServer:
         self.caller_versions: dict[str, str] = {}
         self.slots: dict[str, records.RunSlot] = {}
         self.ended_step_plans: dict[str, wire.RunIdentity] = {}
+        # List 2602: producer permissions to name machines, by the staff id that holds each one.
+        self.machine_permissions: dict[str, wire.MachinePermission] = {}
         self.progress_history: progress.ProfileHistory = progress.ProfileHistory(state_dir / "progress_profiles")
         self.progress_captures: progress.CaptureReader = progress.CaptureReader(capture_root)
         try:
@@ -3448,6 +3457,8 @@ class AdmissionServer:
             self.run_places = state.run_places
             self.slots.update((key, slot) for key, slot in state.planned_slots.items() if self._run_alive(slot.run))
             self.ended_step_plans = {key: run for key, run in state.ended_step_plans.items() if self._run_alive(run)}
+            self.machine_permissions = {key: permission for key, permission in state.machine_permissions.items()
+                                        if not isinstance(permission.run, wire.RunIdentity) or self._run_alive(permission.run)}
             self.held_places = state.held_places
             self.verify_run_slots = saved_verify_run_slots(state)
             for pending in state.lifecycle_outbox:
@@ -3659,7 +3670,8 @@ class AdmissionServer:
             held_places=self.held_places, placement_replacements=self.placement_replacements,
             mac_outages=self.mac_outages, pending_guest_cleanup_actions=tuple(sorted(self.pending_guest_cleanup_actions)),
             remote_verify_slots=self.remote_verify_slots,
-            planned_slots=self.planned_slots, ended_step_plans=self.ended_step_plans)
+            planned_slots=self.planned_slots, ended_step_plans=self.ended_step_plans,
+            machine_permissions=self.machine_permissions)
         encodings: dict[tuple[str, str], DurableRecordEncoding] = {}
         changed = False
 
@@ -7723,14 +7735,19 @@ done
         result: list[placement.CandidateEligibility] = []
         local_holder: placement.ResourceHolder = placement.ResourceHolderUnknown()
         provider_holders: dict[placement.PlacementDestination, placement.ResourceHolder] = {}
+        current = self._current_fixed_eligibility(request)
         for candidate in request.constraints.candidates:
             destination = candidate.destination
             permitted: placement.HostEligibility = candidate.eligibility
+            # A waiting step keeps the set of places; their fixed eligibility comes from the live configuration.
+            if (destination.provider != "scaler" and isinstance(candidate.settings, placement.ConfiguredProviderSettings)
+                    and (live := current.get(destination.target)) is not None):
+                permitted = live
             selection = request.constraints.selection
             retry = self._target_retry(request, destination, keys)
             if isinstance(selection, placement.PinnedHost) and selection.target != destination.target:
                 permitted = placement.FixedExclusion("another target is pinned")
-            elif isinstance(selection, placement.MacOnlyHost) and destination.target != "mac":
+            elif isinstance(selection, placement.MacOnlyHost) and destination.provider != "mac":
                 permitted = placement.FixedExclusion("only the Mac is selected")
             elif isinstance(retry, placement.EvidenceNeeded):
                 permitted = retry
@@ -7806,6 +7823,21 @@ done
                     _ = self.mac_linux_read_deadlines.pop(pair, None)
             result.append(placement.CandidateEligibility(destination, permitted))
         return self._aws_first(request, tuple(result)), local_holder, provider_holders
+
+    @staticmethod
+    def _current_fixed_eligibility(request: wire.PlacementRequest
+                                   ) -> dict[str, placement.AllowedHost | placement.FixedExclusion]:
+        """Read each target's fixed eligibility from the live configuration once per pass (List 2602)."""
+        if request.identity.gate_targets is not None:
+            # A gate builds each candidate pinned and reads its own switches each pass (with_current_gate_targets).
+            return {}
+        cache = _provider_configuration().fixed_eligibility
+        if (current := cache.get(request.episode)) is None:
+            from scripts.build_targets.build_targets import current_fixed_eligibility
+
+            current = cache[request.episode] = current_fixed_eligibility(
+                request.constraints, request.route, local_from_configuration=request.local_from_configuration)
+        return current
 
     @staticmethod
     def _current_gate_targets(request: wire.PlacementRequest) -> wire.PlacementRequest:
@@ -9865,7 +9897,7 @@ done
         return [self._placement_status(assignment, check_lifetime=False)]
 
     def _named_machine_refusal(self, request: wire.Request, connection: Connection | NoConnection) -> str:
-        """Refuse named machines unless the peer's process chain proves a showrunner session."""
+        """Refuse named machines unless the peer's process chain proves a producer session."""
         if isinstance(connection, NoConnection) or not (machines := named_machines.requested_machines(request)):
             return ""
         pid, _, _ = struct.unpack("3i", connection.socket.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
@@ -9873,7 +9905,78 @@ done
                 and self.mac_queue_caller(pid)):
             return ""
         role = self.caller_role(pid)
-        return named_machines.refusal(machines, role) if isinstance(role, named_machines.NotShowrunner) else ""
+        if not isinstance(role, named_machines.NotProducer) or self._use_machine_permission(request, machines, role):
+            return ""
+        return named_machines.refusal(machines, role)
+
+    def _permission_unused_seconds(self) -> float | None:
+        configuration = self.last_usable_configuration
+        if not isinstance(configuration, records.MemoryConfig):
+            return None
+        setting = configuration.named_machine_permission
+        return setting.unused_seconds if isinstance(setting, records.NamedMachinePermission) else None
+
+    def _use_machine_permission(self, request: wire.Request, machines: tuple[str, ...],
+                                role: named_machines.NotProducer) -> bool:
+        """True when a producer let this run name these machines; the first run that names them takes the permission."""
+        permission = self.machine_permissions.get(role.member_id) if role.member_id else None
+        if permission is None or not set(machines) <= set(permission.machines):
+            return False
+        run = request.run if isinstance(request, (wire.PlacementRequest, wire.AdmitRequest)) else wire.NO_RUN
+        if isinstance(permission.run, wire.RunIdentity):
+            if run == permission.run:
+                return True
+            if self._run_alive(permission.run):
+                return False
+            del self.machine_permissions[role.member_id]
+            self.persist()
+            return False
+        unused_seconds = self._permission_unused_seconds()
+        if unused_seconds is None or self.clock.now() >= permission.granted_at + unused_seconds:
+            del self.machine_permissions[role.member_id]
+            self.persist()
+            return False
+        if isinstance(run, wire.RunIdentity):
+            self.machine_permissions[role.member_id] = replace(permission, run=run)
+        else:
+            # A step outside a run uses the permission one time.
+            del self.machine_permissions[role.member_id]
+        print(f"memory admission: admitted: {permission.member} names {', '.join(machines)}; "
+              + f"producer {permission.producer} allowed this run: {permission.words}", file=sys.stderr, flush=True)
+        self.persist()
+        return True
+
+    def _grant_machine_permission(self, request: wire.MachinePermissionRequest,
+                                  connection: Connection | NoConnection) -> wire.MachinePermissionGranted | wire.Refused:
+        """A producer lets the next run of one staff member name machines (List 2602)."""
+        unused_seconds = self._permission_unused_seconds()
+        if unused_seconds is None:
+            return wire.Refused(f"the configuration has no {records.NAMED_MACHINE_PERMISSION_KEY}, so no permission was given")
+        words = request.words.strip()
+        machines = tuple(dict.fromkeys(name.strip() for name in request.machines if name.strip()))
+        if not words or not machines:
+            return wire.Refused("a machine permission needs a staff member, at least one machine and the reason in words")
+        if isinstance(connection, NoConnection):
+            return wire.Refused("a machine permission needs a local connection")
+        pid, _, _ = struct.unpack("3i", connection.socket.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+        role = self.caller_role(pid)
+        if isinstance(role, named_machines.NotProducer):
+            return wire.Refused(f"only a producer can give a machine permission; the caller is {role.reason}")
+        try:
+            row = self.member_row(request.member)
+        except staff.StaffUnreadable as error:
+            return wire.Refused(f"the staff record cannot be read, so no permission was given: {error}")
+        if row is None:
+            return wire.Refused(f"no staff member is named {request.member}")
+        if row.kind == "producer":
+            return wire.Refused(f"{row.name} is a producer and needs no permission")
+        now = self.clock.now()
+        self.machine_permissions[str(row.id)] = wire.MachinePermission(
+            str(row.id), row.name, role.name, machines, words, now)
+        print(f"memory admission: producer {role.name} lets the next run of {row.name} name {', '.join(machines)}: {words}",
+              file=sys.stderr, flush=True)
+        self.persist()
+        return wire.MachinePermissionGranted(row.name, machines, now + unused_seconds)
 
     def _authorize(self, request: wire.Request, uid: int) -> str:
         if isinstance(request, (status_wire.PlacementStatusRequest, status_wire.ParentGateTargets)):
@@ -9901,6 +10004,8 @@ done
             return "ending a kept place requires the service account"
         if isinstance(request, wire.ServiceReloadRequest):
             return "a service reload requires the service account"
+        if isinstance(request, wire.MachinePermissionRequest):
+            return "a machine permission requires the service account"
         if isinstance(request, wire.RunWithdrawRequest):
             return "a run withdraw requires the service account"
         if isinstance(request, (wire.BuildHistoryRequest, wire.ViewRequest, wire.ExplainRequest, wire.MineRequest)):
@@ -10182,6 +10287,8 @@ done
             return self._end_kept_place(request)
         if isinstance(request, wire.ServiceReloadRequest):
             return [self._request_reload(request, connection)]
+        if isinstance(request, wire.MachinePermissionRequest):
+            return [self._grant_machine_permission(request, connection)]
         if isinstance(request, wire.RunWithdrawRequest):
             return self._withdraw_run(request)
         if isinstance(request, wire.EndStepPlanRequest):

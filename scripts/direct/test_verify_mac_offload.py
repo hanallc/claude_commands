@@ -9,15 +9,12 @@ from scripts.direct.verify_mac_offload_test_support import VerifyMacOffloadFixtu
 @final
 class VerifyMacOptionValidationTests(VerifyMacOffloadFixture):
     def test_local_flag_requires_a_non_option_reason_before_any_work(self) -> None:
-        expected = (
-            'verify.sh: --local needs a reason: --local "<why this command must run on '
-            'natedev>". Leave it off to run on the Mac.\n'
-        )
+        expected = "verify.sh: --this-host needs a reason. Explain why the command needs this host.\n"
         cases = (
-            ("test", "sample", "--local"),
-            ("test", "sample", "--local", ""),
-            ("test", "sample", "--local", " \t "),
-            ("test", "sample", "--local", "--filter", "alpha"),
+            ("test", "sample", "--this-host"),
+            ("test", "sample", "--this-host", ""),
+            ("test", "sample", "--this-host", " \t "),
+            ("test", "sample", "--this-host", "--filter", "alpha"),
         )
 
         for arguments in cases:
@@ -46,14 +43,14 @@ class VerifyMacOptionValidationTests(VerifyMacOffloadFixture):
             with self.subTest(reason=reason):
                 self.clear_observations()
                 call_count = len(self.call_records())
-                result = self.verify("test", "sample", "--local", reason)
+                result = self.verify("test", "sample", "--this-host", reason)
                 self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
                 self.assertEqual(result.stdout, "")
                 self.assertEqual(
                     result.stderr,
-                    f'verify.sh: --local requires a test that cannot pass on macOS ("{reason}"). '
-                    + "To reserve the Mac, use /build:mac block <why>. Tests skip a held Mac. "
-                    + "/build:status shows the hold. The hold ends at its expiry. Omit --local.\n",
+                    "verify.sh: Explain why the command needs this host. "
+                    + "To reserve a macOS target, use /build:mac block <why>. Tests skip a held target. "
+                    + "/build:status shows the hold. Omit --this-host.\n",
                 )
                 self.assertEqual(self.cargo_events(), [])
                 self.assertEqual(self.runner_events(), [])

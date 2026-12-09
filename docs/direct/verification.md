@@ -16,7 +16,8 @@ Use `test`, `lint`, and `doc` at most once each in a comma list.
 | one integration target alone | `bash ~/.claude/scripts/direct/verify.sh test [<package>] --test <test>` |
 | only the tests whose name contains `<name>`, while iterating | `bash ~/.claude/scripts/direct/verify.sh test [<package>] --filter <name> [--filter <name> …]` |
 | only ignored tests, with optional name filters | `bash ~/.claude/scripts/direct/verify.sh test [<package>] [--filter <name> …] --run-ignored only` |
-| a test that cannot pass on macOS | `bash ~/.claude/scripts/direct/verify.sh test [<package>] --local "<why it cannot pass on macOS>"` |
+| a test that requires macOS | `bash ~/.claude/scripts/direct/verify.sh test [<package>] --macos "<why it needs macOS>"` |
+| a test that requires this Linux host | `bash ~/.claude/scripts/direct/verify.sh test [<package>] --this-host "<why it cannot pass on macOS>"` |
 | phase lint checks under <PhaseChecks/> | `bash ~/.claude/scripts/direct/verify.sh lint [<package>] [--check]` |
 | staged workspace rustdoc | `bash ~/.claude/scripts/direct/verify.sh doc [<package>]` |
 | example checks | `bash ~/.claude/scripts/direct/verify.sh example [<package>] [--name <name>]` |
@@ -28,7 +29,8 @@ Use `test`, `lint`, and `doc` at most once each in a comma list.
 The call must match a test. It never supplies a full package pass.
 Omit the package to select named tests across two packages in one call.
 
-`--gpu-tests only` limits nextest to Hana's GPU groups and to GPU targets.
+`--gpu-tests only` selects Hana's GPU groups and asks the queue for a GPU.
+A GPU test with `--macos` asks the queue for both macOS and a GPU.
 `--gpu-tests none` selects the other tests and keeps the usual target order.
 Both modes combine with the current test selection and have separate saved results.
 On `final`, the flag applies only to nextest.
@@ -48,8 +50,10 @@ prevents a saved pass. `--tree` requires `--saved`.
 Builds can run on any eligible target. A remote build prints `binary: <target>:<path>`.
 A build under `copies.py run` compiles in a numbered copy and prints the copy's binary.
 The next build in that copy can replace the file.
-Use `--local "<why>"` for a Linux-only test or a binary that must run on natedev.
-Name the Linux requirement or the local launch. The command refuses a reservation reason.
+Use `--macos "<why>"` when a step requires macOS.
+Use `--this-host "<why>"` when a step must run on the host that starts the call.
+Give the requirement as the reason. Omit the flag if the reason is a reservation.
+Only a producer session can name a machine with `--target <name>`. A unit asks its producer.
 Use `/build:mac block <why>` for a Mac hold only on Nate's explicit request.
 Before CI, either machine can run tests, including gate jobs.
 

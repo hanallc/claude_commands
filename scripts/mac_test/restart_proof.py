@@ -223,7 +223,7 @@ print(hardware, boot.strip())
         if command.target == "mac-linux":
             environment["BUILDLOG_GATE_TARGETS"] = command.target
         else:
-            argv = (*argv, "--mac", f"Mac restart proof {uuid4().hex}")
+            argv = (*argv, "--macos", f"Mac restart proof {uuid4().hex}")
         process = subprocess.Popen(argv, cwd=command.repo, env=environment, start_new_session=True,
                                    stdin=subprocess.DEVNULL)
         _ = cleanup.callback(process_group.stop_process_group, process)
@@ -468,7 +468,7 @@ def main(argv: Sequence[str]) -> int:
     args = ProofArguments()
     _ = parser.parse_args(argv, namespace=args)
     role = named_machines.local_caller_role(os.getpid(), Path("/proc"))
-    if isinstance(role, named_machines.NotShowrunner):
+    if isinstance(role, named_machines.NotProducer):
         print(f"FAIL start queue authority: {named_machines.refusal(('mac-linux',), role)}", file=sys.stderr)
         return 1
     try:

@@ -130,9 +130,9 @@ class VerifyBuildKeyTests(support.VerifyLintScopeFixture):
         self.environment["VERIFY_STATE_DIR"] = str(self.root / "verify-state")
         for arguments in (("--gpu-tests", "none"), ("--gpu-tests", "only"), ()):
             with self.subTest(arguments=arguments):
-                first = self.verify("test", "sample", "--local", "requires Linux kernel", *arguments)
+                first = self.verify("test", "sample", "--this-host", "requires Linux kernel", *arguments)
                 self.assertNotIn("PASS (recorded)", first.stdout)
-                repeat = self.verify("test", "sample", "--local", "requires Linux kernel", *arguments)
+                repeat = self.verify("test", "sample", "--this-host", "requires Linux kernel", *arguments)
                 self.assertIn("PASS (recorded)", repeat.stdout, repeat.stdout + repeat.stderr)
         final = self.verify("final", "--gpu-tests", "none")
         self.assertIn("final pass recorded", final.stdout)

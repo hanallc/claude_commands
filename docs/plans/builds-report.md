@@ -203,7 +203,7 @@ Method (side A and side B 1 already ran this way; keep it):
 1. Use one shared clone of hana origin/main 72d2c08da9bdbc295f7a36af216e01941b582371. The source checkout stays unchanged.
 2. Side A keeps `[workspace.metadata.dev] features = ["hana/dynamic_linking"]` in the root manifest. Side B removes only that activation.
 3. Side A builds into `dylib_ab/target-a`, side B into `dylib_ab/target-b`, through `CARGO_TARGET_DIR`. Cold means an empty target folder; compiler and download caches stay.
-4. Run each verify.sh call with `--local`, `--no-cache` and the measurement reason, on natedev only.
+4. Run each verify.sh call with `--this-host`, `--no-cache` and the measurement reason, on natedev only.
 5. Record wall, build, test, wait and load per run. Exclude an interrupted run.
 6. Each incremental run alternates adding and removing one comment in `crates/hana/src/environment/constants.rs`, a leaf module of the hana binary. Both sides use the same edit sequence; side B starts from the original file.
 7. The completed runs are in `report-unit-dylib-ab.md` at the worktree root. Read it first and run only the missing runs.

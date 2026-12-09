@@ -73,12 +73,12 @@ CMD=test
 VERIFY_CALL_ENVIRONMENT=()
 parse_routing_arguments "$@"
 set -- "${ARGS[@]}"
-printf '%s\\n' "$MAC_ONLY" "$MAC_REASON" "$LOCAL_ONLY" "$NO_CACHE" "$PINNED_TARGET" "$@"
+printf '%s\\n' "$NEEDS_MACOS" "$MAC_REASON" "$NEEDS_THIS_HOST" "$NO_CACHE" "$PINNED_TARGET" "$@"
 '''
         with tempfile.TemporaryDirectory() as directory:
             accepted = subprocess.run(
                 ["bash", "--noprofile", "--norc", "-c", script, "parser-test",
-                 "--mac", "macOS graphics", "--no-cache", "sample", "exact test"],
+                 "--macos", "macOS graphics", "--no-cache", "sample", "exact test"],
                 env=verify_test_environment(),
                 cwd=directory, capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS,
             )
@@ -87,24 +87,24 @@ printf '%s\\n' "$MAC_ONLY" "$MAC_REASON" "$LOCAL_ONLY" "$NO_CACHE" "$PINNED_TARG
                              ["1", "macOS graphics", "0", "1", "", "sample", "exact test"])
             self.assertEqual(accepted.stderr, "")
             refused = subprocess.run(
-                ["bash", "--noprofile", "--norc", "-c", script, "parser-test", "sample", "--mac"],
+                ["bash", "--noprofile", "--norc", "-c", script, "parser-test", "sample", "--macos"],
                 env=verify_test_environment(),
                 cwd=directory, capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS,
             )
             self.assertEqual(refused.returncode, 2)
             self.assertEqual(refused.stdout, "")
             self.assertEqual(refused.stderr,
-                             'verify.sh: --mac needs a reason: --mac "<why this command must run on macOS>".\n')
+                             'verify.sh: --macos needs a reason. Explain why the command needs macOS.\n')
 
     def test_routing_parser_uses_the_shared_value_declaration(self) -> None:
         parser = shell_functions(Path(__file__).with_name("verify.sh"),
                                  "verify_option_takes_value", "parse_routing_arguments")
         routing_options = {
             "--target": ("natedev", ()),
-            "--mac": ("macOS graphics", ()),
-            "--local": ("Linux API", ()),
-            "--env": ("COLOR", ("--mac", "macOS graphics")),
-            "--fetch": ("target/shots", ("--mac", "macOS graphics")),
+            "--macos": ("macOS graphics", ()),
+            "--this-host": ("Linux API", ()),
+            "--env": ("COLOR", ("--macos", "macOS graphics")),
+            "--fetch": ("target/shots", ("--macos", "macOS graphics")),
             "--outside-daily-limit": ("Nate approved this run", ("--target", "hana-gpu")),
             "--gpu-tests": ("only", ()),
         }
@@ -112,7 +112,8 @@ printf '%s\\n' "$MAC_ONLY" "$MAC_REASON" "$LOCAL_ONLY" "$NO_CACHE" "$PINNED_TARG
             "--tree", "--test", "--name", "--run-ignored", "--features", "--filter", "--bin", "--example",
             "--box-type", "--region",
         }
-        self.assertEqual(verify_value_options(), routing_options.keys() | command_options)
+        retired_options = {"--mac", "--local"}
+        self.assertEqual(verify_value_options(), routing_options.keys() | command_options | retired_options)
         script = parser + r'''
 set -eu
 CMD=test
@@ -128,7 +129,7 @@ printf '%s\n' "${ARGS[@]}"
             _ = subprocess.run(["git", "init", "-q", directory], env=environment,
                                check=True, timeout=TEST_HANG_GUARD_SECS)
             _ = (Path(directory) / ".gitignore").write_text("target/\n")
-            for flag in sorted(verify_value_options()):
+            for flag in sorted(verify_value_options() - retired_options):
                 with self.subTest(flag=flag):
                     value, other_flags = routing_options.get(flag, ("value", ()))
                     words = (flag, value, *other_flags)
@@ -164,7 +165,7 @@ VERIFY_START_DIR=$1
 CMD=$2
 shift 2
 read_gpu_test_options "$CMD" "$@"
-if [[ -n "$GPU_TEST_MODE" ]]; then read_gpu_test_config "$GPU_TEST_MODE" "$GPU_TEST_PIN"; fi
+if [[ -n "$GPU_TEST_MODE" ]]; then read_gpu_test_config "$GPU_TEST_MODE" "$PINNED_TARGET"; fi
 parse_command_arguments "$@"
 if [[ "$CMD" == test ]]; then
     compose_nextest_args

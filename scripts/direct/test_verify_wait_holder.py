@@ -854,7 +854,7 @@ if "--assignment-file" in arguments:''', 1)
         _ = self.claim(claim, FIRST_SESSION)
         free = self.fixture.root / "mac-free"
         self.fixture.environment.update({"TEST_RUNNER_BUSY_UNTIL": str(free), "TEST_RUNNER_BUSY_REASON": "busy"})
-        process = self.start("test", "sample", "--mac", "holder test", "--no-cache")
+        process = self.start("test", "sample", "--macos", "holder test", "--no-cache")
         rows = self.pause(process, 1, first)
         self.assertIn(first, recorded_holders(rows))
         _ = self.claim(claim, NEXT_SESSION)

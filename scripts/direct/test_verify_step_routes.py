@@ -46,10 +46,10 @@ invoke_clippy_fix -p sample
         script = shell_functions(Path(__file__).with_name("verify.sh"), "format_verify_call")
         script += r'''
 set -eu
-format_verify_call --session-dir '/private/worker session' final sample --local 'creates a Linux install'
+format_verify_call --session-dir '/private/worker session' final sample --this-host 'creates a Linux install'
 printf '%s\n' "$VERIFY_CALL_TEXT"
 '''
-        self.assertEqual(self.run_shell(script).strip(), "verify final sample --local 'creates a Linux install'")
+        self.assertEqual(self.run_shell(script).strip(), "verify final sample --this-host 'creates a Linux install'")
 
 
 class VerifyStepRoutesTests(VerifyStepRoutesFixture):
@@ -123,7 +123,7 @@ class VerifyStepRoutesTests(VerifyStepRoutesFixture):
         self.assert_removed()
 
     def test_natedev_only_waits_for_release_before_running(self) -> None:
-        # A check is natedev_only only through --local; linux_only never keeps a check off the Mac.
+        # A check is natedev_only only through --this-host; linux_only never keeps a check off the Mac.
         self.fixture.environment["TEST_MAC_ALLOWED"] = "0"
         admission = caller_admission(self.fixture, self.fixture.root, self.fixture.environment)
         previous = admission.server.handle_request
@@ -136,11 +136,11 @@ class VerifyStepRoutesTests(VerifyStepRoutesFixture):
             return previous(request, connection)
 
         with mock.patch.object(admission.server, "handle_request", side_effect=handle):
-            result = self.run_verify("check", "sample", "--local", "creates a Linux install")
+            result = self.run_verify("check", "sample", "--this-host", "creates a Linux install")
         self.assertTrue(submitted)
         self.assertTrue(all(request.route == target_config.LocalRequired("creates a Linux install")
                             for request in submitted))
-        facts = records.VerifyCall("check", "verify check sample --local 'creates a Linux install'", 1, 1)
+        facts = records.VerifyCall("check", "verify check sample --this-host 'creates a Linux install'", 1, 1)
         self.assertTrue(all(request.identity.verify == facts for request in submitted))
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         commands = [cast(dict[str, object], json.loads(line))["command"] for line in self.events.read_text().splitlines()]

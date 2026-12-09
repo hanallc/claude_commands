@@ -863,7 +863,7 @@ placement_once
             _ = self.queue.run_pass()
             first_request = len(self.requests)
             first_reply = len(self.replies)
-            step = self.start(("bash", verify, "check", "sample", "--local", "fixture"))
+            step = self.start(("bash", verify, "check", "sample", "--this-host", "fixture"))
             wait_until(lambda: step.poll() is not None or any(memory_pressure_wait(reply)
                        or isinstance(reply, wire.LocalPlacementGranted) for reply in self.replies[first_reply:]),
                        self.root, processes=(step,))
@@ -1168,12 +1168,12 @@ placement_once
                 self.processes.append(process)
                 return process
             if variant == "mac":
-                remote = 'bash "$VERIFY_SCRIPT" test sample --mac fixture --no-cache'
-                local = 'exec bash "$VERIFY_SCRIPT" test sample --local fixture --no-cache'
+                remote = 'bash "$VERIFY_SCRIPT" test sample --macos fixture --no-cache'
+                local = 'exec bash "$VERIFY_SCRIPT" test sample --this-host fixture --no-cache'
                 command = ("bash", "-c", remote + " && " + local)
                 options = ()
             else:
-                command = ("bash", verify, "test", "sample", "--local", "fixture", "--no-cache")
+                command = ("bash", verify, "test", "sample", "--this-host", "fixture", "--no-cache")
                 options = ()
                 if variant == "env":
                     command = ("env", "MODE=ci", *command)
@@ -1316,7 +1316,7 @@ placement_once
             ''').strip()
         _ = cargo.write_text(cargo.read_text().replace('if arguments[:2] == ["nextest", "run"]:', pause))
         tree = copies.git(tools.root, "rev-parse", "HEAD^{tree}").decode().strip()
-        verify_command = ("bash", str(CHECKOUT / "scripts/direct/verify.sh"), "test", "sample", "--local", "fixture")
+        verify_command = ("bash", str(CHECKOUT / "scripts/direct/verify.sh"), "test", "sample", "--this-host", "fixture")
         with (mock.patch.dict(os.environ, environment),
               socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener):
             listener.bind(str(endpoint))
@@ -1431,7 +1431,7 @@ placement_once
         verify = str(CHECKOUT / "scripts/direct/verify.sh")
         asset = "target/doc/sample/index.html"
         with mock.patch.dict(os.environ, environment):
-            process = self.start(("bash", "-c", 'exec bash "$1" doc sample --local fixture', "verify-doc", verify),
+            process = self.start(("bash", "-c", 'exec bash "$1" doc sample --this-host fixture', "verify-doc", verify),
                                  "--publish", asset)
         output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
         self.assertEqual(process.returncode, 0, output + errors)
@@ -1449,7 +1449,7 @@ placement_once
         environment = self.verify_run_environment(tools)
         environment["UNIT_DETACHED_RUN"] = "1"
         verify = str(CHECKOUT / "scripts/direct/verify.sh")
-        command = 'printf "edited\\n" > "$2" && exec bash "$1" doc sample --local fixture'
+        command = 'printf "edited\\n" > "$2" && exec bash "$1" doc sample --this-host fixture'
         for edited in ("src/lib.rs", "src/untracked.rs"):
             with self.subTest(edited=edited), mock.patch.dict(os.environ, environment):
                 process = self.start(("bash", "-c", command, "verify-doc", verify, edited))
@@ -1468,7 +1468,7 @@ placement_once
         applied = "pub fn applied() {}\n"
         _ = (tools.root / "src/lib.rs").write_text(applied)
         verify = str(CHECKOUT / "scripts/direct/verify.sh")
-        command = 'touch target/ignored && exec bash "$1" doc sample --local fixture'
+        command = 'touch target/ignored && exec bash "$1" doc sample --this-host fixture'
         with mock.patch.dict(os.environ, environment):
             process = self.start(("bash", "-c", command, "verify-doc", verify),
                                  "--apply-uncommitted", str(tools.root))
@@ -1486,7 +1486,7 @@ placement_once
         environment["UNIT_DETACHED_RUN"] = "1"
         verify = str(CHECKOUT / "scripts/direct/verify.sh")
         command = ('git update-index --assume-unchanged -- src/lib.rs && '
-                   + 'printf "edited\\n" > src/lib.rs && exec bash "$1" doc sample --local fixture')
+                   + 'printf "edited\\n" > src/lib.rs && exec bash "$1" doc sample --this-host fixture')
         with mock.patch.dict(os.environ, environment):
             process = self.start(("bash", "-c", command, "verify-doc", verify))
         output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
@@ -1514,7 +1514,7 @@ placement_once
 
         verify = str(CHECKOUT / "scripts/direct/verify.sh")
         with mock.patch.dict(os.environ, environment):
-            process = self.start(("bash", "-c", 'exec bash "$1" doc sample --local fixture', "verify-doc", verify))
+            process = self.start(("bash", "-c", 'exec bash "$1" doc sample --this-host fixture', "verify-doc", verify))
         output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
         self.assertEqual(process.returncode, 77, output + errors)
         self.assertIn("verify.sh: the prepared copy changed during the build. No doc pass was recorded.",
@@ -1555,7 +1555,7 @@ placement_once
             CMD=test PINNED_TARGET=hana-gpu DOC_REPO_TOP=/caller
             VERIFY_COPY_SOURCE=/snapshot VERIFY_COPY_TREE=admitted
             COPIES_STEP_REPOSITORY=/caller
-            STEP_TARGET_TABLE='' MAC_ONLY=0 MAC_PASSED=0
+            STEP_TARGET_TABLE='' NEEDS_MACOS=0 MAC_PASSED=0
             PLACEMENT_COMMAND=(cargo nextest run)
             release_token() { :; }
             admit_verify_run() { :; }
@@ -1804,9 +1804,9 @@ placement_once
         cases: tuple[tuple[tuple[str, ...], placement.HostSelection, target_config.StepRoute], ...] = (
             (("check", "sample"), placement.ConfiguredOrder(), target_config.ANY_ELIGIBLE_TARGET),
             (("build", "sample", "--target", "mac"), placement.PinnedHost("mac"), target_config.PinnedTarget("mac")),
-            (("test", "sample", "--local", "requires Linux eventfd"), placement.ConfiguredOrder(),
+            (("test", "sample", "--this-host", "requires Linux eventfd"), placement.ConfiguredOrder(),
                 target_config.LocalRequired("requires Linux eventfd")),
-            (("test", "sample", "--mac", "requires AppKit"), placement.MacOnlyHost(), target_config.MAC_ONLY),
+            (("test", "sample", "--macos", "requires AppKit"), placement.MacOnlyHost(), target_config.MAC_ONLY),
             (("lint", "sample"), placement.ConfiguredOrder(), target_config.WRITES_TREE),
             (("doc", "sample"), placement.ConfiguredOrder(), target_config.ANY_ELIGIBLE_TARGET),
         )

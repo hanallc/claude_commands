@@ -135,14 +135,14 @@ class VerifyMacOnlyTests(VerifyMacOffloadFixture):
 
     def mac_result(self, *, extra: dict[str, str], fetch: str = "") -> subprocess.CompletedProcess[str]:
         """Run the same result rows through queue placement."""
-        words = ["test", "sample", "--mac", "why", "--no-cache"]
+        words = ["test", "sample", "--macos", "why", "--no-cache"]
         if fetch:
             words.extend(("--fetch", fetch))
         return self.verify(*words, extra=extra)
 
     def routing_result(self) -> subprocess.CompletedProcess[str]:
         """Check caller routing through the real placement command."""
-        return self.verify("test", "sample", "--mac", "needs macOS", "--no-cache")
+        return self.verify("test", "sample", "--macos", "needs macOS", "--no-cache")
 
     def _cargo_reference(self, arguments: tuple[str, ...], environment: dict[str, str]) -> subprocess.CompletedProcess[bytes]:
         argv = ["cargo-reference", *arguments]
@@ -219,14 +219,14 @@ class VerifyMacOnlyTests(VerifyMacOffloadFixture):
                   "UID": str(os.getuid())}
         passed = {**values, "TEST_RUNNER_MAC": "passed", "TEST_RUNNER_STATUS": "0"}
         self.clear_observations()
-        result = self.verify("test", "sample", "--mac", "why", "--env", "SHELLOPTS", "--env", "UID", extra=passed)
+        result = self.verify("test", "sample", "--macos", "why", "--env", "SHELLOPTS", "--env", "UID", extra=passed)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         observed = cast(dict[str, str], json.loads((self.runner_state / "forwarded-environment.json").read_text()))
         self.assertEqual(observed, {**automatic_environment, **values})
         self.assertEqual(len(self.runner_events()), 1)
         self.assertEqual(self.local_runs(), [])
         self.clear_observations()
-        control = self.verify("test", "sample", "--mac", "why", "--no-cache", extra=passed)
+        control = self.verify("test", "sample", "--macos", "why", "--no-cache", extra=passed)
         self.assertEqual(control.returncode, 0, control.stdout + control.stderr)
         self.assertEqual(len(self.runner_events()), 1)
         self.assertEqual(json.loads((self.runner_state / "forwarded-environment.json").read_text()), automatic_environment)
@@ -239,7 +239,7 @@ class VerifyMacOnlyTests(VerifyMacOffloadFixture):
         self.route_waits_through_sleep('#!/bin/sh\n'
             + 'printf "sleeping\\n" > "$TEST_RUNNER_STATE/routing-sleep"\n'
             + f'exec {shlex.quote(real_sleep)} "$1"\n')
-        process = self.start_verify("test", "sample", "--mac", "why", extra={
+        process = self.start_verify("test", "sample", "--macos", "why", extra={
             "TEST_RUNNER_MAC": "declined", "TEST_RUNNER_REASON": "busy",
             "BUILD_TARGETS_POLL_S": "3600"})
         self.addCleanup(self.stop_verify, process)
@@ -268,7 +268,7 @@ class VerifyMacOnlyTests(VerifyMacOffloadFixture):
             return previous(request, connection)
 
         _ = self.enterContext(mock.patch.object(admission.server, "handle_request", side_effect=publish_busy))
-        process = self.start_verify("test", "sample", "--mac", "why", extra={
+        process = self.start_verify("test", "sample", "--macos", "why", extra={
             "TEST_RUNNER_BUSY_UNTIL": str(self.runner_state / "never-free"),
             "TEST_PROVIDER_ALLOW_RUNNER_REFUSALS": "1"})
         self.addCleanup(self.stop_verify, process)
@@ -291,7 +291,7 @@ class VerifyMacOnlyTests(VerifyMacOffloadFixture):
         controls.set_host("mac", placement.AllowedHost())
         output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
         self.assertEqual(process.returncode, 2, output + errors)
-        self.assertIn("verify.sh: test --mac refused: the Mac is blocked (/build:status names the holder and when it lifts); nothing ran on natedev.\n", errors)
+        self.assertIn("verify.sh: test requires macOS. the macOS target is blocked (/build:status shows the hold).\n", errors)
         self.assertEqual(len(self.runner_events()), 2)
         self.assertEqual(self.local_runs(), [])
         self.assertEqual(self.last_call()["mac_reason"], "blocked")
@@ -302,14 +302,14 @@ class VerifyMacOnlyTests(VerifyMacOffloadFixture):
         # Each name is a verify.sh shell binding; one run forwards all of them with a value of its own.
         values = {name: f"original '{name}'\nwith trailing newline\n" for name in names}
         self.clear_observations()
-        result = self.verify("test", "sample", "--mac", "why", *(word for name in names for word in ("--env", name)),
+        result = self.verify("test", "sample", "--macos", "why", *(word for name in names for word in ("--env", name)),
                              extra={**values, "TEST_RUNNER_MAC": "passed", "TEST_RUNNER_STATUS": "0"})
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         observed = cast(dict[str, str], json.loads((self.runner_state / "forwarded-environment.json").read_text()))
         self.assertEqual(observed, {**automatic_environment, **values})
         self.clear_observations()
         previous_calls = self.call_records()
-        results = self.parser_results([("test", "sample", "--mac", "why", "--env", name) for name in names])
+        results = self.parser_results([("test", "sample", "--macos", "why", "--env", name) for name in names])
         for name, refused in zip(names, results, strict=True):
             with self.subTest(unset=name):
                 self.assertEqual(refused.returncode, 2, refused.stdout + refused.stderr)
@@ -321,7 +321,7 @@ class VerifyMacOnlyTests(VerifyMacOffloadFixture):
     def test_busy_then_pass_never_runs_on_natedev(self) -> None:
         self.route_waits_through_sleep()
         free = self.runner_state / "mac-free"
-        process = self.start_verify("test", "sample", "--mac", "needs macOS", extra={
+        process = self.start_verify("test", "sample", "--macos", "needs macOS", extra={
             "TEST_RUNNER_BUSY_UNTIL": str(free), "TEST_RUNNER_MAC": "passed",
             "TEST_RUNNER_STATUS": "0", "TEST_FREE_NOW_FREE": "1",
             "TEST_PAUSE_ROUTING_SLEEP": "1",
@@ -335,7 +335,7 @@ class VerifyMacOnlyTests(VerifyMacOffloadFixture):
         self.assertEqual(self.local_runs(), [])
         self.assertGreaterEqual(sum(key.destination.provider == "mac" for key in self.provider_observations), 2)
         self.assertEqual(len(self.runner_events()), 1)
-        self.assertIn("Mac only (needs macOS)", errors)
+        self.assertIn("macOS required (needs macOS)", errors)
         self.assertEqual(self.last_call()["mac"], "passed_full")
         self.assertEqual(self.routing_record()["target"], "mac")
         self.assertGreater(self.routing_record()["hold_wait_s"], 0)
@@ -368,23 +368,23 @@ class VerifyMacOnlyTests(VerifyMacOffloadFixture):
     def test_policy_refusals_start_nothing(self) -> None:
         result, = self.parser_results([("test", "sample", "--env", "SHOTS")])
         self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
-        self.assertEqual(result.stderr, 'verify.sh: --env and --fetch need --mac "<why>".\n')
+        self.assertEqual(result.stderr, 'verify.sh: --env and --fetch need --macos "<why>".\n')
         self.assertEqual(self.runner_events(), [])
         self.assertEqual(self.cargo_events(), [])
         self.assertEqual(self.call_records(), [])
         cases = (
-            (("final", "--saved", "--mac"), '--mac needs a reason: --mac "<why this command must run on macOS>".'),
-            (("lint", "--mac", "  "), '--mac needs a reason: --mac "<why this command must run on macOS>".'),
-            (("example", "--name", "sample", "--mac", "--filter"), '--mac needs a reason: --mac "<why this command must run on macOS>".'),
-            (("test", "sample", "--test", "case", "--mac", "why", "--local", "requires Linux"), '--mac and --local cannot be used together.'),
-            (("test", "sample", "--fetch", "target/shots"), '--env and --fetch need --mac "<why>".'),
-            (("test", "sample", "--mac", "why", "--env"), '--env : not a variable name.'),
-            (("test", "sample", "--mac", "why", "--env", "1SHOTS"), '--env 1SHOTS: not a variable name.'),
-            (("test", "sample", "--mac", "why", "--env", "UNSET_SHOTS"), '--env UNSET_SHOTS: not set here; set it on the call (NAME=value verify.sh …).'),
-            (("test", "sample", "--mac", "why", "--fetch"), '--fetch needs a folder relative to the repository root, such as target/shots.'),
-            (("test", "sample", "--mac", "why", "--fetch", ""), '--fetch needs a folder relative to the repository root, such as target/shots.'),
-            (("test", "sample", "--mac", "why", "--fetch", "target/a", "--fetch", "target/b"), '--fetch is given twice; name one folder.'),
-            (("test", "sample", "--mac", "why", "--fetch", "src/shots"), '--fetch src/shots: git does not ignore it; name a folder the tests write, such as one under target/.'),
+            (("final", "--saved", "--macos"), '--macos needs a reason. Explain why the command needs macOS.'),
+            (("lint", "--macos", "  "), '--macos needs a reason. Explain why the command needs macOS.'),
+            (("example", "--name", "sample", "--macos", "--filter"), '--macos needs a reason. Explain why the command needs macOS.'),
+            (("test", "sample", "--test", "case", "--macos", "why", "--this-host", "requires Linux"), '--macos and --this-host cannot be used together.'),
+            (("test", "sample", "--fetch", "target/shots"), '--env and --fetch need --macos "<why>".'),
+            (("test", "sample", "--macos", "why", "--env"), '--env : not a variable name.'),
+            (("test", "sample", "--macos", "why", "--env", "1SHOTS"), '--env 1SHOTS: not a variable name.'),
+            (("test", "sample", "--macos", "why", "--env", "UNSET_SHOTS"), '--env UNSET_SHOTS: not set here; set it on the call (NAME=value verify.sh …).'),
+            (("test", "sample", "--macos", "why", "--fetch"), '--fetch needs a folder relative to the repository root, such as target/shots.'),
+            (("test", "sample", "--macos", "why", "--fetch", ""), '--fetch needs a folder relative to the repository root, such as target/shots.'),
+            (("test", "sample", "--macos", "why", "--fetch", "target/a", "--fetch", "target/b"), '--fetch is given twice; name one folder.'),
+            (("test", "sample", "--macos", "why", "--fetch", "src/shots"), '--fetch src/shots: git does not ignore it; name a folder the tests write, such as one under target/.'),
         )
         results = self.parser_results([case[0] for case in cases])
         for (arguments, message), result in zip(cases, results, strict=True):
@@ -406,8 +406,8 @@ class VerifyMacOnlyTests(VerifyMacOffloadFixture):
             "target//shots", "target/shots//", "target/shots x", "target/$shots",
         )
         results = self.parser_results(
-            [("test", "sample", "--mac", "why", "--env", name) for name in names]
-            + [("test", "sample", "--mac", "why", "--fetch", folder) for folder in folders]
+            [("test", "sample", "--macos", "why", "--env", name) for name in names]
+            + [("test", "sample", "--macos", "why", "--fetch", folder) for folder in folders]
         )
         for name, result in zip(names, results[:len(names)], strict=True):
             with self.subTest(name=name):
@@ -433,19 +433,19 @@ class VerifyMacOnlyTests(VerifyMacOffloadFixture):
 
     def test_runner_refusals_stay_on_the_mac_and_unreachable_retries(self) -> None:
         reasons = {
-            "blocked": "the Mac is blocked (/build:status names the holder and when it lifts)",
-            "unreachable": "the Mac cannot be reached (/build:status --probe)",
-            "backoff": "the Mac was unreachable a short time ago (retry backoff)",
-            "disk": "the Mac is below its free-space floor", "off": "Mac offload is off",
-            "repo": "this repository has no Mac setting", "linux_only": "the step covers a package that is Linux only on the Mac",
-            "state": "the Mac claim state cannot be read", "copy": "the tree copy to the Mac failed",
-            "no_tests": "no test matched on the Mac", "lost": "the link to the Mac dropped during the run",
-            "runner": "the Mac runner gave no usable result",
+            "blocked": "the macOS target is blocked (/build:status shows the hold)",
+            "unreachable": "the macOS target is unreachable (/build:status --probe)",
+            "backoff": "the macOS target is in retry backoff",
+            "disk": "the macOS target has insufficient free space", "off": "macOS offload is off",
+            "repo": "this repository has no macOS settings", "linux_only": "the step includes a Linux-only package",
+            "state": "cannot read the macOS claim state", "copy": "the copy to the macOS target failed",
+            "no_tests": "no test matched on macOS", "lost": "the link to the macOS target dropped",
+            "runner": "the macOS runner gave no usable result",
         }
         texts = self.refusal_texts(list(reasons))
         for reason, text in reasons.items():
             with self.subTest(reason=reason):
-                self.assertEqual(texts[reason], f"verify.sh: test --mac refused: {text}; nothing ran on natedev.\n")
+                self.assertEqual(texts[reason], f"verify.sh: test requires macOS. {text}.\n")
         for reason in ("off", "blocked", "lost", "runner"):
             text = reasons[reason]
             with self.subTest(reason=reason, run="full"):
@@ -454,7 +454,7 @@ class VerifyMacOnlyTests(VerifyMacOffloadFixture):
                 result = self.mac_result(extra={
                     "TEST_RUNNER_MAC": mode, "TEST_RUNNER_REASON": reason, "TEST_RUNNER_STATUS": "75"})
                 self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
-                self.assertIn(f"verify.sh: test --mac refused: {text}; nothing ran on natedev.\n", result.stderr)
+                self.assertIn(f"verify.sh: test requires macOS. {text}.\n", result.stderr)
                 self.assertEqual(len(self.runner_events()), 1)
                 self.assertEqual(self.local_runs(), [])
                 self.assertEqual(self.routing_record()["target"], "")
@@ -469,7 +469,7 @@ class VerifyMacOnlyTests(VerifyMacOffloadFixture):
             admission.configure(remote_decline_wait_seconds=10)
             controls = caller_provider_controls(self, admission)
             self.set_mac_answer("declined", "unreachable", 75)
-            process = self.start_verify("test", "sample", "--mac", "why", "--no-cache", extra={
+            process = self.start_verify("test", "sample", "--macos", "why", "--no-cache", extra={
                 "TEST_PROVIDER_ALLOW_RUNNER_REFUSALS": "1",
                 "TEST_ROUTE_SLEEP_AFTER_RUNNER": "1", "TEST_PAUSE_ROUTING_SLEEP": "1",
             })
@@ -483,7 +483,7 @@ class VerifyMacOnlyTests(VerifyMacOffloadFixture):
             (self.runner_state / "continue-sleep").touch()
             result = self.finish_verify(process)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            self.assertNotIn("verify.sh: test --mac refused:", result.stderr)
+            self.assertNotIn("verify.sh: test requires macOS.", result.stderr)
             events = self.runner_events()
             self.assertEqual(len(events), 2)
             files = {event["args"][event["args"].index("--assignment-file") + 1] for event in events}
@@ -515,12 +515,12 @@ fi
         return process, reachable
 
     def test_eligibility_waits_for_the_mac_before_starting_the_runner(self) -> None:
-        process, reachable = self.start_verify_while_mac_is_offline("test", "sample", "--mac", "needs macOS", "--no-cache")
+        process, reachable = self.start_verify_while_mac_is_offline("test", "sample", "--macos", "needs macOS", "--no-cache")
         self.assertEqual(self.runner_events(), [])
         reachable.touch()
         result = self.finish_verify(process)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertNotIn("the Mac cannot be reached (/build:status --probe)", result.stderr)
+        self.assertNotIn("the macOS target is unreachable (/build:status --probe)", result.stderr)
         self.assertEqual(len(self.runner_events()), 1)
         self.assertEqual(self.local_runs(), [])
         self.assertEqual(self.last_call()["mac"], "passed_full")
@@ -539,7 +539,7 @@ fi
 
     def test_backoff_takes_one_fresh_probe_and_a_reached_mac_runs_the_step(self) -> None:
         backoff = self.write_backoff()
-        result = self.verify("test", "sample", "--mac", "needs macOS", extra={
+        result = self.verify("test", "sample", "--macos", "needs macOS", extra={
             "TEST_RUNNER_MAC": "passed", "TEST_RUNNER_STATUS": "0"})
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("mac_test: the Mac is reachable again", result.stderr)
@@ -550,7 +550,7 @@ fi
 
     def test_backoff_waits_after_a_failed_probe_until_the_mac_answers(self) -> None:
         backoff = self.write_backoff()
-        process, reachable = self.start_verify_while_mac_is_offline("test", "sample", "--mac", "needs macOS", "--no-cache")
+        process, reachable = self.start_verify_while_mac_is_offline("test", "sample", "--macos", "needs macOS", "--no-cache")
         self.assertTrue(backoff.exists())
         failed_probes = (self.runner_state / "failed-ssh-probes").read_text().splitlines()
         self.assertIn(["mac", "true"], [probe.split()[-2:] for probe in failed_probes])
@@ -559,7 +559,7 @@ fi
         write_text_atomic(backoff, "0\n")
         result = self.finish_verify(process)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertNotIn("the Mac cannot be reached (/build:status --probe)", result.stderr)
+        self.assertNotIn("the macOS target is unreachable (/build:status --probe)", result.stderr)
         self.assertEqual(len(self.runner_events()), 1)
         self.assertEqual(self.local_runs(), [])
         self.assertEqual(self.last_call()["mac_reason"], "")
@@ -574,39 +574,39 @@ fi
         self.assertEqual(self.routing_record()["target"], "mac")
 
     def test_only_mac_pass_answers_a_mac_only_call(self) -> None:
-        local = self.verify("test", "sample", "--local", "needs Linux")
+        local = self.verify("test", "sample", "--this-host", "needs Linux")
         self.assertEqual(local.returncode, 0, local.stdout + local.stderr)
         self.clear_observations()
-        remote = self.verify("test", "sample", "--mac", "needs macOS", extra={
+        remote = self.verify("test", "sample", "--macos", "needs macOS", extra={
             "TEST_RUNNER_MAC": "passed", "TEST_RUNNER_STATUS": "0"})
         self.assertEqual(remote.returncode, 0, remote.stdout + remote.stderr)
         self.assertEqual(len(self.runner_events()), 1)
         self.assertEqual(self.local_runs(), [])
         self.clear_observations()
-        reused = self.verify("test", "sample", "--mac", "another reason")
+        reused = self.verify("test", "sample", "--macos", "another reason")
         self.assertEqual(reused.returncode, 0, reused.stdout + reused.stderr)
         self.assertIn("PASS (recorded)", reused.stdout)
         self.assertEqual(self.runner_events(), [])
         self.assertEqual(self.local_runs(), [])
 
     def test_current_eligibility_waits_before_reusing_a_cached_mac_pass(self) -> None:
-        passed = self.verify("test", "sample", "--mac", "why", extra={
+        passed = self.verify("test", "sample", "--macos", "why", extra={
             "TEST_RUNNER_MAC": "passed", "TEST_RUNNER_STATUS": "0"})
         self.assertEqual(passed.returncode, 0, passed.stdout + passed.stderr)
         self.clear_observations()
-        process, reachable = self.start_verify_while_mac_is_offline("test", "sample", "--mac", "why")
+        process, reachable = self.start_verify_while_mac_is_offline("test", "sample", "--macos", "why")
         self.assertEqual(self.runner_events(), [])
         reachable.touch()
         reused = self.finish_verify(process)
         self.assertEqual(reused.returncode, 0, reused.stdout + reused.stderr)
-        self.assertNotIn("the Mac cannot be reached", reused.stderr)
+        self.assertNotIn("the macOS target is unreachable", reused.stderr)
         self.assertIn("PASS (recorded)", reused.stdout)
         self.assertEqual(self.runner_events(), [])
         self.assertEqual(self.local_runs(), [])
         self.assertEqual(self.last_call()["outcome"], "reused")
 
     def test_mac_pass_published_during_placement_takes_no_run_slot(self) -> None:
-        passed = self.verify("test", "sample", "--mac", "why", extra={
+        passed = self.verify("test", "sample", "--macos", "why", extra={
             "TEST_RUNNER_MAC": "passed", "TEST_RUNNER_STATUS": "0"})
         self.assertEqual(passed.returncode, 0, passed.stdout + passed.stderr)
         cached, = self.saved_results()
@@ -626,7 +626,7 @@ fi
             return handle(request, connection)
 
         with mock.patch.object(fixture.server, "handle_request", side_effect=publish):
-            reused = self.verify("test", "sample", "--mac", "why")
+            reused = self.verify("test", "sample", "--macos", "why")
         self.assertEqual(reused.returncode, 0, reused.stdout + reused.stderr)
         self.assertIn("PASS (recorded)", reused.stdout)
         self.assertFalse(requests)
@@ -647,8 +647,8 @@ fi
         self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
         cache = {path: path.read_bytes() for path in self.saved_results()}
         for arguments, forwarded in (
-            (("--env", "SHOTS", "sample", "--mac", "why", "--env", "OTHER_SHOTS", "--env", "SHOTS"), ["--env", "SHOTS", "--env", "OTHER_SHOTS", "--env", "SHOTS"]),
-            (("sample", "--fetch", "target/shots/", "--mac", "why"), ["--fetch", "target/shots"]),
+            (("--env", "SHOTS", "sample", "--macos", "why", "--env", "OTHER_SHOTS", "--env", "SHOTS"), ["--env", "SHOTS", "--env", "OTHER_SHOTS", "--env", "SHOTS"]),
+            (("sample", "--fetch", "target/shots/", "--macos", "why"), ["--fetch", "target/shots"]),
         ):
             with self.subTest(arguments=arguments):
                 self.clear_observations()
@@ -658,7 +658,7 @@ fi
                 index = event["args"].index(forwarded[0])
                 self.assertEqual(event["args"][index:index + len(forwarded)], forwarded)
                 self.assertNotIn("a secret\nvalue", event["args"])
-                self.assertNotIn("--mac", event["args"])
+                self.assertNotIn("--macos", event["args"])
                 self.assertEqual(self.last_call()["command"], "test sample")
                 self.assertEqual({path: path.read_bytes() for path in self.saved_results()}, cache)
                 self.assertEqual(self.local_runs(), [])
@@ -673,7 +673,7 @@ fi
                     **({"TEST_RUNNER_FETCH": word} if word != "absent" else {})})
                 self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
                 expected = "failed" if word == "absent" else word
-                self.assertIn(f"--fetch target/shots brought nothing back ({expected}).", result.stderr)
+                self.assertIn(f"--fetch target/shots failed ({expected}).", result.stderr)
                 self.assertEqual(self.last_call()["mac"], "passed_full")
                 self.assertEqual(self.last_call()["outcome"], "failed")
                 self.assertEqual(self.last_call()["status"], 2)
@@ -708,7 +708,7 @@ fi
                     sleeping.unlink(missing_ok=True)
                     if refusal != "busy":
                         controls.set_host("mac", placement.TemporaryExclusion(refusal))
-                    process = self.start_verify("test", "sample", "--mac", "why", extra={
+                    process = self.start_verify("test", "sample", "--macos", "why", extra={
                         "TEST_RUNNER_MAC": "declined", "TEST_RUNNER_REASON": "busy",
                         "TEST_PAUSE_ROUTING_SLEEP": "1"})
                     self.addCleanup(self.stop_verify, process)
@@ -732,7 +732,7 @@ fi
         self.runner.unlink()
         result = self.mac_result(extra={})
         self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
-        self.assertIn("the Mac runner gave no usable result", result.stderr)
+        self.assertIn("the macOS runner gave no usable result", result.stderr)
         self.assertEqual(self.runner_events(), [])
         self.assertEqual(self.local_runs(), [])
         self.assertEqual(self.last_call()["mac_reason"], "runner")

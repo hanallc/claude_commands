@@ -71,12 +71,12 @@ if arguments[:1] == ["''' + tool + '''"]:
         self.assert_local_repair("clippy")
 
     def test_a_mac_pin_keeps_mend_tree_writes_on_natedev(self) -> None:
-        for selection in (("--target", "mac"), ("--mac", "test local writes")):
+        for selection in (("--target", "mac"), ("--macos", "test local writes")):
             with self.subTest(selection=selection):
                 self.assert_local_repair("mend", selection)
 
     def test_a_mac_pin_keeps_clippy_tree_writes_on_natedev(self) -> None:
-        for selection in (("--target", "mac"), ("--mac", "test local writes")):
+        for selection in (("--target", "mac"), ("--macos", "test local writes")):
             with self.subTest(selection=selection):
                 self.assert_local_repair("clippy", selection)
 
