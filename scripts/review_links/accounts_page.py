@@ -3610,7 +3610,7 @@ function updatePilotTiming(){
 }
 function refreshPilotMove(){
  if(!pilotEntry || moveSaving) return;
- const {entry,scope,family,account}=pilotEntry;
+ const {entry,scope,family,account,member}=pilotEntry;
  const changed=pilotFamily.value!==family, key=pilotFamily.value+':'+pilotModelKey;
  const choices=entry==='remove' || scope.profile_key ? [] : moveEndpoint.capacity[key] ?? [];
  const selected=choices.some(choice=>choice.label===account) ? account :
@@ -3624,7 +3624,7 @@ function refreshPilotMove(){
   row[1]=left;row[4]=fable;
   return moveChoice(row,selected);
  }));
- if(!field.hidden && !changed){
+ if(member && !field.hidden && !changed){
   const keep=moveChoice(['','','','default'],selected);
   keep.lastChild.textContent='Keep current account';moveChoices.append(keep);
  }

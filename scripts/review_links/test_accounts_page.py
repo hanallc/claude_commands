@@ -5397,6 +5397,8 @@ window.fetch=async(path,options)=>{
    model.value==='claude-opus-5-5' && visible(field('[data-move-accounts]')) &&
    visible(field('[data-move-when]')) && when('now').checked && field('[name=target]:checked').value==='claude1',
    'Role Move opens the same dialog with its configured profile, account and timing.');
+  check(capacity().join(',')==='claude1,claude2,claude3',
+   'Role Move lists the current account with the other accounts.');
   submit.click();
   check(!dialog.open && !requests.length,'Save sends no request for unchanged fields.');
   openRole().click();
@@ -5434,7 +5436,12 @@ window.fetch=async(path,options)=>{
    'Member lines distinguish equal names by member ID.');
   check(!find('[data-move-override-picker],[data-move-add-override],[data-move-member],[data-move-profile]'),
    'The form has no separate override controls.');
-  memberMove('test-unit-1').click();choose('sonnt');await flush();
+  memberMove('test-unit-1').click();
+  const keepAccount=field('[name=target][value=""]');
+  check(capacity().join(',')==='claude1,claude2,claude3,' &&
+   keepAccount?.closest('label').textContent.trim()==='Keep current account',
+   'Member Move offers Keep current account.');
+  keepAccount?.click();choose('sonnt');await flush();
   check(title.textContent==='Move report' && !submit.disabled && requests.at(-1).scope.member==='test-unit-1' &&
    !requests.at(-1).target.account,'Member Move previews only the changed fields for the selected member.');
   rejectSubmit=true;submit.click();await flush();
