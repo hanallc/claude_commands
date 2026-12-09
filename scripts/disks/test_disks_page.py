@@ -484,6 +484,36 @@ START
 })().catch(error=>{console.error(error);process.exitCode=1;});
 """)
 
+    def test_measure_now_finishes_when_the_joined_walk_ends(self) -> None:
+        for state in ("ready", "error"):
+            with self.subTest(state=state):
+                self.assert_status_scenario(r"""
+const baseline=now/1000;
+const walking={path:'/build',state:'walking',walked_at:null,error:null,attempt_id:2,folders:{}};
+let report={version:2,updated_at:baseline,publication_ns:'1796750000000000002',roots:[walking]};
+function render(){}
+const fetch=async(url)=>{
+ if(url===MEASURE) return jsonReply({...report,failures:[]});
+ if(url===DATA_FILE) return {ok:false,status:404};
+ return jsonReply(report);
+};
+START
+(async()=>{
+ await pageRefresh.refresh();
+ await measureButton.press();
+ if(!measureButton.disabled) throw new Error('Measure now must wait for the active walk.');
+ report={...report,publication_ns:'1796750000000000003'};
+ await pageRefresh.refresh();
+ if(!measureButton.disabled) throw new Error('A later report of the active walk must leave the request pending.');
+ const state=FINISHED_STATE;
+ report={...report,roots:[{...walking,state,walked_at:state==='ready'?baseline:null,
+   error:state==='error'?'The root could not be read.':null}]};
+ await pageRefresh.refresh();
+ if(measureButton.disabled) throw new Error(`The joined walk must complete the request when it ends in ${state}.`);
+ console.log('PASS');
+})().catch(error=>{console.error(error);process.exitCode=1;});
+""".replace("FINISHED_STATE", json.dumps(state)))
+
     def test_a_lower_attempt_requires_a_newer_report_time_and_a_finished_walk(self) -> None:
         restart = (FIXTURES / "restart.json").read_text()
         self.assert_status_scenario(r"""

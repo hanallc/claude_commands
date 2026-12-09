@@ -14,20 +14,20 @@
           "bytes": 644245094400,
           "measured_at": 1796750020
         }
+      },
+      "refusals": [
+        {
+          "path": "/build",
+          "path_bytes": "2f6275696c64",
+          "cause": "The walk request could not start."
+        }
+      ],
+      "folder_samples": {
+        "2f6275696c64": {
+          "bytes": 644245094400,
+          "measured_at": 1796750020
+        }
       }
     }
-  ],
-  "refusals": [
-    {
-      "path": "/build",
-      "path_bytes": "2f6275696c64",
-      "cause": "The walk request could not start."
-    }
-  ],
-  "folder_samples": {
-    "2f6275696c64": {
-      "bytes": 644245094400,
-      "measured_at": 1796750020
-    }
-  }
+  ]
 }
