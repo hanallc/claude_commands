@@ -2049,6 +2049,23 @@ class ReadyListTests(ProducerFixture):
         self.assertEqual(change_review.add_changes(self.repo, self.doc, "integration", merged), [])
         self.assertNotIn((item, merged[:change_review.SHORT]), change_review.entry_keys())
 
+    def test_add_changes_fetches_origin_main_once(self) -> None:
+        """Opus read tip 2c, point 5: the main push lock holds one fetch, not one for the range and one for the rows."""
+        item, merged = self.recorded_merge("Work added with one fetch")
+        real = subprocess.run
+        fetches: list[list[str]] = []
+
+        def run(arguments: list[str], **options: object) -> object:
+            if "fetch" in arguments:
+                fetches.append(arguments)
+            return real(arguments, **options)  # pyright: ignore[reportCallIssue, reportArgumentType, reportUnknownVariableType]
+
+        with mock.patch("subprocess.run", side_effect=run):
+            written = change_review.add_changes(self.repo, self.doc, "integration", merged)
+        self.assertEqual(len(written), 1, written)
+        self.assertEqual(len(fetches), 1, fetches)
+        self.assertIn((item, merged[:change_review.SHORT]), change_review.entry_keys())
+
     def test_a_failed_fetch_of_origin_main_stops_the_push(self) -> None:
         _, merged = self.recorded_merge("Work whose fetch fails")
         _ = self.git("remote", "set-url", "origin", str(self.repo.parent / "no-such-origin"))

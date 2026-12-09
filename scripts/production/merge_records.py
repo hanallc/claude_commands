@@ -431,12 +431,15 @@ def add_pushed_changes(repo: Path, url: str, updates: Iterable[str]) -> list[str
     """
     for tip, _old in _main_pushes(url, updates):
         try:
-            pending = change_review.unadded_merges(repo, tip)
-            if not pending:
+            # A push with no recorded merge reads no production and fetches nothing.
+            if not change_review.recorded_merges(repo, tip):
                 continue
             try:
                 production = change_review.production_doc("")
             except change_review.ChangeReviewError:
+                # Opus read tip 2c, point 5: one fetch of origin main for each push, in add_changes or here.
+                if not (pending := change_review.unadded_merges(repo, tip)):
+                    continue
                 return [f"pre-push: main refused; {len(pending)} merge(s) have a record but no entry on their item (List 2607):",
                         *(f"  {sha[:10]}" for sha in pending),
                         f"Fix: run change_review.py add-changes --repo {repo} --production <name> --merged {tip}, "

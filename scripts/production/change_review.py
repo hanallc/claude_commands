@@ -6004,20 +6004,19 @@ def _scan_ready_rows(repo: Path, production: Path, merge_branch: str, review_lis
                      record: staff.StaffSnapshot | None, selection: ReadinessScan | CompletedStep | AddBeforePush,
                      known_producer: KnownMergeProducer | UnknownProducer, commit_report: _ReadinessCommits) -> list[WrittenReviewRow]:
     repo = repo.expanduser().resolve()
-    try:
-        fetched = subprocess.run(["git", "-C", str(repo), "fetch", "origin", "main"],
-                                 capture_output=True, text=True, check=False)
-    except OSError as error:
-        if isinstance(selection, AddBeforePush):
-            raise ChangeReviewError(f"git fetch origin main failed: {str(error).splitlines()[0]}") from error
-        print(f"change review: git fetch origin main failed; no rows added: {str(error).splitlines()[0]}", file=sys.stderr)
-        return []
-    if fetched.returncode:
-        detail = " ".join((fetched.stderr or fetched.stdout).splitlines())
-        if isinstance(selection, AddBeforePush):
-            raise ChangeReviewError(f"git fetch origin main failed: {detail}")
-        print(f"change review: git fetch origin main failed; no rows added: {detail}", file=sys.stderr)
-        return []
+    # Opus read tip 2c, point 5: add_changes fetched origin main already, inside the main push lock.
+    if not isinstance(selection, AddBeforePush):
+        try:
+            fetched = subprocess.run(["git", "-C", str(repo), "fetch", "origin", "main"],
+                                     capture_output=True, text=True, check=False)
+        except OSError as error:
+            print(f"change review: git fetch origin main failed; no rows added: {str(error).splitlines()[0]}",
+                  file=sys.stderr)
+            return []
+        if fetched.returncode:
+            detail = " ".join((fetched.stderr or fetched.stdout).splitlines())
+            print(f"change review: git fetch origin main failed; no rows added: {detail}", file=sys.stderr)
+            return []
     if isinstance(selection, AddBeforePush):
         merges = [_git(repo, "log", "-1", "--format=%H%x09%s", merge, "--").strip() for merge in selection.merges]
     elif isinstance(selection, CompletedStep):
