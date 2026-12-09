@@ -1127,6 +1127,32 @@ class MoveJournalTests(unittest.TestCase):
         self.home = Path(self.enterContext(tempfile.TemporaryDirectory()))
         _ = cast(object, self.enterContext(scratch_account_home(self.home, {"XDG_STATE_HOME": str(self.home / "state")}, clear=True)))
 
+    def test_group_restore_finishes_with_invalid_previous_selection_metadata(self) -> None:
+        requested = datetime(2026, 11, 22, tzinfo=timezone.utc)
+        restored = requested + timedelta(seconds=5)
+        previous = moves.PreviousExplicitSelection("claude1", "claude1")
+        restore = moves.PendingGroupRestore("selection-1", previous, "before")
+        path = moves.store_file().parent / "move-progress" / "stops" / "units.json"
+        for kind in ("missing", "invalid"):
+            with self.subTest(kind=kind):
+                moves.request_group_stop("units", set(), {restore.selection}, restore=restore, now=requested)
+                document = cast(dict[str, object], json.loads(path.read_text(encoding="utf-8")))
+                fields = cast(dict[str, object], document["restore"])
+                if kind == "missing":
+                    del fields["previous"]
+                else:
+                    fields["previous"] = "invalid account"
+                _ = path.write_text(json.dumps(document), encoding="utf-8")
+
+                with patch.object(moves, "datetime", Mock(wraps=datetime, now=Mock(return_value=restored))):
+                    moves.finish_group_restore("units", "after", "claude1")
+
+                saved = cast(dict[str, object], json.loads(path.read_text(encoding="utf-8")))
+                self.assertEqual(cast(dict[str, object], saved["restore"])["state"], "restored")
+                self.assertEqual(saved["paused_revision"], "after")
+                self.assertEqual(moves.group_stop_request("units", "", restore.selection),
+                                 moves.GroupStopRequest("", "after", requested, "claude1", restored))
+
     def common(self, *, tool: str = "codex", subject: str = "workers") -> moves.MoveCommon:
         self.assertIn(tool, ("claude", "codex"))
         return moves.MoveCommon(at="2026-10-13T12:00:00+00:00",

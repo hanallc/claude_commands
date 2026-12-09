@@ -1599,7 +1599,12 @@ def finish_group_restore(group: role_map.ClaudeGroup, revision: str, restored_ac
         request["revision"] = revision
         request["restored_account"] = restored_account
         request["restored_at"] = datetime.now(timezone.utc).isoformat()
-        request["restored_explicit"] = isinstance(decode_previous_group_selection(group, restore), PreviousExplicitSelection)
+        try:
+            previous = decode_previous_group_selection(group, restore)
+        except (KeyError, ValueError):
+            _ = request.pop("restored_explicit", None)
+        else:
+            request["restored_explicit"] = isinstance(previous, PreviousExplicitSelection)
     write_text_atomic(path, json.dumps(document), new_file_mode=0o600)
 
 
