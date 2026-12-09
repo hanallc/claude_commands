@@ -353,11 +353,13 @@ Sync refuses incoming paths that overlap the live document, LOG, or notes.
      Git compares the exact checkpoint to its merge base with the destination before the checkpoint merge.
      Each changed path must be a regular `.md` file. Git checks both paths in a rename.
      A file that a test reads by exact path still requires the gate. `MARKDOWN_TEST_INPUTS` lists `docs/plans/sdlc-phases-design.md`.
+     The same rule applies to shrink and as-built checkpoints.
      A batch skips the gate when every checkpoint meets this rule.
      The merge runs the role terms audit and model name scan directly on the prepared checkout, without queue admission.
      The role terms audit uses `scripts/production/role_terms.toml` when the repository has that inventory.
      The model name scan uses `scripts/agents/test_no_old_model_names.py`. A failure stops the merge before publication.
-     Main changes that join the merge do not affect this decision. The push and promotion checks still apply.
+     Main changes do not affect gate selection. Scan a new publication tree after a main merge or a validation fix.
+     Run the scans once per tree. The push and promotion checks still apply.
      When tests run, the merge selects every changed path from before the checkpoint merge through the prepared tip.
      Packages run through `verify.sh test`, and changed examples run through `verify.sh example`.
      Then each configured Merge tests command runs without a shell.

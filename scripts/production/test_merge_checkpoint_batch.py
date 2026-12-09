@@ -1009,6 +1009,7 @@ raise SystemExit(1)
         self.assertEqual(self.git("rev-parse", "production^2", cwd=self.origin), commit)
 
     def test_docs_only_batch_pushes_without_tests(self) -> None:
+        self.production_doc(merge_tests_line="- **Merge tests:** `missing-checkpoint-gate`")
         alpha = self.checkpoint("docs/plans/alpha.md", "# Plan\n")
         beta = self.beta_checkpoint("beta.md", "# As built\n")
         main = self.push_main_change("scripts/main.py", "VALUE = 1\n")
@@ -1036,6 +1037,22 @@ raise SystemExit(1)
         self.assertIn("red: failed — model name scan: beta.md:1:", result.stdout)
         self.assertEqual(self.events("checkpoint-test"), [])
         self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), published)
+
+    def test_as_built_batch_with_a_markdown_symlink_runs_merge_tests(self) -> None:
+        path = "docs/as-built/alpha.md"
+        link = self.unit / path
+        link.parent.mkdir(parents=True)
+        link.symlink_to("../../README.md")
+        _ = self.git("add", path, cwd=self.unit)
+        _ = self.git("commit", "-m", "docs(alpha): as-built", cwd=self.unit)
+        alpha = self.git("rev-parse", "HEAD", cwd=self.unit)
+        _ = self.git("push", "origin", "alpha-branch", cwd=self.unit)
+
+        result = self.land_batch([self.batch_line("alpha", "2", alpha, "--as-built")])
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.events("checkpoint-test"), [[]])
+        self.assertNotIn("test: skipped", result.stdout)
 
     def test_a_stale_batch_with_a_pruned_checkpoint_allows_new_rows(self) -> None:
         tree = self.git("rev-parse", "HEAD^{tree}")
@@ -1959,7 +1976,7 @@ if "--validate-only" in args:
                 def test_then_move_main(
                         reference: merge_checkpoint.MergeRequest, paths: tuple[str, ...],
                         requests: Iterable[merge_checkpoint.MergeRequest],
-                        paths_for_row: Callable[[merge_checkpoint.MergeRequest], tuple[str, ...]],
+                        paths_for_row: Callable[[merge_checkpoint.MergeRequest], tuple[str, ...] | None],
                         log: Path, rollback: merge_checkpoint.BatchGateRun,
                 ) -> str:
                     result = test(reference, paths, requests, paths_for_row, log, rollback)
@@ -1987,9 +2004,10 @@ if "--validate-only" in args:
                     signal.raise_signal(signal.SIGTERM)
                     self.fail("SIGTERM did not stop the batch")
 
-                def push_then_stop(request: merge_checkpoint.MergeRequest, log_folder: Path, tested_tip: str) -> str:
+                def push_then_stop(request: merge_checkpoint.MergeRequest, log_folder: Path, tested_tip: str,
+                                   *, markdown: merge_checkpoint.MarkdownScans | None = None) -> str:
                     nonlocal origin_stalled
-                    _ = publish(request, log_folder, tested_tip)
+                    _ = publish(request, log_folder, tested_tip, markdown=markdown)
                     origin_stalled = True
                     if interruption == "confirmed push":
                         self.assertTrue(merge_checkpoint.CHECKPOINT_PUBLISHED.get())
