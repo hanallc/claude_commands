@@ -468,9 +468,10 @@ def merged_on_main(merged_cell: str) -> bool:
 class MainReader:
     """List 2607: read "on main" from main for the row's own merge, never True by default (Opus read points 3, 6).
 
-    The delivery record of a merge names its repo, which is read first. A merge with no record is a row from
-    before the records, or a row whose record a re-merge replaced. When the named repos do not hold the merge,
-    the reader looks in each main checkout of this host, so one stale or unreadable repo never decides.
+    The delivery record of a merge names its repo and its full hash. The reader looks for the full hash in that
+    repo first, then in the main checkouts of this host, so one stale or unreadable repo never decides.
+    A merge with no record is a row from before the records, or a row whose record a re-merge replaced.
+    Its short hash is looked for in each main checkout of this host.
     A main tip is read again only when its ref files change (_main_tip); one reader reads each repo once.
     """
 
@@ -487,15 +488,20 @@ class MainReader:
         if found is None:
             return False
         short = found[0]
-        repos: list[str] = []
+        recorded: list[tuple[str, str]] = []
         for merge, repo in self._merges[bisect_left(self._merges, (short, "")):]:
             if not merge.startswith(short):
                 break
-            repos.append(repo)
-        # The record's repo comes first. A repo that cannot be read, or whose origin/main is behind, does not
-        # decide alone: the main checkouts of the host are read next (Opus read round 2, point 5).
-        return (any(self._has(repo, short) for repo in dict.fromkeys(repos))
-                or any(self._has(repo, short) for repo in self._all_checkouts() if repo not in repos))
+            recorded.append((merge, repo))
+        if not recorded:
+            # A row from before the records has only its short hash, so the host checkouts are read by prefix.
+            return any(self._has(repo, short) for repo in self._all_checkouts())
+        # Opus read tip 2c, point 6: a recorded row compares the full merge hash, so no other commit matches.
+        # A stale or unreadable record repo does not decide alone (round 2, point 5): the host checkouts answer.
+        repos = list(dict.fromkeys(repo for _, repo in recorded))
+        return any(self._has(repo, merge) for repo in [*repos, *(checkout for checkout in _host_main_checkouts()
+                                                                  if checkout not in repos)]
+                   for merge, _ in recorded)
 
     def _all_checkouts(self) -> tuple[str, ...]:
         if not self._checkouts:
@@ -503,11 +509,11 @@ class MainReader:
             self._checkouts = tuple(dict.fromkeys([*(repo for _, repo in self._merges), *_host_main_checkouts()]))
         return self._checkouts
 
-    def _has(self, repo: str, short: str) -> bool:
+    def _has(self, repo: str, prefix: str) -> bool:
         if repo not in self._commits:
             tip = _main_tip(repo)
             self._commits[repo] = _main_commits(repo, tip) if tip else ()
-        return _holds(self._commits[repo], short)
+        return _holds(self._commits[repo], prefix)
 
 
 def _holds(commits: tuple[str, ...], short: str) -> bool:

@@ -2010,6 +2010,19 @@ class ReadyListTests(ProducerFixture):
         with mock.patch.object(build_folders, "verified_main_checkouts", return_value={"repo": self.repo}):
             self.assertTrue(change_review.merged_on_main(short), "a host main checkout holds the merge")
 
+    def test_a_recorded_row_is_on_main_only_for_its_full_merge_hash(self) -> None:
+        """Opus read tip 2c, point 6: another commit with the same short hash does not put a recorded row on main."""
+        _, merged = self.recorded_merge("Work whose short hash another commit shares", "shared-branch")
+        short = merged[:change_review.SHORT]
+        other = short + "0" * (len(merged) - len(short))
+        self.assertNotEqual(other, merged)
+        with mock.patch.object(change_review, "_main_commits", return_value=(other,)), \
+                mock.patch.object(change_review, "_host_main_checkouts", return_value=(str(self.repo),)):
+            self.assertFalse(change_review.merged_on_main(short))
+        with mock.patch.object(change_review, "_main_commits", return_value=(merged,)), \
+                mock.patch.object(change_review, "_host_main_checkouts", return_value=(str(self.repo),)):
+            self.assertTrue(change_review.merged_on_main(short))
+
     def test_a_rerun_after_a_take_back_adds_the_entry_again(self) -> None:
         """Opus read tip 2b round 2: a withdrawn entry links nothing, so the rerun of the same merge adds a new one."""
         item, merged = self.recorded_merge("Work taken back, then pushed again")
