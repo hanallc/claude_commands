@@ -8076,11 +8076,13 @@ def _send_launch_warning(report: LaunchWarningReport) -> None:
 
 def _launch_warning_report(key: LaunchWarningReportKey, item: DailyLaunchWarning) -> LaunchWarningReport:
     name = key.kind.name.lower().replace("_", " ")
-    stamp = item.first_seen.astimezone(_LAUNCH_WARNING_ZONE).strftime("%Y-%m-%d %H:%M:%S %Z")
+    stamp = item.first_seen.astimezone(user_zone()).strftime("%Y-%m-%d %H:%M:%S %Z")
+    reads = "read" if item.read_count == 1 else "reads"
     return LaunchWarningReport(key.kind, key.day,
         "accounts to brain: bug to track (Accounts page launch warning, item 483): "
-        + f"{name} seen; example: {item.first_line}; first seen {stamp}. The page shows no launch warning; "
-        + "the record ~/.local/state/accounts/launch_warnings.json has the first time and the count for each kind.")
+        + f"{name} seen; example: {item.first_line}; first seen {stamp}. "
+        + f"Observed in {item.read_count} status {reads}. The page shows no launch warning. "
+        + "The record ~/.local/state/accounts/launch_warnings.json has the first time and the count for each kind.")
 
 
 def _deliver_launch_warnings(path: Path) -> int:

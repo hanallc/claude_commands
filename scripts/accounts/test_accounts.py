@@ -384,6 +384,7 @@ class LaunchWarningTests(unittest.TestCase):
     def setUp(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.record = root / "launch_warnings.json"
+        _ = cast(object, self.enterContext(patch.dict(os.environ, {"USER_ZONE": "America/Los_Angeles"})))
         _ = self.enterContext(patch.object(accounts, "_launch_warning_record", return_value=self.record))
         _ = self.enterContext(patch.object(accounts, "_start_launch_warning_report", new=self.deliver))
         _ = self.enterContext(patch.object(accounts, "_send_launch_warning", new=self.send))
@@ -446,13 +447,31 @@ class LaunchWarningTests(unittest.TestCase):
         self.assertEqual(self.reports[0].text,
             "accounts to brain: bug to track (Accounts page launch warning, item 483): "
             + f"row pane starting seen; example: {self.warnings[0]}; first seen 2026-11-25 23:56:00 PST. "
-            + "The page shows no launch warning; the record ~/.local/state/accounts/launch_warnings.json "
+            + "Observed in 1 status read. The page shows no launch warning. "
+            + "The record ~/.local/state/accounts/launch_warnings.json "
             + "has the first time and the count for each kind.")
         _ = self.read(self.start + timedelta(minutes=1), other, *self.warnings)
         self.assertEqual(len(self.reports), len(self.warnings))
         _ = self.read(self.start + timedelta(minutes=4), other, *self.warnings)
         self.assertEqual([report.kind for report in self.reports], list(accounts.LaunchWarningKind) * 2)
         self.assertIn(f"example: {other};", self.reports[len(self.warnings)].text)
+
+    def test_report_includes_the_saved_read_count_for_each_kind(self) -> None:
+        row, codex = self.warnings[:2]
+        with patch.object(accounts, "_start_launch_warning_report"):
+            _ = self.read(self.start, row, row, codex)
+            _ = self.read(self.start + timedelta(seconds=1), row)
+        _ = self.read(self.start + timedelta(seconds=2))
+        reports = {report.kind: report.text for report in self.reports}
+        self.assertIn("Observed in 2 status reads.", reports[accounts.LaunchWarningKind.ROW_PANE_STARTING])
+        self.assertIn("Observed in 1 status read.", reports[accounts.LaunchWarningKind.CODEX_PANE_STARTING])
+
+    def test_report_uses_the_user_zone_and_label(self) -> None:
+        with patch.dict(os.environ, {"USER_ZONE": "Asia/Hong_Kong"}):
+            _ = self.read(self.start, self.warnings[0])
+        report, = self.reports
+        self.assertIn("first seen 2026-11-26 15:56:00 HKT.", report.text)
+        self.assertEqual(report.day.isoformat(), "2026-11-25")
 
     def test_failed_brain_report_retries_on_the_next_read(self) -> None:
         line = self.warnings[1]
@@ -465,7 +484,8 @@ class LaunchWarningTests(unittest.TestCase):
         _ = self.read(self.start + timedelta(seconds=1), line.replace("165", "166"))
         _ = self.read(self.start + timedelta(seconds=2), line)
         self.assertEqual(len(self.reports), 2)
-        self.assertEqual(self.reports[0], self.reports[1])
+        expected = self.reports[0].text.replace("Observed in 1 status read.", "Observed in 2 status reads.")
+        self.assertEqual(replace(self.reports[0], text=expected), self.reports[1])
 
     def test_a_pending_report_does_not_hold_the_record_lock(self) -> None:
         line = self.warnings[0]
