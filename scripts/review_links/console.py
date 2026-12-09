@@ -1232,6 +1232,7 @@ aria-controls="console-nav" aria-expanded="false" aria-label="Open navigation"><
     frame = document.createElement('iframe');
     frame.dataset.consolePage = entry.dataset.page;
     frame.hidden = true;
+    frame.consoleLinkHandler = openFrameLink;
     const savedPlace = () => placeOf(entry, new URL(location.href).searchParams.get(placeKey(entry.dataset.page)));
     const target = savedPlace();
     const restored = history.state?.reviewPlace;
