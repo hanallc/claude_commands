@@ -513,6 +513,7 @@ class _GateAttemptCliTimings:
 
     def __init__(self, directory: Path, request: dict[str, object], clock: Callable[[], float]) -> None:
         self.directory: Path = directory
+        self.attempt: str = ledger.text(request, 'attempt')
         self.gate_job: StepJob | GateJobNotRecorded = _saved_gate_job(request)
         self.clock: Callable[[], float] = clock
         self.started_at: float = clock()
@@ -1084,6 +1085,7 @@ class GateWorker:
                                                                           instance, timeout_s=timeout)
                             termination = termination_observations(reply, int(self.clock())).get(instance)
                             if termination is not None:
+                                self.record_spot_cooldown(attempt, owner, termination.reason_code)
                                 record_gate_runtime(self.book, attempt, instance, termination)
                             requested = True
                         operation = 'describe-instances'
@@ -1095,6 +1097,7 @@ class GateWorker:
                                                                 timeout_s=timeout), instance)
                         observation = runtime_observation(observed, int(self.clock()))
                         assert observation is not None
+                        self.record_spot_cooldown(attempt, owner, observation.reason_code)
                         if state == 'terminated':
                             if termination is not None:
                                 observation = replace(observation, at=min(termination.at, observation.at),
@@ -1124,6 +1127,7 @@ class GateWorker:
                                                         observations)
                             observation = observations.get(instance)
                             if observation is not None:
+                                self.record_spot_cooldown(attempt, owner, observation.reason_code)
                                 record_gate_runtime(self.book, attempt, instance, observation)
                             if instance in ended:
                                 termination = observation
@@ -1205,10 +1209,15 @@ class GateWorker:
         pending: list[GateTermination] = []
         skipped = False
         for box in boxes:
-            if box.targets.region == region and ended.issuperset(box.targets.instances):
+            if box.targets.region != region:
+                pending.append(box)
+                continue
+            primary = box.targets.instances[0]
+            observation = observations.get(primary) if len(box.targets.instances) == 1 else None
+            if observation is not None:
+                self.record_spot_cooldown(box.attempt, box.owner, observation.reason_code)
+            if ended.issuperset(box.targets.instances):
                 try:
-                    primary = box.targets.instances[0]
-                    observation = observations.get(primary) if len(box.targets.instances) == 1 else None
                     self.book.resolve_gate(box.attempt,
                         ledger.GateTerminated(int(self.clock()), primary), cleanup=box.targets, observation=observation,
                         instance_not_found=len(box.targets.instances) == 1 and
@@ -1260,6 +1269,9 @@ class GateWorker:
                 skipped = True
             if not current:
                 continue
+            for box in current:
+                if box.observation is not None:
+                    self.record_spot_cooldown(box.attempt, box.owner, box.observation.reason_code)
             instances = tuple(dict.fromkeys(instance for box in current for instance in box.targets.instances))
             observations: dict[str, ledger.GateRuntimeObservation] = {}
             ended = self.confirmed_ends(region, 'terminate-instances', instances, deadline, observations)
@@ -1340,8 +1352,39 @@ class GateWorker:
             attempts.append(GateCleanupAttempt(reservation, launch, checked))
         _ = cleanup_attempts(attempts, self)
 
+    def record_spot_cooldown(self, attempt: str, owner: ledger.GateWorkerOwner | ledger.GateOwnerUnknown,
+                             code: str) -> None:
+        """Record an EC2 Spot stop using the saved launch placement."""
+        if code not in SPOT_INTERRUPTION_CODES or not isinstance(owner, ledger.GateWorkerOwner):
+            return
+        try:
+            folder = Path(owner.folder)
+            request = read(folder / 'request.json')
+            if request.get('attempt') != attempt:
+                raise ValueError('The saved request names a different attempt')
+            launch = read(folder / 'launch.json')
+            size = ledger.text(ledger.mapping(launch.get('arguments')), 'InstanceType')
+            mode = CPU_TRIAL_MODE if CPU_TRIAL_OFFER_RATE in launch else ledger.text(request, 'mode')
+            row: dict[str, object] = {'time': self.clock(), 'attempt': attempt, 'instance_type': size,
+                'vcpus': ledger.gate_vcpus(size) or CPU_TRIAL_VCPUS.get(size, 0), 'mode': mode,
+                'region': ledger.text(launch, 'region'), 'availability_zone': ledger.text(launch, 'zone'),
+                'result': run_cost.SPOT_INTERRUPTED_RESULT, 'error_code': code, 'reason': code,
+                **saved_pin(request).fields()}
+            if 'spot_price_reads' in launch:
+                row['spot_price_reads'] = launch['spot_price_reads']
+            self.append_launch_event(request, row)
+        except (OSError, ValueError, KeyError, TypeError, RecursionError) as error:
+            with suppress(OSError):
+                print(f'Cloud gate could not record the Spot cooldown for {attempt}: {error}', file=sys.stderr, flush=True)
+
+    def append_launch_event(self, request: dict[str, object], row: dict[str, object]) -> None:
+        if isinstance(self._cli_timing, _GateAttemptCliTimings) and self._cli_timing.attempt == request.get('attempt'):
+            self._cli_timing.append(row)
+        else:
+            append_launch(self.book.directory, row, gate_job=_saved_gate_job(request))
+
     def record_launch(self, request: dict[str, object], size: str, zone: str,
-                      result: Literal['launched', 'refused', 'finished', 'expired', 'spot-interrupted'],
+                      result: Literal['launched', 'refused', 'finished', 'expired'],
                       reason: str = '', *, gate_s: float = 0) -> None:
         error_code = launch_error_code(reason)
         now = self.clock()
@@ -1355,10 +1398,7 @@ class GateWorker:
             row['gate_s'] = gate_s
         else:
             row.update({'availability_zone': zone, 'error_code': error_code, 'reason': reason})
-        if isinstance(self._cli_timing, _GateAttemptCliTimings):
-            self._cli_timing.append(row)
-        else:
-            append_launch(self.book.directory, row, gate_job=_saved_gate_job(request))
+        self.append_launch_event(request, row)
         if result == 'refused':
             if error_code in run_cost.QUOTA_REFUSALS and not self.cpu_trial_type:
                 pool = ledger.SpotQuotaPool(self.box_region, ledger.spot_quota_class(size))
@@ -2034,8 +2074,7 @@ class GateWorker:
                                 stop_code = str(reason.get('Code', ''))
                                 if stop_code in SPOT_INTERRUPTION_CODES:
                                     interruption_code = stop_code
-                                    self.record_launch(request, size, self.box_zone,
-                                                       run_cost.SPOT_INTERRUPTED_RESULT, stop_code)
+                                    self.record_spot_cooldown(attempt, owner, stop_code)
                                 detail = ': '.join(ledger.text(reason, key) for key in ('Code', 'Message') if reason.get(key))
                                 stop_reason = 'The instance stopped without a final result' + (f' ({detail})' if detail else '')
                             ec2_outage.reset()

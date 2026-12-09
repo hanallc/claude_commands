@@ -1286,7 +1286,8 @@ Missing or stale prices follow fresh prices.
 The launch worker ranks fresh offers by price and skips offers that this launch already tried.
 `InsufficientInstanceCapacity`, `InsufficientSpotCapacity`, and `SpotMaxPriceTooLow` affect one region, type, and zone.
 The worker records one cooldown per attempt when EC2 reports a Spot stop code.
-The worker records the cooldown before it checks the result file.
+The worker records the cooldown before it checks the result file or when cleanup first sees the EC2 stop code.
+The worker logs a cooldown write failure and continues to check the result file.
 A notice in the box log can start a retry before EC2 reports the stop.
 New launches skip all machine types in that zone during the cooldown.
 Each retry checks the current cooldown for unused variants in the saved list.
