@@ -2392,8 +2392,6 @@ resolve_verify_item() {
     read -r BUILDLOG_ITEM BUILDLOG_ITEM_SOURCE <<< "$item"
     export BUILDLOG_ITEM BUILDLOG_ITEM_SOURCE
 }
-resolve_verify_item || exit $?
-
 # Set the run identity after detachment so the run owns its queue place.
 # shellcheck source=/dev/null
 source "$VERIFY_START_DIR/../lib/buildlog_run.sh"
@@ -2401,6 +2399,7 @@ buildlog_initialize_run verify_helper "$STEP_RECORD_SCRIPT"
 
 shift
 if (( ${#VERIFY_VERBS[@]} || ${#VERIFY_STEP_LENGTHS[@]} )); then
+    resolve_verify_item || exit $?
     run_verify_verbs
     exit 0
 fi
@@ -2429,6 +2428,7 @@ VERIFY_STEP_COUNT=$(verify_step_count "$CMD")
 
 parse_routing_arguments "$@"
 parse_command_arguments "${ARGS[@]}"
+resolve_verify_item || exit $?
 set -- ${COMMAND_ARGS[@]+"${COMMAND_ARGS[@]}"}
 if [[ "$CMD" == final && -z "$VERIFY_PACKAGE" && -z "$PINNED_TARGET" && "$MAC_ONLY" == 0 && "$LOCAL_ONLY" == 0 ]]; then
     if [[ -n "$GPU_TEST_MODE" ]]; then

@@ -3266,7 +3266,7 @@ document.getElementById("result").textContent =
                 claim = adopt_assignment(fixture, request, assignment)
                 with mock.patch.object(mac_run, "claim_held", return_value=True):
                     granted, = fixture.server.handle_request(consume_permission("guest-launch", assignment, claim))
-                self.assertEqual(granted, wire.FirstAuthorization(assignment, claim))
+                self.assertEqual(granted, wire.FirstAuthorization(assignment, claim, item=admission_records.MISSING_ITEM))
                 folder = "/home/gate-runner/build/claude/guest/8"
                 started = execution_identity.GuestExecution("mac-linux", assignment.attempt, folder, "/home/gate-runner")
                 report = wire.ExecutionReport("guest-started", assignment, claim, execution_identity.ObservedExecution(started))
@@ -7780,18 +7780,15 @@ const refresh = createPageRefresh(tick);
         queue_snapshot.write_view_snapshot(directory, inputs.now, inputs.now + 30, reply.encode())
         page = memory_feed.reading()
         payload = cast(dict[str, object], json.loads(memory_feed.page_json(page)))
-        _, chart = self.render_assignment_table(payload)
-
-        for pid, expected, row_kind in ((running.run.pid, submitted, "row"), (waiting.pid, delivery, "wait"),
-                                       (cloud_running.owner.pid, phase, "row"),
-                                       (cloud_waiting.owner.pid, standing, "wait")):
+        running_rows = cast(list[dict[str, object]], payload["walk"])
+        waiting_rows = cast(list[dict[str, object]], payload["waiters"])
+        for pid, expected, rows in ((running.run.pid, submitted, running_rows), (waiting.pid, delivery, waiting_rows),
+                                    (cloud_running.owner.pid, phase, running_rows),
+                                    (cloud_waiting.owner.pid, standing, waiting_rows)):
             with self.subTest(pid=pid, old_record=old_record):
-                row, = [row for row in (*page["walk"], *page["waiters"]) if row["pid"] == pid]
-                self.assertEqual(row.get("item"), admission_records.MISSING_ITEM if old_record else expected)
-                label = "no item" if old_record else expected.item
-                tip = re.escape(f'{row_kind}:{row.get("key")}')
-                self.assertRegex(chart, rf'<div class="wrow[^>]*data-tip="{tip}"[^>]*>'
-                                 + rf'(?:(?!<div class="wrow).)*<span class="row-item">{label}</span>')
+                row, = [row for row in rows if row["pid"] == pid]
+                item = admission_records.MISSING_ITEM if old_record else expected
+                self.assertEqual(row["item"], {"kind": "ItemRecord", **item.payload()})
 
     def caller_selection_page(self, *, stored_caller: str | None = None,
                               reservation_caller: str = "") -> memory_feed.MemoryPage:

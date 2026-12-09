@@ -619,8 +619,7 @@ def resolve_item(value: str | None, command: Sequence[str] = (), *, owner: str =
                  merge_source: Path | None = None, commit: str = "", phase: str = "", inherit: bool = True,
                  merge: str = "") -> ItemRecord:
     """Resolve the List item before the caller requests admission."""
-    from scripts.direct import recorder_state
-    from scripts.production import merge_records, staff
+    from scripts.production import staff
 
     if value is not None:
         return submitted_item(value)
@@ -639,18 +638,26 @@ def resolve_item(value: str | None, command: Sequence[str] = (), *, owner: str =
             return item
     if inherited is not None and inherited.item:
         return inherited
-    if item := merge_records.phase_item(phase):
-        return ItemRecord(item, "PHASE")
+    if phase:
+        from scripts.production.merge_records import phase_item
+
+        if item := phase_item(phase):
+            return ItemRecord(item, "PHASE")
     if run is None and (reference := owner or os.environ.get("BUILDLOG_OWNER_STAFF_ID") or staff.caller_identity()):
         with suppress(staff.StaffUnreadable):
             row = staff.local_snapshot().owner_of(reference)
             if row is not None and isinstance(row.run, staff.OpenRun):
                 run = row.run.path
     if run is not None:
+        from scripts.direct import recorder_state
+
         with suppress(ValueError, recorder_state.OldRecorderState):
-            items = {item for name in recorder_state.read_open_phase_ids(run) if (item := merge_records.phase_item(name))}
-            if len(items) == 1:
-                return ItemRecord(items.pop(), "PHASE")
+            if phases := recorder_state.read_open_phase_ids(run):
+                from scripts.production.merge_records import phase_item
+
+                items = {item for name in phases if (item := phase_item(name))}
+                if len(items) == 1:
+                    return ItemRecord(items.pop(), "PHASE")
     if merge_source is not None and revision:
         message = git(merge_source, "show", "-s", "--format=%B", revision, "--").decode(errors="replace")
         if item := commit_job_item(message):
