@@ -433,8 +433,12 @@ def read_bytes(source: Path) -> ConfigurationBytes:
         return ConfigurationBytes(stream.read(), stamp)
 
 
-def _read_config_input(stem: str, source: Path) -> ConfigurationBytes:
-    snapshot = read_bytes(source)
+def _read_config_input(stem: str, source: Path, *, report_changes: bool = False) -> ConfigurationBytes:
+    if report_changes:
+        with source.open("rb") as stream:
+            snapshot = ConfigurationBytes(stream.read(), _file_stamp(stream.fileno()))
+    else:
+        snapshot = read_bytes(source)
     conf_reads.record_input(stem, source, snapshot.data)
     return snapshot
 
@@ -467,7 +471,7 @@ def _read_file(file: str | Path, source: Path, *, load: Callable[[Path], Configu
                 snapshot = load(source)
             else:
                 stem = file if isinstance(file, str) else file.stem
-                snapshot = _read_config_input(stem, source)
+                snapshot = _read_config_input(stem, source, report_changes=_report_changes.get())
             if load is not None or _report_changes.get():
                 stamp = snapshot.stamp
             contents = snapshot.data.decode("utf-8")

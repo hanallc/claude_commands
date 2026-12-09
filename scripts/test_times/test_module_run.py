@@ -1133,17 +1133,26 @@ class ModuleRunnerTests(unittest.TestCase):
         log = root / "module-reads"
         private = root / "child-reads"
         scope = conf_reads.ConfigInputScope(root, root)
+        inherited = json.dumps([str(root), str(root)])
+        private_scope = json.dumps([str(root), str(root / "child-config")])
         command = ("import os; from pathlib import Path; "
                    "Path(os.environ['CONF_READ_LOG']).write_text(os.environ.get('CONF_INPUT_SCOPE', 'private'))")
         with conf_reads.record_reads(log, scope), module_run.preserve_child_shift_log(conf_reads.shift_child_environment):
-            for environment in ({"CONF_READ_LOG": str(private)}, {b"CONF_READ_LOG": os.fsencode(private)}):
-                _ = log.write_text("")
-                _ = subprocess.run([sys.executable, "-I", "-c", command], env=cast(dict[str, str], environment), check=True,
-                                   timeout=TEST_HANG_GUARD_SECS)
-                self.assertTrue(private.is_file())
-                self.assertEqual(private.read_text(), "private")
-                private.unlink()
-                self.assertEqual(set(log.read_text().splitlines()), {"@unknown"})
+            for supplied, expected in ((None, "private"), (inherited, "private"), (private_scope, private_scope)):
+                environment = {"CONF_READ_LOG": str(private)}
+                if supplied is not None:
+                    environment["CONF_INPUT_SCOPE"] = supplied
+                encoded = {os.fsencode(key): os.fsencode(value) for key, value in environment.items()}
+                for child_env in (environment, encoded):
+                    with self.subTest(scope=supplied, byte_keys=child_env is encoded):
+                        _ = log.write_text("")
+                        _ = subprocess.run([sys.executable, "-I", "-c", command],
+                                           env=cast(dict[str, str], child_env), check=True,
+                                           timeout=TEST_HANG_GUARD_SECS)
+                        self.assertTrue(private.is_file())
+                        self.assertEqual(private.read_text(), expected)
+                        private.unlink()
+                        self.assertEqual(set(log.read_text().splitlines()), {"@unknown"})
 
     def test_daily_read_recording_keeps_the_repository_fixture_cache(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))

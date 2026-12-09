@@ -1192,9 +1192,13 @@ def preserve_child_shift_log(shift_environment: Callable[[], dict[str, str]]) ->
                     private_logs = (environment.get(log_name), environment.get(os.fsencode(log_name)))
                     if any(log is not None and os.fsdecode(log) != module_log for log in private_logs):
                         conf_reads.unresolved_input()
-                        del additions[log_name], additions[conf_reads.CONF_INPUT_SCOPE]
-                        _ = environment.pop(conf_reads.CONF_INPUT_SCOPE, None)
-                        _ = environment.pop(os.fsencode(conf_reads.CONF_INPUT_SCOPE), None)
+                        del additions[log_name]
+                        scope_name = conf_reads.CONF_INPUT_SCOPE
+                        module_scope = additions.pop(scope_name)
+                        # A private log can have its own scope.
+                        for key in (scope_name, os.fsencode(scope_name)):
+                            if os.fsdecode(environment.get(key, "")) == module_scope:
+                                del environment[key]
                 for key, value in additions.items():
                     _ = environment.pop(os.fsencode(key), None)
                     environment[key] = value
