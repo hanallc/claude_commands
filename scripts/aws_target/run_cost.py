@@ -90,6 +90,7 @@ QUOTA_REFUSALS = frozenset({'MaxSpotInstanceCountExceeded', 'VcpuLimitExceeded'}
 
 # The launch row result of a box that reached its life with no final result.
 EXPIRED_RESULT: Final = 'expired'
+SPOT_INTERRUPTED_RESULT: Final = 'spot-interrupted'
 
 
 @dataclass(frozen=True)
@@ -527,6 +528,7 @@ def current_zone_prices(directory: Path, now: float, max_age: int) -> dict[tuple
 class PlacementRunHistory:
     """Zone cooldowns and run evidence for placement."""
     cooling_zones: frozenset[tuple[str, str, str]]
+    interrupted_zones: frozenset[tuple[str, str]]
     run_history: GateRunHistory
 
 
@@ -572,12 +574,14 @@ def read_placement_run_history(source: Path | ledger.GateLaunchHistory, now: flo
     else:
         history = _gate_history(rows, journal.launches, start, end, home)
         _run_history_cache.last = _RunHistoryRead(journal, span, home, history)
+    recent = [row for at, row in rows if cooldown_start <= at <= now]
     zones = frozenset(
         (str(row.get('region', '')), str(row.get('instance_type', '')), str(row.get('availability_zone', '')))
-        for at, row in rows if cooldown_start <= at <= now
-        and row.get('result') == 'refused' and row.get('error_code') in ZONE_REFUSALS
+        for row in recent if row.get('result') == 'refused' and row.get('error_code') in ZONE_REFUSALS
     )
-    return PlacementRunHistory(zones, history)
+    interrupted = frozenset((str(row.get('region', '')), str(row.get('availability_zone', '')))
+                            for row in recent if row.get('result') == SPOT_INTERRUPTED_RESULT)
+    return PlacementRunHistory(zones, interrupted, history)
 
 
 def deployed_gate_prices(

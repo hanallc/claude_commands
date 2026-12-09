@@ -179,7 +179,7 @@ class RosterTests(unittest.TestCase):
         _ = config_environment(transport_config)
         write_roster_configuration(transport_config)
         _ = write_config_fixture(transport_config / "showrunners.conf",
-                                 "threshold_percent=2\nstall_minutes=5\nfaults_to=runner\nalways=\n")
+                                 "threshold_percent=2\nstall_minutes=5\nfaults_to=showrunner-faults\nalways=\n")
         self.environment = {
             **os.environ,
             "HOME": str(self.home),

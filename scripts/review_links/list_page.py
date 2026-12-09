@@ -28,6 +28,7 @@ from scripts.lib.user_zone import user_zone
 from scripts.production import investigation, list_exchange, new_item_answer, record_store
 from scripts.production import change_review, delivery_state, footer_counts, repeat_rule, staff, the_list
 from scripts.production.the_list import list_time
+from scripts.review_links import list_question_delivery
 from scripts.review_links import change_browser, change_page, console, console_theme, fuzzy_search, go_ledger
 from scripts.review_links import image_store, images, item_links, new_item_dialog, page_frame, page_version, pasted_image
 from scripts.review_links import question_path, record_table, review_actions, review_events, review_items, review_legacy, review_link, review_page
@@ -38,6 +39,7 @@ from scripts.review_links.review_actions import ListFeedbackDelivery as ListFeed
 from scripts.statusline import rebuild_row
 
 PAGE_PATH = page_frame.LIST_PAGE_PATH
+STUDIO_CARD_PATH = review_actions.STUDIO_CARD_PATH
 COUNTS_QUERY = "counts=1"
 REVIEW_UNAVAILABLE = "Linked review status unavailable"
 COUNTS_AND_LINKS_QUERY = COUNTS_QUERY + "&linked-reviews=1"
@@ -62,6 +64,7 @@ HEADERS = ("#", FIELD_LABELS["owner"], FIELD_LABELS["producer"], FIELD_LABELS["e
 # The characters before the first scheme letter can belong to the previous URL.
 ITEM_URL_BOUNDARY = re.compile(r'[\s<>"]|(?<![A-Za-z0-9+.-])[0-9+.-]*(?P<scheme>[A-Za-z][A-Za-z0-9+.-]*)://')
 BRACKETED_URL_HOST = re.compile(r"https?://[^/?#\[\]]*\[[^/?#\[\]]+\]", re.IGNORECASE)
+RELATIVE_REVIEW_URL = re.compile(r"(?m)^[ \t]*(/console/(?:review(?:\.html)?[?#]|studio/card\?|\?page=(?:review|studio)&)[^\s<>]+)[ \t]*$")
 
 
 class ItemUrlMatch(NamedTuple):
@@ -104,7 +107,7 @@ def http_item_url_matches(text: str) -> Iterable[ItemUrlMatch]:
 
 
 def has_item_link_text(text: str) -> bool:
-    return '://' in text or has_picture_link_text(text)
+    return '://' in text or '/console/' in text or has_picture_link_text(text)
 
 
 def has_picture_link_text(text: str) -> bool:
@@ -114,12 +117,14 @@ def has_picture_link_text(text: str) -> bool:
 
 def item_url_matches(text: str) -> Iterable[ItemUrlMatch]:
     http = http_item_url_matches(text)
-    if not has_picture_link_text(text):
+    pictures = tuple(picture_links.relative_picture_links(text)) if has_picture_link_text(text) else ()
+    reviews = tuple((match.start(1), match[1]) for match in RELATIVE_REVIEW_URL.finditer(text)) if '/console/' in text else ()
+    if not pictures and not reviews:
         yield from http
         return
-    pictures = (ItemUrlMatch(start, url, urlsplit(url)) for start, url in picture_links.relative_picture_links(text))
+    relative = (ItemUrlMatch(start, url, urlsplit(url)) for start, url in (*pictures, *reviews))
     end = 0
-    for link in sorted((*http, *pictures), key=lambda match: match.start):
+    for link in sorted((*http, *relative), key=lambda match: match.start):
         if link.start >= end:
             yield link
             end = link.start + len(link.text)
@@ -128,6 +133,37 @@ def item_url_matches(text: str) -> Iterable[ItemUrlMatch]:
 def item_url_html(url: str, label: str, css: str = "item-url") -> str:
     return (f'<a class="{css}" href="{html.escape(url)}" target="_blank" rel="noopener">'
             + html.escape(label) + '</a>')
+
+
+def studio_review_href(match: ItemUrlMatch) -> str:
+    """Use the Studio card route on the host named by the saved link."""
+    saved = route = match.address
+    if saved.path.rstrip("/") in ("/console", "/console/console.html", "/console/index.html"):
+        query = parse_qs(saved.query)
+        if query.get("page") != ["review"] or not query.get("at.review"):
+            return match.text
+        try:
+            route = urlsplit(query["at.review"][0])
+        except ValueError:
+            return match.text
+        if route.netloc and (route.scheme, route.netloc) != (saved.scheme, saved.netloc):
+            return match.text
+        if route.path == STUDIO_CARD_PATH:
+            card = urlsplit(console.place_url("studio", route.path + "?" + route.query))
+            return saved._replace(path=card.path, query=card.query, fragment="").geturl()
+    if route.path.removesuffix(".html") != "/console/review":
+        return match.text
+    query = parse_qs(route.query)
+    fragment = parse_qs(route.fragment)
+    for fields, field in ((query, "jump"), (query, "item"), (query, "body"), (fragment, "jump"), (fragment, "item")):
+        key = fields.get(field)
+        if key:
+            if len(key) != 1:
+                return match.text
+            shown_id = field == "item" and fragment.get("item-kind", query.get("item-kind")) == ["id"]
+            card = urlsplit(review_actions.studio_card_place(key[0], shown_id=shown_id))
+            return saved._replace(path=card.path, query=card.query, fragment="").geturl()
+    return match.text
 
 
 def item_text_html(text: str, *, paragraphs: bool = False, link_urls: bool = True) -> str:
@@ -146,7 +182,7 @@ def item_text_html(text: str, *, paragraphs: bool = False, link_urls: bool = Tru
         marker += "\0"
     for match in item_url_matches(text) if link_urls else ():
         token = f"{marker}url{len(links)}{marker}"
-        links[token] = item_url_html(match.text, match.text)
+        links[token] = item_url_html(studio_review_href(match), match.text)
         parts.extend((text[end:match.start], token))
         end = match.start + len(match.text)
     parts.append(text[end:])
@@ -455,7 +491,10 @@ def waiting_updates(request: console.NewsRequest) -> frozenset[str]:
 
 
 def owner_name(members: staff.StaffSnapshot, owner: the_list.ItemOwner) -> str:
-    return str(owner) if isinstance(owner, the_list.UnassignedOwner) else members.page_name(owner)
+    if isinstance(owner, the_list.UnassignedOwner):
+        return str(owner)
+    row = page_frame.owner_row(members, owner)
+    return row.name if row is not None else members.page_name(owner)
 
 
 def eta_text(eta: the_list.Eta | the_list.LegacyEtaWord, today: datetime) -> str:
@@ -710,14 +749,14 @@ def log_entry_html(change: the_list.ItemChange, index: int, today: datetime, nam
     elif isinstance(content, the_list.QuestionAnswered):
         question = "Answer"
         answerer = source_label_html(the_list.source_without_clock(change.source), names)
-        body = " to question " + html.escape(content.question_id)
+        body = ""
     elif isinstance(content, the_list.ReturnedAnswer):
         question = "Answer"
         answerer = source_label_html(the_list.source_without_clock(change.source), names)
         body = item_text_html(content.words, paragraphs=True)
     elif isinstance(content, the_list.QuestionClosed):
         question = "Question"
-        body = (" " + html.escape(content.question.question_id) + " closed with the item" + by
+        body = (" closed with the item" + by
                 + item_text_html(content.question.words, paragraphs=True))
     elif isinstance(content, the_list.MarkedRead):
         body = "Marked read" + by
@@ -725,7 +764,7 @@ def log_entry_html(change: the_list.ItemChange, index: int, today: datetime, nam
         body = "Reopened" + by
     elif isinstance(content, the_list.UnparkedForDelivery):
         reason = content.reason
-        body = ("Unparked because change " + html.escape(reason.key) + " is ready."
+        body = ("Unparked because a linked change is ready."
                 if isinstance(reason, the_list.LinkedChangeDelivered)
                 else "Unparked because the item was delivered.")
         body += by
@@ -789,7 +828,8 @@ def item_log(record: ListRecord, today: datetime, names: staff_names.StaffNames,
         elif not the_list.is_page_request_receipt(change):
             markup = log_entry_html(change, index, today, names, fields, f"list-evidence-{row_id}-{index}", record.keeper, asked)
             rows.append((change.time, markup))
-            if (has_item_link_text(markup) or isinstance(content, (the_list.AskOpened, the_list.GoGiven, the_list.GoNotDelivered))
+            if (has_item_link_text(markup) or isinstance(content, the_list.FieldChange) and "evidence" in content.fields
+                    or isinstance(content, (the_list.AskOpened, the_list.GoGiven, the_list.GoNotDelivered))
                     and has_item_link_text(content.ask.why)):
                 url_candidates.append(change)
     for question in item.questions:
@@ -800,7 +840,7 @@ def item_log(record: ListRecord, today: datetime, names: staff_names.StaffNames,
         if item.question_kind is the_list.NoQuestionItem.ORDINARY and (answer is None or identity in unread_answers):
             continue
         asked = datetime.fromisoformat(question.asked_at).astimezone(UTC)
-        question_body = " " + html.escape(identity) + log_source_html("nate", names)
+        question_body = log_source_html("nate", names)
         rows.append((asked, log_row(f"{identity}-asked", asked,
                                    question_body + item_text_html(question.words, paragraphs=True), today,
                                    question="Question")))
@@ -1379,7 +1419,7 @@ def feedback_form(entry: ListRecord, secret: str, *, members: staff.StaffSnapsho
 
 
 def review_card_link(key: str, label: str) -> str:
-    url = html.escape(review_page.card_url(key), quote=True)
+    url = html.escape(review_actions.studio_card_url(key), quote=True)
     return f'<a href="{url}" data-list-review-card="" aria-haspopup="dialog">{html.escape(label)}</a>'
 
 
@@ -1492,37 +1532,45 @@ def question_answerer(record: ListRecord, question: question_record.Question) ->
             else question.recipient_id(record.keeper))
 
 
-def panel_questions(record: ListRecord, today: datetime, unread_answers: frozenset[the_list.UnreadAnswerId],
+def question_panel_card(record: ListRecord, question: question_record.Question, today: datetime,
+                        names: staff_names.StaffNames, answer_links: AnswerLinks | None, *,
+                        pending: bool = False, unread: bool = False, show_question: bool = True) -> str:
+    identity = html.escape(question.question_id)
+    body = f'<section class="page-question" data-question="{identity}">'
+    if show_question:
+        words = question_text_html(question.words, answer_links)
+        if record.item.question_kind is the_list.QuestionItemKind.TO_NATE:
+            body += nate_question_heading(question.asked_at, today)
+            if pending:
+                body += '<p>waiting for an answer</p>'
+        else:
+            waiting = " — waiting for an answer" if pending else ""
+            body += f'<h3>Question{waiting}</h3>' + question_time_html(question.asked_at, today)
+        body += f'<p>{words}</p>'
+    if question.answer is not None:
+        marker = ' <span class="question-unread">Unread</span>' if unread else ''
+        body += (f'<h3>Answer from {source_label_html(question_answerer(record, question), names)}{marker}</h3>'
+                 + question_time_html(question.answer.answered_at, today) + answer_html(question.answer.text, answer_links))
+    return body + '</section>'
+
+
+def panel_questions(record: ListRecord, questions: Iterable[question_record.Question], today: datetime,
+                    unread_answers: frozenset[the_list.UnreadAnswerId],
                     names: staff_names.StaffNames,
                     failed: frozenset[str] = NO_FAILED_QUESTIONS, *, answer_links: AnswerLinks | None = None,
                     unread_only: bool = False, show_unread: bool = True, show_pending: bool = True) -> str:
-    item = record.item
     sections: list[str] = []
-    for question in item.questions:
+    for question in questions:
         answer = question.answer
         if answer is None and not show_pending:
             continue
-        identity = html.escape(question.question_id)
         unread = question.question_id in unread_answers
         if (unread_only and not unread) or (unread and not show_unread):
             continue
-        if answer is not None and not unread and item.question_kind is the_list.NoQuestionItem.ORDINARY:
+        if answer is not None and not unread and record.item.question_kind is the_list.NoQuestionItem.ORDINARY:
             continue
         pending = answer is None and question.question_id not in failed
-        waiting = " — waiting for an answer" if pending else ""
-        words = question_text_html(question.words, answer_links)
-        if item.question_kind is the_list.QuestionItemKind.TO_NATE:
-            heading = nate_question_heading(question.asked_at, today)
-            if pending:
-                heading += '<p>waiting for an answer</p>'
-        else:
-            heading = f'<h3>Question {identity}{waiting}</h3>' + question_time_html(question.asked_at, today)
-        body = f'<section class="page-question" data-question="{identity}">' + heading + f'<p>{words}</p>'
-        if answer is not None:
-            marker = ' <span class="question-unread">Unread</span>' if unread else ''
-            body += (f'<h3>Answer from {source_label_html(question_answerer(record, question), names)}{marker}</h3>'
-                     + question_time_html(answer.answered_at, today) + answer_html(answer.text, answer_links))
-        sections.append(body + '</section>')
+        sections.append(question_panel_card(record, question, today, names, answer_links, pending=pending, unread=unread))
     return ''.join(sections)
 
 
@@ -1926,7 +1974,7 @@ def item_link_sources(item: the_list.ListItem, log_candidates: Iterable[the_list
 
 def console_item_label(address: SplitResult) -> str:
     path = address.path.removesuffix(".html")
-    if path.endswith("/console/review"):
+    if path.endswith(("/console/review", STUDIO_CARD_PATH)):
         return "Review item"
     if path.endswith(("/console/images", "/console/list", "/console/studio")):
         fragment = parse_qs(address.fragment)
@@ -2048,7 +2096,7 @@ def item_links_html(entry: ListRecord, log: ItemLog, displayed_next_step: str,
                       + ' aria-label="Delete picture" aria-description="Delete picture">'
                       + page_frame.icon_svg("trash") + '</button></span>')
             thumbnails = picture_thumbnails(record)
-        links.append(row + item_url_html(url, item_url_label(match.address), "item-link-label")
+        links.append(row + item_url_html(studio_review_href(match), item_url_label(match.address), "item-link-label")
                      + f'<span class="item-link-field">{field}</span>{delete}'
                      + f'<span class="item-link-address">{html.escape(url)}</span>{thumbnails}</li>')
     if not blockers and not links:
@@ -2578,7 +2626,6 @@ def render_item_changes(item: the_list.ListItem, changes: ItemChangesSection, br
         actions = review_page.linked_change_actions(change) if browser is not None else ()
         source = change.source
         assert isinstance(source, review_items.ChangeSource)
-        shown_id = html.escape(source.row.get('#', ''))
         on_main = ('<span class="link-main">on main</span>' if source.row.get('Merged', '').strip()
                    else NOT_ON_MAIN) + NO_ETA
         fault_receiver = change_browser.receiver_field(change_browser.receiver_names(members, target.fault_recipients))
@@ -2588,7 +2635,6 @@ def render_item_changes(item: the_list.ListItem, changes: ItemChangesSection, br
         title_class = ' class="change-closed"' if works else ''
         rows.append(f'<li data-studio-change="{key}"><details><summary id="change-{identity}">'
                     + f'<span class="list-chevron" aria-hidden="true">›</span><span{title_class}>'
-                    + (f'<span class="change-id">{shown_id}</span> ' if shown_id else '')
                     + html.escape(change.title) + '</span>' + marker
                     + '</summary></details>' + on_main + change_verdict_cell(state, verdict, actions, identity, fault_route)
                     + '<div data-change-card></div>'
@@ -2664,7 +2710,7 @@ def answer_state_text(item: the_list.ListItem, names: staff_names.StaffNames, ke
 
 def detail_panel(entry: ListRecord, sections: str, today: datetime, names: staff_names.StaffNames,
                  replies: UnreadItemReplies, progress: ListProgress, asks: str = "",
-                 *, schedule: DisplayedSchedule = the_list.NoSchedule.UNSET, linked_items: str = "",
+                 *, latest_answer: str = "", schedule: DisplayedSchedule = the_list.NoSchedule.UNSET, linked_items: str = "",
                  changes_html: str = '', change_keys: frozenset[str] = NO_CHANGE_KEYS, description: str = '',
                  links: ListLinks | None = None,
                  pictures: PictureLinkAccess | ListPictureLinks = ListPictureLinks.ADDRESSES_ONLY,
@@ -2730,7 +2776,8 @@ def detail_panel(entry: ListRecord, sections: str, today: datetime, names: staff
         exchanges += unread_reply_block(entry, replies, shown_cards, today, answer_links, names)
     if to_nate and isinstance(schedule, the_list.NoSchedule) and item.state is not the_list.ItemState.CLOSED:
         exchanges += pending_followup_cards(item, today, failed_questions, answer_links)
-    lead = (exchanges + status) if question_is_newest or question else (status + exchanges)
+    unread_list_answer = any(isinstance(identity, str) for identity in replies.list_ids)
+    lead = (exchanges + status) if question_is_newest or question or unread_list_answer else (status + exchanges)
     fingerprint = f' data-question-update="{the_list.question_update_fingerprint(item, change_keys)}"' if question else ''
     done = ('<section class="list-done" data-list-done><p class="list-done-mark"><span>✓ Done</span></p>'
             + ''.join(f'<p><span>{html.escape(label)}</span><span>{html.escape(text)}</span></p>'
@@ -2745,7 +2792,7 @@ def detail_panel(entry: ListRecord, sections: str, today: datetime, names: staff
     needs_me = "" if reply.state_pill is not None else needs_me_html(item)
     return ('<div class="list-panel list-panel-column"><div>' + ('' if status else created_line)
             + needs_me + done + report + asks
-            + '<div class="list-lead-cards">' + lead + '</div>'
+            + '<div class="list-lead-cards">' + latest_answer + lead + '</div>'
             + '<div class="list-item-fields">' + description + from_question_html(entry, links, today, names) + fields
             + '</div>' + changes_html + linked_items + item_links
             + f'<div data-list-item-content{fingerprint}>' + sections + '</div>'
@@ -2897,6 +2944,10 @@ def review_links(item: the_list.ListItem, reviews: ReviewDisplay, today: datetim
             cards = (review_card(identity, reviews) for identity in keys)
             links = ('<p>' + review_summary(item, reviews, today, change_keys=change_keys)
                      + '</p><p>' + ' · '.join(cards) + '</p>')
+        reasons = dict.fromkeys(review.waiting_why for key in review_detail_keys(item, change_keys=change_keys)
+                                if (review := reviews.get(key)) is not None
+                                and review.state is review_items.ReviewState.WAITING and review.waiting_why)
+        links += ''.join(review_page.waiting_reason_html(reason) for reason in reasons)
         links += _report_review_details(item, reviews, change_keys=change_keys)
     return '<div data-list-review-links>' + links + '</div>'
 
@@ -3009,7 +3060,8 @@ def filter_line(owners: list[record_table.Chip], owner_selected: str, tags: tupl
 def unread_reply_block(entry: ListRecord, replies: UnreadItemReplies, cards: list[QuestionCard],
                        today: datetime, answer_links: AnswerLinks, names: staff_names.StaffNames) -> str:
     """Show the replies that the Mark read form identifies."""
-    list_replies = (panel_questions(entry, today, replies.list_ids, names, answer_links=answer_links, unread_only=True)
+    list_replies = (panel_questions(entry, entry.item.questions, today, replies.list_ids, names,
+                                    answer_links=answer_links, unread_only=True)
                     + ''.join(card.markup for card in cards if card.unread))
     sections: dict[str, tuple[str, list[str]]] = {}
     for reply in replies.linked:
@@ -3025,7 +3077,7 @@ def unread_reply_block(entry: ListRecord, replies: UnreadItemReplies, cards: lis
 
 
 def details(entry: ListRecord, today: datetime, secret: str, reviews: ReviewDisplay,
-            names: staff_names.StaffNames, visibility: the_list.WaitingForAnswer | the_list.QuestionAttention,
+            names: staff_names.StaffNames, visibility: list_question_delivery.WaitingForAnswer | list_question_delivery.QuestionAttention,
             replies: UnreadItemReplies, *, parking_label: str, schedule: DisplayedSchedule, mark: TopPriorityMark,
             progress: ListProgress, routing: the_list.ListQuestionRouting,
             root: Path | ListPictureLinks = ListPictureLinks.ADDRESSES_ONLY, linked_items: str = "", changes_html: str = '',
@@ -3036,12 +3088,22 @@ def details(entry: ListRecord, today: datetime, secret: str, reviews: ReviewDisp
         return closed_detail(entry, today, secret, names, progress, replies, root=root, linked_items=linked_items,
                              reviews={} if reviews is LinkedReviewRead.AFTER_RENDER else reviews, links=links,
                              change_keys=change_keys)
-    waiting = isinstance(visibility, the_list.WaitingForAnswer) and not awaits_check(item)
+    waiting = isinstance(visibility, list_question_delivery.WaitingForAnswer) and not awaits_check(item)
     sections = review_links(item, reviews, today, change_keys=change_keys) + waiting_note(entry, names, hidden=not waiting)
-    failed = visibility.failed if isinstance(visibility, the_list.QuestionAttention) else NO_FAILED_QUESTIONS
-    questions = (panel_questions(entry, today, replies.list_ids, names, failed, answer_links=AnswerLinks(entry.keeper, links),
-                                 show_unread=False, show_pending=item.question_kind is not the_list.QuestionItemKind.TO_NATE)
-                 if isinstance(schedule, the_list.NoSchedule) else '')
+    failed = visibility.failed if isinstance(visibility, list_question_delivery.QuestionAttention) else NO_FAILED_QUESTIONS
+    questions = latest_answer = ''
+    if isinstance(schedule, the_list.NoSchedule):
+        answer_links = AnswerLinks(entry.keeper, links)
+        newest = max(((datetime.fromisoformat(question.answer.answered_at).astimezone(UTC), question)
+                      for question in reversed(item.questions) if question.answer is not None),
+                     key=lambda answer: answer[0], default=None)
+        lead_question = newest[1] if newest is not None and newest[1].question_id not in replies.list_ids else None
+        if lead_question is not None:
+            latest_answer = question_panel_card(entry, lead_question, today, names, answer_links,
+                                                show_question=item.question_kind is not the_list.NoQuestionItem.ORDINARY)
+        questions = panel_questions(entry, (question for question in item.questions if question is not lead_question),
+                                    today, replies.list_ids, names, failed, answer_links=answer_links,
+                                    show_unread=False, show_pending=item.question_kind is not the_list.QuestionItemKind.TO_NATE)
     if waiting:
         questions = '<div data-waiting-questions>' + questions + '</div>'
     waits_for_answer = (the_list.question_item(item) is the_list.QuestionItemKind.TO_NATE
@@ -3057,7 +3119,8 @@ def details(entry: ListRecord, today: datetime, secret: str, reviews: ReviewDisp
                              today=today, mark=mark, routing=routing, unread_answers=replies.list_ids, change_read=change_read)
     return detail_panel(
         entry, sections + questions + form + saved_words_retry_source(entry, secret), today, names, replies, progress,
-        ask_boxes(entry, secret, names), schedule=schedule, linked_items=linked_items, changes_html=changes_html,
+        ask_boxes(entry, secret, names), latest_answer=latest_answer, schedule=schedule,
+        linked_items=linked_items, changes_html=changes_html,
         change_keys=change_keys, description=description_section(entry, secret, links), links=links,
         pictures=PictureLinkAccess(PictureLinkStore(root), secret) if isinstance(root, Path) else root,
         failed_questions=failed)
@@ -3071,8 +3134,8 @@ def closed_detail(entry: ListRecord, today: datetime, secret: str, names: staff_
     links = ListLinks.loaded(entry.keeper) if links is None else links
     sections = _report_review_details(item, reviews) + closed_note(item, names, today.tzinfo)
     if replies:
-        sections += panel_questions(entry, today, replies.list_ids, names, answer_links=AnswerLinks(entry.keeper, links),
-                                    show_unread=False)
+        sections += panel_questions(entry, item.questions, today, replies.list_ids, names,
+                                    answer_links=AnswerLinks(entry.keeper, links), show_unread=False)
         sections += waiting_feedback_form(entry, secret, "", names.members, unread=True,
                                           mark=TopPriorityMark.HIDDEN, change_read=replies.read_data())
     elif the_list.item_type(item) is the_list.ItemType.BUG:
@@ -3095,9 +3158,9 @@ def render_item_detail(root: Path, entry: ListRecord, *, status: change_page.Del
         review_records = review_records.for_list_detail(review_detail_keys(item))
     reviews: ReviewRecords = (linked_reviews(root, names.members, review_records, (item,))
                               if review_detail_keys(item, change_keys=changes.keys) else {})
-    visibility = (the_list.question_visibility(entry.keeper, item, status)
+    visibility = (list_question_delivery.question_visibility(entry.keeper, item, status)
                   if item.state is not the_list.ItemState.CLOSED and the_list.has_open_question(item)
-                  else the_list.QuestionAttention())
+                  else list_question_delivery.QuestionAttention())
     schedule = schedule_display(item)
     parked = the_list.parking_active(item.parked_until, today)
     routing = list_routing(names.members, conf.read("review_links"))
@@ -3174,7 +3237,7 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
               reviews: ReviewDisplay, *, pictures: PictureLinkStore, owner_cell: str, owner_sort: str, search_text: SearchText, parked: bool,
               open_question: bool, open_followup: bool, open_ask: bool, asked_after_park: bool = False,
               agent_question: bool = False,
-              visibility: the_list.WaitingForAnswer | the_list.QuestionAttention,
+              visibility: list_question_delivery.WaitingForAnswer | list_question_delivery.QuestionAttention,
               replies: UnreadItemReplies, schedule: DisplayedSchedule, mark: TopPriorityMark,
               hidden: bool = False, links: ListLinks,
               change_keys: frozenset[str] = NO_CHANGE_KEYS,
@@ -3186,7 +3249,7 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
     producer = owner_name(names.members, item.producer)
     unread_at = item.unread_at
     unread = isinstance(unread_at, datetime)
-    waiting = isinstance(visibility, the_list.WaitingForAnswer)
+    waiting = isinstance(visibility, list_question_delivery.WaitingForAnswer)
     progress = item_progress(item, names, schedule)
     scheduled = not isinstance(schedule, the_list.NoSchedule)
     eta, _ = displayed_work(item, schedule)
@@ -3506,9 +3569,9 @@ def action_state(owner: staff.StaffId, item: the_list.ListItem, *,
     unread = item.unread_at
     reading = status if status is not None else change_page.DeliveryStatus(review_link.review_root())
     open_question = item.state != the_list.ItemState.CLOSED and the_list.has_open_question(item)
-    visibility = (the_list.question_visibility(owner, item, reading) if open_question
-                  else the_list.QuestionAttention())
-    waiting = isinstance(visibility, the_list.WaitingForAnswer)
+    visibility = (list_question_delivery.question_visibility(owner, item, reading) if open_question
+                  else list_question_delivery.QuestionAttention())
+    waiting = isinstance(visibility, list_question_delivery.WaitingForAnswer)
     members = staff.snapshot()
     entry = ListRecord(owner, item)
     changes = item_changes(entry, review_page.read_linked_changes(reading.root, set(item.reviews), members, zone=zone))
@@ -3647,7 +3710,7 @@ def _replay_ask(keeper: staff.StaffId, item: the_list.ListItem, receipt: the_lis
                      if question.question_id == receipt.question_id and question.answer is None), None)
     if question is None:
         return change_page.NoMessageDelivery()
-    target = the_list.list_question_target(keeper, item, question.recipient_id(keeper))
+    target = list_question_delivery.list_question_target(keeper, item, question.recipient_id(keeper))
     saved = target.saved(question)
     page = saved.page()
     path = status.path(page, saved.source.row)
@@ -3674,7 +3737,7 @@ def _submit_ask(keeper: staff.StaffId, identity: str, request: the_list.PageRequ
                         if the_list.is_page_source(entry.source) and isinstance(entry.what, the_list.QuestionRequestReceipt)
                         and entry.what.request.request == request.request), None)
         if receipt is None:
-            return the_list.ask_question(keeper, identity, request, status, shown=shown, seen=seen)
+            return list_question_delivery.ask_question(keeper, identity, request, status, shown=shown, seen=seen)
         if not receipt.request.matches(request):
             raise the_list.ListError("this request already has a different action or words")
         return _replay_ask(keeper, item, receipt, status)
@@ -4488,20 +4551,25 @@ def _deliver_go(ledger: Path, go_id: str, *, retry_words: bool) -> change_page.D
     producer = None if notice is None else notice.recipient_id(keeper)
     with_next_step = producer if notice is not None and (notice.state == "pending" or producer in retrying_words) else None
     pending_words: set[staff.StaffId] = set()
+    unconfirmed: set[staff.StaffId] = set()
 
     def send_go(targets: tuple[staff.StaffId, ...], text: str) -> list[change_page.DeliveryFailure]:
-        return change_page.send_with_retries(change_page.SENDER, targets, text, tries, pause, key=key,
-                                             pending_recipients=pending_words if entry.get("feedback") else None)
+        failures = change_page.send_with_retries(change_page.SENDER, targets, text, tries, pause, key=key,
+                                                 pending_recipients=pending_words if entry.get("feedback") else None)
+        unconfirmed.update(failure.recipient for failure in failures
+                           if isinstance(failure, change_page.UnconfirmedDelivery)
+                           and failure.needs_staff_receipt and isinstance(failure.recipient, str))
+        return [failure for failure in failures if failure.recipient not in unconfirmed]
 
     plain = tuple(recipient for recipient in recipients if recipient != with_next_step)
     failures = send_go(plain, message)
     failed = {failure.recipient for failure in failures}
-    sent = [recipient for recipient in plain if recipient not in failed]
+    sent = [recipient for recipient in plain if recipient not in failed and recipient not in unconfirmed]
     if with_next_step is not None and with_next_step in recipients:
         def send(_: the_list.ListItem, saved: the_list.PageFeedback) -> the_list.PageFeedback:
             missed = send_go((with_next_step,), message + "\n" + saved.words)
             failures.extend(missed)
-            if missed:
+            if missed or with_next_step in unconfirmed:
                 return saved
             sent.append(with_next_step)
             return replace(saved, state="sent")
@@ -4518,6 +4586,8 @@ def _deliver_go(ledger: Path, go_id: str, *, retry_words: bool) -> change_page.D
     if not new:
         if failures:
             return change_page.FailedDelivery(go_id, source, item.id, failures[-1].error)
+        if unconfirmed:
+            return change_page.DeliveryUnconfirmed(needs_staff_receipt=True)
         if pending_words or not set((*pending, *words_unconfirmed)) <= set(sent):
             return change_page.DeliveryUnconfirmed()
         return change_page.DeliveryConfirmed()
@@ -4590,7 +4660,7 @@ def recover_pending(ledger: Path, *, send_notice: Callable[[ListFeedbackDelivery
 
 def count_link(page: str, place: str, text: str) -> str:
     """Open the count's page through the console navigation."""
-    path = f"/{change_page.CONSOLE_FOLDER}/" + console.place_query(page, place)
+    path = console.place_url(page, place)
     return f'<a href="{html.escape(path, quote=True)}" target="_top">{text}</a>'
 
 
@@ -4833,7 +4903,7 @@ def closed_row(entry: ListRecord, index: int, *, names: staff_names.StaffNames, 
         entry, names, today, CLOSED_ROW_ORDER + index, secret, {}, pictures=pictures, owner_cell=owner_cell, owner_sort=owner_sort,
         search_text=closed_search_text(entry, owner_display), parked=False,
         open_question=False, open_followup=False, open_ask=False,
-        visibility=the_list.QuestionAttention(), replies=UnreadItemReplies(), schedule=the_list.NoSchedule.UNSET,
+        visibility=list_question_delivery.QuestionAttention(), replies=UnreadItemReplies(), schedule=the_list.NoSchedule.UNSET,
         mark=TopPriorityMark.HIDDEN, hidden=True,
         links=links, reply=reply, unparked_reply=reply)
 
@@ -4950,8 +5020,8 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
         if mark is TopPriorityMark.TOP_ITEM:
             top_items.append(entry)
         open_question = entry.item.state != the_list.ItemState.CLOSED and the_list.has_open_question(entry.item)
-        visibility = (the_list.question_visibility(entry.keeper, entry.item, status) if open_question
-                      else the_list.QuestionAttention())
+        visibility = (list_question_delivery.question_visibility(entry.keeper, entry.item, status) if open_question
+                      else list_question_delivery.QuestionAttention())
         linked_changes = item_changes(entry, changes)
         replies = unread_item_replies(entry.item, linked_changes)
         change_keys = linked_changes.keys
@@ -5264,7 +5334,7 @@ DONE_COLORS = console_theme.palette("--done:#166534;--done-bg:#dcfce7", "--done:
                                     "--done:#b9f8cf;--done-bg:transparent")
 STYLE = (record_table.STYLE + record_table.DATE_TIME_STYLE + '<style>' + DONE_COLORS + VALUE_PICKER_COLORS + TAG_STYLE
          + review_page.QUESTION_COLOR_RULE
-         + review_page.SUBMISSION_EVIDENCE_STYLE + review_page.REVIEW_FORM_STYLE + page_frame.UNDO_TOAST_STYLE) + '''
+         + review_page.SUBMISSION_EVIDENCE_STYLE + review_page.REVIEW_FORM_STYLE + review_page.WAITING_REASON_STYLE + page_frame.UNDO_TOAST_STYLE) + '''
 [data-list-review-dialog]{position:fixed;inset:0;margin:calc(var(--page-window-top,0px) + 16px) auto auto;
 width:min(1060px,calc(100% - 48px));
 max-width:none;max-height:calc(100dvh - 32px - var(--page-window-top,0px));padding:0;
@@ -5329,7 +5399,7 @@ background:var(--done-bg);line-height:1.45}
 background:light-dark(#fdf3dc,rgb(237 196 109/.1));line-height:1.45}
 .list-needs-me p{margin:0}
 .list-needs-me strong{color:light-dark(#835600,#edc46d)}
-.list-done p span:first-child{color:var(--ink-3)}
+.list-done p:not(.list-done-mark) span:first-child{color:var(--ink-3)}
 .list-done .list-done-mark{display:block;margin-bottom:6px}
 .list-done-mark span{display:inline-block;padding:1px 8px;border-radius:4px;background:var(--done);color:var(--card);
 font-weight:700}
@@ -5436,7 +5506,6 @@ stroke-linejoin:round}
 .list-changes>ul>li>details{margin:0;min-width:0}
 .list-changes summary{display:flex;align-items:baseline;gap:6px;min-height:28px;padding:2px 0;
  box-sizing:border-box;cursor:pointer;font-weight:600;list-style:none;overflow-wrap:anywhere}
-.list-changes .change-id{color:var(--accent)}
 .list-changes .change-closed{color:var(--ink-3)}
 .list-changes summary::-webkit-details-marker{display:none}
 .list-changes details[open]>summary .list-chevron{transform:rotate(90deg)}
@@ -7009,7 +7078,7 @@ function bindLinkedChange(card,view){
    if(view!==tableView) await refreshRefusedListOverlay(item,view,{changeKey:key,reason,focus});
   };
   await saveReviewAction(data,{
-   url:reviewPagePath,form,hold,button,saveOnly:!button,
+   url:studioCardPath,form,hold,button,saveOnly:!button,
    confirmItemWords:thumbDown ? ()=>itemWords?.clear() : undefined,
    sending:()=>{
     card.dataset.changeSaving='true';
@@ -7321,11 +7390,11 @@ async function loadStudioQuestion(item,card,view){
  if(card.dataset.loaded==='loading') return;
  const session=view.openSession;
  const current=()=>view.openItem===item && view.openSession===session && card.isConnected;
- const query=new URLSearchParams({body:card.dataset.studioQuestionCard,view:'studio-inline',item:item.dataset.key});
+ const query=new URLSearchParams({body:card.dataset.studioQuestionCard,item:item.dataset.key});
  const notice=card.querySelector('[data-send-status]');
  card.dataset.loaded='loading';
  try{
-  const response=await fetch(reviewPagePath+'?'+query,{cache:'no-store',signal:listRequestSignal()});
+  const response=await fetch(studioCardPath+'?'+query,{cache:'no-store',signal:listRequestSignal()});
   if(!response.ok) throw new Error('The item is unavailable.');
   const template=document.createElement('template');
   template.innerHTML=await response.text();
@@ -7385,7 +7454,7 @@ function bindStudioQuestion(item,card,form,view){
    }
   };
   await saveReviewAction(data,{
-   url:reviewPagePath,form,hold,button,saveOnly:true,undoText:'Saving.',
+   url:studioCardPath,form,hold,button,saveOnly:true,undoText:'Saving.',
    sending:()=>setCardSubmitting(form,true),
    confirmedSave:result=>{
     saved=true;
@@ -9433,6 +9502,8 @@ function applyListSnapshot(fresh){
  restoreEvidenceDetails(fresh);
  keepOpenLogs(fresh);
  keepClosedRows(fresh);
+ const linked=tableView.linkedItem;
+ const linkedArrives=linked && !rowIn(content,linked) && rowIn(fresh,linked);
  const key=tableView.openItem?.dataset.key;
  const nextItem=key && rowIn(fresh,key);
  if(nextItem && !recordDetails(nextItem).firstElementChild){
@@ -9459,6 +9530,10 @@ function applyListSnapshot(fresh){
  closedKeys=new Set(closedFilterRows(content).map(row=>row.key));
  closedPending=pendingClosedRows(content);
  bindListControls();tableView.replace();
+ if(linkedArrives){
+  tableView.followItemLink({inheritFilters:true,revealInView:true});
+  if(tableView.openItem?.dataset.key===linked) tableView.releaseLink(linked);
+ }
  controls.scrollTop=tabScroll;
  const clearingOverlay=activeListCard()?.item;
  const clearingKey=clearingOverlay?.dataset.key;
@@ -9510,8 +9585,7 @@ const reviewDialog=document.querySelector('[data-list-review-dialog]');
 const listOverlay=reviewDialog.querySelector('[data-list-linked-overlay]');
 const reviewTitle=reviewDialog.querySelector('#list-review-title'),reviewClose=reviewDialog.querySelector('[data-close]');
 const reviewPagePath=''' + json.dumps(review_page.PAGE_PATH) + r''';
-// The Studio source serves the card even after the answer moves to the List.
-const studioCardSource=''' + json.dumps(review_page.ReviewBodyView.STUDIO_QUESTION.value) + r''';
+const studioCardPath=''' + json.dumps(STUDIO_CARD_PATH) + r''';
 const reviewMotion=createCardMotion(()=>content);
 const listHost=window.frameElement?.matches('iframe[data-console-page="list"],iframe[data-console-page="studio"]')
  ? window.frameElement : null;
@@ -9896,18 +9970,20 @@ function studioReviewCard(link,row){
  if((!marked && !row.dataset.listReviewKeys) || !URL.canParse(link.href)) return;
  let url=new URL(link.href);
  if(url.origin!==location.origin) return;
- if(!marked && url.searchParams.get('page')==='review' &&
+ const page=url.searchParams.get('page');
+ if(!marked && (page==='review' || page==='studio') &&
     /^\/console(?:\/(?:console\.html|index\.html)?)?$/.test(url.pathname)){
-  const place=url.searchParams.get('at.review');
+  const place=url.searchParams.get('at.'+page);
   if(!place || !URL.canParse(place,url)) return;
   url=new URL(place,url);
  }
- if(url.origin!==location.origin || url.pathname.replace(/\.html$/,'')!==reviewPagePath.replace(/\.html$/,'')) return;
+ if(url.origin!==location.origin || (url.pathname!==studioCardPath &&
+    url.pathname.replace(/\.html$/,'')!==reviewPagePath.replace(/\.html$/,''))) return;
  const fragment=new URLSearchParams(url.hash.slice(1));
  const key=url.searchParams.get('jump') || url.searchParams.get('item') || url.searchParams.get('body') ||
     fragment.get('jump') || fragment.get('item');
  if(!key || (!marked && !JSON.parse(row.dataset.listReviewKeys).includes(key))) return;
- return new URL(reviewPagePath+'?'+new URLSearchParams({body:key,view:'card',from:studioCardSource}),location.href).href;
+ return new URL(studioCardPath+'?'+new URLSearchParams({body:key}),location.href).href;
 }
 const titleSaves=new Set();
 function setTitleText(title,text){

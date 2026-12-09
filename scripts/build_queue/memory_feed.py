@@ -109,8 +109,7 @@ FUNCTION_IMPORT_MODULES = (
     "scripts.production.change_routing", "scripts.mac_test.offload",
     "scripts.build_hold.build_hold", "scripts.mac_test.mac_test",
 )
-BUILD_LIMIT_ICONS = {"run": "loader-circle", "wait": "hourglass", "merge": "git-merge",
-                     "unlimited": "infinity", "gpu": "microchip"}
+BUILD_LIMIT_ICONS = {"run": "loader-circle", "wait": "hourglass", "merge": "git-merge", "gpu": "microchip"}
 
 
 def feed_code_paths() -> tuple[str, ...]:
@@ -1909,6 +1908,8 @@ class MemoryWaitRow(WaitRow):
     place: int
     order_since: float
     candidate_reasons: NotRequired[str]
+    # A Claude gate that waits for AWS shows these lines in place of its reasons.
+    wait_lines: NotRequired[list[str]]
     move: NotRequired[admission_records.QueueMoveMember]
     order_note: NotRequired[str]
     show_reason: NotRequired[bool]
@@ -2179,7 +2180,7 @@ class MemoryPage(TypedDict):
     mac_idle_alert: str
     targets: list[target_availability.TargetRow]
     cloud_slots_used: int
-    cloud_slots: int | None
+    cloud_slots: int
     tokens: TokenPool | TokenPoolUnavailable
     # Empty when the Tokens column holds counts; otherwise why the counts are unknown.
     token_counts: str
@@ -2786,6 +2787,26 @@ def machine_wait_reasons(waiter: admission_records.WaitingStep, notes: TargetNot
 
 def home_hold_reason(wait: admission_records.HomeHeld) -> str:
     return admission_records.held_text(wait) + " | " + hold_words.words_line(wait.words)
+
+
+AWS_SLOT_WAIT = "Waits for an AWS slot."
+AWS_SLOTS_FULL_WAIT = "Waits for an AWS slot: all slots are in use."
+
+
+def aws_first_lines(step: admission_records.WaitingStep) -> tuple[str, ...]:
+    """Say that a Claude gate waits for AWS, and which machines wait for AWS to be off (nate, Dec 9 15:38)."""
+    from scripts.build_targets.gate_targets import AWS_FIRST_REASON
+
+    held = tuple(dict.fromkeys(candidate.destination.target for candidate in step.placement_candidates
+        if isinstance(candidate.eligibility, placement.TemporaryExclusion)
+        and candidate.eligibility.reason == AWS_FIRST_REASON))
+    if not held:
+        return ()
+    full = isinstance(step.aws_gate_refusal, admission_records.AwsGateLimitReached) or any(
+        candidate.destination.provider == "scaler" and candidate.eligibility == admission_service.CLOUD_SLOTS_FULL
+        for candidate in step.placement_candidates)
+    machines = held[0] if len(held) == 1 else ", ".join(held[:-1]) + " and " + held[-1]
+    return (AWS_SLOTS_FULL_WAIT if full else AWS_SLOT_WAIT, f"{machines} take Claude gates only while AWS is off.")
 
 
 def waiting_candidate_reasons(step: admission_records.WaitingStep) -> str:
@@ -5258,7 +5279,9 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                         **job_notes(job, names, step=waiter.step, verify=waiter.verify, ci=bool(ci_label))}
         if "hana-gpu" in notes["targets"] and (kind := aws_prices.waiting_hana_kind(waiter, row_id)) != "unavailable":
             waiters[place]["target_machine_kinds"] = {"hana-gpu": kind}
-        if candidate_reasons := waiting_candidate_reasons(waiter):
+        if wait_lines := aws_first_lines(waiter):
+            waiters[place]["wait_lines"] = list(wait_lines)
+        elif candidate_reasons := waiting_candidate_reasons(waiter):
             waiters[place]["candidate_reasons"] = candidate_reasons
         if waiter.speculative_copy:
             waiters[place]["order_note"] = "Newest eligible copy starts first"

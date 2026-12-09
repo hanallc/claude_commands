@@ -136,7 +136,7 @@ def write_aws_cost_fixture(root: Path, *, unknown_unit: str = "", instant: int =
     """Save a bill, three finished runs, and the latest fixed costs."""
     settings = account_fixture_path(root)
     install_cost_settings(settings)
-    text_setting(settings, "notification_recipient", PRIVATE_AWS_FIELDS["recipient"])
+    text_setting(settings, "notification_recipient", "aws-notices")
     # One read settles the fixture bill, so the feed shows it as the bill.
     numeric_settings(settings, {"cost_explorer_unchanged_reads": "1"})
     _ = (root / "build_steps.conf").write_text(
@@ -7099,7 +7099,8 @@ const refresh = createPageRefresh(tick);
                 constraints=replace(request.constraints, candidates=candidates),
                 identity=replace(request.identity, step="test-affected", job=StepJob("test-affected"),
                     gate_targets=placement.GateTargets(tuple(item.destination.target for item in candidates),
-                        () if mode == "full" else exclusions, caller_supplied=mode == "local")))
+                        # Named targets keep natedev while AWS is on and full (List 2521).
+                        () if mode == "full" else exclusions, caller_supplied=mode in ("local", "full"))))
             if mode == "full":
                 _ = publish_candidate(fixture, request)
             reply, = fixture.connect(request).replies()
@@ -7303,7 +7304,7 @@ const refresh = createPageRefresh(tick);
         settings = conf.path("build_targets")
         original = settings.read_bytes() if settings.exists() else None
         _ = settings.write_text("lanes.natedev.cargo-liner=0\nlanes.natedev.claude_commands=1\n"
-            + "lanes.natedev.hana=1\nlanes.natedev.bevy_brp=unlimited\n"
+            + "lanes.natedev.hana=1\nlanes.natedev.bevy_brp=99\n"
             + f"lanes.natedev.hana.gpu_tests={gpu_slots}\nlanes.claude-aws.claude_commands=8\n"
             + "lanes.hana-gpu.hana.gpu_tests=4\nlanes.natedev.nateroids.mac=5\n")
         try:
@@ -7373,6 +7374,7 @@ const refresh = createPageRefresh(tick);
                           for machine, rows in limits.lane_settings.items()}, {
             "natedev": {"claude_commands": ("lanes.natedev.claude_commands", "1", "0", None),
                         "cargo-liner": ("lanes.natedev.cargo-liner", "0", "0", None),
+                        "bevy_brp": ("lanes.natedev.bevy_brp", "99", "0", None),
                         "hana": ("lanes.natedev.hana", "1", "0", None),
                         "hana GPU tests": ("lanes.natedev.hana.gpu_tests", "3", "0", None)},
             "aws": {"claude_commands": ("lanes.claude-aws.claude_commands", "8", "0", None),

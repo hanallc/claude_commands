@@ -31,7 +31,7 @@ from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import fake_unit_host, staff, test_holds, worker_admission
 from scripts.production.production_doc import EnrolledPaths
 from scripts.herdr import herdr_types
-from scripts.agents import member_launch, pane_record, restart, stop_resume
+from scripts.agents import member_launch, pane_record, remote, restart, stop_resume
 from scripts.agents.stop_results import SourceReleased
 from scripts.production.staff_test_support import (
     StaffTestCase, create_staff_launch_claude_account, fixture_member, fixture_runtime_id, fixture_session, fixture_worker,
@@ -611,6 +611,63 @@ class WorkerPaneTests(StaffTestCase):
         final_reply(result)
         return result
 
+    def test_worker_launch_arguments_keep_tiers_in_both_configuration_formats(self) -> None:
+        registry = self.root / "conf/models.conf"
+        for approved in (False, True):
+            with self.subTest(approved=approved):
+                source = ('[roles]\nworker.implement.model=codex:gpt-fixture:high\nworker.test.model=codex:gpt-fixture:high\n'
+                          + 'worker.review.model=claude:opus:high\nworker.fix.model=codex:gpt-fixture:\n'
+                          + 'worker.service_tier=flex\nworker.implement.service_tier=fast\n'
+                          if approved else '[assignments]\ndirect=codex\ndirect.review=claude\n'
+                          + '[direct.codex]\nimpl=gpt-fixture:high\ntest=gpt-fixture:high\nfix=gpt-fixture:high\n'
+                          + '[direct.claude]\nreview=opus:high\n'
+                          + '[direct.options]\ncodex_service_tier=flex\ncodex_service_tier.impl=fast\n')
+                catalog = '[codex.agents]\ngpt-fixture=high\n[claude.agents]\nopus=high\n'
+                _ = registry.write_text(source + catalog)
+                launch = worker_panes.launch_arguments
+                tiers: tuple[tuple[staff.WorkerRole, str], ...] = (("impl", "fast"), ("test", "flex"))
+                for role, tier in tiers:
+                    self.assertIn(f'service_tier="{tier}"', launch(worker_panes.launch_policy(role), "", self.root))
+                claude = launch(worker_panes.launch_policy("review"), "", self.root)
+                self.assertTrue(all("service_tier" not in argument for argument in claude))
+                fallback = "worker.service_tier=flex\n" if approved else "codex_service_tier=flex\n"
+                _ = registry.write_text(source.replace(fallback, "") + catalog)
+                native = launch(worker_panes.launch_policy("fix"), "", self.root)
+                self.assertTrue(all("service_tier" not in argument for argument in native))
+                if approved:
+                    self.assertTrue(all("model_reasoning_effort" not in argument for argument in native))
+
+    def test_worker_admission_checks_the_resolved_profile_in_the_launch_receipt(self) -> None:
+        row = self.worker("i1716-00e4a339-6-receipt", family="codex")
+        row = staff.set_worker_role(row.id, staff.KnownWorkerRole("impl"))
+        registry = self.root / "conf/models.conf"
+        _ = write_registry(registry, {"roles": {"worker.implement.model": "codex:unavailable-default:high",
+                                                f"worker.{row.id}.model": "codex:gpt-test:high",
+                                                f"worker.{row.id}.service_tier": "flex"}}, update=True)
+        name = staff.WorkerName.parse(row.name)
+        binding = worker_panes.bind_worker_launch(staff.snapshot(), self.parent, name, "impl")
+        self.assertIsInstance(binding, worker_panes.WorkerLaunchBinding)
+        assert isinstance(binding, worker_panes.WorkerLaunchBinding)
+        expected = models_registry.LaunchSettings("codex", "gpt-test", "high", "flex")
+        self.assertEqual(binding.policy.settings, expected)
+        mutations = (expected._replace(model="gpt-kept-sol"), expected._replace(effort="medium"),
+                     expected._replace(service_tier="fast"))
+        launches = len(self.world.launches)
+        for settings in mutations:
+            with self.subTest(settings=settings):
+                stale = replace(binding, policy=replace(binding.policy, settings=settings))
+                with patch.dict(os.environ, stale.environment(os.environ), clear=True):
+                    result = self.start(row.name)
+                self.assertIsInstance(result, worker_panes.StartRefused)
+                assert isinstance(result, worker_panes.StartRefused)
+                self.assertIn("the selected worker launch changed before admission", result.detail)
+                self.assertEqual(len(self.world.launches), launches)
+        with patch.dict(os.environ, binding.environment(os.environ), clear=True):
+            started = self.start(row.name)
+        self.assertIsInstance(started, worker_panes.OpenWorker)
+        self.assertEqual(len(self.world.launches), launches + 1)
+        self.assertIn('service_tier="flex"', self.world.requests[-1][1])
+
     def observation(self, row: staff.StaffRow) -> worker_panes.WorkerPane:
         return next(item for item in worker_panes.observe(self.parent.id, staff.snapshot()) if item.row.id == row.id)
 
@@ -812,6 +869,28 @@ class WorkerPaneTests(StaffTestCase):
         with redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors:
             code = worker_panes.main(list(arguments))
         return code, output.getvalue(), errors.getvalue()
+
+    def test_cli_hold_preflight_preserves_the_legacy_unreadable_policy_refusal(self) -> None:
+        test_holds.write_holds_config(self.root / "conf")
+        until = datetime.now(timezone.utc) + timedelta(hours=1)
+        hold = test_holds.add_fixture_hold("codex", self.root / "source.jsonl", until)
+        self.assertEqual(hold.returncode, 0, hold.stdout + hold.stderr)
+        for error in (OSError("cannot read models.conf"), ValueError("invalid model settings"),
+                      subprocess.SubprocessError("model settings command failed")):
+            with (self.subTest(error=error), patch.dict(os.environ, {"CODEX_THREAD_ID": self.parent.current_session}),
+                  patch.object(models_registry, "launch_snapshot", side_effect=error)):
+                self.assertEqual(self.command("start-or-resume", "i1716-00e4a339-6-held-pane", "--role", "impl"),
+                                 (worker_panes.ExitCode.REFUSED, "", f"invalid role configuration: impl: {error}\n"))
+        self.assertEqual(self.world.launches, [])
+
+    def test_caller_policy_without_configuration_starts_without_a_registry_read(self) -> None:
+        policy = worker_panes.worker_policy(models_registry.LaunchSettings("codex", "gpt-fixture", "high", ""))
+        name = staff.WorkerName.parse("i1716-00e4a339-6-caller-policy")
+        with patch.object(models_registry, "launch_snapshot", side_effect=OSError("cannot read models.conf")) as read:
+            result = worker_panes.start_or_resume(self.parent.id, name, "impl", policy=policy)
+        read.assert_not_called()
+        self.assertIsInstance(result, worker_panes.OpenWorker)
+        self.assertEqual(len(self.world.launches), 1)
 
     def resume_fixture(self) -> tuple[staff.StaffRow, Path, str]:
         row = self.worker("resume-worker")
@@ -1809,7 +1888,7 @@ class WorkerPaneTests(StaffTestCase):
         for family in ("codex", "claude"):
             with self.subTest(family=family):
                 _ = write_registry(self.root / "conf/models.conf", {
-                    "assignments": {"direct": family}, "compact_windows": {"worker": "200k"}})
+                    "assignments": {"direct": family}, "roles": {"worker.compact_window": "200k"}})
                 first = self.start("folder-" + family)
                 self.assertIsInstance(first, worker_panes.OpenWorker)
                 assert isinstance(first, worker_panes.OpenWorker)
@@ -1838,7 +1917,7 @@ class WorkerPaneTests(StaffTestCase):
                         self.assertEqual(launch[launch.index("--autocompact") + 1], "200k")
 
     def test_parked_launch_keeps_saved_settings_and_uses_the_worker_compact_window(self) -> None:
-        _ = write_registry(self.root / "conf/models.conf", {"compact_windows": {"worker": "200k"}})
+        _ = write_registry(self.root / "conf/models.conf", {"roles": {"worker.compact_window": "200k"}})
         for family in ("claude", "codex"):
             with self.subTest(family=family):
                 row = self.worker(f"parked-{family}", family=family)
@@ -2854,6 +2933,89 @@ class WorkerPaneTests(StaffTestCase):
                 self.assertIn(reason, changed.detail)
                 released.assert_not_called()
                 self.assertEqual((self.staff_state(), self.world.foreground, len(self.world.launches), self.world.stops), before)
+
+    def test_restored_family_change_launches_with_catch_up_and_keeps_the_receipt(self) -> None:
+        _ = write_config_fixture(self.root / "conf/machines.conf")
+        row = self.worker("i1716-00e4a339-3b-review", family="claude")
+        row = staff.publish_owner(row, row.current_session, "claude", remote.local_machine(),
+                                  started_at=datetime.now(timezone.utc))
+        run = self.run_state()
+        context = run / "catch-up.md"
+        content = b"Saved catch-up context.\n"
+        _ = context.write_bytes(content)
+        completion = "restored-assignment"
+        opening = f"Read the catch-up context in {json.dumps(str(context))}."
+        line = (f"{opening} Read the unchanged prompt file {json.dumps(str(run / 'prompt.md'))}. "
+                f"End your final reply with this line alone: DONE {completion}\n")
+        passed: dict[str, object] = {
+            "instance_id": completion, "worker_id": row.id, "kind": "review", "status": "active", "started_at": 2,
+            "delivery": {"line": line, "completion_id": completion, "reply_file": str(run / "reply.md")},
+        }
+        pass_recorder.set_assignment_delivery_state(passed, completion, pass_recorder.AssignmentDeliveryState.ACCEPTED)
+        state: dict[str, object] = {"owner_staff_id": self.parent.id, "pass": {row.name: passed}}
+        pass_recorder.write_state(run, state)
+        refused = self.start(row.name, "review")
+        assert isinstance(refused, worker_panes.StartRefused), refused
+        self.assertEqual(refused.detail, "submitted pass awaits completion")
+        self.assertEqual(self.world.launches, [])
+
+        source = worker_admission.transcript_source(row, staff.ClaudeBackend())
+        source.unlink()
+        missing = self.start(row.name, "review")
+        assert isinstance(missing, worker_panes.StartRefused), missing
+        missing_transcript = "completion evidence is unavailable: no source transcript found"
+        self.assertEqual(missing.detail, missing_transcript)
+
+        recovery = {"completion_id": completion, "catch_up_file": str(context),
+                    "artifact_hashes": {str(context): sha256(content).hexdigest()}}
+        passed["assignment_recovery"] = {**recovery, "artifact_hashes": {str(context): "0" * 64}}
+        other_completion = "earlier-assignment"
+        earlier = {**passed, "instance_id": other_completion, "started_at": 1,
+                   "delivery": {"line": line.replace(completion, other_completion), "completion_id": other_completion},
+                   "assignment_recovery": {**recovery, "completion_id": other_completion}}
+        pass_recorder.set_assignment_delivery_state(earlier, other_completion, pass_recorder.AssignmentDeliveryState.ACCEPTED)
+        pass_recorder.write_state(run, {**state, "pass": {row.name: passed, "earlier": earlier}})
+        damaged = self.start(row.name, "review")
+        assert isinstance(damaged, worker_panes.StartRefused), damaged
+        self.assertEqual(damaged.detail, missing_transcript)
+        self.assertEqual(self.world.launches, [])
+
+        passed["assignment_recovery"] = recovery
+        pass_recorder.write_state(run, state)
+        saved_pass = pass_recorder.state_path(run).read_bytes()
+        self.assertEqual(worker_panes.can_close(worker_panes.ClosedWorker(row)),
+                         worker_panes.Kept(missing_transcript))
+        self.world.outcome = herdr.PromptNotSubmitted("pane is starting; prompt retained", state="not_sent")
+
+        with (patch.object(stop_resume, "release_source", return_value=SourceReleased()) as release,
+              patch.object(worker_admission, "extract_transcript", side_effect=AssertionError("read the full transcript")),
+              patch.object(worker_panes, "first_turn_session", wraps=worker_panes.first_turn_session) as identify,
+              patch.object(herdr, "launch_prepared_agent", side_effect=self.world.launch) as launch):
+            opened = self.start(row.name, "review")
+
+        assert isinstance(opened, worker_panes.OpenWorker), opened
+        self.assertEqual(opened.row.id, row.id)
+        self.assertNotEqual(opened.row.current_session, row.current_session)
+        release.assert_called_once_with(row, staff.ClaudeBackend())
+        launch.assert_called_once()
+        self.assertEqual(launch.call_args.args[5], herdr.OpeningPrompt(opening))
+        identify.assert_called_once_with(self.world, opened.pane, opened.terminal)
+        entries = pane_launch.read(pane_launch.record_directory() / f"{self.world.session}.json")
+        self.assertEqual(entries[opened.pane].get("staff_id"), opened.row.id)
+        self.assertEqual(pane_launch.agent_kind(entries[opened.pane]), "codex")
+        self.assertEqual(herdr.pane_session(self.world.locations[opened.pane]), opened.row.current_session)
+        probe, catch_up = self.prompts()
+        self.assertIn("Reply with ready. Do not use tools.", probe[3])
+        self.assertIn(opening, catch_up[3])
+        self.assertEqual(catch_up[4:], ("--wait", "--until", "working", "--until", "blocked", "--timeout", "90000"))
+        self.assertEqual(pass_recorder.state_path(run).read_bytes(), saved_pass)
+
+    def test_worker_launch_without_a_family_handoff_has_no_opening(self) -> None:
+        with patch.object(herdr, "launch_prepared_agent", side_effect=self.world.launch) as launch:
+            opened = self.start()
+        self.assertIsInstance(opened, worker_panes.OpenWorker)
+        launch.assert_called_once()
+        self.assertIsInstance(cast(object, launch.call_args.args[5]), herdr.NoOpeningPrompt)
 
     def test_family_change_publication_failure_stops_the_destination_and_retries(self) -> None:
         _ = cast(object, self.enterContext(patch.dict(os.environ, {"HERDR_PANE_RECORD_DIR": str(self.root / "switch-pane-records")})))
@@ -3899,18 +4061,23 @@ class WorkerPaneTests(StaffTestCase):
         from scripts.agents import stop_results
 
         run = self.run_state()
-        pairs: tuple[tuple[Literal["claude", "codex"], Literal["claude", "codex"]], ...] = (("codex", "claude"), ("claude", "codex"))
-        for family, other in pairs:
-            with self.subTest(family=family):
+        cases: tuple[tuple[Literal["claude", "codex"], Literal["claude", "codex"], bool], ...] = (
+            ("codex", "claude", False), ("claude", "codex", False), ("claude", "codex", True))
+        for family, other, approved in cases:
+            with self.subTest(family=family, approved=approved):
                 if family == "codex":
                     self.select_codex_account("codex1")
                 _ = write_registry(self.root / "conf/models.conf", {"assignments": {"direct": family}})
-                opened = self.start("keep-" + family)
+                name = "keep-approved-" + family if approved else "keep-" + family
+                opened = self.start(name)
                 assert isinstance(opened, worker_panes.OpenWorker)
                 row, pane = opened.row, opened.pane
                 self.world.record(row, pane, family)
                 self.world.locations[pane]["agent_status"] = "working"
                 _ = write_registry(self.root / "conf/models.conf", {"assignments": {"direct": other}})
+                if approved:
+                    _ = write_registry(self.root / "conf/models.conf",
+                                       {"roles": {"worker.implement.model": "codex:gpt-test:high"}}, update=True)
                 target = self.root / (family + "2")
                 common = moves.MoveCommon(at="2026-11-13T21:21:24+00:00", tool=family, subject=row.id, move_id=row.name)
                 if family == "codex":

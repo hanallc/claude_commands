@@ -15,7 +15,7 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import BinaryIO, Literal, cast, override
+from typing import BinaryIO, cast, override
 from unittest.mock import patch
 from urllib.parse import urlencode, urlsplit
 from scripts.agents.remote import local_machine
@@ -24,6 +24,7 @@ from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.review_links.test_page_question import question_outcome
 from scripts.production import change_review, change_routing, delivery_state, investigation, repeat_rule, staff, the_list
+from scripts.review_links import list_question_delivery
 from scripts.review_links import console, list_page, page_frame, serve, studio_page
 from scripts.review_links import change_page, image_store, images, new_item_dialog, send_hold
 from scripts.review_links import review_items, review_page, search_fold
@@ -1130,7 +1131,7 @@ return focused.hasAttribute('data-link-add-input') ? 'picker' : focused.dataset.
         waiting = replace(waiting, questions=tuple(replace(question, question_id="Q6", asked_at=NOW.isoformat())
                                                    for question in waiting.questions))
         with (patch.object(list_page, "records", return_value=[list_page.ListRecord(MORTY.id, waiting)]),
-              patch.object(the_list, "question_visibility", return_value=the_list.WaitingForAnswer())):
+              patch.object(list_question_delivery, "question_visibility", return_value=list_question_delivery.WaitingForAnswer())):
             markup = self.render_card_fixture(root, include_counts=False, status=status).decode()
         probe = r'''<script>
 (async()=>{
@@ -1168,7 +1169,7 @@ return focused.hasAttribute('data-link-add-input') ? 'picker' : focused.dataset.
         entries = [list_page.ListRecord(MORTY.id, replace(waiting, number=number, producer=staff.StaffId("missing")))
                    for number in range(1, 321)]
         with (patch.object(list_page, "records", return_value=entries),
-              patch.object(the_list, "question_visibility", return_value=the_list.WaitingForAnswer())):
+              patch.object(list_question_delivery, "question_visibility", return_value=list_question_delivery.WaitingForAnswer())):
             markup = self.render_card_fixture(root, include_counts=False).decode()
         self.assertEqual(markup.count('data-waiting-for-answer="true"'), 320)
         self.assertEqual(markup.count('name="token"'), 320)
@@ -1255,7 +1256,7 @@ return focused.hasAttribute('data-link-add-input') ? 'picker' : focused.dataset.
             self._chrome.close()
         for browser in WINDOW_BROWSERS:
             with self.subTest(browser=browser):
-                self.assertEqual(window_probe_results({studio_page.PAGE_PATH: page, review_page.PAGE_PATH: card},
+                self.assertEqual(window_probe_results({studio_page.PAGE_PATH: page, list_page.STUDIO_CARD_PATH: card},
                                                       studio_page.PAGE_PATH, browser), [[]])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
@@ -1329,7 +1330,7 @@ return focused.hasAttribute('data-link-add-input') ? 'picker' : focused.dataset.
         if self._chrome is not None:
             self._chrome.close()
         self.assertEqual(window_probe_results(
-            {studio_page.PAGE_PATH: page, review_page.PAGE_PATH: card}, studio_page.PAGE_PATH, "firefox"), [[]])
+            {studio_page.PAGE_PATH: page, list_page.STUDIO_CARD_PATH: card}, studio_page.PAGE_PATH, "firefox"), [[]])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
     def test_linked_response_stays_open_until_the_undo_toast_shows(self) -> None:
@@ -1375,7 +1376,7 @@ return focused.hasAttribute('data-link-add-input') ? 'picker' : focused.dataset.
 </script>'''
         page = page.replace(b"</body>", probe + b"</body>", 1)
         self.assertEqual(window_probe_results(
-            {list_page.PAGE_PATH: page, review_page.PAGE_PATH: card}, list_page.PAGE_PATH, "firefox"), [[]])
+            {list_page.PAGE_PATH: page, list_page.STUDIO_CARD_PATH: card}, list_page.PAGE_PATH, "firefox"), [[]])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
     def test_linked_response_closes_after_got_it_with_whitespace(self) -> None:
@@ -1405,7 +1406,7 @@ return focused.hasAttribute('data-link-add-input') ? 'picker' : focused.dataset.
 </script>'''
         page = page.replace(b"</body>", probe + b"</body>", 1)
         self.assertEqual(window_probe_results(
-            {list_page.PAGE_PATH: page, review_page.PAGE_PATH: card}, list_page.PAGE_PATH, "firefox"), [[]])
+            {list_page.PAGE_PATH: page, list_page.STUDIO_CARD_PATH: card}, list_page.PAGE_PATH, "firefox"), [[]])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
     def test_linked_response_keeps_words_edited_during_a_successful_send(self) -> None:
@@ -1465,7 +1466,7 @@ return focused.hasAttribute('data-link-add-input') ? 'picker' : focused.dataset.
 </script>'''
         page = page.replace(b"</body>", probe + b"</body>", 1)
         self.assertEqual(window_probe_results(
-            {list_page.PAGE_PATH: page, review_page.PAGE_PATH: card}, list_page.PAGE_PATH, "firefox"), [[]])
+            {list_page.PAGE_PATH: page, list_page.STUDIO_CARD_PATH: card}, list_page.PAGE_PATH, "firefox"), [[]])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
     @closes_idle_chrome
@@ -3027,11 +3028,16 @@ const change=async path=>{
    'the log has no unread answer');
   check(await act('read')==='','Mark read saves without a status message');
   await open('working',key);
-  const log=recordDetails(row()).querySelector('.list-log');
-  check(!hasDot() && !recordDetails(row()).querySelector('[data-question="Q1"]'),
-   'the read question leaves the panel');
+  const detail=recordDetails(row()), log=detail.querySelector('.list-log');
+  const readAnswer=detail.querySelector('.list-lead-cards [data-question="Q1"]');
+  check(!hasDot() && !readAnswer?.querySelector('.question-unread') &&
+   readAnswer?.textContent.includes('Answer from morty') && readAnswer.textContent.includes('The gate passed.') &&
+   readAnswer.querySelectorAll('time[datetime]').length===1 &&
+   readAnswer.getBoundingClientRect().bottom<=detail.querySelector('.list-field-latest_status').getBoundingClientRect().top,
+   'The read answer shows its author, time and words above Latest status.');
+  check(log.closest('.list-log-fold').hidden,'The Log starts folded.');
   check(log.querySelector('[data-log-index="Q1-answered"]').textContent.includes('Answer from morty') &&
-   log.querySelector('[data-log-index="Q1-asked"]').textContent.includes('Question Q1 — nate'),
+   log.querySelector('[data-log-index="Q1-asked"]').textContent.includes('Question — nate'),
    'the log shows both parts of the read question with their authors');
   await change('/update');
   await open('working','','1');
@@ -3093,12 +3099,16 @@ const change=async path=>{
    'Mark read removes the item from Answered and updates the counts.');
   await open('working',key);
   check(recordDetails(row()).querySelector('[data-log-index="Q2-answered"]').textContent.includes('The next check passed.'),
-   'Mark read moves the answer to the log.');
+   'Mark read keeps the answer in the log.');
+  const lead=recordDetails(row()).querySelector('.list-lead-cards');
+  check(lead.querySelector('[data-question="Q2"]')?.textContent.includes('The next check passed.') &&
+   !recordDetails(row()).querySelector('[data-question="Q1"]'),
+   'Only the newest read answer has a card.');
   const asked=recordDetails(row()).querySelector('[data-log-index="Q2-asked"]');
   const answered=recordDetails(row()).querySelector('[data-log-index="Q2-answered"]');
   check(asked?.textContent.includes('Which check is next?') && Date.parse(asked.querySelector('time').dateTime)===askedAt &&
-   Date.parse(answered.querySelector('time').dateTime)===Date.parse(loggedAt) && !recordDetails(row()).querySelector('[data-question="Q2"]'),
-   'The log shows the question and answer with their recorded times after the panel clears.');
+   Date.parse(answered.querySelector('time').dateTime)===Date.parse(loggedAt),
+   'The Log shows the question and answer with their recorded times.');
  }catch(error){errors.push(String(error));}
  await fetch('/results',{method:'POST',body:JSON.stringify(errors)});
 })();
@@ -3334,6 +3344,9 @@ async function reloadAndRetry(number,expected){
  if(frame.contentDocument===previous) throw new Error('The browser did not reload.');
  openIfClosed(number);
  await until(()=>retries(number).length===expected.length,'Restore the pending retries.');
+ if([...frame.contentDocument.querySelectorAll('[role=status]')]
+  .some(status=>status.textContent.includes('The sender has not confirmed delivery.')))
+  throw new Error('The reload showed a delivery error.');
  draft(number,'New draft.');
  for(const [words,recipient,label,what=''] of expected){
   const matches=row=>retryText(row)===words && (retryWhat(row)?.textContent ?? '')===what;
@@ -3396,12 +3409,15 @@ const park=preset=>card=>{
         tries = conf.read("review_links").whole("delivery_tries")
         attempts: dict[tuple[staff.StaffId, str], int] = {}
 
-        def send(recipient: staff.StaffId, _sender: str, message: str, *, key: str, **_options: str) -> Literal["pending"] | None:
+        def send(recipient: staff.StaffId, _sender: str, message: str, *, key: str,
+                 **_options: str) -> change_page.DeliveryOutcome:
             delivery = recipient, key
             attempts[delivery] = attempts.get(delivery, 0) + 1
             pending_tries = tries if "Words for second Park." in message else int(
                 "Words for first Park." in message or recipient == OWNER.id)
-            return "pending" if attempts[delivery] <= pending_tries else None
+            if attempts[delivery] <= pending_tries:
+                return change_page.DeliveryUnconfirmed()
+            return change_page.DeliveryConfirmed()
 
         with (patch.object(serve, "ReviewLinksHandler", Probe),
               patch.object(review_page.ReviewSnapshotCache, "start"),

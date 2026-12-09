@@ -1735,7 +1735,7 @@ try {
           assert.deepEqual(fixtureCard.editable,
             ['lanes.natedev.claude_commands','lanes.claude-aws.claude_commands',
               'lanes.natedev.hana','lanes.natedev.hana.gpu_tests','lanes.hana-gpu.hana.gpu_tests',
-              'lanes.natedev.cargo-liner','lanes.claude-aws.claude_commands']);
+              'lanes.natedev.bevy_brp','lanes.natedev.cargo-liner','lanes.claude-aws.claude_commands']);
           if (comparison) {
             const shot = await call('Page.captureScreenshot', {format:'png',captureBeyondViewport:true,clip:fixtureCard.clip});
             await writeFile(resolve(comparison), Buffer.from(shot.data, 'base64'));
@@ -3507,26 +3507,30 @@ try {
           const wait = base.waiters.find(row => row.kind !== 'cloud');
           const machines = ['natedev', 'mac', 'mac-linux', 'hana-gpu'];
           const running = [...machines, 'aws', 'claude-aws'].map(machine =>
-            ({...run, machine, key:machine, name:machine}));
+            ({...run, machine, key:machine, name:machine, targets:['natedev']}));
           const waiting = [
             ...machines.map(machine => ({...wait, place:undefined, key:machine, name:machine,
-              machine:'natedev', targets:[machine]})),
-            {...wait, place:undefined, key:'either', name:'either', targets:['natedev', 'mac-linux']},
+              machine:'natedev', targets:[machine], because:''})),
+            {...wait, place:undefined, key:'either', name:'either', targets:['natedev', 'mac-linux'], because:''},
             {...wait, place:undefined, key:'fallback', name:'fallback', targets:[], machine:'mac-linux'},
+            {...wait, place:undefined, key:'claude-aws', name:'claude_commands test affected',
+              targets:['natedev', 'claude-aws'], because:'natedev: AWS is on',
+              machine_waits:[{machine:'natedev', place:1, reason:'AWS is on'},
+                {machine:'claude-aws', place:1, reason:'AWS slot'}]},
           ];
           const reading = {...base, walk:running, waiters:waiting,
             held_places:[{kind:'held', key:'mac-kept', unit:'sample', position:2,
               kept_until:'20:00', step:'test', targets:['mac']}],
             move_revision:undefined, queued_priority_units:[]};
           const cases = [
-            ['linux', ['natedev'], [['wait:natedev', '1'], ['wait:either', '6']]],
+            ['natedev', ['natedev'], [['wait:natedev', '1'], ['wait:either', '6']]],
             ['mac', ['mac', 'mac-linux'],
               [['held:mac-kept', '2'], ['wait:mac', '3'], ['wait:mac-linux', '4'], ['wait:either', '6'], ['wait:fallback', '7']]],
             ['cloud', ['hana-gpu', 'aws', 'claude-aws'],
-              [['wait:hana-gpu', '5']]],
+              [['wait:hana-gpu', '5'], ['wait:claude-aws', '8']]],
           ];
           const allWaiting = [['wait:natedev', '1'], ['held:mac-kept', '2'], ['wait:mac', '3'],
-            ['wait:mac-linux', '4'], ['wait:hana-gpu', '5'], ['wait:either', '6'], ['wait:fallback', '7']];
+            ['wait:mac-linux', '4'], ['wait:hana-gpu', '5'], ['wait:either', '6'], ['wait:fallback', '7'], ['wait:claude-aws', '8']];
           const filterCenters = `(() => {
             const bounds = selector => document.querySelector(selector).getBoundingClientRect();
             const group = bounds('#machine-filter'), machine = bounds('#walk thead .machine'), title = bounds('#walk-title');
@@ -3564,6 +3568,11 @@ try {
             await call('Emulation.setDeviceMetricsOverride', {width,height:1200,deviceScaleFactor:1,mobile:false});
             servedReading = reading;
             await navigate('memory_live.html', false);
+            const localButton = await evaluate(`(() => {
+              const button = document.querySelector('[data-machine-filter=natedev]');
+              return [button.getAttribute('aria-label'), button.title];
+            })()`);
+            assert.deepEqual(localButton, ['natedev', 'natedev']);
             const state = selected => evaluate(`(() => {
               const buttons = [...document.querySelectorAll('#machine-filter button')];
               const selected = ${JSON.stringify(selected)};
@@ -3634,14 +3643,18 @@ try {
           assert.ok(Math.abs(scroll.before.machine - scroll.after.machine - scroll.distance) <= 1);
 
           await call('Emulation.setDeviceMetricsOverride', {width:1440,height:1200,deviceScaleFactor:1,mobile:false});
-          servedReading = reading;
+          await call('Emulation.setEmulatedMedia', {features:[
+            {name:'prefers-color-scheme',value:'dark'}, {name:'prefers-reduced-motion',value:'no-preference'},
+          ]});
+          servedReading = {...reading, waiters:waiting.filter(row => row.key !== 'claude-aws')};
           await navigate('memory_live.html', false);
           const motion = await evaluate(`(() => {
             const before = ${filterCenters};
             const gib = 1024 ** 3;
             const d = latest, ram = d.ram;
-            renderReading({...d, cap:d.cap + 8, room:d.room + 8, read_at:d.read_at + 1,
-              ram:{...ram, cap_bytes:ram.cap_bytes + 8*gib, room_bytes:ram.room_bytes + 8*gib}});
+            const change = 16;
+            renderReading({...d, cap:d.cap + change, room:d.room + change, read_at:d.read_at + 1,
+              ram:{...ram, cap_bytes:ram.cap_bytes + change*gib, room_bytes:ram.room_bytes + change*gib}});
             const tableAnimations = document.querySelector('#walk .walk-table').getAnimations();
             if (!tableAnimations.length) throw new Error('The table must move when the cap changes.');
             const animations = [...tableAnimations, ...document.querySelector('#machine-filter').getAnimations()];
@@ -3683,7 +3696,7 @@ try {
               firstGrip = focused.grip;
             }
             assert.equal(firstGrip, 'move-0');
-            assert.deepEqual(visitedFilters, ['linux', 'mac', 'cloud']);
+            assert.deepEqual(visitedFilters, ['natedev', 'mac', 'cloud']);
             await evaluate(`window.pressMoveKey = (id, key) => {
               const grip = document.querySelector('.queue-grip[data-move-id="' + id + '"]');
               grip.focus({preventScroll:true});
