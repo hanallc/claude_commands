@@ -43,17 +43,23 @@ _PRODUCTION_TOOL = re.compile(r"^production\(")
 MARKDOWN = ".md"
 
 
+def _step(*arguments: str) -> subprocess.CompletedProcess[str]:
+    """One git step; a step past git_step_timeout_seconds refuses the record, so main does not move."""
+    try:
+        return change_review.git_step(*arguments)
+    except change_review.ChangeReviewError as error:
+        raise MergeRecordRefused(str(error)) from error
+
+
 def _git(repo: Path, *arguments: str) -> str:
-    result = subprocess.run(["git", "-C", str(repo), *arguments], capture_output=True, text=True, check=False,
-                            timeout=change_review.git_step_timeout())
+    result = _step("-C", str(repo), *arguments)
     if result.returncode:
         raise MergeRecordRefused(f"git {' '.join(arguments)}: {(result.stderr or result.stdout).strip()}")
     return result.stdout
 
 
 def _resolves(repo: Path, ref: str) -> bool:
-    return subprocess.run(["git", "-C", str(repo), "rev-parse", "--verify", "-q", f"{ref}^{{commit}}"],
-                          capture_output=True, check=False, timeout=change_review.git_step_timeout()).returncode == 0
+    return _step("-C", str(repo), "rev-parse", "--verify", "-q", f"{ref}^{{commit}}").returncode == 0
 
 
 def _main_inputs(repo: Path, merge: str) -> tuple[str, ...]:
@@ -65,8 +71,7 @@ def _main_inputs(repo: Path, merge: str) -> tuple[str, ...]:
     """
     if not _resolves(repo, PUBLISHED):
         return ()
-    if not merge or subprocess.run(["git", "-C", str(repo), "merge-base", "--is-ancestor", merge, PUBLISHED],
-                                   capture_output=True, check=False, timeout=change_review.git_step_timeout()).returncode:
+    if not merge or _step("-C", str(repo), "merge-base", "--is-ancestor", merge, PUBLISHED).returncode:
         return (PUBLISHED,)
     lines = _git(repo, "rev-list", "--parents", "--ancestry-path", f"{merge}..{PUBLISHED}", "--").splitlines()
     path = {line.split()[0] for line in lines}
@@ -544,7 +549,7 @@ def add_pushed_changes(repo: Path, url: str, updates: Iterable[str]) -> list[str
                         f"Fix: run change_review.py add-changes --repo {repo} --production <name> --merged {tip}, "
                         + "then push again."]
             _ = change_review.add_changes(repo, production, "main", tip)
-        except (change_review.ChangeReviewError, OSError, UnicodeError, subprocess.TimeoutExpired) as error:
+        except (change_review.ChangeReviewError, OSError, UnicodeError) as error:
             # A hung git step stops at git_step_timeout_seconds, so the push stops and the main push lock is freed.
             return [f"pre-push: main refused: {error}"]
     return []
@@ -633,7 +638,7 @@ def main(argv: list[str]) -> int:
                                            cast(str, options.reason), cast(str, options.reviewer))
         print(f"{record.item} {record.source[:10]}: {NO_VISIBLE_CHANGE} confirmed by {record.no_visible_change.reviewer if record.no_visible_change else ''}")
         return 0
-    except MergeRecordRefused as error:
+    except (MergeRecordRefused, change_review.ChangeReviewError) as error:
         print(f"merge_records: {error}", file=sys.stderr)
         return 2
 
