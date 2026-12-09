@@ -896,6 +896,19 @@ class ProducerWriterTests(ProducerFixture):
                     self.assertEqual(bool(image_store.change_image(root, identity)), linked)
                     self.assertEqual((root / image_store.CHANGE_FOLDER / identity).exists(), linked)
 
+    def test_a_delivery_record_entry_is_text_only(self) -> None:
+        record_entry = change_review.parse(f"Record work | Read the commits | The change | item L12 | {change_review.RECORD_CELL}")
+        assert isinstance(record_entry, Visible)
+        self.assertTrue(record_entry.from_record)
+        written, = change_review.append_rows(self.listing, [record_entry], date(2026, 12, 9), "", self.doc,
+                                             producers=[self.unit.id], record=staff.snapshot())
+        self.assertIn("Record work", written)
+        with self.assertRaises(change_review.ChangeReviewError):
+            _ = change_review.append_rows(self.listing, [Visible("Unit work", "Read", "Proof")], date(2026, 12, 9), "",
+                                          self.doc, producers=[self.unit.id], record=staff.snapshot())
+        message = f"work\n\n{change_review.TRAILER}: Unit work | Read | Proof | {change_review.RECORD_CELL}\n"
+        self.assertIn("only a delivery record", change_review.problem("work", message, ("a.py",)))
+
     def test_verdict_reports_failed_image_cleanup_after_the_write(self) -> None:
         shot = self.root / "shot.png"
         _ = shot.write_bytes(b"fixture image")

@@ -894,7 +894,7 @@ class StaffDutyTests(StaffCommandTestCase):
         self.assertEqual(result.stderr, "")
         self.assertEqual(result.stdout.splitlines(), [f"{duty}: no holder" for duty in staff.Duty])
 
-    def test_duty_round_trips_and_unknown_duty_refuses(self) -> None:
+    def test_known_duty_round_trips_and_non_string_duty_refuses(self) -> None:
         row = fixture_member("producer", name="cleaner")
         self.assertNotIn("duties", row.to_json())
         duty = staff.Duty.SCRATCH_FOLDER_CLEANER
@@ -903,8 +903,57 @@ class StaffDutyTests(StaffCommandTestCase):
         self.assertEqual(raw["duties"], [duty.value])
         self.assertEqual(staff.StaffRow.from_json(raw), holder)
         self.assertNotIn("duties", staff.StaffRow.from_json({**raw, "duties": []}).to_json())
-        with self.assertRaisesRegex(staff.StaffUnreadable, "unknown staff duty.*unexpected"):
-            _ = staff.StaffRow.from_json({**raw, "duties": ["unexpected"]})
+        with self.assertRaisesRegex(staff.StaffUnreadable, "duties must be a list of strings"):
+            _ = staff.StaffRow.from_json({**raw, "duties": [1]})
+
+    def test_unknown_duties_survive_a_staff_read_and_duty_move(self) -> None:
+        holder = fixture_member("producer", name="cleaner")
+        recipient = fixture_member("producer", name="recipient")
+        moved = staff.Duty.SCRATCH_FOLDER_CLEANER
+        retained = staff.Duty.UNIT_ANOMALIES
+        saved = ["future-first", moved.value, "future-second", retained.value]
+        _ = self.write_document({"schema": 2, "rows": [
+            {**holder.to_json(), "duties": saved},
+            {**recipient.to_json(), "duties": ["future-third"]},
+        ]})
+
+        record = staff.snapshot()
+        parsed = record.by_id(holder.id)
+        assert parsed is not None
+        self.assertEqual(parsed.duties, (moved, retained))
+        self.assertEqual(parsed.unknown_duties, ("future-first", "future-second"))
+        self.assertEqual(parsed.to_json()["duties"], [moved.value, retained.value, "future-first", "future-second"])
+        self.assertEqual(staff.duty_holder(record, moved), parsed)
+
+        _ = staff.move_duty(moved, recipient.id)
+        reloaded = staff.snapshot()
+        old = reloaded.by_id(holder.id)
+        new = reloaded.by_id(recipient.id)
+        assert old is not None and new is not None
+        self.assertEqual(old.to_json()["duties"], [retained.value, "future-first", "future-second"])
+        self.assertEqual(new.to_json()["duties"], [moved.value, "future-third"])
+        self.assertEqual(staff.duty_holder(reloaded, moved), new)
+
+    def test_unknown_duties_refuse_retirement(self) -> None:
+        holder = fixture_member("producer", name="cleaner")
+        recipient = fixture_member("producer", name="recipient")
+        before = self.write_document({"schema": 2, "rows": [
+            {**holder.to_json(), "duties": [staff.Duty.SCRATCH_FOLDER_CLEANER.value, "future-duty"]},
+            recipient.to_json(),
+        ]})
+        record = staff.snapshot()
+        row = record.by_id(holder.id)
+        assert row is not None
+        refusal = "cleaner holds duties unknown to this copy: 'future-duty'. Run retirement from a current copy."
+
+        with self.assertRaises(staff.StaffRefused) as handover_error:
+            _ = staff.hand_over_retirement_duties(record, row, recipient.id)
+        self.assertEqual(str(handover_error.exception), refusal)
+        with (mock.patch.object(staff, "require_stopped"),
+              self.assertRaises(staff.StaffRefused) as retire_error):
+            _ = staff.retire(holder.id)
+        self.assertEqual(str(retire_error.exception), refusal)
+        self.assertEqual(self.staff_file.read_bytes(), before)
 
     def test_staff_write_refuses_two_current_duty_holders(self) -> None:
         first = fixture_member("producer", name="first")

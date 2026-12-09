@@ -37,7 +37,7 @@ import sys
 import tarfile
 from tempfile import TemporaryDirectory
 from threading import Event, Lock, Thread
-from time import monotonic, sleep, time, time_ns
+from time import monotonic, sleep, time
 from typing import TYPE_CHECKING, Literal, TextIO, TypedDict, cast, final, override
 from urllib.parse import urlsplit
 from uuid import NAMESPACE_URL, uuid4, uuid5
@@ -813,7 +813,7 @@ def guest_probe(*, respect_backoff: bool = True, wait_for_result_lock: bool = Tr
     """Record probe results. A running step can check its cleanup during backoff."""
     from scripts.mac_test import offload
 
-    started_ns = time_ns()
+    started_ns = offload.probe_start_ns()
     if respect_backoff and isinstance(eligibility.read_backoff(time(), TARGET), eligibility.ActiveBackoff):
         raise GuestProbeBackoff('guest unreachable during retry backoff')
 
