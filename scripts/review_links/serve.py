@@ -107,7 +107,8 @@ def _queue_accounts_profile(request: console.AccountsMoveSubmission,
     if request.profile_key or family not in ("claude", "codex") or not request.target.account or not request.target.model:
         raise ValueError("Select a continuing test member or role, a profile and an account.")
     now = datetime.now(UTC)
-    entry = next_moves.ProfileNextMove(request.request_id, registry, request.scope, request.target, family, trigger, now)
+    entry = next_moves.ProfileNextMove(request.request_id, registry, request.scope, request.target, family, trigger, now,
+                                       registry_host=next_moves.profile_registry_host())
     if any(next_moves.matches_profile_next_move(saved, entry)
            for saved in next_moves.read_profile_next_moves(include_finished=True)):
         return
@@ -4474,11 +4475,18 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 payload = console.accounts_move_data()
                 registry = models_registry.registry_path()
                 if moves.is_profile_pilot_registry(registry):
-                    payload["queued_profiles"] = [
-                        {key: value for key, value in next_moves.encode_profile_next_move(entry).items()
-                         if key != "registry"}
-                        for entry in next_moves.profile_next_move_status()
-                        if entry.registry == registry.resolve() and entry.outcome in ("", "refused")]
+                    try:
+                        host = next_moves.profile_registry_host()
+                        queued = next_moves.profile_next_move_status()
+                    except (OSError, ValueError, subprocess.TimeoutExpired) as error:
+                        print(f"review-links Accounts profile queue: {error}", file=sys.stderr)
+                    else:
+                        payload["queued_profiles"] = [
+                            {key: value for key, value in next_moves.encode_profile_next_move(entry).items()
+                             if key not in ("registry", "registry_host")}
+                            for entry in queued
+                            if (entry.registry_host, entry.registry) == (host, registry.resolve())
+                            and entry.outcome in ("", "refused")]
         except (OSError, ValueError, staff.StaffRefused, subprocess.TimeoutExpired) as error:
             print(f"review-links Accounts move data: {error}", file=sys.stderr)
             self.json_response(503, {"reason": "The Accounts move data could not be read."})
@@ -4509,7 +4517,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                     identity = fields.get("request_id")
                     if fields.keys() != {"action", "request_id"} or not isinstance(identity, str):
                         raise ValueError("Select one queued profile move.")
-                    next_moves.cancel_profile_next_move(_pilot_move_registry(), identity)
+                    next_moves.cancel_profile_next_move(_pilot_move_registry(), identity,
+                                                        registry_host=next_moves.profile_registry_host())
                     self.json_response(200, {"state": "saved"})
                     return
                 if "when" in fields:

@@ -2154,14 +2154,16 @@ def _profile_reset_usage_ready(entry: next_moves.ProfileNextMove, reset: datetim
     reading = read_status(source=RefreshResetUsage(entry.target.account, reset, fable), include_upcoming_move_lines=False)
     row = next((row for row in reading.rows if row.label == entry.target.account), None)
     if (row is None or not isinstance(row.read_at, datetime) or row.read_at < reset
-            or not isinstance(row.weekly_left_percent, (int, float))
-            or profile_account_reset(row, reading.checked_at) is None):
+            or not isinstance(row.weekly_left_percent, (int, float))):
+        return False
+    weekly_reset = row.resets_at if isinstance(row.resets_at, datetime) else row.stored_weekly_reset
+    if isinstance(weekly_reset, datetime) and weekly_reset <= reading.checked_at:
         return False
     if not fable:
         return True
     window = row.fable_observation_time
     return (isinstance(window, FableObservationTime) and window.at >= reset
-            and isinstance(window.reset, datetime) and window.reset > reading.checked_at
+            and (not isinstance(window.reset, datetime) or window.reset > reading.checked_at)
             and isinstance(row.fable_left_percent, (int, float)))
 
 
@@ -2196,6 +2198,18 @@ def _apply_queued_profile_move(entry: next_moves.ProfileNextMove) -> bool:
 
 
 def _run_queued_profile_move(entry: next_moves.ProfileNextMove) -> subprocess.CompletedProcess[str]:
+    if entry.registry_host == role_map.ROLE_MAP_HOST:
+        return _run_profile_with_registry(entry)
+    seconds = conf.read("accounts").whole("role_map_timeout_seconds")
+    command = "~/.claude/scripts/lib/py ~/.claude/scripts/accounts/accounts.py " + shlex.join(
+        ("next-profile-run", entry.id))
+    return subprocess.run(
+        ["ssh", "-o", "BatchMode=yes", "-o", f"ConnectTimeout={seconds}", "-o", f"ServerAliveInterval={seconds}",
+         "-o", "ServerAliveCountMax=1", entry.registry_host, command],
+        stdin=subprocess.DEVNULL, text=True, capture_output=True, check=False)
+
+
+def _run_profile_with_registry(entry: next_moves.ProfileNextMove) -> subprocess.CompletedProcess[str]:
     # The child selects the pilot registry without changing the watcher's configuration.
     environment = {**os.environ, "MODELS_CONFIG_FILE": str(entry.registry),
                    moves.PROFILE_PILOT_REGISTRY_ENV: str(entry.registry)}
@@ -2231,7 +2245,11 @@ def run_queued_profile_moves(now: datetime, *, dry_run: bool = False,
         for entry in due:
             if entry not in next_moves.read_profile_next_moves():
                 continue
-            result = _run_queued_profile_move(entry)
+            try:
+                result = _run_queued_profile_move(entry)
+            except OSError as error:
+                lines.append(f"{entry.scope.role}: {error}")
+                continue
             reason = result.stderr.strip()
             with next_moves.next_moves_lock():
                 current = next((item for item in next_moves.read_profile_next_moves() if item.id == entry.id), None)
@@ -5955,11 +5973,13 @@ def _stored_usage(
             read = _read_at(usage)
             if read is None or read < source.reset:
                 return True
+            weekly = usage.get("weekly") if usage is not None else None
+            if weekly is None or not _is_current(weekly, now):
+                return True
             if source.fable:
                 window = usage.get("weekly_fable") if usage is not None else None
                 observed = _stored_time(window["at"]) if window is not None else None
-                resets = _stored_time(window["resets"]) if window is not None else None
-                if observed is None or observed < source.reset or resets is None or resets <= now:
+                if window is None or observed is None or observed < source.reset or not _is_current(window, now):
                     return True
         return _is_stale(usage, now, account_config=account_config)
 
@@ -10123,8 +10143,11 @@ def _profile_queue_command(argv: list[str]) -> int:
             print(json.dumps([next_moves.encode_profile_next_move(entry) for entry in next_moves.profile_next_move_status()]))
         elif argv[0] == "next-profile-write" and len(argv) == 2:
             next_moves.add_profile_next_move(next_moves.decode_profile_next_move(argv[1]))
-        elif argv[0] == "next-profile-cancel" and len(argv) == 3:
-            next_moves.cancel_profile_next_move(Path(argv[1]), argv[2])
+        elif argv[0] == "next-profile-cancel" and len(argv) in (3, 4):
+            host = argv[3] if len(argv) == 4 else role_map.ROLE_MAP_HOST
+            next_moves.cancel_profile_next_move(Path(argv[1]), argv[2], registry_host=host)
+        elif argv[0] == "next-profile-admit" and len(argv) == 3:
+            next_moves.admit_remote_profile_next_move(argv[1], argv[2])
         else:
             raise next_moves.NextMoveError("Select one queued profile move.")
     except ValueError as error:
@@ -10139,15 +10162,24 @@ def _profile_queue_command(argv: list[str]) -> int:
 def _run_one_queued_profile(argv: list[str]) -> int:
     from scripts.production import staff
 
-    if len(argv) != 2 or not role_map.is_role_map_host():
+    if len(argv) != 2:
         return 2
     entry = None
     try:
         entry = next((entry for entry in next_moves.read_profile_next_moves() if entry.id == argv[1]), None)
-        return 0 if entry is not None and _apply_queued_profile_move(entry) else 1
+        if entry is None or entry.registry_host != next_moves.profile_registry_host():
+            return 1
+        if argv[0] == "next-profile-run":
+            result = _run_profile_with_registry(entry)
+            print(result.stdout, end="")
+            print(result.stderr, end="", file=sys.stderr)
+            return result.returncode
+        return 0 if _apply_queued_profile_move(entry) else 1
     except (ValueError, staff.StaffRefused) as error:
         print(str(error), file=sys.stderr)
-        return 3 if entry is not None and not next_moves.profile_move_admitted(entry) else 1
+        if entry is not None and not entry.started and moves.profile_submission_for_request(entry.controller_request) is None:
+            return 3
+        return 1
     except OSError as error:
         print(str(error), file=sys.stderr)
         return 1
@@ -10156,9 +10188,9 @@ def _run_one_queued_profile(argv: list[str]) -> int:
 @role_map.role_map_command
 def main(argv: list[str], *, account_config: conf.ConfigRead | ReadCurrentAccountSettings = CURRENT_ACCOUNT_SETTINGS,
          move_initiator: moves.MoveInitiator = moves.MoveInitiator.HAND) -> int:
-    if argv[:1] in (["next-profile-read"], ["next-profile-write"], ["next-profile-cancel"]):
+    if argv[:1] in (["next-profile-read"], ["next-profile-write"], ["next-profile-cancel"], ["next-profile-admit"]):
         return _profile_queue_command(argv)
-    if argv[:1] == ["run-queued-profile"]:
+    if argv[:1] in (["run-queued-profile"], ["next-profile-run"]):
         return _run_one_queued_profile(argv)
     if argv[:1] == ["member-move-claim"]:
         from scripts.production import staff

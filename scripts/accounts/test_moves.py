@@ -2594,6 +2594,13 @@ class ProfileWorkerGroupTests(unittest.TestCase):
                                          include_upcoming_move_lines=False)
             capacity.assert_not_called()
             self.assertIsNone(moves.profile_submission_for_request(entry.controller_request))
+            read.return_value = replace(reading, rows=(
+                replace(row, read_at=now, weekly_left_percent=65, resets_at=accounts.StatusUnavailable(),
+                        stored_weekly_reset=now),))
+            with redirect_stderr(io.StringIO()) as errors:
+                self.assertEqual(accounts.main(["run-queued-profile", entry.id]), 1)
+            self.assertIn("waiting for quota after the reset", errors.getvalue())
+            capacity.assert_not_called()
             read.return_value = replace(reading, rows=(replace(row, read_at=now, resets_at=now + timedelta(days=7)),))
             with redirect_stderr(io.StringIO()) as errors:
                 self.assertEqual(accounts.main(["run-queued-profile", entry.id]), 3)
@@ -2601,6 +2608,8 @@ class ProfileWorkerGroupTests(unittest.TestCase):
             self.assertIsNone(moves.profile_submission_for_request(entry.controller_request))
             self.assertEqual(next_moves.read_profile_next_moves(), (entry,))
             capacity.return_value = accounts.ProfileAccountCapacity("codex2", (choice,))
+            read.return_value = replace(reading, rows=(
+                replace(row, read_at=now, weekly_left_percent=65, resets_at=accounts.StatusUnavailable()),))
             self.assertEqual(accounts.main(["run-queued-profile", entry.id]), 0)
             saved = moves.profile_submission_for_request(entry.controller_request)
             self.assertIsNotNone(saved)

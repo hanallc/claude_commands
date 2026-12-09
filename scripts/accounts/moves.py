@@ -106,6 +106,21 @@ def _member_pins(path: Path, document: dict[str, object], key: str) -> dict[str,
 
 
 _PAUSED_PROFILE_PINS = "paused_profile_pins"
+PAUSED_PROFILE_PUBLICATION_PENDING = "The paused profile move is pending. Retry the move before resuming the member."
+
+
+def paused_profile_publication_pending(row: staff.StaffRow) -> bool:
+    """Check whether the test member can resume."""
+    if role_map.is_role_map_host():
+        path = role_map.groups_file()
+        return row.id in _member_pins(path, _member_pin_document(path), _PAUSED_PROFILE_PINS)
+    try:
+        _ = member_pin(row.id, member_group(row), test_pin=True)
+    except role_map.RemoteCommandRefused as error:
+        if str(error) == f"accounts: {PAUSED_PROFILE_PUBLICATION_PENDING}":
+            return True
+        raise
+    return False
 
 
 def _pin_selection(path: Path, groups: dict[str, object], group: role_map.Role) -> MemberPinSelection:
@@ -147,7 +162,7 @@ def _local_member_pin(staff_id: staff.StaffId, group: role_map.Role, *,
     pin = live_pins.get(staff_id)
     if test_pin:
         if staff_id in _member_pins(path, group_map, _PAUSED_PROFILE_PINS):
-            raise ValueError("The paused profile move is pending. Retry the move before resuming the member.")
+            raise ValueError(PAUSED_PROFILE_PUBLICATION_PENDING)
         test_pins = _member_pins(path, group_map, role_map.TEST_MEMBER_PINS)
         family_pins = role_map.member_family_pins(test_pins.get(staff_id, pin))
         pin = family_pins.get(_pin_family(group))

@@ -427,6 +427,7 @@ class ReviewLinksServerTests(unittest.TestCase):
             self.test_served_accounts_form_retries_pending_removal_after_reload.__name__,
             self.test_accounts_http_shows_the_test_pin_cleanup_failure.__name__,
             self.test_accounts_http_saves_and_cancels_a_queued_profile.__name__,
+            self.test_accounts_http_preserves_pilot_data_when_the_queue_host_lacks_profile_read.__name__,
         )
         if worker_move or profile_form or self._testMethodName in (
             self.test_accounts_post_saves_and_clears_a_producers_next_move.__name__,
@@ -19235,6 +19236,36 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
             status, reply = self.accounts_move_post({"action": "cancel-profile-next", "request_id": saved.id})
             self.assertEqual(status, 400, reply)
             self.assertIn("started", str(reply["reason"]))
+
+    def test_accounts_http_preserves_pilot_data_when_the_queue_host_lacks_profile_read(self) -> None:
+        from scripts.accounts import accounts, role_map
+        from scripts.lib import machines
+        from scripts.lib.conf_fixture import APPROVED_MODEL_PROFILES
+        from scripts.lib.test_models_registry import write_registry
+        from scripts.review_links.test_accounts_page import status_row
+
+        registry = self.root / "pilot.conf"
+        _ = write_registry(registry, {"roles": {"unit.model": "claude:opus:high"}},
+                           base_text=MODEL_CONFIG_FIXTURE + APPROVED_MODEL_PROFILES)
+        reading = accounts.StatusReading((status_row("claude1"),), (), (), timezone.utc, datetime.now(timezone.utc))
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.object(accounts, "read_status", return_value=reading),
+              patch.object(accounts, "profile_account_capacity", return_value=accounts.ProfileAccountCapacity("", ())),
+              patch.object(role_map, "is_role_map_host", return_value=False),
+              patch.object(machines, "this_machine", return_value="registry-fixture"),
+              patch.object(role_map, "ssh_role_map",
+                           side_effect=role_map.RemoteCommandRefused("invalid choice: 'next-profile-read'")) as ssh,
+              patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry),
+                                     moves.PROFILE_PILOT_REGISTRY_ENV: str(registry)})):
+            payload = self.accounts_move_data(self.port)
+        ssh.assert_called_once_with(("next-profile-read",))
+        self.assertNotIn("queued_profiles", payload)
+        roles = cast(list[dict[str, object]], payload["roles"])
+        unit = next(row for row in roles if row["role"] == "unit")
+        self.assertTrue(unit["editable"])
+        self.assertEqual(payload["accounts"], [{"label": "claude1", "family": "claude"}])
+        self.assertIn("profiles", payload)
+        self.assertIn("receipts", payload)
 
     def test_accounts_http_refuses_invalid_json_submissions(self) -> None:
         from scripts.lib.test_models_registry import write_registry

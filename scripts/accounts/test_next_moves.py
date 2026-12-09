@@ -11,6 +11,8 @@ from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import math
 import os
+import shlex
+import subprocess
 from pathlib import Path
 from subprocess import CompletedProcess
 from typing import cast, override
@@ -19,7 +21,7 @@ from unittest.mock import ANY, patch
 from scripts.accounts.home_test_support import scratch_account_home
 from scripts.accounts import accounts, moves, next_moves, refusal_watch, refusals, role_map, test_refusal_watch as watch_tests
 from scripts.lib.conf import UseConfiguredValue
-from scripts.lib import conf
+from scripts.lib import conf, machines
 from scripts.lib.fixture_test_support import set_up_fixture
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.whoami import agent_accounts, run_out, usage_store
@@ -146,6 +148,9 @@ class NextMovesTests(unittest.TestCase):
         with redirect_stderr(io.StringIO()) as notes:
             self.assertEqual(next_moves.decode_next_moves(json.dumps([legacy_fields])), ())
         self.assertIn("skipped entries for unknown groups 'profile-moves'", notes.getvalue())
+        old_profile = next_moves.encode_profile_next_move(entry)
+        self.assertEqual(old_profile.pop("registry_host"), role_map.ROLE_MAP_HOST)
+        self.assertEqual(next_moves.decode_profile_next_move(json.dumps([old_profile])), entry)
         restarted = self.home / "restart" / "next_moves.json"
         restarted.parent.mkdir()
         _ = restarted.write_bytes(saved)
@@ -228,10 +233,11 @@ class NextMovesTests(unittest.TestCase):
                                    replace(refused, outcome="refused", reason="No account capacity.")))
 
     def test_remote_profile_edits_go_to_the_queue_host(self) -> None:
-        entry = self.profile_entry(next_moves.TargetReset(NOW))
+        entry = replace(self.profile_entry(next_moves.TargetReset(NOW)), registry_host="registry-fixture")
 
         def ssh(arguments: tuple[str, ...]) -> str:
             with (patch.object(role_map, "is_role_map_host", return_value=True),
+                  patch.object(Path, "is_file", side_effect=AssertionError("The registry is on the other host.")),
                   redirect_stdout(io.StringIO()) as output):
                 self.assertEqual(accounts.main(list(arguments)), 0)
             return output.getvalue()
@@ -240,25 +246,75 @@ class NextMovesTests(unittest.TestCase):
               patch.object(role_map, "ssh_role_map", side_effect=ssh) as remote):
             next_moves.add_profile_next_move(entry)
             self.assertEqual(next_moves.profile_next_move_status(), (entry,))
-            next_moves.cancel_profile_next_move(entry.registry, entry.id)
+            next_moves.cancel_profile_next_move(entry.registry, entry.id, registry_host=entry.registry_host)
         self.assertEqual([call.args[0][0] for call in remote.call_args_list],
                          ["next-profile-write", "next-profile-read", "next-profile-cancel"])
         self.assertEqual(next_moves.read_profile_next_moves(include_finished=True), (replace(entry, outcome="cancelled"),))
 
-    def test_remote_listener_cannot_save_a_registry_the_queue_host_cannot_open(self) -> None:
-        entry = self.profile_entry(next_moves.TargetReset(NOW))
+    def test_remote_profile_runs_on_its_registry_host_and_reuses_its_admission(self) -> None:
+        entry = replace(self.profile_entry(next_moves.ProfilePercent("claude1", 5, next_moves.QuotaMeasure.ALL_MODELS)),
+                        registry_host="registry-fixture")
+        row = accounts.StatusRow("claude1", "claude", str(self.home / ".claude1"), "", (), 5, NOW + timedelta(days=1),
+                                 0, "", False, NOW, agent_accounts.UsageReadOutcome.OK, NOW)
+        reading = accounts.StatusReading((row,), (), (), timezone.utc, NOW)
+        authority_store = moves.store_file()
+        registry_store = self.home / "registry-host" / "moves.jsonl"
+        remote_results: list[bool] = []
+        settings = self.home / "accounts.conf"
+        _ = settings.write_text("# whole: 1..\nrole_map_timeout_seconds=5\n# whole: 1..\nusage_stale_minutes=20\n",
+                                encoding="utf-8")
+        config = conf.read(settings)
 
         def ssh(arguments: tuple[str, ...]) -> str:
             with (patch.object(role_map, "is_role_map_host", return_value=True),
-                  patch.object(Path, "is_file", return_value=False), redirect_stderr(io.StringIO()) as error):
-                self.assertEqual(accounts.main(list(arguments)), 1)
-                raise role_map.RemoteCommandRefused(error.getvalue().strip())
+                  patch.object(moves, "store_file", return_value=authority_store),
+                  redirect_stdout(io.StringIO()) as output):
+                self.assertEqual(accounts.main(list(arguments)), 0)
+            return output.getvalue()
 
-        with (patch.object(role_map, "is_role_map_host", return_value=False),
-              patch.object(role_map, "ssh_role_map", side_effect=ssh),
-              self.assertRaisesRegex(next_moves.NextMoveError, "queue host cannot open this pilot registry")):
+        def apply(request: next_moves.ProfileNextMove) -> bool:
+            self.assertEqual(request.registry_host, entry.registry_host)
+            self.assertEqual(os.environ[moves.PROFILE_PILOT_REGISTRY_ENV], str(entry.registry))
+            self.assertEqual(os.environ["MODELS_CONFIG_FILE"], str(entry.registry))
+            with moves.claim_profile_submission(
+                    request.controller_request, "inputs", "preview-id", "{}",
+                    admission=next_moves.profile_queue_admission(request)):
+                admitted, = next_moves.read_profile_next_moves()
+                self.assertTrue(admitted.started)
+                remote_results.append(request.started)
+            return request.started
+
+        def run(command: list[str], *, env: dict[str, str] | None = None, **_options: object) -> CompletedProcess[str]:
+            with redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors:
+                if command[0] == "ssh":
+                    self.assertEqual(command[-2], entry.registry_host)
+                    with (patch.object(role_map, "is_role_map_host", return_value=False),
+                          patch.object(machines, "this_machine", return_value=entry.registry_host),
+                          patch.object(moves, "store_file", return_value=registry_store)):
+                        status = accounts.main(shlex.split(command[-1])[2:])
+                else:
+                    assert env is not None
+                    with patch.dict(os.environ, env):
+                        status = accounts.main(command[2:])
+            return CompletedProcess(command, status, output.getvalue(), errors.getvalue())
+
+        with (patch.object(role_map, "ssh_role_map", side_effect=ssh),
+              patch.object(accounts, "read_status", return_value=reading) as status,
+              patch.object(accounts, "_apply_queued_profile_move", side_effect=apply),
+              patch.object(subprocess, "run", side_effect=run),
+              patch.object(conf, "read", return_value=config)):
             next_moves.add_profile_next_move(entry)
-        self.assertEqual(next_moves.read_profile_next_moves(include_finished=True), ())
+            _ = accounts.run_queued_profile_moves(NOW, account_config=config)
+            self.assertEqual(remote_results, [False])
+            self.assertIsNone(moves.profile_submission_for_request(entry.controller_request))
+            with self.assertRaisesRegex(next_moves.NextMoveError, "has started"):
+                next_moves.cancel_profile_next_move(entry.registry, entry.id, registry_host=entry.registry_host)
+            status.side_effect = AssertionError("An admitted move does not need a quota reading.")
+            self.assertEqual(accounts.run_queued_profile_moves(NOW, account_config=config),
+                             ["unit: ran profile move to codex2"])
+        self.assertEqual(remote_results, [False, True])
+        self.assertEqual(next_moves.read_profile_next_moves(include_finished=True),
+                         (replace(entry, started=True, outcome="completed"),))
 
     def test_legacy_log_defaults_to_all_models_and_fable_round_trips(self) -> None:
         legacy = {"id": "old", "group": "units", "at_percent": 7, "to": "claude2", "added_at": NOW.isoformat()}

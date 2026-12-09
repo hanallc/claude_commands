@@ -92,18 +92,20 @@ For a scheduled move, the account list offers destinations that the account queu
 The queue checks capacity when the move is due.
 After a destination reset, the queue refreshes that account's quota before it checks capacity.
 The move stays pending until a reading from after the reset is available.
+The reading can omit the next reset time. A reading for an expired window does not qualify.
 A group percent trigger reads the account selected for the group.
 A member percent trigger reads the member's current account.
 Fable timing is available only when the source account is Claude.
 The queue can store a profile move to a Codex account for any pilot group.
-The queue host saves the request and runs the **Now** controller with its copy of the pilot registry.
-A remote listener can schedule the move when the queue host can open the same registry path.
+The queue host saves the registry host and path with the request.
+The registry host runs the **Now** controller with that registry when the move is due.
 Open **Queued profile moves** to see pending requests and terminal refusals after a restart.
 Select **Cancel move** before the controller accepts the request.
 If the move or schedule result is unavailable, select **Save** to check the same request before you change the timing.
 For a same-family move, the controller verifies the destination account before it publishes the new profile.
 If publication is interrupted, the same request resumes from the verified account.
 A paused member stays paused while the controller publishes the profile and account pin.
+Resume waits for publication to finish before it clears the pause or sends the continuation.
 If publication is interrupted, retry the same move before you resume the member.
 If you restore the original profile, the form restores your account and timing choices.
 Review the test members and select **Save**.
