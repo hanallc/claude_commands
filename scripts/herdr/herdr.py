@@ -5944,8 +5944,8 @@ def codex_conversations(*, wanted: str = "") -> CodexConversations:
             continue
         except (HerdrFailure, OSError, ValueError) as error:
             observations = _pane_observations.get()
-            place = observations.process_places.get(pid) if observations is not None else None
-            if isinstance(error, CodexPaneStarting) and isinstance(place, HerdrPlace):
+            if (isinstance(error, CodexPaneStarting) and observations is not None
+                    and isinstance(place := observations.process_places.get(pid), HerdrPlace)):
                 if not Herdr(place.session).codex_pane_starting(place.pane, pid):
                     unknown.append((pid, "Codex launch identity is unavailable"))
                 continue

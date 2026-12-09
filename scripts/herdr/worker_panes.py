@@ -2216,9 +2216,7 @@ def _interrupted_pane(parent: staff.StaffRow, name: str, evidence: PaneEvidence,
                     return StartRefused(StartRefusal.PANE_NOT_AT_SHELL, "recovery pane holds another live staff session")
                 try:
                     identities = pane_launch.native_sessions(client, pane)
-                except herdr.CodexPaneStarting as error:
-                    return StartRefused(StartRefusal.PANE_NOT_AT_SHELL, error.reason)
-                except herdr.CodexSessionPending:
+                except (herdr.CodexPaneStarting, herdr.CodexSessionPending):
                     identities = set[str]()
                 except (herdr_types.HerdrFailure, OSError, ValueError) as error:
                     return ProcessUnknownWorker(parent, _text(pane, "pane_id"), _text(pane, "terminal_id"), str(error))
@@ -2250,7 +2248,10 @@ def _destination(parent: staff.StaffRow, name: str, evidence: PaneEvidence,
     if not isinstance(pane, herdr.NoPane):
         identity, terminal = str(pane["pane_id"]), str(pane["terminal_id"])
         if not isinstance(client.pane_activity(identity), herdr.PaneAtShell):
-            return StartRefused(StartRefusal.PANE_NOT_AT_SHELL, "interrupted recovery pane is live")
+            reason = next((item.reason for item in evidence.scan.unknown
+                           if item.pane == identity and not (item.starting or item.changing)),
+                          "interrupted recovery pane is live")
+            return StartRefused(StartRefusal.PANE_NOT_AT_SHELL, reason)
         return herdr.ExistingPane(identity, terminal)
     ratio = conf.read("direct").number("worker_split_ratio")
     workers = {item.pane for item in evidence.states if isinstance(item, (OpenWorker, StoppedWorker))

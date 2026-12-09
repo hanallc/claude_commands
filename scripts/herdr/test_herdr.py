@@ -577,6 +577,7 @@ class NativePaneSessionTests(StaffTestCase):
         self.assertEqual(entry["cwd"], str(self.root))
         self.assertEqual(entry.get("pid"), 998070)
 
+        start = herdr._ForegroundStart(1, 0)  # pyright: ignore[reportPrivateUsage]
         for source, report, failure in (("fresh", True, ""), ("fresh", False, ""),
                                         ("fresh-worker", False, ""),
                                         ("wrapper", False, ""), ("wrapper-without-identity", False, ""),
@@ -592,9 +593,13 @@ class NativePaneSessionTests(StaffTestCase):
                                  "-c", "notice.hide_rate_limit_model_nudge=true"]
                 with (codex_launch_evidence(Path(folder), ["codex", *arguments]) as process_info,
                       patch.object(client, "start_command", return_value=subprocess.CompletedProcess[str]([], 0, "", "")),
+                      patch.object(herdr, "_foreground_start", return_value=start),
                       redirect_stderr(io.StringIO()) as errors):
                     if not report:
                         herdr.json_object(process_info["pane"], "fixture pane")["session_id"] = ""
+                    if source in {"fresh", "fresh-worker"}:
+                        processes = herdr.json_object(process_info["process_info"], "fixture process info")
+                        processes.update(shell_pid=998069, foreground_process_group_id=998070)
                     if source in {"wrapper", "wrapper-without-identity"}:
                         write_text_atomic(Path(folder) / "codex-launch-proc" / "998070" / "cmdline",
                                           "/bin/sh\0fixture-wrapper\0")
