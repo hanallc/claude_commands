@@ -3457,7 +3457,8 @@ class AdmissionServer:
                     self.lifecycle_outbox = (*self.lifecycle_outbox, pending)
             self.caller_versions = state.caller_versions
             self.placement_requests = {
-                key: replace(request, identity=self._named_identity(self._placement_identity(request), members=members))
+                key: self._current_gate_targets(replace(request,
+                    identity=self._named_identity(self._placement_identity(request), members=members)))
                 for key, request in state.placement_requests.items()}
             # Restored requests require evidence from this service load.
             self.placement_received_at = dict.fromkeys(self.placement_requests, self.clock.now())
@@ -7804,6 +7805,12 @@ done
         return self._aws_first(request, tuple(result)), local_holder, provider_holders
 
     @staticmethod
+    def _current_gate_targets(request: wire.PlacementRequest) -> wire.PlacementRequest:
+        from scripts.build_targets.gate_targets import with_current_gate_targets
+
+        return with_current_gate_targets(request)
+
+    @staticmethod
     def _aws_first(request: wire.PlacementRequest, candidates: tuple[placement.CandidateEligibility, ...]
                    ) -> tuple[placement.CandidateEligibility, ...]:
         """A Claude gate goes to AWS while AWS is on, and to natedev or Mac Linux only while AWS is off (List 2521).
@@ -9666,6 +9673,7 @@ done
                 except ValueError as error:
                     return [wire.Refused(str(error))]
                 request = replace(request, constraints=replace(request.constraints, cargo_folder=canonical))
+            request = self._current_gate_targets(request)
             if previous is None:
                 self._retire_previous_verify_wait(request)
             self._recover_abandoned_attempt(request)

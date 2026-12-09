@@ -448,7 +448,7 @@ def report_parent_gate_targets(parent: client.OuterReservation) -> Generator[Non
 def _gate_request(command: Sequence[str], source: Path, targets: placement.GateTargets,
                   owner: wire.Owner, position: CopyQueuePosition, run: wire.RunIdentity,
                   sidecar: Path, replaces: tuple[wire.RunIdentity, ...] = ()) -> wire.PlacementRequest:
-    from scripts.build_targets.gate_targets import natedev_only_flag, home_only_reason, scaler_candidate
+    from scripts.build_targets.gate_targets import natedev_only_flag, home_only_reason, requested_scaler_candidate
 
     arguments = tuple(command)
     flag = natedev_only_flag(arguments)
@@ -473,7 +473,7 @@ def _gate_request(command: Sequence[str], source: Path, targets: placement.GateT
     candidates: list[placement.PlacementCandidate] = []
     for name in ordered_names:
         if name in scalers:
-            named = (scaler_candidate(registry, scalers[name]),)
+            named = (requested_scaler_candidate(registry, scalers[name]),)
         else:
             fixed = builder(source, '', 'final', arguments, session, source_key, target_config.ANY_ELIGIBLE_TARGET,
                 Pinned(name), writes_tree=False)
