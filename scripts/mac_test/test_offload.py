@@ -4921,5 +4921,17 @@ class BackoffReadTests(unittest.TestCase):
                     self.assertEqual(eligibility.mac_step_eligibility(config, root, "hana", "nextest",
                                                                   backoff=backoff, mac_repository=mirror), expected)
 
+    def test_a_backoff_written_just_after_a_probe_starts_survives_its_good_answer(self) -> None:
+        """Linux stamps the file with the coarse clock; the probe start comes from the same clock."""
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "unreachable_until"
+            with mock.patch.object(eligibility, "backoff_path", return_value=path):
+                for attempt in range(500):
+                    started = offload.probe_start_ns()
+                    offload.write_backoff(time.time() + 60)
+                    offload.record_reachable("mac", probe_started_ns=started)
+                    self.assertTrue(path.exists(), f"attempt {attempt} lost the newer backoff")
+                    path.unlink()
+
 if __name__ == "__main__":
     _ = unittest.main()

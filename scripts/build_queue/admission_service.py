@@ -2292,8 +2292,11 @@ class HostEvidenceWorker:
         with self.lock:
             if self.subscriptions.get(key) is not subscription:
                 return True
-            repeated = not guest and not dispatches_read and repeated_refusal(self.observations.get(key), evidence)
-            if not guest:
+            current = self.observations.get(key)
+            # A reading published after this probe started is newer, so this probe does not replace it.
+            superseded = current is not None and current.observed_at > observed_at
+            repeated = not guest and not dispatches_read and repeated_refusal(current, evidence)
+            if not guest and not superseded:
                 self._publish_evidence(evidence, observed_monotonic)
             for attempt, probe, observed in dispatches_read:
                 if (self.dispatch_probes.get(attempt) is probe
@@ -3476,7 +3479,8 @@ class AdmissionServer:
                     self.lifecycle_outbox = (*self.lifecycle_outbox, pending)
             self.caller_versions = state.caller_versions
             self.placement_requests = {
-                key: replace(request, identity=self._named_identity(self._placement_identity(request), members=members))
+                key: self._current_gate_targets(replace(request,
+                    identity=self._named_identity(self._placement_identity(request), members=members)))
                 for key, request in state.placement_requests.items()}
             # Restored requests require evidence from this service load.
             self.placement_received_at = dict.fromkeys(self.placement_requests, self.clock.now())
@@ -7820,7 +7824,32 @@ done
                 else:
                     _ = self.mac_linux_read_deadlines.pop(pair, None)
             result.append(placement.CandidateEligibility(destination, permitted))
-        return tuple(result), local_holder, provider_holders
+        return self._aws_first(request, tuple(result)), local_holder, provider_holders
+
+    @staticmethod
+    def _current_gate_targets(request: wire.PlacementRequest) -> wire.PlacementRequest:
+        from scripts.build_targets.gate_targets import with_current_gate_targets
+
+        return with_current_gate_targets(request)
+
+    @staticmethod
+    def _aws_first(request: wire.PlacementRequest, candidates: tuple[placement.CandidateEligibility, ...]
+                   ) -> tuple[placement.CandidateEligibility, ...]:
+        """A Claude gate goes to AWS while AWS is on, and to natedev or Mac Linux only while AWS is off (List 2521).
+
+        The queue reads the live switch at each pass, so a waiting gate moves at the next pass after a switch change.
+        """
+        from scripts.build_targets.gate_targets import AWS_FIRST_REASON, aws_first_holds
+
+        targets = request.identity.gate_targets
+        scalers = [candidate.destination.target for candidate in candidates if candidate.destination.provider == "scaler"]
+        if (targets is None or not scalers or len(scalers) == len(candidates)
+                or not aws_first_holds(conf.read("build_targets"), targets, scalers)):
+            return candidates
+        waits = placement.TemporaryExclusion(AWS_FIRST_REASON)
+        return tuple(candidate if candidate.destination.provider == "scaler"
+                     or isinstance(candidate.eligibility, placement.FixedExclusion)
+                     else replace(candidate, eligibility=waits) for candidate in candidates)
 
     def _local_placement_eligibility(self, request: wire.PlacementRequest) -> placement.HostEligibility:
         if isinstance(request.local, wire.LocalAdmissionContext) and isinstance(request.purpose, placement.NormalStep):
@@ -9710,6 +9739,7 @@ done
                 except ValueError as error:
                     return [wire.Refused(str(error))]
                 request = replace(request, constraints=replace(request.constraints, cargo_folder=canonical))
+            request = self._current_gate_targets(request)
             if previous is None:
                 self._retire_previous_verify_wait(request)
             self._recover_abandoned_attempt(request)

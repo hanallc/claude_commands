@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import cast
 from unittest import mock
 
-from scripts.aws_target.gate_pin import UNPINNED, Pinned
+from scripts.aws_target.gate_pin import UNPINNED
 from scripts.build_queue import execution_identity
 from scripts.direct.verify_dev_features_test_support import add_dev_features
 from scripts.direct import verify_ssh_targets_test_support as support
@@ -388,8 +388,7 @@ raise SystemExit(15)
             return previous(request, connection)
 
         with mock.patch.object(self.admission.server, "handle_request", side_effect=close_placement):
-            result = self.verify("test", "sample", "--test", "shader_variants", "--target", "hana-gpu",
-                                 "--box-type", "g6.2xlarge", "--region", "us-east-1")
+            result = self.verify("test", "sample", "--test", "shader_variants", "--target", "hana-gpu")
             check = self.verify("check", "sample", "--target", "hana-gpu")
             lint = self.verify("lint", "--check", "--target", "hana-gpu")
         output = result.stdout + result.stderr
@@ -405,7 +404,7 @@ raise SystemExit(15)
         self.assertEqual(commands, [(placement.PinnedHost("hana-gpu"), command)
                                    for command in (nextest, workspace_check, mend)], lint.stdout + lint.stderr)
         request, check_request = requests[:2]
-        self.assertEqual(request.constraints.hana_gpu_region, Pinned("us-east-1"))
+        self.assertEqual(request.constraints.hana_gpu_region, UNPINNED)
         self.assertEqual(check_request.constraints.hana_gpu_region, UNPINNED)
         candidate, = request.constraints.candidates
         self.assertEqual(candidate.destination.target, "hana-gpu")

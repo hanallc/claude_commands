@@ -30,7 +30,7 @@ from scripts.alerts import switch
 from scripts.lib import conf, git_files
 from scripts.lib.atomic_file import create_text_atomic, prepared_replacement, sync_folder, write_text_atomic
 from scripts.lib.process_group import run_process_group
-from scripts.production import showrunners, staff
+from scripts.production import duty_alert, showrunners, staff
 from scripts.production.production_doc import (
     EnrolledPaths, Refusal, production_backup_checkout, production_backup_root, read_production, resolve_production_paths,
     staged_notes_directory,
@@ -48,6 +48,12 @@ PEER_STATUS = "log_backup-status="
 BACKUP_MARKER_TEXT = "production backup checkout\n"
 HOURLY_ACTIVE = ".hourly-active"
 FAILURE_ALERT_TEXT = "The hourly production backup failed. Read ~/.local/state/notifier/production-backup/run.log."
+# A Mac step error with one of these texts means the Mac did not answer, so the run skips the other Mac pushes.
+MAC_UNREACHABLE = re.compile(r"ssh: connect to host|timed out|No route to host|Could not resolve hostname|passed its \d+ s limit")
+
+
+class MacMirrorFailed(OSError):
+    """A Mac mirror step failed. The local backup is saved, and the failure alone sends no alert."""
 
 
 class NoStagedNotes(Enum):
@@ -311,8 +317,8 @@ def mac_mirror(identity: staff.StaffId, peer: str) -> BackupMirror:
     return BackupMirror(f"{peer}:{relative}", maintenance, prepare)
 
 
-def publish(repository: Path, mirror: BackupMirror, repack_after_commits: int) -> None:
-    """Keep local history and retry the push on each run."""
+def publish(repository: Path, mirror: BackupMirror, repack_after_commits: int, *, mac: bool = True) -> None:
+    """Keep local history and retry the push on each run; mac=False skips the Mac mirror."""
     _check_backup_checkout(repository)
     tip = git(repository, "log", "-1", "--format=%H", BACKUP_BRANCH)
     total = int(git(repository, "rev-list", "--count", tip))
@@ -323,15 +329,20 @@ def publish(repository: Path, mirror: BackupMirror, repack_after_commits: int) -
         except FileNotFoundError:
             previous = 0
         repack = total - previous >= repack_after_commits
+        if location == "mac" and not mac:
+            continue
         if location == "local":
             if repack:
                 _ = git(repository, "gc", "--no-prune")
             size = command("du", "-sk", "--", str(repository))
         else:
-            mirror.prepare()
-            _ = git(repository, "-c", f"core.sshCommand={shlex.join(SSH_OPTIONS)}",
-                    "push", "--", mirror.destination, f"{tip}:{BACKUP_BRANCH}")
-            size = mirror.maintenance(repack)
+            try:
+                mirror.prepare()
+                _ = git(repository, "-c", f"core.sshCommand={shlex.join(SSH_OPTIONS)}",
+                        "push", "--", mirror.destination, f"{tip}:{BACKUP_BRANCH}")
+                size = mirror.maintenance(repack)
+            except OSError as error:
+                raise MacMirrorFailed(str(error)) from error
         if repack:
             write_text_atomic(marker, f"{total}\n")
         print(f"{location}: {size}", flush=True)
@@ -342,6 +353,7 @@ def backup_all(root: Path, state: Path, record: staff.StaffSnapshot,
                hourly: bool = False) -> int:
     standard_root = production_backup_root()
     failures = 0
+    mac_answers = True
     with _backup_lock(root):
         owners = {row.id: row for row in record.find(kind="showrunner")
                   if isinstance(row.doc, staff.LiveDoc) and row.doc.machine == remote.local_machine()}
@@ -361,8 +373,13 @@ def backup_all(root: Path, state: Path, record: staff.StaffSnapshot,
                 print(f"log_backup: {identity}: {error}", file=sys.stderr)
                 failures += 1
             if (repository / ".git").is_dir():
+                if not mac_answers:
+                    print(f"log_backup: {identity}: Mac mirror skipped: the Mac did not answer", file=sys.stderr)
                 try:
-                    publish(repository, mirror(identity), repack_after_commits)
+                    publish(repository, mirror(identity), repack_after_commits, mac=mac_answers)
+                except MacMirrorFailed as error:
+                    print(f"log_backup: {identity}: Mac mirror: {error}", file=sys.stderr)
+                    mac_answers = MAC_UNREACHABLE.search(str(error)) is None
                 except (OSError, ValueError) as error:
                     print(f"log_backup: {identity}: {error}", file=sys.stderr)
                     failures += 1
@@ -374,9 +391,11 @@ def backup_all(root: Path, state: Path, record: staff.StaffSnapshot,
 def failure_alert() -> tuple[str, ...]:
     """The send.py arguments of the failure alert, from production_backup.conf."""
     settings = conf.read("production_backup")
-    return ("--to", settings.text("failure_alert_recipient"), "--from", "production-backup",
+    recipient = duty_alert.configured(settings, "failure_alert_recipient")
+    return ("--to", recipient.address, "--from", "production-backup",
             "--key", "production-backup-failed",
-            "--repeat-minutes", str(settings.whole("failure_alert_repeat_minutes")), "--text", FAILURE_ALERT_TEXT)
+            "--repeat-minutes", str(settings.whole("failure_alert_repeat_minutes")),
+            "--text", recipient.message(FAILURE_ALERT_TEXT))
 
 
 # The Production backup row on the Alerts page (scripts/alerts/registry.py).
