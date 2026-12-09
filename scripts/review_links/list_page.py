@@ -40,8 +40,7 @@ from scripts.statusline import rebuild_row
 
 PAGE_PATH = page_frame.LIST_PAGE_PATH
 STUDIO_CARD_PATH = review_actions.STUDIO_CARD_PATH
-# The iframe parser discards the marker if its start tag is incomplete.
-STUDIO_DETAIL_END = '<meta data-studio-detail-complete="">'
+STUDIO_DETAIL_END = review_page.STUDIO_DETAIL_END
 COUNTS_QUERY = "counts=1"
 REVIEW_UNAVAILABLE = "Linked review status unavailable"
 COUNTS_AND_LINKS_QUERY = COUNTS_QUERY + "&linked-reviews=1"
@@ -7018,8 +7017,7 @@ function installListDetail(item,view=tableView){
 
 const linkedChangeLoads=new WeakMap();
 const linkedChangeForms=new WeakSet();
-const studioDetailEnd=''' + json.dumps(STUDIO_DETAIL_END) + r''';
-function hasStudioDetailEnd(text){return text.endsWith(studioDetailEnd);}
+''' + review_page.DETAIL_END_SCRIPT + r'''
 function showStudioDetailFailure(notice){
  showActionFailure(notice,'The item could not load. Close and open it to try again.');
 }
@@ -7027,7 +7025,7 @@ async function readStudioDetail(url,unavailable='The item is unavailable.'){
  const response=await fetch(url,{cache:'no-store',signal:listRequestSignal()});
  if(!response.ok) throw new Error(unavailable);
  const text=await response.text();
- if(!hasStudioDetailEnd(text)) throw new Error(unavailable);
+ if(!hasDetailEnd(text)) throw new Error(unavailable);
  return text.slice(0,-studioDetailEnd.length);
 }
 function readLinkedChange(item,card){
@@ -10671,9 +10669,12 @@ document.addEventListener('click',event=>{
   tableView.openCard(row.dataset.key);tableView.apply();
   scrollBy({top:row.getBoundingClientRect().top-top,behavior:'instant'});
  }
- frame.addEventListener('load',()=>{
+ let parsed;
+ const showParsedCard=()=>{
   const doc=frame.contentDocument;
-  if(!hasStudioDetailEnd(doc?.body?.lastElementChild?.outerHTML ?? '')){
+  if(doc && doc===parsed) return;
+  parsed=doc;
+  if(!hasDetailEnd(doc?.body?.lastElementChild?.outerHTML ?? '')){
    if(activeDialogCard===card){
     reviewDialog.insertBefore(reviewRefreshError,frame);
     frame.remove();
@@ -10687,7 +10688,9 @@ document.addEventListener('click',event=>{
     event.preventDefault();closeActiveDialogCard();
    }
   });
- });
+ };
+ frame.addEventListener('review-card-parsed',showParsedCard);
+ frame.addEventListener('load',showParsedCard);
  frame.addEventListener('review-card-sending',()=>{
   hideReviewCard(card);
   reopenReturnedReview();

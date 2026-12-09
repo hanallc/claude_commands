@@ -6841,6 +6841,49 @@ window.fetch=()=>new Promise(resolve=>{
 """.replace("KEY", json.dumps(key)))
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_studio_shows_the_review_card_while_its_image_loads(self) -> None:
+        review = investigation.file(OWNER.id, "Find the cause", "Read the failed check.", waiting_why="Work continues.")
+        item = self.add("Open the linked Review", number=1)
+        _ = the_list.link(MORTY.id, item.id, (review_items.investigation_record_key(review),), source="morty")
+        release_image = threading.Event()
+        respond = serve.ReviewLinksHandler.review_response
+        get = serve.ReviewLinksHandler.do_GET
+
+        def add_image(handler: serve.ReviewLinksHandler, body: bytes, media: str, prepared: bytes = b"", *,
+                      version: str = "", status: int = 200) -> None:
+            if urlsplit(handler.path).path == list_page.STUDIO_CARD_PATH and status == 200:
+                body = body.replace(b'</body>', b'<img src="/slow-proof.png" alt="Proof"></body>', 1)
+            respond(handler, body, media, prepared, version=version, status=status)
+
+        def serve_image(handler: serve.ReviewLinksHandler) -> None:
+            if handler.path == '/slow-proof.png':
+                _ = release_image.wait(TEST_HANG_GUARD_SECS)
+                handler.send_response(204)
+                handler.end_headers()
+            else:
+                get(handler)
+
+        with (patch.object(serve.ReviewLinksHandler, "review_response", add_image),
+              patch.object(serve.ReviewLinksHandler, "do_GET", serve_image),
+              self.studio_review_server() as origin):
+            self.open_studio_review_fixture(origin)
+            try:
+                self.studio_review_check(r"""
+ const link=()=>row(1)?.querySelector('a[data-list-review-card]');
+ await until(link);
+ link().click();
+ const frame=dialog.querySelector('iframe');
+ let loaded=false;
+ frame.addEventListener('load',()=>{loaded=true;});
+ await until(()=>getComputedStyle(frame).visibility==='visible');
+ const doc=frame.contentDocument;
+ check(doc.querySelector('.review-box') && !doc.querySelector('img[alt="Proof"]').complete && !loaded,
+  'The card is visible before the image and iframe finish loading.');
+""")
+            finally:
+                release_image.set()
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_studio_refresh_reads_the_current_linked_review(self) -> None:
         review = investigation.file(OWNER.id, "Find the cause", "Read the failed check.", waiting_why="Work continues.")
         item = self.add("Open the linked Review", number=1)

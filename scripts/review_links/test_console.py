@@ -34,6 +34,7 @@ from scripts.review_links import (
     review_items, review_page, review_submissions, serve,
 )
 from scripts.review_links.browser_test_support import firefox_probe_results, firefox_until_complete
+from scripts.review_links.list_page_test_support import complete_studio_detail
 from scripts.review_links.test_page_frame import window_probe_results
 from scripts.review_links.test_for_you import comparison_cache_details
 from scripts.statusline import rebuild_row
@@ -489,7 +490,7 @@ void fetch('/results',{method:'POST',body:JSON.stringify(failures)});
                 page = source.replace(b"</body>", script + b"</body>")
                 self.assertEqual(window_probe_results({
                     "/console/": page, studio_home: b"<title>Studio fixture</title>",
-                    "/console/studio/card": b"<title>Studio card fixture</title>",
+                    "/console/studio/card": complete_studio_detail("<title>Studio card fixture</title><body></body>").encode(),
                 }, "/console/?" + query, "firefox"), [[]])
 
         with self.subTest(open_studio=True):
@@ -600,8 +601,8 @@ addEventListener('load',async()=>{
                 closed_rows = list_page.render_closed_rows(root)
                 with (patch.object(change_browser, "browser_manifest", return_value=("test-token", "")),
                       patch.object(review_items, "read", return_value=list(review_records.values()))):
-                    review_card = review_page.build_snapshot(root).body(
-                        review_key, view=review_page.ReviewBodyView.STUDIO_QUESTION)
+                    review_card = complete_studio_detail(review_page.build_snapshot(root).body(
+                        review_key, view=review_page.ReviewBodyView.STUDIO_QUESTION).decode()).encode()
             second_target = item_links.ItemLinkTarget(str(keeper), second.number, second.title, False)
             second_link = item_links.link_html(
                 "Then check item 2264.", {second.number: second_target}.get, item_links.ItemLinkLocation.STUDIO_PAGE)

@@ -4726,8 +4726,8 @@ function installCardTransport(view){
   if(query.has('body')){
    const saved=query.has('saved');
    if(!saved) bodyReads++;
-   const body=unavailable || saved ? CARD_ERROR : fixtureBodies[query.get('body')]+
-    (recovered ? '<p>The saved question is now available.</p>' : '');
+   const body=unavailable || saved ? CARD_ERROR : fixtureBodies[query.get('body')].replace(studioDetailEnd,
+    (recovered ? '<p>The saved question is now available.</p>' : '')+studioDetailEnd);
    return Promise.resolve(new Response(body,{headers:{'X-Review-Version':version}}));
   }
   return Promise.resolve(Response.json({version,index,facts:pageRefreshFacts()}));
@@ -5444,6 +5444,49 @@ STEPS
         self.assertEqual(self.firefox_probe_results(probe.encode(), reload_page=card), [[]])
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_studio_refresh_rejects_a_cut_review_card(self) -> None:
+        self.studio_card_refresh_probe(r"""
+ const notice=doc.querySelector('[data-review-card-notice]');
+ const complete=await fresh().text();
+ let reads=0;
+ win.fetch=async()=>new win.Response(++reads===1 ? complete.slice(0,-1) : complete);
+ field.value='Keep the unsent words.';
+ field.dispatchEvent(new win.Event('input',{bubbles:true}));
+ refresh();
+ await until(()=>notice.textContent==='The card could not refresh. The card is unavailable.',
+  'the card refresh error',doc.body);
+ check(form()===original && field.value==='Keep the unsent words.' && reads===1,
+  'A cut response keeps the original card and its draft.');
+ refresh();
+ await until(()=>revision()==='fresh-revision','the complete card',doc.body);
+ check(form()!==original && form().elements.feedback.value==='Keep the unsent words.' && reads===2,
+  'The next refresh uses the complete response and keeps the draft.');
+""")
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_bookmarked_review_card_rejects_a_cut_body(self) -> None:
+        from scripts.review_links.test_page_frame import window_probe_results
+
+        key = self.change_with_unread_answer()
+        place = review_page.card_url(key)
+        card = review_page.build_snapshot(self.root).body(key, view=review_page.ReviewBodyView.CARD)
+        probe = br"""<script>
+document.addEventListener('DOMContentLoaded',()=>{
+ const failures=[];
+ const form=document.querySelector('[data-review-form]');
+ const notice=document.querySelector('[data-review-card-notice]');
+ if(CUT ? form || notice.textContent!=='The card is unavailable.' : !form || notice.textContent)
+  failures.push('The bookmark must mount only a complete card.');
+ void fetch('/results',{method:'POST',body:JSON.stringify(failures)});
+},{once:true});
+</script>"""
+        for cut in (True, False):
+            with self.subTest(cut=cut):
+                script = probe.replace(b'CUT', json.dumps(cut).encode())
+                page = (card[:-1] if cut else card).replace(b'</body>', script + b'</body>', 1)
+                self.assertEqual(window_probe_results({review_page.PAGE_PATH: page}, place, 'firefox'), [[]])
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_studio_refresh_keeps_the_pending_show_updates_action(self) -> None:
         self.studio_card_refresh_probe(r"""
  const url=win.location.href;
@@ -5642,7 +5685,7 @@ STEPS
         steps = r"""
   const requests=[],content=document.querySelector('[data-review]'),fixtureFetch=window.fetch;
   const response=(key,name)=>key in snapshots[name].bodies ? new Response(
-   snapshots[name].bodies[key]+'<span data-fixture-body="'+name+'"></span>',
+   snapshots[name].bodies[key].replace(studioDetailEnd,'<span data-fixture-body="'+name+'"></span>'+studioDetailEnd),
    {headers:{'X-Review-Version':snapshots[name].version}}) :
    new Response(null,{status:404,headers:{'X-Review-Version':snapshots[name].version}});
   let holdBody='',holdIndex=false,releaseBody,releaseIndex;
@@ -5844,7 +5887,8 @@ STEPS
      state:validating ? 'Validating' : 'Waiting',detail_revision:'saved',delivery_pending:false}));});
    if(query.has('saved')){
     reads.push(query.get('saved'));
-    const body=snapshots.fresh.bodies['change-1']+'<p data-saved-fixture>The saved result.</p>';
+    const body=snapshots.fresh.bodies['change-1'].replace(studioDetailEnd,
+     '<p data-saved-fixture>The saved result.</p>'+studioDetailEnd);
     return Promise.resolve(new Response(body,{headers:{'X-Review-Version':snapshots.fresh.version}}));
    }
    if(!query.has('body') && query.has('version')) return new Promise(()=>{});

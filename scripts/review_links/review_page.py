@@ -69,6 +69,13 @@ LABELS = {ReviewType.QUESTION: 'Questions', ReviewType.CHANGE: 'Changes', Review
           ReviewType.RESPONSE: 'Answers', ReviewType.FOR_YOU: 'For you'}
 FRONT_MATTER = re.compile(r'\A\ufeff?---[ \t]*\r?\n.*?\r?\n---[ \t]*(?:\r?\n|\Z)', re.DOTALL)
 CARD_ERROR = b'<p role="status" data-review-card-unavailable>This card is not available.</p>'
+# The HTML parser discards an incomplete marker start tag.
+STUDIO_DETAIL_END = '<meta data-studio-detail-complete="">'
+# The Studio route appends its marker after the Review document.
+REVIEW_CARD_END = '<meta data-review-card-complete="">'
+DETAIL_END_SCRIPT = '\nconst studioDetailEnd=' + json.dumps(STUDIO_DETAIL_END) + r''';
+function hasDetailEnd(text,end=studioDetailEnd){return text.endsWith(end);}
+'''
 NO_SEND_RECEIVERS: Mapping[str, page_frame.SendReceiver] = MappingProxyType({})
 NO_LINKED_CHANGE_KEYS: frozenset[str] = frozenset()
 REVIEW_REVISION_CHANGED = 'this item changed while Review was open.'
@@ -370,7 +377,7 @@ class ReviewSnapshot:
         if view is ReviewBodyView.TABLE:
             if body == CARD_ERROR:
                 return body
-            return self.with_summary(item, body)
+            return self.with_summary(item, body) + STUDIO_DETAIL_END.encode()
         entry = next((entry for entry in self.entries if entry['key'] == key), None)
         if entry is None:
             entry = card_entry(item, self.members, self.names, self.zone)
@@ -431,7 +438,7 @@ class ReviewSnapshot:
             assets = retain_record_assets(item, change_page.DeliveryStatus(root), sources)
         body = self.render_body(item, assets, view=view)
         if view is ReviewBodyView.TABLE:
-            return body
+            return body if body == CARD_ERROR else body + STUDIO_DETAIL_END.encode()
         entry = card_entry(item, self.members, self.names, self.zone)
         return render_card(self, entry, body.decode(), waiting_why=item.waiting_why)
 
@@ -2418,18 +2425,19 @@ def render_card(snapshot: ReviewSnapshot, entry: ReviewIndexEntry, body: str, *,
                            'zone': snapshot.zone.key, 'later': dict(snapshot.later),
                            'requestTimeoutSeconds': snapshot.request_timeout_seconds,
                            'typingQuietSeconds': page_frame.typing_quiet_seconds()})
-    content = (record_table.STYLE + record_table.DATE_TIME_STYLE + STYLE + CARD_VIEW_STYLE
-               + f'<div data-review-card {snapshot.card_motion.attributes()}>'
+    content = (f'<div data-review-card {snapshot.card_motion.attributes()}>'
                + '<div class="review-card-status" data-review-card-updates>'
                + '<span role="status" data-review-card-notice></span>'
                + '<button type="button" data-show-record-updates hidden>Show updates</button></div></div>'
+               + '<script>' + page_frame.ACTION_STATUS_SCRIPT + DETAIL_END_SCRIPT + CARD_START_SCRIPT + '</script>'
+               + record_table.STYLE + record_table.DATE_TIME_STYLE + STYLE + CARD_VIEW_STYLE
                + '<template data-card-body>' + body + '</template>' + page_frame.LIST_ITEM_DIALOG
                + '<div data-card-settings hidden>' + html.escape(settings) + '</div>'
-               + '<script>' + page_frame.ACTION_STATUS_SCRIPT + record_table.DATE_TIME_SCRIPT + page_frame.MOTION_SCRIPT
+               + '<script>' + record_table.DATE_TIME_SCRIPT + page_frame.MOTION_SCRIPT
                + page_frame.CARD_SUBMIT_SCRIPT + page_frame.SAVE_TIMEOUT_SCRIPT + page_frame.TYPING_QUIET_SCRIPT
                + record_table.DETAIL_SCRIPT + REVIEW_CARD_SCRIPT + CARD_VIEW_SCRIPT
                + page_frame.LIST_ITEM_DIALOG_SCRIPT + '</script>')
-    return change_page.document(content, 'Review card')
+    return change_page.document(content, 'Review card') + REVIEW_CARD_END.encode()
 
 
 def render_shell(snapshot: ReviewSnapshot, index: str, started: float, read_at: float) -> bytes:
@@ -3605,7 +3613,17 @@ async function saveReviewAction(data,{
 
 REVIEW_CARD_SCRIPT = REVIEW_CARD_BODY_SCRIPT + REVIEW_FORM_SCRIPT
 
-CARD_VIEW_SCRIPT = r'''(() => {
+CARD_START_SCRIPT = '\nconst cardDetailEnd=location.pathname===' + json.dumps(review_actions.STUDIO_CARD_PATH) + r'''
+ ? studioDetailEnd : ''' + json.dumps(REVIEW_CARD_END) + r''';
+let startReviewCard;
+document.addEventListener('DOMContentLoaded',()=>{
+ if(hasDetailEnd(document.body.lastElementChild?.outerHTML ?? '',cardDetailEnd)) startReviewCard?.();
+ else showActionFailure(document.querySelector('[data-review-card-notice]'),'The card is unavailable.');
+ window.frameElement?.dispatchEvent(new Event('review-card-parsed'));
+},{once:true});
+'''
+
+CARD_VIEW_SCRIPT = r'''startReviewCard=()=>{
 const frame=window.frameElement;
 const card=document.querySelector('[data-review-card]'),updates=card.querySelector('[data-review-card-updates]');
 const notice=updates.querySelector('[data-review-card-notice]'),showUpdates=updates.querySelector('[data-show-record-updates]');
@@ -3648,8 +3666,10 @@ function showCard(row){
 async function readCard(){
  const response=await reviewFetch(location.href,{cache:'no-store',signal:reviewRequestSignal()});
  if(!response.ok) throw new Error('HTTP '+response.status);
+ const text=await response.text();
+ if(!hasDetailEnd(text,cardDetailEnd)) throw new Error('The card is unavailable.');
  const template=document.createElement('template');
- template.innerHTML=await response.text();
+ template.innerHTML=text;
  const page=template.content;
  const body=page.querySelector('[data-card-body]')?.content;
  if(!body) throw new Error('The card is unavailable.');
@@ -3868,14 +3888,14 @@ if(boxFrame){
 }
 void flushReviewSaveReports();
 setInterval(updateHandoffAges,5000);
-})();'''
+};'''
 
 RECORD_LINK_SCRIPT = r'''
 const reviewRecordLinks={stableItemLinks:true,hasKey:key=>index.has(key),
  resolveItem:value=>resolveShownRecordId(index,value)};
 '''
 
-CARD_REQUEST_SCRIPT = record_table.SCRIPT + console.REVIEW_PLACE_SCRIPT + RECORD_LINK_SCRIPT + r'''
+CARD_REQUEST_SCRIPT = record_table.SCRIPT + console.REVIEW_PLACE_SCRIPT + RECORD_LINK_SCRIPT + DETAIL_END_SCRIPT + r'''
 const kinds=''' + json.dumps(WIRE_TYPES) + ''',states=''' + json.dumps(INDEX_STATES) + r''';
 function indexEntry(payload,row,at){
  const owner=payload.n[row[3]],source=payload.n[row[4]];
@@ -4314,8 +4334,9 @@ function loadBodies(refreshKey=''){
     }
     if(!response.ok) throw new Error('HTTP '+response.status);
     if(!bodyVersion) throw new Error('The item has no snapshot version.');
-    if(text.includes(' data-review-card-unavailable>')) throw new Error('The item body is unavailable.');
-    const body={version:bodyVersion,text};
+    if(!hasDetailEnd(text) || text.includes(' data-review-card-unavailable>'))
+     throw new Error('The item body is unavailable.');
+    const body={version:bodyVersion,text:text.slice(0,-studioDetailEnd.length)};
     install(body);bodies.set(key,body);
     if(bodyVersion!==pageVersion) void pageRefresh.refresh(true);
    }).catch(error=>{
@@ -4465,8 +4486,9 @@ function bindForm(row){
      let text=result.detail_html;
      if(typeof text!=='string' && ('delivery_pending' in result || result.detail_revision || result.detail_unavailable)){
       const {response,text:body}=await requestReviewCard(key,result.version,true);
-      if(!response.ok || body.includes('data-review-card-unavailable')) throw new Error('The saved item body is unavailable.');
-      text=body;
+      if(!response.ok || !hasDetailEnd(body) || body.includes('data-review-card-unavailable'))
+       throw new Error('The saved item body is unavailable.');
+      text=body.slice(0,-studioDetailEnd.length);
      }
      if(typeof text==='string' && view.currentItemRequest(request))
       view.preserveRecordRowTop(()=>view.installOwnItemResult(request,text,(item,detail)=>{
