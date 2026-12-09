@@ -1,0 +1,33 @@
+{
+  "version": 2,
+  "host": "natedev",
+  "updated_at": 1796750020,
+  "roots": [
+    {
+      "path": "/build",
+      "state": "ready",
+      "walked_at": 1796750020,
+      "error": null,
+      "attempt_id": 2,
+      "folders": {
+        "/build": {
+          "bytes": 644245094400,
+          "measured_at": 1796750020
+        }
+      }
+    }
+  ],
+  "refusals": [
+    {
+      "path": "/build",
+      "path_bytes": "2f6275696c64",
+      "cause": "The walk request could not start."
+    }
+  ],
+  "folder_samples": {
+    "2f6275696c64": {
+      "bytes": 644245094400,
+      "measured_at": 1796750020
+    }
+  }
+}

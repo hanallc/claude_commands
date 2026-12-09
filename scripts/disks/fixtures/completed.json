@@ -40,7 +40,7 @@
           "measured_at": 1796750020
         }
       },
-      "attempt_id": "build-2"
+      "attempt_id": 2
     },
     {
       "path": "/session",
@@ -76,7 +76,7 @@
       "walked_at": null,
       "error": "The filesystem does not support file handles.",
       "folders": {},
-      "attempt_id": "archive-2"
+      "attempt_id": 2
     }
   ]
 }

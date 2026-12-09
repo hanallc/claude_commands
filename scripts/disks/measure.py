@@ -54,7 +54,7 @@ class Walk(TypedDict):
     state: Literal["walking", "ready", "error"]
     walked_at: int | None
     error: str | None
-    attempt_id: NotRequired[str | None]
+    attempt_id: NotRequired[int]
 
 
 class RootReport(Walk):
@@ -76,7 +76,7 @@ class RewalkRequest(ReportTime):
     failures: list[str]
 
 
-def _object(value: object) -> Mapping[str, object]:
+def _object(value: object) -> dict[str, object]:
     if not isinstance(value, dict):
         raise ValueError("expected an object in the size report")
     return cast(dict[str, object], value)
@@ -95,7 +95,7 @@ def read_report(path: Path) -> SizeReport:
     return _parse_report(_object(cast(object, json.loads(path.read_bytes()))))
 
 
-def _parse_report(report: Mapping[str, object]) -> SizeReport:
+def _parse_report(report: Mapping[str, object], *, samples_only: bool = False) -> SizeReport:
     roots = report.get("roots")
     version = report.get("version")
     if not _whole(version) or version != 2 or not _whole(report.get("updated_at")) or not isinstance(roots, list):
@@ -109,9 +109,13 @@ def _parse_report(report: Mapping[str, object]) -> SizeReport:
                 or "walked_at" not in root or not _timestamp(root["walked_at"]) or "error" not in root
                 or (reason is not None and not isinstance(reason, str))):
             raise ValueError("invalid root in the size report")
-        attempt = root.get("attempt_id")
-        if attempt is not None and (not isinstance(attempt, str) or not attempt):
-            raise ValueError("invalid attempt ID in the size report")
+        if "attempt_id" in root:
+            attempt = root["attempt_id"]
+            if type(attempt) is not int or not 0 <= attempt < 1 << 64:
+                if not samples_only:
+                    raise ValueError("invalid attempt ID in the size report")
+                # The cache supplies folder sizes. Older caches can contain string IDs.
+                del root["attempt_id"]
         seen.add(name)
         for folder, value in _object(root.get("folders")).items():
             sample = _object(value)
@@ -139,7 +143,7 @@ class ReportSamples:
             data = _object(cast(object, json.loads(self._cache.read_bytes())))
             if data.get("source") != str(source):
                 return {}
-            report = _parse_report(data)
+            report = _parse_report(data, samples_only=True)
         except FileNotFoundError:
             return {}
         except (OSError, ValueError) as error:

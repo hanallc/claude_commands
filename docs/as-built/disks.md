@@ -22,9 +22,12 @@ The page also requests a walk when the report age exceeds `cache_seconds`.
 It checks the report until each requested root finishes or the wait limit expires.
 The report must follow the server's baseline report.
 For reports in the same second, the page compares their file modification times in nanoseconds.
-When present, a root's `attempt_id` identifies its last completed attempt.
-The producer must change that ID after each success or failure. Use null before
-the first attempt completes. Older reports identify a completed walk by a state
-change, a new error, or a new `walked_at` value.
+Each root's `attempt_id` is an unsigned 64-bit integer.
+cargo-tonnage starts at 1 on each service run and increases the ID when a walk starts.
+A failed walk keeps its ID. A refusal before a walk starts keeps the previous ID.
+A finished walk with a higher ID completes the request.
+A finished walk with a lower ID completes the request when the report time increases after a service restart.
+Disks uses `folders` for sizes and ignores `refusals` and `folder_samples`.
+Older reports identify a completed walk by a state change, a new error, or a new `walked_at` value.
 If a newer report repeats the same terminal state without an attempt ID, the page cannot confirm whether the walk finished.
 When the wait limit expires with only these roots pending, the page says it could not confirm the result.

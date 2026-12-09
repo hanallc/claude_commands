@@ -14457,7 +14457,7 @@ addEventListener('DOMContentLoaded', async () => {
         report["publication_ns"] = str(path.stat().st_mtime_ns)
         requested: measure.RewalkRequest = {"updated_at": report["updated_at"], "roots": [
             {"path": "/build", "state": "ready", "walked_at": report["roots"][0]["walked_at"], "error": None,
-             "attempt_id": "build-1"},
+             "attempt_id": 1},
         ], "failures": []}
         with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
               patch("scripts.review_links.serve.time.time", return_value=report["updated_at"] + 60) as clock,
@@ -14486,7 +14486,7 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertEqual(self.head("/disks/sizes.json")[0], 404)
             _ = path.write_text('{"version": 1}')
             self.assertEqual(self.head("/disks/sizes.json")[0], 503)
-            _ = shutil.copyfile(FIXTURES / "completed.json", path)
+            _ = shutil.copyfile(FIXTURES / "additive-fields.json", path)
             report = measure.read_report(path)
             for root in (self.root, None):
                 session_root.return_value = root

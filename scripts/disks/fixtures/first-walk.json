@@ -10,6 +10,7 @@
       "state": "walking",
       "walked_at": null,
       "error": null,
+      "attempt_id": 1,
       "folders": {
         "/build": {
           "bytes": 0,

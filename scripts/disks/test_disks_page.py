@@ -18,7 +18,7 @@ from unittest import mock
 from scripts.build_queue import memory_files
 from scripts.review_links.browser_test_support import firefox_probe_results
 from scripts.disks import disks_page
-from scripts.disks.test_measure import successive_reports
+from scripts.disks.test_measure import FIXTURES, successive_reports
 from scripts.production import staff
 from scripts.lib import session_folder, test_hang_guard
 from scripts.lib.process_group import run_process_group
@@ -211,7 +211,7 @@ class DisksPageTests(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
     def test_the_real_loader_shows_successive_version_two_reports(self) -> None:
-        names = ("first-walk", "ready", "rewalk", "completed")
+        names = ("first-walk", "ready", "rewalk", "completed", "additive-fields")
         with tempfile.TemporaryDirectory() as directory:
             reports = dict(zip(names, successive_reports(Path(directory), names), strict=True))
         setup = r"""<script>
@@ -219,9 +219,9 @@ const reports = REPORTS, nativeFetch = fetch;
 let reportName = "first-walk", capacityReads = 0, postCount = 0;
 Date.now = () => (reports.completed.updated_at + 100) * 1000;
 window.fetch = async (url, options) => {
-  if (url === "sizes.json" && reportName === "heartbeat") return {ok: true, json: async () =>
-    ({...reports.ready, updated_at: reports.rewalk.updated_at})};
-  if (url === "sizes.json") return {ok: true, json: async () => reports[reportName]};
+  if (url === "sizes.json" && reportName === "heartbeat") return new Response(JSON.stringify(
+    {...reports.ready, updated_at: reports.rewalk.updated_at}));
+  if (url === "sizes.json") return new Response(JSON.stringify(reports[reportName]));
   if (url === "disks.json") {
     capacityReads++;
     return {ok: true, json: async () => ({generation: capacityReads, drives: [
@@ -231,7 +231,7 @@ window.fetch = async (url, options) => {
   if (url === "measure") {
     postCount++;
     const roots = reports.ready.roots.filter(root => root.path !== "/session").map(({folders, ...root}) => root);
-    return {ok: true, json: async () => ({updated_at: reports.ready.updated_at, roots, failures: []})};
+    return new Response(JSON.stringify({updated_at: reports.ready.updated_at, roots, failures: []}));
   }
   return nativeFetch(url, options);
 };
@@ -276,6 +276,8 @@ window.fetch = async (url, options) => {
     check(cells("/session/report")[1] === "25 GiB", "An independent session root shows its size.");
     document.querySelector('tr[data-path="/build/cargo"]').click();
     check(cells("/build/cargo/target")[0] === "target", "A tracked child remains under its tracked parent.");
+    await showReport("additive-fields");
+    check(state() === "ready" && cells("/build")[1] === "600 GiB", "Additive fields leave the reported root size intact.");
   } catch (error) {
     failures.push(String(error));
   }
@@ -363,11 +365,11 @@ const fetch=async(url,options)=>{
  if(url===DATA_FILE) return {ok:false,status:404};
  if(url===MEASURE){
   posts.push(options.body);
-  if(refuse) return {ok:false,status:503,json:async()=>({reason:'Measure refused.'})};
-  return {ok:true,json:async()=>({updated_at:fileAt,roots:[root()],failures:[]})};
+  if(refuse) return jsonReply({reason:'Measure refused.'}, 503);
+  return jsonReply({updated_at:fileAt,roots:[root()],failures:[]});
  }
  if(readsFail) return {ok:false,status:502};
- return {ok:true,json:async()=>({version:2,updated_at:fileAt,render_seconds:.03,roots:[root()]})};
+ return jsonReply({version:2,updated_at:fileAt,render_seconds:.03,roots:[root()]});
 };
 START
 (async()=>{
@@ -409,16 +411,16 @@ function render(){}
 const fetch=async(url)=>{
  if(url===MEASURE) return new Promise(resolve=>{answer=resolve;});
  if(url===DATA_FILE) return {ok:false,status:404};
- return {ok:true,json:async()=>({version:2,updated_at:fileAt,render_seconds:.01,roots:[]})};
+ return jsonReply({version:2,updated_at:fileAt,render_seconds:.01,roots:[]});
 };
 START
 (async()=>{
  await pageRefresh.refresh();
  const request=measureButton.press();
  advanceTime((settings.wait_seconds+1)*1000);
- answer({ok:true,json:async()=>({updated_at:fileAt,roots:[
+ answer(jsonReply({updated_at:fileAt,roots:[
   {path:'/build',state:'ready',walked_at:fileAt,error:null}
- ],failures:[]})});
+ ],failures:[]}));
  await request;
  if(measureButton.disabled || measureIssue.hidden || measureIssue.textContent!=='The measure did not finish.')
   throw new Error('A late reply must leave the timeout visible.');
@@ -433,9 +435,9 @@ let fileAt=baseline;
 const root={path:'/build',state:'error',walked_at:null,error:'The root could not be read.',folders:{}};
 function render(){}
 const fetch=async(url)=>{
- if(url===MEASURE) return {ok:true,json:async()=>({updated_at:baseline,roots:[root],failures:[]})};
+ if(url===MEASURE) return jsonReply({updated_at:baseline,roots:[root],failures:[]});
  if(url===DATA_FILE) return {ok:false,status:404};
- return {ok:true,json:async()=>({version:2,updated_at:fileAt,roots:[root]})};
+ return jsonReply({version:2,updated_at:fileAt,roots:[root]});
 };
 START
 (async()=>{
@@ -455,14 +457,14 @@ START
         self.assert_status_scenario(r"""
 const baseline=now/1000;
 const root=attempt=>({path:'/build',state:'ready',walked_at:baseline,error:null,attempt_id:attempt,folders:{}});
-let report={version:2,updated_at:baseline-1,publication_ns:'1796750000000000000',roots:[root('older')]};
+let report={version:2,updated_at:baseline-1,publication_ns:'1796750000000000000',roots:[root(3)]};
 function render(){}
 const fetch=async(url)=>{
- if(url===MEASURE) return {ok:true,json:async()=>({
-  updated_at:baseline,publication_ns:'1796750000000000002',roots:[root('baseline')],failures:[]
- })};
+ if(url===MEASURE) return jsonReply({
+  updated_at:baseline,publication_ns:'1796750000000000002',roots:[root(2)],failures:[]
+ });
  if(url===DATA_FILE) return {ok:false,status:404};
- return {ok:true,json:async()=>report};
+ return jsonReply(report);
 };
 START
 (async()=>{
@@ -472,12 +474,87 @@ START
  report={...report,updated_at:baseline,publication_ns:'1796750000000000001'};
  await pageRefresh.refresh();
  if(!measureButton.disabled) throw new Error('An older publication in the same second cannot complete the measure.');
- report={...report,publication_ns:'1796750000000000002',roots:[root('baseline')]};
+ report={...report,publication_ns:'1796750000000000002',roots:[root(2)]};
  await pageRefresh.refresh();
  if(!measureButton.disabled) throw new Error('The baseline attempt cannot complete the measure.');
- report={...report,publication_ns:'1796750000000000003',roots:[root('later')]};
+ report={...report,publication_ns:'1796750000000000003',roots:[root(3)]};
  await pageRefresh.refresh();
  if(measureButton.disabled) throw new Error('A new attempt in a later publication can complete the measure in the same second.');
+ console.log('PASS');
+})().catch(error=>{console.error(error);process.exitCode=1;});
+""")
+
+    def test_a_lower_attempt_requires_a_newer_report_time_and_a_finished_walk(self) -> None:
+        restart = (FIXTURES / "restart.json").read_text()
+        self.assert_status_scenario(r"""
+const restart=RESTART_REPORT;
+const baseline=restart.updated_at-1;
+const root={...restart.roots[0],attempt_id:3,walked_at:baseline};
+let report={...restart,updated_at:baseline,publication_ns:'1796750029000000001',roots:[root]};
+function render(){}
+const fetch=async(url)=>{
+ if(url===MEASURE) return jsonReply({...report,failures:[]});
+ if(url===DATA_FILE) return {ok:false,status:404};
+ return jsonReply(report);
+};
+START
+(async()=>{
+ await pageRefresh.refresh();
+ await measureButton.press();
+ report={...report,publication_ns:'1796750029000000002',roots:restart.roots};
+ await pageRefresh.refresh();
+ if(!measureButton.disabled) throw new Error('A lower ID in the baseline second does not prove a restart.');
+ report={...restart,roots:[{...restart.roots[0],state:'walking'}]};
+ await pageRefresh.refresh();
+ if(!measureButton.disabled) throw new Error('The first walk after restart must finish.');
+ report=restart;
+ await pageRefresh.refresh();
+ if(measureButton.disabled) throw new Error('The completed first walk after restart must finish the request.');
+ console.log('PASS');
+})().catch(error=>{console.error(error);process.exitCode=1;});
+""".replace("RESTART_REPORT", restart))
+
+    def test_the_measure_distinguishes_adjacent_unsigned_64_bit_attempt_ids(self) -> None:
+        self.assert_status_scenario(r"""
+const baseline=now/1000;
+const root=(attempt_id)=>({path:'/build',state:'ready',walked_at:baseline,error:null,folders:{},attempt_id});
+let report={version:2,updated_at:baseline,roots:[root(JSON.rawJSON('18446744073709551614'))]};
+function render(){}
+const fetch=async(url)=>{
+ if(url===MEASURE) return jsonReply({...report,failures:[]});
+ if(url===DATA_FILE) return {ok:false,status:404};
+ return jsonReply(report);
+};
+START
+(async()=>{
+ await pageRefresh.refresh();
+ await measureButton.press();
+ report={...report,updated_at:baseline+1,roots:[root(JSON.rawJSON('18446744073709551615'))]};
+ await pageRefresh.refresh();
+ if(measureButton.disabled) throw new Error('The next unsigned 64-bit attempt must complete the measure.');
+ console.log('PASS');
+})().catch(error=>{console.error(error);process.exitCode=1;});
+""")
+
+    def test_the_loader_rejects_invalid_attempt_ids(self) -> None:
+        self.assert_status_scenario(r"""
+const baseline=now/1000;
+const root={path:'/build',state:'ready',walked_at:baseline,error:null,folders:{},attempt_id:0};
+function render(){}
+const fetch=async(url)=>{
+ if(url===DATA_FILE) return {ok:false,status:404};
+ return jsonReply({version:2,updated_at:baseline,render_seconds:.01,roots:[root]});
+};
+START
+(async()=>{
+ await pageRefresh.refresh();
+ if(line.dataset.state!=='Live') throw new Error('A zero attempt ID is valid.');
+ for(const value of ['1',true,false,-1,null,JSON.rawJSON('1.0'),JSON.rawJSON('18446744073709551616')]){
+  root.attempt_id=value;
+  await pageRefresh.refresh();
+  if(line.dataset.state!=='Failed' || parts.reason.textContent!=='Invalid attempt ID in the size report.')
+   throw new Error('An invalid attempt ID must fail the read.');
+ }
  console.log('PASS');
 })().catch(error=>{console.error(error);process.exitCode=1;});
 """)
@@ -496,6 +573,7 @@ const measureIssue={hidden:true,textContent:''};
 const elements={'measure-now':measureButton,'measure-failure':measureIssue,'sizes-missing':{}};
 document.getElementById=key=>elements[key] || {textContent:JSON.stringify(settingsText)};
 const localStorage={getItem:()=>null};
+const jsonReply=(value,status=200)=>new Response(JSON.stringify(value),{status});
 """.replace("SETTINGS", json.dumps(SETTINGS))
         functions = page[page.index("const GIB ="):page.index("const updateSessions =")]
         start = re.search(r'const pageRefresh=createPageRefresh.*?(?=void pageRefresh.refresh\(\);)', page, re.DOTALL)

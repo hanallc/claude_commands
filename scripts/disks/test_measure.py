@@ -103,6 +103,39 @@ class MeasureTests(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         _ = measure.read_report(path)
 
+    def test_attempt_id_accepts_only_unsigned_64_bit_integers(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "sizes.json"
+            source = (FIXTURES / "restart.json").read_text()
+            for value in (0, 1, (1 << 64) - 1):
+                with self.subTest(value=value):
+                    _ = path.write_text(source.replace('"attempt_id": 1', f'"attempt_id": {value}'))
+                    self.assertEqual(measure.read_report(path)["roots"][0].get("attempt_id"), value)
+            for value in ("build-1", "1", True, False, -1, 1.0, None, 1 << 64):
+                with self.subTest(value=value):
+                    _ = path.write_text(source.replace('"attempt_id": 1', f'"attempt_id": {json.dumps(value)}'))
+                    with self.assertRaisesRegex(ValueError, "invalid attempt ID"):
+                        _ = measure.read_report(path)
+
+    def test_the_report_uses_folders_when_additive_fields_are_present(self) -> None:
+        report = measure.read_report(FIXTURES / "additive-fields.json")
+        root = report["roots"][0]
+        self.assertEqual(root.get("attempt_id"), 2)
+        self.assertEqual(root["folders"], {"/build": {"bytes": 600 * (1 << 30), "measured_at": report["updated_at"]}})
+
+    def test_a_walking_report_can_reuse_samples_from_a_cache_with_old_ids(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "sizes.json"
+            config = Path(directory) / "disks.conf"
+            cache = Path(directory) / measure.COMPLETE_SAMPLES_FILE
+            _ = write_config_fixture(config, f"tonnage_file={path}\n")
+            ready = (FIXTURES / "ready.json").read_text().replace('"attempt_id": 1', '"attempt_id": "old-id"')
+            _ = cache.write_text(ready.replace('"version": 2,', f'"version": 2, "source": {json.dumps(str(path))},'))
+            _ = path.write_bytes((FIXTURES / "rewalk.json").read_bytes())
+            root = measure.ReportSamples(cache).read(conf.read(config))["roots"][0]
+        self.assertEqual(root.get("attempt_id"), 2)
+        self.assertIn("/build/removed", root["folders"])
+
     def test_rewalk_uses_each_reported_root_and_keeps_the_previous_walk_times(self) -> None:
         report = measure.read_report(FIXTURES / "completed.json")
         report["publication_ns"] = "1796750020000000001"
@@ -120,9 +153,9 @@ class MeasureTests(unittest.TestCase):
         self.assertEqual(request.get("publication_ns"), report["publication_ns"])
         self.assertEqual(request["roots"], [
             {"path": "/build", "state": "ready", "walked_at": report["roots"][0]["walked_at"], "error": None,
-             "attempt_id": "build-2"},
+             "attempt_id": 2},
             {"path": "/archive", "state": "error", "walked_at": None,
-             "error": "The filesystem does not support file handles.", "attempt_id": "archive-2"},
+             "error": "The filesystem does not support file handles.", "attempt_id": 2},
         ])
         self.assertEqual(request["failures"], ["/session: Could not open the socket."])
 
@@ -131,7 +164,9 @@ class MeasureTests(unittest.TestCase):
         with mock.patch("scripts.disks.measure.subprocess.run") as run:
             request = measure.rewalk(report, 30)
         run.assert_not_called()
-        self.assertEqual(request["roots"], [{"path": "/build", "state": "walking", "walked_at": None, "error": None}])
+        self.assertEqual(request["roots"], [
+            {"path": "/build", "state": "walking", "walked_at": None, "error": None, "attempt_id": 1},
+        ])
 
 
 if __name__ == "__main__":

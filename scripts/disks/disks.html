@@ -758,6 +758,19 @@ function setMeasuring(value) {
   }, settings.wait_seconds * 1000);
 }
 
+async function readSizeReply(response) {
+  return JSON.parse(await response.text(), (key, value, context) => {
+    if (key !== "attempt_id") return value;
+    // Read the integer token before rounding can change its value.
+    const token = context?.source ?? (Number.isSafeInteger(value) ? String(value) : "");
+    if (typeof value === "number" && /^\d+$/.test(token)) {
+      const attempt = BigInt(token);
+      if (attempt <= 0xffffffffffffffffn) return attempt;
+    }
+    throw new Error("Invalid attempt ID in the size report.");
+  });
+}
+
 function finishMeasure(next) {
   const request = measuring?.request;
   if (!request || !next) return;
@@ -770,7 +783,9 @@ function finishMeasure(next) {
     if (!target) continue;
     target.legacyTerminal = false;
     if ("attempt_id" in root && "attempt_id" in target) {
-      if (root.state !== "walking" && root.attempt_id != null && root.attempt_id !== target.attempt_id) {
+      const advanced = root.attempt_id > target.attempt_id;
+      const restarted = root.attempt_id < target.attempt_id && next.updated_at > request.updated_at;
+      if (root.state !== "walking" && (advanced || restarted)) {
         request.pending.delete(root.path);
       }
       continue;
@@ -790,7 +805,7 @@ function finishMeasure(next) {
 async function askMeasure(current, force = false) {
   const response = await fetch(MEASURE, {method: "POST", body: force ? "force=1" : "",
     headers: {"Content-Type": "application/x-www-form-urlencoded"}});
-  const answer = await response.json();
+  const answer = await readSizeReply(response);
   if (!current()) return;
   if (!response.ok) throw new Error(answer.reason || `HTTP ${response.status}`);
   showActionFailure(measureFailure, answer.failures.join(" · "));
@@ -808,7 +823,7 @@ async function loadDisks(supersede = false, current = () => true) {
     fetch(SIZES_FILE, {cache: "no-store"}),
     readCapacity().catch(() => capacity),
   ]);
-  const report = response.status === 404 ? null : response.ok ? await response.json() : undefined;
+  const report = response.status === 404 ? null : response.ok ? await readSizeReply(response) : undefined;
   if (!current()) return;
   if (report === undefined) throw new Error(`HTTP ${response.status}`);
   if (report && report.version !== 2) throw new Error("Expected a version 2 size report.");
