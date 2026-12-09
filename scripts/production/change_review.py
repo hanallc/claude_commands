@@ -2927,7 +2927,7 @@ def _record_cell(text: str) -> str:
     return " ".join(text.replace(SEPARATOR.strip(), "/").split())
 
 
-def record_commits(merge: str, commits: Sequence[Commit]) -> list[Commit]:
+def record_commits(merge: str, commits: Sequence[Commit], covered: Collection[str] = ()) -> list[Commit]:
     """List 2607: a merge whose commits give no visible line still gets an entry from its delivery record.
 
     The entry lists the merged commits in plain words. A record marked No visible change gives that entry instead.
@@ -2936,19 +2936,21 @@ def record_commits(merge: str, commits: Sequence[Commit]) -> list[Commit]:
 
     found: list[Commit] = []
     for saved in delivery_store.records_for_merge(merge):
+        if saved.item in covered:
+            continue
         carrier = next((commit for commit in reversed(commits) if commit.sha in {sha for sha, _ in saved.commits}),
                        commits[-1] if commits else None)
         if carrier is None:
             continue
         hidden = saved.no_visible_change
         change = (f"{delivery_store.NO_VISIBLE_CHANGE}: {hidden.reason}" if hidden is not None else saved.words())
+        cells = [_record_cell(change), *delivery_store.entry_words(saved), f"item {saved.item}"]
         try:
-            image = delivery_store.record_image(saved)
+            cells.append(f"image {delivery_store.record_image(saved)}")
         except (OSError, ValueError, subprocess.SubprocessError) as error:
-            print(f"{merge[:SHORT]}: {saved.item}: the record picture was not made: {error}", file=sys.stderr)
-            continue
-        check, see = delivery_store.entry_words(saved)
-        line = SEPARATOR.join((_record_cell(change), check, see, f"item {saved.item}", f"image {image}"))
+            print(f"{merge[:SHORT]}: {saved.item}: the record picture was not made, so the entry has no picture: {error}",
+                  file=sys.stderr)
+        line = SEPARATOR.join(cells)
         found.append(replace(carrier, message=f"{carrier.message.rstrip()}\n{TRAILER}: {line}\n"))
     return found
 
@@ -5653,8 +5655,11 @@ def _scan_ready_rows(repo: Path, production: Path, merge_branch: str, review_lis
                                 for _, item in _checkpoint_entries(commits))
         valid_commits = [commit for commit in review_commits(write_commits)
                          if not problem(commit.subject, commit.message, commit.files, timestamp=commit.timestamp)]
-        if not any(isinstance(entry, Visible) for commit in valid_commits for entry in entries(commit.message)):
-            valid_commits.extend(record_commits(merge, write_commits))
+        visible = [entry for commit in valid_commits for entry in entries(commit.message) if isinstance(entry, Visible)]
+        if not any(not isinstance(entry.work_item, WorkListItem) for entry in visible):
+            # Each item with no visible line of its own gets its entry from the record (List 2607).
+            covered = {entry.work_item.identity for entry in visible if isinstance(entry.work_item, WorkListItem)}
+            valid_commits.extend(record_commits(merge, write_commits, covered))
         commits_by_sha = {commit.sha: commit for commit in commits}
         routed: dict[tuple[Path, Path], list[PublicationChange]] = {}
         merge_changes: dict[Path, list[PublicationChange]] = {}

@@ -125,6 +125,13 @@ def records() -> list[DeliveryRecord]:
     return found
 
 
+def discard(source: str, merge: str) -> None:
+    """Remove the records of a delivery that did not land."""
+    for record in records():
+        if record.source == source and record.merge == merge:
+            record_path(record.source, record.item).unlink(missing_ok=True)
+
+
 def records_for_merge(merge: str) -> list[DeliveryRecord]:
     return [record for record in records() if record.merge == merge]
 

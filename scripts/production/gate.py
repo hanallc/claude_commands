@@ -3339,6 +3339,9 @@ def merge_checkpoint(args: GateArguments, target: GateTarget) -> int:
             recovery.save()
         if isinstance(producer, str):
             change_review.record_merge_producer(change_review.KnownMergeProducer(merged, producer))
+        if git(repo, "rev-parse", "--verify", "-q", f"{merged}^2").stdout.strip() != checkpoint:
+            # A retry can leave HEAD on a commit that is not this merge; its hash must not go on the record.
+            raise GateRefused(f"HEAD {merged[:10]} is not the merge of {checkpoint[:10]}; no delivery record was written")
         try:
             _ = merge_records.record_delivery(repo, merge_records.DeliveryKind.MERGE, checkpoint, f"{merged}^1", merged,
                                               str(args.merge_branch), phase=str(args.phase), subject=message)

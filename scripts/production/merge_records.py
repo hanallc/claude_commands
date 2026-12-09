@@ -26,8 +26,9 @@ from scripts.production.delivery_store import MergeRecordRefused as MergeRecordR
 from scripts.production.delivery_store import NoVisibleChange as NoVisibleChange
 from scripts.production.delivery_store import load, record_path, records_for_merge, save
 from scripts.production.delivery_store import records as records
-_PHASE_ITEM = re.compile(r"^l([1-9][0-9]*)(?![0-9])", re.IGNORECASE)
+_PHASE_ITEM = re.compile(r"^(?!l10n)l([1-9][0-9]*)(?![0-9])", re.IGNORECASE)  # l10n is localization, not List 10
 PUBLISHED = "origin/main"
+CONFIG_FOLDER = "config/"
 _UNIT_MERGE = re.compile(r"^Merge \S+ (?:phase )?\S+(?: shrink| as-built)? \([0-9a-f]{7,40}\) into \S+$")
 _REVERT = re.compile(r"^Revert\b")
 _FAST_TRACK = re.compile(r"^fast-track\(")
@@ -203,6 +204,12 @@ class _Found:
     tools: int
 
 
+def _config_only(repo: Path, sha: str) -> bool:
+    """A tune or tool commit changes only config files; the subject alone does not make a commit one."""
+    changed = _git(repo, "show", "--name-only", "--format=", sha, "--").split()
+    return bool(changed) and all(path.startswith(CONFIG_FOLDER) for path in changed)
+
+
 def _deliveries(repo: Path, revisions: Sequence[str]) -> _Found:
     """Each delivery once: every unit merge, and every other commit that no unit merge brought in.
 
@@ -224,9 +231,9 @@ def _deliveries(repo: Path, revisions: Sequence[str]) -> _Found:
     for sha, parents, subject in rows:
         if len(parents.split()) > 1 or sha in brought:
             continue
-        if _TUNE.match(subject):
+        if _TUNE.match(subject) and _config_only(repo, sha):
             tunes += 1
-        elif _TOOL.match(subject):
+        elif _TOOL.match(subject) and _config_only(repo, sha):
             tools += 1
         else:
             kind = (DeliveryKind.REVERT if _REVERT.match(subject) else DeliveryKind.FAST_TRACK
@@ -323,6 +330,29 @@ def unrecorded_pushes(repo: Path, url: str, updates: Iterable[str],
     return missing
 
 
+def record_commit(repo: Path, kind: DeliveryKind, commit: str, branch: str, item: str = "") -> tuple[DeliveryRecord, ...]:
+    """Record one delivery commit; a merge records its second parent's commits."""
+    parents = _git(repo, "rev-list", "--parents", "-n", "1", commit, "--").split()
+    source, base = (parents[2], parents[1]) if len(parents) > 2 else (parents[0], parents[1] if len(parents) > 1 else "")
+    return record_delivery(repo, kind, source, base, parents[0], branch, phase=item.lower(),
+                           subject=_git(repo, "show", "-s", "--format=%B", commit, "--"))
+
+
+def record_missing(repo: Path, missing: Sequence[Delivery]) -> list[Delivery]:
+    """The pre-push writer: record each delivery that names its List item; return the ones that name none.
+
+    A revert or direct commit then needs no hand step (review finding 5). The record is on disk before main moves.
+    """
+    left: list[Delivery] = []
+    for delivery in missing:
+        try:
+            _ = record_commit(repo, delivery.kind, delivery.commit, "main")
+        except MergeRecordRefused as error:
+            print(f"pre-push: {delivery.commit[:10]}: {error}", file=sys.stderr)
+            left.append(delivery)
+    return left
+
+
 def push_refusal(missing: Sequence[Delivery]) -> list[str]:
     lines = [f"pre-push: main refused; {len(missing)} delivery(s) have no record (List 2607):"]
     lines.extend(f"  {row.kind} {row.commit[:10]} {row.subject}" for row in missing)
@@ -365,25 +395,24 @@ def main(argv: list[str]) -> int:
     try:
         command = cast(str, options.command)
         if command == "count":
+            # The count reads origin/main, so it fetches main first (review nit 9).
+            _ = _git(cast(Path, options.repo), "fetch", "-q", "origin", "main")
             result = count(cast(Path, options.repo), cast(str, options.since))
             print("\n".join(report(result)))
             return 1 if result.bad() else 0
         if command == "pre-push":
-            missing = unrecorded_pushes(Path.cwd(), cast(str, options.url), sys.stdin.read().splitlines())
+            missing = record_missing(Path.cwd(), unrecorded_pushes(Path.cwd(), cast(str, options.url),
+                                                                   sys.stdin.read().splitlines()))
             if missing:
                 print("\n".join(push_refusal(missing)), file=sys.stderr)
                 return 1
             return 0
         if command == "record":
-            repo, commit = cast(Path, options.repo), cast(str, options.commit)
-            kind = DeliveryKind(cast(str, options.kind))
-            parents = _git(repo, "rev-list", "--parents", "-n", "1", commit, "--").split()
-            source, base = (parents[2], parents[1]) if len(parents) > 2 else (parents[0], parents[1] if len(parents) > 1 else "")
             item = cast(str, options.item)
             if item and not re.fullmatch(r"L[1-9][0-9]*", item):
                 raise MergeRecordRefused("--item needs one List item such as L123")
-            saved = record_delivery(repo, kind, source, base, parents[0], cast(str, options.branch),
-                                    phase=item.lower(), subject=_git(repo, "show", "-s", "--format=%B", commit, "--"))
+            saved = record_commit(cast(Path, options.repo), DeliveryKind(cast(str, options.kind)), cast(str, options.commit),
+                                  cast(str, options.branch), item)
             print("\n".join(f"recorded {row.kind} {row.item} {row.source[:10]}: {row.words()}" for row in saved))
             return 0
         record = confirm_no_visible_change(cast(str, options.source), cast(str, options.item),

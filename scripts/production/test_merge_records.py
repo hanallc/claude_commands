@@ -30,14 +30,16 @@ class MergeRecordTests(unittest.TestCase):
         _ = self.git("config", "user.name", "Record Test")
         _ = self.git("config", "user.email", "record@example.invalid")
         # A tune is no delivery, so the first commit leaves the count empty.
-        _ = self.commit("base.txt", "tune(setup): base")
+        _ = self.commit("config/base.conf", "tune(setup): base")
 
     def git(self, *arguments: str) -> str:
         return subprocess.run(["git", "-C", str(self.repo), *arguments], capture_output=True, text=True,
                               check=True).stdout.strip()
 
     def commit(self, name: str, subject: str) -> str:
-        _ = (self.repo / name).write_text(subject + "\n", encoding="utf-8")
+        path = self.repo / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        _ = path.write_text(subject + "\n", encoding="utf-8")
         _ = self.git("add", name)
         _ = self.git("commit", "-q", "-m", subject)
         return self.git("rev-parse", "HEAD")
@@ -52,6 +54,10 @@ class MergeRecordTests(unittest.TestCase):
 
     def test_the_phase_record_names_the_item_first(self) -> None:
         self.assertEqual(merge_records.resolve_items("l2607", ["Change-Review-Item: L5"], ["List 9"]), ("L2607",))
+
+    def test_a_localization_phase_names_no_item(self) -> None:
+        self.assertEqual(merge_records.phase_item("l10n-dates"), "")
+        self.assertEqual(merge_records.resolve_items("l10n", ["Change-Review-Item: L5"], []), ("L5",))
 
     def test_an_item_trailer_comes_before_list_words_in_the_subjects(self) -> None:
         self.assertEqual(merge_records.resolve_items("2", ["work\n\nChange-Review-Item: L5\n"], ["List 9"]), ("L5",))
@@ -77,7 +83,7 @@ class MergeRecordTests(unittest.TestCase):
         source, merge = self.unit_merge("work for List 12")
         fast = self.commit("fast.txt", "fast-track(alpha): List 13 fix")
         revert = self.commit("revert.txt", "Revert the alpha merge (List 12)")
-        _ = self.commit("tune.txt", "tune(build): lanes 1 -> 0")
+        _ = self.commit("config/tune.conf", "tune(build): lanes 1 -> 0")
         first = merge_records.count(self.repo, "2000-01-01", branch="main")
         self.assertEqual((first.deliveries, first.tunes, first.tools), (5, 2, 0))
         self.assertEqual({row.commit for row in first.missing}, {merge, fast, revert})
@@ -92,13 +98,18 @@ class MergeRecordTests(unittest.TestCase):
         _ = self.git("checkout", "-q", "-b", "linus")
         _ = self.git("checkout", "-q", "main")
         fast = self.commit("fast.txt", "fast-track(alpha): List 13 fix")
-        _ = self.commit("tune.txt", "tune(build): lanes 1 -> 0")
+        _ = self.commit("config/tune.conf", "tune(build): lanes 1 -> 0")
         _ = self.git("checkout", "-q", "linus")
-        _ = self.commit("production.txt", "production(example): record the phase")
+        _ = self.commit("config/production.conf", "production(example): record the phase")
         _ = self.git("merge", "-q", "--no-ff", "-m", "Merge origin/main into linus", "main")
         found = merge_records.count(self.repo, "2000-01-01", branch="linus")
         self.assertEqual((found.deliveries, found.tunes, found.tools), (4, 2, 1))
         self.assertEqual([row.commit for row in found.missing], [fast])
+
+    def test_a_tune_subject_on_code_is_a_delivery(self) -> None:
+        sham = self.commit("scripts/tool.py", "tune(build): lanes 1 -> 0")
+        found = merge_records.count(self.repo, "2000-01-01", branch="main")
+        self.assertEqual(([row.commit for row in found.missing], found.tunes), ([sham], 1))
 
     def newer_main_merge(self, sync_subject: str) -> tuple[str, str, str, str]:
         """A unit branch that merged a newer main than the merge branch holds: (fast track, own commit, source, merge)."""
@@ -173,6 +184,14 @@ class MergeRecordTests(unittest.TestCase):
         self.assertEqual(line, f"Change-Review: work for List 12 (merge {merge[:10]}) | {delivery_store.ENTRY_CHECK} | "
                                + f"{delivery_store.ENTRY_SEE} | item L12 | image abc123")
 
+    def test_a_failed_picture_still_gives_the_entry(self) -> None:
+        source, merge = self.unit_merge("work for List 13")
+        _ = merge_records.record_delivery(self.repo, DeliveryKind.MERGE, source, f"{merge}^1", merge, "main")
+        carrier = change_review.Commit(source, "work for List 13", "work for List 13\n", ("2.txt",), 0)
+        with mock.patch.object(delivery_store, "record_image", side_effect=OSError("disk full")):
+            found, = change_review.record_commits(merge, [carrier])
+        self.assertTrue(found.message.splitlines()[-1].endswith("| item L13"))
+
     def test_a_main_push_with_an_unrecorded_delivery_is_refused(self) -> None:
         old = self.git("rev-parse", "HEAD")
         source, merge = self.unit_merge("work for List 12")
@@ -184,6 +203,15 @@ class MergeRecordTests(unittest.TestCase):
         self.assertEqual(merge_records.unrecorded_pushes(self.repo, url, [f"refs/heads/x {merge} refs/heads/x {old}"]), [])
         _ = merge_records.record_delivery(self.repo, DeliveryKind.MERGE, source, f"{merge}^1", merge, "main")
         self.assertEqual(merge_records.unrecorded_pushes(self.repo, url, update), [])
+
+    def test_the_push_hook_records_a_revert_that_names_its_item(self) -> None:
+        old = self.git("rev-parse", "HEAD")
+        revert = self.commit("revert.txt", "Revert the alpha merge (List 12)")
+        bare = self.commit("bare.txt", "fix a typo")
+        missing = merge_records.unrecorded_pushes(self.repo, "git@example.invalid:o/r", [f"refs/heads/main {bare} refs/heads/main {old}"])
+        self.assertEqual([row.commit for row in merge_records.record_missing(self.repo, missing)], [bare])
+        record, = merge_records.records()
+        self.assertEqual((record.kind, record.item, record.merge), (DeliveryKind.REVERT, "L12", revert))
 
     def test_a_record_that_cannot_be_written_stops_the_merge(self) -> None:
         source, merge = self.unit_merge("work for List 12")
