@@ -1284,17 +1284,19 @@ class LedgerTests(CostFixture):
         end = self.start + 86400
         bill = ledger.ChargeRead('2026-01-15', end, self.start, end, Decimal(60), Decimal(0), Decimal(0),
                                  (ledger.UsageTypeCost('Requests-Tier1', Decimal(60)),))
-        launches = self.book.launches
+        _ = ledger.GateSpendingReader(self.state).read_launch_history()
+        read_history = ledger.GateSpendingReader.read_launch_history
 
-        def read_launches() -> tuple[dict[str, object], ...]:
-            with path.open('a') as stream:
-                _ = stream.write(json.dumps({'attempt': 'new-launch', 'time': request.at,
-                    'instance_type': request.instance_type, 'result': 'launched'}) + '\n')
-            return launches()
+        def append_before_read(reader: ledger.GateSpendingReader) -> ledger.GateLaunchHistory:
+            store.append_line(path, {'attempt': 'new-launch', 'time': request.at,
+                'instance_type': request.instance_type, 'result': 'launched'})
+            return read_history(reader)
 
         with (mock.patch.object(self.book, 'read_bills', return_value=(bill,)),
-              mock.patch.object(self.book, 'launches', side_effect=read_launches)):
+              mock.patch.object(ledger.GateSpendingReader, 'read_launch_history', autospec=True,
+                                side_effect=append_before_read) as read):
             self.book.resolve_gate(request.attempt, ledger.GateTerminated(end, 'i-allowance'))
+        read.assert_called_once()
         saved, = self.book.read_snapshot().gate_reservations
         self.assertEqual(saved.booked_allowance, ledger.GateAllowance(Decimal(12), 'AWS bill 2026-01-15'))
 
