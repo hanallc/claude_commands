@@ -374,11 +374,11 @@ raise SystemExit(pushover.send(sys.argv[1:], keys, post))
         self.assertEqual([push["text_id"] for push in silence.read_kept()], ["nixos.ups_battery"])
 
     def test_until_makes_a_timer_that_runs_off_and_a_new_end_stops_the_old_timer(self) -> None:
-        end = (datetime.now() + timedelta(days=1)).replace(hour=7, minute=0, second=0, microsecond=0)
+        end = (datetime.now(user_zone()) + timedelta(days=1)).replace(hour=7, minute=0, second=0, microsecond=0)
         _ = self.main("on", "--until", f"{end:%Y-%m-%d %H:%M}")
         timer = self.commands[0]
         self.assertEqual(timer[:3], ["systemd-run", "--user", "--collect"])
-        self.assertIn(f"--on-calendar={end.replace(tzinfo=user_zone()).astimezone(timezone.utc):%Y-%m-%d %H:%M:%S} UTC", timer)
+        self.assertIn(f"--on-calendar={end.astimezone(timezone.utc):%Y-%m-%d %H:%M:%S} UTC", timer)
         unit = timer[3].removeprefix("--unit=")
         self.assertEqual(timer[-4:], [str(silence.SILENCE), "off", "--timer", unit])
         self.assertTrue(unit.startswith("silence-off-"))
