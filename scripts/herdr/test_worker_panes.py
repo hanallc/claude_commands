@@ -19,13 +19,13 @@ from datetime import datetime, timedelta, timezone
 from dataclasses import replace
 from collections.abc import Callable, Generator, Mapping
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout
+from contextlib import ExitStack, contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event
 from typing import Literal, cast, final, override
-from unittest.mock import ANY, patch
+from unittest.mock import ANY, MagicMock, patch
 from weakref import finalize
 
 from scripts.lint.memory_test_support import write_config_fixture
@@ -2587,6 +2587,28 @@ class WorkerPaneTests(StaffTestCase):
                 self.assertEqual((len(self.world.launches), self.world.stops), (1, []))
             finally:
                 _ = launcher.communicate("release")
+
+    def test_detached_run_fixture_publishes_after_supervisor_readiness(self) -> None:
+        row = self.worker()
+        run = self.root / "run"
+        path = run / "detached_runs" / (row.name + ".json")
+        readiness = io.StringIO()
+        supervisor = MagicMock(spec=subprocess.Popen)
+        supervisor.pid = 123
+        supervisor.stdout = readiness
+
+        def release_readiness(readers: list[io.StringIO], _writers: list[io.StringIO], _errors: list[io.StringIO],
+                              _timeout: float) -> tuple[list[io.StringIO], list[io.StringIO], list[io.StringIO]]:
+            self.assertFalse(path.exists(), "The fixture published the record before readiness.")
+            _ = readiness.write("ready\n")
+            _ = readiness.seek(0)
+            return readers, [], []
+
+        with (patch.object(subprocess, "Popen", return_value=nullcontext(supervisor)),
+              patch.object(select, "select", side_effect=release_readiness) as read_ready,
+              live_detached_run(run, row)):
+            read_ready.assert_called_once()
+            self.assertTrue(path.is_file())
 
     def test_close_keeps_a_worker_with_a_live_detached_run(self) -> None:
         for live in (True, False):
