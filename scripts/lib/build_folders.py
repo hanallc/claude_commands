@@ -7549,6 +7549,21 @@ def main(argv: Sequence[str]) -> int:
                 _release_build_folder(path, descriptor=descriptor)
 
 
+def _prune_roots(*, apply: bool) -> int:
+    """Print each missing root record and drop it with --apply (List 2635)."""
+    host = folder_publication.publication_digest((socket.gethostname(),))
+    state = folder_publication.account_publication_state(host)
+    verdicts = folder_publication.prune_missing_roots(state, apply=apply)
+    present = sum(verdict.reason == "present" for verdict in verdicts)
+    print(f"{state / 'roots.json'}: {len(verdicts)} roots, {present} present")
+    for verdict in verdicts:
+        if verdict.reason != "present":
+            print(f"{'drop' if verdict.dropped else 'keep'} {verdict.root}: {verdict.reason}")
+    dropped = sum(verdict.dropped for verdict in verdicts)
+    print(f"dropped {dropped}" if apply else f"dry run: {dropped} to drop; nothing written")
+    return 0
+
+
 def _command(argv: Sequence[str]) -> int:
     import argparse
 
@@ -7600,6 +7615,8 @@ def _command(argv: Sequence[str]) -> int:
     _ = pin.add_argument("--phase", choices=("attached", "setup", "sweep"), default="attached")
     run_temp = commands.add_parser("run-temp-path")
     _ = run_temp.add_argument("run", type=Path)
+    prune_roots = commands.add_parser("prune-roots", help="drop the root records of missing roots with no held name")
+    _ = prune_roots.add_argument("--apply", action="store_true", help="write the change; without it, a dry run")
     per_unit = commands.add_parser("require-per-unit")
     _ = per_unit.add_argument("machine")
     prune_locks = commands.add_parser("prune-locks", help="count the unheld publication lock files; --apply removes them")
@@ -7684,6 +7701,8 @@ def _command(argv: Sequence[str]) -> int:
                 print(f"build folders: {path}: {removal.value}", file=sys.stderr)
                 return 1
             return 0
+        if command == "prune-roots":
+            return _prune_roots(apply=cast(bool, args.apply))
         if command == "prune-locks":
             for pruned in folder_publication.prune_account_locks(apply=cast(bool, args.apply),
                                                                   limit=cast(int | None, args.limit)):
