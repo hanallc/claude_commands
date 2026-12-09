@@ -1109,7 +1109,10 @@ def changed_paths(request: MergeRequest, base: str = "") -> tuple[str, ...]:
 
 
 def docs_only_paths(checkout: Path, checkpoints: Iterable[tuple[str, str]]) -> frozenset[str]:
-    """Read each checkpoint's own paths from Git before main joins the merge."""
+    """Read each checkpoint's own paths from Git before main joins the merge.
+
+    A path counts when it is a regular Markdown file under docs/ or a README.md, and no test file names it.
+    """
     paths: set[str] = set()
     for checkpoint, parent in checkpoints:
         row_paths: set[str] = set()
@@ -1126,18 +1129,28 @@ def docs_only_paths(checkout: Path, checkpoints: Iterable[tuple[str, str]]) -> f
             _ = good(diff, "test")
             fields = diff.stdout.split("\0")[:-1]
             for modes, path in zip(fields[::2], fields[1::2], strict=True):
-                if (not path.startswith(("docs/plans/", "docs/as-built/")) or not path.endswith(".md")
+                if (not path.endswith(".md") or not (path.startswith("docs/") or Path(path).name == "README.md")
                         or any(mode not in ("000000", "100644", "100755") for mode in modes[1:].split()[:2])):
                     return frozenset()
                 row_paths.add(path)
-        if not row_paths:
+        if not row_paths or _tests_name_paths(checkout, (checkpoint, parent), row_paths):
             return frozenset()
         paths.update(row_paths)
     return frozenset(paths)
 
 
+def _tests_name_paths(checkout: Path, trees: tuple[str, ...], paths: Iterable[str]) -> bool:
+    """Tell if a test file in either tree names one of the paths; such a file is test input, not a document."""
+    patterns = [argument for path in sorted(paths) for argument in ("-e", path)]
+    result = git(checkout, "grep", "-l", "-F", *patterns, *trees, "--", "*test*.py")
+    if result.returncode == 1:
+        return False
+    _ = good(result, "test")
+    return True
+
+
 def report_docs_tests_skipped(paths: frozenset[str]) -> None:
-    checkpoint_gate.report("test", "skipped", f"docs-only ({len(paths)} paths under docs/plans, docs/as-built)")
+    checkpoint_gate.report("test", "skipped", f"docs-only ({len(paths)} Markdown paths no test names)")
 
 
 def _origin_merge_refs(request: MergeRequest) -> list[str]:
@@ -1333,11 +1346,18 @@ def merge(request: MergeRequest, *, batch_checkout: BatchGateRun | NoBatchGateRu
         raise checkpoint_gate.Stop("merge", "held", f"staged paths in merge checkout: {staged.replace(chr(10), ', ')}",
                    "the showrunner will clear unrelated staged paths, then rerun the checkpoint")
     short = request.commit[:7]
+    from scripts.production import merge_records
+
     message = merge_subject(request) + "\n\n" + ("Phase plan shrink." if isinstance(request.kind, ShrinkCommit)
                                                   else "Closing as-built docs." if isinstance(request.kind, AsBuiltCommit)
                                                   else request.delivers)
     if request.trailer:
         message += "\n\n" + "\n".join(request.trailer)
+    try:
+        _ = merge_records.delivery_items(checkout, merge_records.DeliveryKind.MERGE, request.commit, "HEAD",
+                                         phase=request.phase, subject=message)
+    except merge_records.MergeRecordRefused as error:
+        raise checkpoint_gate.Stop("merge", "held", str(error), "name the List item, then send the checkpoint again") from error
     with build_folders.tool_folder("merge-message") as directory:
         message_path = Path(directory) / f"merge_{short}.msg"
         _ = message_path.write_text(message + "\n", encoding="utf-8")
@@ -1354,8 +1374,34 @@ def merge(request: MergeRequest, *, batch_checkout: BatchGateRun | NoBatchGateRu
     if isinstance(batch_checkout, BatchGateRun):
         batch_checkout.finish_merge(head)
     change_review.record_merge_producer(change_review.KnownMergeProducer(head, request.unit.staff_id))
-    checkpoint_gate.report("merge", "ok", f"merged as {head}")
+    try:
+        saved = merge_records.record_delivery(checkout, merge_records.DeliveryKind.MERGE, request.commit, f"{head}^1", head,
+                                              request.production.merge_branch, phase=request.phase, subject=message)
+    except merge_records.MergeRecordRefused as error:
+        if not isinstance(batch_checkout, BatchGateRun):
+            _ = git(checkout, "reset", "--keep", f"{head}^1")
+        raise checkpoint_gate.Stop("merge", "failed", str(error), "repair the record store, then send the checkpoint again") from error
+    checkpoint_gate.report("merge", "ok", f"merged as {head}; delivery record " + ", ".join(row.item for row in saved))
     return head
+
+
+def record_resumed_merge(request: MergeRequest, merge_head: str) -> None:
+    """A resumed merge writes its record again before any push: the run that merged may have died before it (List 2607).
+
+    The record is keyed by source and item, so a second write replaces the first.
+    """
+    from scripts.production import merge_records
+
+    checkout = request.production.checkout
+    message = good(git(checkout, "log", "-1", "--format=%B", merge_head), "merge")
+    try:
+        saved = merge_records.record_delivery(checkout, merge_records.DeliveryKind.MERGE, request.commit,
+                                              f"{merge_head}^1", merge_head, request.production.merge_branch,
+                                              phase=request.phase, subject=message)
+    except merge_records.MergeRecordRefused as error:
+        raise checkpoint_gate.Stop("merge", "failed", str(error),
+                                   "repair the record store, then send the checkpoint again") from error
+    checkpoint_gate.report("record", "ok", f"delivery record {', '.join(row.item for row in saved)} for {merge_head[:10]}")
 
 
 def undo_unpushed_merge(production: ProductionDocument, merge_head: str, before_merge_tip: str = "") -> None:
@@ -2553,6 +2599,7 @@ def run(request: MergeRequest, *, push_scope: StandaloneCheckpointPush | Resumed
             commits, checkpoint_paths, own_paths, merge_head = merge_checked_checkpoint(request, batch_checkout=batch_checkout)
         else:
             merge_head = merged_checkpoint(request)
+            record_resumed_merge(request, merge_head)
             # The merge branch already contains this checkpoint. Its merge
             # parents retain the original incoming commits even after later merges.
             commits = change_review.merge_commits(request.production.checkout, merge_head)

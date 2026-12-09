@@ -123,11 +123,12 @@ def setUpModule() -> None:
     unittest.enterModuleContext(accepting_console_text())
     unittest.enterModuleContext(mock.patch.dict(os.environ, {"NOTIFY_STATE_DIR": str(folder / "notify")}))
     _ = unittest.enterModuleContext(mock.patch.object(sys.modules[__name__], "PRODUCTION", home / DEMO_DOC))
-    _ = fixture_member("showrunner", name="fixture")
+    fallback = fixture_member("showrunner", name="fixture")
     _ = fixture_member("showrunner", name="demo", runtime_id=DEMO_ID,
                        doc=staff.LiveDoc(remote.local_machine(), PRODUCTION))
     register_list_keeper()
-    _ = (folder / "config" / "console.conf").write_text(f"page.list.owner={KEEPER_ID}\n")
+    _ = (folder / "config" / "console.conf").write_text(
+        f"page.list.owner={KEEPER_ID}\nowner.default={fallback.id}\n")
     _ = unittest.enterModuleContext(mock.patch.object(showrunners, "timer_docs", return_value={}))
 
 
