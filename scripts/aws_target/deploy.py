@@ -1,5 +1,9 @@
 #!/usr/bin/env -S ${HOME}/.claude/scripts/lib/py
-"""Prepare local evidence and deploy resources only through an explicit user command."""
+"""Prepare local evidence and deploy resources only through an explicit user command.
+
+Commands that need the account stack lock try it once.
+If the lock is busy, they refuse before any passphrase prompt.
+"""
 from __future__ import annotations
 try:
     with open(__file__[:__file__.rfind("/") + 1] + "../lib/package_root.py") as _package_root: exec(_package_root.read(), {"__file__": _package_root.name})
@@ -15,7 +19,7 @@ from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
-from decimal import Decimal, ROUND_CEILING
+from decimal import Decimal
 from enum import StrEnum
 from hashlib import sha256
 import json
@@ -35,13 +39,13 @@ from typing import ClassVar, TypedDict, cast, final
 from uuid import uuid4
 
 
-from scripts.aws_target.controller_lock import HanaCommandAccess, account_stack_lock, control_lock, hana_command_lock
-from scripts.aws_target import admin_secrets, aws_test_identity, box, gate_probe, gate_retirement, hana_box, hana_image, hana_replacement, hana_replacement_record, hana_spend, ledger, machines, plan_identity, plan_run, quota_requests, remote, retained, spot_end, teardown
+from scripts.aws_target.controller_lock import account_stack_lock, control_lock
+from scripts.aws_target import admin_secrets, aws_test_identity, box, gate_probe, gate_retirement, hana_image, ledger, machines, plan_identity, plan_run, quota_requests, remote, teardown
+from scripts.aws_target.quota_amounts import REGION as REGION_NAME
 from scripts.aws_target.aws_cli import aws_error_code, command_arguments
 from scripts.aws_target.aws_target import AwsCli, AwsExecutor, AwsUnavailable, execute_command, fetch_account_charges, fetch_spot_prices, spot_quota, largest_gate_vcpus as largest_gate_vcpus, snapshot as read_price_snapshot
-from scripts.aws_target.hana_provider import AwsHanaProvider
-from scripts.aws_target.config import (AwsOn, BudgetNotificationAddress, DeploymentSettings, gate_spot_policy, trial_spot_policy,
-    aws_switch, deployment_record, gate_deployment, gate_regions, money, positive_seconds,
+from scripts.aws_target.config import (BudgetNotificationAddress, DeploymentSettings, SpendingSettings, gate_spot_policy, trial_spot_policy,
+    deployment_record, gate_deployment, gate_regions, money, positive_seconds,
     read_budget_notification_address, read_deployment_settings, read_settings)
 from scripts.lib import conf, process_stop
 from scripts.build_targets import target_config
@@ -49,27 +53,83 @@ from scripts.lib.atomic_file import write_bytes_atomic, write_text_atomic
 from scripts.lib.file_lock import LockResult
 
 TEMPLATE = Path(__file__).resolve().parents[2] / 'docs/plans/builds-aws/cloudformation.json'
-HANA_TEMPLATE = TEMPLATE.with_name('hana-cloudformation.json')
 # AWS CloudTrail retains 90 days of event history.
 CLOUDTRAIL_HISTORY_DAYS = 90
 QUOTA_PLAN_AUTH_FAILURES = frozenset(('InvalidClientTokenId', 'UnrecognizedClientException',
                                       'AuthFailure', 'SignatureDoesNotMatch'))
 PROBE_DENIED_CODES = frozenset(('AccessDenied', 'AccessDeniedException', 'UnauthorizedOperation',
                                'Client.UnauthorizedOperation', 'Forbidden', '401', '403'))
-HANA_SETUP_VERSION = 2
-HANA_DATA_DEVICE = '/dev/sdf'
-HANA_DOWN_FIRST = 'Run deploy.py down --workload hana --approve-destroy first.'
-HANA_SPOT_REFUSALS = frozenset(('InsufficientInstanceCapacity', 'SpotMaxPriceTooLow', 'Unsupported',
-                               'MaxSpotInstanceCountExceeded'))
-HANA_CREATE_REFUSALS = frozenset((
-    'AccessDenied', 'AccessDeniedException', 'AuthFailure', 'UnauthorizedOperation',
-    'ClientInvalidParameterValue', 'InvalidParameter', 'InvalidParameterCombination', 'InvalidParameterValue',
-    'MissingParameter', 'ValidationError',
-    'InvalidAMIID.NotFound', 'InvalidSubnetID.NotFound', 'InvalidGroup.NotFound',
-    'InsufficientFreeAddressesInSubnet',
-    'VolumeLimitExceeded', 'VolumeTypeNotAvailableInZone', 'UnknownVolumeType',
-    'UnsupportedOperation', 'TagPolicyViolation',
-))
+CPU_GATE_IMAGE_PREFIX = teardown.CPU_GATE_IMAGE_PREFIX
+CPU_GATE_IMAGE_REGION = teardown.CPU_GATE_IMAGE_REGION
+CPU_GATE_IMAGE_MONTHLY_LIMIT = Decimal('0.50')
+CPU_GATE_IMAGE_STATE = teardown.CPU_GATE_IMAGE_STATE
+NO_CPU_GATE_REGISTRATION = 'no registration: run the image step'
+CPU_GATE_PACKAGES_DIFFER = 'packages differ from the live list'
+
+
+def cpu_gate_image_description(tools: dict[str, object]) -> str:
+    return 'CPU gate tools ' + sha256(json.dumps(tools, sort_keys=True).encode()).hexdigest()
+
+
+def snapshot_monthly_rate(api: AwsCli, region: str) -> Decimal:
+    """Read the on-demand Standard snapshot rate for one region."""
+    prices = api.in_region('us-east-1').call('get-products', '--service-code', 'AmazonEC2', '--filters',
+        f'Type=TERM_MATCH,Field=regionCode,Value={region}',
+        'Type=CONTAINS,Field=usagetype,Value=EBS:SnapshotUsage', service='pricing').get('PriceList')
+    if not isinstance(prices, list):
+        raise DeploymentRefused(f'{region}: AWS returned no snapshot price list')
+    rates: list[Decimal] = []
+    for entry in cast(list[object], prices):
+        if not isinstance(entry, str):
+            raise DeploymentRefused(f'{region}: AWS returned an invalid snapshot price')
+        product = ledger.mapping(cast(object, json.loads(entry)))
+        attributes = ledger.mapping(ledger.mapping(product['product'])['attributes'])
+        usage = ledger.text(attributes, 'usagetype')
+        if attributes.get('regionCode') != region or not (usage == 'EBS:SnapshotUsage' or usage.endswith('-EBS:SnapshotUsage')):
+            continue
+        for value in ledger.mapping(ledger.mapping(product['terms'])['OnDemand']).values():
+            for dimension in ledger.mapping(ledger.mapping(value)['priceDimensions']).values():
+                row = ledger.mapping(dimension)
+                if row.get('unit') == 'GB-Mo' and row.get('beginRange') == '0' and row.get('endRange') == 'Inf':
+                    rates.append(money(ledger.text(ledger.mapping(row['pricePerUnit']), 'USD')))
+    if len(rates) != 1 or rates[0] <= 0:
+        raise DeploymentRefused(f'{region}: AWS did not return one Standard snapshot rate')
+    return rates[0]
+
+
+def cpu_gate_snapshot_bytes(api: AwsCli, snapshot: str) -> int:
+    rows = ledger.rows(api.call('describe-snapshots', '--snapshot-ids', snapshot), 'Snapshots')
+    if (len(rows) != 1 or rows[0].get('SnapshotId') != snapshot or rows[0].get('State') != 'completed'
+            or rows[0].get('StorageTier') != 'standard'):
+        raise DeploymentRefused('The CPU gate image needs a completed Standard snapshot')
+    stored_bytes = ledger.nonnegative_integer(rows[0], 'FullSnapshotSizeInBytes', unit=' bytes')
+    if stored_bytes == 0:
+        raise DeploymentRefused('AWS reported an empty CPU gate snapshot')
+    return stored_bytes
+
+
+def check_cpu_gate_copy_cost(api: AwsCli, snapshot: str, regions: Sequence[str]) -> dict[str, Decimal]:
+    """Check every region before deployment copies an image."""
+    stored_bytes = cpu_gate_snapshot_bytes(api, snapshot)
+    gib = Decimal(stored_bytes) / 2**30
+    print(f'CPU gate snapshot {snapshot}: {stored_bytes:,} stored bytes ({gib:.3f} GiB)', flush=True)
+    prices: dict[str, Decimal] = {}
+    for region in regions:
+        monthly = gib * snapshot_monthly_rate(api, region)
+        print(f'CPU gate image {region}: {monthly:.6f} USD per month for one copy', flush=True)
+        prices[region] = monthly
+    over_budget = [region for region, price in prices.items() if price > CPU_GATE_IMAGE_MONTHLY_LIMIT]
+    if over_budget:
+        raise DeploymentRefused('CPU gate image exceeds 0.50 USD per copy per month in ' + ', '.join(over_budget))
+    return prices
+
+
+def cpu_gate_snapshot(image: dict[str, object], root: str) -> str:
+    mappings = ledger.rows(image, 'BlockDeviceMappings')
+    if (len(mappings) != 1 or image.get('RootDeviceName') != root or mappings[0].get('DeviceName') != root
+            or image.get('Architecture') != 'x86_64' or image.get('VirtualizationType') != 'hvm'):
+        raise DeploymentRefused('The CPU gate image needs one x86-64 HVM root disk')
+    return ledger.text(ledger.mapping(mappings[0]['Ebs']), 'SnapshotId')
 
 
 class CloudTrailLookupEvent(TypedDict, total=False):
@@ -106,11 +166,6 @@ def _cloudtrail_region_counts(api: AwsCli, arguments: Sequence[str]) -> Counter[
         token = next_token
     print(f'{api.region} pages={pages} events={counts.total()}', flush=True)
     return counts
-
-
-def _operation_failure(operation: str, error: Exception) -> str:
-    code = aws_error_code(error) if isinstance(error, AwsUnavailable) else ''
-    return f'{operation}: fail' + (f' ({code})' if code else '')
 
 
 @dataclass(frozen=True)
@@ -239,74 +294,6 @@ def step(command: str, text: str, settings: Path, *, hint: str = '') -> Generato
 
 class DeploymentRefused(ValueError):
     """Current evidence does not permit a resource request."""
-
-
-class HanaControlRefused(DeploymentRefused):
-    """Another command holds exclusive control of Hana."""
-
-    def __init__(self, command: str) -> None:
-        super().__init__(f'{command}: Another command is using the Hana resources. '
-                         + 'Run the same command again when that command ends.')
-
-
-class HanaSetupTimingRefused(DeploymentRefused):
-    """The settings do not give Hana enough time to stop."""
-
-
-@dataclass(frozen=True)
-class HanaSetupTiming:
-    idle_wait_s: int
-    heartbeat_s: int
-    stop_wait_s: int
-    stop_poll_s: int
-
-    @classmethod
-    def read(cls, workload: conf.ConfigRead) -> HanaSetupTiming:
-        idle_wait = workload.whole('setup_idle_wait_timeout_s')
-        heartbeat = workload.whole('setup_idle_heartbeat_s')
-        warm_idle = workload.whole('idle_stop_seconds')
-        stop_wait = workload.whole('stop_wait_timeout_s')
-        stop_poll = workload.whole('stop_poll_seconds')
-        if min(idle_wait, heartbeat, warm_idle, stop_wait, stop_poll) <= 0:
-            raise HanaSetupTimingRefused('Hana setup requires positive idle and stop intervals.')
-        if idle_wait <= warm_idle + stop_wait:
-            raise HanaSetupTimingRefused(
-                'setup_idle_wait_timeout_s must exceed idle_stop_seconds plus stop_wait_timeout_s.')
-        return cls(idle_wait, heartbeat, stop_wait, stop_poll)
-
-
-class HanaCreateRolledBack(AwsUnavailable):
-    """The create failed and cleanup removed its resources."""
-
-
-@dataclass(frozen=True)
-class HanaSetupChange:
-    """Allow the stack changes needed for setup."""
-
-
-class HanaBoxOwnership(StrEnum):
-    STACK = 'stack'
-    DIRECT = 'direct'
-
-
-@dataclass(frozen=True)
-class HanaPolicyUpdate:
-    resource_outputs: dict[str, str]
-    ownership: HanaBoxOwnership = HanaBoxOwnership.DIRECT
-    only_scaler: bool = False
-
-
-@dataclass(frozen=True)
-class HanaPolicyStack:
-    settings: DeploymentSettings
-    outputs: dict[str, str]
-    parameters: dict[str, str]
-    template: dict[str, object]
-    scope: HanaPolicyUpdate
-    identity: hana_box.DeploymentIdentity
-
-
-HANA_SETUP_CHANGE = HanaSetupChange()
 
 
 class GateRegionOperation(StrEnum):
@@ -514,98 +501,6 @@ class PreparedDeployment:
     parameters: dict[str, str]
 
 
-@dataclass(frozen=True)
-class HanaSpotCandidate:
-    instance_type: str
-    zone: str
-    subnet: str
-    usd_per_hour: Decimal
-
-    @property
-    def description(self) -> str:
-        return f'{self.instance_type} in {self.zone}'
-
-
-@dataclass(frozen=True)
-class PendingHanaLaunch:
-    instance_type: str
-    zone: str
-    subnet: str
-    token: str
-
-    def matches(self, candidate: HanaSpotCandidate) -> bool:
-        return (self.instance_type, self.zone, self.subnet) == (candidate.instance_type, candidate.zone, candidate.subnet)
-
-    @classmethod
-    def decode(cls, value: object) -> PendingHanaLaunch:
-        row = ledger.mapping(value)
-        return cls(ledger.text(row, 'instance_type'), ledger.text(row, 'zone'),
-                   ledger.text(row, 'subnet'), ledger.text(row, 'token'))
-
-    def encode(self) -> dict[str, str]:
-        return {'instance_type': self.instance_type, 'zone': self.zone, 'subnet': self.subnet, 'token': self.token}
-
-
-def _save_hana_setup(path: Path, saved: dict[str, object]) -> None:
-    write_text_atomic(path, json.dumps(saved, sort_keys=True) + '\n')
-
-
-def _save_hana_setup_image(path: Path, saved: dict[str, object], registered: hana_image.RegisteredImage) -> None:
-    saved.update(image=registered.image, guest_digest=registered.digest.value)
-    _save_hana_setup(path, saved)
-
-
-def _hana_parameter_hash(parameters: dict[str, str]) -> str:
-    return sha256(json.dumps(parameters, sort_keys=True).encode()).hexdigest()
-
-
-def _hana_setup_pending(saved: dict[str, object]) -> bool:
-    return any(key in saved for key in ('pending_launch', 'pending_volume', 'stop_pending'))
-
-
-def _hana_setup_ownership(saved: dict[str, object]) -> HanaBoxOwnership:
-    version = saved.get('version')
-    generation = saved.get('generation')
-    resource_fields = ('instance', 'spot_request', 'data_volume', 'bucket')
-    text_fields = (*resource_fields, 'deployment', 'region', 'stack', 'parameters_sha256', 'template_sha256')
-    if (type(version) is int and version == 1 and saved.keys() - {'image', 'guest_digest'} == {*text_fields, 'version', 'requested', 'generation'}
-            and ('image' not in saved or isinstance(saved['image'], str) and saved['image'])
-            and saved['requested'] is True and type(generation) is int and generation >= 0
-            and all(isinstance(saved[key], str) and saved[key] for key in text_fields)):
-        return HanaBoxOwnership.STACK
-    if (type(version) is not int or version != HANA_SETUP_VERSION) and any(
-            key in saved for key in (*resource_fields, 'launch_template', 'security_group', 'pending_launch', 'pending_volume')):
-        raise DeploymentRefused('The saved Hana setup uses stack-owned resources. ' + HANA_DOWN_FIRST)
-    return HanaBoxOwnership.DIRECT
-
-
-def _print_hana_placement() -> None:
-    state = 'enabled' if isinstance(aws_switch("hana-aws"), AwsOn) else 'disabled'
-    print(f'Hana placement is {state}. This command does not change it.')
-
-
-def _hana_lifecycle_idle(registration: dict[str, object]) -> bool:
-    operation = registration.get('operation', {})
-    observing = (isinstance(operation, dict)
-                 and cast(dict[str, object], operation).get('action') == hana_box.Action.OBSERVE)
-    return (registration.get('state') == hana_box.Lifecycle.IDLE_STOPPED and registration.get('claims') == []
-            and registration.get('start', {}) is None and (operation is None or observing))
-
-
-def _hana_wait_status(registration: dict[str, object], lock_busy: bool) -> str:
-    state = registration.get('state')
-    holder = 'unknown'
-    claims = registration.get('claims')
-    if claims == []:
-        holder = 'none'
-    elif isinstance(claims, list) and claims:
-        claim = cast(list[object], claims)[0]
-        if isinstance(claim, dict):
-            holder = 'local process' if isinstance(cast(dict[str, object], claim).get('owner'), dict) else 'unrecorded'
-    status = f'state {state if state in tuple(hana_box.Lifecycle) else "unavailable"}, claim holder {holder}'
-    return status + (', controller lock busy' if lock_busy else '')
-
-
 def deployment_parameters(path: Path, settings: DeploymentSettings,
                           notification: BudgetNotificationAddress, deployment_id: str) -> dict[str, str]:
     spending = read_settings(path)
@@ -632,7 +527,8 @@ class Deployment:
                  execute: AwsExecutor = execute_command, clock: Callable[[], float] = time.time,
                  pause: Callable[[float], None] = time.sleep,
                  notify: Callable[[ledger.LimitEvent], bool] = ledger.send_limit_event,
-                 mode: plan_run.ApprovedSetup | plan_run.PlanRun = plan_run.APPROVED_SETUP) -> None:
+                 mode: plan_run.ApprovedSetup | plan_run.PlanRun = plan_run.APPROVED_SETUP,
+                 image_removal: frozenset[str] = teardown.NO_IMAGE_REMOVAL) -> None:
         self.settings_path = settings_path
         self.directory = directory
         self.output = output
@@ -641,6 +537,7 @@ class Deployment:
         self.pause = pause
         self.notify = notify
         self.mode = mode
+        self.image_removal = teardown.ImageRemovalList(image_removal)
         self.admin: admin_secrets.AdminSecretSession = admin_secrets.AdminSecretSession(settings_path)
 
     def _deployment_id(self) -> str:
@@ -799,1312 +696,205 @@ class Deployment:
         _ = self._guard()
         self._confirm_preparation(settings, parameters)
 
-    def prepare_hana(self) -> PreparedDeployment:
-        """Save local preparation without accessing AWS or changing placement."""
-        admin_secrets.refuse_plain_admin(self.settings_path)
-        with self._require_hana_control('prepare --workload hana'):
-            self._refuse_hana_replacement()
-            settings, parameters, template = self._hana_inputs()
-            decision = self._guard()
-            prepared = self._hana_output()._write_preparation(settings, parameters, template, decision)
-            path = self.directory / 'hana' / 'setup.json'
-            if not path.exists():
-                _save_hana_setup(path, {'version': HANA_SETUP_VERSION, 'deployment': parameters['DeploymentId'],
-                                       'stack': settings.stack_name, 'region': settings.region})
-            return prepared
-
-    @staticmethod
-    def _print_hana_setup(limits: hana_spend.PermitSettings) -> None:
-        print(f'Hana plan: separate stack; {limits.instance_type}; persistent Spot; interruption stop')
-        print(f'Hana plan: root {limits.root_gib} GiB; data {limits.data_gib} GiB; compute ceiling ${limits.spot_max_usd_per_hour}/hour')
-        print('Hana resources: instance, retained data disk, launch template, security group, private control bucket, scaler policy')
-        _print_hana_placement()
-
-    def hana_setup(self, *, approve_resources: bool = False) -> bool:
-        """Deploy one retained Spot box and confirm its stopped state before registration."""
-        workload = conf.read_or_repository('hana_aws')
-        limits = hana_spend.read_settings(workload)
-        if not approve_resources and isinstance(self.mode, plan_run.ApprovedSetup):
-            self._print_hana_setup(limits)
-            return False
-        if isinstance(self.mode, plan_run.PlanRun):
-            return self._plan_hana_replacement(workload, limits)
-        timing = HanaSetupTiming.read(workload)
-        self._authorize(True)
-        stop_timeout, stop_interval = timing.stop_wait_s, timing.stop_poll_s
-        with self._hana_setup_lock(timing):
-            if self._hana_root_replacement(workload, limits):
-                return True
-            self._refuse_hana_replacement()
-            self._print_hana_setup(limits)
-            child = self._hana_output()
-            path = self.directory / 'hana' / 'setup.json'
-            saved = remote.read_record(path) if path.exists() else {}
-            ownership = _hana_setup_ownership(saved)
-            if saved.get('instance') and _hana_setup_pending(saved):
-                registered_for_resume = self._require_current_hana_registration(workload)
-                configured_image = workload.values('ami_id').get('ami_id', '')
-                if configured_image and configured_image != registered_for_resume.image:
-                    raise DeploymentRefused('The configured Hana image differs from the registration. Review the saved deployment.')
-            if ownership is HanaBoxOwnership.STACK:
-                return self._update_stack_owned_hana(path, saved, workload, limits)
-            settings, parameters, template = self._hana_inputs(workload)
-            if not saved:
-                prepared = cast(object, json.loads((child.output / 'parameters.json').read_text()))
-                prepared_parameters = {ledger.text(row, 'ParameterKey'): row.get('ParameterValue')
-                                       for row in ledger.rows({'parameters': prepared}, 'parameters')}
-                parameters['DeploymentId'] = ledger.text(prepared_parameters, 'DeploymentId')
-            resume_stop = saved.get('requested') is True and saved.get('stop_pending') is True and bool(saved.get('instance'))
-            child.confirm_preparation_evidence(settings, parameters, template, allow_expired=resume_stop)
-            book = ledger.CostLedger(self.directory)
-            spending = hana_spend.HanaSpending(book, self.settings_path, limits)
-            outputs: dict[str, str] = {}
-            if saved.get('requested'):
-                saved_settings = replace(settings, region=ledger.text(saved, 'region'))
-                outputs = child._stack(saved_settings, require_outputs=True)
-                if 'Instance' in outputs or 'DataVolume' in outputs:
-                    raise DeploymentRefused('The existing Hana stack owns the instance or data disk. ' + HANA_DOWN_FIRST)
-                if outputs:
-                    self._refuse_hana_stack_instance(self._api(saved_settings), saved_settings.stack_name)
-                if not outputs:
-                    if any(key in saved for key in ('instance', 'data_volume', 'bucket', 'pending_launch', 'pending_volume')):
-                        raise DeploymentRefused('The Hana stack is missing and the setup record names resources or pending requests. '
-                                                + 'Run down --workload hana --approve-destroy before setup.')
-                    try:
-                        saved_api = self._api(saved_settings)
-                        started = self._hana_setup_started(book, saved)
-                        kept = retained.deleted_since(saved_api, saved_settings.stack_name, started)
-                        if kept is None:
-                            raise AwsUnavailable('No deleted stack matches the saved setup.')
-                        _ = spot_end.end_boxes(saved_api, ('HanaDeployment', ledger.text(saved, 'deployment')))
-                        retained.delete(saved_api, kept, wait_s=conf.read(self.settings_path).whole('stack_wait_timeout_s'))
-                        self._clear_hana_setup(spending, path, saved)
-                    except (OSError, ValueError, AwsUnavailable, subprocess.SubprocessError, spot_end.SpotEndIncomplete) as error:
-                        raise DeploymentRefused(f'The saved Hana setup remains. {error}\n'
-                                                + 'Run down --workload hana --approve-destroy before setup.') from None
-                    print('hana-setup: cleared the saved setup for the missing stack')
-                    saved = {}
-            template_hash = sha256(template).hexdigest()
-            parameter_hash = _hana_parameter_hash(parameters)
-            stack_parameters = {key: value for key, value in parameters.items()
-                                if key not in ('InstanceType', 'AvailabilityZone', 'SubnetId', 'DataGiB',
-                                               'FallbackInstanceTypes')}
-            if 'generation' in saved and saved.get('template_sha256') != template_hash:
-                if saved.get('region') != settings.region or saved.get('parameters_sha256') != parameter_hash:
-                    raise DeploymentRefused('The approved Hana parameters or region changed. Review the saved deployment.')
-                if not outputs:
-                    raise DeploymentRefused('The approved Hana template changed; review the saved deployment')
-                for key in ('instance', 'data_volume', 'bucket', 'launch_template', 'security_group'):
-                    if not saved.get(key):
-                        raise DeploymentRefused(f'The saved Hana setup lacks {key}. Complete approved setup first.')
-                output_names = ('ControlBucket', 'LaunchTemplate', 'LaunchTemplateVersion', 'SecurityGroup')
-                launch = f"LaunchTemplateId={outputs.get('LaunchTemplate')},Version={outputs.get('LaunchTemplateVersion')}"
-                if (not all(outputs.get(key) for key in output_names)
-                        or outputs['ControlBucket'] != saved['bucket'] or launch != saved['launch_template']
-                        or outputs['SecurityGroup'] != saved['security_group']):
-                    raise DeploymentRefused('Hana resource identities changed. Review the saved deployment.')
-                resources = {key: outputs[key] for key in output_names}
-                api = self._api(settings)
-                identity = self._idle_hana_policy_identity(api, path, saved)
-                provider = self._hana_provider()
-                print('hana-setup probe: before the policy update')
-                _ = self._probe_hana_scaler(provider, identity)
-                with step('hana-setup', 'updating the Hana IAM policy', self.settings_path):
-                    self._hana_stack_change(api, settings, child.output / 'template.json',
-                                            stack_parameters, keep='', scope=HanaPolicyUpdate(resources))
-                saved['template_sha256'] = template_hash
-                write_text_atomic(path, json.dumps(saved, sort_keys=True) + '\n')
-                print('Hana policy update complete')
-                print('hana-setup probe: after the policy update')
-                return self._probe_hana_scaler(provider, identity)
-            _ = self._guard()
-            api = self._api(settings)
-            generation = ledger.instant(saved, 'generation') if 'generation' in saved else 0
-            update_ceiling = False
-            if 'generation' in saved:
-                if saved.get('region') != settings.region:
-                    raise DeploymentRefused('The approved Hana region changed. Review the saved deployment.')
-                if saved.get('parameters_sha256') != parameter_hash:
-                    if (not outputs or saved.get('version') != HANA_SETUP_VERSION
-                            or any(key in saved for key in ('instance', 'pending_launch', 'data_volume', 'pending_volume'))):
-                        raise DeploymentRefused('The approved Hana parameters changed. Review the saved deployment.')
-                    previous_ceiling = str(saved.get('spot_max_price', '')) or next(
-                        (str(row.usd_per_hour) for row in book.read_snapshot().hana_compute if row.generation == generation), '')
-                    if (not previous_ceiling or saved.get('parameters_sha256')
-                            != _hana_parameter_hash(parameters | {'SpotMaxPrice': previous_ceiling})):
-                        raise DeploymentRefused('Only the Spot ceiling can change on the saved Hana stack.')
-                    saved['spot_max_price'] = previous_ceiling
-                    update_ceiling = True
-            with step('hana-setup', 'checking the image and subnet', self.settings_path):
-                self._validate_inputs(settings)
-                candidates = (() if saved.get('instance') else self._hana_spot_candidates(api, settings, limits, workload))
-            launch_deadline = 0
-            if not saved.get('instance'):
-                if update_ceiling:
-                    spending.close_setup(int(self.clock()), generation)
-                exposure = self._reserve_hana_setup(spending, saved, generation)
-                generation, launch_deadline = exposure.generation, exposure.expires
-                saved.update(version=HANA_SETUP_VERSION, deployment=parameters['DeploymentId'], stack=settings.stack_name,
-                             region=settings.region, generation=generation, template_sha256=template_hash)
-                if not update_ceiling:
-                    saved.update(parameters_sha256=parameter_hash, spot_max_price=parameters['SpotMaxPrice'])
-                _save_hana_setup(path, saved)
-            if not outputs or update_ceiling:
-                if saved.get('instance'):
-                    raise DeploymentRefused('The saved Hana instance has no stack outputs. ' + HANA_DOWN_FIRST)
-                saved['requested'] = True
-                _save_hana_setup(path, saved)
-                with step('hana-setup', 'updating the separate Hana stack', self.settings_path):
-                    try:
-                        self._hana_stack_change(api, settings, child.output / 'template.json', stack_parameters, keep='')
-                    except HanaCreateRolledBack as error:
-                        try:
-                            self._clear_hana_setup(spending, path, saved)
-                        except (OSError, ValueError) as cleanup_error:
-                            raise AwsUnavailable(f'{error}\nThe saved Hana setup remains: {cleanup_error}') from None
-                        raise
-                outputs = child._stack(settings)
-            if not all(outputs.get(key) for key in ('ControlBucket', 'LaunchTemplate', 'LaunchTemplateVersion', 'SecurityGroup')):
-                raise DeploymentRefused('The Hana stack did not report its launch resources.')
-            bucket = outputs['ControlBucket']
-            launch = 'LaunchTemplateId=' + outputs['LaunchTemplate'] + ',Version=' + outputs['LaunchTemplateVersion']
-            group = outputs['SecurityGroup']
-            identities = {'bucket': bucket, 'launch_template': launch, 'security_group': group}
-            expected = {key: str(saved.get(key, value)) for key, value in identities.items()}
-            if update_ceiling and expected['launch_template'].split(',Version=', 1)[0] == launch.split(',Version=', 1)[0]:
-                expected['launch_template'] = launch
-            if identities != expected:
-                raise DeploymentRefused('Hana stack outputs changed. Review replacement before setup.')
-            saved.update(identities, parameters_sha256=parameter_hash, spot_max_price=parameters['SpotMaxPrice'])
-            _save_hana_setup(path, saved)
-            if not saved.get('instance'):
-                self._launch_hana_instance(api, path, saved, candidates, spending, launch_deadline)
-            instance = ledger.text(saved, 'instance')
-            spending.record_setup_instance_type(generation, ledger.text(saved, 'instance_type'))
-            stack_timeout = conf.read(self.settings_path).whole('stack_wait_timeout_s')
-            _ = api.call('wait', 'instance-exists', '--instance-ids', instance, timeout_s=stack_timeout)
-            reply = api.call('describe-instances', '--instance-ids', instance)
-            instances = [row for group in ledger.rows(reply, 'Reservations') for row in ledger.rows(group, 'Instances')]
-            if len(instances) != 1 or instances[0].get('InstanceId') != instance:
-                raise DeploymentRefused('Hana instance confirmation differs')
-            registered = hana_image.saved(self.directory)
-            if isinstance(registered, hana_image.RegisteredImage) and registered.image == settings.ami_id:
-                if instances[0].get('ImageId') != registered.image:
-                    raise DeploymentRefused('Setup could not confirm the Hana instance image. Review the saved deployment.')
-                saved['guest_digest'] = registered.digest.value
-            request = ledger.text(instances[0], 'SpotInstanceRequestId')
-            if saved.get('spot_request', request) != request:
-                raise DeploymentRefused('The Hana Spot request differs from the saved request.')
-            saved['spot_request'] = request
-            try:
-                requests = ledger.rows(api.call('describe-spot-instance-requests', '--spot-instance-request-ids', request),
-                                       'SpotInstanceRequests')
-            except (OSError, ValueError, AwsUnavailable, subprocess.SubprocessError) as error:
-                raise AwsUnavailable(_operation_failure('describe-spot-instance-requests', error)) from None
-            if (len(requests) != 1 or requests[0].get('InstanceId') != instance
-                    or requests[0].get('Type') != 'persistent'
-                    or requests[0].get('InstanceInterruptionBehavior') != 'stop'):
-                raise DeploymentRefused('Hana requires a persistent Spot request with stop behavior')
-            if 'pending_launch' in saved:
-                del saved['pending_launch']
-            _save_hana_setup(path, saved)
-            self._attach_hana_data(api, path, saved, limits.data_gib, stack_timeout, stop_interval)
-            saved['stop_pending'] = True
-            _save_hana_setup(path, saved)
-            with step('hana-setup', 'confirming the idle stop', self.settings_path):
-                observed = api.observe(instance, int(self.clock()))
-                if observed.state not in ('stopped', 'stopping'):
-                    _ = api.call('stop-instances', '--instance-ids', instance)
-                for started in self._hana_check_times(stop_timeout, stop_interval):
-                    confirmed = api.observe(instance, int(self.clock()))
-                    elapsed = int(time.monotonic() - started)
-                    print(f'waiting for the Hana box to stop: {confirmed.state}, {elapsed} s of {stop_timeout} s',
-                          flush=True)
-                    if confirmed.state == 'stopped':
-                        break
-                else:
-                    raise DeploymentRefused('The Hana box is not yet stopped. '
-                                            + 'Run deploy.py hana-setup --approve-resources again to resume setup.')
-                spending.reconcile(int(self.clock()), 'stopped', generation=ledger.instant(saved, 'generation'))
-                del saved['stop_pending']
-                _save_hana_setup(path, saved)
-            provider = self._hana_provider()
-            identity = hana_box.DeploymentIdentity(parameters['DeploymentId'], instance, request, settings.region)
-            hana_box.HanaController(self.directory, self.settings_path, conf.path('hana_aws'), provider,
-                clock=self.clock).register(identity)
-            print('Hana setup complete. The box is stopped.')
-            _print_hana_placement()
-            return self._probe_hana_scaler(provider, identity)
-
     @contextmanager
     def _require_account_stack(self, command: str) -> Generator[None]:
         with account_stack_lock(self.directory) as access:
             if access is LockResult.BUSY:
-                raise DeploymentRefused(f'{command}: Another command is using the AWS account stack. '
-                                        + 'Run the same command again when that command ends.')
+                raise DeploymentRefused(f'{command}: Gate launches hold the AWS account lock. Try again in a minute.')
             yield
 
-    @contextmanager
-    def _require_hana_control(self, command: str) -> Generator[None]:
-        with hana_command_lock(self.directory) as access:
-            if access is not HanaCommandAccess.ACQUIRED:
-                raise HanaControlRefused(command)
-            yield
+    def cpu_gate_image(self, result: Path, *, approve_resources: bool = False) -> bool:
+        """Register the built CPU gate image in Ohio."""
+        from scripts.aws_target import aws_trial, cloud_gate
 
-    @contextmanager
-    def _hana_setup_lock(self, timing: HanaSetupTiming) -> Generator[None]:
-        lifecycle = self.directory / 'hana' / 'lifecycle.json'
-        status = 'state unavailable, claim holder unknown'
-        waiting = False
-
-        def is_idle() -> bool:
-            nonlocal status
-            if hana_replacement_record.held(self.directory):
-                return True
-            try:
-                registration = remote.read_record(lifecycle)
-            except FileNotFoundError:
-                return True
-            status = _hana_wait_status(registration, False)
-            return _hana_lifecycle_idle(registration)
-
-        timeout = timing.idle_wait_s
-        for started in self._hana_check_times(timeout, timing.heartbeat_s, check_at_deadline=True):
-            with hana_command_lock(self.directory, ready=is_idle, wait_for_controller=False) as access:
-                if access is HanaCommandAccess.ACQUIRED:
-                    if waiting:
-                        print('hana-setup: Hana is idle-stopped. Setup holds the box.', flush=True)
-                    yield
-                    return
-                if access is HanaCommandAccess.RESOURCES_HELD:
-                    raise HanaControlRefused('hana-setup')
-                if access is HanaCommandAccess.CONTROLLER_BUSY:
-                    try:
-                        registration = remote.read_record(lifecycle)
-                    except FileNotFoundError:
-                        registration = {}
-                    status = _hana_wait_status(registration, True)
-            if not waiting:
-                print(f'hana-setup: waiting up to {timeout} s for Hana to become idle ({status}).', flush=True)
-                waiting = True
-            else:
-                elapsed = int(time.monotonic() - started)
-                print(f'hana-setup: still waiting for Hana ({status}, {elapsed} s of {timeout} s).', flush=True)
-        raise DeploymentRefused(f'The Hana lifecycle is still busy after {timeout} s ({status}). '
-                                + 'Run hana-setup again when the box is idle.')
-
-    def _plan_hana_replacement(self, workload: conf.ConfigRead, limits: hana_spend.PermitSettings) -> bool:
-        with hana_command_lock(self.directory, wait_for_controller=False, existing_controller=True) as access:
-            if access is HanaCommandAccess.RESOURCES_HELD:
-                raise HanaControlRefused('hana-setup --plan')
-            if access is HanaCommandAccess.CONTROLLER_BUSY:
-                raise DeploymentRefused('The Hana controller holds the lock. '
-                                        + 'Run the same command again when the controller releases it.')
-            if access is HanaCommandAccess.CONTROLLER_MISSING:
-                if not (self.directory / 'hana' / 'setup.json').is_file():
-                    raise plan_run.PlanRefused('Hana has no saved setup. Run deploy.py prepare --workload hana.')
-                raise DeploymentRefused('The Hana controller lock is missing. Review the saved deployment.')
-            return self._hana_root_replacement(workload, limits)
-
-    def _refuse_hana_replacement(self) -> None:
-        if hana_replacement_record.held(self.directory):
-            raise DeploymentRefused(hana_replacement_record.HELD)
-
-    def _require_current_hana_registration(self, configuration: conf.ConfigRead) -> hana_image.RegisteredImage:
-        registered = hana_image.saved(self.directory)
-        if not isinstance(registered, hana_image.RegisteredImage):
-            raise DeploymentRefused('Hana has no verified image registration. ' + hana_replacement.REGISTER_IMAGE)
-        if not hana_image.guest_digest_is_current(registered.digest, configuration):
-            raise DeploymentRefused('The registered Hana image is older than the current guest files. '
-                                    + 'Build the Hana image from the current input. ' + hana_replacement.REGISTER_IMAGE)
-        return registered
-
-    def _hana_root_replacement(self, workload: conf.ConfigRead, limits: hana_spend.PermitSettings) -> bool:
-        """Check the registered image and converge on the same box."""
-        path = self.directory / 'hana' / 'setup.json'
-        plan = self.mode
-        if not path.is_file():
-            if isinstance(plan, plan_run.PlanRun):
-                raise plan_run.PlanRefused('Hana has no saved setup. Run deploy.py prepare --workload hana.')
-            return False
-        try:
-            attempt = hana_replacement_record.read(self.directory)
-            saved = remote.read_record(path)
-            has_instance = bool(saved.get('instance'))
-            pending = _hana_setup_pending(saved)
-            if not has_instance or (pending and isinstance(plan, plan_run.ApprovedSetup)):
-                if isinstance(plan, plan_run.PlanRun):
-                    raise plan_run.unsupported('Hana setup has pending instance or volume work')
-                if isinstance(attempt, hana_replacement_record.NoReplacement):
-                    return False
-                raise DeploymentRefused('The saved Hana setup changed during replacement.')
-            if isinstance(plan, plan_run.PlanRun):
-                self._print_hana_image_status(saved, workload)
-            registered = self._require_current_hana_registration(workload)
-            if pending:
-                raise plan_run.unsupported('Hana setup has pending instance or volume work')
-            if isinstance(attempt, hana_replacement_record.ReplacementAttempt) and (
-                    attempt.image != registered.image or attempt.guest_digest != registered.digest.value):
-                raise DeploymentRefused('The Hana replacement inputs differ. Restore the approved registration.')
-            ownership = _hana_setup_ownership(saved)
-            box = hana_replacement.BoxIdentity.read(saved)
-            identity = hana_box.DeploymentIdentity(box.deployment, box.instance, box.spot_request, box.region)
-            account = read_deployment_settings(self.settings_path)
-            stack = workload.text('stack_name')
-            if stack == account.stack_name or saved.get('stack') != stack or box.region != limits.region:
-                raise DeploymentRefused('The Hana stack or region differs. Review the saved deployment.')
-            timeout = workload.whole('aws_timeout_s')
-            settings = replace(account, stack_name=stack, region=box.region, timeout_s=timeout)
-            api = self._api(settings)
-            if isinstance(plan, plan_run.PlanRun):
+        settings = read_deployment_settings(self.settings_path)
+        if settings.region != CPU_GATE_IMAGE_REGION:
+            raise DeploymentRefused('Register the CPU gate image in us-east-2')
+        packages = list(cloud_gate.settings().words('packages'))
+        current_tools: dict[str, object] = {'revision': aws_trial.host_nixpkgs_revision(), 'packages': packages}
+        if approve_resources:
+            self._require_resource_approval(approve_resources)
+        lock = self._require_account_stack('gate-image') if approve_resources else nullcontext()
+        with lock:
+            if approve_resources:
                 self._check_credentials()
-                plan.confirm_account(limits.region, timeout)
-            if isinstance(attempt, hana_replacement_record.NoReplacement):
-                self._require_idle_hana_lifecycle(path, identity)
-            root = hana_replacement.RootReplacement(self.directory, api, box)
-            preflight = root.preflight(registered, saved, limits.root_gib, attempt)
-            if isinstance(attempt, hana_replacement_record.NoReplacement):
-                if preflight.current:
-                    if isinstance(plan, plan_run.ApprovedSetup):
-                        if saved.get('image') != registered.image or saved.get('guest_digest') != registered.digest.value:
-                            _save_hana_setup_image(path, saved, registered)
-                        self._print_hana_image_status(saved, workload)
-                    return True
-                view = self._hana_policy_stack(api, settings, saved, ownership)
-                policy = hana_replacement.scaler_policy(
-                    self._hana_scaler_policy(), identity.instance, registered.image, preflight.image.snapshot)
-                if isinstance(plan, plan_run.PlanRun):
-                    self._preview_hana_policy(api, view, policy, self._hana_provider(), identity)
-                else:
-                    _ = self._install_hana_policy(api, view, policy)
-                    attempt = hana_replacement.new_attempt(self.directory, registered, preflight)
-            if isinstance(plan, plan_run.PlanRun):
-                hana_replacement.print_plan(attempt)
-                return True
-
-            def publish(proof: hana_replacement_record.ReplacementAttempt, stopped: bool) -> None:
-                current = remote.read_record(path)
-                if hana_replacement.BoxIdentity.read(current) != box:
-                    raise DeploymentRefused('The Hana setup changed during replacement. ' + hana_replacement.RESUME)
-                _save_hana_setup_image(path, current, registered)
-                hana_box.record_replacement_stop(path.with_name('lifecycle.json'), proof.generation,
-                                                 int(self.clock()), stopped=stopped)
-
-            assert isinstance(attempt, hana_replacement_record.ReplacementAttempt)
-            spending = hana_spend.HanaSpending(ledger.CostLedger(self.directory), self.settings_path, limits)
-            run_timeout = min(workload.whole('stop_wait_timeout_s'), limits.permit_max_seconds)
-            checks = self._hana_check_times(run_timeout, workload.whole('stop_poll_seconds'))
-            root = hana_replacement.RootReplacement(self.directory, self._hana_provider().api.in_region(box.region), box)
-            root.apply(attempt, spending, self.clock, run_timeout, checks, publish)
-            return True
-        except (hana_image.ImageRefused, hana_replacement.ReplacementRefused, plan_run.PlanRefused,
-                plan_identity.PlanIdentityRefused, DeploymentRefused):
-            raise
-        except (OSError, ValueError, KeyError, TypeError, AwsUnavailable, subprocess.SubprocessError) as error:
-            code = aws_error_code(error) if isinstance(error, AwsUnavailable) else ''
-            detail = f' ({code})' if code else ''
-            raise DeploymentRefused('Could not verify Hana root replacement' + detail + '. ' + hana_replacement.RESUME) from None
-
-    @staticmethod
-    def _print_hana_image_status(saved: dict[str, object], configuration: conf.ConfigRead) -> None:
-        current = hana_image.setup_image_is_current(saved, configuration)
-        print('Hana image is current.' if current else hana_box.HANA_IMAGE_STALE)
-
-    @staticmethod
-    def _hana_scaler_policy() -> dict[str, object]:
-        current = ledger.mapping(cast(object, json.loads(HANA_TEMPLATE.read_bytes())))
-        return ledger.mapping(ledger.mapping(current['Resources'])['ScalerPolicy'])
-
-    def _hana_policy_stack(self, api: AwsCli, settings: DeploymentSettings, saved: dict[str, object],
-                           ownership: HanaBoxOwnership, *, check_idle: bool = False) -> HanaPolicyStack:
-        stacks = ledger.rows(api.call('describe-stacks', '--stack-name', settings.stack_name, service='cloudformation'), 'Stacks')
-        if len(stacks) != 1:
-            raise DeploymentRefused('Expected one Hana stack for the policy update.')
-        stack = stacks[0]
-        outputs = self._stack_outputs(stack, require_outputs=True)
-        if ownership == HanaBoxOwnership.STACK:
-            fields = {'Instance': 'instance', 'DataVolume': 'data_volume', 'ControlBucket': 'bucket'}
-            matches = all(outputs.get(output) == saved[key] for output, key in fields.items())
-        else:
-            launch = f"LaunchTemplateId={outputs.get('LaunchTemplate')},Version={outputs.get('LaunchTemplateVersion')}"
-            matches = (outputs.get('ControlBucket') == saved.get('bucket') and launch == saved.get('launch_template')
-                       and outputs.get('SecurityGroup') == saved.get('security_group')
-                       and 'Instance' not in outputs and 'DataVolume' not in outputs)
-        if not matches or not outputs.get('LaunchTemplate'):
-            raise DeploymentRefused('Hana resource identities changed. Review the saved deployment.')
-        resource_names = (('Instance', 'DataVolume', 'ControlBucket', 'LaunchTemplate')
-                          if ownership == HanaBoxOwnership.STACK else
-                          ('ControlBucket', 'LaunchTemplate', 'LaunchTemplateVersion', 'SecurityGroup'))
-        resources = {key: outputs[key] for key in resource_names}
-        parameter_rows = ledger.rows(stack, 'Parameters')
-        parameters = {ledger.text(row, 'ParameterKey'): ledger.text(row, 'ParameterValue') for row in parameter_rows}
-        if len(parameters) != len(parameter_rows) or parameters.get('DeploymentId') != saved.get('deployment'):
-            raise DeploymentRefused('The live Hana stack parameters differ from the saved deployment.')
-        if parameters.get('ScalerUser') != settings.scaler_user_name:
-            raise DeploymentRefused('The live Hana stack scaler user differs from the approved configuration.')
-        if check_idle:
-            identity = self._idle_hana_policy_identity(api, self.directory / 'hana' / 'setup.json', saved)
-        else:
-            identity = hana_box.DeploymentIdentity(*(ledger.text(saved, key) for key in
-                                                     ('deployment', 'instance', 'spot_request', 'region')))
-        stack_id = ledger.text(stack, 'StackId')
-        reply = api.call('get-template', '--stack-name', stack_id, '--template-stage', 'Original', service='cloudformation')
-        body = reply.get('TemplateBody')
-        template = ledger.mapping(cast(object, json.loads(body)) if isinstance(body, str) else body)
-        live = ledger.mapping(template['Resources'])
-        resource_types = {'ScalerPolicy': 'AWS::IAM::ManagedPolicy'}
-        if ownership == HanaBoxOwnership.STACK:
-            resource_types.update(Instance='AWS::EC2::Instance', DataVolume='AWS::EC2::Volume',
-                                  DataAttachment='AWS::EC2::VolumeAttachment')
-        elif any(key in live for key in ('Instance', 'DataVolume', 'DataAttachment')):
-            raise DeploymentRefused('The live template owns Hana resources that the setup marks as direct-owned.')
-        if (ledger.mapping(template['Parameters']).keys() != parameters.keys()
-                or any(ledger.mapping(live.get(key, {})).get('Type') != kind for key, kind in resource_types.items())):
-            raise DeploymentRefused('The live template does not match the saved Hana setup.')
-        return HanaPolicyStack(replace(settings, stack_name=stack_id), outputs, parameters, template,
-                               HanaPolicyUpdate(resources, ownership, only_scaler=not check_idle), identity)
-
-    def _install_hana_policy(self, api: AwsCli, view: HanaPolicyStack, policy: dict[str, object]) -> bytes:
-        live = ledger.mapping(view.template['Resources'])
-        needs_update = live['ScalerPolicy'] != policy
-        live['ScalerPolicy'] = policy
-        content = json.dumps(view.template, sort_keys=True).encode()
-        if needs_update:
-            with tempfile.TemporaryDirectory(prefix='hana-policy-') as folder:
-                change_template = Path(folder) / 'template.json'
-                _ = change_template.write_bytes(content)
-                with step('hana-setup', 'updating the Hana IAM policy', self.settings_path):
-                    self._hana_stack_change(api, view.settings, change_template, view.parameters, keep='', scope=view.scope)
-        return content
-
-    def _preview_hana_policy(self, api: AwsCli, view: HanaPolicyStack, policy: dict[str, object],
-                             provider: AwsHanaProvider, identity: hana_box.DeploymentIdentity) -> None:
-        plan = self.mode
-        assert isinstance(plan, plan_run.PlanRun)
-        bucket = view.outputs['ControlBucket']
-        scaler = plan.scaler(provider.api.in_region(identity.region), view.settings.scaler_user_name)
-        replacement = plan.scaler_policy(api, view.settings.stack_name, policy, view.parameters, bucket)
-        bucket_policy = plan.bucket_policy(identity.region, view.template, view.parameters, bucket)
-        plan.probe_scaler(api, scaler, replacement, identity.instance, identity.deployment, bucket, bucket_policy)
-        plan.probe_hana_replacement(api, scaler, replacement)
-        if ledger.mapping(view.template['Resources'])['ScalerPolicy'] == policy:
-            print('The Hana scaler policy is current.')
-        else:
-            print('plan IAM: Modify ScalerPolicy AWS::IAM::ManagedPolicy replacement=False', flush=True)
-
-    def _update_stack_owned_hana(self, path: Path, saved: dict[str, object], workload: conf.ConfigRead,
-                                 limits: hana_spend.PermitSettings) -> bool:
-        """Update the scaler policy for a stopped stack-owned box."""
-        account = read_deployment_settings(self.settings_path)
-        stack_name = workload.text('stack_name')
-        if stack_name == account.stack_name or saved.get('stack') != stack_name or saved.get('region') != limits.region:
-            raise DeploymentRefused('The saved Hana stack or region differs from the workload.')
-        settings = replace(account, stack_name=stack_name, region=limits.region, timeout_s=workload.whole('aws_timeout_s'))
-        api = self._api(settings)
-        view = self._hana_policy_stack(api, settings, saved, HanaBoxOwnership.STACK, check_idle=True)
-        identity = view.identity
-        policy = self._hana_scaler_policy()
-        needs_update = ledger.mapping(view.template['Resources'])['ScalerPolicy'] != policy
-        provider = self._hana_provider()
-        if needs_update:
-            print('hana-setup probe: before the policy update')
-            _ = self._probe_hana_scaler(provider, identity)
-        else:
-            print('The Hana scaler policy is current.')
-        content = self._install_hana_policy(api, view, policy)
-        template_hash = sha256(content).hexdigest()
-        if saved.get('template_sha256') != template_hash:
-            saved['template_sha256'] = template_hash
-            _save_hana_setup(path, saved)
-        if needs_update:
-            print('hana-setup probe: after the policy update')
-        return self._probe_hana_scaler(provider, identity)
-
-    @staticmethod
-    def _require_idle_hana_lifecycle(path: Path, identity: hana_box.DeploymentIdentity) -> None:
-        try:
-            hana_box.require_idle_setup(path.with_name('lifecycle.json'), identity)
-        except ValueError as error:
-            raise DeploymentRefused(str(error)) from None
-
-    def _idle_hana_policy_identity(self, api: AwsCli, path: Path, saved: dict[str, object]) -> hana_box.DeploymentIdentity:
-        box = hana_replacement.BoxIdentity.read(saved)
-        identity = hana_box.DeploymentIdentity(box.deployment, box.instance, box.spot_request, box.region)
-        self._require_idle_hana_lifecycle(path, identity)
-        root = hana_replacement.RootReplacement(self.directory, api, box)
-        try:
-            _ = root.require_idle(root.instance())
-        except hana_replacement.ReplacementRefused as error:
-            raise DeploymentRefused(str(error)) from None
-        except (OSError, ValueError, AwsUnavailable, subprocess.SubprocessError):
-            raise DeploymentRefused('Setup could not confirm the Hana instance is idle. Run hana-setup again when the box is idle.') from None
-        return identity
-
-    def _hana_provider(self) -> AwsHanaProvider:
-        return AwsHanaProvider.from_settings(conf.path('aws_target'), self.directory, conf.path('hana_aws'),
-            execute=self.execute, credentials_file=admin_secrets.scaler_service_credentials_file)
-
-    @staticmethod
-    def _probe_hana_scaler(provider: AwsHanaProvider, identity: hana_box.DeploymentIdentity) -> bool:
-        attribute = ('--instance-id', identity.instance, '--attribute', 'userData')
-        user_data = ''
-
-        def read_user_data(api: AwsCli) -> None:
-            nonlocal user_data
-            reply = api.call('describe-instance-attribute', *attribute)
-            value = ledger.mapping(reply.get('UserData', {})).get('Value', '')
-            if not isinstance(value, str):
-                raise ValueError('Invalid user data value')
-            user_data = value
-
-        def check_user_data_write(api: AwsCli) -> None:
-            with tempfile.TemporaryDirectory(prefix='hana-probe-') as folder:
-                # Use an empty value for the dry run if the read failed.
-                data = Path(folder) / 'user-data'
-                _ = data.write_text(user_data)
-                api.ec2_dry_run('modify-instance-attribute', *attribute, '--value', f'file://{data}')
-
-        key = f'control/{identity.deployment}/setup-probe.json'
-        content = b'{"probe": "hana-setup"}'
-        return not run_scaler_probes('hana-setup probe', provider.api.in_region(identity.region), [
-            ScalerProbe('export-credentials', lambda _api: provider.signing_key()),
-            ScalerProbe('describe-instances', lambda api: api.call('describe-instances', '--instance-ids', identity.instance)),
-            ScalerProbe('describe-spot-instance-requests', lambda api: api.call('describe-spot-instance-requests',
-                '--spot-instance-request-ids', identity.spot_request)),
-            ScalerProbe('describe-instance-attribute', read_user_data),
-            ScalerProbe('modify-instance-attribute', check_user_data_write),
-            ScalerProbe('start-instances', lambda api: api.ec2_dry_run('start-instances', '--instance-ids', identity.instance)),
-            ScalerProbe('stop-instances', lambda api: api.ec2_dry_run('stop-instances', '--instance-ids', identity.instance)),
-            ScalerProbe('put-object', lambda api: put_probe_object(api, provider.bucket, key, content)),
-            ScalerProbe('get-object', lambda api: get_probe_object(api, provider.bucket, key, content)),
-        ]).failures
-
-    def _hana_spot_candidates(self, api: AwsCli, settings: DeploymentSettings,
-                              limits: hana_spend.PermitSettings, workload: conf.ConfigRead) -> tuple[HanaSpotCandidate, ...]:
-        try:
-            margin = conf.decimal(workload.text('spot_ceiling_margin', recover_invalid=False))
-        except ValueError as error:
-            raise DeploymentRefused(f'Hana setup requires a positive spot_ceiling_margin. {error}') from error
-        if margin <= 0:
-            raise DeploymentRefused('Hana setup requires a positive spot_ceiling_margin.')
-        sizes = (limits.instance_type, *limits.fallback_instance_types)
-        primary = settings.availability_zone
-        subnets = {primary: settings.subnet_id}
-        reply = api.call('describe-subnets', '--filters', 'Name=vpc-id,Values=' + settings.vpc_id)
-        for row in sorted(ledger.rows(reply, 'Subnets'), key=lambda subnet: ledger.text(subnet, 'SubnetId')):
-            zone = ledger.text(row, 'AvailabilityZone')
-            if (zone != primary and zone.startswith(api.region) and row.get('VpcId') == settings.vpc_id
-                    and row.get('State') == 'available' and row.get('DefaultForAz') is True):
-                _ = subnets.setdefault(zone, ledger.text(row, 'SubnetId'))
-        try:
-            rows = fetch_spot_prices(api, sizes, int(self.clock()))
-        except (AwsUnavailable, OSError, ValueError, subprocess.SubprocessError) as error:
-            raise DeploymentRefused(f'Could not read Spot prices for Hana instance types in {api.region}.') from error
-        prices = {(row.instance_type, row.zone): row.usd_per_hour for row in rows}
-        ceiling = limits.spot_max_usd_per_hour
-        available: list[HanaSpotCandidate] = []
-        above_ceiling: list[HanaSpotCandidate] = []
-        for size in sizes:
-            for zone, subnet in subnets.items():
-                if (size, zone) not in prices:
-                    print(f'hana-setup: skip {size} in {zone}. AWS lists no Spot price.')
-                    continue
-                candidate = HanaSpotCandidate(size, zone, subnet, prices[size, zone])
-                if candidate.usd_per_hour > ceiling:
-                    print(f'hana-setup: skip {candidate.description}. '
-                          + f'{candidate.usd_per_hour:f} USD/h exceeds the {ceiling:f} USD/h ceiling.')
-                    above_ceiling.append(candidate)
-                else:
-                    available.append(candidate)
-        if available:
-            return tuple(sorted(available, key=lambda candidate: (
-                (candidate.instance_type, candidate.zone) != (limits.instance_type, primary),
-                candidate.usd_per_hour)))
-        if above_ceiling:
-            cheapest = min(above_ceiling, key=lambda candidate: candidate.usd_per_hour)
-            suggested = format((cheapest.usd_per_hour * (1 + margin)).quantize(
-                Decimal('0.01'), rounding=ROUND_CEILING), 'f')
-            ceiling_key = workload.effective_key('spot_max_usd_per_hour')
-            details = (f'No Hana Spot candidate meets the {ceiling:f} USD/h ceiling.\n'
-                + f'The cheapest candidate is {cheapest.description} at {cheapest.usd_per_hour:f} USD/h.\n')
             try:
-                _ = conf.editable_line('hana_aws', ceiling_key)
-                conf.check('hana_aws', ceiling_key, suggested)
-            except conf.Unusable as error:
-                raise DeploymentRefused(f'{details}The suggested ceiling is {suggested} USD/hour.\n{error}') from error
-            raise DeploymentRefused(details
-                + f'1. Run /tune hana_aws {ceiling_key} {suggested}\n'
-                + '2. Run deploy.py prepare --workload hana\n'
-                + '3. Run deploy.py hana-setup --approve-resources')
-        raise DeploymentRefused(f'AWS lists no Spot prices for Hana instance types in the eligible subnets of {api.region}.')
-
-    def _reserve_hana_setup(self, spending: hana_spend.HanaSpending[hana_spend.PermitSettings],
-                            saved: dict[str, object], generation: int) -> ledger.HanaComputeExposure:
-        now = int(self.clock())
-        for row in spending.book.read_snapshot().hana_compute:
-            if row.generation == generation and isinstance(row.state, ledger.HanaExposureOpen):
-                if now < row.expires:
-                    return row
-                if not saved.get('pending_launch'):
-                    spending.close_setup(now, generation)
-                break
-        if saved.get('pending_launch'):
-            raise DeploymentRefused('The pending Hana launch has no active reservation. ' + HANA_DOWN_FIRST)
-        reservation = spending.reserve_setup(now, now + spending.settings.permit_max_seconds)
-        if isinstance(reservation, hana_spend.PermitRefused):
-            raise DeploymentRefused(reservation.reason)
-        return reservation.exposure
-
-    def _launch_hana_instance(self, api: AwsCli, path: Path, saved: dict[str, object],
-                              candidates: tuple[HanaSpotCandidate, ...],
-                              spending: hana_spend.HanaSpending[hana_spend.PermitSettings], deadline: int) -> None:
-        if 'pending_launch' in saved:
-            pending = PendingHanaLaunch.decode(saved['pending_launch'])
-            first = next((candidate for candidate in candidates if pending.matches(candidate)), None)
-            if first is None:
-                raise DeploymentRefused('The pending Hana launch is no longer an eligible candidate. ' + HANA_DOWN_FIRST)
-            candidates = (first, *(candidate for candidate in candidates if candidate != first))
-        failures: list[str] = []
-        ceiling = spending.settings.spot_max_usd_per_hour
-        for number, candidate in enumerate(candidates, 1):
-            if int(self.clock()) >= deadline:
-                raise DeploymentRefused('The Hana setup reservation expired before the next launch.')
-            retrying = 'pending_launch' in saved
-            token = PendingHanaLaunch.decode(saved['pending_launch']).token if retrying else uuid4().hex
-            saved['pending_launch'] = PendingHanaLaunch(
-                candidate.instance_type, candidate.zone, candidate.subnet, token).encode()
-            _save_hana_setup(path, saved)
-            print(f'attempt {number} of {len(candidates)}: {candidate.description} at '
-                  + f'{candidate.usd_per_hour:f} USD/h (ceiling {ceiling:f})', flush=True)
-            try:
-                reply = api.call('run-instances', '--launch-template', ledger.text(saved, 'launch_template'),
-                    '--instance-type', candidate.instance_type, '--subnet-id', candidate.subnet,
-                    '--security-group-ids', ledger.text(saved, 'security_group'), '--associate-public-ip-address',
-                    '--count', '1', '--client-token', token)
-            except AwsUnavailable as error:
-                reason = ' '.join(str(error).split())
-                code = aws_error_code(error, first_attempt_of='RunInstances')
-                spot_refusal = code in HANA_SPOT_REFUSALS or (not code and (
-                    'no spot capacity' in reason.lower()
-                    or 'lower than the minimum required spot request fulfillment price' in reason.lower()))
-                message = f'attempt {number} failed: {reason}'
-                if not retrying and (spot_refusal or code in HANA_CREATE_REFUSALS):
-                    del saved['pending_launch']
-                    _save_hana_setup(path, saved)
-                if retrying or not spot_refusal:
-                    raise DeploymentRefused(message) from error
-                print(message, flush=True)
-                failures.append(f'{candidate.description}: {message}')
-                continue
-            instances = ledger.rows(reply, 'Instances')
-            if len(instances) != 1:
-                raise DeploymentRefused('AWS did not identify one instance for the Hana launch.')
-            launched = instances[0]
-            saved.update(instance=ledger.text(launched, 'InstanceId'), instance_type=candidate.instance_type,
-                         zone=candidate.zone, subnet=candidate.subnet)
-            if launched.get('SpotInstanceRequestId'):
-                saved['spot_request'] = ledger.text(launched, 'SpotInstanceRequestId')
-            _save_hana_setup(path, saved)
-            return
-        spending.close_setup(int(self.clock()), ledger.instant(saved, 'generation'))
-        raise DeploymentRefused('No Hana Spot candidate launched. The stack is ready for another setup run.\n'
-                                + '\n'.join(failures))
-
-    def _hana_check_times(self, timeout: int, interval: int, *, check_at_deadline: bool = False) -> Generator[float]:
-        started = time.monotonic()
-        deadline = started + timeout
-        while time.monotonic() < deadline:
-            yield started
-            remaining = deadline - time.monotonic()
-            if remaining > 0:
-                self.pause(min(interval, remaining))
-        if check_at_deadline:
-            yield started
-
-    def _attach_hana_data(self, api: AwsCli, path: Path, saved: dict[str, object],
-                          size: int, timeout: int, interval: int) -> None:
-        instance, zone = ledger.text(saved, 'instance'), ledger.text(saved, 'zone')
-        if saved.get('data_volume'):
-            volume = ledger.text(saved, 'data_volume')
-            if 'pending_volume' not in saved:
-                volumes = ledger.rows(api.call('describe-volumes', '--volume-ids', volume), 'Volumes')
-                if len(volumes) != 1 or volumes[0].get('VolumeId') != volume or volumes[0].get('AvailabilityZone') != zone:
-                    raise DeploymentRefused('The Hana data volume differs from the saved volume.')
-                attachments = ledger.rows(volumes[0], 'Attachments')
-                if attachments:
-                    if (len(attachments) != 1 or attachments[0].get('InstanceId') != instance
-                            or attachments[0].get('Device') != HANA_DATA_DEVICE
-                            or attachments[0].get('State') not in ('attaching', 'attached')):
-                        raise DeploymentRefused('The Hana data volume attachment differs from the saved instance.')
-                    _ = api.call('wait', 'volume-in-use', '--volume-ids', volume, timeout_s=timeout)
-                    return
-        else:
-            identity = ledger.text(saved, 'deployment')
-            retrying = 'pending_volume' in saved
-            token = (ledger.text(saved, 'pending_volume') if retrying
-                     else sha256(f'hana-data:{identity}:{instance}'.encode()).hexdigest())
-            saved['pending_volume'] = token
-            _save_hana_setup(path, saved)
-            tags = {'HanaDeployment': identity, 'Workload': 'hana', 'HanaData': 'true', 'HanaVolumeToken': token}
-            try:
-                reply = api.call('create-volume', '--availability-zone', zone, '--size', str(size), '--volume-type', 'gp3',
-                    '--encrypted', '--client-token', token, '--tag-specifications', json.dumps(
-                        [{'ResourceType': 'volume', 'Tags': [{'Key': key, 'Value': value} for key, value in tags.items()]}]))
-            except AwsUnavailable as error:
-                if not retrying and aws_error_code(error, first_attempt_of='CreateVolume') in HANA_CREATE_REFUSALS:
-                    del saved['pending_volume']
-                    _save_hana_setup(path, saved)
+                registered = self._register_cpu_gate_image(settings, result, current_tools, approve_resources)
+            except Exception:
+                try:
+                    self._print_registered_cpu_images(settings, current_tools)
+                except Exception:
+                    # Keep the registration error if the proof also fails.
+                    pass
                 raise
-            volume = ledger.text(reply, 'VolumeId')
-            saved['data_volume'] = volume
-            _save_hana_setup(path, saved)
-        _ = api.call('wait', 'volume-available', '--volume-ids', volume, timeout_s=timeout)
-        if 'pending_volume' in saved:
-            del saved['pending_volume']
-            _save_hana_setup(path, saved)
-        for _started in self._hana_check_times(timeout, interval):
-            state = api.observe(instance, int(self.clock())).state
-            if state in ('running', 'stopped'):
-                break
-            if state not in ('pending', 'stopping'):
-                raise DeploymentRefused(f'Cannot attach the Hana data disk while the instance is {state}.')
-        else:
-            raise DeploymentRefused('The Hana instance is not ready for its data disk. Run approved setup again.')
-        _ = api.call('attach-volume', '--volume-id', volume, '--instance-id', instance, '--device', HANA_DATA_DEVICE)
-        _ = api.call('wait', 'volume-in-use', '--volume-ids', volume, timeout_s=timeout)
+            else:
+                self._print_registered_cpu_images(settings, current_tools)
+                return registered
 
-    @staticmethod
-    def _hana_setup_started(book: ledger.CostLedger, saved: dict[str, object]) -> int:
-        generation = ledger.instant(saved, 'generation')
-        for row in book.read_snapshot().hana_compute:
-            if row.generation == generation:
-                return row.at
-        raise DeploymentRefused('The saved Hana setup has no reservation time.')
-
-    def _clear_hana_setup(self, spending: hana_spend.HanaSpending[hana_spend.PermitSettings],
-                          path: Path, saved: dict[str, object]) -> None:
-        generation = ledger.instant(saved, 'generation')
-        now = int(self.clock())
-        spending.reconcile(now, 'terminated', generation=generation)
-        if any(row.generation == generation and isinstance(row.state, ledger.HanaExposureOpen)
-               for row in spending.book.read_snapshot().hana_compute):
-            raise DeploymentRefused('The Hana setup reservation is still open. Repeat approved setup.')
-        spending.confirm_storage_deleted(now)
-        path.unlink()
-
-    def hana_image(self, result: Path, *, approve_resources: bool = False) -> bool:
-        """Upload the built Hana image to one snapshot, register it, and save the image and network identity."""
-        built = hana_image.read_built(result)
-        workload = conf.read_or_repository('hana_aws')
-        print(f'Hana image plan: {built.name}; {built.logical_bytes / 2**30:.1f} GiB; boot {built.boot_mode}')
-        print('Hana image resources: one EBS snapshot and one registered image; no instance')
-        _print_hana_placement()
+    def _register_cpu_gate_image(self, settings: DeploymentSettings, result: Path, current_tools: dict[str, object],
+                                 approve_resources: bool) -> bool:
+        built = hana_image.read_built(result / 'disk')
+        tools = remote.read_record(result / 'tools.json')
+        if tools != current_tools:
+            raise DeploymentRefused('Build the CPU gate image with the current revision and gate packages')
+        name = CPU_GATE_IMAGE_PREFIX + built.name.removeprefix('nixos-hana-')
+        print(f'Build: {name}; {built.logical_bytes / 2**30:.3f} GiB disk; boot {built.boot_mode}')
         if not approve_resources:
             return False
-        self._authorize(True)
-        limits = hana_spend.read_settings(workload)
-        settings = replace(read_deployment_settings(self.settings_path), region=limits.region,
-                           timeout_s=workload.whole('aws_timeout_s'))
-        zone = workload.text('availability_zone')
-        upload_timeout = workload.whole('image_upload_timeout_s')
-        wait_interval = max(workload.whole('image_wait_interval_s'),
-                            (upload_timeout + hana_image.COLDSNAP_MAX_WAIT_ATTEMPTS - 1)
-                            // hana_image.COLDSNAP_MAX_WAIT_ATTEMPTS)
-        wait_attempts = upload_timeout // wait_interval
-        with self._require_hana_control('hana-image'):
-            self._refuse_hana_replacement()
-            digest = hana_image.artifact_digest(built.store, self.execute, upload_timeout)
-            description = 'Hana guest digest ' + digest.value
-            api = self._api(settings)
-            _ = self._guard()
-            subnets = [row for row in gate_subnets(api, settings.vpc_id) if row['zone'] == zone]
-            if not subnets:
-                raise DeploymentRefused(f'The gate VPC has no available public subnet in {zone}')
-            images = ledger.rows(api.call('describe-images', '--owners', 'self',
-                                          '--filters', 'Name=name,Values=' + built.name), 'Images')
-            if not images:
-                tag = conf.read(self.settings_path)
-                cost_tag = 'Key=%s,Value=%s' % (tag.text('cost_explorer_tag_key'), tag.text('cost_explorer_tag_value'))
-                try:
-                    pending = hana_image.saved(self.directory)
-                except hana_image.RegistrationDigestRefused:
-                    pending = hana_image.NoRegisteredImage()
-                resume = isinstance(pending, hana_image.PendingImageRegistration) and pending.name == built.name
-                if not resume:
-                    snapshots = ledger.rows(api.call('describe-snapshots', '--owner-ids', 'self', '--filters',
-                                                     'Name=description,Values=' + built.name), 'Snapshots')
-                    if snapshots:
-                        states = ', '.join(ledger.text(row, 'State') for row in snapshots)
-                        if len(snapshots) != 1 or snapshots[0].get('State') not in ('completed', 'pending'):
-                            raise DeploymentRefused(
-                                f'Hana snapshot adoption refused: {len(snapshots)} matching snapshots; states: {states}')
-                        pending = hana_image.PendingImageRegistration(built.name, ledger.text(snapshots[0], 'SnapshotId'))
-                        _ = hana_image.save(self.directory, pending)
-                        resume = True
-                raw = self.output / 'hana' / 'image.raw'
-                try:
-                    if not resume:
-                        raw.parent.mkdir(parents=True, exist_ok=True)
-                        with step('hana-image', 'converting the image to a raw disk', self.settings_path):
-                            _ = self.execute(['qemu-img', 'convert', '-f', built.source_format, '-O', 'raw',
-                                              str(built.file), str(raw)], capture_output=True, text=True,
-                                             timeout=upload_timeout, check=True)
-                    tool = self.execute(['nix', 'build', '--no-link', '--print-out-paths',
-                                         workload.text('image_upload_tool')], capture_output=True, text=True,
-                                        timeout=upload_timeout, check=True).stdout.strip().splitlines()[-1]
-                    if resume and isinstance(pending, hana_image.PendingImageRegistration):
-                        snapshot = pending.snapshot
-                    else:
-                        with step('hana-image', 'uploading the snapshot', self.settings_path, hint='can take several minutes'):
-                            upload = self.admin.executor(self.execute)(
-                                [tool + '/bin/coldsnap', '--region', settings.region, 'upload', '--no-progress',
-                                 '--omit-zero-blocks', '--description', built.name, '--tag', cost_tag, str(raw)],
-                                capture_output=True, text=True, timeout=upload_timeout, check=False)
-                        if upload.returncode or not upload.stdout.strip():
-                            raise DeploymentRefused('the Hana snapshot upload failed: ' + upload.stderr.strip())
-                        snapshot = upload.stdout.strip().splitlines()[-1]
-                        _ = hana_image.save(self.directory, hana_image.PendingImageRegistration(built.name, snapshot))
-                finally:
-                    raw.unlink(missing_ok=True)
-                with step('hana-image', 'waiting for the snapshot', self.settings_path):
-                    waited = self.admin.executor(self.execute)(
-                        [tool + '/bin/coldsnap', '--region', settings.region, 'wait',
-                         '--seconds-between-attempts', str(wait_interval),
-                         '--max-attempts', str(wait_attempts), snapshot],
-                        capture_output=True, text=True, timeout=upload_timeout, check=False)
-                    if waited.returncode:
-                        raise DeploymentRefused('the Hana snapshot wait failed: ' + waited.stderr.strip())
-                with step('hana-image', 'registering the image', self.settings_path):
-                    image = ledger.text(api.call(
-                        'register-image', '--name', built.name, '--description', description, '--architecture', 'x86_64',
-                        '--virtualization-type', 'hvm', '--ena-support', '--sriov-net-support', 'simple',
-                        '--boot-mode', built.boot_mode, '--imds-support', 'v2.0',
-                        '--root-device-name', settings.root_device_name, '--block-device-mappings',
-                        f'DeviceName={settings.root_device_name},Ebs={{SnapshotId={snapshot},VolumeType=gp3,DeleteOnTermination=true}}',
-                        '--tag-specifications', f'ResourceType=image,Tags=[{{{cost_tag}}}]'), 'ImageId')
-                    _ = api.call('wait', 'image-available', '--image-ids', image, timeout_s=upload_timeout)
-                images = ledger.rows(api.call('describe-images', '--image-ids', image), 'Images')
-            if len(images) != 1 or images[0].get('State') != 'available':
-                raise DeploymentRefused('the registered Hana image is not available')
-            if images[0].get('Description') != description:
-                raise DeploymentRefused('The registered Hana image lacks the matching guest digest. Build a fresh Hana image.')
-            path = hana_image.save(self.directory, hana_image.RegisteredImage(
-                built.name, ledger.text(images[0], 'ImageId'), ledger.text(images[0], 'OwnerId'),
-                settings.vpc_id, str(subnets[0]['id']), digest))
-        print(f'Hana image ready. The record is in {path}.')
-        return True
-
-    @staticmethod
-    def _refuse_hana_stack_instance(api: AwsCli, stack: str) -> None:
-        reply = api.call('describe-stack-resources', '--stack-name', stack, service='cloudformation')
-        if any(row.get('LogicalResourceId') == 'Instance' and row.get('ResourceType') == 'AWS::EC2::Instance'
-               for row in ledger.rows(reply, 'StackResources')):
-            raise DeploymentRefused('The existing Hana stack owns the instance. ' + HANA_DOWN_FIRST)
-
-    @staticmethod
-    def _hana_parameters_match(reply: dict[str, object], approved: dict[str, str], *, allow_previous: bool = False) -> bool:
-        try:
-            rows = ledger.rows(reply, 'Parameters')
-            values = {}
-            for row in rows:
-                key = ledger.text(row, 'ParameterKey')
-                value = row.get('ParameterValue')
-                if allow_previous and 'ParameterValue' not in row and row.get('UsePreviousValue') is True:
-                    value = approved.get(key)
-                values[key] = value
-            return len(rows) == len(approved) and values == approved
-        except ValueError:
-            return False
-
-    def _hana_stack_change(self, api: AwsCli, settings: DeploymentSettings, template: Path, parameters: dict[str, str],
-                           *, keep: str, scope: HanaSetupChange | HanaPolicyUpdate = HANA_SETUP_CHANGE) -> None:
-        """Change the Hana stack without replacing its box or disk."""
+        description = cpu_gate_image_description(tools)
         timeout = conf.read(self.settings_path).whole('stack_wait_timeout_s')
-        started = self.clock()
-        try:
-            stacks = ledger.rows(api.call('describe-stacks', '--stack-name', settings.stack_name,
-                                          service='cloudformation'), 'Stacks')
-        except AwsUnavailable as error:
-            if 'does not exist' not in str(error):
-                raise
-            stacks = ()
-        kind = 'UPDATE' if stacks else 'CREATE'
-        stack_target = settings.stack_name
-        policy_only = isinstance(scope, HanaPolicyUpdate)
-        stack_owned = isinstance(scope, HanaPolicyUpdate) and scope.ownership is HanaBoxOwnership.STACK
-        only_scaler = isinstance(scope, HanaPolicyUpdate) and (stack_owned or scope.only_scaler)
-        if policy_only:
-            if not stacks:
-                raise DeploymentRefused('The Hana stack is absent. The policy update requires an existing stack.')
-            if len(stacks) != 1:
-                raise DeploymentRefused('Expected one Hana stack for the policy update.')
-            stack = stacks[0]
-            outputs = self._stack_outputs(stack, require_outputs=True)
-            if any(outputs.get(key) != value for key, value in scope.resource_outputs.items()):
-                raise DeploymentRefused('Hana resource identities changed. Review the saved deployment.')
-            if not self._hana_parameters_match(stack, parameters):
-                raise DeploymentRefused('The live Hana stack parameters differ from the approved parameters.')
-            stack_target = ledger.text(stack, 'StackId')
-            if stack_owned and stack_target != settings.stack_name:
-                raise DeploymentRefused('The live Hana stack ID differs from the stack selected for the policy update.')
+        api = self._api(settings)
+        account = ledger.text(api.call('get-caller-identity', service='sts'), 'Account')
+        images = ledger.rows(api.call('describe-images', '--owners', 'self',
+            '--filters', 'Name=name,Values=' + name), 'Images')
+        if images and (len(images) != 1 or images[0].get('Description') != description):
+            raise DeploymentRefused('EC2 did not return one matching CPU gate image')
+        if images and images[0].get('State') in ('failed', 'error', 'invalid', 'deregistered'):
+            if not self.image_removal.allows(name, api.region):
+                raise DeploymentRefused(f'The failed CPU gate image needs {teardown.IMAGE_REMOVAL_OPTION} before retry.')
+            teardown.deregister_saved_image(api, ledger.text(images[0], 'ImageId'))
+            images = ()
+        if images:
+            snapshot = cpu_gate_snapshot(images[0], settings.root_device_name)
         else:
-            for stack in stacks:
-                if 'Outputs' in stack and any(row.get('OutputKey') in ('Instance', 'DataVolume')
-                                             for row in ledger.rows(stack, 'Outputs')):
-                    raise DeploymentRefused('The existing Hana stack owns the instance or data disk. ' + HANA_DOWN_FIRST)
-            if stacks:
-                self._refuse_hana_stack_instance(api, settings.stack_name)
-        values: list[dict[str, object]] = [
-            {'ParameterKey': key, 'UsePreviousValue': True} if policy_only
-            else {'ParameterKey': key, 'ParameterValue': value} for key, value in parameters.items()
-        ]
-        def validate(change: dict[str, object], wait_error: Exception | None = None) -> bool:
-            reason = str(change.get('StatusReason', '')).lower()
-            no_changes = change.get('Status') == 'FAILED' and any(
-                text in reason for text in ("didn't contain changes", 'no changes'))
-            if (only_scaler and no_changes and not change.get('NextToken')
-                    and change.get('Changes', []) == []):
-                print('The Hana scaler policy is current.')
-                return False
-            if policy_only and change.get('Status') == 'FAILED':
-                raise DeploymentRefused('CloudFormation failed to create the Hana policy change set.')
-            if no_changes:
-                return False
-            if wait_error is not None:
-                raise wait_error
-            if change.get('Status') != 'CREATE_COMPLETE':
-                raise AwsUnavailable('the Hana change set is not complete')
-            resources = tuple(ledger.mapping(item.get('ResourceChange')) for item in ledger.rows(change, 'Changes'))
-            replaced = [ledger.text(resource, 'LogicalResourceId') for resource in resources
-                        if resource.get('ResourceType') in ('AWS::EC2::Instance', 'AWS::EC2::Volume', 'AWS::EC2::VolumeAttachment')
-                        and (resource.get('Action') == 'Remove' or resource.get('Replacement') in ('True', 'Conditional'))]
-            if replaced:
-                refusal = 'hana-setup refuses replacement: ' + ', '.join(replaced)
-                if not policy_only:
-                    refusal += '; run deploy.py down --workload hana --approve-destroy first'
-                raise DeploymentRefused(refusal)
-            if policy_only and change.get('NextToken'):
-                raise DeploymentRefused('The Hana policy change set has more than one page.')
-            if policy_only and (not resources or only_scaler and len(resources) != 1):
-                raise DeploymentRefused('The Hana policy change set must contain exactly one scaler policy change.'
-                                         if resources else 'The Hana policy change set has no changes.')
-            if policy_only and any(
-                    resource.get('Action') != 'Modify'
-                    or resource.get('Replacement') != 'False'
-                    or (only_scaler and (resource.get('LogicalResourceId') != 'ScalerPolicy'
-                                        or resource.get('ResourceType') != 'AWS::IAM::ManagedPolicy'))
-                    or resource.get('ResourceType') not in ('AWS::IAM::ManagedPolicy', 'AWS::IAM::Policy',
-                        'AWS::IAM::RolePolicy', 'AWS::IAM::UserPolicy', 'AWS::IAM::GroupPolicy')
-                    for resource in resources):
-                raise DeploymentRefused('The Hana change set must contain only IAM policy modifications without replacement.')
-            if policy_only and not self._hana_parameters_match(change, parameters, allow_previous=only_scaler):
-                raise DeploymentRefused('The Hana policy change set parameters differ from the approved parameters.')
-            return True
-
-        if isinstance(self.mode, plan_run.PlanRun):
-            raise plan_run.unsupported('Hana plan uses read-only policy simulation')
-
-        name = 'hana-' + uuid4().hex
-        execution_requested = False
-        try:
-            _ = api.call('create-change-set', '--stack-name', stack_target, '--change-set-name', name,
-                         '--change-set-type', kind, '--template-body', 'file://' + str(template),
-                         '--capabilities', 'CAPABILITY_NAMED_IAM', '--parameters', json.dumps(values),
-                         service='cloudformation')
-            wait_error: Exception | None = None
-            try:
-                _ = api.call('wait', 'change-set-create-complete', '--stack-name', stack_target,
-                             '--change-set-name', name, service='cloudformation', timeout_s=timeout)
-            except (AwsUnavailable, subprocess.SubprocessError) as error:
-                wait_error = error
-            change = api.call('describe-change-set', '--stack-name', stack_target, '--change-set-name', name,
-                              *(['--no-paginate'] if policy_only else []), service='cloudformation')
-            if not validate(change, wait_error):
-                _ = self._discard_change_set(api, stack_target, name)
-                return
-            execute_api = self._api(settings, single_attempt=True) if policy_only else api
-            execution_requested = True
-            try:
-                _ = execute_api.call('execute-change-set', '--stack-name', stack_target, '--change-set-name', name,
-                                     service='cloudformation')
-            except AwsUnavailable as error:
-                if policy_only and aws_error_code(error, first_attempt_of='ExecuteChangeSet') in (
-                        'AccessDenied', 'AccessDeniedException', 'UnauthorizedOperation', 'ValidationError',
-                        'ChangeSetNotFound', 'ChangeSetNotFoundException', 'InvalidChangeSetStatus',
-                        'InsufficientCapabilities', 'InsufficientCapabilitiesException'):
-                    execution_requested = False
-                raise
-            _ = api.call('wait', 'stack-create-complete' if kind == 'CREATE' else 'stack-update-complete',
-                         '--stack-name', stack_target, service='cloudformation', timeout_s=timeout)
-            if stack_owned:
-                print('Hana policy update complete')
-        except (OSError, ValueError, AwsUnavailable, subprocess.SubprocessError) as error:
-            if policy_only or isinstance(error, DeploymentRefused):
-                leftover = self._discard_change_set(api, stack_target, name) if not execution_requested else ''
-                if isinstance(error, ValueError):
-                    raise DeploymentRefused(str(error) + leftover) from None
-                raise AwsUnavailable(str(error) + leftover) from None
-            if not isinstance(error, (AwsUnavailable, subprocess.SubprocessError)):
-                raise
-            tag = ('HanaDeployment', parameters['DeploymentId'])
-            lines = [str(error), *failed_stack_events(api, settings.stack_name, started)]
-            try:
-                stack_id = ''
-                if kind == 'CREATE':
-                    stacks = ledger.rows(api.call('describe-stacks', '--stack-name', settings.stack_name,
-                                                  service='cloudformation'), 'Stacks')
-                    if len(stacks) != 1 or stacks[0].get('StackStatus') not in ('ROLLBACK_COMPLETE', 'ROLLBACK_FAILED'):
-                        raise AwsUnavailable('CloudFormation did not confirm a terminal rollback. The saved setup remains.')
-                    stack_id = ledger.text(stacks[0], 'StackId')
-                ended = spot_end.end_boxes(api, tag, keep=keep)
-                if stack_id:
-                    _ = api.call('delete-stack', '--stack-name', stack_id, service='cloudformation')
-                    _ = api.call('wait', 'stack-delete-complete', '--stack-name', stack_id,
-                                 service='cloudformation', timeout_s=timeout)
-                    kept = retained.skipped_since(api, stack_id, started)
-                else:
-                    kept = retained.skipped_since(api, settings.stack_name, started, missing_ok=True)
-                retained.delete(api, kept, wait_s=timeout)
-            except (OSError, ValueError, AwsUnavailable, subprocess.SubprocessError, spot_end.SpotEndIncomplete) as end_error:
-                lines.append(f'The failed Hana change did not remove what it made. {end_error}')
-                raise AwsUnavailable('\n'.join(lines)) from None
-            lines.append(f'the failed Hana change ended {ended} Spot boxes and their requests, '
-                         + f'and deleted {len(kept.volumes)} disks and {len(kept.buckets)} buckets')
-            if kind == 'CREATE':
-                raise HanaCreateRolledBack('\n'.join(lines)) from None
-            raise AwsUnavailable('\n'.join(lines)) from None
-
-    def hana_down(self, *, approve_destroy: bool = False) -> bool:
-        """Delete Hana resources and close their charges."""
-        print('down --workload hana cancels the Spot request and terminates the Hana instance.')
-        print('It deletes the data disk, stack, and control bucket. This deletes their data.')
-        if not approve_destroy:
-            print('Run deploy.py down --workload hana --approve-destroy to remove the Hana box.')
-            return True
-        self._check_credentials()
-        path = self.directory / 'hana' / 'setup.json'
-        with self._require_hana_control('hana-down'):
-            self._refuse_hana_replacement()
-            if not path.exists():
-                print('down --workload hana: no Hana deployment is saved')
-                return True
-            saved = remote.read_record(path)
-            workload = conf.read_or_repository('hana_aws')
-            settings, _, _ = self._hana_inputs(workload)
-            if 'region' in saved:
-                settings = replace(settings, region=ledger.text(saved, 'region'))
-            api = self._api(settings)
-            timeout = conf.read(self.settings_path).whole('stack_wait_timeout_s')
-            tag = ('HanaDeployment', ledger.text(saved, 'deployment'))
-            direct = saved.get('version') == HANA_SETUP_VERSION
-            if direct and any(key in saved for key in ('pending_launch', 'pending_volume')):
-                lookup_timeout = workload.whole('intent_lookup_timeout_s')
-                interval = workload.whole('stop_poll_seconds')
-                if min(lookup_timeout, interval) <= 0:
-                    raise DeploymentRefused('Hana teardown requires positive values for intent_lookup_timeout_s and stop_poll_seconds.')
-                self._resolve_hana_intents(api, path, saved, lookup_timeout, interval)
-            volumes: frozenset[str] = self._hana_data_volumes(api, saved) if direct else frozenset()
-            kept = retained.in_stack(api, settings.stack_name) | retained.Retained(
-                frozenset((ledger.text(saved, 'data_volume'),)) if not direct and saved.get('data_volume') else frozenset(),
-                frozenset((ledger.text(saved, 'bucket'),)) if saved.get('bucket') else frozenset())
-            book = ledger.CostLedger(self.directory)
-            started = self._hana_setup_started(book, saved) if saved.get('requested') and not saved.get('instance') else None
-            with step('hana-down', 'ending the Hana Spot boxes', self.settings_path):
-                ended = (self._end_saved_hana_boxes(api, tag, saved, timeout) if direct
-                         else spot_end.end_boxes(api, tag, wait_s=timeout))
-                if not ended:
-                    print('hana-down: no live Hana instance remains.')
-            if direct:
-                with step('hana-down', 'deleting the Hana data disk', self.settings_path):
-                    retained.delete(api, retained.Retained(volumes), wait_s=timeout)
-            with step('hana-down', 'deleting the Hana stack', self.settings_path, hint='can take several minutes'):
-                _ = api.call('delete-stack', '--stack-name', settings.stack_name, service='cloudformation')
-                _ = api.call('wait', 'stack-delete-complete', '--stack-name', settings.stack_name,
-                             service='cloudformation', timeout_s=timeout)
-            if not direct:
-                with step('hana-down', 'checking for Spot boxes that the stack kept', self.settings_path):
-                    ended += spot_end.end_boxes(api, tag, wait_s=timeout)
-            with step('hana-down', 'deleting the Hana data disk and control bucket', self.settings_path):
-                if started is not None:
-                    deleted = retained.deleted_since(api, settings.stack_name, started)
-                    if deleted is None:
-                        print('down --workload hana: no deleted Hana stack since setup started')
-                    else:
-                        kept |= deleted
-                retained.delete(api, kept, wait_s=timeout)
-            spending = hana_spend.HanaSpending(book, self.settings_path, hana_spend.read_settings(workload))
-            now = int(self.clock())
-            compute = book.read_snapshot().hana_compute if book.path.exists() else []
-            if compute:
-                spending.reconcile(now, 'terminated', generation=max(row.generation for row in compute))
-            spending.confirm_storage_deleted(now)
-            for name in ('lifecycle.json', 'setup.json'):
-                (self.directory / 'hana' / name).unlink(missing_ok=True)
-        print(f'down --workload hana: done; {ended} Spot boxes ended; '
-              + f'{len(volumes | kept.volumes)} disks and {len(kept.buckets)} buckets deleted')
+            _ = self._guard()
+            snapshot = self._cpu_gate_upload(api, built, name, ledger.text(tools, 'revision'), timeout)
+        monthly = Decimal(cpu_gate_snapshot_bytes(api, snapshot)) / 2**30 * snapshot_monthly_rate(api, settings.region)
+        if images:
+            image = ledger.text(images[0], 'ImageId')
+        else:
+            image = ledger.text(api.call('register-image', '--name', name, '--description', description,
+                '--architecture', 'x86_64', '--virtualization-type', 'hvm', '--ena-support',
+                '--boot-mode', built.boot_mode, '--imds-support', 'v2.0',
+                '--root-device-name', settings.root_device_name, '--block-device-mappings',
+                f'DeviceName={settings.root_device_name},Ebs={{SnapshotId={snapshot},VolumeType=gp3,DeleteOnTermination=true}}'),
+                'ImageId')
+        self._record_cpu_gate_image(settings.region, image, image, name, (snapshot,))
+        self._record_cpu_snapshot_cost(settings.region, name, monthly)
+        _ = api.call('wait', 'image-available', '--image-ids', image, timeout_s=timeout)
+        _ = self._cpu_gate_source(api, settings, account, image, name, tools)
+        write_text_atomic(self.directory / CPU_GATE_IMAGE_STATE,
+                          json.dumps({'image': image, 'name': name, 'tools': tools}) + '\n')
         return True
 
-    def _resolve_hana_intents(self, api: AwsCli, path: Path, saved: dict[str, object], timeout: int, interval: int) -> None:
-        if 'pending_launch' in saved:
-            pending = PendingHanaLaunch.decode(saved['pending_launch'])
-            for _started in self._hana_check_times(timeout, interval):
-                reply = api.call('describe-instances', '--filters', f'Name=client-token,Values={pending.token}')
-                instances = [row for group in ledger.rows(reply, 'Reservations') for row in ledger.rows(group, 'Instances')]
-                if len(instances) > 1:
-                    raise DeploymentRefused('AWS returned multiple instances for the pending Hana launch. Teardown stopped.')
-                if not instances or not instances[0].get('SpotInstanceRequestId'):
-                    continue
-                request = ledger.text(instances[0], 'SpotInstanceRequestId')
-                try:
-                    requests = ledger.rows(api.call('describe-spot-instance-requests', '--spot-instance-request-ids', request),
-                                           'SpotInstanceRequests')
-                except AwsUnavailable as error:
-                    if 'InvalidSpotInstanceRequestID.NotFound' not in str(error):
-                        raise
-                    continue
-                if not any(row.get('SpotInstanceRequestId') == request for row in requests):
-                    continue
-                saved.update(instance=ledger.text(instances[0], 'InstanceId'), spot_request=request,
-                             instance_type=pending.instance_type, zone=pending.zone, subnet=pending.subnet)
-                del saved['pending_launch']
-                _save_hana_setup(path, saved)
-                break
-            else:
-                raise DeploymentRefused('AWS did not confirm the pending Hana launch. Run approved teardown again.')
-        if 'pending_volume' in saved:
-            token = ledger.text(saved, 'pending_volume')
-            deployment = ledger.text(saved, 'deployment')
-            for _started in self._hana_check_times(timeout, interval):
-                reply = api.call('describe-volumes', '--filters', f'Name=tag:HanaVolumeToken,Values={token}',
-                                 f'Name=tag:HanaDeployment,Values={deployment}')
-                volumes = ledger.rows(reply, 'Volumes')
-                if len(volumes) > 1:
-                    raise DeploymentRefused('AWS returned multiple disks for the pending Hana disk creation. Teardown stopped.')
-                if not volumes or volumes[0].get('State') == 'creating':
-                    continue
-                volume = ledger.text(volumes[0], 'VolumeId')
-                if saved.get('data_volume', volume) != volume:
-                    raise DeploymentRefused('The pending Hana disk differs from the saved disk. Teardown stopped.')
-                saved['data_volume'] = volume
-                del saved['pending_volume']
-                _save_hana_setup(path, saved)
-                break
-            else:
-                raise DeploymentRefused('AWS did not confirm the pending Hana disk creation. Run approved teardown again.')
-
-    @staticmethod
-    def _end_saved_hana_boxes(api: AwsCli, tag: tuple[str, str], saved: dict[str, object], timeout: int) -> int:
-        request = ledger.text(saved, 'spot_request') if saved.get('spot_request') else ''
-        if not saved.get('instance'):
-            print('hana-down: no saved instance ID. Checking the deployment tags.')
-        if not request:
-            print('hana-down: no saved Spot request ID. Checking the instance and deployment tags.')
-            if saved.get('instance'):
-                instance = ledger.text(saved, 'instance')
-                reply = api.call('describe-instances', '--filters', f'Name=instance-id,Values={instance}')
-                for reservation in ledger.rows(reply, 'Reservations'):
-                    for row in ledger.rows(reservation, 'Instances'):
-                        if row.get('InstanceId') == instance and row.get('SpotInstanceRequestId'):
-                            request = ledger.text(row, 'SpotInstanceRequestId')
-        if request:
-            try:
-                rows = ledger.rows(api.call('describe-spot-instance-requests', '--spot-instance-request-ids', request),
-                                   'SpotInstanceRequests')
-                if any(row.get('SpotInstanceRequestId') == request and row.get('State') in spot_end.LIVE_REQUEST_STATES
-                       for row in rows):
-                    _ = api.call('cancel-spot-instance-requests', '--spot-instance-request-ids', request)
-                else:
-                    print('hana-down: the saved Spot request is already closed or gone.')
-            except AwsUnavailable as error:
-                if 'InvalidSpotInstanceRequestID.NotFound' not in str(error):
-                    raise
-                print('hana-down: the saved Spot request is already gone.')
-        ended = spot_end.end_boxes(api, tag, wait_s=timeout)
-        if not request:
-            return ended
-        # Check the exact request too. Its replacement instances can lack deployment tags.
-        reply = api.call('describe-instances', '--filters', f'Name=spot-instance-request-id,Values={request}',
-                         'Name=instance-state-name,Values=' + spot_end.LIVE_BOX_STATES)
-        remaining = {ledger.text(row, 'InstanceId') for group in ledger.rows(reply, 'Reservations')
-                     for row in ledger.rows(group, 'Instances') if row.get('SpotInstanceRequestId') == request}
-        if saved.get('instance'):
-            instance = ledger.text(saved, 'instance')
-            reply = api.call('describe-instances', '--filters', f'Name=instance-id,Values={instance}',
-                             'Name=instance-state-name,Values=' + spot_end.LIVE_BOX_STATES)
-            if any(row.get('InstanceId') == instance for group in ledger.rows(reply, 'Reservations')
-                   for row in ledger.rows(group, 'Instances')):
-                remaining.add(instance)
-        if remaining:
-            instances = sorted(remaining)
-            _ = api.call('terminate-instances', '--instance-ids', *instances)
-            _ = api.call('wait', 'instance-terminated', '--instance-ids', *instances, timeout_s=timeout)
-        try:
-            rows = ledger.rows(api.call('describe-spot-instance-requests', '--spot-instance-request-ids', request),
-                               'SpotInstanceRequests')
-        except AwsUnavailable as error:
-            if 'InvalidSpotInstanceRequestID.NotFound' not in str(error):
-                raise
-            rows = ()
-        if any(row.get('SpotInstanceRequestId') == request and row.get('State') in spot_end.LIVE_REQUEST_STATES
-               for row in rows):
-            raise spot_end.SpotEndIncomplete('The saved Hana Spot request remains open.')
-        return ended + len(remaining)
-
-    @staticmethod
-    def _hana_data_volumes(api: AwsCli, saved: dict[str, object]) -> frozenset[str]:
-        if saved.get('data_volume'):
-            return frozenset((ledger.text(saved, 'data_volume'),))
-        print('hana-down: no saved data disk ID.')
-        if not saved.get('instance'):
-            return frozenset()
-        # Recover a disk when AWS created it before setup saved the ID.
-        reply = api.call('describe-volumes', '--filters', 'Name=tag:HanaData,Values=true',
-                         'Name=tag:HanaDeployment,Values=' + ledger.text(saved, 'deployment'))
-        return frozenset(ledger.text(row, 'VolumeId') for row in ledger.rows(reply, 'Volumes'))
-
-    def _hana_inputs(self, workload: conf.ConfigRead | None = None) -> tuple[DeploymentSettings, dict[str, str], bytes]:
-        """Share the existing deployment validation and use only Hana sizes and prices."""
-        if workload is None:
-            workload = conf.read_or_repository('hana_aws')
-        limits = hana_spend.read_settings(workload)
-        # Empty identity values are allowed here; text() refuses an empty value.
-        present = workload.values('ami_id', 'ami_owner_id', 'vpc_id', 'subnet_id')
-        names = {key: workload.text(key) for key in ('stack_name', 'availability_zone')}
-        names.update({key: present.get(key, '') for key in ('ami_id', 'ami_owner_id', 'vpc_id', 'subnet_id')})
-        registered = hana_image.saved(self.directory)
-        if isinstance(registered, hana_image.RegisteredImage):
-            # Configured values win; the saved registration keeps cloud identities out of the repository.
-            for key, value in (('ami_id', registered.image), ('ami_owner_id', registered.owner),
-                               ('vpc_id', registered.vpc), ('subnet_id', registered.subnet)):
-                names[key] = names[key] or value
-        if not all(names.values()):
-            raise DeploymentRefused('Configure the reviewed Hana image, owner, VPC, and subnet before prepare')
-        settings = replace(read_deployment_settings(self.settings_path), **names,
-            region=limits.region, timeout_s=workload.whole('aws_timeout_s'))
-        if settings.stack_name == conf.read(self.settings_path).text('stack_name'):
-            raise DeploymentRefused('The Hana stack must differ from the gate stack')
-        if not settings.availability_zone.startswith(settings.region):
-            raise DeploymentRefused('The Hana zone must belong to its region')
-        identity_path = self.directory / 'hana' / 'setup.json'
-        saved = remote.read_record(identity_path) if identity_path.exists() else {}
-        identity = ledger.text(saved, 'deployment') if saved else uuid4().hex
-        if saved and saved.get('stack') != settings.stack_name:
-            raise DeploymentRefused('The saved Hana stack differs; review replacement before setup')
-        parameters = {
-            'DeploymentId': identity, 'Image': settings.ami_id, 'InstanceType': limits.instance_type,
-            'FallbackInstanceTypes': ','.join(limits.fallback_instance_types),
-            'AvailabilityZone': settings.availability_zone, 'VpcId': settings.vpc_id, 'SubnetId': settings.subnet_id,
-            'RootDevice': settings.root_device_name, 'RootGiB': str(limits.root_gib), 'DataGiB': str(limits.data_gib),
-            'SpotMaxPrice': str(limits.spot_max_usd_per_hour), 'ScalerUser': settings.scaler_user_name,
+    def _print_registered_cpu_images(self, settings: DeploymentSettings, current_tools: dict[str, object]) -> None:
+        path = self.directory / 'gate-deployment.json'
+        deployment = remote.read_record(path) if path.exists() else {}
+        rows = ledger.rows(deployment, 'regions') if 'regions' in deployment else ()
+        copies = {
+            ledger.text(row, 'region'): (ledger.text(row, 'cpu_image'),
+                                        deployment.get('cpu_gate_packages') == current_tools['packages'])
+            for row in rows if row.get('cpu_image')
         }
-        return settings, parameters, HANA_TEMPLATE.read_bytes()
+        registration = self.directory / CPU_GATE_IMAGE_STATE
+        if registration.exists():
+            registered = remote.read_record(registration)
+            copies[settings.region] = (ledger.text(registered, 'image'), registered.get('tools') == current_tools)
+        regions = gate_regions(settings.region)
+        statuses: dict[str, str | None] = {}
+        first_error: AwsUnavailable | OSError | ValueError | subprocess.SubprocessError | None = None
+        if copies:
+            api = self._api(settings)
+            for region in regions:
+                if region in copies:
+                    image, packages_match = copies[region]
+                    try:
+                        available = cpu_gate_image_available(api.in_region(region), image)
+                    except (AwsUnavailable, OSError, ValueError, subprocess.SubprocessError) as error:
+                        statuses[region] = None
+                        if first_error is None:
+                            first_error = error
+                        continue
+                    if not packages_match:
+                        statuses[region] = CPU_GATE_PACKAGES_DIFFER
+                    elif available:
+                        statuses[region] = ''
+        print_cpu_gate_images(regions, statuses)
+        if first_error is not None:
+            raise first_error
 
-    def _hana_output(self) -> Deployment:
-        """Use separate preparation files with the existing deployment helper."""
-        child = Deployment(self.settings_path, self.directory, self.output / 'hana',
-            execute=self.execute, clock=self.clock, pause=self.pause, notify=self.notify)
-        child.admin = self.admin
-        return child
+    def _cpu_gate_upload(self, api: AwsCli, built: hana_image.BuiltImage, name: str, revision: str, timeout: int) -> str:
+        path = self.directory / 'regional-images.json'
+        records = remote.read_record(path) if path.exists() else {}
+        identity = f'{api.region}:upload:{name}'
+        row = ledger.mapping(records.get(identity, {'region': api.region, 'cpu_gate': True, 'upload': name}))
+        records[identity] = row
+        write_text_atomic(path, json.dumps(records, sort_keys=True) + '\n')
+        snapshots: list[dict[str, object]] = []
+        for candidate in teardown.cpu_upload_snapshots(api, name):
+            snapshot = ledger.text(candidate, 'SnapshotId')
+            if candidate.get('State') == 'completed' or (candidate.get('State') == 'pending' and row.get('submitted') == snapshot):
+                snapshots.append(candidate)
+            elif candidate.get('State') in ('pending', 'error'):
+                if not self.image_removal.allows(name, api.region):
+                    raise DeploymentRefused(f'The interrupted CPU gate upload needs {teardown.IMAGE_REMOVAL_OPTION} before retry.')
+                teardown.delete_saved_snapshot(api, snapshot)
+            else:
+                raise DeploymentRefused('EC2 returned an unexpected CPU gate snapshot state')
+        if snapshots:
+            if len(snapshots) != 1:
+                raise DeploymentRefused('EC2 returned more than one submitted CPU gate snapshot')
+            snapshot = ledger.text(snapshots[0], 'SnapshotId')
+        else:
+            pin = 'github:NixOS/nixpkgs/' + revision
+            nix = ('nix', '--extra-experimental-features', 'nix-command flakes')
+            self.output.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(prefix='cpu-gate-image-', dir=self.output) as folder:
+                raw = Path(folder) / 'image.raw'
+                _ = self.execute([*nix, 'shell', pin + '#qemu_kvm', '--command', 'qemu-img', 'convert',
+                    '-f', built.source_format, '-O', 'raw', str(built.file), str(raw)],
+                    capture_output=True, text=True, timeout=timeout, check=True)
+                tool = self.execute([*nix, 'build', '--no-link', '--print-out-paths', pin + '#coldsnap'],
+                    capture_output=True, text=True, timeout=timeout, check=True).stdout.strip()
+                upload = self.admin.executor(self.execute)([tool + '/bin/coldsnap', '--region', api.region,
+                    'upload', '--no-progress', '--omit-zero-blocks', '--description', name, str(raw)],
+                    capture_output=True, text=True, timeout=timeout, check=False)
+                if upload.returncode or not re.fullmatch(r'snap-[0-9a-f]+', upload.stdout.strip()):
+                    raise DeploymentRefused('The CPU gate snapshot upload failed: ' + upload.stderr.strip())
+                snapshot = upload.stdout.strip()
+                row['submitted'] = snapshot
+                write_text_atomic(path, json.dumps(records, sort_keys=True) + '\n')
+        _ = api.call('wait', 'snapshot-completed', '--snapshot-ids', snapshot, timeout_s=timeout)
+        return snapshot
+
+    @staticmethod
+    def _cpu_gate_source(api: AwsCli, settings: DeploymentSettings, account: str, image: str,
+                         name: str, tools: dict[str, object]) -> dict[str, object]:
+        if api.region != settings.region:
+            raise DeploymentRefused('Read the CPU gate source image in its registration region')
+        rows = ledger.rows(api.call('describe-images', '--image-ids', image, '--owners', 'self'), 'Images')
+        if (len(rows) != 1 or rows[0].get('ImageId') != image or rows[0].get('OwnerId') != account
+                or rows[0].get('State') != 'available' or rows[0].get('Name') != name
+                or rows[0].get('Description') != cpu_gate_image_description(tools)):
+            raise DeploymentRefused('EC2 did not confirm the registered CPU gate image')
+        return rows[0]
+
+    def _record_cpu_gate_image(self, region: str, source: str, image: str, release: str,
+                               snapshots: tuple[str, ...]) -> None:
+        path = self.directory / 'regional-images.json'
+        saved = remote.read_record(path) if path.exists() else {}
+        identity = region + ':' + source
+        row: dict[str, object] = {'region': region, 'image': image, 'cpu_gate': True, 'release': release}
+        if identity in saved:
+            previous = ledger.mapping(saved[identity])
+            if previous.get('image') and previous['image'] != image:
+                saved[f"{identity}:{ledger.text(previous, 'image')}"] = previous
+        for key, value in list(saved.items()):
+            alias = ledger.mapping(value)
+            if alias.get('region') == region and alias.get('image') == image:
+                del saved[key]
+                snapshots = tuple(dict.fromkeys((*snapshots, *cast(list[str], alias.get('snapshots', [])))))
+        if snapshots:
+            row['snapshots'] = list(snapshots)
+        if region == CPU_GATE_IMAGE_REGION:
+            _ = saved.pop(f'{region}:upload:{release}', None)
+        saved[identity] = row
+        write_text_atomic(path, json.dumps(saved, sort_keys=True) + '\n')
+
+    def _record_cpu_snapshot_cost(self, region: str, release: str, monthly: Decimal) -> None:
+        teardown.record_cpu_snapshot_costs(self.directory, self.clock, {
+            teardown.cpu_snapshot_cost_name(region, release): monthly,
+        }, pause=self.pause)
 
     def _write_preparation(self, settings: DeploymentSettings, parameters: dict[str, str], template: bytes,
                            decision: ledger.SpendingAllowed, resources: tuple[ledger.PricedResource, ...] = ()) -> PreparedDeployment:
@@ -2123,19 +913,18 @@ class Deployment:
 
     def prepare(self) -> PreparedDeployment:
         admin_secrets.refuse_plain_admin(self.settings_path)
-        with self._require_hana_control('prepare'):
-            settings = read_deployment_settings(self.settings_path)
-            now = int(self.clock())
-            notification = read_budget_notification_address(self.settings_path)
-            parameters = self._parameters(settings, notification)
-            book = ledger.CostLedger(self.directory)
-            state = book.read_snapshot() if book.path.exists() else ledger.LedgerEvidence()
-            resources = state.inventories[-1].resources if state.inventories else ()
-            if not state.inventories:
-                book.record_inventory(ledger.ResourceInventory(now, resources, 'Budget foundation', builder_removed=True))
-            decision = self._guard()
-            template = TEMPLATE.read_bytes()
-            return self._write_preparation(settings, parameters, template, decision, resources)
+        settings = read_deployment_settings(self.settings_path)
+        now = int(self.clock())
+        notification = read_budget_notification_address(self.settings_path)
+        parameters = self._parameters(settings, notification)
+        book = ledger.CostLedger(self.directory)
+        state = book.read_snapshot() if book.path.exists() else ledger.LedgerEvidence()
+        resources = state.inventories[-1].resources if state.inventories else ()
+        if not state.inventories:
+            book.record_inventory(ledger.ResourceInventory(now, resources, 'Budget foundation', builder_removed=True))
+        decision = self._guard()
+        template = TEMPLATE.read_bytes()
+        return self._write_preparation(settings, parameters, template, decision, resources)
 
     def _stack(self, settings: DeploymentSettings, *, require_outputs: bool = False) -> dict[str, str]:
         try:
@@ -2168,7 +957,7 @@ class Deployment:
                 raise DeploymentRefused('stack output values must contain text')
             outputs[ledger.text(item, 'OutputKey')] = value
         if require_outputs and not outputs:
-            raise DeploymentRefused('The existing Hana stack has no outputs. Reconcile it before setup.')
+            raise DeploymentRefused('The existing stack has no outputs. Reconcile it before setup.')
         return outputs
 
     def _validate_inputs(self, settings: DeploymentSettings) -> None:
@@ -2215,6 +1004,8 @@ class Deployment:
         return AwsUnavailable('\n'.join(lines).replace(notification, '<notification address>'))
 
     def _update_stack(self, settings: DeploymentSettings, parameters: dict[str, str]) -> None:
+        from scripts.aws_target import cloud_gate
+
         api = self._api(settings)
         stack_id = ledger.text(deployment_record(self.directory), 'stack_id')
         _ = self._stack(settings)
@@ -2225,7 +1016,11 @@ class Deployment:
         if (self.directory / 'gate-deployment.json').exists():
             template = ledger.mapping(cast(object, json.loads(TEMPLATE.read_text())))
             values.extend({'ParameterKey': key, 'UsePreviousValue': True}
-                          for key in ledger.mapping(template['Parameters']) if key.startswith('Gate') or key == 'EnableGates')
+                          for key in ledger.mapping(template['Parameters'])
+                          if (key.startswith('Gate') or key == 'EnableGates') and key != 'GateImageReadRegions')
+            # Older stacks have no previous value for this parameter.
+            values.append({'ParameterKey': 'GateImageReadRegions',
+                           'ParameterValue': _gate_image_read_regions(_gate_spot_candidate_regions(cloud_gate.settings()))})
         name = 'update-' + uuid4().hex
         started = self.clock()
         change: dict[str, object] = {}
@@ -2351,12 +1146,11 @@ class Deployment:
             preflight['at'] = int(self.clock())
             write_text_atomic(self.output / 'preflight.json', json.dumps(preflight, sort_keys=True) + '\n')
 
-    def _authorize(self, approve_resources: bool) -> None:
+    def _require_resource_approval(self, approve_resources: bool) -> None:
         if isinstance(self.mode, plan_run.PlanRun):
             raise plan_run.unsupported('this command requires approved setup')
         if not approve_resources:
             raise DeploymentRefused('the user must pass --approve-resources at their terminal')
-        self._check_credentials()
 
     def _check_credentials(self) -> None:
         admin_secrets.refuse_plain_admin(self.settings_path)
@@ -2369,8 +1163,9 @@ class Deployment:
 
 
     def apply(self, *, approve_resources: bool = False) -> dict[str, str]:
-        self._authorize(approve_resources)
-        with self._require_account_stack('apply'), self._require_hana_control('apply'):
+        self._require_resource_approval(approve_resources)
+        with self._require_account_stack('apply'):
+            self._check_credentials()
             settings, parameters = self._load(read_budget_notification_address(self.settings_path))
             stack = self._stack(settings)
             previous_path = self.directory / 'deployment.json'
@@ -2479,26 +1274,51 @@ class Deployment:
             raise DeploymentRefused('the scaler key works; IAM could not remove every old key') from None
 
 
+    def remove_hana_snapshots(self, *, approve_destroy: bool = False) -> None:
+        self._check_credentials()
+        settings = read_deployment_settings(self.settings_path)
+        teardown.remove_old_hana_snapshots(self._api(settings), approve_destroy=approve_destroy)
+
     def remove_images(self, *, approve_destroy: bool = False) -> bool:
         """Boot gates from the official image and delete the saved gate and former builder images."""
         if not approve_destroy:
             print(teardown.IMAGES_DRY_RUN)
             return True
-        self._check_credentials()
-        settings = read_deployment_settings(self.settings_path)
         with self._require_account_stack('remove-images'):
+            self._check_credentials()
+            settings = read_deployment_settings(self.settings_path)
             api = self._api(settings)
             deployment = gate_deployment(self.directory / 'gate-deployment.json', settings.region)
             home = ledger.rows(deployment, 'regions')[0]
+            teardown.remember_deployed_cpu_images(self.directory, deployment, settings.region)
+            image_path = self.directory / 'regional-images.json'
+            records = remote.read_record(image_path) if image_path.exists() else {}
+            home_cpu = str(home.get('cpu_image', ''))
+            home_image = ledger.text(home, 'image')
+            home_images: set[str] = set()
+            for value in records.values():
+                row = ledger.mapping(value)
+                if row.get('cpu_gate') is True and row.get('region') == settings.region and row.get('image'):
+                    if self.image_removal.allows(teardown.saved_image_name(api, row), api.region):
+                        home_images.add(ledger.text(row, 'image'))
+            switch_home = home_image != settings.ami_id and self.image_removal.allows(
+                teardown.saved_image_name(api, {'image': home_image}), api.region)
             stack_id = ledger.text(deployment_record(self.directory), 'stack_id')
             body = api.call('get-template', '--stack-name', stack_id, service='cloudformation')['TemplateBody']
             template_body = ledger.mapping(cast(object, json.loads(body))) if isinstance(body, str) else ledger.mapping(body)
             image_policy = ledger.mapping(ledger.mapping(ledger.mapping(
                 ledger.mapping(template_body['Resources'])['GateScalerPolicy'])['Properties'])['PolicyDocument'])
-            statements = [row for row in ledger.rows(image_policy, 'Statement') if row.get('Sid') != 'GateImageTransition']
+            statements: list[dict[str, object]] = []
+            for row in ledger.rows(image_policy, 'Statement'):
+                if row.get('Sid') == 'GateImageTransition':
+                    image = ledger.text(ledger.mapping(row['Resource']), 'Fn::Sub').rsplit('/', 1)[1]
+                    if switch_home and image == home_image or self.image_removal.allows(
+                            teardown.saved_image_name(api, {'image': image}), api.region):
+                        continue
+                statements.append(row)
             template = self.output / 'gate-image-template.json'
             self.output.mkdir(parents=True, exist_ok=True)
-            if home.get('image') != settings.ami_id:
+            if switch_home:
                 # Keep the old image launchable until gate-deployment.json names the official image.
                 image_policy['Statement'] = [*statements, {
                     'Sid': 'GateImageTransition', 'Effect': 'Allow', 'Action': ['ec2:RunInstances'],
@@ -2515,38 +1335,54 @@ class Deployment:
                           hint='can take several minutes'):
                     self._gate_change(api, stack_id, template, changes)
                 home.update(image=settings.ami_id, version=self._stack(settings)['GateLaunchVersion'])
+            if home_cpu in home_images or switch_home:
+                if home_cpu in home_images:
+                    _ = home.pop('cpu_image')
                 write_text_atomic(self.directory / 'gate-deployment.json', json.dumps(deployment, sort_keys=True) + '\n')
-            if image_policy.get('Statement') != statements:
+            if image_policy.get('Statement') != statements or home_images:
                 image_policy['Statement'] = statements
                 write_text_atomic(template, json.dumps(template_body))
                 stack = ledger.rows(api.call('describe-stacks', '--stack-name', stack_id,
                                             service='cloudformation'), 'Stacks')[0]
-                changes = [{'ParameterKey': ledger.text(row, 'ParameterKey'), 'UsePreviousValue': True}
-                           for row in ledger.rows(stack, 'Parameters')]
+                changes = []
+                for row in ledger.rows(stack, 'Parameters'):
+                    key = ledger.text(row, 'ParameterKey')
+                    if home_images and key == 'GateRegionImages':
+                        arns = str(row.get('ParameterValue', '')).split(',')
+                        changes.append({'ParameterKey': key, 'ParameterValue': ','.join(
+                            arn for arn in arns if not any(
+                                arn.endswith(f':ec2:{settings.region}::image/{image}') for image in home_images))})
+                    else:
+                        changes.append({'ParameterKey': key, 'UsePreviousValue': True})
                 with step('remove-images', 'removing the old image permission', self.settings_path,
                           hint='can take several minutes'):
                     self._gate_change(api, stack_id, template, changes)
             try:
                 with step('remove-images', 'deleting the gate image and its snapshot', self.settings_path):
-                    removed = teardown.remove_gate_images(api, self.directory, self.clock)
+                    removed_cpu = teardown.remove_regional_images(api, self.directory, teardown.HomeCpuImages(),
+                                                                  self.image_removal)
+                    removed = teardown.remove_gate_images(api, self.directory, self.clock, self.image_removal)
                     if isinstance(removed, teardown.GateImageRemovalRefused):
                         raise DeploymentRefused(removed.reason)
+                    removed = removed or removed_cpu
             except DeploymentRefused as error:
                 print('remove-images: refused: ' + self.admin.redact(str(error)))
                 return False
             with step('remove-images', 'deleting the former builder image and its snapshot', self.settings_path):
-                removed = teardown.remove_builder_image(api, self.directory) or removed
-        print('remove-images: done; gates boot from the official image and no saved image remains' if removed
-              else 'remove-images: nothing to remove; gates boot from the official image')
+                removed = teardown.remove_builder_image(api, self.directory, self.image_removal) or removed
+        status = 'done' if removed else 'nothing to remove'
+        print(f'remove-images: {status}')
         return True
 
-    def _gate_change(self, api: AwsCli, stack_id: str, template: Path, changes: list[dict[str, object]]) -> None:
+    def _gate_change(self, api: AwsCli, stack_id: str, template: Path | None,
+                     changes: list[dict[str, object]]) -> None:
         name = 'gate-' + uuid4().hex
         executed = False
+        template_option = ('--use-previous-template',) if template is None else ('--template-body', 'file://' + str(template))
         try:
             print('cloud-gate: preparing the stack change (about 1 minute)', flush=True)
             _ = api.call('create-change-set', '--stack-name', stack_id, '--change-set-name', name,
-                         '--change-set-type', 'UPDATE', '--template-body', 'file://' + str(template),
+                         '--change-set-type', 'UPDATE', *template_option,
                          '--capabilities', 'CAPABILITY_NAMED_IAM', '--parameters', json.dumps(changes),
                          service='cloudformation')
             try:
@@ -2565,9 +1401,13 @@ class Deployment:
                     raise DeploymentRefused(f"The gate change set is {change.get('Status')}: {change.get('StatusReason', 'no reason given')}")
                 for item in ledger.rows(change, 'Changes'):
                     resource = ledger.mapping(item['ResourceChange'])
-                    if not ledger.text(resource, 'LogicalResourceId').startswith('Gate'):
+                    name_in_stack = ledger.text(resource, 'LogicalResourceId')
+                    if template is None and (name_in_stack != 'GateScalerPolicy' or resource.get('Action') != 'Modify'
+                                             or resource.get('Replacement', 'False') != 'False'):
+                        raise DeploymentRefused('The CPU trial change must only modify GateScalerPolicy')
+                    if not name_in_stack.startswith('Gate'):
                         raise DeploymentRefused('The gate change set changes a Rust resource')
-                    print(f"cloud-gate: {resource.get('Action', 'Change')} {ledger.text(resource, 'LogicalResourceId')}", flush=True)
+                    print(f"cloud-gate: {resource.get('Action', 'Change')} {name_in_stack}", flush=True)
                 _ = api.call('execute-change-set', '--stack-name', stack_id, '--change-set-name', name,
                              service='cloudformation')
                 executed = True
@@ -2581,14 +1421,16 @@ class Deployment:
                     for event in reversed(events):
                         if str(event.get('ResourceStatus', '')).endswith('_FAILED'):
                             failure = event.get('ResourceStatusReason', 'no reason given')
-                            print(f"cloud-gate: {event.get('LogicalResourceId')} {event.get('ResourceStatus')}: {failure}", flush=True)
+                            line = f"{event.get('LogicalResourceId')} {event.get('ResourceStatus')}: {failure}"
+                            print('cloud-gate: ' + self.admin.redact(line), flush=True)
                     raise
         finally:
             if not executed:
                 _ = self._discard_change_set(api, stack_id, name)
 
     def regional_image(self, api: AwsCli, settings: DeploymentSettings, region: str,
-                       *, home_image: dict[str, object] | None = None) -> str:
+                       *, home_image: dict[str, object] | None = None,
+                       cpu_snapshot_monthly: Decimal | None = None) -> str:
         """Find the matching release or retain a copied image for recovery."""
         target = api.in_region(region)
         source = home_image
@@ -2597,10 +1439,17 @@ class Deployment:
             if isinstance(self.mode, plan_run.PlanRun) and not sources:
                 raise DeploymentRefused('EC2 did not return the configured home gate image.')
             source = sources[0]
+        name = ledger.text(source, 'Name')
+        cpu_gate = name.startswith(CPU_GATE_IMAGE_PREFIX)
         images = ledger.rows(target.call('describe-images', '--owners', ledger.text(source, 'OwnerId'),
-            '--filters', 'Name=name,Values=' + ledger.text(source, 'Name'), 'Name=state,Values=available'), 'Images')
+            '--filters', 'Name=name,Values=' + name, 'Name=state,Values=available'), 'Images')
         if images:
-            return ledger.text(images[0], 'ImageId')
+            image = ledger.text(images[0], 'ImageId')
+            if cpu_gate and not isinstance(self.mode, plan_run.PlanRun):
+                self._record_cpu_gate_image(region, settings.ami_id, image, name, teardown.image_snapshots(images[:1]))
+                if cpu_snapshot_monthly is not None:
+                    self._record_cpu_snapshot_cost(region, name, cpu_snapshot_monthly)
+            return image
         path = self.directory / 'regional-images.json'
         saved = remote.read_record(path) if path.exists() else {}
         identity = region + ':' + settings.ami_id
@@ -2612,15 +1461,86 @@ class Deployment:
             if len(matches) != 1 or matches[0].get('ImageId') != image or matches[0].get('State') != 'available':
                 raise plan_run.unsupported('the saved regional gate image is unavailable')
             return image
-        if identity not in saved:
+        row: dict[str, object] = ledger.mapping(saved.get(identity, {'region': region}))
+        if cpu_gate and 'image' in row:
+            if not row.get('copy_failed'):
+                try:
+                    matches = ledger.rows(target.call('describe-images', '--image-ids', ledger.text(row, 'image')), 'Images')
+                except AwsUnavailable as error:
+                    if aws_error_code(error, operation='DescribeImages') != 'InvalidAMIID.NotFound':
+                        raise
+                    row.update(copy_failed=True, deregistered=True)
+                else:
+                    if matches and matches[0].get('State') in ('failed', 'error', 'invalid', 'deregistered'):
+                        row['copy_failed'] = True
+                if row.get('copy_failed'):
+                    write_text_atomic(path, json.dumps(saved, sort_keys=True) + '\n')
+            if row.get('copy_failed'):
+                if not teardown.remove_saved_image(target, path, saved, identity, teardown.AllSavedImages(),
+                                                   self.image_removal):
+                    raise DeploymentRefused(f'The failed CPU gate copy in {region} needs '
+                                            + f'{teardown.IMAGE_REMOVAL_OPTION} before retry.')
+                teardown.record_cpu_snapshot_costs(self.directory, self.clock, {}, pause=self.pause)
+                row = {'region': region}
+        if 'image' not in row:
+            tag: tuple[str, ...] = ()
+            token = sha256(identity.encode()).hexdigest()
+            if cpu_gate:
+                if cpu_snapshot_monthly is None:
+                    raise DeploymentRefused('The CPU gate snapshot price is missing')
+                evidence = self._guard().evidence
+                if not isinstance(evidence.costs, ledger.CostEstimate) or not isinstance(evidence.policy, SpendingSettings):
+                    raise DeploymentRefused('The CPU gate copy needs current spending evidence')
+                monthly = evidence.costs.monthly.usd + evidence.reserved_monthly_fixed_usd + cpu_snapshot_monthly
+                if monthly >= evidence.policy.monthly_limit_usd:
+                    raise DeploymentRefused(f'monthly_limit: CPU gate copy in {region} would reach the monthly spending limit')
+                token = str(row.setdefault('copy_token', uuid4().hex))
+                row.update(cpu_gate=True, release=name)
+                saved[identity] = row
+                write_text_atomic(path, json.dumps(saved, sort_keys=True) + '\n')
+                tag = ('--tag-specifications', *(
+                    f'ResourceType={kind},Tags=[{{Key={teardown.CPU_GATE_COPY_TAG},Value={token}}}]'
+                    for kind in ('image', 'snapshot')))
             copied = target.call('copy-image', '--source-region', settings.region, '--source-image-id', settings.ami_id,
-                '--name', ledger.text(source, 'Name'), '--client-token', sha256(identity.encode()).hexdigest())
-            saved[identity] = {'region': region, 'image': ledger.text(copied, 'ImageId')}
+                '--name', name, '--client-token', token, *tag)
+            row['image'] = ledger.text(copied, 'ImageId')
+            saved[identity] = row
             write_text_atomic(path, json.dumps(saved, sort_keys=True) + '\n')
-        image = ledger.text(ledger.mapping(saved[identity]), 'image')
+        image = ledger.text(row, 'image')
+        if cpu_gate and cpu_snapshot_monthly is not None:
+            self._record_cpu_snapshot_cost(region, name, cpu_snapshot_monthly)
         _ = target.call('wait', 'image-available', '--image-ids', image,
                        timeout_s=conf.read(self.settings_path).whole('stack_wait_timeout_s'))
         return image
+
+    def _cpu_gate_images(self, api: AwsCli, settings: DeploymentSettings, regions: tuple[str, ...],
+                         account: str, revision: str, values: conf.ConfigRead) -> dict[str, str]:
+        try:
+            registered = remote.read_record(self.directory / CPU_GATE_IMAGE_STATE)
+        except FileNotFoundError:
+            return {}
+        tools = ledger.mapping(registered['tools'])
+        if tools != {'revision': revision, 'packages': list(values.words('packages'))}:
+            return {}
+        if settings.region != CPU_GATE_IMAGE_REGION:
+            raise DeploymentRefused('Deploy the CPU gate image from us-east-2')
+        image = ledger.text(registered, 'image')
+        source = self._cpu_gate_source(api, settings, account, image, ledger.text(registered, 'name'), tools)
+        snapshot = cpu_gate_snapshot(source, settings.root_device_name)
+        monthly: dict[str, Decimal] = {}
+        if not isinstance(self.mode, plan_run.PlanRun):
+            root_gib = ledger.nonnegative_integer(ledger.mapping(ledger.rows(source, 'BlockDeviceMappings')[0]['Ebs']),
+                                                  'VolumeSize')
+            if root_gib > values.whole('root_gib'):
+                raise DeploymentRefused('The CPU gate image disk exceeds the gate root disk size')
+            monthly = check_cpu_gate_copy_cost(api, snapshot, regions)
+            name = ledger.text(source, 'Name')
+            self._record_cpu_gate_image(settings.region, image, image, name, (snapshot,))
+            self._record_cpu_snapshot_cost(settings.region, name, monthly[settings.region])
+        cpu_settings = replace(settings, ami_id=image)
+        return {settings.region: image, **{
+            region: self.regional_image(api, cpu_settings, region, home_image=source,
+                                        cpu_snapshot_monthly=monthly.get(region)) for region in regions[1:]}}
 
     def regional_network(self, api: AwsCli, settings: DeploymentSettings, region: str,
                          *, home_image: dict[str, object] | None = None) -> RegionalNetwork:
@@ -2883,7 +1803,8 @@ class Deployment:
     def gpu_size_trial(self, folder: Path, *, approve_resources: bool = False) -> bool:
         """Check terminal approval and start the scaler service."""
         from scripts.aws_target import cloud_gate, gpu_size_trial
-        self._authorize(approve_resources)
+        self._require_resource_approval(approve_resources)
+        self._check_credentials()
         limits = gpu_size_trial.settings()
         timeout = (limits.lifetime_minutes * 60 * (len(limits.spot_max_usd_per_hour) + 2)
                    + cloud_gate.settings().number('termination_timeout_s') * len(limits.spot_max_usd_per_hour))
@@ -2901,7 +1822,7 @@ class Deployment:
             self._gate_plan_locked(self.mode)
 
     def _gate_plan_locked(self, plan: plan_run.PlanRun) -> None:
-        from scripts.aws_target import cloud_gate, gpu_size_trial
+        from scripts.aws_target import aws_trial, cloud_gate, gpu_size_trial
 
         settings = read_deployment_settings(self.settings_path)
         values = cloud_gate.settings()
@@ -2976,6 +1897,10 @@ class Deployment:
         try:
             parameters = gate_parameters(settings, values, owner.partition, owner.account, deployment,
                                          [networks[region] for region in regions[1:] if region in networks], gpu_types)
+            if (self.directory / CPU_GATE_IMAGE_STATE).exists():
+                cpu_images = self._cpu_gate_images(api, settings, regions, owner.account,
+                                                   aws_trial.host_nixpkgs_revision(), values)
+                allow_cpu_gate_images(parameters, owner.partition, cpu_images)
             proposed = live_parameters | parameters
             regional_template = region_gate_template()
             regional_source = json.dumps(regional_template, sort_keys=True).encode()
@@ -3072,79 +1997,258 @@ class Deployment:
         if failures:
             raise DeploymentRefused('one or more gate regions failed')
 
+    def gate_trial_types(self, types: Sequence[str], *, approve_resources: bool = False) -> None:
+        """Change the home stack permission for the two extra CPU trial types."""
+        from scripts.aws_target import cloud_gate
+
+        values = cloud_gate.settings()
+        for size in types:
+            if size not in cloud_gate.CPU_TRIAL_VCPUS:
+                raise DeploymentRefused(f'{size} is not an extra CPU gate trial type')
+            _ = cloud_gate.cpu_trial_policy(values, size)
+        configured = machines.listed('cpu', values)
+        self._require_resource_approval(approve_resources)
+        with self._require_account_stack('up --trial-instance-types-only'):
+            self._check_credentials()
+            settings = read_deployment_settings(self.settings_path)
+            stack_id = ledger.text(deployment_record(self.directory), 'stack_id')
+            manifest_path = self.directory / 'gate-deployment.json'
+            manifest = remote.read_record(manifest_path)
+            api = self._api(settings)
+            stacks = ledger.rows(api.call('describe-stacks', '--stack-name', stack_id, service='cloudformation'), 'Stacks')
+            if len(stacks) != 1 or stacks[0].get('StackId') != stack_id:
+                raise DeploymentRefused('The live StackId differs from the deployment record')
+            stack = stacks[0]
+            _ = self._stack_outputs(stack, require_outputs=False)
+            parameters = {ledger.text(row, 'ParameterKey'): row for row in ledger.rows(stack, 'Parameters')}
+            if 'GateInstanceTypes' not in parameters:
+                raise DeploymentRefused('The existing gate stack has no GateInstanceTypes parameter')
+            current = ledger.text(parameters['GateInstanceTypes'], 'ParameterValue')
+            allowed = tuple(size for size in current.split(',')
+                            if size not in cloud_gate.CPU_TRIAL_VCPUS or size in configured)
+            desired = ','.join(dict.fromkeys((*allowed, *types)))
+            if not desired:
+                raise DeploymentRefused('The update must keep at least one gate instance type')
+            if desired != current:
+                changes = gate_update_values(stack, {'GateInstanceTypes': desired}, parameters)
+                with step('up', 'updating the CPU trial types', self.settings_path, hint='can take several minutes'):
+                    self._gate_change(api, stack_id, None, changes)
+            if manifest.get('instance_types') != desired.split(','):
+                cloud_gate.save(manifest_path, {**manifest, 'instance_types': desired.split(',')})
+
     def gate_up(self, *, approve_resources: bool = False) -> bool:
-        """Add the gate resources and preserve every Rust parameter."""
-        from scripts.aws_target import aws_trial, cloud_gate, hana_placement_adapter
-        self._authorize(approve_resources)
+        """Deploy the gate resources and report CPU image coverage."""
+        from scripts.aws_target import aws_trial, cloud_gate
+
+        self._require_resource_approval(approve_resources)
         with self._require_account_stack('up --workload gates'):
-            gate_probe.invalidate_record(self.directory)
+            self._check_credentials()
+            values = cloud_gate.settings()
             settings = read_deployment_settings(self.settings_path)
             regions = gate_regions(settings.region)
-            api = self._api(settings)
-            saved = deployment_record(self.directory)
-            stack_id = ledger.text(saved, 'stack_id')
-            _ = self._stack(settings)
-            stack = ledger.rows(api.call('describe-stacks', '--stack-name', stack_id,
-                                       service='cloudformation'), 'Stacks')[0]
-            subnets = gate_subnets(api, settings.vpc_id)
             revision = aws_trial.host_nixpkgs_revision()
-            account = ledger.text(api.call('get-caller-identity', service='sts'), 'Account')
-            partition = stack_id.split(':')[1]
-            values = cloud_gate.settings()
-            # The home scaler policies cover every gate region, so the scaler user's policy count stays fixed.
-            timings = GateRegionTimings.read(self.directory)
-            additional = regions[1:]
-            timings.announce(GateRegionOperation.NETWORK, additional)
-            networks: list[RegionalNetwork] = []
-            for position, region in enumerate(additional, 1):
-                with timings.measure(GateRegionOperation.NETWORK, region, position, len(additional), self.settings_path):
-                    networks.append(self.regional_network(api, settings, region))
-            trial_policy = trial_spot_policy(values)
-            gpu_types = list(trial_policy.types)
-            hana_caps = values.value('hana_gpu_spot_max_usd_per_hour', hana_placement_adapter.price_caps,
-                                     default={}, recover_invalid=False)
-            gpu_caps = {size: min(trial_policy.cap, hana_caps.get(size, trial_policy.cap)) for size in gpu_types}
-            deployment_id = ledger.text(saved, 'deployment_id')
-            parameters = gate_parameters(settings, values, partition, account, deployment_id, networks, gpu_types)
-            book = ledger.CostLedger(self.directory)
-            inventory = book.read_snapshot().inventories
-            resources = tuple(resource for resource in inventory[-1].resources if resource.name != 'gate-shared') if inventory else ()
-            book.record_inventory(ledger.ResourceInventory(int(self.clock()), resources + (
-                ledger.PricedResource('gate-shared', money(str(values.number('shared_usd_per_month')))),), 'gate deployment',
-                builder_removed=bool(inventory and inventory[-1].builder_removed)))
-            home_template = TEMPLATE.read_bytes()
-            known = ledger.mapping(ledger.mapping(cast(object, json.loads(home_template)))['Parameters'])
-            changes = gate_update_values(stack, parameters, known)
+            packages = list(values.words('packages'))
+            registration = self.directory / CPU_GATE_IMAGE_STATE
+            registered = remote.read_record(registration) if registration.exists() else {}
+            registration_reason = ''
+            if not registered:
+                registration_reason = NO_CPU_GATE_REGISTRATION
+            elif registered.get('tools') != {'revision': revision, 'packages': packages}:
+                registration_reason = CPU_GATE_PACKAGES_DIFFER
+            image_status: dict[str, str] = {}
+            try:
+                return self._deploy_gates(values, settings, regions, revision, packages, registered,
+                                          registration_reason, image_status)
+            finally:
+                print_cpu_gate_images(regions, image_status, absent_reason=registration_reason)
+
+    def _deploy_gates(self, values: conf.ConfigRead, settings: DeploymentSettings, regions: tuple[str, ...],
+                      revision: str, packages: list[str], registered: dict[str, object],
+                      registration_reason: str, image_status: dict[str, str]) -> bool:
+        from scripts.aws_target import cloud_gate, hana_placement_adapter
+
+        api = self._api(settings)
+        manifest_path = self.directory / 'gate-deployment.json'
+        previous = remote.read_record(manifest_path) if manifest_path.exists() else {}
+        previous_regions = ledger.rows(previous, 'regions') if 'regions' in previous else ()
+        retained_images = self._retain_cpu_gate_images(api, previous_regions, regions, registered, registration_reason,
+                                                       previous.get('cpu_gate_packages') == packages, image_status)
+        gate_probe.invalidate_record(self.directory)
+        saved = deployment_record(self.directory)
+        stack_id = ledger.text(saved, 'stack_id')
+        _ = self._stack(settings)
+        stack = ledger.rows(api.call('describe-stacks', '--stack-name', stack_id,
+                                   service='cloudformation'), 'Stacks')[0]
+        subnets = gate_subnets(api, settings.vpc_id)
+        account = ledger.text(api.call('get-caller-identity', service='sts'), 'Account')
+        partition = stack_id.split(':')[1]
+        copy_regions = (settings.region, *(region for region in regions[1:] if region not in retained_images))
+        cpu_images = (self._cpu_gate_images(api, settings, copy_regions, account, revision, values)
+                      if registered and not registration_reason else {})
+        cpu_images.update(retained_images)
+        # The home scaler policies cover every gate region, so the scaler user's policy count stays fixed.
+        timings = GateRegionTimings.read(self.directory)
+        additional = regions[1:]
+        timings.announce(GateRegionOperation.NETWORK, additional)
+        networks: list[RegionalNetwork] = []
+        for position, region in enumerate(additional, 1):
+            with timings.measure(GateRegionOperation.NETWORK, region, position, len(additional), self.settings_path):
+                networks.append(self.regional_network(api, settings, region))
+        trial_policy = trial_spot_policy(values)
+        gpu_types = list(trial_policy.types)
+        hana_caps = values.value('hana_gpu_spot_max_usd_per_hour', hana_placement_adapter.price_caps,
+                                 default={}, recover_invalid=False)
+        gpu_caps = {size: min(trial_policy.cap, hana_caps.get(size, trial_policy.cap)) for size in gpu_types}
+        deployment_id = ledger.text(saved, 'deployment_id')
+        parameters = gate_parameters(settings, values, partition, account, deployment_id, networks, gpu_types)
+        cpu_types = machines.listed('cpu', values)
+        allow_cpu_gate_images(parameters, partition, cpu_images)
+        cpu_rollout = bool(cpu_images) or any(row.get('cpu_image') for row in previous_regions)
+        transition = parameters.copy()
+        if cpu_rollout:
+            official = {settings.region: settings.ami_id, **{row.region: row.image for row in networks}}
+            for row in previous_regions:
+                region = ledger.text(row, 'region')
+                if row.get('cpu_image') and row['cpu_image'] != cpu_images.get(region):
+                    allow_cpu_gate_images(transition, partition, {region: ledger.text(row, 'cpu_image')})
+                if row.get('image') and row['image'] != official.get(region):
+                    allow_cpu_gate_images(transition, partition, {region: ledger.text(row, 'image')})
+        if not cpu_images:
+            teardown.record_gate_shared_cost(self.directory, self.clock,
+                money(str(values.number('shared_usd_per_month'))), pause=self.pause)
+        home_template = TEMPLATE.read_bytes()
+        known = ledger.mapping(ledger.mapping(cast(object, json.loads(home_template)))['Parameters'])
+        changes = gate_update_values(stack, transition, known)
+        with tempfile.TemporaryDirectory(prefix='gate-home-') as folder:
+            template = Path(folder) / 'template.json'
+            _ = template.write_bytes(home_template)
+            with step('up', 'updating the stack', self.settings_path, hint='can take several minutes'):
+                self._gate_change(api, stack_id, template, changes)
+        outputs = self._stack(settings)
+        home: dict[str, object] = {'region': settings.region, 'image': settings.ami_id, 'subnets': subnets,
+            'template': outputs['GateLaunchTemplate'], 'version': outputs['GateLaunchVersion'],
+            'security_group': outputs['GateSecurityGroup']}
+        manifest: dict[str, object] = {
+            'deployment_id': deployment_id, 'revision': revision,
+            'instance_types': cpu_types,
+            'gpu_instance_types': gpu_types,
+            'bucket': outputs['GateBucket'], 'artifact_prefix': 'artifacts/' + outputs['GateRoleId'] + ':',
+            'regions': [home],
+        }
+        if registration_reason == CPU_GATE_PACKAGES_DIFFER:
+            manifest['cpu_gate_packages'] = ledger.mapping(registered['tools']).get('packages', [])
+        publish_progress = not cpu_rollout
+        if publish_progress:
+            cloud_gate.save(manifest_path, manifest)
+        regional = list(ledger.rows(manifest, 'regions'))
+        timings.announce(GateRegionOperation.STACK, additional)
+        digests = RegionalStackDigests.read(self.directory)
+        for position, network in enumerate(networks, 1):
+            with timings.measure(GateRegionOperation.STACK, network.region, position, len(networks), self.settings_path):
+                regional.append(self.regional_gate_stack(api, settings, outputs, parameters, network, digests))
+                manifest['regions'] = regional
+                if publish_progress:
+                    cloud_gate.save(manifest_path, manifest)
+        if cpu_images:
+            for row in regional:
+                if image := cpu_images.get(ledger.text(row, 'region')):
+                    row['cpu_image'] = image
+            manifest['cpu_gate_packages'] = packages
+        if not publish_progress:
+            cloud_gate.save(manifest_path, manifest)
+        image_status.update({ledger.text(row, 'region'): '' for row in regional if row.get('cpu_image')})
+        if transition != parameters:
             with tempfile.TemporaryDirectory(prefix='gate-home-') as folder:
                 template = Path(folder) / 'template.json'
                 _ = template.write_bytes(home_template)
-                with step('up', 'updating the stack', self.settings_path, hint='can take several minutes'):
-                    self._gate_change(api, stack_id, template, changes)
-            outputs = self._stack(settings)
-            home: dict[str, object] = {'region': settings.region, 'image': settings.ami_id, 'subnets': subnets,
-                'template': outputs['GateLaunchTemplate'], 'version': outputs['GateLaunchVersion'],
-                'security_group': outputs['GateSecurityGroup']}
-            manifest: dict[str, object] = {
-                'deployment_id': deployment_id, 'revision': revision,
-                'instance_types': machines.listed('cpu', values),
-                'gpu_instance_types': gpu_types,
-                'bucket': outputs['GateBucket'], 'artifact_prefix': 'artifacts/' + outputs['GateRoleId'] + ':',
-                'regions': [home],
-            }
-            cloud_gate.save(self.directory / 'gate-deployment.json', manifest)
-            regional = list(ledger.rows(manifest, 'regions'))
-            timings.announce(GateRegionOperation.STACK, additional)
-            digests = RegionalStackDigests.read(self.directory)
-            for position, network in enumerate(networks, 1):
-                with timings.measure(GateRegionOperation.STACK, network.region, position, len(networks), self.settings_path):
-                    regional.append(self.regional_gate_stack(api, settings, outputs, parameters, network, digests))
-                    manifest['regions'] = regional
-                    cloud_gate.save(self.directory / 'gate-deployment.json', manifest)
+                stack = ledger.rows(api.call('describe-stacks', '--stack-name', stack_id,
+                                           service='cloudformation'), 'Stacks')[0]
+                with step('up', 'removing superseded image permissions', self.settings_path):
+                    self._gate_change(api, stack_id, template, gate_update_values(stack, parameters, known))
+        replacements: set[tuple[str, str]] = set()
+        for row in regional:
+            image = row.get('cpu_image') or row.get('image')
+            if isinstance(image, str) and image:
+                replacements.add((ledger.text(row, 'region'), image))
+        if registered and not registration_reason:
+            replacements.add((settings.region, ledger.text(registered, 'image')))
+        removal = teardown.SupersededCpuImages(frozenset(replacements))
+        if teardown.remove_regional_images(api, self.directory, removal, self.image_removal):
+            print('CPU gate cleanup removed the old images and snapshots', flush=True)
+        shared_cost = {'gate-shared': money(str(values.number('shared_usd_per_month')))} if cpu_images else {}
+        teardown.record_cpu_snapshot_costs(self.directory, self.clock, shared_cost, pause=self.pause)
+        images_ready = all(image_status.get(region) == '' for region in regions)
+        if images_ready:
             print('cloud-gate: deployed')
-            self._fill_prices()
-            scaler_arn = f"arn:{partition}:iam::{account}:user/{outputs['ScalerUserName']}"
-            return self._probe_gate_gpu(settings, values, manifest, gpu_caps, admin_api=api,
-                                        scaler_arn=scaler_arn, partition=partition, account_id=account)
+        self._fill_prices()
+        scaler_arn = f"arn:{partition}:iam::{account}:user/{outputs['ScalerUserName']}"
+        probe_passed = self._probe_gate_gpu(settings, values, manifest, gpu_caps, admin_api=api,
+                                           scaler_arn=scaler_arn, partition=partition, account_id=account)
+        return images_ready and probe_passed
+
+    def _retain_cpu_gate_images(self, api: AwsCli, previous: tuple[dict[str, object], ...],
+                                regions: tuple[str, ...], registered: dict[str, object],
+                                registration_reason: str, packages_match: bool,
+                                image_status: dict[str, str]) -> dict[str, str]:
+        path = self.directory / 'regional-images.json'
+        records = remote.read_record(path) if path.exists() else {}
+        saved: dict[tuple[str, str], dict[str, object]] = {}
+        saved_cpu: set[tuple[str, str]] = set()
+        pending_copies: list[tuple[tuple[str, str], dict[str, object]]] = []
+        for value in records.values():
+            record = ledger.mapping(value)
+            live_cpu = record.get('cpu_gate') is True and not record.get('deregistered')
+            if not record.get('image'):
+                if registration_reason and live_cpu and record.get('copy_token'):
+                    pending_copies.append(((ledger.text(record, 'region'), ''), record))
+                continue
+            key = (ledger.text(record, 'region'), ledger.text(record, 'image'))
+            if key not in saved or teardown.recorded_image_name(record):
+                saved[key] = record
+            if live_cpu:
+                saved_cpu.add(key)
+        active = dict.fromkeys((ledger.text(row, 'region'), ledger.text(row, 'cpu_image'))
+                              for row in previous if row.get('cpu_image'))
+        candidates = active.copy()
+        source = (regions[0], ledger.text(registered, 'image')) if registered.get('image') else None
+        if source is not None:
+            candidates[source] = None
+        if registration_reason:
+            candidates.update(dict.fromkeys(sorted(saved_cpu)))
+        retained: dict[str, str] = {}
+        refusal = ''
+        image_records = [(key, saved.get(key, {})) for key in candidates]
+        for key, recorded in (*image_records, *pending_copies):
+            region, image = key
+            identity: dict[str, object] = {'image': image, **recorded}
+            if key == source and registered.get('name'):
+                identity['name'] = registered['name']
+            target = api.in_region(region)
+            name = teardown.saved_image_name(target, identity)
+            if key == source and key not in active and not registration_reason:
+                if self.image_removal.allows(name, region):
+                    self.image_removal.report_kept(name, region, 'current CPU gate registration')
+                continue
+            if self.image_removal.allows(name, region):
+                if not recorded:
+                    self._record_cpu_gate_image(region, image, image, name, ())
+                continue
+            reason = registration_reason or (CPU_GATE_PACKAGES_DIFFER if not packages_match else '')
+            if not reason and region in regions:
+                if cpu_gate_image_available(target, image):
+                    retained[region] = image
+                    image_status[region] = ''
+                    continue
+                reason = NO_CPU_GATE_REGISTRATION
+            if reason:
+                image_status[region] = reason
+            if not refusal:
+                detail = reason or 'the region has a CPU gate image'
+                refusal = (f'{region}: {detail}. Run the gate-image step or name the image in '
+                           + f'{teardown.IMAGE_REMOVAL_OPTION}.')
+        if refusal:
+            raise DeploymentRefused(refusal)
+        return retained
 
     def _gate_scaler_api(self, settings: DeploymentSettings, timeout: float) -> AwsCli:
         # Use the GPU worker's profile and credential file without inherited admin credentials.
@@ -3353,7 +2457,7 @@ class Deployment:
                 return
             if attempt < attempts:
                 self.pause(configuration.number('deploy_price_fill_pause_s'))
-        print('cloud-gate: deployed, but the Spot price read failed for the regions above. '
+        print('cloud-gate: the Spot price read failed for the regions above. '
               + 'The hourly refresh tries again.', flush=True)
 
     def retire_gate_regions(self, *, approve_destroy: bool = False) -> None:
@@ -3378,21 +2482,22 @@ class Deployment:
             print(teardown.DRY_RUN)
             print('down would empty and delete the regional GPU input buckets.')
             return True
-        self._check_credentials()
-        settings = read_deployment_settings(self.settings_path)
-        with (self._require_account_stack('down'), self._require_hana_control('down'),
-              step('down', 'removing local and cloud resources', self.settings_path)):
-            removal = teardown.TargetRemoval(self.settings_path, self.directory, self.output, self.admin,
-                self._api(settings), self.execute, tailnet=box.tailnet_request, clock=self.clock)
-            if not removal.run():
-                return False
-            try:
-                with control_lock(self.directory / 'gpu-size-trial' / 'uploads'):
-                    remove_gpu_input_buckets(removal.api, removal.identity)
-            except (OSError, ValueError, AwsUnavailable, subprocess.SubprocessError) as error:
-                print('regional GPU buckets: refused: ' + self.admin.redact(str(error)))
-                return False
-            return True
+        with self._require_account_stack('down'):
+            self._check_credentials()
+            settings = read_deployment_settings(self.settings_path)
+            with step('down', 'removing local and cloud resources', self.settings_path):
+                removal = teardown.TargetRemoval(self.settings_path, self.directory, self.output, self.admin,
+                    self._api(settings), self.execute, tailnet=box.tailnet_request, clock=self.clock,
+                    image_removal=self.image_removal)
+                if not removal.run():
+                    return False
+                try:
+                    with control_lock(self.directory / 'gpu-size-trial' / 'uploads'):
+                        remove_gpu_input_buckets(removal.api, removal.identity)
+                except (OSError, ValueError, AwsUnavailable, subprocess.SubprocessError) as error:
+                    print('regional GPU buckets: refused: ' + self.admin.redact(str(error)))
+                    return False
+                return True
 
 
 def remove_gpu_input_buckets(api: AwsCli, identity: teardown.RemovalIdentity) -> None:
@@ -3432,14 +2537,52 @@ def remove_gpu_input_buckets(api: AwsCli, identity: teardown.RemovalIdentity) ->
         raise ValueError('\n'.join(refused))
 
 
+def cpu_gate_image_available(api: AwsCli, image: str) -> bool:
+    try:
+        copies = ledger.rows(api.call('describe-images', '--image-ids', image, '--owners', 'self'), 'Images')
+    except AwsUnavailable as error:
+        if aws_error_code(error, operation='DescribeImages') != 'InvalidAMIID.NotFound':
+            raise
+        return False
+    return any(copy.get('ImageId') == image and copy.get('State') == 'available' for copy in copies)
+
+
+def print_cpu_gate_images(regions: tuple[str, ...], statuses: Mapping[str, str | None], *, absent_reason: str = '') -> None:
+    available = 0
+    for region in regions:
+        reason = statuses.get(region, absent_reason or NO_CPU_GATE_REGISTRATION)
+        if reason is None:
+            print(f'CPU gate image: {region}: unknown')
+        elif reason:
+            print(f'CPU gate image: {region}: none ({reason})')
+        else:
+            available += 1
+            print(f'CPU gate image: {region}: available')
+    print(f'CPU gate images: {available} of {len(regions)} regions', flush=True)
+
+
+def allow_cpu_gate_images(parameters: dict[str, str], partition: str, images: dict[str, str]) -> None:
+    if images:
+        arns = (f'arn:{partition}:ec2:{region}::image/{image}' for region, image in images.items())
+        parameters['GateRegionImages'] = ','.join(filter(None, (parameters['GateRegionImages'], *arns)))
+
+
+def _gate_spot_candidate_regions(values: conf.ConfigRead) -> tuple[str, ...]:
+    return tuple(dict.fromkeys(values.words('spot_candidate_regions')))
+
+
+def _gate_image_read_regions(candidates: tuple[str, ...]) -> str:
+    return ','.join(region for region in candidates if REGION_NAME.fullmatch(region))
+
+
 def gate_parameters(settings: DeploymentSettings, values: conf.ConfigRead, partition: str, account: str,
                     deployment_id: str, networks: list[RegionalNetwork], gpu_types: list[str]) -> dict[str, str]:
     from scripts.aws_target.gpu_size_trial import GPU_TRIAL_REQUEST_PREFIX, gpu_bucket_prefix, is_gpu_bucket_region
 
     bucket_prefix = gpu_bucket_prefix(deployment_id)
     arn_prefix = f'arn:{partition}:s3:::{bucket_prefix}'
-    candidates = values.value('spot_candidate_regions', str.split, default=[])
-    bucket_arns = [arn_prefix + region for region in dict.fromkeys(candidates)
+    candidates = _gate_spot_candidate_regions(values)
+    bucket_arns = [arn_prefix + region for region in candidates
                    if is_gpu_bucket_region(region) and len(bucket_prefix + region) <= 63]
     # S3 cannot create a bucket with a trailing hyphen.
     bucket_arns = bucket_arns or [arn_prefix]
@@ -3448,6 +2591,7 @@ def gate_parameters(settings: DeploymentSettings, values: conf.ConfigRead, parti
         'GateVpcs': ','.join([f'arn:{partition}:ec2:{settings.region}:{account}:vpc/{settings.vpc_id}',
                               *(f'arn:{partition}:ec2:{network.region}:{account}:vpc/{network.vpc}' for network in networks)]),
         'GateRegionImages': ','.join(f'arn:{partition}:ec2:{network.region}::image/{network.image}' for network in networks),
+        'GateImageReadRegions': _gate_image_read_regions(candidates),
         'GateInstanceTypes': ','.join(machines.listed('cpu', values)),
         'GateGpuInstanceTypes': ','.join(gpu_types),
         'GateGpuBucketArns': ','.join(bucket_arns),
@@ -3463,7 +2607,7 @@ def gate_parameters(settings: DeploymentSettings, values: conf.ConfigRead, parti
 
 
 def gate_update_values(stack: dict[str, object], parameters: dict[str, str],
-                       definitions: dict[str, object]) -> list[dict[str, object]]:
+                       definitions: Mapping[str, object]) -> list[dict[str, object]]:
     # Preserve the values of parameters that the template still uses.
     changes: list[dict[str, object]] = [
         {'ParameterKey': key, 'UsePreviousValue': True}
@@ -3593,22 +2737,19 @@ class DeploymentArguments(argparse.Namespace):
         self.trial_action: str | None = None
         self.trial_folder: Path = Path()
         self.image: Path | None = None
+        self.image_removal_list: Path | None = None
+        self.trial_instance_type: list[str] = []
+        self.trial_instance_types_only: bool = False
 
 
 def run_setup_plan(args: DeploymentArguments) -> int:
     try:
-        workloads = ('rust', 'gates', 'hana') if args.command == 'hana-setup' else ('rust', 'gates')
-        if (args.command not in ('up', 'hana-setup')
-                or args.workload not in workloads
-                or args.command == 'up' and args.workload != 'gates'
+        if (args.command != 'up' or args.workload != 'gates'
                 or args.trial_action or args.approve_resources or args.approve_destroy):
-            raise DeploymentRefused('Use --plan with hana-setup or up --workload gates without approval flags.')
+            raise DeploymentRefused('Use --plan with up --workload gates without approval flags.')
         plan = plan_run.PlanRun(plan_identity.plan_credentials, execute_command, time.sleep)
         subject = Deployment(args.settings, args.directory, args.output, execute=execute_command, mode=plan)
-        if args.command == 'up':
-            subject.gate_plan()
-        elif not subject.hana_setup():
-            raise DeploymentRefused('Setup did not pass every check.')
+        subject.gate_plan()
     except KeyboardInterrupt:
         print('plan run: refused: interrupted', flush=True)
         return 1
@@ -3619,6 +2760,15 @@ def run_setup_plan(args: DeploymentArguments) -> int:
     return 0
 
 
+def _refresh_image_page(args: DeploymentArguments) -> None:
+    if (args.settings == conf.path('aws_target') and args.directory == target_config.ssh_target_state_directory('aws')):
+        from scripts.lib import main_publish
+
+        started = main_publish.reader_start_notice('aws-page')
+        if not started.started:
+            print(started.notice, file=sys.stderr)
+
+
 def main() -> int:
     if sys.argv[1:2] == ['aws-trial']:
         from scripts.aws_target import aws_trial
@@ -3627,22 +2777,35 @@ def main() -> int:
         with step('aws-trial', 'running the trial', settings_path):
             return aws_trial.main(sys.argv[2:], settings_path, target_config.ssh_target_state_directory('aws'))
     parser = argparse.ArgumentParser(description=__doc__, epilog=aws_test_identity.CONSOLE_SETUP)
-    _ = parser.add_argument('command', choices=('gpu-size-trial', 'secrets', 'up', 'down', 'retire-gate-regions', 'remove-images', 'prices', 'quota-request', 'quota-status', 'probe-status', 'prepare', 'hana-setup', 'hana-image', 'hana-release-unknown-stop', 'apply', 'plan-identity', 'test-identity', 'cloudtrail-export'),
+    _ = parser.add_argument('command', choices=('gpu-size-trial', 'secrets', 'up', 'down', 'retire-gate-regions', 'remove-images', 'prices', 'quota-request', 'quota-status', 'probe-status', 'prepare', 'gate-image', 'apply', 'plan-identity', 'test-identity', 'cloudtrail-export', 'remove-hana-snapshots'),
                             help='Use quota-status to read Spot quotas with the plan key. Use quota-request to request increases with the admin key.')
     _ = parser.add_argument('trial_action', nargs='?', choices=('run',))
     _ = parser.add_argument('--trial-folder', type=Path)
+    _ = parser.add_argument('--trial-instance-type', action='append', default=[],
+                            help='Allow this extra CPU type. Repeat to allow both trial types.')
+    _ = parser.add_argument('--trial-instance-types-only', action='store_true',
+                            help='Change only the CPU trial types. Omit the types to remove both temporary permissions.')
     _ = parser.add_argument('--image', type=Path)
-    _ = parser.add_argument('--workload', choices=('gates', 'hana', 'plan-identity'), default='gates')
+    _ = parser.add_argument(teardown.IMAGE_REMOVAL_OPTION, type=Path,
+                            help='Read approved image names from a file with one name per line.')
+    _ = parser.add_argument('--workload', choices=('gates', 'plan-identity'), default='gates')
     _ = parser.add_argument('--settings', type=Path)
     _ = parser.add_argument('--directory', type=Path)
     _ = parser.add_argument('--output', type=Path)
-    _ = parser.add_argument('--approve-resources', action='store_true')
-    _ = parser.add_argument('--approve-destroy', action='store_true')
-    _ = parser.add_argument('--approve-release', action='store_true', help='Save an approved release of a Hana unknown stop.')
-    _ = parser.add_argument('--plan', action='store_true', help='Check setup with the AWS plan identity.')
+    _ = parser.add_argument('--approve-resources', action='store_true',
+                            help='Approve resource changes. Gate setup, gate-image, and apply take the account stack lock first.')
+    _ = parser.add_argument('--approve-destroy', action='store_true',
+                            help='Approve deletion. down, remove-images, and retire-gate-regions take the account stack lock. '
+                                 + 'remove-hana-snapshots checks image references and deletes without that lock.')
+    _ = parser.add_argument('--plan', action='store_true',
+                            help='Take the account stack lock and check setup with the AWS plan identity.')
     _ = parser.add_argument('--check', action='store_true', help='Verify the saved plan or test identity without a prompt.')
     _ = parser.add_argument('--dry-run', action='store_true', help='Print the CloudTrail export plan without making AWS calls.')
     args = parser.parse_args(namespace=DeploymentArguments())
+    if args.trial_instance_type and not args.trial_instance_types_only:
+        parser.error('Use --trial-instance-type with --trial-instance-types-only.')
+    if args.trial_instance_types_only and (args.command != 'up' or args.workload != 'gates' or args.plan):
+        parser.error('Use --trial-instance-types-only with up --workload gates.')
     if args.dry_run and args.command != 'cloudtrail-export':
         parser.error('Use --dry-run with cloudtrail-export.')
     if args.command == 'test-identity':
@@ -3658,18 +2821,13 @@ def main() -> int:
     if args.command == 'probe-status':
         gate_probe.print_status(args.directory, now=datetime.now(UTC))
         return 0
-    if args.command == 'hana-release-unknown-stop':
-        try:
-            release = hana_box.release_unknown_stop(args.directory, approve_release=args.approve_release)
-        except hana_box.UnknownStopReleaseRefused as error:
-            print(f'hana-release-unknown-stop: {error}', file=sys.stderr)
-            return 1
-        except (OSError, KeyError, TypeError, ValueError):
-            print('hana-release-unknown-stop: Could not read or save the local Hana state.', file=sys.stderr)
-            return 1
-        print(f'hana-release-unknown-stop: {release}')
-        return 0
-    deploy = Deployment(args.settings, args.directory, args.output)
+    try:
+        names = (frozenset(name for line in args.image_removal_list.read_text(encoding='utf-8').splitlines()
+                           if (name := line.strip())) if args.image_removal_list is not None else teardown.NO_IMAGE_REMOVAL)
+    except (OSError, UnicodeError) as error:
+        print(f'aws_deploy: {teardown.IMAGE_REMOVAL_OPTION}: {error}', file=sys.stderr)
+        return 1
+    deploy = Deployment(args.settings, args.directory, args.output, image_removal=names)
     try:
         if args.workload == 'plan-identity' and args.command != 'down':
             raise DeploymentRefused('Use --workload plan-identity only with down.')
@@ -3697,40 +2855,38 @@ def main() -> int:
             with step('secrets', 'saving encrypted credentials', args.settings):
                 admin_secrets.configure(args.settings)
         elif args.command == 'up':
-            return 0 if deploy.gate_up(approve_resources=args.approve_resources) else 1
+            if args.trial_instance_types_only:
+                deploy.gate_trial_types(args.trial_instance_type, approve_resources=args.approve_resources)
+                return 0
+            passed = deploy.gate_up(approve_resources=args.approve_resources)
+            if args.approve_resources:
+                _refresh_image_page(args)
+            return 0 if passed else 1
         elif args.command == 'down':
-            if args.workload == 'hana':
-                return 0 if deploy.hana_down(approve_destroy=args.approve_destroy) else 1
             return 0 if deploy.down(approve_destroy=args.approve_destroy) else 1
         elif args.command == 'retire-gate-regions':
-            if args.workload == 'hana':
-                raise DeploymentRefused('retire-gate-regions requires the gates workload.')
             deploy.retire_gate_regions(approve_destroy=args.approve_destroy)
         elif args.command == 'remove-images':
             return 0 if deploy.remove_images(approve_destroy=args.approve_destroy) else 1
         elif args.command == 'prices':
             deploy.prices()
+        elif args.command == 'remove-hana-snapshots':
+            deploy.remove_hana_snapshots(approve_destroy=args.approve_destroy)
         elif args.command == 'quota-request':
             return 0 if deploy.quota_request() else 1
-        elif args.command == 'hana-image':
+        elif args.command == 'gate-image':
             if args.image is None:
-                raise DeploymentRefused('Use hana-image --image RESULT [--approve-resources]')
-            return 0 if deploy.hana_image(args.image, approve_resources=args.approve_resources) else 1
-        elif args.command == 'hana-setup':
-            try:
-                return 0 if deploy.hana_setup(approve_resources=args.approve_resources) else 1
-            except KeyboardInterrupt:
-                print('hana-setup: interrupted', file=sys.stderr)
-                return 130
+                raise DeploymentRefused('Use gate-image --image RESULT [--approve-resources]')
+            if deploy.cpu_gate_image(args.image, approve_resources=args.approve_resources):
+                _refresh_image_page(args)
+                return 0
+            return 1
         elif args.command == 'prepare':
-            prepared = deploy.prepare_hana() if args.workload == 'hana' else deploy.prepare()
+            prepared = deploy.prepare()
             print(json.dumps({'at': prepared.at, 'fingerprint': prepared.fingerprint, 'output': str(args.output)}))
         else:
             print(json.dumps(deploy.apply(approve_resources=args.approve_resources), sort_keys=True))
         return 0
-    except hana_replacement.ReplacementRefused as error:
-        print(deploy.admin.redact(str(error)), file=sys.stderr)
-        return 1
     except (OSError, ValueError, AwsUnavailable, subprocess.SubprocessError) as error:
         print('aws_deploy: ' + deploy.admin.redact(str(error)), file=sys.stderr)
         return 1

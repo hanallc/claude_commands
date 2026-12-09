@@ -27,7 +27,7 @@ def main() -> None:
         record = staff.StaffSnapshot(())
     review_hold.sweep_legacy_reviews(lambda: record)
     previous_session = ""
-    if payload.get("source") == "clear":
+    if payload.get("source") == "clear" and payload.get("native_family") != "codex":
         from scripts.hooks import staff_session_identity
 
         try:

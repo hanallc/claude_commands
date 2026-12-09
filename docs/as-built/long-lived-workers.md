@@ -21,7 +21,6 @@ Unit workers retain their native conversations across assignments.
 Staff records identify each worker independently of its current session, run or account.
 A later assignment resumes the same conversation when the worker remains available.
 Codex code review uses read-only review workers.
-The [daily simplify run](simplify-lens.md) uses a fresh Claude review.
 Workers compact between assignments when their recorded context exceeds the configured limit.
 The launcher returns when a child accepts that dispatch through `scripts.lib.detached.start_detached`.
 The child uses a separate session, so a signal to the caller's process group does not stop it.
@@ -373,7 +372,9 @@ Each registered Codex home must trust the shared `hooks.json` handlers.
 2. Run `scripts/lib/py scripts/hooks/codex_hooks.py check` with the same `CODEX_HOME`.
 
 The installer reports the `turn-end` handler as trusted.
-A worker needs no new launch-line setting to use the installed Stop hook.
+The shared Stop hook needs no worker launch option.
+Private Codex accounts install and trust the additional `role-stop` handler with `install --private-role-home PATH`.
+The private handler applies director pause and continuation rules. The shared `turn-end` handler records worker completion.
 Every Codex session runs the handler at each turn end. A non-worker turn exits as ignored and adds one line to `~/.local/state/herdr/turn-end-ignored.jsonl`.
 A Codex process that started before the Stop hook was installed (2026-11-09 08:27 EST) runs no Stop hook. Measured: such a process finished turns after that time and added no line.
 Close that worker's pane. Its next assign starts a new process that has the hook.
@@ -540,7 +541,7 @@ The [account design](accounts.md) defines the selected workers account and its a
 Both machines resolve this selection through `role_map.py`.
 The selected account is separate from a worker's thread and role.
 Account moves preserve the thread while the native worker operation changes its home.
-Claude assignment fallback does not replace the selected Codex account.
+A move to Claude keeps the selected Codex account.
 
 ### Launchers
 

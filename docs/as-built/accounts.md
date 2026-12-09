@@ -260,8 +260,10 @@ Claude groups can share an account.
 Codex producers use the workers account.
 Claude producers use the producers account when it has a selection.
 They use the showrunners account until the first producers selection.
-`producer_defaults.model` in `config/models.conf` selects the family, model, and effort of all producers.
-`[compact_windows]` sets the Claude auto-compact window by role when an account move starts a session.
+Until the 6b publication, `[producer_defaults] model` selects the producer default.
+After publication, `[roles] producer.model` selects the producer default.
+When an account move starts a Claude session, it uses the role window from `[compact_windows]` until publication.
+After publication, it uses the role's `.compact_window` setting in `[roles]`.
 The Roles table shows each role's compaction point in whole thousands of tokens.
 The tooltip shows the exact window and compaction point.
 The pencil opens the max context editor.
@@ -325,8 +327,10 @@ Recorded provider refusals block a destination until the refusal resolves.
 A refusal for one model family blocks only work of that family.
 When the family is not known, any unresolved family refusal blocks the destination.
 `group_family()` reads a group's family from the staff model setting in `config/models.conf`.
-The producers use `producer_defaults.model`.
-Unit directors and showrunners use `director` and `showrunner` in `[production.claude]`.
+Until the 6b publication, it reads `[producer_defaults] model` for producers.
+It reads `[production.claude] director` for units and `[production.claude] showrunner` for showrunners.
+After publication, it reads `producer.model`, `unit.model`, and `showrunner.model` in `[roles]`.
+A named model row in `[roles]` uses `role.instance.model`.
 An unreadable setting gives an unknown family.
 Fable work needs room in the all-model weekly window and the Fable weekly window.
 This rule also applies to a group that launches Fable and other models.
@@ -604,25 +608,23 @@ The Mac forwards edits instead of maintaining a second queue.
 
 Without a queued workers move, a quota refusal can select another Codex account when the workers account cannot work.
 Credit policy determines whether an exhausted account can continue.
-Worker assignment fallback to Claude remains separate from the selected Codex account.
-Routing returns only when the selected Codex account can work and its refusal has resolved.
-An owned workers refusal checks `codex_can_work` before it selects another account or routes work to Claude.
+The quota policy can move workers to another Codex account.
+An operator can change the worker family and account now or queue the move.
+The move journal records either operator action as a move by hand.
+An owned workers refusal checks `codex_can_work` before it selects another Codex account.
 Remaining allowance or a positive balance with credits on keeps the current account working.
-Login faults and refusals from other homes never route workers to Claude or start no-worker mode.
-The existing login fault notice stays unchanged.
+Login faults and refusals from other homes cannot start no-worker mode.
 No-worker mode requires exhaustion on the workers account and no alternate account from `accounts.pick`, except at weekly zero with credits off, where a failed move counts as no room.
 Unknown capacity cannot confirm exhaustion.
 The flag starts only on the workers-role host, `role_map.ROLE_MAP_HOST`.
-The refusal handler sets this flag independently of the first `NoRoomMove` entry and the Claude assignment switch.
+The refusal handler sets this flag independently of the first `NoRoomMove` entry.
 On the refusal path, a failed move does not start no-worker mode while another account has allowance or permitted credits. On the credits-off zero path, a failed move counts as no room and can start the mode.
 The saved flag triggers one broadcast to showrunners and unit directors on both machines.
 `config/accounts.conf` supplies `no_worker_mode_on` and `no_worker_mode_off`; `quota-alert` identifies the sender.
 Each producer that `no_worker_mode_fyi` names (`morty dwight`) gets one copy of each notice through `send.py`.
 The copy begins `FYI, no action:`; producers direct no workers.
 The ON notice directs directors to write code, run tests, and do reviews without assigning workers.
-Successful Codex recovery clears the flag and broadcasts OFF after the workers account and assignment restoration succeed.
-Recovery also clears the flag when no Claude assignment fallback was saved.
-An unfinished Claude switch or failed restoration retains the flag until recovery can finish.
+Codex recovery clears the flag after the workers account can accept work.
 The state context saves each flag change and releases the lock before it starts a separate broadcast unit.
 When the flag goes on after a refusal, the same step starts `scripts/production/worker_capacity.py stop` as a second transient unit.
 That command uses pane proof to stop the Codex workers of local parents.
@@ -701,7 +703,6 @@ A live detached run without the stopped account's `CODEX_HOME` can continue. The
 Its result goes to the director: `send.deliver_worker_text` sends the text for a stopped or closed worker to the holder and starts no worker.
 No command starts workers when the flag goes off; the next assign of a director starts its worker.
 
-The credits setting of the hold owner releases a credits-off hold: when `codex_credit_accounts` names the owner again, routing can return before the hold time.
 An unresolved refusal does not block the return when credits are on for the selected account and a reading taken after the refusal shows a credit balance.
 This rule is local to the return; `accounts.pick` and the next-move target check still treat that account as refused.
 The start uses `systemd-run --user --collect --quiet --no-block` with the user manager's environment.
@@ -714,7 +715,7 @@ The flag survives state reloads and suppresses repeated ON notices during the sa
 `agent-notes.timer` starts `agent-notes.service` 30 seconds after the preceding service finishes, with one-second timer accuracy.
 `scripts/maintenance/agent_notes_job.py` runs its quota part after the notes part.
 `config/agent_notes.conf` sets the quota and notes intervals to 120 seconds.
-Normal recovery takes about two to three minutes plus reading, restoration, and broadcast time.
+Normal recovery takes about two to three minutes plus reading and broadcast time.
 This interval is not a fixed reset-to-notice deadline; stale readings, failed moves, or interrupted jobs can delay OFF.
 Pane workers move under their dispatch lock with fresh pane evidence.
 A worker whose source account is the target returns `already on <target>` with exit 0; the move closes and starts nothing.
@@ -868,11 +869,18 @@ If a reading has no reset time, Clear keeps the last reset time in the account's
 The server keeps the clear records in `console/.accounts-quota-cleared.json` under the review root.
 If the file is malformed, the table shows the problem, the sidebar hides the icon and Clear refuses to write.
 The Accounts table shows the account, quota, usage rate, run-out time, role, next move, weekly reset, available resets, and credit settings.
-The **resets** column shows the saved Fable reset count for Claude and the available reset credits for Codex.
-A dash means the count is unknown.
+The **resets** column shows the saved normal reset count for Claude and the available reset credits for Codex.
+The **Fable resets** column shows the saved Fable reset count for Claude and a dash for Codex.
+Both columns align the counts to the right and sort them as numbers.
+A dash indicates an unavailable count. A zero indicates a known count of zero.
 The Claude usage request includes `cedar_ember=1`.
-The reader sums `resets_left` for grants with `gives_back_weekly` set to `true`.
-It saves the count with the usage reading.
+The reader sums `resets_left` for grants of type `weekly` to get the normal count.
+It sums `resets_left` for grants of type `full` to get the Fable count.
+A grant without a recognized type makes both counts unavailable.
+An empty grant list gives two zero counts.
+An invalid count for a recognized type makes only that count unavailable.
+The usage report carries both counts. The store omits each unavailable count.
+Older readings contain only the Fable count.
 The Enabled column has a switch for each numbered Claude or Codex account.
 The Claude switch changes `claude_credit_accounts` in `config/accounts.conf`.
 At current weekly zero with credits off, the quota pass checks prepared group moves before it stops Claude.
@@ -1132,11 +1140,22 @@ The Claude Stop dispatcher repeats the check if startup ran before staff bound t
 `staff.record_start()` checks the process generation and clears an older exit for the current session under the row lock.
 A resume in the current pane clears the exit before exec and restores it if exec fails.
 A confirmed producer resume or bulk restart also clears the producer's exit.
+An active producer records a dated start from a native hook only when its staff name starts with `i1716-`.
+The Claude takeover checks the saved owner generation only for a test director.
+For a live director, confirmation updates the staff row only when the current session changes.
 
-A single-member Claude account move stores a pin in `groups.json`.
-The pin uses the staff ID and the current selection of the member's group.
+A live member has one flat account pin in `groups.json` under `member_pins`.
+The pin uses the staff ID and the current group selection.
 A group move ends the pin when it changes that selection.
 The launch reads the pin before it reads the group account.
+A test role can store separate family pins under `test_member_pins`.
+A group move ends a current test pin that points to a different Claude account.
+The test pin cleanup uses the saved selection after the group move releases its lock.
+A separate process expires the test pins.
+Only test roles use the claim store at `member-move-claims/<native_row_key>` beside the role map store.
+Only a test role's latest request file contains the `generation` field.
+A hand move saves the test role's admitted group request for Retry before it replaces the current request.
+Retry clears the saved group request after the member resumes on its saved destination.
 
 Role counts are `busy`, `idle`, `paused`, `exited` and `total`.
 The accounts board has no activity column, the same as the cargo-handler accounts table.
@@ -1277,9 +1296,8 @@ It shows the machine, end time in the user's time zone, days left, and state.
 The notes timer saves each local observation in `~/.local/state/github-unlock/<machine>.json`.
 The file name uses the configured workstation name.
 If another timer holds the publish lock, the timer skips this publish without waiting.
-It reads the unlock time and records the shorter of the two configured GPG cache lifetimes.
-It checks the SSH cache without starting the GPG agent.
-A missing agent or unlock file counts as locked. An unreadable unlock file gives an unknown state.
+It records the unlock time and checks the SSH cache without starting gpg-agent.
+A missing agent counts as locked. A warm cache with a missing unlock time has an unknown end.
 
 The timer uses SSH to run `scripts.whoami.github_unlock observe` on the other machine and save its observation locally.
 The `github_unlock_remote_read_minutes` key in `config/accounts.conf` sets the interval between SSH attempts.
@@ -1290,15 +1308,15 @@ The page reads the local workstation first and the peer second.
 The page ignores files for other names.
 The page treats an observation as stale after three intervals.
 The page accepts a check time up to 60 seconds after its own time.
-It adds the shorter of the cache lifetime and `github_unlock_days` to the unlock time to calculate the end.
-
-The `github_unlock_days` key in `config/accounts.conf` sets how many days one `github-warmup` unlock lasts, from 1 to 90.
-The default is 30 days. The Settings page changes it with a slider and Go.
-`python3 -m scripts.whoami.github_unlock relock` clears the gpg-agent cache with `RELOADAGENT` once the unlock is older than that.
-It runs no command before then, leaves a cold cache alone, and prints one line: `not due`, `already locked`, or `relocked`.
-It exits 1 when the key is unusable or the reload fails.
-The nixos repo must run the command every five minutes and set the gpg-agent cache ceiling to 90 days.
-Until it does, the shorter gpg-agent cache lifetime ends the unlock, and the page shows that end.
+The console and `github-warm-status` calculate the end from the last warm-up plus `github_unlock_days`.
+The setting accepts 1 to 90 whole days. The default is 30 days.
+Go saves the setting and updates the dates.
+`github-warm-status` reports warm credentials with an unavailable end if it cannot calculate the time.
+The agent has a fixed 91-day cache ceiling, one day above the largest setting value.
+Both machines run `github-relock` every five minutes.
+At the end, the job reloads the agent unless both credentials are confirmed cold.
+An unreadable token file also causes a reload at the end.
+The job exits 1 if it cannot read the setting or the reload fails.
 
 The `github_unlock_notice_days` key in `config/accounts.conf` sets when an unlocked machine first appears.
 The default is seven days.
@@ -1418,6 +1436,6 @@ A closed bug and the same fault again start a new hold. The new bug is related t
 A bug that cannot be read starts a new hold, and the new bug has no relation.
 An expired or missing login whose renewal probe failed has the cause kind `signed out`, so it is a hand step and not a fault.
 Its step says `Run <label> login in a terminal.`
-A note that names the Mac makes no fault while `mac_idle.mac_off_on_purpose()` is true.
+A note that names the Mac makes no fault while `mac_test.machine_switched_off("mac")` is true.
 `account_faults.active()` gives the faults whose last time equals `checked`, for the Accounts page Active faults dialog.
 The page reads only this file and the List titles. It does not read the Mac setting.

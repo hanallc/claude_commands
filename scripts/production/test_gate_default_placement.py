@@ -28,7 +28,7 @@ from scripts.build_queue.admission_test_support import AdmissionFixture
 from scripts.build_queue.queue_fixture import write_memory_config
 from scripts.build_targets import mac_linux
 from scripts.build_targets import target_config
-from scripts.build_targets.gate_targets import TARGET_NOT_CONFIGURED, caller_gate_targets
+from scripts.build_targets.gate_targets import PARENT_RESERVATION, TARGET_NOT_CONFIGURED, caller_gate_targets
 from scripts.buildlog import treekey
 from scripts.copies import copies
 from scripts.direct.wait_for_test_state import wait_until
@@ -484,7 +484,7 @@ class GateDefaultPlacementTests(unittest.TestCase):
             write_memory_config(repo / "build_admission.conf", **{"program_first_peak_gib.gate": "4"})
             _ = (repo / "build_targets.conf").write_text(
                 "targets=natedev\nkind.natedev=local\nplatform.natedev=linux\n"
-                + "enabled.natedev=on\nlanes.natedev.claude_commands=unlimited\n"
+                + "enabled.natedev=on\nlanes.natedev.claude_commands=99\n"
                 + "# whole: 1..2147483647\nstall_timeout_seconds=120\n")
 
             def place(request: wire.PlacementRequest, _reason: str, **_options: object) -> wire.Assignment:
@@ -892,9 +892,8 @@ class GateDefaultPlacementTests(unittest.TestCase):
                 "sendall": send,
                 "connect": connect,
             })
-            reason = "the gate uses its parent reservation"
             request = wire.ParentGateTargets(parent.reservation,
-                placement.GateTargets(("natedev",), (("mac-linux", reason), ("aws", reason))))
+                placement.GateTargets(("natedev",), (("mac-linux", PARENT_RESERVATION), ("aws", PARENT_RESERVATION))))
 
             def run(_args: gate.GateArguments, _mode: gate.SuiteMode, target: gate.GateTarget) -> int:
                 self.assertEqual(target, "natedev")
@@ -1200,7 +1199,8 @@ class GateDefaultPlacementTests(unittest.TestCase):
                 ('mac-linux', 'natedev'), (('aws', gate.DIRECT_GATE_TARGETS_ONLY),)))
             self.assertEqual(run.call_args.args[0], clone)
             self.assertEqual(run.call_args.kwargs['target'], gate.MacLinuxAssignment(assignment.assignment))
-            publish.assert_called_once()
+            publish.assert_not_called()
+            self.assertFalse((repo / 'nightly-red').exists())
 
     def test_nightly_keeps_placement_status_through_cleanup(self) -> None:
         with TemporaryDirectory() as directory:

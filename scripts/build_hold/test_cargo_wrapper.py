@@ -20,7 +20,7 @@ from scripts.lib import build_folder_lock, build_folders, test_hang_guard
 from scripts.lib.build_copies_test_support import record_legacy_worktree
 from scripts.lib.py_floor_test_support import seed_interpreter_cache
 from scripts.lib.socket_test_support import short_socket_directory
-from scripts.lint.memory_test_support import write_config_fixture
+from scripts.lint.memory_test_support import config_environment, write_config_fixture
 from scripts.worktree import worktree_records, worktrees
 
 from scripts.build_hold import cargo_folder
@@ -253,6 +253,7 @@ class CargoWrapperTest(unittest.TestCase):
             return descriptor
 
         with (ExitStack() as locks,
+              mock.patch.dict(os.environ, config_environment(self.root / "publication-config")),
               mock.patch.object(build_folders, "build_root", return_value=parent.parent),
               mock.patch.object(build_folder_lock, "open_lock", side_effect=move_parent),
               mock.patch(f"{module}._workspace", return_value=workspace),

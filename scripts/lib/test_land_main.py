@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import shlex
 import subprocess
+import tempfile
 import sys
 from typing import cast, override
 from unittest import mock
@@ -51,6 +52,24 @@ if [ -f "$TEST_HOOK_FAIL" ]; then exit 9; fi
     def completion(self) -> Path:
         common = self.git("rev-parse", "--path-format=absolute", "--git-common-dir").stdout.strip()
         return Path(common) / "post-push-completed"
+
+    def test_exact_hook_checkout_keeps_its_prefix_until_cleanup(self) -> None:
+        from scripts.buildlog.store import host_name
+        from scripts.lib.build_copies_test_support import write_private_build_roots
+        from scripts.lint.memory_test_support import require_prefix_before_legacy
+
+        config = config_environment(self.root / "config")
+        write_private_build_roots(Path(config["CONF_DIR"]) / "build_folders.conf", self.root, host_name())
+        managed = self.root / "build"
+        managed.mkdir(parents=True, exist_ok=True)
+        commit = self.git("rev-parse", "HEAD").stdout.strip()
+        with (mock.patch.dict(os.environ, config),
+              mock.patch.object(tempfile, "gettempdir", return_value=str(managed))):
+            with land_main.exact_hook_checkout(self.repo, commit) as exact:
+                require_prefix_before_legacy(exact)
+                self.assertEqual(self.git("-C", str(exact), "rev-parse", "HEAD").stdout.strip(), commit)
+            self.assertFalse(exact.exists())
+
 
     def test_fetches_the_symbolic_remote_head_without_updating_local_refs(self) -> None:
         writer = self.root / "writer"
@@ -142,6 +161,10 @@ os.execvp(program, [program, {str(self.remote)!r}])
               mock.patch.object(subprocess, "run", side_effect=submit_or_run)):
             yield submissions
 
+    def tips_landed_submission(self) -> list[str]:
+        return ["systemd-run", "--user", "--collect", "--no-block", "--quiet", f"--working-directory={self.repo}", "--",
+                sys.executable, "-u", str(SCRIPTS / "worktree/tips.py"), "landed"]
+
     def test_a_main_push_from_a_linked_worktree_submits_the_sweep(self) -> None:
         commit = self.next_commit()
         linked = self.root / "linked"
@@ -186,8 +209,9 @@ with Path({str(log)!r}).open("a") as out:
         self.assertEqual(self.git("ls-remote", "origin", "refs/heads/main").stdout.split()[0], commit)
         self.assertTrue(log.exists(), result.stderr)
         submissions = log.read_text().splitlines()
-        self.assertEqual(len(submissions), 1)
+        self.assertEqual(len(submissions), 2)
         self.assertEqual(cast(list[str], json.loads(submissions[0]))[-3:], ["--unused-folders", "--repo", str(self.repo)])
+        self.assertEqual(cast(list[str], json.loads(submissions[1])), self.tips_landed_submission()[1:])
 
         fork = self.root / "fork" / self.remote.name
         fork.parent.mkdir()
@@ -213,8 +237,9 @@ with Path({str(log)!r}).open("a") as out:
         with mock.patch.dict(os.environ, config), self.capture_sweep_submissions() as submissions:
             _ = land_main.push_to_origin(clone, f"{commit}:refs/heads/main", land_main.checked_git)
         self.assertEqual(self.git("ls-remote", "origin", "refs/heads/main").stdout.split()[0], commit)
-        self.assertEqual(len(submissions), 1)
+        self.assertEqual(len(submissions), 2)
         self.assertEqual(submissions[0][-3:], ["--unused-folders", "--repo", str(self.repo)])
+        self.assertEqual(submissions[1], self.tips_landed_submission())
 
     def test_retirement_submits_the_same_repository_sweep_as_a_main_push(self) -> None:
         commit = self.next_commit()
@@ -225,7 +250,8 @@ with Path({str(log)!r}).open("a") as out:
 
         command = ["systemd-run", "--user", "--collect", "--no-block", "--quiet", "--",
                    sys.executable, "-u", str(SCRIPTS / "lint/sweep.py"), "--unused-folders", "--repo", str(self.repo)]
-        self.assertEqual(submissions, [command, command])
+        tips = self.tips_landed_submission()
+        self.assertEqual(submissions, [command, tips, command, tips])
 
     def test_a_relative_ssh_push_path_does_not_match_an_absolute_origin(self) -> None:
         relative = "git@example.invalid:group/remote.git"
@@ -241,8 +267,9 @@ with Path({str(log)!r}).open("a") as out:
             self.assertEqual(submissions, [])
             _ = self.git("remote", "set-url", "origin", relative)
             finished_output.submit_unused_folder_sweep(self.repo)
-        self.assertEqual(len(submissions), 1)
+        self.assertEqual(len(submissions), 2)
         self.assertEqual(submissions[0][-3:], ["--unused-folders", "--repo", str(self.repo)])
+        self.assertEqual(submissions[1], self.tips_landed_submission())
 
     def test_a_local_push_uses_the_origin_symlink_name_for_the_checkout(self) -> None:
         alias = self.root / "alias.git"
@@ -256,8 +283,9 @@ with Path({str(log)!r}).open("a") as out:
         with mock.patch.dict(os.environ, config), self.capture_sweep_submissions() as submissions:
             _ = land_main.push_to_origin(self.repo, f"{commit}:refs/heads/main", land_main.checked_git)
         self.assertEqual(self.git("ls-remote", "origin", "refs/heads/main").stdout.split()[0], commit)
-        self.assertEqual(len(submissions), 1)
+        self.assertEqual(len(submissions), 2)
         self.assertEqual(submissions[0][-3:], ["--unused-folders", "--repo", str(self.repo)])
+        self.assertEqual(submissions[1], self.tips_landed_submission())
 
     def test_an_unchanged_tip_with_a_completion_record_skips_the_push_and_hook(self) -> None:
         self.install_hook()
@@ -291,7 +319,7 @@ with Path({str(log)!r}).open("a") as out:
                 for command in ([*prefix, "ls-remote", "--symref", "--", "origin", "HEAD", "refs/heads/main"],
                                 [*prefix, "push", "origin", f"{commit}:refs/heads/main"]):
                     commands.assert_any_call(command, capture_output=True, text=True, check=False,
-                                             timeout=None, env=expected_environment)
+                                             timeout=None, env=expected_environment, pass_fds=mock.ANY)
                 self.assertEqual(sum("ls-remote" in cast(list[str], call.args[0])
                                      for call in commands.call_args_list), 1)
                 self.assertEqual(os.environ["GIT_CONFIG_PARAMETERS"], inherited)

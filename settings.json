@@ -66,6 +66,7 @@
       "Read(~/Library/Application Support/**)",
       "Read(~/rust/**)",
       "Read(//tmp/**)",
+      "Read(//build/**)",
       "Read(//var/folders/rf/twhh0jfd243fpltn5k0w1t980000gn/T/**)",
       "Read(/private/tmp*)",
       "mcp__brp",
@@ -105,7 +106,8 @@
       "Bash(true)",
       "Bash(git ls-files)",
       "Bash(~/.claude/scripts/lib/py ~/.claude/scripts/direct/progress_history.py *)",
-      "Bash(~/.claude/scripts/lib/py ~/.claude/scripts/style/style_plan.py *)"
+      "Bash(~/.claude/scripts/lib/py ~/.claude/scripts/style/style_plan.py *)",
+      "Bash(~/.claude/scripts/lib/py ~/.claude/scripts/worktree/worktrees.py finish *)"
     ],
     "deny": [
       "Bash(git stash)",
@@ -189,7 +191,16 @@
       "Read(~/.cargo/credentials.toml)",
       "Read(~/.config/pushover/env)",
       "Read(~/.claude*/.credentials.json)",
-      "Read(~/.codex*/auth.json)"
+      "Read(~/.codex*/auth.json)",
+      "Edit(~/.local/state/prompt-ledger/**)",
+      "Write(~/.local/state/prompt-ledger/**)",
+      "Write(~/.claude*/projects/**/*.jsonl)",
+      "Edit(~/.claude*/projects/**/*.jsonl)",
+      "Bash(herdr pane send-text*)",
+      "Bash(herdr pane send-keys*)",
+      "Bash(* herdr pane send-text*)",
+      "Bash(* herdr pane send-keys*)",
+      "Bash(gh api *actions/variables*)"
     ],
     "ask": [
       "Bash(gh gist *)",
@@ -229,6 +240,7 @@
       "~/Library",
       "~/rust",
       "~/worktrees",
+      "/build",
       "/tmp",
       "/tmp/claude/",
       "~/.claude/projects",
@@ -323,12 +335,12 @@
     ],
     "PreToolUse": [
       {
-        "matcher": "Bash|Edit|Write|NotebookEdit|MultiEdit|Agent",
+        "matcher": "Bash|Write|NotebookEdit",
         "hooks": [
           {
             "type": "command",
             "command": "\"$HOME/.claude/scripts/lib/py\" \"$HOME/.claude/scripts/hooks/hook_dispatch.py\" pre_tool_use",
-            "timeout": 3060
+            "timeout": 3050
           }
         ]
       },

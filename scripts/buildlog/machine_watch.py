@@ -1,7 +1,7 @@
 """One watch for every build machine: one notice when a machine runs no work for too long.
 
-A machine that is not off on purpose sends one notice when, for longer than its notice time, it is unusable or
-steps wait for it and it runs none. Nate gets a phone push only when a natedev, Mac or mac-linux machine does not
+A machine whose switch enabled.<machine> is on sends one notice when, for longer than its notice time, it is
+unusable or steps wait for it and it runs none. Nate gets a phone push only when a natedev, Mac or mac-linux machine does not
 answer: only he can repair that. Every other notice is a session message to bob and the builds showrunner.
 `buildlog sample` runs `watch_once` each minute on natedev.
 """
@@ -225,9 +225,9 @@ def transport_for(target: RegisteredTarget) -> Transport:
 
 def nate_repairs(transport: Transport) -> bool:
     """Nate repairs a local or plain SSH machine that does not answer. Bob repairs a Hana or cloud gate machine."""
-    from scripts.build_targets.execution_transport import HanaControlTransport, HanaGpuNextestTransport
+    from scripts.build_targets.execution_transport import HanaGpuNextestTransport
 
-    return not isinstance(transport, HanaControlTransport | HanaGpuNextestTransport | ScalerMachine)
+    return not isinstance(transport, HanaGpuNextestTransport | ScalerMachine)
 
 
 def launch_evidence() -> NoLaunchEvidence | LaunchesWorking | LaunchesRefused:
@@ -320,20 +320,14 @@ def _probe_idle_guest(settings: conf.ConfigRead, now: float) -> None:
 
 
 def unusable(target: Target, transport: Transport) -> Outage | Usable:
-    """Only a fixed cause counts. A busy, starting or unprovisioned Hana box is a temporary state."""
-    from scripts.aws_target import hana_box, hana_placement
+    """Only a fixed cause counts: a refused GPU setup, a refused key, or an unreachable SSH target."""
+    from scripts.aws_target import hana_placement
     from scripts.build_targets import targets
-    from scripts.build_targets.execution_transport import HanaControlTransport, HanaGpuNextestTransport
+    from scripts.build_targets.execution_transport import HanaGpuNextestTransport
     from scripts.build_targets.target_config import SshTarget
     from scripts.mac_test.eligibility import MAC_LINUX_TARGET
 
     if not isinstance(target, SshTarget):
-        return USABLE
-    if isinstance(transport, HanaControlTransport):
-        controller = hana_placement.controller_for(transport, read_only=True)
-        snapshot = controller.inspect()
-        if isinstance(snapshot, hana_box.HanaLifecycleEvidence) and not controller.image_is_current(snapshot.deployment):
-            return Outage(Unusable(hana_box.HANA_IMAGE_STALE), FIRST_SEEN)
         return USABLE
     if isinstance(transport, HanaGpuNextestTransport):
         setup = hana_placement.gpu_setup(transport)
@@ -503,20 +497,19 @@ def notice_kind(transport: Transport,
     return NoticeKind.MESSAGE
 
 
-# The Mac held but idle and AWS machine watch rows on the Alerts page (scripts/alerts/registry.py).
-# The Machine down row switches with notices.<machine>.
+# The Machine down, Mac held but idle and AWS machine watch rows on the Alerts page (scripts/alerts/registry.py).
+# The machine switch enabled.<machine> is the one switch per machine: a machine that is off sends nothing.
+MACHINE_DOWN_ALERT = 1
 HELD_IDLE_ALERT = 2
 AWS_ALERT = 66
+# The AWS cloud gate target in build_targets.conf. AWS_ALERT applies to it.
+AWS_TARGET = "claude-aws"
 
 
 def send_notice(machine: str, kind: NoticeKind, cause: Unusable | StepsWait | UnreachableMacAlert,
-                since: float, now: float, settings: conf.ConfigRead) -> bool:
-    if machine == "aws" and not switch.allowed(AWS_ALERT):
+                since: float, now: float) -> bool:
+    if not switch.allowed(MACHINE_DOWN_ALERT) or machine == AWS_TARGET and not switch.allowed(AWS_ALERT):
         return True
-    if kind is NoticeKind.PUSH and not settings.value(
-            f"notices.{machine}", conf.on_off, default=True, recover_invalid=False,
-            host_override=conf.HostOverride.IGNORED):
-        return False
     if isinstance(cause, UnreachableMacAlert):
         return mac_idle.push_outage(cause.alert, now)
     if kind is NoticeKind.PUSH:
@@ -529,12 +522,11 @@ def send_notice(machine: str, kind: NoticeKind, cause: Unusable | StepsWait | Un
 
 
 def nate_ordered(block: PendingMacBlock | ActiveMacBlock, machine: str) -> bool:
-    """A block that nate ordered names him in its reason, or enabled.mac=off turns the Mac off."""
+    """A block that nate ordered names him in its reason, or the machine switch is off."""
     from scripts.mac_test import mac_test
 
     return (re.search(r"\bnate\b", block.reason, re.IGNORECASE) is not None
-            or isinstance(mac_test.machine_off_on_purpose(machine, mac_test.AskingSession(block.holder)),
-                          mac_test.OffOnPurpose))
+            or mac_test.machine_switched_off(machine))
 
 
 def holder_showrunner(block: PendingMacBlock | ActiveMacBlock) -> Showrunner:
@@ -606,8 +598,9 @@ def watch_machine(target: RegisteredTarget, paths: WatchPaths, now: float, setti
             # A failed block check must not stop the outage notice below.
             print(f"Machine watch: {target.name} block check failed: {error}", file=sys.stderr)
     path = paths.state / f"{target.name}.json"
-    if isinstance(mac_test.machine_off_on_purpose(target.name), mac_test.OffOnPurpose):
-        # A machine that the user turned off ends a sent notice, so a new outage sends again when it is in use.
+    if mac_test.machine_switched_off(target.name):
+        # A switched-off machine ends a sent notice, so a new outage sends again when the switch is on.
+        # A block or a hold does not stop the notice: an outage with the switch on is an error (List 2531).
         path.unlink(missing_ok=True)
         return
     saved = read_notice(path)
@@ -641,7 +634,7 @@ def watch_machine(target: RegisteredTarget, paths: WatchPaths, now: float, setti
         since = reading.since
     sent = not isinstance(kept, NoSavedNotice) and int(kept["since"]) == int(since) and kept["sent"]
     if not sent and now - since >= notice:
-        sent = send_notice(target.name, kind, reading.cause, since, now, settings)
+        sent = send_notice(target.name, kind, reading.cause, since, now)
     mac_idle.write_record(path, SavedNotice(since=since, sent=sent, kind=kind))
 
 
@@ -666,11 +659,11 @@ def watch_once(paths: WatchPaths, now: float) -> None:
 
 
 def cleared(machine: str, since: float) -> bool:
-    """The clear check of a phone push: the machine is off on purpose, or the saved push outage ended."""
+    """The clear check of a phone push: the machine switch is off, or the saved push outage ended."""
     from scripts.mac_test import mac_test
     from scripts.mac_test.eligibility import MAC_LINUX_TARGET
 
-    if isinstance(mac_test.machine_off_on_purpose(machine), mac_test.OffOnPurpose):
+    if mac_test.machine_switched_off(machine):
         return True
     path = watch_paths().state / f"{machine}.json"
     if not path.exists():

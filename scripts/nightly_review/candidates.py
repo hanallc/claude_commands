@@ -43,6 +43,7 @@ from pathlib import Path
 from typing import NamedTuple, cast
 
 from scripts.console_text import check as console_text
+from scripts.notify import review
 
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib import conf
@@ -273,6 +274,13 @@ def report_candidates(night: str, lines: list[str]) -> list[Candidate]:
     return [proposal, *(item_candidate(night, scope, kind, text) for kind, text in items)]
 
 
+def _recorded(candidate: Candidate, lines: list[str]) -> bool:
+    complete = re.compile(re.escape(candidate.head)
+                          + r"(?: \[gain/week: [^\]]+\])?(?: \[by: [^\]]+\])? — "
+                          + r"(?:proposed|deferred|accepted|declined|done|relayed)(?:[ ,].*)?")
+    return any(complete.fullmatch(line) is not None for line in lines)
+
+
 def record(report: Path) -> int:
     lines = read_lines(report)
     candidates = report_candidates(report.parent.name, lines)
@@ -284,19 +292,30 @@ def record(report: Path) -> int:
     by = caller.id if caller is not None and caller.kind == "unit" else ""
     ledger = state_root() / "ledger.md"
     try:
+        known = read_lines(ledger)
+        reviewed: list[tuple[Candidate, review.QuestionKey]] = []
+        reasons: list[str] = []
+        for index, candidate in enumerate(candidates):
+            if _recorded(candidate, known):
+                continue
+            console_text.require((candidate.title, candidate.scope, candidate.gain_text),
+                                 "efficiency candidate")
+            key = console_text.draft_key("nightly-candidate", str(ledger.resolve()), str(report.resolve()), str(index))
+            draft = f"{candidate.scope}\n\n{candidate.gain_text}".strip()
+            outcome = console_text.check(draft, "efficiency candidate", key=key, title=candidate.title)
+            if reason := console_text.refusal_reason(outcome, "efficiency candidate"):
+                reasons.append(f"{candidate.title}: {reason}")
+            else:
+                reviewed.append((candidate._replace(by=by), key))
+        if reasons:
+            raise ValueError("\n".join(reasons))
         with efficiency_reviews.ledger_lock(ledger):
             known = read_lines(ledger)
             new: list[str] = []
-            for candidate in candidates:
-                candidate = candidate._replace(by=by)
-                # The outcome follows the heading and its optional tags.
-                complete_record = re.compile(re.escape(candidate.head)
-                                             + r"(?: \[gain/week: [^\]]+\])?(?: \[by: [^\]]+\])? — (?:proposed|deferred|accepted|declined|done|relayed)(?:[ ,].*)?")
-                if any(complete_record.fullmatch(line) is not None for line in known):
+            for candidate, _ in reviewed:
+                if _recorded(candidate, known):
                     continue
-                console_text.require((candidate.title, candidate.scope, candidate.gain_text),
-                                     "efficiency candidate")
-                # A stopped append can leave just the heading or part of its final state.
+                # Remove an incomplete line before adding the full record.
                 known = [line for line in known if not candidate.line.startswith(line) or not line]
                 known.append(candidate.line)
                 new.append(candidate.line)
@@ -305,6 +324,8 @@ def record(report: Path) -> int:
             else:
                 print("\n".join(new), flush=True)
                 write_text_atomic(ledger, "\n".join(known) + "\n")
+            for _, key in reviewed:
+                console_text.clear_refusal(key)
             open_candidates = ordered(known)
             write_note(table(open_candidates) if open_candidates else "no open candidates")
     except (ValueError, OSError) as error:
@@ -347,6 +368,7 @@ def record_ledger_outcome(identity: str, state: str, applied: str, ledger: Path,
     reason = review_events.require_waiting_why(waiting_why) if state == "deferred" else ""
     found = EFFICIENCY_ID.match(identity)
     assert found is not None
+    key = console_text.draft_key("nightly-deferral", str(ledger.resolve()), found["number"])
     with efficiency_reviews.ledger_lock(ledger):
         lines = read_lines(ledger)
         index = int(found["number"]) - 1
@@ -356,9 +378,10 @@ def record_ledger_outcome(identity: str, state: str, applied: str, ledger: Path,
         if not unchanged and open_candidate(line) is None:
             raise OutcomeRefused(f"E{index + 1} is not an open candidate in {ledger}")
         if reason:
-            console_text.require(reason, "efficiency candidate", refusal=OutcomeRefused)
+            console_text.require(reason, "efficiency candidate", identity=key, refusal=OutcomeRefused)
             _ = efficiency_reviews.record(ledger, f"E{found['number']}", "Deferred: " + reason, review_events.KeepMark(),
                                           who="filer", waiting_why=reason)
+            console_text.clear_refusal(key)
         if unchanged:
             return False, line
         lines[index] = OPEN_END.sub(" — " + words, lines[index])

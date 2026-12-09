@@ -4,7 +4,7 @@
 A visible trailer requires three fields and a final image <id>, with optional after <step> before the image.
 An invisible change uses Change-Review: none — <reason>.
 Every supplied review line must parse, whatever the commit subject.
-Only checkpoints that change more than Markdown require a review line.
+Each incoming non-merge commit requires a review line unless every changed file is Markdown or matches a test path.
 See commands/change_review.md for actions, list selection, urgency, verdicts, and scratch folders.
 
 An open Production cell holds its unit's fixed staff id or its showrunner's fixed staff id.
@@ -46,14 +46,14 @@ from contextlib import AbstractContextManager, ExitStack, contextmanager, nullco
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime
-from enum import Enum
+from enum import Enum, StrEnum
 from functools import cache, cached_property
 from hashlib import sha256
 from importlib import import_module
 from itertools import combinations
 from pathlib import Path
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Literal, NotRequired, Protocol, TypedDict, TypeVar, cast
+from typing import TYPE_CHECKING, Literal, NamedTuple, NotRequired, Protocol, TypedDict, TypeVar, cast
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
@@ -72,18 +72,19 @@ from scripts.production.production_doc import (
     EnrolledPaths, LegacyProduction, ProductionDocument, ProductionPathsError, Refusal, production_field,
     resolve_production_paths,
 )
-from scripts.review_links import image_store, question_path, review_events, review_later
+from scripts.review_links import image_store, question_path, review_events, review_keys, review_later
+from scripts.review_links.review_keys import CHANGE_ROW as _NUMBER
+from scripts.review_links.review_keys import split_row_key as split_row_key
 from scripts.agents import remote
 
 if TYPE_CHECKING:
-    from scripts.production import the_list
+    from scripts.notify import review
 
 TRAILER = "Change-Review"
 COVERS = f"{TRAILER}-Covers"
 WORK_ITEM_TRAILER = f"{TRAILER}-Item"
-HELD_NEXT_STEP = (f"commit a checkpoint (a plain commit, not a merge: a merge may carry only `{TRAILER}: none` lines) "
-                  + f"whose {TRAILER} lines describe the change and that names each "
-                  + f"listed commit in a `{COVERS}: <hash>` line, push it, and send its hash")
+HELD_NEXT_STEP = (f"Make a plain commit with {TRAILER} lines that describe the change. "
+                  + f"Add a `{COVERS}: <hash>` line for each listed commit. Push the commit and send its hash")
 LIST_HEADER = "- **Change review:**"
 SECTION = "## To review"
 REVIEWED = "## Reviewed"
@@ -120,7 +121,6 @@ _WORK_ITEM_LINE = re.compile(rf"^{WORK_ITEM_TRAILER}:[ \t]*(.*)$", re.MULTILINE)
 _FAST_TRACK_SUBJECT = re.compile(r"^fast-track\(([^)]+)\): ([^\n]*)")
 _COVERS = re.compile(rf"^{COVERS}:\s*(?P<sha>[0-9a-f]{{7,40}})\s*$", re.MULTILINE)
 _BODY_TRAILER = re.compile(r"(?m)^[\w.-]+[ \t]*:[^\n]*(?:\n[ \t]+[^\n]*)*")
-_NUMBER = re.compile(r"^\| C(\d+) \|", re.MULTILINE)
 _ROW = re.compile(r"^[A-Z]\d+$")
 _LANDS = re.compile(r"^\s*(?:(?:okay|ok)\s+)?(?:c\d+\s+)?(?:works|fine)\b", re.IGNORECASE)
 # A cell boundary is a `|` that _cell did not escape.
@@ -149,7 +149,7 @@ TRY_FOLDER_NOT_CHECKED = "try folder not checked:"
 # A verdict intent stays for a retry while a line starts with one of these.
 RETRY_PREFIXES = (SCRATCH_NOT_REMOVED, TRY_FOLDER_NOT_CHECKED)
 lists_directory = change_routing.lists_directory
-PREFIX = "change-review - "
+PREFIX = review_keys.CHANGE_LIST_PREFIX
 FENCE = "---"
 PRODUCTIONS = "productions"
 JOINED_ROWS = "joined_rows"
@@ -292,9 +292,20 @@ def checkpoint_changes(message: str) -> tuple[str, ...]:
     return tuple(item.change for item in entries(message) if isinstance(item, Visible))
 
 
-def needs_trailer(subject: str, files: tuple[str, ...]) -> bool:
-    """A checkpoint(...) commit needs one unless every file it changes is Markdown."""
-    return subject.startswith("checkpoint(") and not (files and all(name.endswith(".md") for name in files))
+def _test_path(name: str) -> bool:
+    *folders, filename = name.split("/")
+    return ((filename.startswith("test_") and filename.endswith(".py"))
+            or filename.endswith(("_test_support.py", ".fixture"))
+            or any(folder in ("fixtures", "test_fixtures", "testdata") for folder in folders))
+
+
+def needs_trailer(_subject: str, files: tuple[str, ...]) -> bool:
+    """Require a line unless every changed file is Markdown or matches a test path."""
+    return not files or any(not name.endswith(".md") and not _test_path(name) for name in files)
+
+
+def refusal_summary(refused: list[str]) -> str:
+    return f"commits without a {TRAILER} line: " + "; ".join(refused)
 
 
 def _work_item(value: str, field: str) -> WorkListItem:
@@ -574,29 +585,49 @@ def _line_value(doc: Path, *, sources: list[Path] | None = None,
     return None
 
 
+class ResolvedPublicationList(NamedTuple):
+    path: Path
+
+
+class NoPublicationList(NamedTuple):
+    pass
+
+
 def list_path(doc: Path, *,
               record: staff.StaffSnapshot | None = None, sources: list[Path] | None = None) -> Path | None:
-    """Return the root showrunner's list, or the document's path when its owner cannot be resolved.
+    """Read the document and resolve its review list."""
+    try:
+        lines = doc.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeError):
+        if sources is not None:
+            sources.append(doc)
+        raise
+    result = list_path_from_lines(doc, lines, record=record, sources=sources)
+    return result.path if isinstance(result, ResolvedPublicationList) else None
 
-    Return None when the document has no Change review line.
-    Report a different path in that line.
+
+def list_path_from_lines(doc: Path, lines: list[str], *,
+                         record: staff.StaffSnapshot | None = None,
+                         sources: list[Path] | None = None) -> ResolvedPublicationList | NoPublicationList:
+    """Resolve the root showrunner's review list from the document lines.
+
+    Use the path in the Change review field if the lookup fails.
+    Warn if the field and the resolved list name different paths.
     """
-    value = _line_value(doc, sources=sources)
+    value = _line_value(doc, sources=sources, lines=lines)
     if value is None:
-        return None
+        return NoPublicationList()
     named = Path(value).expanduser() if value else None
     try:
         derived = list_file(showrunner_of(doc, record=record), sources=sources)
-    except OSError:
-        if sources is not None:
+    except (OSError, ChangeReviewError) as error:
+        if isinstance(error, OSError) and sources is not None:
             raise
-        return named
-    except ChangeReviewError:
-        return named
+        return ResolvedPublicationList(named) if named is not None else NoPublicationList()
     if named is not None and named.absolute() != derived.absolute():
         print(f"change review: {doc} names {named} in its Change review line; the list is {derived}",
               file=sys.stderr)
-    return derived
+    return ResolvedPublicationList(derived)
 
 
 def next_number(text: str) -> int:
@@ -1884,9 +1915,9 @@ def _bind_written_items(path: Path, text: str, rows: list[str], production: Path
     try:
         items_api = _list_items_api()
         with record_store.list_destination_lock(), items_api.rollback_published_changes():
-            items = items_api.change_item_records()
+            items = items_api.change_backfill_records().items
             destinations = _ChangeItems({path: text}, include_aliases=False,
-                                        item_links=lambda: {identity: row.item.reviews for identity, row in items.items()})
+                                        item_links=lambda: {identity: row.reviews for identity, row in items.items()})
             router = change_routing.StaffRouting(record, {}, sources=[])
             tables = (_table(path, lines, section) for section in (SECTION, REVIEWED)
                       if any(line.strip() == section for line in lines))
@@ -2892,6 +2923,54 @@ def _named_list_items(text: str) -> Iterable[str]:
             yield f"L{number[0]}"
 
 
+class _PublishedListMove(Protocol):
+    @property
+    def destination_writes(self) -> Mapping[Path, bytes]: ...
+
+    @property
+    def source_removals(self) -> tuple[Path, ...]: ...
+
+    @property
+    def read_times(self) -> tuple[datetime, ...]: ...
+
+
+class _BackfillLinkStamp(Protocol):
+    @property
+    def history(self) -> str: ...
+
+    @property
+    def linked_by(self) -> str: ...
+
+
+class _BackfillListItem(Protocol):
+    @property
+    def destination(self) -> investigation.ListDestination: ...
+
+    @property
+    def keeper(self) -> staff.StaffId: ...
+
+    @property
+    def reviews(self) -> tuple[str, ...]: ...
+
+    @property
+    def created(self) -> str: ...
+
+    def link_stamp(self, key: str) -> _BackfillLinkStamp: ...
+
+    def reverse_text(self, keys: Sequence[str], source: str, *, restore: bool) -> bytes: ...
+
+
+class _BackfillListSnapshot(Protocol):
+    @property
+    def items(self) -> Mapping[str, _BackfillListItem]: ...
+
+    def referenced_numbers(self) -> set[int]: ...
+
+
+class _PrepareBackfillListItem(Protocol):
+    def __call__(self, number: int, title: str, key: str, kind: str, source: str, /) -> _ReservedBackfillItem: ...
+
+
 class _ListItemsAPI(Protocol):
     def rollback_published_changes(self) -> AbstractContextManager[None]: ...
 
@@ -2899,7 +2978,7 @@ class _ListItemsAPI(Protocol):
 
     def link_published_change(self, destination: investigation.ListDestination, key: str) -> None: ...
 
-    def prepare_published_change_move(self, key: str, separate_id: str, work_id: str) -> the_list.PublishedChangeMove: ...
+    def prepare_published_change_move(self, key: str, separate_id: str, work_id: str) -> _PublishedListMove: ...
 
     def closed_item_ids(self) -> frozenset[str]: ...
 
@@ -2908,7 +2987,7 @@ class _ListItemsAPI(Protocol):
     def add_change_item(self, title: str, *, owner: staff.StaffId, review_key: str, source: str,
                         kind: str = ...) -> str: ...
 
-    def likely_type(self, title: str, commit_subjects: Iterable[str] = ()) -> the_list.ItemType: ...
+    def likely_type(self, title: str, commit_subjects: Iterable[str] = ()) -> StrEnum: ...
 
     def file_change_verdict_report(self, saved_identity: str, key: str, words: str, *, title: str
                                    ) -> investigation.ListDestination | investigation.NoListDestination: ...
@@ -2919,10 +2998,7 @@ class _ListItemsAPI(Protocol):
                                original_keys: Mapping[str, str],
                                locks: ExitStack | None) -> dict[Path, bytes]: ...
 
-    @property
-    def ItemType(self) -> type[the_list.ItemType]: ...
-
-    def change_item_records(self) -> dict[str, the_list.ScannedListRow]: ...
+    def change_backfill_records(self) -> _BackfillListSnapshot: ...
 
     def lock_change_backfill(self) -> AbstractContextManager[None]: ...
 
@@ -2934,25 +3010,10 @@ class _ListItemsAPI(Protocol):
 
     def reserve_change_backfill_numbers(self, keeper: staff.StaffId, count: int, occupied: Collection[str]) -> list[int]: ...
 
-    def change_backfill_routes(self, owners: Iterable[staff.StaffId], keeper: staff.StaffId,
-                               members: staff.StaffSnapshot) -> dict[staff.StaffId, the_list.ReportRoute]: ...
-
-    def prepare_change_backfill_item(self, number: int, title: str, owner: staff.StaffId, key: str,
-                                     kind: the_list.ItemType, source: str, route: the_list.ReportRoute
-                                     ) -> the_list.ListItem: ...
-
-    def change_backfill_item_text(self, item: the_list.ListItem) -> str: ...
+    def change_backfill_item_builders(self, owners: Iterable[staff.StaffId], keeper: staff.StaffId,
+                                     members: staff.StaffSnapshot) -> Mapping[staff.StaffId, _PrepareBackfillListItem]: ...
 
     def change_backfill_item_path(self, keeper: staff.StaffId, identity: str) -> Path: ...
-
-    def change_backfill_item_created(self, item: the_list.ListItem) -> str: ...
-
-    def change_backfill_link_stamp(self, item: the_list.ListItem, key: str) -> the_list.ChangeBackfillLinkStamp: ...
-
-    def change_backfill_reverse_text(self, row: the_list.ScannedListRow, keys: Sequence[str], source: str,
-                                     *, restore: bool) -> bytes: ...
-
-    def change_backfill_referenced_numbers(self, records: Iterable[the_list.ScannedListRow]) -> set[int]: ...
 
     def mark_change_backfill_publication(self, keeper: staff.StaffId) -> None: ...
 
@@ -3394,17 +3455,21 @@ def _backfill_tables(paths: Collection[Path]) -> _BackfillTables:
 
 @dataclass(frozen=True)
 class _BackfillListRecords:
-    items: dict[str, the_list.ScannedListRow]
+    snapshot: _BackfillListSnapshot
     reverse: dict[str, set[str]]
+
+    @property
+    def items(self) -> Mapping[str, _BackfillListItem]:
+        return self.snapshot.items
 
     @classmethod
     def read(cls) -> _BackfillListRecords:
-        items = _list_items_api().change_item_records()
+        snapshot = _list_items_api().change_backfill_records()
         reverse: dict[str, set[str]] = {}
-        for identity, row in items.items():
-            for key in row.item.reviews:
+        for identity, row in snapshot.items.items():
+            for key in row.reviews:
                 reverse.setdefault(key, set()).add(identity)
-        return cls(items, reverse)
+        return cls(snapshot, reverse)
 
 
 def _plan_backfill(paths: Sequence[Path], repo: Path, owners: Mapping[str, staff.StaffId],
@@ -3415,7 +3480,7 @@ def _plan_backfill(paths: Sequence[Path], repo: Path, owners: Mapping[str, staff
     tables.require_unique()
     records = _BackfillListRecords.read()
     links = _ChangeItems({path: snapshot.text for path, snapshot in tables.snapshots.items()},
-                         item_links=lambda: {identity: row.item.reviews for identity, row in records.items.items()})
+                         item_links=lambda: {identity: row.reviews for identity, row in records.items.items()})
     repos = _item_repositories(repo, tables.snapshots, record)
     router = change_routing.StaffRouting(record, {}, sources=[])
     rows: list[_ApprovedBackfillRow] = []
@@ -3426,7 +3491,7 @@ def _plan_backfill(paths: Sequence[Path], repo: Path, owners: Mapping[str, staff
         saved = current.item
         named = matches.get(key, "")
         held = key in unsure and not named
-        holders = records.reverse.get(key, set())
+        holders = records.reverse.get(key, set[str]())
         if saved and saved in holders:
             continue
         if saved or named or held:
@@ -3441,9 +3506,8 @@ def _plan_backfill(paths: Sequence[Path], repo: Path, owners: Mapping[str, staff
             item = records.items.get(identity)
             if item is None:
                 raise ChangeReviewError(f"{key}: List item {identity} does not exist")
-            target = {"kind": "existing", "keeper": item.keeper, "created": list_items.change_backfill_item_created(item.item),
-                      "reverse_present": key in item.item.reviews,
-                      "reverse_stamp": list_items.change_backfill_link_stamp(item.item, key).history}
+            target = {"kind": "existing", "keeper": item.keeper, "created": item.created,
+                      "reverse_present": key in item.reviews, "reverse_stamp": item.link_stamp(key).history}
             preview = {"key": key, "action": "link", "item": identity, "type": "", "title": "",
                        "row_identity": current.identity}
         else:
@@ -3614,18 +3678,18 @@ class _BackfillLinkState(Enum):
 def _backfill_reverse_state(pair: _BackfillPair, records: _BackfillListRecords, source: str) -> _BackfillLinkState:
     target = pair.row["target"]
     item = records.items.get(pair.identity)
-    holders = records.reverse.get(pair.key, set())
+    holders = records.reverse.get(pair.key, set[str]())
     if holders - {pair.identity}:
         return _BackfillLinkState.CHANGED
     if item is None:
         return _BackfillLinkState.BEFORE if target["kind"] == "new" else _BackfillLinkState.CHANGED
     list_items = _list_items_api()
-    if (list_items.change_backfill_item_created(item.item) != pair.created
+    if (item.created != pair.created
             or item.keeper != pair.keeper and
             list_items.list_folder_identity(item.keeper) != list_items.list_folder_identity(pair.keeper)):
         return _BackfillLinkState.CHANGED
-    stamp = list_items.change_backfill_link_stamp(item.item, pair.key)
-    linked = pair.key in item.item.reviews
+    stamp = item.link_stamp(pair.key)
+    linked = pair.key in item.reviews
     if target["kind"] == "existing" and target["reverse_present"]:
         return _BackfillLinkState.APPLIED if linked and stamp.history == target["reverse_stamp"] else _BackfillLinkState.CHANGED
     if linked and stamp.linked_by == source:
@@ -3671,7 +3735,7 @@ def _new_backfill_journal(backup: _BackfillBackup, tables: _BackfillTables,
     members = staff.snapshot()
     owners = {staff.StaffId(target["owner"]) for row in new if (target := row["target"])["kind"] == "new"}
     list_items = _list_items_api()
-    routes = list_items.change_backfill_routes(owners, keeper, members)
+    build = list_items.change_backfill_item_builders(owners, keeper, members)
     numbers = list_items.reserve_change_backfill_numbers(keeper, len(new), records.items) if new else []
     new_items: dict[str, _ReservedBackfillItem] = {}
     for row, number in zip(new, numbers, strict=True):
@@ -3679,10 +3743,7 @@ def _new_backfill_journal(backup: _BackfillBackup, tables: _BackfillTables,
         target = row["target"]
         assert target["kind"] == "new"
         owner = staff.StaffId(target["owner"])
-        item = list_items.prepare_change_backfill_item(number, preview["title"], owner, preview["key"],
-                                                      list_items.ItemType(preview["type"]), backup["source"], routes[owner])
-        new_items[preview["key"]] = {"identity": item.id, "created": list_items.change_backfill_item_created(item),
-                                      "text": list_items.change_backfill_item_text(item)}
+        new_items[preview["key"]] = build[owner](number, preview["title"], preview["key"], preview["type"], backup["source"])
     return {"phase": "list", "new_items": new_items, "restore_keys": [], "conflicts": {}, "removed": [], "retained": []}
 
 
@@ -3753,8 +3814,7 @@ def _finish_backfill(backup: _BackfillBackup, journal_path: Path, journal: _Back
     if journal["phase"] == "list":
         for identity, keys in links.items():
             row = records.items[identity]
-            updates[list_items.change_backfill_item_path(row.keeper, identity)] = list_items.change_backfill_reverse_text(
-                row, keys, source, restore=False)
+            updates[list_items.change_backfill_item_path(row.keeper, identity)] = row.reverse_text(keys, source, restore=False)
         if journal["new_items"]:
             list_items.mark_change_backfill_publication(staff.StaffId(backup["keeper"]))
         _publish_backfill_list(updates)
@@ -3817,7 +3877,7 @@ def _restore_backfill_list(backup: _BackfillBackup, journal_path: Path, journal:
     for identity, keys in edits.items():
         row = records.items[identity]
         path = list_items.change_backfill_item_path(row.keeper, identity)
-        updated = list_items.change_backfill_reverse_text(row, keys, backup["source"], restore=True)
+        updated = row.reverse_text(keys, backup["source"], restore=True)
         if saved := backup["files"].get(str(path)):
             original = base64.b64decode(saved["contents"])
             if not original.endswith(b"\n") and updated == original + b"\n":
@@ -3840,7 +3900,7 @@ def _restore_backfill(backup: _BackfillBackup, journal_path: Path, tables: _Back
             pairs = [pair for pair in pairs if pair.key in selected]
         cells = _select_backfill_restore(pairs, tables, records, backup, journal)
         referenced = tables.referenced_items(cells)
-        numbers = _list_items_api().change_backfill_referenced_numbers(records.items.values())
+        numbers = records.snapshot.referenced_numbers()
         referenced.update(f"L{number}" for number in numbers)
         journal["phase"] = "restoring"
         journal["restore_keys"] = list(cells)
@@ -3866,14 +3926,6 @@ def _backfill_locks(paths: Sequence[Path], review_folder: Path) -> Generator[Non
             _ = locks.enter_context(_list_directory_lock(folder))
         _ = locks.enter_context(_list_items_api().lock_change_backfill())
         yield
-
-
-def split_row_key(key: str) -> tuple[str, str] | None:
-    """Read the owner and row from a change review key."""
-    owner, separator, row = key.rpartition("/")
-    if not separator or not owner or "/" in owner or not _NUMBER.fullmatch(f"| {row} |"):
-        return None
-    return owner, row
 
 
 _held_review_locks: ContextVar[frozenset[Path]] = ContextVar("held_review_locks", default=frozenset())
@@ -5662,7 +5714,8 @@ def _changes(text: str) -> list[dict[str, str]]:
 
 
 def _files(repo: Path, sha: str) -> tuple[str, ...]:
-    return tuple(_git(repo, "diff-tree", "--no-commit-id", "--name-only", "-r", sha).split())
+    paths = _git(repo, "diff-tree", "--no-commit-id", "--name-only", "--no-renames", "-r", "-z", sha)
+    return tuple(filter(None, paths.split("\0")))
 
 
 class CommandLine(argparse.Namespace):
@@ -5713,15 +5766,20 @@ def _list(options: CommandLine) -> Path:
     return Path(options.list).expanduser() if options.list else production_list(options.production)
 
 
-def _visible(options: CommandLine, identity: str) -> Visible:
+def _visible(options: CommandLine, key: review.QuestionKey) -> Visible:
     """The change, how to try it and what the user sees, from --change, --check and --see."""
     change = _words("change", options.change)
     for name, value in (("check", options.check), ("see", options.see)):
         if not value.strip():
             _ = _words(name, value)
     item = Visible(change, options.check.strip(), options.see.strip())
-    console_text.require(f"## {item.change}\n\n{item.check}\n\nYou see: {item.see}", "change",
-                         identity=identity, title=item.change, refusal=ChangeReviewError)
+    try:
+        console_text.require(f"## {item.change}\n\n{item.check}\n\nYou see: {item.see}", "change",
+                             identity=key, title=item.change, refusal=ChangeReviewError)
+    except ChangeReviewError as error:
+        if not options.request_id:
+            raise
+        raise ChangeReviewError(f"{error}\nRepeat the add with --request-id {options.request_id}.") from error
     return item
 
 
@@ -5937,8 +5995,9 @@ def _batch_item(value: object, index: int, day: date, review_root: Path,
     if operation == "edit":
         options.change, options.check, options.see = text("change"), text("check"), text("see")
         options.image, options.output = text("image"), text("output")
+        key = console_text.key_for_identity("change", f"{path}/{target.row}")
         item = (KeepRowText() if (options.image or options.output) and not any((options.change, options.check, options.see))
-                else _visible(options, f"{path}/{target.row}"))
+                else _visible(options, key))
         existing = next((row for row in review_rows(path) if row["#"] == target.row), None)
         if existing is None:
             raise RowNotListed(f"{target.row} is not on the list to review")
@@ -5957,6 +6016,8 @@ def _batch_item(value: object, index: int, day: date, review_root: Path,
             cells = dict(zip(columns, _cells(written)))
 
             def after() -> list[str]:
+                if isinstance(item, Visible):
+                    console_text.clear_refusal(key)
                 change.after()
                 final_columns, _, _ = _table(path, lines, SECTION)
                 return [_row(path, final_columns, {**dict.fromkeys(final_columns, ""), **cells})]
@@ -6135,7 +6196,9 @@ def _run(options: CommandLine) -> int:
             if merged:
                 _require_main(repo, merged)
             path = _list(options)
-            item, rank = _visible(options, f'{path.resolve()}/add'), _rank_option(options, path)
+            refusal_scope = options.request_id or f"caller:{staff.caller_identity()}"
+            key = replace(console_text.key_for_identity("change", f"{path.resolve()}/add"), refusal_scope=refusal_scope)
+            item, rank = _visible(options, key), _rank_option(options, path)
             record = staff.snapshot()
             production = production_doc(options.production, record=record)
             requested_item = _work_item(options.item.strip(), "--item") if options.item else NoWorkListItem.UNNAMED
@@ -6154,6 +6217,7 @@ def _run(options: CommandLine) -> int:
                                producers=[producer_at(repo, record)], record=record, repo=repo, added_at=stamp,
                                bind_items=True, request_id=request_id, automatic_image=automatic_image,
                                requested_item=requested_item)
+            console_text.clear_refusal(key)
             row = row_id(rows[0])
             print(row)
             for line in hold_for_row(path, row, options.hold or []):
@@ -6192,10 +6256,14 @@ def _run(options: CommandLine) -> int:
                 print(line)
         case "edit":
             target = _row_option(options)
+            key = console_text.key_for_identity("change", f"{target.path.resolve()}/{target.row}")
             edited_item = (KeepRowText() if (options.image or options.output) and not any((options.change, options.check, options.see))
-                           else _visible(options, f"{target.path.resolve()}/{target.row}"))
+                           else _visible(options, key))
             image = _register_image(options.image, options.output) if options.image or options.output else ""
-            print(edit_row(target.path, target.row, edited_item, today(), production_doc(options.production), image=image))
+            saved = edit_row(target.path, target.row, edited_item, today(), production_doc(options.production), image=image)
+            if isinstance(edited_item, Visible):
+                console_text.clear_refusal(key)
+            print(saved)
         case "show":
             if options.row:
                 target = _row_option(options)

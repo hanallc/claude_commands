@@ -14,7 +14,7 @@ import sys
 import time
 from collections.abc import Callable, Mapping
 from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from enum import Enum
 from importlib import import_module
@@ -32,6 +32,7 @@ from scripts.production.delivery_state import QuestionSendState
 from scripts.production import new_item_answer, record_store, staff, the_list
 from scripts.review_links import pasted_image, picture_links, staff_names
 from scripts.review_links import question_record
+from scripts.review_links.image_store import images_root as images_root, records as records
 from scripts.review_links import change_browser, change_page, console, image_store, page_frame, page_question, page_version
 from scripts.review_links import review_link, send_hold
 
@@ -88,10 +89,6 @@ class _AnswerDraft:
         return change_page.review_delivery_key(folder / image_store.RECORD, folder.name, json.dumps(parts))
 
 
-def images_root(root: Path) -> Path:
-    return root / image_store.IMAGES_FOLDER
-
-
 def page_url() -> str:
     """Return the fixed Mockups page path; the console's browser token signs its deletes."""
     _ = change_page.console_folder(review_link.review_root().resolve())
@@ -126,35 +123,6 @@ def list_link_picture(root: Path, identity: str) -> image_store.ImageRecord | im
         if any(entry.name == image_store.REMOVED for entry in entries):
             return image_store.PictureUnavailable.DELETED
     return image_store.read_record(folder)
-
-
-def records(root: Path, *, include_removed: bool = False,
-            unavailable: set[str] | None = None) -> list[image_store.ImageRecord]:
-    """Read registered images in order. Report unreadable records and skip them."""
-    folder = images_root(root)
-    found: list[image_store.ImageRecord] = []
-    try:
-        with os.scandir(folder) as listing:
-            entries = sorted(listing, key=lambda entry: entry.name)
-    except FileNotFoundError:
-        return found
-    except OSError:
-        if unavailable is None:
-            raise
-        unavailable.add('image records')
-        return found
-    for entry in entries:
-        try:
-            if image_store.IDENTITY.fullmatch(entry.name) and entry.is_dir(follow_symlinks=False):
-                picture = Path(entry.path)
-                if include_removed or not image_store.is_removed(picture):
-                    found.append(image_store.read_record(picture))
-        except (OSError, ValueError, TypeError, KeyError, RecursionError) as error:
-            print(f"review-links images: {error}", file=sys.stderr)
-            if unavailable is not None:
-                unavailable.add(f'image {entry.name}')
-    # A new image goes to the end, so the cards above it keep their places.
-    return sorted(found, key=lambda record: record["registered_at"])
 
 
 def question_delivery(status: change_page.DeliveryStatus, saved: change_page.SavedQuestionDelivery
@@ -226,13 +194,18 @@ def register(image: Path, title: str, owner: staff.StaffId, subject: str,
     elif sequence:
         layout = "sequence of images"
     caption = "\n".join((title, *(f"Look for: {line}" for line in lines)))
-    console_text.require(caption, "image caption", caption_layout=layout)
+    directory = images_root(review_link.review_root().resolve())
+    files = (image, *(path for path, _ in sequence), *((before,) if before is not None else ()))
+    key = console_text.draft_key("image-caption", str(directory), owner, list_item or "", layout,
+                                 *(str(path.resolve()) for path in files))
     console_text.require(names, "list field")
+    console_text.require(caption, "image caption", identity=key, caption_layout=layout)
     with record_store.list_destination_lock() if list_item is not None else nullcontext():
         keeper = the_list.image_list_keeper(list_item) if list_item is not None else None
-        return image_store.register_file(image, images_root(review_link.review_root().resolve()),
-                                         title, str(owner), subject, look_for=lines, before=before,
-                                         list_item=list_item, list_keeper=keeper, sequence=sequence)
+        record = image_store.register_file(image, directory, title, str(owner), subject, look_for=lines, before=before,
+                                           list_item=list_item, list_keeper=keeper, sequence=sequence)
+    console_text.clear_refusal(key)
+    return record
 
 
 def delete(root: Path, identity: str) -> None:
@@ -871,9 +844,11 @@ def ask_question(root: Path, identity: str, words: str, status: change_page.Deli
 class ImageReplyStore(image_store.ImageQuestionStore):
     @override
     def set_answer(self, item: str, question_id: str, answer: question_record.Answer) -> None:
-        console_text.require(answer.text, "reply", identity=f"image/{item}/{question_id}",
-                             refusal=question_record.AnswerRefused)
+        key = console_text.key_for_identity("reply", f"image/{item}/{question_id}")
+        # List 2495: an answer to a question of nate saves at the first call, in its simple form when it fails.
+        answer = replace(answer, text=console_text.settle(answer.text, "reply", key=key).words)
         super().set_answer(item, question_id, answer)
+        console_text.clear_refusal(key)
 
 
 def answer_question(root: Path, identity: str, question_id: str, text: str) -> None:

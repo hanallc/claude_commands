@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping
 from contextlib import contextmanager
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from enum import Enum, StrEnum
 from functools import lru_cache
@@ -33,11 +33,15 @@ from scripts.production.issues import Issue, PROPOSAL_TAG, source_paths
 from scripts.production.proposal_issue import DeclinedDecision, InProgress, decision_answer, proposal_progress
 from scripts.production.proposal_issue import REVIEW_MARK_FIELD, review_log, review_mark
 from scripts.production.production_doc import production_field, Refusal
-from scripts.for_you.action import ActionStore, SERVICE_REQUESTER_KEYS
+from scripts.for_you.action import ActionStore
 from scripts.review_links.question_path import NoLaterTime as NoLaterTime
-from scripts.review_links import question_path, efficiency_reviews, for_you, new_item_dialog, review_events, review_later, review_submissions
+from scripts.review_links import question_path, efficiency_reviews, new_item_dialog, review_events, review_later, review_submissions
 from scripts.review_links import reply_proofs
+from scripts.review_links.for_you_rows import ForYouRow
 from scripts.review_links.review_events import ReviewLog as ReviewLog, ReviewMark
+from scripts.review_links.validation_log import (
+    LegacyValidationLog as LegacyValidationLog, ValidationLogStart as ValidationLogStart,
+)
 
 
 def source_stamp(path: Path) -> record_store.FileStamp:
@@ -366,7 +370,8 @@ class EfficiencySource:
 
 @dataclass(frozen=True)
 class ForYouSource:
-    row: for_you.ForYouRow
+    row: ForYouRow
+    reread: Callable[[str, ForYouRow, staff.StaffSnapshot], ReviewItem] = field(compare=False, repr=False)
 
 
 type ReviewSource = (ChangeSource | QuestionSource | UnownedQuestionSource | InvestigationSource
@@ -596,31 +601,6 @@ def name(identity: staff.StaffId, members: staff.StaffSnapshot) -> str:
 
 def owner_name(identity: staff.StaffId, members: staff.StaffSnapshot) -> str:
     return members.page_name(identity, OWNER_UNAVAILABLE)
-
-
-def for_you_item(row: for_you.ForYouRow, members: staff.StaffSnapshot, *, zone: ZoneInfo | None = None) -> ReviewItem:
-    """Place one action in the shared Review table."""
-    requester = row.requester_reference or row.requested_by
-    owner = staff.StaffId(row.requested_by or 'Not recorded')
-    if requester in SERVICE_REQUESTER_KEYS:
-        owner = staff.StaffId(requester)
-    elif row.kind == 'action':
-        member = members.resolve_member_reference(requester)
-        if isinstance(member, staff.StaffRow):
-            owner = member.id
-    elif row.requester_reference:
-        member = members.by_member_reference(row.requester_reference)
-        if member is not None:
-            owner = member.id
-    state = {'open': ReviewState.OPEN, 'done': ReviewState.DONE,
-             'withdrawn': ReviewState.DONE, 'unknown': ReviewState.WAITING}[row.status]
-    zone = zone or user_zone()
-    filed = moment(row.created_at, zone) if row.created_at else datetime.fromtimestamp(0, zone)
-    updated = moment(row.updated_at, zone) if row.updated_at else filed
-    actions = ('done',) if row.status == 'open' and row.completion == 'manual' else ()
-    identity = row.key[:15] if row.kind == 'action' else row.key
-    return ReviewItem(row.key, identity, ReviewType.FOR_YOU, owner, owner, row.title, state,
-                      ReviewTimes(filed, updated), (), actions, ForYouSource(row))
 
 
 def change_state(row: dict[str, str], slots: delivery_state.DeliverySlots) -> ReviewState:
@@ -1056,7 +1036,8 @@ def question_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], *,
                 retain_moved_questions and any(list_move_event(event)
                                                for event in review_events.decode(record.item.get('review_log', '')))):
             return
-        if not selection.includes(record.path, 'question/'+record.owner+'/'+record.path.name):
+        if (not selection.includes(record.path, question_record_key(record))
+                and not selection.includes(record.path, f'question/{record.owner}/{record.path.name}')):
             return
         item = question_item(record, members, unowned=unowned, zone=zone)
         if item.type in kinds:
@@ -1238,15 +1219,6 @@ def list_reply(item: ReviewItem) -> str:
     return ''
 
 
-@dataclass(frozen=True)
-class ValidationLogStart:
-    first_result_index: int
-
-
-class LegacyValidationLog(StrEnum):
-    MOVE_MARKER = 'use the List move entry'
-
-
 def validation_request_words(feedback: str) -> str:
     return 'validate' + (': ' + feedback if feedback else '')
 
@@ -1375,11 +1347,10 @@ def issue_item(issue: Issue, owner: staff.StaffId, members: staff.StaffSnapshot,
 
 
 def question_record_key(record: update_registration.QuestionRecord) -> str:
-    return f"question/{record.owner}/{record.path.name}"
+    return update_registration.staff_question_source_key(record)
 
 
-def investigation_record_key(record: investigation.Investigation) -> str:
-    return f"investigation/{record.owner}/{record.id}"
+investigation_record_key = investigation.investigation_record_key
 
 
 def proposal_record_key(path: Path) -> str:
@@ -1724,6 +1695,10 @@ def read_reply_target(root: Path, key: str, members: staff.StaffSnapshot) -> Rev
         owner = staff.StaffId(identity)
         if re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*', identity) and name == Path(name).name:
             store = record_store.RecordKind(kind)
+            if store is record_store.RecordKind.QUESTION and update_registration.is_refusal_question_file(name):
+                record = update_registration.read_filed_staff_question(owner, name, members)
+                if isinstance(record, update_registration.QuestionRecord) and question_record_key(record) == key:
+                    return question_item(record, members, zone=zone)
             member = members.by_id(owner)
             doc = record_store.local_document(member)
             current: tuple[Path, ...] = ()
@@ -1775,15 +1750,7 @@ def read_current(root: Path, item: ReviewItem, members: staff.StaffSnapshot, *,
     """Reread the exact record. Use the snapshot owner for an Efficiency ledger."""
     source = item.source
     if isinstance(source, ForYouSource):
-        if source.row.kind == 'action':
-            record = ActionStore().get(item.key)
-            requester = next((member.name for member in members.rows
-                              if record.requested_by in (member.id, member.current_session)), record.requested_by)
-            return for_you_item(for_you.action_row(record, requester), members)
-        for row in for_you.read(members=members).rows:
-            if row.key == item.key:
-                return for_you_item(row, members)
-        raise ReviewRecordMissing('This item is no longer on the list.')
+        return source.reread(item.key, source.row, members)
     prerequisite = Path(item.queue_after) if isinstance(source, ProposalSource) and item.queue_after else None
     selection = ExactReviewRecord(source_path(item), item.key, item.owner, prerequisite)
     zone = user_zone()

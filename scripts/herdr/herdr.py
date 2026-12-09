@@ -2943,8 +2943,8 @@ class Herdr:
         cwd = json_text(owner.cwd, "Codex launch cwd")
         if not Path(cwd).is_absolute():
             raise ValueError("Codex launch working folder is unavailable")
-        entry = pane_launch.launch(pane, session_id, cwd, legacy_identity.without_legacy_identity(environment),
-                                   ["codex", *arguments], kind="codex")
+        command = member_launch.codex_command(arguments, environment=legacy_identity.without_legacy_identity(environment))
+        entry = pane_launch.launch(pane, session_id, cwd, command.environment, command.argv, kind="codex")
         entry["pid"], entry["proc_start"] = owner.pid, started
         return entry
 
@@ -2952,10 +2952,12 @@ class Herdr:
                     opening: OpeningPrompt | NoOpeningPrompt, timeout_ms: int, *,
                     publication: LaunchPublicationTiming = LaunchPublicationTiming.ON_START,
                     claude_pane: ClaudePaneLaunch | ClaudePaneData = ClaudePaneData.LOOK_UP_MEMBER,
+                    codex_switch_terminal: str = "",
                     ) -> PromptSubmitOutcome | PromptSubmissionNotRequired:
         """Start once, then prove the opening prompt arrived as this session's user turn."""
         with reboot_lock():
-            return self._start_agent(name, pane, kind, agent_arguments, opening, timeout_ms, publication, claude_pane)
+            return self._start_agent(name, pane, kind, agent_arguments, opening, timeout_ms, publication, claude_pane,
+                                     codex_switch_terminal=codex_switch_terminal)
 
     def _claude_pane_member(self, name: str, arguments: list[str]) -> session_folder.Member | session_folder.FolderOwner:
         flags = claude_flags.parse_claude_flags(arguments[:arguments.index("--")] if "--" in arguments else arguments)
@@ -3025,7 +3027,7 @@ class Herdr:
 
     def _start_agent(self, name: str, pane: str, kind: str, agent_arguments: list[str],
                      opening: OpeningPrompt | NoOpeningPrompt, timeout_ms: int, publication: LaunchPublicationTiming,
-                     claude_pane: ClaudePaneLaunch | ClaudePaneData,
+                     claude_pane: ClaudePaneLaunch | ClaudePaneData, *, codex_switch_terminal: str = "",
                      ) -> PromptSubmitOutcome | PromptSubmissionNotRequired:
         forget_pane_evidence(self.session, pane)
         _check_agent_arguments(kind, agent_arguments)
@@ -3046,7 +3048,14 @@ class Herdr:
                 except (TimeoutError, HerdrLaunchRefused) as error:
                     raise HerdrFailure(f"{name}: Claude did not become ready before the deadline", "agent_not_ready") from error
             else:
+                if kind == "codex":
+                    command = member_launch.codex_command(agent_arguments)
+                    kind, agent_arguments = command.program, command.arguments
                 while True:
+                    if codex_switch_terminal:
+                        forget_pane_evidence(self.session, pane)
+                        if self.command_terminal(pane) != codex_switch_terminal:
+                            raise HerdrFailure(f"{pane}: the switch terminal changed", "wrong_target")
                     result = self.start_command(
                         self.argv("agent", "start", _agent_name(name), "--kind", kind, "--pane", pane,
                                   "--timeout", str(attempt_timeout_ms), "--", *agent_arguments),
@@ -3063,6 +3072,8 @@ class Herdr:
                         continue
                     break
         except HerdrFailure as error:
+            if codex_switch_terminal and error.code == "wrong_target":
+                raise
             screen = ""
             if error.code == "agent_not_ready":
                 try:
@@ -7224,6 +7235,11 @@ class ExistingPane:
     terminal: str
 
 
+@dataclass(frozen=True)
+class ProfileSwitchPaneLaunch(ExistingPane):
+    """Keep the saved pane and terminal through startup."""
+
+
 class ConfiguredAccountEnvironment(Protocol):
     @property
     def ACCOUNT_LAUNCH_VARIABLES(self) -> frozenset[str]: ...
@@ -7287,6 +7303,10 @@ def prepare_agent_environment(cwd: str, environment: dict[str, str],
     berth_key = pane_launch.BERTH_SESSION_ENV
     if berth_key in environment and berth_key not in unset_environment:
         launch_environment[berth_key] = environment[berth_key]
+    if environment.get(pane_launch.BERTH_BOUND_ENV) == "1":
+        for key in (pane_launch.BERTH_BOUND_ENV, "UNIT_RUN_DIR"):
+            if key in environment and key not in unset_environment:
+                launch_environment[key] = environment[key]
     return PreparedAgentEnvironment(directory, launch_environment,
                                     unset_environment | (os.environ.keys() - launch_environment.keys()))
 
@@ -7419,7 +7439,10 @@ def _launch_prepared_agent(name: str, destination: NewTab | ForkTab | SplitPane 
         unset = (prepared.unset_environment | accounts.ACCOUNT_LAUNCH_VARIABLES) - env.keys()
         prepared = replace(prepared, env=env, unset_environment=frozenset(unset),
                            claude_home=pane_launch.SelectedClaudeAccount.USE_SELECTION)
-        agent_arguments = [*configured.arguments(), *member_launch.without_settings(configured.account.tool, agent_arguments)]
+        if kind == "codex":
+            agent_arguments = member_launch.codex_command(agent_arguments, settings=configured).arguments
+        else:
+            agent_arguments = [*configured.arguments(), *member_launch.without_settings("claude", agent_arguments)]
         if isinstance(opening, OpeningPrompt) and isinstance(opening.transcript, SessionTranscript) and kind == "claude":
             opening = replace(opening, transcript=replace(opening.transcript, config_dir=Path(selected["CLAUDE_CONFIG_DIR"])))
     if kind == "claude":
@@ -7463,6 +7486,8 @@ def _launch_prepared_agent(name: str, destination: NewTab | ForkTab | SplitPane 
             options.extend(["--env", f"{key}={value}"])
         result = client.result(*options)
         pane = json_text(json_object(result.get("pane"), "herdr split pane").get("pane_id"), "herdr split pane id")
+    elif isinstance(destination, ProfileSwitchPaneLaunch):
+        pane, terminal = destination.pane, destination.terminal
     else:
         panes = client.panes()
         moved = next((row for row in panes if destination.terminal
@@ -7499,6 +7524,9 @@ def _launch_prepared_agent(name: str, destination: NewTab | ForkTab | SplitPane 
                     raise HerdrFailure(f"{pane}: the fork terminal changed", "wrong_target")
                 outcome = client.start_agent(server_name, pane, kind, agent_arguments, opening, timeout_ms,
                                              publication=LaunchPublicationTiming.AFTER_FORK_CHECKS, **launch_options)
+            elif isinstance(destination, ProfileSwitchPaneLaunch) and kind == "codex":
+                outcome = client.start_agent(server_name, pane, kind, agent_arguments, opening, timeout_ms,
+                                             codex_switch_terminal=terminal)
             else:
                 outcome = start_agent(name, pane, kind, agent_arguments, opening, timeout_ms,
                                       agent=server_name, **launch_options)
