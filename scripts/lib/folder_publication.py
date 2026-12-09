@@ -587,7 +587,7 @@ def publication_lock(state: Path, path: Path, *, exclusive: bool, wait: bool,
             try:
                 if not build_folder_lock.take_lock(descriptor, mode, timing):
                     raise busy
-                if build_folder_lock.lock_current(path, directory, descriptor):
+                if _lock_file_current(path.name + ".lock", directory, descriptor):
                     break
             except BaseException:
                 os.close(descriptor)
@@ -602,6 +602,14 @@ def publication_lock(state: Path, path: Path, *, exclusive: bool, wait: bool,
             # A lock file stays only while a process holds it. Each name made one file that no route removed.
             with suppress(OSError):
                 _ = remove_unheld_lock(path.name + ".lock", directory)
+
+
+def _lock_file_current(name: str, directory: int, descriptor: int) -> bool:
+    try:
+        current = os.stat(name, dir_fd=directory, follow_symlinks=False)
+    except FileNotFoundError:
+        return False
+    return os.path.samestat(os.fstat(descriptor), current)
 
 
 def remove_unheld_lock(name: str, directory: int) -> bool:
