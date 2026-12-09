@@ -640,6 +640,12 @@ def _uncertain(row: staff.StaffRow, reason: str) -> UncertainWorker:
     return UncertainWorker(row, reason)
 
 
+def _worker_reuse_reason(pane: herdr.UnknownPane) -> str:
+    if pane.codex_identity_pending:
+        return f"{pane.pane}: {herdr.PaneSessionsStarting.CODEX_IDENTITY.value}"
+    return pane.reason
+
+
 def agent_name(owner: staff.StaffRow, name: str) -> str:
     """Use the owner name to distinguish workers on the shared server."""
     prefix = f"{owner.name}-"
@@ -741,7 +747,8 @@ def _parent_evidence(parent: StaffId, record: staff.StaffSnapshot,
         if related_unknown:
             unknown = related_unknown[0]
             location = next(pane for pane in panes if _text(pane, "pane_id") == unknown.pane)
-            states.append(ProcessUnknownWorker(row, unknown.pane, _text(location, "terminal_id"), unknown.reason))
+            states.append(ProcessUnknownWorker(row, unknown.pane, _text(location, "terminal_id"),
+                                               _worker_reuse_reason(unknown)))
         elif len(recovery) > 1:
             states.append(_uncertain(row, "multiple recovery panes"))
         elif recovery:
@@ -761,7 +768,9 @@ def _parent_evidence(parent: StaffId, record: staff.StaffSnapshot,
             elif any(item.changing for item in blocking):
                 states.append(UncertainWorker(row, "a pane is changing; absence is unproved"))
             else:
-                states.append(UncertainWorker(row, "a pane is starting; absence is unproved"))
+                pending_codex = next((item for item in blocking if item.codex_identity_pending), None)
+                cause = "a pane is starting" if pending_codex is None else _worker_reuse_reason(pending_codex)
+                states.append(UncertainWorker(row, f"{cause}; absence is unproved"))
         else:
             states.append(ClosedWorker(row))
     terminals: frozenset[str] = frozenset()
@@ -2248,8 +2257,8 @@ def _destination(parent: staff.StaffRow, name: str, evidence: PaneEvidence,
     if not isinstance(pane, herdr.NoPane):
         identity, terminal = str(pane["pane_id"]), str(pane["terminal_id"])
         if not isinstance(client.pane_activity(identity), herdr.PaneAtShell):
-            reason = next((item.reason for item in evidence.scan.unknown
-                           if item.pane == identity and not (item.starting or item.changing)),
+            reason = next((_worker_reuse_reason(item) for item in evidence.scan.unknown if item.pane == identity
+                           and (item.codex_identity_pending or not (item.starting or item.changing))),
                           "interrupted recovery pane is live")
             return StartRefused(StartRefusal.PANE_NOT_AT_SHELL, reason)
         return herdr.ExistingPane(identity, terminal)
@@ -2568,7 +2577,7 @@ def _start_locked(owner: staff.StaffRow, name: WorkerName, role: WorkerRole, pol
                     info = herdr.json_object(client.result("pane", "process-info", "--pane", identity).get("process_info"),
                                              "recovery process info")
                     if not (policy.settings.kind == "codex" and herdr.codex_without_session(info)):
-                        return ProcessUnknownWorker(owner, identity, _text(pane, "terminal_id"), unknown.reason)
+                        return ProcessUnknownWorker(owner, identity, _text(pane, "terminal_id"), _worker_reuse_reason(unknown))
             except (worker_admission.AdmissionRefused, herdr_types.HerdrFailure, OSError, ValueError, subprocess.SubprocessError) as error:
                 return ProcessUnknownWorker(owner, identity, _text(pane, "terminal_id"), str(error))
             if not isinstance(activity, herdr.PaneAtShell):

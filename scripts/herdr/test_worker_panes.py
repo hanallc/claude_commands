@@ -4591,12 +4591,13 @@ class WorkerPaneTests(StaffTestCase):
         pid = self.world.foreground[pane][0]
         process = self.world.processes[pid]
         self.world.processes[pid] = replace(process, identity=herdr.LaunchArgument(row.current_session))
-        start = herdr._ForegroundStart(1, 0)  # pyright: ignore[reportPrivateUsage]
+        start = herdr._ForegroundStart(1, 90)  # pyright: ignore[reportPrivateUsage]
         with (patch.object(herdr, "_foreground_start", return_value=start),
               patch.object(herdr, "_pane_agent_start_limit", return_value=90),
               redirect_stderr(io.StringIO()) as errors):
             state = self.observation(row)
-            self.assertIsInstance(state, worker_panes.UncertainWorker)
+            self.assertEqual(state, worker_panes.UncertainWorker(
+                row, f"{pane}: Codex has no current session identity; absence is unproved"))
             self.assertEqual(errors.getvalue(), "")
 
             self.world.add(self.parent, "w1:p8", live=False, label="unreadable")

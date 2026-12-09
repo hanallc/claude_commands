@@ -657,6 +657,28 @@ class NativePaneSessionTests(StaffTestCase):
                 submit.assert_not_called()
                 publish.assert_not_called()
 
+    def test_codex_start_limit_read_error_keeps_the_prompt_without_a_warning(self) -> None:
+        client = herdr.Herdr("agents")
+        starting = herdr.CodexPaneStarting(herdr.StartingCodexPane(998070))
+        unreadable = herdr._ForegroundStartUnavailable.CURRENT  # pyright: ignore[reportPrivateUsage]
+        pane = {"pane_id": "w1:p1"}
+        info = {"process_info": {"shell_pid": 998069, "foreground_process_group_id": 998070,
+                                "foreground_processes": [{"pid": 998070}]}}
+        for error in ("pane", "start"):
+            with (self.subTest(error=error),
+                  patch.object(client, "start_command", return_value=subprocess.CompletedProcess[str]([], 0, "", "")),
+                  patch.object(client, "codex_launch", side_effect=starting),
+                  patch.object(client, "pane_row", return_value=pane,
+                               side_effect=OSError("pane read failed") if error == "pane" else None),
+                  patch.object(client, "result", return_value=info),
+                  patch.object(herdr, "_foreground_start", return_value=unreadable),
+                  patch.object(client, "submit_opening_prompt") as submit,
+                  redirect_stderr(io.StringIO()) as notes):
+                outcome = client.start_agent("worker", "w1:p1", "codex", [], herdr.OpeningPrompt("continue"), 1_000)
+                self.assertIsInstance(outcome, herdr.PromptNotSubmitted)
+                self.assertEqual(notes.getvalue(), "")
+                submit.assert_not_called()
+
     def test_codex_launch_removes_retired_identity_before_retaining_the_launch(self) -> None:
         identity = fixture_runtime_id("clean-codex-launch")
         observation = herdr.NativeAgentProcess(herdr.PaneSessionReport(identity), "same-start", {"SHOWRUNNER_UNIT": "old"})
@@ -982,11 +1004,11 @@ class NativePaneSessionTests(StaffTestCase):
                     self.assertNotIn("starting", notes.getvalue())
 
 
-    def test_codex_pane_warns_at_the_start_limit_during_the_same_scan(self) -> None:
+    def test_codex_pane_without_identity_stays_quiet_after_the_start_limit(self) -> None:
         _ = self.enterContext(patch.object(herdr, "_PLATFORM", "linux"))
         start = herdr._ForegroundStart  # pyright: ignore[reportPrivateUsage]
         with (codex_launch_evidence(self.root, ["codex"]) as evidence,
-              patch.object(herdr, "_foreground_start", side_effect=[start(1, 19), start(1, 20)]),
+              patch.object(herdr, "_foreground_start", return_value=start(1, 19)) as birth,
               patch.object(herdr, "_pane_agent_start_limit", return_value=20)):
             pane = herdr.json_object(evidence["pane"], "fixture pane")
             pane.update(session_id=None, tab_id="w1:t1", terminal_id="starting-terminal")
@@ -996,18 +1018,30 @@ class NativePaneSessionTests(StaffTestCase):
             record = staff.initial_snapshot()
             with herdr.pane_evidence_run(), redirect_stderr(io.StringIO()) as notes:
                 first = client.scan_row_panes(record, [pane])
-                self.assertEqual(first.unknown, [herdr.UnknownPane("w1:p1", "w1:t1", "starting", starting=True)])
+                self.assertEqual([item.pane for item in first.unknown if item.starting], ["w1:p1"])
                 self.assertEqual(notes.getvalue(), "")
+                birth.return_value = start(1, 20)
                 second = client.scan_row_panes(record, [pane])
-                reason = "pid 998070: Codex launch identity is unavailable"
-                self.assertEqual(second, herdr.RowPaneScan({}, [herdr.UnknownPane("w1:p1", "w1:t1", reason)]))
-                self.assertIn(reason, notes.getvalue())
-            with (patch.object(herdr, "_foreground_start", return_value=start(1, 20)),
+                self.assertEqual(second, first)
+                self.assertEqual(notes.getvalue(), "")
+
+    def test_codex_pane_without_identity_does_not_block_another_conversation(self) -> None:
+        _ = self.enterContext(patch.object(herdr, "_PLATFORM", "linux"))
+        start = herdr._ForegroundStart(1, 20)  # pyright: ignore[reportPrivateUsage]
+        with (codex_launch_evidence(self.root, ["codex"]) as evidence,
+              patch.object(herdr, "_foreground_start", return_value=start),
+              patch.object(herdr, "_pane_agent_start_limit", return_value=20)):
+            pane = herdr.json_object(evidence["pane"], "fixture pane")
+            pane.update(session_id=None, tab_id="w1:t1", terminal_id="starting-terminal")
+            info = herdr.json_object(evidence["process_info"], "fixture process info")
+            info.update(shell_pid=998069, foreground_process_group_id=998070)
+            with (patch.object(herdr, "_process_display_name", return_value="worker"),
                   patch.object(codex_daemon, "read_daemons", return_value=[]),
-                  patch.object(herdr, "herdr_places", return_value={998070: herdr.HerdrPlace("agents", "w1:p1")}),
-                  patch.object(herdr, "_process_display_name", return_value="worker")):
-                self.assertEqual(herdr.codex_conversations().unknown,
-                                 ("worker (Codex launch identity is unavailable)",))
+                  patch.object(herdr, "herdr_places", return_value={998070: herdr.HerdrPlace("agents", "w1:p1")})):
+                observed = herdr.codex_conversations()
+            self.assertEqual(observed.unknown, ())
+            self.assertIsInstance(herdr.read_conversation(
+                fixture_runtime_id("other-codex-conversation"), "codex", codex=observed), herdr.StoppedConversation)
 
     def test_worker_start_marker_is_removed_after_the_launcher_dies(self) -> None:
         from scripts.lib import process_start

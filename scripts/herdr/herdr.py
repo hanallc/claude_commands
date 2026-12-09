@@ -1084,6 +1084,7 @@ class UnknownPane:
     reason: str
     starting: bool = False
     changing: bool = False
+    codex_identity_pending: bool = False
 
 
 @dataclass(frozen=True)
@@ -2558,23 +2559,23 @@ class Herdr:
         limit = _pane_agent_start_limit(pid, self.session, pane.get("terminal_id"), kind)
         return 0 <= start.age_seconds < limit
 
-    def _codex_within_pane_start(self, pane: Mapping[str, object], pid: int, shell: int, foreground: int) -> bool:
-        start = _foreground_start(pid, shell, foreground)
-        return isinstance(start, _ForegroundStart) and self._within_pane_start(pane, "codex", pid, start)
-
-    def codex_pane_starting(self, pane: str, pid: int) -> bool:
-        """Check the configured start limit for the foreground Codex process."""
+    def codex_pane_starting(self, pane: str, pid: int) -> bool | None:
+        """Check the start limit. Return None if the process age is unknown."""
         try:
             row = self.pane_row(pane)
             if isinstance(row, NoPane):
-                return False
+                return None
             info = json_object(self.result("pane", "process-info", "--pane", pane).get("process_info"),
                                "Codex pane process info")
             shell, foreground = _pane_process_ids(info, "Codex pane process info")
-            return (any(process.get("pid") == pid for process in _foreground_processes(info))
-                    and self._codex_within_pane_start(row, pid, shell, foreground))
+            if not any(process.get("pid") == pid for process in _foreground_processes(info)):
+                return None
+            start = _foreground_start(pid, shell, foreground)
+            if isinstance(start, _ForegroundStartUnavailable) or not 0 <= start.age_seconds < math.inf:
+                return None
+            return self._within_pane_start(row, "codex", pid, start)
         except (HerdrFailure, OSError, ValueError, subprocess.SubprocessError):
-            return False
+            return None
 
     def _row_pane_sessions(self, pane: dict[str, object], run: PaneEvidenceRun) -> PaneSessions:
         key = self._pane_evidence_key(pane)
@@ -2592,9 +2593,7 @@ class Herdr:
                     except _PaneArgvUnavailable as error:
                         reader = self._pane_process_info(info, identity, math.inf)
                         observed = self._retry_row_pane_session(pane, reader, error)
-                except CodexPaneStarting as error:
-                    if not self._codex_within_pane_start(pane, error.state.pid, shell, foreground):
-                        raise HerdrFailure(error.reason) from error
+                except CodexPaneStarting:
                     observed = PaneSessionsStarting.CODEX_IDENTITY
                 except HerdrFailure as error:
                     missing = error if isinstance(error, _ClaudeEnvironmentUnavailable) else error.__cause__
@@ -2651,7 +2650,8 @@ class Herdr:
                 reason = "starting" if isinstance(sessions, PaneSessionsStarting) else sessions.reason
                 unread = UnknownPane(str(pane.get("pane_id", "")), str(pane.get("tab_id", "")), reason,
                                      starting=isinstance(sessions, PaneSessionsStarting),
-                                     changing=isinstance(sessions, PaneSessionsChanging))
+                                     changing=isinstance(sessions, PaneSessionsChanging),
+                                     codex_identity_pending=sessions is PaneSessionsStarting.CODEX_IDENTITY)
                 unknown.append(unread)
                 if not isinstance(sessions, PaneSessionsUnknown):
                     continue
@@ -3183,10 +3183,11 @@ class Herdr:
                 pane_launch.write(directory / f"{self.session}.json", entry, sources=tuple(directory.glob("*.json")))
             except (CodexPaneStarting, CodexSessionPending) as error:
                 reason = "pane is starting"
-                if isinstance(error, CodexPaneStarting) and not self.codex_pane_starting(pane, error.state.pid):
-                    reason = error.reason
-                    print(f"herdr {name}:{pane}: {reason}; pane retained", file=sys.stderr)
-                elif isinstance(error, CodexSessionPending) and isinstance(opening, OpeningPrompt):
+                if isinstance(error, CodexPaneStarting):
+                    if self.codex_pane_starting(pane, error.state.pid) is False:
+                        reason = error.reason
+                        print(f"herdr {name}:{pane}: {reason}; pane retained", file=sys.stderr)
+                elif isinstance(opening, OpeningPrompt):
                     print(f"herdr {name}:{pane}: pane is starting; pane retained", file=sys.stderr)
                 return (_without_prompt_transport(opening, launched_at, PromptNotSubmitted(f"{reason}; prompt retained"))
                         if isinstance(opening, OpeningPrompt) else PromptSubmissionNotRequired())
@@ -5945,9 +5946,7 @@ def codex_conversations(*, wanted: str = "") -> CodexConversations:
         except (HerdrFailure, OSError, ValueError) as error:
             observations = _pane_observations.get()
             if (isinstance(error, CodexPaneStarting) and observations is not None
-                    and isinstance(place := observations.process_places.get(pid), HerdrPlace)):
-                if not Herdr(place.session).codex_pane_starting(place.pane, pid):
-                    unknown.append((pid, "Codex launch identity is unavailable"))
+                    and isinstance(observations.process_places.get(pid), HerdrPlace)):
                 continue
             if environment is not None:
                 if "--no-daemon" not in arguments:
