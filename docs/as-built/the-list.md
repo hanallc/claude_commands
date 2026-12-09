@@ -199,9 +199,11 @@ The owner or a parent in the staff chain can remove it. A parent supplies `--own
 
 The List stores `nate`, `dwight`, or the fixed staff ID of the requester.
 Studio shows the staff name as plain text. The Added log records the same requester.
-New change rows from a merge use the routed change owner. A manual change uses the staff caller when known.
+New change rows from a merge use the routed change owner. A manual change uses the staff caller.
+The manual command refuses an unknown exported session. It files for nate when no session is set.
 New staff question rows use the asker from the question record.
 The New item window files for nate. The New item command files for the current staff session unless it uses `--for-nate`.
+The command saves the requester with each new draft. A retry can still recover an older draft without a saved requester.
 
 Run `the_list.py model-move` from the Morty session to see what the item model move (item 941) changes.
 It is a dry run and writes no record. It counts the state renames and lists each open item that needs a check:

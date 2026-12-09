@@ -18,7 +18,7 @@ from collections.abc import Callable, Generator
 from contextlib import ExitStack, contextmanager, redirect_stderr
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, time
-from enum import IntEnum, StrEnum
+from enum import Enum, IntEnum, StrEnum
 from http.client import HTTPConnection, HTTPException
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, Protocol, cast
@@ -29,7 +29,7 @@ from scripts.lib import atomic_file, conf, main_publish
 from scripts.lib.file_lock import exclusive
 from scripts.lib.user_zone import user_zone
 from scripts.message import send_result
-from scripts.production import investigation, producer_map, record_store, repeat_rule, staff, the_list
+from scripts.production import investigation, list_exchange, producer_map, record_store, repeat_rule, staff, the_list
 from scripts.production.development_roles import is_test_role
 from scripts.review_links import change_page, for_you, list_draft, new_item_dialog, page_frame, review_actions, review_items, review_page, review_submissions
 from scripts.console_text import check as console_text
@@ -582,15 +582,27 @@ def mockup_first(words: str) -> bool:
     return _NO_MOCKUP.search(words) is None
 
 
+type DraftRequester = staff.StaffId | list_exchange.Nate
+
+
+class UnrecordedDraftRequester(Enum):
+    LEGACY_DRAFT = "legacy draft has no requester"
+
+
+def _draft_requester(caller: staff.StaffOwner | staff.LegacyOwner | LegacyFilingCaller) -> DraftRequester:
+    return list_exchange.Nate.USER if isinstance(caller, LegacyFilingCaller) else caller.row.id
+
+
 @dataclass(frozen=True)
 class PendingListDraft:
-    """Keep the original routing IDs while the result is uncertain."""
+    """Keep the requester and routing while the result is uncertain."""
 
     request_id: str
     recipient: staff.StaffId
     routing: new_item_dialog.PageRecipient
     assignee: staff.StaffId
     assignee_reference: str
+    requester: DraftRequester | UnrecordedDraftRequester
 
 
 @dataclass(frozen=True)
@@ -614,21 +626,32 @@ def draft_scope(address: for_you.ConsoleAddress, session: str, item_type: ItemTy
 
 
 def _parse_draft(fields: list[str]) -> PendingListDraft:
-    if (len(fields) != 5 or not re.fullmatch(r"r6-[0-9a-f]{32}", fields[0])
+    if (len(fields) not in (5, 6) or not re.fullmatch(r"r6-[0-9a-f]{32}", fields[0])
             or not all(fields[1:])
             or fields[2] not in (new_item_dialog.PageRecipient.SELECTED, new_item_dialog.PageRecipient.PRODUCER)):
         raise OSError("Cannot read the pending New item draft.")
+    requester: DraftRequester | UnrecordedDraftRequester = UnrecordedDraftRequester.LEGACY_DRAFT
+    if len(fields) == 6:
+        if fields[5] == list_exchange.Nate.USER:
+            requester = list_exchange.Nate.USER
+        elif staff_record.valid_staff_id(fields[5]):
+            requester = staff.StaffId(fields[5])
+        else:
+            raise OSError("Cannot read the requester of the pending New item draft.")
     return PendingListDraft(fields[0], staff.StaffId(fields[1]), new_item_dialog.PageRecipient(fields[2]),
-                            staff.StaffId(fields[3]), fields[4])
+                            staff.StaffId(fields[3]), fields[4], requester)
 
 
-def _draft_for_reference(scope: Path, reference: str, member: staff.StaffRow | producer_map.UnknownMember
+def _draft_for_reference(scope: Path, reference: str, member: staff.StaffRow | producer_map.UnknownMember,
+                         requester: DraftRequester,
                          ) -> tuple[Path, PendingListDraft | NoPendingListDraft]:
     """Prefer a typed fixed ID, then the saved spelling, then the resolved assignee."""
     by_member: tuple[Path, PendingListDraft | NoPendingListDraft] = (scope, NoPendingListDraft())
     by_reference = by_member
     for path in scope.glob("*.draft"):
         draft = _parse_draft(path.read_text(encoding="utf-8").splitlines())
+        if draft.requester not in (requester, UnrecordedDraftRequester.LEGACY_DRAFT):
+            continue
         if draft.assignee == reference:
             return path, draft
         if draft.assignee_reference == reference:
@@ -677,6 +700,8 @@ def _legacy_draft(address: for_you.ConsoleAddress, session: str, item_type: Item
     fields = path.read_text(encoding="utf-8").splitlines()
     if len(fields) == 2:
         fields.append(new_item_dialog.PageRecipient.SELECTED.value)
+    if len(fields) != 3:
+        raise OSError("Cannot read the pending New item draft.")
     return path, _parse_draft([*fields, assignee, reference])
 
 
@@ -780,8 +805,9 @@ def file_bug(assignee: staff.StaffId, words: str, *, request_key: str) -> str:
     if isinstance(recipient, Refusal):
         raise record_store.SubmissionError(recipient.reason)
     request_id = "r6-" + hashlib.sha256(request_key.encode()).hexdigest()[:32]
-    draft = PendingListDraft(request_id, recipient.id, new_item_dialog.PageRecipient.PRODUCER, member.id, assignee)
     caller = current_filing_caller(staff.caller_identity(), members)
+    draft = PendingListDraft(request_id, recipient.id, new_item_dialog.PageRecipient.PRODUCER, member.id, assignee,
+                             _draft_requester(caller))
     reply = post_item(address, options, ItemType.BUG, draft, words, caller=filing_identity(caller))
     if reply.status == 200 or (reply.status == 409 and reply.fields.get("code") == "already_filed"):
         number = reply.fields.get("list_number")
@@ -1164,6 +1190,7 @@ def main(arguments: list[str] | None = None) -> int:
                 return Outcome.NO_PRODUCER
             raise
         reference = args.assignee if "/" in args.assignee else args.assignee.casefold()
+        requester = _draft_requester(caller)
         sessions = (args.session, session, previous_scope) if isinstance(caller, staff.LegacyOwner) else (args.session,)
         scopes = {identity: draft_scope(address, identity, item_type, words) for identity in sessions}
         scope = scopes[args.session]
@@ -1171,7 +1198,7 @@ def main(arguments: list[str] | None = None) -> int:
         def find_draft(assignee: staff.StaffRow | producer_map.UnknownMember
                        ) -> tuple[str, Path, PendingListDraft | NoPendingListDraft]:
             for draft_session, folder in scopes.items():
-                path, draft = _draft_for_reference(folder, reference, assignee)
+                path, draft = _draft_for_reference(folder, reference, assignee, requester)
                 if isinstance(draft, NoPendingListDraft):
                     path, draft = _legacy_draft(address, draft_session, item_type, words, args.assignee, reference, assignee)
                 if isinstance(draft, PendingListDraft):
@@ -1209,12 +1236,12 @@ def main(arguments: list[str] | None = None) -> int:
                 key = console_text.draft_key("new-item", args.session, member.id, item_type)
                 _review_draft(key, item_type, words)
                 draft = PendingListDraft("r6-" + secrets.token_hex(16), recipient.id,
-                                         new_item_dialog.PageRecipient.PRODUCER, member.id, reference)
-                path = scope / draft_path(address, args.session, member.id, item_type, words).with_suffix(".draft").name
+                                         new_item_dialog.PageRecipient.PRODUCER, member.id, reference, requester)
+                path = scope / f"{draft.request_id}.draft"
                 scope.mkdir(mode=0o700, exist_ok=True)
-                atomic_file.write_text_atomic(
-                    path, f"{draft.request_id}\n{draft.recipient}\n{draft.routing}\n{draft.assignee}\n{draft.assignee_reference}\n",
-                    new_file_mode=0o600)
+                fields = (draft.request_id, draft.recipient, draft.routing, draft.assignee,
+                          draft.assignee_reference, requester, "")
+                atomic_file.write_text_atomic(path, "\n".join(fields), new_file_mode=0o600)
                 atomic_file.sync_folder(scope.parent)
                 producer_note = producer_line(member, mapped)
             else:

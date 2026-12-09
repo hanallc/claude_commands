@@ -6250,15 +6250,19 @@ def _run(options: CommandLine) -> int:
             request_id = options.request_id or uuid4().hex
             if re.fullmatch(r"[0-9a-f]{32}", request_id) is None:
                 raise ChangeReviewError("--request-id must contain 32 lowercase hexadecimal digits")
+            session = staff.caller_identity()
+            record = staff.snapshot()
+            caller = record.by_current_session(session) if session else None
+            if session and caller is None:
+                raise ChangeReviewError("The Change-Review session has no staff row.")
             repo = Path(options.repo).expanduser().resolve()
             merged = options.merged.strip()
             if merged:
                 _require_main(repo, merged)
             path = _list(options)
-            refusal_scope = options.request_id or f"caller:{staff.caller_identity()}"
+            refusal_scope = options.request_id or f"caller:{session}"
             key = replace(console_text.key_for_identity("change", f"{path.resolve()}/add"), refusal_scope=refusal_scope)
             item, rank = _visible(options, key), _rank_option(options, path)
-            record = staff.snapshot()
             production = production_doc(options.production, record=record)
             requested_item = _work_item(options.item.strip(), "--item") if options.item else NoWorkListItem.UNNAMED
             item = replace(item, work_item=requested_item)
@@ -6272,7 +6276,6 @@ def _run(options: CommandLine) -> int:
                     identity, automatic_image = _register_automatic_image(options.image, options.output)
                 item = replace(item, image=identity)
             stamp = now()
-            caller = record.by_current_session(staff.caller_identity())
             rows = append_rows(path, [item], stamp.date(), merged, production, rank,
                                producers=[producer_at(repo, record)], record=record, repo=repo, added_at=stamp,
                                bind_items=True, request_id=request_id, automatic_image=automatic_image,

@@ -835,6 +835,28 @@ class NewItemTests(ServerFixture):
                          (request_id, SPACETIME.id, "selected", MODELS.id))
         self.assertFalse(draft.exists())
 
+    def test_staff_and_nate_keep_separate_pending_drafts(self) -> None:
+        self.map_row(MODELS, BOB)
+        arguments = ["bug", "models", "Check the chart.", "--session", SPACETIME.id]
+
+        def keep_pending(address: for_you.ConsoleAddress, method: Literal["GET", "POST"], target: str,
+                         body: bytes = b"") -> new_item.ServerReply:
+            reply = self.server.exchange(address, method, target, body)
+            return new_item.ServerReply(503, {"error": "The save is uncertain."}) if method == "POST" else reply
+
+        with (mock.patch.dict(os.environ, {"CODEX_THREAD_ID": SPACETIME.current_session}),
+              redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO())):
+            with mock.patch.object(new_item, "exchange", side_effect=keep_pending):
+                self.assertEqual(new_item.main([*arguments, "--for-nate"]), new_item.Outcome.FAILED)
+                self.assertEqual(new_item.main(arguments), new_item.Outcome.FAILED)
+            nate, agent = self.server.posts[::2]
+            self.assertNotEqual(nate["request_id"], agent["request_id"])
+            self.assertNotIn("caller", nate)
+            self.assertEqual(agent["caller"], {"session": SPACETIME.current_session, "staff_id": SPACETIME.id})
+            self.assertEqual(new_item.main([*arguments, "--for-nate"]), new_item.Outcome.FILED)
+            self.assertEqual(new_item.main(arguments), new_item.Outcome.FILED)
+        self.assertEqual(self.server.posts, [nate, nate, agent, agent, nate, agent])
+
     def test_legacy_session_drafts_reuse_the_request_id_after_a_lost_reply(self) -> None:
         caller = replace(SPACETIME, current_session=staff.StaffId(str(uuid4())))
         members = staff.StaffSnapshot(tuple(caller if row.id == caller.id else row for row in MEMBERS.rows))
@@ -1012,9 +1034,10 @@ class NewItemTests(ServerFixture):
         self.assertIn(new_item.MAY_BE_FILED, error)
         scope = new_item.draft_scope(ADDRESS, "another-session", new_item.ItemType.BUG, words)
         path, = scope.glob("*.draft")
-        request_id, recipient, routing, assignee, reference = path.read_text(encoding="utf-8").splitlines()
+        request_id, recipient, routing, assignee, reference, requester = path.read_text(encoding="utf-8").splitlines()
         self.assertEqual(routing, new_item_dialog.PageRecipient.PRODUCER)
         self.assertEqual((recipient, assignee, reference), (BOB.id, BOB.id, BOB.name))
+        self.assertEqual(requester, "nate")
         remaining = replace(MEMBERS, rows=tuple(row for row in ROWS if row.id != BOB.id))
         with mock.patch.object(staff, "snapshot", return_value=remaining):
             self.assertEqual(self.run_main("bug", BOB.id, words),

@@ -3830,6 +3830,16 @@ class ActionTest(unittest.TestCase):
         self.assertEqual(item.requested_by, caller.id)
         self.assertEqual(next(the_list.log_field_changes(item))["requested_by"], caller.id)
 
+    def test_add_refuses_an_unresolved_staff_session_before_publication(self) -> None:
+        before = self.path.read_bytes()
+        arguments = ("add", "--production", DOC, "--list", str(self.path), "--change", "New change",
+                     "--check", "Read", "--see", "Result", "--image", fixture_image())
+        with mock.patch.dict(os.environ, {"CODEX_THREAD_ID": str(UUID(int=1))}):
+            result = run(*arguments)
+        self.assertEqual(self.path.read_bytes(), before)
+        self.assertEqual(the_list.records(KEEPER_ID), [])
+        self.assertEqual(result, (1, "", "The Change-Review session has no staff row.\n"))
+
     def test_add_and_edit_hold_a_draft_and_store_the_revision(self) -> None:
         for action in ("add", "edit"):
             with self.subTest(action=action):
