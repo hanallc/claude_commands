@@ -2805,8 +2805,9 @@ def retained_green_tip(production: GateProduction, source: str, published: str, 
 
 def fetch_gate_base(production: ProductionDocument, step: str) -> str:
     upstream = f"refs/remotes/origin/{production.merge_branch}"
-    _ = good(git(production.checkout, "fetch", "--no-prune", "--no-write-fetch-head", "origin",
-                 f"+refs/heads/{production.merge_branch}:{upstream}"), step)
+    # List 2607: the delivery record cut reads origin/main, so main is fetched with the merge branch.
+    refspecs = dict.fromkeys((f"+refs/heads/{production.merge_branch}:{upstream}", "+refs/heads/main:refs/remotes/origin/main"))
+    _ = good(git(production.checkout, "fetch", "--no-prune", "--no-write-fetch-head", "origin", *refspecs), step)
     return good(git(production.checkout, "rev-parse", upstream), step)
 
 

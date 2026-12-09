@@ -213,6 +213,20 @@ class MergeRecordTests(unittest.TestCase):
         record, = merge_records.records()
         self.assertEqual((record.kind, record.item, record.merge), (DeliveryKind.REVERT, "L12", revert))
 
+    def test_the_merge_checkpoint_fetch_takes_main_with_the_merge_branch(self) -> None:
+        from types import SimpleNamespace
+
+        from scripts.production import merge_checkpoint
+        from scripts.production.production_doc import ProductionDocument
+
+        done = subprocess.CompletedProcess[str]([], 0, "abc\n", "")
+        production = cast(ProductionDocument, cast(object, SimpleNamespace(merge_branch="linus", checkout=self.repo)))
+        with mock.patch.object(merge_checkpoint, "git", return_value=done) as git:
+            _ = merge_checkpoint.fetch_gate_base(production, "batch")
+        fetch = cast(tuple[str, ...], git.call_args_list[0].args)
+        self.assertIn("+refs/heads/main:refs/remotes/origin/main", fetch)
+        self.assertIn("+refs/heads/linus:refs/remotes/origin/linus", fetch)
+
     def test_a_record_that_cannot_be_written_stops_the_merge(self) -> None:
         source, merge = self.unit_merge("work for List 12")
         _ = (self.root / "history").write_text("not a folder", encoding="utf-8")

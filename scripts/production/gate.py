@@ -3276,7 +3276,8 @@ def merge_checkpoint(args: GateArguments, target: GateTarget) -> int:
         raise GateRefused("merge checkout has uncommitted tracked changes")
     if checked_git(repo, "branch", "--show-current") != args.merge_branch:
         raise GateRefused("checkout is not on the merge branch")
-    fetch_branches(repo, args.merge_branch, args.unit_branch)
+    # List 2607: the record cut reads origin/main, so main is fresh before the first record write.
+    fetch_branches(repo, args.merge_branch, args.unit_branch, "main")
     baseline = checked_git(repo, "rev-parse", "HEAD")
     checkpoint = checked_git(repo, "rev-parse", "--verify", "--end-of-options", f"{args.checkpoint}^{{commit}}")
     origin = f"origin/{args.merge_branch}"
