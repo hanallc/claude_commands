@@ -727,12 +727,30 @@ def landed_after_all(runner: GitRunner, copy: Path, commit: str) -> bool:
         return False
 
 
+def take_back(commit: str, production: str) -> None:
+    """List 2607 (Opus read point 4): a commit that never reached main takes its entries off, then its record.
+
+    A failed take-back keeps the record, so the entry still names a delivery and a later take-back finds it.
+    """
+    from scripts.production import change_review, delivery_store, production_doc
+
+    try:
+        taken = change_review.remove_changes(commit, production_doc.read_production(production).doc)
+    except (change_review.ChangeReviewError, production_doc.Refusal, OSError) as error:
+        print(f"fast-track: {commit[:10]}: the change was not taken off its item; its record stays: {error}",
+              file=sys.stderr, flush=True)
+        return
+    delivery_store.discard(commit, commit)
+    if taken:
+        print(f"fast-track: {commit[:10]} did not reach main; taken off: {', '.join(taken)}", flush=True)
+
+
 def push_patch(runner: GitRunner, repo: Path, production: str, unit: str, why: str, paths: list[str],
                selection: SelectedPatch, config: FastTrackLimits, settings_read: conf.ConfigRead) -> str:
     # Only a push loads the copy, gate and land code; --pending and --mark-reviewed start without it.
     from scripts.copies import copies
     from scripts.lib import land_main, main_push_lock
-    from scripts.production import change_review, checkpoint_gate, delivery_store, merge_records, production_doc
+    from scripts.production import change_review, checkpoint_gate, merge_records, production_doc
     from scripts.production import promotion as publication
 
     message = f"fast-track({unit}): {why}\n\nFast-Track: {unit}"
@@ -794,17 +812,7 @@ def push_patch(runner: GitRunner, repo: Path, production: str, unit: str, why: s
                 finally:
                     # A landed push that then failed is on main: its record and entry stay (review finding 3).
                     if not landed_here and not landed_after_all(runner, copy, commit):
-                        # A record for a commit that never reached main would stand for no delivery (List 2607).
-                        delivery_store.discard(commit, commit)
-                        try:
-                            taken = change_review.remove_changes(commit, production_doc.read_production(production).doc)
-                        except (change_review.ChangeReviewError, production_doc.Refusal, OSError) as error:
-                            print(f"fast-track: {commit[:10]}: the change was not taken off its item: {error}",
-                                  file=sys.stderr, flush=True)
-                        else:
-                            if taken:
-                                print(f"fast-track: {commit[:10]} did not reach main; taken off: {', '.join(taken)}",
-                                      flush=True)
+                        take_back(commit, production)
                 try:
                     _ = reconcile(runner, repo, unit, finish=True, paths=tuple(paths), published_commit=commit, settings_read=settings_read)
                 except (Refused, OSError, ValueError, KeyError) as error:

@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from datetime import datetime
 import errno
 import hashlib
+import io
 import json
 import multiprocessing
 import os
@@ -21,6 +22,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from types import SimpleNamespace
 from typing import ClassVar, cast, final, override
 import unittest
 from unittest.mock import patch
@@ -1535,6 +1537,32 @@ with gate.gate_recovery(repo):
         self.assertEqual([entry["review"] for entry in rows[1:]], ["pending", "pending"])
         pending = self.command("--pending", "--unit", "no-such")
         self.assertEqual((pending.returncode, pending.stdout), (0, ""))
+
+
+class FastTrackTakeBackTests(unittest.TestCase):
+    """List 2607 (Opus read point 4): the record goes only after its entries are off their items."""
+
+    def test_a_failed_take_back_keeps_the_record_and_a_good_one_discards_it(self) -> None:
+        from scripts.production import change_review, delivery_store, production_doc
+
+        commit = "a" * 40
+        doc = Path("/fixture/production.md")
+        for failure in (True, False):
+            output, errors = io.StringIO(), io.StringIO()
+            with (self.subTest(failure=failure),
+                  patch.object(production_doc, "read_production", return_value=SimpleNamespace(doc=doc)),
+                  patch.object(change_review, "remove_changes", return_value=["keeper/C1"],
+                               side_effect=change_review.ChangeReviewError("list locked") if failure else None) as remove,
+                  patch.object(delivery_store, "discard") as discard,
+                  redirect_stdout(output), redirect_stderr(errors)):
+                fast_track.take_back(commit, "fixture")
+                remove.assert_called_once_with(commit, doc)
+                if failure:
+                    discard.assert_not_called()
+                    self.assertIn("its record stays: list locked", errors.getvalue())
+                else:
+                    discard.assert_called_once_with(commit, commit)
+                    self.assertIn("taken off: keeper/C1", output.getvalue())
 
 
 if __name__ == "__main__":
