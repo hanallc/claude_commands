@@ -636,7 +636,8 @@ class TuneTests(PublicationTestCase):
                 mock.patch.object(models_registry, "publish_pending", return_value=False), \
                 redirect_stdout(io.StringIO()) as output:
             tip = repo.head()
-            published = promotion.publish_legacy_main(repo.checkout, tip, lambda _approved: None)
+            published = promotion.publish_legacy_main(repo.checkout, tip, lambda _approved: None,
+                                                      repo.checkout / "production.md")
         self.assertEqual(published, promotion.PublishedMain(tip))
         self.assertEqual(contended, [True])
         self.assertIn("settings: ok — main: pushed; mac: pulled", output.getvalue())
@@ -652,7 +653,8 @@ class TuneTests(PublicationTestCase):
                 mock.patch.object(live_settings, "publish", side_effect=main_publish.Refusal("main: rejected")), \
                 mock.patch.object(models_registry, "publish_pending", return_value=False), \
                 redirect_stdout(io.StringIO()) as output:
-            published = promotion.publish_legacy_main(repo.checkout, tip, lambda _approved: None)
+            published = promotion.publish_legacy_main(repo.checkout, tip, lambda _approved: None,
+                                                      repo.checkout / "production.md")
         self.assertEqual(published, promotion.PublishedMain(tip))
         self.assertIn("settings: warning — settings not on main yet: main: rejected; the notes timer tries again",
                       output.getvalue())

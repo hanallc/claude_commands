@@ -12,12 +12,13 @@ import argparse
 import re
 import subprocess
 import sys
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Collection, Iterable, Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import cast
 
+from scripts.lib import conf
 from scripts.production import change_review
 from scripts.production.delivery_store import NO_VISIBLE_CHANGE as NO_VISIBLE_CHANGE
 from scripts.production.delivery_store import DeliveryKind as DeliveryKind
@@ -26,15 +27,19 @@ from scripts.production.delivery_store import MergeRecordRefused as MergeRecordR
 from scripts.production.delivery_store import NoVisibleChange as NoVisibleChange
 from scripts.production.delivery_store import load, record_path, records_for_merge, save
 from scripts.production.delivery_store import records as records
-_PHASE_ITEM = re.compile(r"^l([1-9][0-9]*)(?![0-9])", re.IGNORECASE)
+_PHASE_ITEM = re.compile(r"^(?!l10n)l([1-9][0-9]*)(?![0-9])", re.IGNORECASE)  # l10n is localization, not List 10
 PUBLISHED = "origin/main"
+CONFIG_FOLDER = "config/"
 _UNIT_MERGE = re.compile(r"^Merge \S+ (?:phase )?\S+(?: shrink| as-built)? \([0-9a-f]{7,40}\) into \S+$")
 _REVERT = re.compile(r"^Revert\b")
 _FAST_TRACK = re.compile(r"^fast-track\(")
 # A config tune carries its own approval record from tune.py, so it is no delivery here.
 _TUNE = re.compile(r"^tune\(")
-# Commits that the merge and account tools write for themselves; they deliver no work of their own.
-_TOOL = re.compile(r"^(?:production\(|zone\(|user zone:|new-account\(|config\(models\):)")
+# Commits that the zone, account and model tools write for themselves: config files only.
+_CONFIG_TOOL = re.compile(r"^(?:zone\(|user zone:|new-account\(|config\(models\):)")
+# add_unit.py, production_lifecycle.py and demote_showrunner.py commit production documents only: Markdown files.
+_PRODUCTION_TOOL = re.compile(r"^production\(")
+MARKDOWN = ".md"
 
 
 def _git(repo: Path, *arguments: str) -> str:
@@ -168,7 +173,8 @@ def record_delivery(repo: Path, kind: DeliveryKind, source: str, base: str, merg
     made = datetime.now(UTC).isoformat(timespec="seconds")
     hidden = _no_visible(messages)
     records = tuple(DeliveryRecord(source, item, kind, merge, branch, tuple((sha, line) for sha, line, _ in incoming),
-                                   _review_lines(messages), _confirmed(source, item, hidden), made) for item in items)
+                                   _review_lines(messages), _confirmed(source, item, hidden), made, str(repo.resolve()))
+                    for item in items)
     for record in records:
         save(record)
     return records
@@ -183,7 +189,8 @@ def confirm_no_visible_change(source: str, item: str, reason: str, reviewer: str
         raise MergeRecordRefused(f"{item} {source[:10]}: no delivery record")
     record = load(path)
     confirmed = DeliveryRecord(record.source, record.item, record.kind, record.merge, record.branch, record.commits,
-                               record.review_lines, NoVisibleChange(reason.strip(), reviewer.strip()), record.made_at)
+                               record.review_lines, NoVisibleChange(reason.strip(), reviewer.strip()), record.made_at,
+                               record.repo)
     save(confirmed)
     return confirmed
 
@@ -201,6 +208,30 @@ class _Found:
     deliveries: list[Delivery]
     tunes: int
     tools: int
+
+
+def _writes_only(repo: Path, sha: str, allowed: Callable[[str], bool]) -> bool:
+    """A tune or tool commit changes only the files its tool writes; the subject alone does not make a commit one.
+
+    With no rename detection, a rename names both paths, so a file moved into config/ is no config-only change.
+    """
+    changed = _git(repo, "show", "--no-renames", "--name-only", "--format=", sha, "--").split()
+    return bool(changed) and all(allowed(path) for path in changed)
+
+
+def _config_file(path: str) -> bool:
+    return path.startswith(CONFIG_FOLDER)
+
+
+def _production_document(path: str) -> bool:
+    return path.endswith(MARKDOWN)
+
+
+def _tool_commit(repo: Path, sha: str, subject: str) -> bool:
+    """The tool class follows what the tool writes, not config/ alone (review finding 1)."""
+    if _CONFIG_TOOL.match(subject):
+        return _writes_only(repo, sha, _config_file)
+    return bool(_PRODUCTION_TOOL.match(subject)) and _writes_only(repo, sha, _production_document)
 
 
 def _deliveries(repo: Path, revisions: Sequence[str]) -> _Found:
@@ -224,9 +255,9 @@ def _deliveries(repo: Path, revisions: Sequence[str]) -> _Found:
     for sha, parents, subject in rows:
         if len(parents.split()) > 1 or sha in brought:
             continue
-        if _TUNE.match(subject):
+        if _TUNE.match(subject) and _writes_only(repo, sha, _config_file):
             tunes += 1
-        elif _TOOL.match(subject):
+        elif _tool_commit(repo, sha, subject):
             tools += 1
         else:
             kind = (DeliveryKind.REVERT if _REVERT.match(subject) else DeliveryKind.FAST_TRACK
@@ -268,14 +299,28 @@ class Count:
     missing: tuple[Delivery, ...]
     unresolved: tuple[DeliveryRecord, ...]
     duplicates: tuple[str, ...]
+    not_added: tuple[DeliveryRecord, ...] = ()
+    off_main: tuple[DeliveryRecord, ...] = ()
 
     def bad(self) -> int:
-        return len(self.missing) + len(self.unresolved) + len(self.duplicates)
+        return (len(self.missing) + len(self.unresolved) + len(self.duplicates) + len(self.not_added)
+                + len(self.off_main))
 
 
-def count(repo: Path, since: str, saved: Sequence[DeliveryRecord] | None = None, *, branch: str = "origin/main") -> Count:
-    """Compare every delivery to main since a date with the stored records. Tune commits are their own class."""
-    index = _Index(records() if saved is None else saved)
+def _added(record: DeliveryRecord, published: Collection[tuple[str, str]]) -> bool:
+    return change_review.entry_added(published, record.item, record.merge)
+
+
+def count(repo: Path, since: str, saved: Sequence[DeliveryRecord] | None = None, *, branch: str = "origin/main",
+          published: Collection[tuple[str, str]] | None = None, wait: timedelta | None = None) -> Count:
+    """Compare every delivery to main since a date with the stored records. Tune commits are their own class.
+
+    With published (each item and merge hash on a change list), each record of a change on main must have its
+    entry on its item, and an entry whose merge is still not on main after wait is named (List 2607).
+    """
+    stored = records() if saved is None else list(saved)
+    index = _Index(stored)
+    not_added: list[DeliveryRecord] = []
     entries = no_visible = 0
     missing: list[Delivery] = []
     unresolved: list[DeliveryRecord] = []
@@ -297,8 +342,16 @@ def count(repo: Path, since: str, saved: Sequence[DeliveryRecord] | None = None,
             no_visible += 1
         else:
             entries += 1
+        if published is not None:
+            not_added.extend(record for record in found if not _added(record, published))
+    off_main: list[DeliveryRecord] = []
+    if published is not None and wait is not None:
+        cutoff = datetime.now(UTC) - wait
+        off_main = [record for record in stored if record.repo and _added(record, published)
+                    and datetime.fromisoformat(record.made_at) < cutoff
+                    and not change_review.on_main(Path(record.repo), record.merge)]
     return Count(len(found_deliveries) + walked.tunes + walked.tools, entries, no_visible, walked.tunes, walked.tools,
-                 tuple(missing), tuple(unresolved), tuple(duplicates))
+                 tuple(missing), tuple(unresolved), tuple(duplicates), tuple(not_added), tuple(off_main))
 
 
 MAIN_REF = "refs/heads/main"
@@ -323,6 +376,29 @@ def unrecorded_pushes(repo: Path, url: str, updates: Iterable[str],
     return missing
 
 
+def record_commit(repo: Path, kind: DeliveryKind, commit: str, branch: str, item: str = "") -> tuple[DeliveryRecord, ...]:
+    """Record one delivery commit; a merge records its second parent's commits."""
+    parents = _git(repo, "rev-list", "--parents", "-n", "1", commit, "--").split()
+    source, base = (parents[2], parents[1]) if len(parents) > 2 else (parents[0], parents[1] if len(parents) > 1 else "")
+    return record_delivery(repo, kind, source, base, parents[0], branch, phase=item.lower(),
+                           subject=_git(repo, "show", "-s", "--format=%B", commit, "--"))
+
+
+def record_missing(repo: Path, missing: Sequence[Delivery]) -> list[Delivery]:
+    """The pre-push writer: record each delivery that names its List item; return the ones that name none.
+
+    A revert or direct commit then needs no hand step (review finding 5). The record is on disk before main moves.
+    """
+    left: list[Delivery] = []
+    for delivery in missing:
+        try:
+            _ = record_commit(repo, delivery.kind, delivery.commit, "main")
+        except MergeRecordRefused as error:
+            print(f"pre-push: {delivery.commit[:10]}: {error}", file=sys.stderr)
+            left.append(delivery)
+    return left
+
+
 def push_refusal(missing: Sequence[Delivery]) -> list[str]:
     lines = [f"pre-push: main refused; {len(missing)} delivery(s) have no record (List 2607):"]
     lines.extend(f"  {row.kind} {row.commit[:10]} {row.subject}" for row in missing)
@@ -338,6 +414,9 @@ def report(result: Count) -> list[str]:
     lines.extend(f"unresolved: {row.item} {row.source[:10]} {NO_VISIBLE_CHANGE} waits for its reviewer"
                  for row in result.unresolved)
     lines.extend(f"duplicate: {sha[:10]}" for sha in result.duplicates)
+    lines.extend(f"a change is not added to its item: {row.item} {row.merge[:10]} {row.words()}" for row in result.not_added)
+    lines.extend(f"a change is on its item but not on main: {row.item} {row.merge[:10]} {row.words()}"
+                 for row in result.off_main)
     return lines
 
 
@@ -365,25 +444,26 @@ def main(argv: list[str]) -> int:
     try:
         command = cast(str, options.command)
         if command == "count":
-            result = count(cast(Path, options.repo), cast(str, options.since))
+            # The count reads origin/main, so it fetches main first (review nit 9).
+            _ = _git(cast(Path, options.repo), "fetch", "-q", "origin", "main")
+            minutes = conf.read("change_review").whole("entry_main_wait_minutes")
+            result = count(cast(Path, options.repo), cast(str, options.since), published=change_review.entry_keys(),
+                           wait=timedelta(minutes=minutes))
             print("\n".join(report(result)))
             return 1 if result.bad() else 0
         if command == "pre-push":
-            missing = unrecorded_pushes(Path.cwd(), cast(str, options.url), sys.stdin.read().splitlines())
+            missing = record_missing(Path.cwd(), unrecorded_pushes(Path.cwd(), cast(str, options.url),
+                                                                   sys.stdin.read().splitlines()))
             if missing:
                 print("\n".join(push_refusal(missing)), file=sys.stderr)
                 return 1
             return 0
         if command == "record":
-            repo, commit = cast(Path, options.repo), cast(str, options.commit)
-            kind = DeliveryKind(cast(str, options.kind))
-            parents = _git(repo, "rev-list", "--parents", "-n", "1", commit, "--").split()
-            source, base = (parents[2], parents[1]) if len(parents) > 2 else (parents[0], parents[1] if len(parents) > 1 else "")
             item = cast(str, options.item)
             if item and not re.fullmatch(r"L[1-9][0-9]*", item):
                 raise MergeRecordRefused("--item needs one List item such as L123")
-            saved = record_delivery(repo, kind, source, base, parents[0], cast(str, options.branch),
-                                    phase=item.lower(), subject=_git(repo, "show", "-s", "--format=%B", commit, "--"))
+            saved = record_commit(cast(Path, options.repo), DeliveryKind(cast(str, options.kind)), cast(str, options.commit),
+                                  cast(str, options.branch), item)
             print("\n".join(f"recorded {row.kind} {row.item} {row.source[:10]}: {row.words()}" for row in saved))
             return 0
         record = confirm_no_visible_change(cast(str, options.source), cast(str, options.item),

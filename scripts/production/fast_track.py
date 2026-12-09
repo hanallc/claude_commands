@@ -718,12 +718,22 @@ def commit_identity(runner: GitRunner, repo: Path) -> list[str]:
     return options
 
 
+def landed_after_all(runner: GitRunner, copy: Path, commit: str) -> bool:
+    """Whether main has the commit, read again from origin; a failed read counts as not on main."""
+    try:
+        _ = runner.git(copy, "fetch", "origin", "main")
+        return is_on_main(runner, copy, commit)
+    except (Refused, OSError, subprocess.SubprocessError):
+        return False
+
+
 def push_patch(runner: GitRunner, repo: Path, production: str, unit: str, why: str, paths: list[str],
                selection: SelectedPatch, config: FastTrackLimits, settings_read: conf.ConfigRead) -> str:
     # Only a push loads the copy, gate and land code; --pending and --mark-reviewed start without it.
     from scripts.copies import copies
     from scripts.lib import land_main, main_push_lock
-    from scripts.production import change_review, checkpoint_gate, merge_records
+    from scripts.production import change_review, checkpoint_gate, delivery_store, merge_records, production_doc
+    from scripts.production import promotion as publication
 
     message = f"fast-track({unit}): {why}\n\nFast-Track: {unit}"
     work_item = change_review.fast_track_work_item(why)
@@ -756,27 +766,45 @@ def push_patch(runner: GitRunner, repo: Path, production: str, unit: str, why: s
                                                       "main", subject=message)
                 except merge_records.MergeRecordRefused as error:
                     raise Refused(str(error)) from error
-                row = PushRecord(patch_sha256=digest, unit=unit, commit=commit, why=why,
-                                 time=datetime.now(UTC).isoformat(), review="pending", repo=str(repo),
-                                 paths=paths, review_pass="")
-                _ = prepare_attempt(runner, repo, row, selection, base, production, copy)
+                landed_here = False
                 try:
-                    with main_push_lock.main_push_lock(repo):
-                        _ = runner.git(copy, "fetch", "origin", "main")
-                        if runner.git(copy, "rev-parse", "origin/main").strip() != base:
-                            continue
-                        landed = land_main.land(copy, commit)
-                        print(land_main.hook_report(landed.hook), flush=True)
-                except checkpoint_gate.Stop as error:
-                    raise Refused(str(error)) from error
-                except land_main.LandError as error:
-                    # A writer outside the shared lock can move origin during push.
-                    _ = runner.git(copy, "fetch", "origin", "main")
-                    if not is_on_main(runner, copy, commit):
-                        _ = reconcile(runner, repo, unit, settings_read=settings_read)
-                        if runner.git(copy, "rev-parse", "origin/main").strip() != base:
-                            continue
+                    row = PushRecord(patch_sha256=digest, unit=unit, commit=commit, why=why,
+                                     time=datetime.now(UTC).isoformat(), review="pending", repo=str(repo),
+                                     paths=paths, review_pass="")
+                    _ = prepare_attempt(runner, repo, row, selection, base, production, copy)
+                    try:
+                        with main_push_lock.main_push_lock(repo):
+                            _ = runner.git(copy, "fetch", "origin", "main")
+                            if runner.git(copy, "rev-parse", "origin/main").strip() != base:
+                                continue
+                            publication.add_changes(copy, production_doc.read_production(production).doc, "main", commit)
+                            landed = land_main.land(copy, commit)
+                            print(land_main.hook_report(landed.hook), flush=True)
+                    except checkpoint_gate.Stop as error:
                         raise Refused(str(error)) from error
+                    except land_main.LandError as error:
+                        # A writer outside the shared lock can move origin during push.
+                        _ = runner.git(copy, "fetch", "origin", "main")
+                        if not is_on_main(runner, copy, commit):
+                            _ = reconcile(runner, repo, unit, settings_read=settings_read)
+                            if runner.git(copy, "rev-parse", "origin/main").strip() != base:
+                                continue
+                            raise Refused(str(error)) from error
+                    landed_here = True
+                finally:
+                    # A landed push that then failed is on main: its record and entry stay (review finding 3).
+                    if not landed_here and not landed_after_all(runner, copy, commit):
+                        # A record for a commit that never reached main would stand for no delivery (List 2607).
+                        delivery_store.discard(commit, commit)
+                        try:
+                            taken = change_review.remove_changes(commit, production_doc.read_production(production).doc)
+                        except (change_review.ChangeReviewError, production_doc.Refusal, OSError) as error:
+                            print(f"fast-track: {commit[:10]}: the change was not taken off its item: {error}",
+                                  file=sys.stderr, flush=True)
+                        else:
+                            if taken:
+                                print(f"fast-track: {commit[:10]} did not reach main; taken off: {', '.join(taken)}",
+                                      flush=True)
                 try:
                     _ = reconcile(runner, repo, unit, finish=True, paths=tuple(paths), published_commit=commit, settings_read=settings_read)
                 except (Refused, OSError, ValueError, KeyError) as error:

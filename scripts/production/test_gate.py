@@ -1827,6 +1827,26 @@ gate.run_gate_suites = fail_suites
         self.assertEqual(self.git(self.checkout, "rev-parse", "HEAD"), merged)
         self.assertEqual(self.git(self.origin, "rev-parse", "integration"), self.base)
 
+    def test_the_gate_fetches_main_before_the_first_delivery_record(self) -> None:
+        from scripts.production import merge_records
+
+        calls: list[str] = []
+        fetch, record = gate.fetch_branches, merge_records.record_delivery
+
+        def fetched(repo: Path, *branches: str) -> None:
+            calls.extend(f"fetch {branch}" for branch in branches)
+            fetch(repo, *branches)
+
+        def recorded(*arguments: object, **options: object) -> object:
+            calls.append("record")
+            return record(*arguments, **options)  # pyright: ignore[reportArgumentType]
+
+        with (mock.patch.object(gate, "fetch_branches", side_effect=fetched),
+              mock.patch.object(merge_records, "record_delivery", side_effect=recorded)):
+            result = self.run_gate()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertLess(calls.index("fetch main"), calls.index("record"), calls)
+
     def test_checkpoint_retry_refuses_a_recorded_merge_for_another_checkpoint(self) -> None:
         with mock.patch.object(promotion, "push_integration", side_effect=GateRefused("injected push failure")):
             stopped = self.run_gate()
@@ -2301,7 +2321,7 @@ gate.run_gate_suites = fail_suites
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         merged = self.git(self.checkout, "rev-parse", "--short=8", "HEAD")
         written = review.read_text(encoding="utf-8").splitlines()[-1]
-        rows = {f"| C8 | The grid fades gently | {day} · {merged} | not yet | Run `hana` in a natedev terminal. You see: The grid lines fade out farther away | {production} | {producer} | 012345abcdef |  |" for day in days}
+        rows = {f"| C8 | The grid fades gently | {day} · {merged} | not yet | Run `hana` in a natedev terminal. You see: The grid lines fade out farther away | {production} | {producer} | 012345abcdef | L2 |" for day in days}
         self.assertRegex(written, r"^\| C8 \| [^|]+ \| \d{4}-\d\d-\d\d \d\d:\d\d · ")
         self.assertIn(re.sub(r" \d\d:\d\d · ", " · ", written, count=1), rows)
         self.assertIn(f"Change review: {written}", result.stdout)

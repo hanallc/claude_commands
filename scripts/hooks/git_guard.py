@@ -29,6 +29,7 @@ KEYWORDS = frozenset({"then", "do", "else", "elif", "if", "while", "until", "!",
 # git options that take their value as the next word.
 GIT_VALUE_OPTIONS = frozenset({"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env", "--exec-path"})
 PUSH_TEXT = re.compile(r"\bgit\b.*\bpush\b", re.DOTALL)
+HOOKS_CONFIG = re.compile(r"\bgit\b.*\bconfig\b.*hookspath", re.IGNORECASE | re.DOTALL)
 BRANCH_TEXT = re.compile(r"\bgit\b.*\b(?:checkout|switch|branch|worktree)\b", re.DOTALL)
 VARIABLE = re.compile(r"\$(?:\{([A-Za-z_][A-Za-z_0-9]*)\}|([A-Za-z_][A-Za-z_0-9]*))")
 # git branch modes that make no branch.
@@ -106,20 +107,30 @@ def push_with_others(command: str) -> bool:
 
 
 def push_skips_hooks(command: str) -> bool:
-    """Whether a git push turns off the pre-push hook that checks the delivery records (List 2607)."""
+    """Whether a command turns off the pre-push hook that checks the delivery records (List 2607).
+
+    git takes a unique prefix of --no-verify, and a hook path can come from -c, --config-env,
+    GIT_CONFIG_* variables or an earlier git config call, so each form is refused.
+    """
+    lowered = command.lower()
+    if HOOKS_CONFIG.search(command):
+        return True
     if not PUSH_TEXT.search(command):
         return False
+    if "hookspath" in lowered or "git_config" in lowered:
+        return True
     try:
         segments = [without_redirections(segment.words) for segment in shell_commands(command) if segment.words]
     except ValueError:
-        return "--no-verify" in command or "hookspath" in command.lower()
+        return "--no-v" in command
     for words in segments:
-        if not is_git_push(words):
-            continue
-        texts = [shell_text(word) for word in words]
-        if "--no-verify" in texts or any(text.lower().startswith("core.hookspath") for text in texts):
+        if is_git_push(words) and any(_no_verify(shell_text(word)) for word in words):
             return True
     return False
+
+
+def _no_verify(word: str) -> bool:
+    return len(word) >= len("--no-v") and "--no-verify".startswith(word)
 
 
 def expanded(raw: str, names: dict[str, str]) -> str | None:
