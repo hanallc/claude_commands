@@ -4,7 +4,7 @@
 
 > **As-built disposition: amend** — docs/as-built/merge-gate-and-test-speed.md (Queued checkpoint batches), docs/as-built/showrunner-automation.md (single merge and promotion), docs/as-built/review-links.md (List publication), docs/as-built/build-memory-admission.md (Builds rows).
 
-Source: /home/natepiano/rust/hanadocs/dwight/review-ready/merge-batch-bisect-proposal.md, requirements 1 to 12 of nate (Dec 9). Each phase names the requirements it carries as R1 to R12. R1 (each change updates its own List item before main moves) is List 2607 work of devtools; Phase 5 uses its `add_change` and adds no second writer. The first astra review (/tmp/claude/astra/20261209T113428Z-3219998/review.md) points 1 to 8 and the second astra review (/tmp/claude/astra/20261209T115626Z-3913937/review.md) points 1 to 10, and the third astra review (/tmp/claude/astra/20261209T120421Z-4187100/review.md) points 1 to 11, are answered in Phases 1 to 9.
+Source: /home/natepiano/rust/hanadocs/dwight/review-ready/merge-batch-bisect-proposal.md, requirements 1 to 12 of nate (Dec 9). Each phase names the requirements it carries as R1 to R12. R1 (each change updates its own List item before main moves) is List 2607 work of devtools; Phase 5 uses its `add_change` and adds no second writer. The first astra review (/tmp/claude/astra/20261209T113428Z-3219998/review.md) points 1 to 8 and the second astra review (/tmp/claude/astra/20261209T115626Z-3913937/review.md) points 1 to 10, and the third astra review (/tmp/claude/astra/20261209T120421Z-4187100/review.md) points 1 to 11, and the fourth astra review (/tmp/claude/astra/20261209T121729Z-536728/review.md) points 1 to 9, are answered in Phases 1 to 9.
 
 ## Delegation Context
 
@@ -69,12 +69,12 @@ Cost of a red group of n changes (n ≥ 2) with k bad changes, assuming each bad
 
 **Spec:**
 - New module `scripts/production/merge_bisect.py`. No I/O. The caller runs each probe and gives back its observation.
-- Rows: each group row is one change. Rows are never combined. The caller gives the rows in queue order, with each ancestor row placed before its descendants (a stable topological sort by the Git ancestry inside the group). A probe tip of a row brings its ancestors with it, so a split needs no other ancestry rule.
+- Rows: each group row is one change. Rows are never combined. Input: the rows in queue order and `contains: dict[str, frozenset[str]]` (for each row, the other group rows its commit contains; the caller reads Git ancestry). The planner sorts the rows stably so each ancestor comes before its descendants. A probe tip of a row brings its ancestors with it. The group record stores `contains`.
 - Types (frozen dataclasses and enums):
   - `Purpose` enum: `BISECT` (a part of a red set on the current base), `CONFIRM_MAIN` (one candidate alone on the pinned main commit of the group), `CONFIRM_TIP` (one candidate on the newest published tip).
   - `Probe`: `purpose: Purpose`, `base_commit: str` (the exact commit the probe tip is built on: the pinned main commit for `CONFIRM_MAIN`, the newest published tip for `BISECT` and `CONFIRM_TIP`), `rows: tuple[str, ...]` (row keys, in order), `failures: frozenset[str]` (the red modules or failed commands to probe).
   - `Observation` enum: `PASSED` (the probe passed; this is not a merge), `RED` (a stable nonempty subset of `failures` failed in both tries; Phase 3), `MAIN_RED`, `HELD`.
-  - `Publication` enum: `PUBLISHED` (full gate, List adds, push, promotion and completion all done; Phase 5), `GATE_RED` (with the new failures).
+  - `Publication`: `PUBLISHED(tip)` (full gate, List adds, publication, promotion and completion all done; `tip` is the real published commit, which becomes the base), or `GATE_RED(failures)`.
   - `Outcome` enum: `MERGED`, `SENT_BACK`, `NEEDS_REBASE`, `HELD_WITH_ANCESTOR`, `PENDING`.
   - `RowResult`: `row`, `outcome`, `failures`, `with_rows: tuple[str, ...]` (for `NEEDS_REBASE`: the merged rows it fails with; for `HELD_WITH_ANCESTOR`: the sent-back ancestor).
   - `Plan`: an immutable state. `next_action(plan) -> Probe | PublishPart | None`, `observe(plan, probe, observation, failures) -> Plan`, `published(plan, part, publication, failures) -> Plan`, `results(plan) -> tuple[RowResult, ...]`. `PublishPart` names the rows to gate and publish on the current base.
@@ -84,18 +84,20 @@ Cost of a red group of n changes (n ≥ 2) with k bad changes, assuming each bad
   3. `PASSED`: the next action is `PublishPart` for that half. `PUBLISHED`: the rows are `MERGED` and the base moves to the new tip. Only then probe the second half on the new base. `GATE_RED`: the half becomes a red set with the new failures (step 2 again).
   4. `RED` on two or more rows: split again (step 2).
   5. `RED` on one row: the row is a red candidate. It is not decided yet.
-  6. Confirmation, when no red set remains: each candidate gets `CONFIRM_MAIN` and `CONFIRM_TIP`, run in one round.
-     - `RED` in both: `SENT_BACK`. Its own failure on main decides it; queue order never does.
-     - `PASSED` on the tip: it passes with the merged changes (it needed one of them). The next action is `PublishPart` for it.
-     - `PASSED` on main, `RED` on the tip: `NEEDS_REBASE` with `with_rows`. It goes back with that fact and is not blamed; its sender rebases on main and sends it again.
+  6. Confirmation, when no red set remains, runs to a fixpoint:
+     1. Probe each open candidate with `CONFIRM_TIP` on the newest published tip.
+     2. Publish each candidate that passes, one at a time, in order. After each publication, go back to step 1 for the candidates still open (A needs B, B needs C: C, then B, then A can merge).
+     3. When a full round publishes nothing, probe each open candidate with `CONFIRM_MAIN`. `RED` on main: `SENT_BACK`; its own failure on main decides it, queue order never does. `PASSED` on main: `NEEDS_REBASE` with `with_rows`; it goes back with that fact and is not blamed.
+     4. No candidate is decided before step 3.
   7. A row whose commit contains a `SENT_BACK` row is `HELD_WITH_ANCESTOR` and is never probed again in this group.
-  8. `MAIN_RED` or `HELD`: stop. Every row not yet decided is `PENDING`. `MERGED` rows stay merged. No row is blamed.
+  8. `MAIN_RED` or `HELD`: stop. Every row not yet decided is `PENDING`; held is open work, not a verdict. `MERGED` rows stay merged. No row is blamed.
+  9. Initial failure that no part reproduces: when every red set and every candidate passes, the first group failure was intermittent. The caller already filed its item (Phase 5 step 1); the rows publish through the normal `PublishPart` actions.
 - The planner never probes the whole group again: the group gate is the first red result.
 - Bound: with the assumptions of the delivery sequence, a test checks at most `2 k ceil(log2 n)` `BISECT` probes for n = 2 … 32, k = 1 … 3, and exactly two confirmation probes for each candidate. Reruns are Phase 3's and are not counted here.
 
 **Files:**
 - `scripts/production/merge_bisect.py` — the planner.
-- `scripts/production/test_merge_bisect.py` — one bad row in 2, 7 and 32; two and three independent bad rows that fail different modules; all bad; a pair that fails only together (`NEEDS_REBASE`, no `SENT_BACK`); A needs B across halves (A publishes after B); ancestor A passes and descendant B fails (A `MERGED`, only B `SENT_BACK`); a descendant of a sent-back row is `HELD_WITH_ANCESTOR`; a half that passes its probe and gets `GATE_RED`; the first half is `PUBLISHED` before the second half stops on `HELD`; `MAIN_RED` and `HELD` leave the rest `PENDING`; each probe's `base_commit` and `purpose`; the bound.
+- `scripts/production/test_merge_bisect.py` — A needs B and B needs C across parts (all three merge); `PUBLISHED(tip)` moves the base to that tip; one bad row in 2, 7 and 32; two and three independent bad rows that fail different modules; all bad; a pair that fails only together (`NEEDS_REBASE`, no `SENT_BACK`); A needs B across halves (A publishes after B); ancestor A passes and descendant B fails (A `MERGED`, only B `SENT_BACK`); a descendant of a sent-back row is `HELD_WITH_ANCESTOR`; a half that passes its probe and gets `GATE_RED`; the first half is `PUBLISHED` before the second half stops on `HELD`; `MAIN_RED` and `HELD` leave the rest `PENDING`; each probe's `base_commit` and `purpose`; the bound.
 
 **Workers:** 1 writer + 1 tester; the module and its test are separate files.
 - `impl` — `scripts/production/merge_bisect.py`.
@@ -123,6 +125,8 @@ Cost of a red group of n changes (n ≥ 2) with k bad changes, assuming each bad
   - `Evidence`: each probe and gate result with its `subset_id`, exact tip, `base_commit` and purpose. Evidence is valid only while the merge branch tip equals its base, or equals a tip that this group published on top of its base. Any other move of the branch invalidates it, and the part is probed or gated again.
   - The planner state of Phase 1 as plain data (`Plan` to and from JSON).
   - `Step` enum, written before the action it names: `CLAIMED`, `GATING(subset)`, `PROBING(subset)`, `ADDING_ENTRIES(tip)`, `PUSHING(tip)`, `PUSHED(tip)`, `PROMOTING(tip)`, `PROMOTED(tip)`, `COMPLETING(tip)`, `RETURNING(row)`, `DONE`.
+  - `Hold`: `reason` (`MAIN_RED`, `HELD_PROBE`, `ENTRY_FAILED`, `FOREIGN_MOVE`), the blocking items, and the release condition (all items closed, or the operator resend). On resume after a hold, the base is the current merge branch tip and all evidence is invalid.
+  - `contains`: the ancestry input of Phase 1.
   - Counts: `changes` (all rows), `active` (rows in the current red set), `merged`, `sent_back`, `pending`. Rows are changes; there are no other units.
 - Functions: `create(members, pinned) -> GroupRecord` (step `CLAIMED`), `load(group_id)`, `begin(step)`, `set_outcome(row, …)`, `close()`. `close` moves the file to `groups/done/` and keeps the newest 300 done files.
 - Resume rules (used by Phase 5):
@@ -170,16 +174,15 @@ Cost of a red group of n changes (n ≥ 2) with k bad changes, assuming each bad
   7. Any placement, copy or setup stop, an unavailable runner, or no result line → `HELD`.
 - Runner support:
   - Red-module selection for the `gate.py` forms that `checkpoint_gate.batch_module_command` (:386) accepts.
-  - Every other merge command (Rust `verify.sh`, `cargo-berth`, a custom command): the probe runs the full configured merge command for the destination. Its failures are the failed commands.
-  - Several failed commands: probe each one (all of `red.red`, not only `red.red[0]`).
-  - Remove the `assert command is not None` in `run_batch_probes`: a command that cannot convert uses its full command.
+  - Every other merge command (Rust `verify.sh`, `cargo-berth`, a custom command): no fallback launcher. `group_supported(destination) -> bool` is false when any configured merge command is not a supported `gate.py` form. Phase 6 forms no group for that destination: its rows merge one by one as today, with one message: "Merge groups need a gate.py merge command; <destination> merges one change at a time."
+  - Several failed `gate.py` steps: probe each one (all of `red.red`, not only `red.red[0]`).
 - Part gate: new option on the checkpoint gate runner (`checkpoint_gate.py:596`–`601`) for group part gates only: run every configured command to its end, keep the retry evidence of each step, and return all red steps and all retried steps. `run_batch_tests` (:3012, retries off at :3031) passes this option for a part gate. A part gate that fails on failures outside the part's probe set goes back to the planner as `GATE_RED` with those failures; the planner probes them with the same rules before any `RED`.
 - Each probe and gate writes its command, tip, base and exit to the group log, as today.
 
 **Files:**
 - `scripts/production/merge_checkpoint.py` — `probe_round`, `ProbeResult`, the part gate call; no change to the live red path yet.
-- `scripts/production/checkpoint_gate.py` — the full-command fallback; the run-to-end option with retry evidence.
-- `scripts/production/test_merge_checkpoint_probe.py` — new: each observation rule; the rerun runs main again; exit 0 with `gate_rerun_red` is `INTERMITTENT`; a different set in the second try is `HELD`; a group where A fails command X and B fails command Y isolates both; a Rust-form command uses the full command; a placement stop is `HELD`; a part gate with a retried step in the middle runs the later steps and reports both.
+- `scripts/production/checkpoint_gate.py` — `group_supported`; the run-to-end option with retry evidence.
+- `scripts/production/test_merge_checkpoint_probe.py` — new: each observation rule; the rerun runs main again; exit 0 with `gate_rerun_red` is `INTERMITTENT`; a different set in the second try is `HELD`; a group where A fails command X and B fails command Y isolates both; `group_supported` is false for a Rust-form command; a placement stop is `HELD`; a part gate with a retried step in the middle runs the later steps and reports both.
 
 **Workers:** 1 writer + 1 tester.
 - `impl` — `scripts/production/merge_checkpoint.py`, `scripts/production/checkpoint_gate.py`.
@@ -240,19 +243,19 @@ Cost of a red group of n changes (n ≥ 2) with k bad changes, assuming each bad
 - Replace the one-drop rule (`drop_batch_row` :3836, `probe_batch_rows` :3112, `rebuild_batch_survivors` :3870, `BatchResumeRecord.dropped_commit` :2868) with the planner, the group record, `probe_round` and the part gate. Remove the code that only served the single drop.
 - Every batch run creates its group record at its start (step `CLAIMED`) when none exists. Phase 6 moves the creation into the claim.
 - Flow after a red group gate:
-  1. Give the gate's failures to the planner.
+  1. Read the retry evidence of the group gate (the run-to-end option of Phase 3). File each intermittent module through `file_blocking` before the split. Give the gate's failures to the planner.
   2. For each `Probe`: build the probe tip in the private gate checkout on the probe's `base_commit` (merge the probe rows in order with the `run_batch_attempt` merge commands). Record `PROBING(subset)`. Run `probe_round`. File each `INTERMITTENT` and `MAIN_RED` through `file_blocking` (Phase 4). Give the observation to the planner.
   3. For each `PublishPart`: build the exact tip on the newest published tip. Record `GATING(subset)` and run the part gate (Phase 3). Red → `GATE_RED` to the planner. Pass → publish:
      1. `ADDING_ENTRIES(tip)`: `tested_main_push` (List 2607) calls `add_change` for each record in `origin/main..tip`, so each change gets its own entry before main moves. A failed add stops the group; every undecided row stays pending.
-     2. `PUSHING(tip)`, `push_git` (:1684), `PUSHED(tip)`.
+     2. `PUSHING(tip)`, the existing `publish_checkpoint` route (:1729, with its push validation), `PUSHED(tip)`.
      3. `PROMOTING(tip)`, the existing promotion of `run_batch_attempt` (:3277–:3296), `PROMOTED(tip)`.
      4. `COMPLETING(tip)`, `finish_checkpoint` and the land result for each row of the part.
-     5. Then `PUBLISHED` to the planner. Keep every main-change check of `tested_main_push`.
+     5. Then `PUBLISHED(tip)` with the real published commit to the planner. Keep every main-change check of `tested_main_push`.
   4. Exclusion: before a row is `SENT_BACK` or `NEEDS_REBASE`, check that no published tip contains its commit (`batch_ancestor`, as `require_drop_absent` :3063 does). If one does, stop the group with that fact.
   5. `SENT_BACK`: record `RETURNING(row)`; add a sent-back entry on the row's own List item with the failures and the log path (use the List 2607 entry store; ask devtools through sdlc for the sent-back entry kind; write no second store); send `send <unit>:` with the same facts; land result `state` `returned`; remove the row from the line.
   6. `NEEDS_REBASE`: the same as `SENT_BACK`, with the entry text "passes alone; fails with <rows> now on main; rebase on main and send again". The row is not blamed.
   7. `HELD_WITH_ANCESTOR`: `send <unit>:` names the sent-back ancestor; the row stays in the line with `held_on` entry `ancestor:<commit>`, released when the row's commit changes.
-  8. `MAIN_RED` or `HELD`: stop. Each undecided row gets `send <unit>:` "held, not blamed" and stays in the line. Land result `state` `held`.
+  8. `MAIN_RED` or `HELD`: store the `Hold` (reason, items, release condition) in the group record. Each undecided row gets `send <unit>:` "held, not blamed: <reason>" and stays in the line, claimed by the group. Land result `state` `held`. When the release condition holds, the merge unit resumes the group on the current merge branch tip with all evidence invalid.
 - Resume: a resend of the same group, or the line's own retry, loads the group record and follows the Phase 2 resume rules.
 - A `--bump` row is never in a group (batches refuse `--bump` at :4280; keep that).
 
@@ -285,12 +288,12 @@ Cost of a red group of n changes (n ≥ 2) with k bad changes, assuming each bad
 - `LineItem` (`land_queue.py:33`) gains `invocation: str` (the complete merge argument line), `destination: str` (production), `branch: str`, `policy: str` (the publication and gate policy name), `item: str`, `bump: bool`, `approval: Approval | None` (`by`, `commit`, `time`), `claimed_by: str` (a group id, empty when free).
 - New command `land_queue.py approve --label <label> --commit <hash> --by <producer>`: stores the producer's `reviewed, go` on the row. It refuses a commit that differs from the row's commit.
 - No row without a stored approval for its exact commit is ever claimed, old rows included. An old row without approval waits for `approve`.
-- Replacement: a free row's `--replace` changes its commit and clears its approval. A claimed row's replace is refused with the group id; the sender adds a new row with a new approval after the group ends. There is no deferred replacement.
+- Replacement: a free row's `--replace` replaces the whole request (invocation, commit, item) and clears its approval. A claimed row's replace is refused with the group id; the sender adds a new row with a new approval after the group ends. There is no deferred replacement.
 - Bump: a `bump` row is never claimed into a group. `take_bump()` gives the first approved bump row to the existing single-command route (`merge_checkpoint.py` without `--batch`). The merge unit calls `take_bump` before `claim_group`.
-- `claim_group() -> Claim | None`, under the queue lock:
+- `claim_group() -> Claim | None`, under the queue lock. When `checkpoint_gate.group_supported(destination)` is false, it claims one row only and prints the Phase 3 message.
   1. Select the first free, approved, not held, not bump row, and every later row with the same `destination`, `branch` and `policy` that is free, approved for its commit, not held and not bump, in line order.
   2. Write the batch file, then create the group record (`merge_group_record.create`, step `CLAIMED`), then set `claimed_by` on each row, in that order.
-  3. Recovery: a claimed row whose group record does not exist, or whose record is `DONE`, is released at the next claim. A record at `CLAIMED` with no running batch is run by the merge unit before a new claim.
+  3. Recovery, under the same queue lock: a claimed row whose group record does not exist, or whose record is `DONE`, is released at the next claim. A record at `CLAIMED` with no running batch is run by the merge unit before a new claim.
 - Withdraw: a free row is withdrawn at once. A claimed row's withdraw is refused with the group id.
 - Release: the group end removes merged and returned rows and clears `claimed_by` on rows that stay (held).
 - `commands/unit/merge.md` (:64, :77) and `commands/showrunner/produce.md` (:615–:632): the producer stores the go with `approve`; the merge unit calls `take_bump`, then `claim_group`.
@@ -323,7 +326,7 @@ Cost of a red group of n changes (n ≥ 2) with k bad changes, assuming each bad
 - Submission: every build queue submit path takes `--item <LNNNN>`. Before admission, a submit with no `--item` resolves one in this order: the commit's delivery record (`merge_records.py:153`) for a merge job; the submitting unit's open phase item from its run record (`progress_history`); the standing item of the job kind (nightly, main repair, maintenance) from new config keys `item.standing.<kind>` in the build queue config. A submit that still has no item is refused with a message that names `--item`.
 - New config keys (working names; listed in the tip for nate's go): `item.standing.nightly`, `item.standing.main_repair`, `item.standing.maintenance`.
 - Callers that pass `--item`: `copies.py run`, `detached_runs.py start`, `verify.sh`, the gate and checkpoint gate steps, and the merge tool's probes and gates (from the group member). The checkpoint parser gains `--list-item <LNNNN>` on each batch line and single command.
-- Storage and transfer: the job record stores `item`; the remote transfer carries it; the feed reads it.
+- Admission, storage and transfer: the build admission record stores `item` (the admission writer in `scripts/build_queue/`); the job record stores it; the remote transfer payload carries it; the feed reads it. Name each writer in the commit.
 - `MISSING` is only for job records written before this phase and for read failures. The feed shows "no item" for them.
 - Feed: `RunRow` (`memory_feed.py:346`) and `WaitRow` (:1644) gain `item: ItemRef` for local, remote, waiting and running jobs. Each build and test row shows its item number in its row text.
 
