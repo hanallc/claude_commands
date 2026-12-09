@@ -104,9 +104,22 @@ class BuildCopiesTests(unittest.TestCase):
                               env={**os.environ, "PYTHONPATH": str(checkout), "PYTHONSAFEPATH": "1"},
                               timeout=TEST_HANG_GUARD_SECS)
 
-    def run_arguments(self, unit: str = "queue") -> tuple[str, ...]:
+    def run_arguments(self, unit: str | None = "queue", showrunner: str | None = "builds") -> tuple[str, ...]:
+        owner = () if showrunner is None else ("--showrunner", showrunner)
+        unit_option = () if unit is None else ("--unit", unit)
         return ("run", "--source", str(self.source), "--commit", self.base,
-                "--showrunner", "builds", "--unit", unit, "--work", "proof", "--purpose", "test", "--")
+                *owner, *unit_option, "--work", "proof", "--purpose", "test", "--")
+
+    def record_run_caller(self, unit_name: str = "queue", *, former_name: str = "") -> None:
+        _ = self.enterContext(isolated_staff_file(self.root / "staff.json", {}))
+        parent = fixture_member("showrunner", name="builds")
+        unit = fixture_member("unit", name=former_name or unit_name, parent=parent.id)
+        if former_name:
+            unit = staff.rename(unit.id, unit_name)
+        worker = fixture_member("worker", name="impl1", parent=unit.id)
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
+            "CLAUDE_CODE_SESSION_ID": worker.current_session,
+        })))
 
     def test_assigned_copy_uses_only_its_number(self) -> None:
         def assigned():
@@ -2667,7 +2680,39 @@ with build_copies.take_copy(Path(sys.argv[1]), sys.argv[2], showrunner="builds",
             self.assertNotIn("cargo_removal", self.lease(path))
         self.assertEqual(self.rescue_refs(), "")
 
+    def test_run_uses_the_staff_unit_and_showrunner_without_flags(self) -> None:
+        self.record_run_caller()
+        result = self.command(*self.run_arguments(unit=None, showrunner=None),
+                              sys.executable, "-c", "from pathlib import Path; print(Path.cwd())")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        path = build_folders.copy_path("widget", "queue", 1)
+        self.assertEqual(Path(result.stdout.strip()), path)
+        lease = self.lease(path)
+        self.assertEqual((lease["unit"], lease["showrunner"]), ("queue", "builds"))
+
+    def test_run_refuses_wrong_or_former_staff_names(self) -> None:
+        self.record_run_caller(former_name="old-queue")
+        for unit, showrunner, refusal in (
+                ("other-unit", "builds", "--unit 'other-unit' differs from the staff name 'queue'"),
+                ("old-queue", "builds", "--unit 'old-queue' differs from the staff name 'queue'"),
+                ("queue", "other-showrunner", "--showrunner 'other-showrunner' differs from the staff name 'builds'")):
+            with self.subTest(unit=unit, showrunner=showrunner):
+                result = self.command(*self.run_arguments(unit, showrunner), sys.executable, "-c", "pass")
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertEqual(result.stderr.splitlines(), [f"copies: {refusal}"])
+                self.assertFalse(build_folders.copy_path("widget", unit, 1).exists())
+
+    def test_run_refuses_a_caller_without_a_staff_row(self) -> None:
+        staff_file = self.root / "staff.json"
+        _ = self.enterContext(isolated_staff_file(staff_file, {}))
+        _ = staff_file.write_text(staff.StaffSnapshot(()).encode())
+        result = self.command(*self.run_arguments(), sys.executable, "-c", "pass")
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(result.stderr.splitlines(), ["copies: the caller has no staff row or unit owner"])
+        self.assertFalse(build_folders.copy_path("widget", "queue", 1).exists())
+
     def test_run_gives_the_child_the_cargo_environment_and_lock_and_keeps_its_exit_code(self) -> None:
+        self.record_run_caller()
         checkout = Path(__file__).resolve().parents[2]
         probe = f"import sys\nsys.path.insert(0, {str(checkout)!r})\n" + """import fcntl, json, os, pathlib
 from scripts.lib import build_folders
@@ -2702,6 +2747,7 @@ sys.exit(7)
 
     @unittest.skipUnless(sys.platform == "linux", "descendant adoption requires Linux")
     def test_run_stops_a_detached_descendant_before_it_releases_the_copy(self) -> None:
+        self.record_run_caller()
         probe = """import subprocess, sys
 child = subprocess.Popen([sys.executable, '-c', 'import signal; signal.pause()'],
                          close_fds=True, start_new_session=True,
@@ -2796,6 +2842,7 @@ os.execv(os.environ['COPY_REAL_GIT'], [os.environ['COPY_REAL_GIT'], *arguments])
         for operation in ("worktree add", "checkout", "clean"):
             with self.subTest(operation=operation):
                 unit = operation.replace(" ", "-")
+                self.record_run_caller(unit)
                 path = build_folders.copy_path("widget", unit, 1)
                 if operation != "worktree add":
                     with build_copies.take_copy(

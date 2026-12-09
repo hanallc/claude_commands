@@ -93,6 +93,9 @@ A style production uses `worktree` as its main short name and `<style>-worktree`
 
 - `worktrees.py make <repo word> <unit> <short-name>` creates the source, the output link, and the worktree record.
   It uses the main checkout for the repo word and checks its origin.
+  It reads the local staff record once.
+  It uses the working directory's staff row first, then the session's staff owner.
+  It refuses if neither lookup finds a row or the supplied unit differs from the owner's current name.
   It creates the branch `<unit>-<short-name>` from the main checkout's HEAD.
 - A phase that runs beside the current phase uses a model worktree.
   The director creates it with `worktrees.py make <repo word> <unit> p<phase id>`.
@@ -305,7 +308,11 @@ The Cargo seed is absent. The first test build of a new Hana worktree takes abou
 ## Numbered copies and removal
 
 Use a numbered copy for tests and proofs that need a source copy.
-Run `~/.claude/scripts/lib/py ~/.claude/scripts/lib/build_copies.py run --source <worktree> --commit <hash> --showrunner <name> --unit <unit> --work <word> --purpose <word> -- <command>`.
+Run `~/.claude/scripts/lib/py ~/.claude/scripts/lib/build_copies.py run --source <worktree> --commit <hash> --work <word> --purpose <word> -- <command>`.
+The command uses the same staff lookup as `copies.standing`.
+A worker uses the name of its owner and the name of that owner's parent.
+The command refuses a caller without a staff row.
+The optional `--unit` and `--showrunner` flags must match the staff names.
 The director creates a model worktree for a trial project.
 Workers use `scratch.py new --worker` only for downloads and other files unrelated to builds, tests, gates, or source copies.
 

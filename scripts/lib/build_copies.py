@@ -72,6 +72,38 @@ class CopyGitFailure(RuntimeError):
     """A Git command or registration cleanup for the copy failed."""
 
 
+@dataclass(frozen=True)
+class CopyStaffNames:
+    """The staff names to use for a numbered copy."""
+
+    unit: str
+    showrunner: str
+
+
+class CopyStaffUnavailable(ValueError):
+    """The caller has no staff owner for a numbered copy."""
+
+
+def copy_staff_names(reference: str) -> CopyStaffNames:
+    """Get the owner's name and the name of its parent from local staff."""
+    from scripts.production import staff
+
+    if not reference:
+        raise CopyStaffUnavailable("the caller has no staff row or unit owner")
+    try:
+        rows = staff.local_snapshot()
+    except staff.StaffAbsent:
+        raise CopyStaffUnavailable("the caller has no staff row or unit owner") from None
+    except staff.StaffUnreadable as error:
+        reason = " ".join(str(error).splitlines())
+        raise CopyStaffUnavailable(f"cannot read the caller's staff record: {reason}") from error
+    member = rows.owner_of(reference)
+    if member is None:
+        raise CopyStaffUnavailable("the caller has no staff row or unit owner")
+    parent = rows.parent_of(member)
+    return CopyStaffNames(unit=member.name, showrunner=parent.name if parent is not None else member.name)
+
+
 def _git(source: Path, *arguments: str, pass_fds: Sequence[int] = (), accepted: tuple[int, ...] = (0,),
          env: Mapping[str, str] | None = None) -> str:
     timeout = build_folders.repository_git_timeout()
@@ -1240,14 +1272,15 @@ def _size(path: Path) -> int:
 
 def main(argv: Sequence[str]) -> int:
     import argparse
+    from scripts.production import staff
 
     parser = argparse.ArgumentParser(description="Run a command in a numbered test copy.")
     commands = parser.add_subparsers(required=True)
     run = commands.add_parser("run")
     _ = run.add_argument("--source", type=Path, required=True)
     _ = run.add_argument("--commit", required=True)
-    _ = run.add_argument("--showrunner", required=True)
-    _ = run.add_argument("--unit", required=True)
+    _ = run.add_argument("--showrunner", help="check the caller's staff showrunner")
+    _ = run.add_argument("--unit", help="check the caller's staff unit")
     _ = run.add_argument("--work", required=True)
     _ = run.add_argument("--purpose", required=True)
     _ = run.add_argument("command", nargs=argparse.REMAINDER)
@@ -1256,8 +1289,14 @@ def main(argv: Sequence[str]) -> int:
     if command[:1] == ["--"]:
         command = command[1:]
     try:
-        with take_copy(cast(Path, args.source), cast(str, args.commit), showrunner=cast(str, args.showrunner),
-                       unit=cast(str, args.unit), work=cast(str, args.work), purpose=cast(str, args.purpose),
+        names = copy_staff_names(staff.caller_identity())
+        for option, given, resolved in (
+                ("--unit", cast(str | None, args.unit), names.unit),
+                ("--showrunner", cast(str | None, args.showrunner), names.showrunner)):
+            if given is not None and given != resolved:
+                raise ValueError(f"{option} {given!r} differs from the staff name {resolved!r}")
+        with take_copy(cast(Path, args.source), cast(str, args.commit), showrunner=names.showrunner,
+                       unit=names.unit, work=cast(str, args.work), purpose=cast(str, args.purpose),
                        hold_command=bool(command)) as copy:
             if not command:
                 print(copy.path, flush=True)

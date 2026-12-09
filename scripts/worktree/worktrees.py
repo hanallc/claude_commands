@@ -602,19 +602,37 @@ def staff_record() -> staff.StaffSnapshot:
         return staff.StaffSnapshot(())
 
 
-def caller_branch(repo: Path, caller: Path, snapshot: staff.StaffSnapshot) -> tuple[str, str]:
+def make_staff_record() -> staff.StaffSnapshot:
+    from scripts.production import staff
+
+    try:
+        return staff.local_snapshot()
+    except staff.StaffAbsent:
+        return staff.StaffSnapshot(())
+
+
+def require_make_owner(unit: str, snapshot: staff.StaffSnapshot) -> staff.StaffRow:
     from scripts.agents import remote
+    from scripts.production import staff
+
+    owner = snapshot.by_worktree(remote.local_machine(), Path.cwd())
+    if owner is None:
+        owner = snapshot.owner_of(staff.caller_identity())
+    if owner is None:
+        raise Refused(1, "make: the caller has no staff row or unit owner")
+    if unit != owner.name:
+        raise Refused(1, f"make: unit {unit!r} differs from the caller's current name {owner.name!r}")
+    return owner
+
+
+def caller_branch(repo: Path, owner: staff.StaffRow, snapshot: staff.StaffSnapshot) -> str:
     from scripts.production import session_staff
 
-    resolver = session_staff.RowResolver(snapshot)
-    member = resolver.member_by_folder(remote.local_machine(), caller)
-    if isinstance(member, session_staff.MemberFound):
-        branch = resolver.merge_branch(member.row)
-        if isinstance(branch, session_staff.Branch):
-            return member.row.name, branch.name
-    # With no merge branch, no production merge ends the tree: it stays.
+    branch = session_staff.RowResolver(snapshot).merge_branch(owner)
+    if isinstance(branch, session_staff.Branch):
+        return branch.name
     head = git(repo, "symbolic-ref", "--short", "refs/remotes/origin/HEAD", check=False)
-    return "", head.stdout.strip().removeprefix("origin/") if head.returncode == 0 else ""
+    return head.stdout.strip().removeprefix("origin/") if head.returncode == 0 else ""
 
 
 def has_branch(repo: Path, branch: str) -> bool:
@@ -1479,16 +1497,16 @@ def make(repo: str, unit: str, short_name: str, snapshot: staff.StaffSnapshot | 
     configured = build_folders.verified_main_checkouts().get(repo)
     if configured is None:
         raise UnknownRepoWord(f"repo name is not approved: {repo}")
-    path = checked_paths.checkout if checked_paths is not None else build_folders.worktree_path(repo, unit, short_name)
     if isinstance(snapshot, FrozenWorktreeSource):
         source = main_checkout(snapshot.checkout)
         if build_folders.repo_word(source) != repo:
             raise ValueError(f"{source}: the repo word {repo!r} differs from origin")
-        owner, merge_branch, start = unit, "", snapshot.commit
+        owner, merge_branch, start, fixed_base = unit, "", snapshot.commit, True
     else:
         source = configured
-        owner, merge_branch = caller_branch(source, Path.cwd(), snapshot)
-        start = "HEAD"
+        row = require_make_owner(unit, snapshot)
+        owner, merge_branch, start, fixed_base = row.name, caller_branch(source, row, snapshot), "HEAD", False
+    path = checked_paths.checkout if checked_paths is not None else build_folders.worktree_path(repo, owner, short_name)
     branch = extra_unit_branch(unit, short_name)
     # A first make names a new branch; a recorded make keeps its branch.
     if checkout_record(path) is None:
@@ -1498,7 +1516,7 @@ def make(repo: str, unit: str, short_name: str, snapshot: staff.StaffSnapshot | 
     layout = checked_paths.layout if checked_paths is not None else output_record(repo, unit, short_name)
     return create_checkout(path, source, build_folders.NewWorktreeBranch(branch, start),
                            layout, owner=owner, merge_branch=merge_branch,
-                           fixed_base=isinstance(snapshot, FrozenWorktreeSource), use_recorded_branch=True,
+                           fixed_base=fixed_base, use_recorded_branch=True,
                            carry_envrc_permission=True,
                            planned_root=checked_paths.build_root if checked_paths is not None else None)
 
@@ -5303,7 +5321,8 @@ def main() -> int:
                 retire(cast(str, arguments.unit))
             case "make":
                 repo, unit, short_name = cast(str, arguments.repo), cast(str, arguments.unit), cast(str, arguments.short_name)
-                snapshot = staff_record()
+                snapshot = make_staff_record()
+                _ = require_make_owner(unit, snapshot)
                 if refusal := _finished_worktrees().make_refusal(repo, unit, short_name, snapshot):
                     print(refusal, file=sys.stderr)
                     return 1
