@@ -100,21 +100,37 @@ class MergeRecordTests(unittest.TestCase):
         self.assertEqual((found.deliveries, found.tunes, found.tools), (4, 2, 1))
         self.assertEqual([row.commit for row in found.missing], [fast])
 
-    def test_a_unit_branch_that_merged_a_newer_main_records_only_its_own_commits(self) -> None:
-        _ = self.git("checkout", "-q", "-b", "unit")
+    def newer_main_merge(self, sync_subject: str) -> tuple[str, str, str, str]:
+        """A unit branch that merged a newer main than the merge branch holds: (fast track, own commit, source, merge)."""
+        _ = self.git("checkout", "-q", "-B", "unit", "main")
         _ = self.git("checkout", "-q", "main")
-        _ = self.commit("fast.txt", "fast-track(alpha): fix\n\nChange-Review-Item: L13")
-        newer = self.git("rev-parse", "HEAD")
+        fast = self.commit("fast.txt", "fast-track(alpha): fix\n\nChange-Review-Item: L13")
+        _ = self.git("update-ref", "refs/remotes/origin/main", fast)
         _ = self.git("reset", "-q", "--hard", "HEAD^")
         _ = self.git("checkout", "-q", "unit")
         own = self.commit("unit.txt", "unit work for List 12")
-        _ = self.git("merge", "-q", "--no-ff", "-m", "Merge origin/main into unit", newer)
+        _ = self.git("merge", "-q", "--no-ff", "-m", sync_subject, fast)
         source = self.git("rev-parse", "HEAD")
         _ = self.git("checkout", "-q", "main")
         _ = self.git("merge", "-q", "--no-ff", "-m", f"Merge alpha phase 2 ({source[:7]}) into main", source)
-        merge = self.git("rev-parse", "HEAD")
+        return fast, own, source, self.git("rev-parse", "HEAD")
+
+    def test_a_unit_branch_that_merged_a_newer_main_records_only_its_own_commits(self) -> None:
+        for subject in ("Merge remote-tracking branch 'origin/main' into unit", "bring the unit up to date"):
+            with self.subTest(subject=subject):
+                _ = self.git("reset", "-q", "--hard", self.git("rev-list", "--max-parents=0", "HEAD"))
+                _, own, source, merge = self.newer_main_merge(subject)
+                saved, = merge_records.record_delivery(self.repo, DeliveryKind.MERGE, source, f"{merge}^1", merge, "main")
+                self.assertEqual((saved.item, [sha for sha, _ in saved.commits]), ("L12", [own]))
+
+    def test_a_record_written_after_main_holds_the_merge_lists_the_same_commits(self) -> None:
+        fast, own, source, merge = self.newer_main_merge("Merge remote-tracking branch 'origin/main' into unit")
+        _ = merge_records.record_delivery(self.repo, DeliveryKind.FAST_TRACK, fast, f"{fast}^1", fast, "main")
         saved, = merge_records.record_delivery(self.repo, DeliveryKind.MERGE, source, f"{merge}^1", merge, "main")
-        self.assertEqual((saved.item, [sha for sha, _ in saved.commits]), ("L12", [own]))
+        delivery_store.record_path(source, saved.item).unlink()
+        _ = self.git("update-ref", "refs/remotes/origin/main", merge)
+        again, = merge_records.record_delivery(self.repo, DeliveryKind.MERGE, source, f"{merge}^1", merge, "main")
+        self.assertEqual(([sha for sha, _ in again.commits], again.item), ([own], "L12"))
 
     def test_a_resume_after_main_holds_the_merge_keeps_the_record_byte_for_byte(self) -> None:
         for phase, subject in (("l12", "work"), ("2", "work for List 12")):

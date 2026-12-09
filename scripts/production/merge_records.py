@@ -27,8 +27,7 @@ from scripts.production.delivery_store import NoVisibleChange as NoVisibleChange
 from scripts.production.delivery_store import load, record_path, records_for_merge, save
 from scripts.production.delivery_store import records as records
 _PHASE_ITEM = re.compile(r"^l([1-9][0-9]*)(?![0-9])", re.IGNORECASE)
-# A merge of main into a branch: "Merge origin/main into linus", "Merge main e42c959226 into the tip", merge(...).
-_SYNC = re.compile(r"^(?:Merge (?:origin/)?main\b|merge\()")
+PUBLISHED = "origin/main"
 _UNIT_MERGE = re.compile(r"^Merge \S+ (?:phase )?\S+(?: shrink| as-built)? \([0-9a-f]{7,40}\) into \S+$")
 _REVERT = re.compile(r"^Revert\b")
 _FAST_TRACK = re.compile(r"^fast-track\(")
@@ -45,20 +44,44 @@ def _git(repo: Path, *arguments: str) -> str:
     return result.stdout
 
 
-def _commits(repo: Path, source: str, base: str) -> list[tuple[str, str, str]]:
-    """The incoming commits as (hash, subject, message), oldest first, without those a sync merge of main brought.
+def _resolves(repo: Path, ref: str) -> bool:
+    return subprocess.run(["git", "-C", str(repo), "rev-parse", "--verify", "-q", f"{ref}^{{commit}}"],
+                          capture_output=True, check=False).returncode == 0
 
-    The cut reads only the commit graph, so each write of one merge lists the same commits.
+
+def _main_inputs(repo: Path, merge: str) -> tuple[str, ...]:
+    """The main history that reached main without this merge, read from the commit graph alone.
+
+    Before the merge is on main, that is all of main. After, it is each parent of a commit between the
+    merge and main that is not itself on that path: later syncs of main and fast tracks. Both give the
+    same cut, so each write of one merge lists the same commits, and no merge subject is read.
     """
-    log = _git(repo, "log", "--reverse", "--format=%x1e%H%x1f%P%x1f%s%x1f%B", source, f"^{base}", "--")
-    rows = [entry.split("\x1f", 3) for entry in log.split("\x1e")[1:]]
-    brought: set[str] = set()
-    for _, parents, subject, _ in rows:
-        parent = parents.split()
-        if len(parent) > 1 and _SYNC.match(subject):
-            brought.update(_git(repo, "rev-list", parent[1], f"^{parent[0]}", f"^{base}", "--").split())
-    return [(sha, subject, message) for sha, parents, subject, message in rows
-            if len(parents.split()) < 2 and sha not in brought]
+    if not _resolves(repo, PUBLISHED):
+        return ()
+    if not merge or subprocess.run(["git", "-C", str(repo), "merge-base", "--is-ancestor", merge, PUBLISHED],
+                                   capture_output=True, check=False).returncode:
+        return (PUBLISHED,)
+    lines = _git(repo, "rev-list", "--parents", "--ancestry-path", f"{merge}..{PUBLISHED}", "--").splitlines()
+    path = {line.split()[0] for line in lines}
+    side = {parent for line in lines for parent in line.split()[1:]} - path - {merge}
+    # Main can move to this merge by fast-forward, so a fast track can reach main only through it.
+    # Its own record names it, and so does the record of each other merge.
+    side.update(record.merge for record in records() if record.merge != merge and _resolves(repo, record.merge))
+    return tuple(sorted(side))
+
+
+def _commits(repo: Path, source: str, base: str, merge: str = "") -> list[tuple[str, str, str]]:
+    """The incoming commits as (hash, subject, message), oldest first, without work that main got on its own.
+
+    A unit branch that merged a newer main carries that main's commits; they belong to other deliveries.
+    """
+    excluded = (f"^{ref}" for ref in _main_inputs(repo, merge))
+    log = _git(repo, "log", "--reverse", "--no-merges", "--format=%x1e%H%x1f%s%x1f%B", source, f"^{base}", *excluded, "--")
+    rows: list[tuple[str, str, str]] = []
+    for entry in log.split("\x1e")[1:]:
+        sha, subject, message = entry.split("\x1f", 2)
+        rows.append((sha, subject, message))
+    return rows
 
 
 def phase_item(phase: str) -> str:
@@ -97,8 +120,8 @@ def _no_visible(messages: Sequence[str]) -> NoVisibleChange | None:
     return NoVisibleChange("; ".join(dict.fromkeys(reasons))) if reasons else None
 
 
-def _incoming(repo: Path, source: str, base: str) -> list[tuple[str, str, str]]:
-    incoming = _commits(repo, source, base) if base else []
+def _incoming(repo: Path, source: str, base: str, merge: str = "") -> list[tuple[str, str, str]]:
+    incoming = _commits(repo, source, base, merge) if base else []
     if not incoming:
         subject, message = _git(repo, "show", "-s", "--format=%s%x1f%B", source, "--").split("\x1f", 1)
         incoming = [(source, subject, message)]
@@ -137,7 +160,7 @@ def record_delivery(repo: Path, kind: DeliveryKind, source: str, base: str, merg
     merge = _git(repo, "rev-parse", "--verify", f"{merge}^{{commit}}").strip()
     if kept := tuple(record for record in records_for_merge(merge) if record.source == source):
         return kept
-    incoming = _incoming(repo, source, base)
+    incoming = _incoming(repo, source, base, merge)
     messages = [message for _, _, message in incoming]
     items = resolve_items(phase, messages, [subject, *(row[1] for row in incoming)])
     if not items:
