@@ -323,8 +323,9 @@ def move_group_now(group: str, target: str) -> Saved | Refused | SaveFailed | Mo
         if any(move.active for move in moves.read_move_progress()):
             return MoveInProgress()
         _ = next_moves.read_next_moves()
+        program = Path(quota_alert.__file__) if group == "workers" else Path(accounts.__file__)
         _ = stop_resume.detach(["console-group-move", group, target], "move",
-                               program=Path(accounts.__file__), initiator=moves.MoveInitiator.CONSOLE)
+                               program=program, initiator=moves.MoveInitiator.CONSOLE)
     except subprocess.CalledProcessError as error:
         reason = cast(object, error.stderr)
         return SaveFailed(reason.strip() if isinstance(reason, str) and reason.strip() else str(error))
