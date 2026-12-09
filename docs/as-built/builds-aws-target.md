@@ -1223,8 +1223,10 @@ Launch and refusal rows copy this evidence into `cloud-gate-launches.jsonl`.
 Every fallback row includes `spot_price_reads` and `dropped_offers`.
 An empty list means the worker supplied no evidence for that field.
 Each dropped offer has one entry with its region, type, zone, and reason.
-The reason can come from the offer ranking or an EC2 refusal.
+The reason can come from the offer ranking, the launch deadline, or an EC2 refusal.
 A ranking entry records an active zone refusal cooldown when it applies.
+The worker saves offer refusals with the next offer index in `launch.json`.
+The worker ignores invalid Spot price evidence when it resumes a box.
 Every launch, refusal, fallback, and finish row in this file includes `gate_job`.
 It uses the queue's tagged `StepJob` record with `step`, `unit`, `branch`, and `modules`.
 When the job is unknown, the field contains `{"kind":"GateJobNotRecorded"}`.
