@@ -749,30 +749,39 @@ function setMeasuring(value) {
   document.getElementById("measure-now").disabled = Boolean(measuring);
   pageRefresh.setBusy(measuring ? "Measuring…" : "");
   if (measuring) measureTimer = setTimeout(() => {
+    const pending = measuring?.request?.pending;
+    const unconfirmed = pending?.size && [...pending.values()].every(target => target.legacyTerminal);
     pageRefresh.abandon();
     setMeasuring(null);
-    showActionFailure(measureFailure, "The measure did not finish.");
+    showActionFailure(measureFailure, unconfirmed
+      ? "The measure result could not be confirmed." : "The measure did not finish.");
   }, settings.wait_seconds * 1000);
 }
 
 function finishMeasure(next) {
   const request = measuring?.request;
   if (!request || !next) return;
+  if (next.updated_at < request.updated_at) return;
+  if (next.updated_at === request.updated_at &&
+      (next.publication_ns == null || request.publication_ns == null ||
+       BigInt(next.publication_ns) <= BigInt(request.publication_ns))) return;
   for (const root of next.roots) {
     const target = request.pending.get(root.path);
     if (!target) continue;
+    target.legacyTerminal = false;
     if ("attempt_id" in root && "attempt_id" in target) {
       if (root.state !== "walking" && root.attempt_id != null && root.attempt_id !== target.attempt_id) {
         request.pending.delete(root.path);
       }
       continue;
     }
-    if (next.updated_at <= request.updated_at) continue;
     if (root.state === "walking") {
       target.state = "walking";
     } else if (root.walked_at !== target.walked_at || target.state === "walking"
                || (root.state === "error" && (root.state !== target.state || root.error !== target.error))) {
       request.pending.delete(root.path);
+    } else {
+      target.legacyTerminal = true;
     }
   }
   if (!request.pending.size) setMeasuring(null);
@@ -787,8 +796,8 @@ async function askMeasure(current, force = false) {
   showActionFailure(measureFailure, answer.failures.join(" · "));
   if (answer.roots.length) {
     if (!measuring) setMeasuring({});
-    measuring.request = {updated_at: answer.updated_at, pending: new Map(answer.roots.map(root => [root.path, root]))};
-    finishMeasure(data?.version === 2 ? data : null);
+    measuring.request = {updated_at: answer.updated_at, publication_ns: answer.publication_ns,
+      pending: new Map(answer.roots.map(root => [root.path, {...root}]))};
   } else if (measuring) {
     setMeasuring(null);
   }

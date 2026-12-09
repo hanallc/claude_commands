@@ -426,6 +426,62 @@ START
 })().catch(error=>{console.error(error);process.exitCode=1;});
 """)
 
+    def test_a_repeated_error_without_an_attempt_id_leaves_the_result_unconfirmed(self) -> None:
+        self.assert_status_scenario(r"""
+const baseline=now/1000;
+let fileAt=baseline;
+const root={path:'/build',state:'error',walked_at:null,error:'The root could not be read.',folders:{}};
+function render(){}
+const fetch=async(url)=>{
+ if(url===MEASURE) return {ok:true,json:async()=>({updated_at:baseline,roots:[root],failures:[]})};
+ if(url===DATA_FILE) return {ok:false,status:404};
+ return {ok:true,json:async()=>({version:2,updated_at:fileAt,roots:[root]})};
+};
+START
+(async()=>{
+ await pageRefresh.refresh();
+ await measureButton.press();
+ fileAt++;
+ await pageRefresh.refresh();
+ if(!measureButton.disabled) throw new Error('A new report time does not prove the error came from a new attempt.');
+ advanceTime((settings.wait_seconds+1)*1000);
+ if(measureButton.disabled || measureIssue.hidden || measureIssue.textContent!=='The measure result could not be confirmed.')
+  throw new Error('An unchanged error must leave the result unconfirmed.');
+ console.log('PASS');
+})().catch(error=>{console.error(error);process.exitCode=1;});
+""")
+
+    def test_a_measure_requires_a_report_newer_than_the_server_baseline(self) -> None:
+        self.assert_status_scenario(r"""
+const baseline=now/1000;
+const root=attempt=>({path:'/build',state:'ready',walked_at:baseline,error:null,attempt_id:attempt,folders:{}});
+let report={version:2,updated_at:baseline-1,publication_ns:'1796750000000000000',roots:[root('older')]};
+function render(){}
+const fetch=async(url)=>{
+ if(url===MEASURE) return {ok:true,json:async()=>({
+  updated_at:baseline,publication_ns:'1796750000000000002',roots:[root('baseline')],failures:[]
+ })};
+ if(url===DATA_FILE) return {ok:false,status:404};
+ return {ok:true,json:async()=>report};
+};
+START
+(async()=>{
+ await pageRefresh.refresh();
+ await measureButton.press();
+ if(!measureButton.disabled) throw new Error('The previously displayed report cannot complete a new measure.');
+ report={...report,updated_at:baseline,publication_ns:'1796750000000000001'};
+ await pageRefresh.refresh();
+ if(!measureButton.disabled) throw new Error('An older publication in the same second cannot complete the measure.');
+ report={...report,publication_ns:'1796750000000000002',roots:[root('baseline')]};
+ await pageRefresh.refresh();
+ if(!measureButton.disabled) throw new Error('The baseline attempt cannot complete the measure.');
+ report={...report,publication_ns:'1796750000000000003',roots:[root('later')]};
+ await pageRefresh.refresh();
+ if(measureButton.disabled) throw new Error('A new attempt in a later publication can complete the measure in the same second.');
+ console.log('PASS');
+})().catch(error=>{console.error(error);process.exitCode=1;});
+""")
+
     def assert_status_scenario(self, scenario: str) -> None:
         with tempfile.TemporaryDirectory() as directory:
             page = disks_page.publish(Path(directory), SETTINGS).read_text()

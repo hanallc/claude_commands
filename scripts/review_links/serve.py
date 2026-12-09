@@ -5651,7 +5651,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
             except (OSError, ValueError) as error:
                 print(f"review-links move recovery: {error}", file=sys.stderr)
         self.accounts_cache: AccountsPageCache = AccountsPageCache()
-        self.disks_samples: measure.ReportSamples = measure.ReportSamples()
+        self.disks_samples: measure.ReportSamples = measure.ReportSamples(self.root / measure.COMPLETE_SAMPLES_FILE)
         self.review_cache: review_page.ReviewSnapshotCache = ConsoleReviewSnapshotCache(
             self.root, start_worker=False, initialize_on_start=initialize_review and mode is ServerMode.LIVE,
             staff_scope=self.staff_read_scope, report=journal_line if initialize_review and mode is ServerMode.LIVE

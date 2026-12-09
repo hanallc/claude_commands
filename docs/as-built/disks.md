@@ -9,8 +9,10 @@ selects the mount points for capacity.
 Each root shows its path and walk state. An error shows the cause from the report.
 Each tracked folder shows its size and sample age. An unread sample shows
 “not measured yet”. A measured zero shows its age. During a walk, Review Links
-keeps the last complete sizes and sample times for that root. If Review Links
-has never read a complete report for the root, it shows its samples as unread.
+keeps the last complete sizes and sample times for that root.
+Review Links saves these samples in a private file so they survive a restart.
+If Review Links has no complete samples for the root, it shows the walking samples as unread.
+A root in error state shows the folders in the current report.
 
 The Sessions card uses each session's exact path in the report. A session
 without a sample shows a dash.
@@ -18,7 +20,11 @@ without a sample shows a dash.
 Measure now requests `cargo-tonnage rewalk --root <path>` for each reported root.
 The page also requests a walk when the report age exceeds `cache_seconds`.
 It checks the report until each requested root finishes or the wait limit expires.
+The report must follow the server's baseline report.
+For reports in the same second, the page compares their file modification times in nanoseconds.
 When present, a root's `attempt_id` identifies its last completed attempt.
 The producer must change that ID after each success or failure. Use null before
 the first attempt completes. Older reports identify a completed walk by a state
 change, a new error, or a new `walked_at` value.
+If a newer report repeats the same terminal state without an attempt ID, the page cannot confirm whether the walk finished.
+When the wait limit expires with only these roots pending, the page says it could not confirm the result.

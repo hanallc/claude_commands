@@ -14454,6 +14454,7 @@ addEventListener('DOMContentLoaded', async () => {
                                  f"output_folder={self.root / 'disks'}\ntonnage_file={path}\ncache_seconds=600\n")
         report = measure.read_report(path)
         fresh: measure.RewalkRequest = {"updated_at": report["updated_at"], "roots": [], "failures": []}
+        report["publication_ns"] = str(path.stat().st_mtime_ns)
         requested: measure.RewalkRequest = {"updated_at": report["updated_at"], "roots": [
             {"path": "/build", "state": "ready", "walked_at": report["roots"][0]["walked_at"], "error": None,
              "attempt_id": "build-1"},
@@ -14494,9 +14495,39 @@ addEventListener('DOMContentLoaded', async () => {
                 self.assertEqual((status, headers["cache-control"]), (200, "no-store"))
                 self.assertEqual(content.pop("sessions"), None)
                 self.assertEqual(content.pop("staff_names"), {})
+                self.assertEqual(content.pop("publication_ns"), str(path.stat().st_mtime_ns))
                 self.assertIsInstance(content.pop("render_seconds"), float)
                 self.assertEqual(content, report)
             self.assertEqual(self.head("/other/sizes.json")[0], 404)
+
+    def test_the_disks_keep_complete_samples_after_the_server_restarts_during_a_walk(self) -> None:
+        from scripts.disks import measure
+        from scripts.disks.test_measure import FIXTURES
+
+        path = self.root.parent / "tonnage.json"
+        _ = write_config_fixture(conf.path("disks"), f"output_folder={self.root / 'disks'}\ntonnage_file={path}\n")
+        _ = shutil.copyfile(FIXTURES / "ready.json", path)
+        ready = measure.read_report(path)["roots"][0]["folders"]
+        self.assertEqual(self.head("/disks/sizes.json")[0], 200)
+        _ = shutil.copyfile(FIXTURES / "rewalk.json", path)
+        with (patch.object(serve, "loaded_module_stamps", return_value={}),
+              patch.object(change_page, "recover_pending"),
+              patch.object(list_page, "recover_pending"),
+              started_review_server(("127.0.0.1", 0), self.root) as restarted):
+            worker = threading.Thread(target=restarted.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+            worker.start()
+            try:
+                with patch.object(self, "port", restarted.server_port):
+                    status, _, body = self.head("/disks/sizes.json")
+            finally:
+                restarted.shutdown()
+                worker.join(TEST_HANG_GUARD_SECS)
+        self.assertEqual(status, 200)
+        report = cast(measure.SizeReport, json.loads(body))
+        root = report["roots"][0]
+        self.assertEqual(root["state"], "walking")
+        self.assertEqual(root["folders"], ready)
+        self.assertEqual(self.head(f"/{measure.COMPLETE_SAMPLES_FILE}")[0], 404)
 
     def test_the_disks_refresh_returns_the_role_color_for_a_new_session_folder(self) -> None:
         from scripts.disks import measure, sessions
@@ -14508,6 +14539,7 @@ addEventListener('DOMContentLoaded', async () => {
         _ = shutil.copyfile(FIXTURES / "ready.json", path)
         _ = write_config_fixture(conf.path("disks"), f"output_folder={self.root / 'disks'}\ntonnage_file={path}\n")
         report = measure.read_report(path)
+        report["publication_ns"] = str(path.stat().st_mtime_ns)
         folders: sessions.SessionReport = {"root": str(root), "sessions": []}
         _ = self.enterContext(patch.object(serve, "tailscale_ip", return_value="127.0.0.1"))
         _ = cast(object, self.enterContext(patch.dict(os.environ, {session_folder.ROOT_ENV: str(root)})))

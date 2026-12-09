@@ -13,10 +13,11 @@ from dataclasses import dataclass
 from pathlib import Path, PurePath
 from typing import Literal, NotRequired, TypedDict, cast
 
-from scripts.lib import conf
+from scripts.lib import atomic_file, conf
 
 MOUNT_TABLE = Path("/proc/self/mountinfo")
 MOUNT_ESCAPE = re.compile(r"\\([0-7]{3})")
+COMPLETE_SAMPLES_FILE = ".review-link-disks-complete.json"
 
 
 @dataclass(frozen=True)
@@ -60,14 +61,17 @@ class RootReport(Walk):
     folders: dict[str, SizeSample]
 
 
-class SizeReport(TypedDict):
-    version: Literal[2]
+class ReportTime(TypedDict):
     updated_at: int
+    publication_ns: NotRequired[str]
+
+
+class SizeReport(ReportTime):
+    version: Literal[2]
     roots: list[RootReport]
 
 
-class RewalkRequest(TypedDict):
-    updated_at: int
+class RewalkRequest(ReportTime):
     roots: list[Walk]
     failures: list[str]
 
@@ -88,7 +92,10 @@ def _timestamp(value: object) -> bool:
 
 def read_report(path: Path) -> SizeReport:
     """Read one complete version 2 report."""
-    report = _object(cast(object, json.loads(path.read_bytes())))
+    return _parse_report(_object(cast(object, json.loads(path.read_bytes()))))
+
+
+def _parse_report(report: Mapping[str, object]) -> SizeReport:
     roots = report.get("roots")
     version = report.get("version")
     if not _whole(version) or version != 2 or not _whole(report.get("updated_at")) or not isinstance(roots, list):
@@ -116,32 +123,67 @@ def read_report(path: Path) -> SizeReport:
 
 
 class ReportSamples:
-    """Keep the last complete samples for each root."""
+    """Keep the last complete samples for each root across server restarts."""
 
-    def __init__(self) -> None:
+    def __init__(self, cache: Path | None = None) -> None:
         self._lock: threading.Lock = threading.Lock()
+        self._cache: Path | None = cache
         self._path: Path | None = None
-        self._complete: dict[str, dict[str, SizeSample]] = {}
+        self._complete: dict[str, RootReport] = {}
+        self._saved: dict[str, RootReport] = {}
+
+    def _read_cache(self, source: Path, updated_at: int) -> dict[str, RootReport]:
+        if self._cache is None:
+            return {}
+        try:
+            data = _object(cast(object, json.loads(self._cache.read_bytes())))
+            if data.get("source") != str(source):
+                return {}
+            report = _parse_report(data)
+        except FileNotFoundError:
+            return {}
+        except (OSError, ValueError) as error:
+            print(f"disks complete samples: {error}", file=sys.stderr)
+            return {}
+        if report["updated_at"] > updated_at:
+            return {}
+        return {root["path"]: root for root in report["roots"] if root["state"] == "ready"}
+
+    def _save_cache(self, source: Path, updated_at: int, complete: dict[str, RootReport]) -> None:
+        if self._cache is None or complete == self._saved:
+            return
+        data = {"version": 2, "source": str(source), "updated_at": updated_at, "roots": list(complete.values())}
+        try:
+            atomic_file.write_text_atomic(self._cache, json.dumps(data), new_file_mode=0o600)
+        except OSError as error:
+            print(f"disks complete samples: {error}", file=sys.stderr)
+        else:
+            self._saved = complete
 
     def read(self, settings: conf.ConfigRead) -> SizeReport:
         path = Path(os.path.expanduser(settings.text("tonnage_file")))
         with self._lock:
-            report = read_report(path)
+            with path.open("rb") as stream:
+                report = _parse_report(_object(cast(object, json.load(stream))))
+                report["publication_ns"] = str(os.fstat(stream.fileno()).st_mtime_ns)
             if path != self._path:
                 self._path = path
-                self._complete.clear()
-            complete: dict[str, dict[str, SizeSample]] = {}
+                self._complete = self._saved = self._read_cache(path, report["updated_at"])
+            complete: dict[str, RootReport] = {}
             for root in report["roots"]:
                 name = root["path"]
                 if root["state"] == "ready":
-                    complete[name] = root["folders"]
-                elif name in self._complete:
-                    complete[name] = root["folders"] = self._complete[name]
-                else:
-                    root["folders"] = {
+                    complete[name] = root
+                    continue
+                saved = self._complete.get(name)
+                if saved is not None:
+                    complete[name] = saved
+                if root["state"] == "walking":
+                    root["folders"] = saved["folders"] if saved is not None else {
                         folder: {"bytes": 0, "measured_at": None} for folder in root["folders"]
                     }
             self._complete = complete
+            self._save_cache(path, report["updated_at"], complete)
         return report
 
 
@@ -167,7 +209,10 @@ def rewalk(report: SizeReport, timeout_seconds: int) -> RewalkRequest:
         if "attempt_id" in root:
             target["attempt_id"] = root["attempt_id"]
         targets.append(target)
-    return {"updated_at": report["updated_at"], "roots": targets, "failures": failures}
+    request: RewalkRequest = {"updated_at": report["updated_at"], "roots": targets, "failures": failures}
+    if "publication_ns" in report:
+        request["publication_ns"] = report["publication_ns"]
+    return request
 
 
 def main(argv: Sequence[str] | None = None) -> int:

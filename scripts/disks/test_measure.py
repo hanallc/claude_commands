@@ -74,6 +74,23 @@ class MeasureTests(unittest.TestCase):
         self.assertEqual(walking["roots"][0]["folders"]["/build/cargo"], {"bytes": 0, "measured_at": None})
         self.assertEqual(walking["roots"][1]["folders"]["/session/report"]["bytes"], 25 * (1 << 30))
 
+    def test_an_error_keeps_the_current_folder_list(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "sizes.json"
+            config = Path(directory) / "disks.conf"
+            _ = write_config_fixture(config, f"tonnage_file={path}\n")
+            settings = conf.read(config)
+            ready = measure.read_report(FIXTURES / "ready.json")
+            _ = path.write_text(json.dumps(ready))
+            samples = measure.ReportSamples()
+            _ = samples.read(settings)
+            root = ready["roots"][0]
+            root["state"] = "error"
+            root["error"] = "The root could not be read."
+            del root["folders"]["/build/removed"]
+            _ = path.write_text(json.dumps(ready))
+            self.assertEqual(samples.read(settings)["roots"][0]["folders"], root["folders"])
+
     def test_an_invalid_report_does_not_provide_roots(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "sizes.json"
@@ -88,6 +105,7 @@ class MeasureTests(unittest.TestCase):
 
     def test_rewalk_uses_each_reported_root_and_keeps_the_previous_walk_times(self) -> None:
         report = measure.read_report(FIXTURES / "completed.json")
+        report["publication_ns"] = "1796750020000000001"
         commands = [mock.call(["cargo-tonnage", "rewalk", "--root", root], capture_output=True,
                              text=True, errors="replace", timeout=30, check=False)
                     for root in ("/build", "/session", "/archive")]
@@ -99,6 +117,7 @@ class MeasureTests(unittest.TestCase):
             request = measure.rewalk(report, 30)
         self.assertEqual(run.call_args_list, commands)
         self.assertEqual(request["updated_at"], report["updated_at"])
+        self.assertEqual(request.get("publication_ns"), report["publication_ns"])
         self.assertEqual(request["roots"], [
             {"path": "/build", "state": "ready", "walked_at": report["roots"][0]["walked_at"], "error": None,
              "attempt_id": "build-2"},
