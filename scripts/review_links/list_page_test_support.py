@@ -69,6 +69,10 @@ def without_scripts(markup: str) -> str:
     return re.sub(r'<script\b[^>]*>.*?</script>', '', markup, flags=re.DOTALL)
 
 
+def complete_studio_detail(markup: str) -> str:
+    return markup + list_page.STUDIO_DETAIL_END
+
+
 class FixtureCardFields(TypedDict):
     parked: bool
     visibility: list_question_delivery.WaitingForAnswer | list_question_delivery.QuestionAttention
@@ -2986,7 +2990,7 @@ window.fetch=async(path,options={})=>{
    const item=snapshot && rowIn(snapshot,key);
    const body=(item && recordDetails(item).innerHTML) || initialCards.get(key);
    if(!body) throw new Error('Fixture detail refused');
-   return {ok:true,text:async()=>'<div data-list-card-detail>'+body+'</div>'};
+   return {ok:true,text:async()=>'<div data-list-card-detail>'+body+''' + json.dumps(complete_studio_detail('</div>')) + '''};
   }
   if(query.has('words-status')){
    wordsStatusRequests.push(query);

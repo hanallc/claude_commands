@@ -54,7 +54,7 @@ from scripts.review_links.setting_controls_test_support import assert_shared_swi
 from scripts.review_links.test_staff_names import without_role_colors
 from scripts.review_links.list_page_test_support import (ListPageFixture, MORTY, OWNER, OTHER, DWIGHT, NOW,
                                                          STATE_CHIPS, LAYOUT_PROOF_FONT, without_scripts,
-                                                         AWAIT_STUDIO_FORM, closes_idle_firefox,
+                                                         AWAIT_STUDIO_FORM, closes_idle_firefox, complete_studio_detail,
                                                          load_tests as load_tests)
 from scripts.statusline import counts_row, rebuild_row
 from scripts.worktree import worktree_records, worktrees
@@ -2405,7 +2405,7 @@ let sendCounts;
 window.fetch=()=>new Promise(resolve=>{
  sendCounts=()=>resolve({ok:true,text:async()=>COUNTS});
 });
-</script>""".replace("COUNTS", json.dumps(counts))
+</script>""".replace("COUNTS", json.dumps(complete_studio_detail(counts)))
         self.browser_actions(markup, setup, r"""
 <script>
 (async()=>{
@@ -9029,7 +9029,7 @@ document.body.append(result);
             with self.subTest(query=query, expected=expected), patch.object(list_page, "counts_strip",
                     side_effect=AssertionError("The List read the counts.")):
                 if query == list_page.COUNTS_AND_LINKS_QUERY:
-                    response += list_page.STUDIO_DETAIL_END
+                    response = complete_studio_detail(response)
                 markup = self.render_card_fixture(self.root / "reviews", defer_counts=True, review_records=lookup).decode()
                 self.assertIn("Show this row first", markup)
                 self.assertEqual("Checking linked reviews…" in markup, bool(expected))
@@ -9239,8 +9239,8 @@ window.fetch=(url,options)=>{
 })();
 </script>""".replace("UPDATED_PAGE", json.dumps(refreshed).replace("</", "<\\/")).replace(
             "COUNTS_ONLY_PAGE", json.dumps(counts_only).replace("</", "<\\/")).replace(
-            "FIRST_UPDATES", json.dumps(first_updates).replace("</", "<\\/")).replace(
-            "CURRENT_UPDATES", json.dumps(current_updates).replace("</", "<\\/"))
+            "FIRST_UPDATES", json.dumps(complete_studio_detail(first_updates)).replace("</", "<\\/")).replace(
+            "CURRENT_UPDATES", json.dumps(complete_studio_detail(current_updates)).replace("</", "<\\/"))
         self.browser_actions(markup, setup, probe)
 
     def test_counts_show_only_rebuilds(self) -> None:
@@ -14398,7 +14398,7 @@ document.body.append(result);
         _ = the_list.update(MORTY.id, item.id, {"latest_status": "The question was saved."}, source="morty")
         saved = self.render_card_fixture(root, include_counts=False, review_records=published).decode()
         deferred = self.render_card_fixture(root, defer_counts=True, review_records={}).decode()
-        updates = list_page.render_review_updates(root, staff.snapshot(), published)
+        updates = complete_studio_detail(list_page.render_review_updates(root, staff.snapshot(), published))
         changed = self.render_card_fixture(root, include_counts=False, review_records={
             change.key: replace(change, state=review_items.ReviewState.DONE)}).decode()
         steps = r'''
