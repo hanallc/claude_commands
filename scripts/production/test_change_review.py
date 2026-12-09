@@ -1782,6 +1782,40 @@ def origin_commits(root: Path) -> tuple[Path, str, str]:
     return repo, first, second
 
 
+class ExclusionsTests(unittest.TestCase):
+    def test_one_graph_gives_the_history_that_each_outside_branch_had_before_it_imported_a_merge(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+
+        def git(*args: str) -> str:
+            return subprocess.run(["git", "-C", str(root), *args], check=True, capture_output=True, text=True,
+                                  env={**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
+                                       "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"}).stdout.strip()
+
+        def merge(name: str) -> str:
+            _ = git("switch", "-q", "-c", name, "main")
+            _ = git("commit", "-q", "--allow-empty", "-m", name)
+            _ = git("switch", "-q", "main")
+            _ = git("merge", "-q", "--no-ff", "-m", f"merge {name}", name)
+            return git("rev-parse", "HEAD")
+
+        _ = git("init", "-q", "-b", "main")
+        _ = git("commit", "-q", "--allow-empty", "-m", "base")
+        first = merge("one")
+        _ = git("switch", "-q", "-c", "other")
+        _ = git("commit", "-q", "--allow-empty", "-m", "own work")
+        own = git("rev-parse", "HEAD")
+        _ = git("switch", "-q", "main")
+        second = merge("two")
+        _ = git("switch", "-q", "other")
+        _ = git("merge", "-q", "--no-ff", "-m", "import main", "main")
+        _ = git("switch", "-q", "main")
+        third = merge("three")
+        exclusions = change_review._Exclusions(root, [first, second, third], ["other"])  # pyright: ignore[reportPrivateUsage]
+        self.assertEqual(exclusions(first), [])
+        self.assertEqual(exclusions(second), [own])
+        self.assertEqual(exclusions(third), ["other"])
+
+
 class ReadyListTests(ProducerFixture):
     copies_fixture: ClassVar[bool] = True
     repo: Path = Path()

@@ -40,6 +40,7 @@ import shlex
 import stat
 import subprocess
 import sys
+from bisect import bisect_right
 from collections import Counter, deque
 from collections.abc import Callable, Collection, Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
@@ -5713,25 +5714,44 @@ class AddBeforePush:
 _READINESS_SCAN = ReadinessScan()
 
 
-def _publication_exclusions(repo: Path, merge: str, refs: Iterable[str]) -> list[str]:
-    """Exclude foreign history before each branch imports this merge."""
-    merge = _git(repo, "rev-parse", merge).strip()
-    excluded: set[str] = set()
-    for ref in refs:
-        path = [line.split() for line in _git(
-            repo, "rev-list", "--ancestry-path", "--parents", f"{merge}..{ref}").splitlines()]
-        if not path:
-            if _git(repo, "rev-parse", ref).strip() != merge:
-                excluded.add(ref)
-            continue
-        ancestry = {commit[0]: commit[1:] for commit in path}
-        current = path[0][0]
-        while current in ancestry:
-            parent = ancestry[current][0]
-            if parent != merge and parent not in ancestry:
-                excluded.add(parent)
-            current = parent
-    return sorted(excluded)
+class _Exclusions:
+    """The foreign history to exclude for each merge: the commits each outside branch had before it imported the merge.
+
+    One commit graph answers every merge of a scan. A rev-list for each merge and each outside branch took about
+    50 s at 2500 merges, and with load the publication passed its 120-second deadline.
+    The merges are one first-parent chain, oldest first, so a commit that has a merge also has each older merge.
+    """
+
+    def __init__(self, repo: Path, merges: Sequence[str], refs: Iterable[str]) -> None:
+        self.index: dict[str, int] = {merge: index for index, merge in enumerate(merges)}
+        # For each outside branch: its tip, its first-parent chain and the newest merge that each chain commit has.
+        self.chains: dict[str, tuple[str, list[str], list[int]]] = {}
+        tips = {ref: _git(repo, "rev-parse", ref).strip() for ref in sorted(set(refs))}
+        if not merges or not tips:
+            return
+        base = [f"^{parent}" for parent in _git(repo, "rev-list", "--parents", "-n", "1", merges[0], "--").split()[1:2]]
+        graph = _git(repo, "rev-list", "--topo-order", "--reverse", "--parents", *tips.values(), merges[-1], *base, "--")
+        newest: dict[str, int] = {}
+        for line in graph.splitlines():
+            sha, *parents = line.split()
+            newest[sha] = max(self.index.get(sha, -1), *(newest.get(parent, -1) for parent in parents))
+        for ref, tip in tips.items():
+            chain = _git(repo, "rev-list", "--first-parent", tip, "--").split()
+            # The values do not grow along the chain; store them negated for bisect.
+            self.chains[ref] = (tip, chain, [-newest.get(sha, -1) for sha in chain])
+
+    def __call__(self, merge: str) -> list[str]:
+        """Each outside branch that never imported merge, and each parent where a branch imported it."""
+        position = self.index[merge]
+        excluded: set[str] = set()
+        for ref, (tip, chain, negated) in self.chains.items():
+            count = bisect_right(negated, -position)
+            if not count:
+                if tip != merge:
+                    excluded.add(ref)
+            elif chain[count - 1] != merge and count < len(chain):
+                excluded.add(chain[count])
+        return sorted(excluded)
 
 
 def _staff_descendant(row: staff.StaffRow, ancestor: staff.StaffRow, record: staff.StaffSnapshot) -> bool:
@@ -5869,6 +5889,7 @@ def _scan_ready_rows(repo: Path, production: Path, merge_branch: str, review_lis
     foreign = _foreign_merges(repo, outside, production, merge_branch, record)
     rows: list[WrittenReviewRow] = []
     matched_step = False
+    exclusions = _Exclusions(repo, [entry.split("\t", 1)[0] for entry in merges], outside_refs)
     checkpoints = _recorded_checkpoints(record)
     recorded = {sha: (checkpoint.producer, checkpoint.unit) for sha, checkpoint in checkpoints.items()}
     for entry in merges:
@@ -5878,7 +5899,7 @@ def _scan_ready_rows(repo: Path, production: Path, merge_branch: str, review_lis
         adding = isinstance(selection, AddBeforePush)
         if merge in foreign or (not adding and not on_main(repo, merge)):
             continue
-        commits = (merge_commits(repo, merge, excluded_refs=_publication_exclusions(repo, merge, outside_refs))
+        commits = (merge_commits(repo, merge, excluded_refs=exclusions(merge))
                    or ([_single_commit(repo, merge)] if adding else []))
         short = _git(repo, "rev-parse", f"--short={SHORT}", merge).strip()
         write_commits = [replace(commit, timestamp=max(commit.timestamp, IMAGES_CHECKED_FROM)) for commit in commits]
