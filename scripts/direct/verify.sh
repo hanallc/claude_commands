@@ -2202,6 +2202,21 @@ first_free_fd() {
     printf '%s\n' "$fd"
 }
 
+MAC_LOG_FD=""
+
+# The Mac output file takes a free descriptor. A fixed number can close an inherited lease descriptor.
+open_mac_log() {
+    MAC_LOG_FD=$(first_free_fd 74)
+    eval "exec $MAC_LOG_FD>>"'"$MAC_LOG_FILE"'
+}
+
+close_mac_log() {
+    if [[ -n "$MAC_LOG_FD" ]]; then
+        eval "exec $MAC_LOG_FD>&-"
+        MAC_LOG_FD=""
+    fi
+}
+
 finish_verify_temp_allocation() {
     local latest_job=${!:-} pid=${VERIFY_SESSION_TEMP_PID:-} pending=${VERIFY_SESSION_TEMP_PENDING:-0}
     if [[ -z "$pid" && "$pending" == 1 && "$latest_job" != "$VERIFY_SESSION_TEMP_PREVIOUS_JOB" ]]; then
@@ -2941,7 +2956,7 @@ cancel_tree_run() {
     if [[ -n "${TOKEN_WAITER_FILE:-}" ]]; then
         rm -f "$TOKEN_WAITER_FILE" "${TOKEN_WAITER_FILE}.again"
     fi
-    exec 9>&-
+    close_mac_log
     [[ -z "${MAC_LOG_FILE:-}" ]] || rm -f "$MAC_LOG_FILE"
     [[ -z "${MAC_RESULT_FILE:-}" ]] || rm -f "$MAC_RESULT_FILE"
     local changed_path=""
@@ -3171,7 +3186,7 @@ forward_mac_runner_signal() {
         fi
     fi
     if [[ -n "$MAC_LOG_FILE" ]]; then
-        exec 9>&-
+        close_mac_log
         rm -f "$MAC_LOG_FILE"
     fi
     note_event interrupted "$SECONDS" 0 "" 0 "$exit_status"
@@ -3269,7 +3284,7 @@ try_mac_test() {
     fi
     MAC_LOG_FILE="$(mktemp "$HOLD_WAIT_DIR/mac-output.XXXXXX")"
     # Both tee processes inherit this descriptor before a signal removes the file.
-    exec 9>>"$MAC_LOG_FILE"
+    open_mac_log
     if [[ "${HANA_GPU_LOCAL_LINT:-0}" == 1 ]]; then step_state on_natedev
     elif [[ "$selected_is_mac" == 1 ]]; then step_state on_mac
     else step_state on_ssh "$selected_target"; fi
@@ -3303,14 +3318,14 @@ runpy.run_path(sys.argv[0], run_name="__main__")
     runner_stdout_fd=$(first_free_fd 74)
     eval "exec $runner_stdout_fd> "'>(
         [[ -z "${VERIFY_EXIT_STDERR_FD:-}" ]] || close_verify_exit_stderr
-        exec tee -a /dev/fd/9
+        exec tee -a "/dev/fd/$MAC_LOG_FD"
     )'
     runner_stdout_pid=${!:-}
     runner_stderr_fd=$(first_free_fd 74)
     eval "exec $runner_stderr_fd> "'>(
         eval "exec $runner_stdout_fd>&-"
         [[ -z "${VERIFY_EXIT_STDERR_FD:-}" ]] || close_verify_exit_stderr
-        exec tee -a /dev/fd/9 >&2
+        exec tee -a "/dev/fd/$MAC_LOG_FD" >&2
     )'
     runner_stderr_pid=${!:-}
     MAC_RUNNER_PRIOR_JOB=${!:-}
@@ -3397,7 +3412,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         BUILDLOG_MAC_REASON=runner
         BUILDLOG_MAC_S=""
         BUILDLOG_MAC_HOLDER=""
-        exec 9>&-
+        close_mac_log
         rm -f "$MAC_LOG_FILE"
         MAC_LOG_FILE=""
         export BUILDLOG_TARGET=""
@@ -3433,7 +3448,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             if [[ "$result_word" == declined && -n "$result_seconds" ]]; then
                 printf '%s\n' "$result_seconds" >> "$BUILDLOG_HOLD_WAIT_FILE"
             fi
-            exec 9>&-
+            close_mac_log
             rm -f "$MAC_LOG_FILE"
             MAC_LOG_FILE=""
             export BUILDLOG_TARGET=""
@@ -3446,7 +3461,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             return
             ;;
         failed|prelaunch_failed)
-            exec 9>&-
+            close_mac_log
             rm -f "$MAC_LOG_FILE"
             MAC_LOG_FILE=""
             if [[ "${linux_coverage:-0}" == 1 ||
@@ -3462,7 +3477,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             if [[ "$MAC_FETCH_GIVEN" == 1 && "$result_fetch" != fetched ]]; then
                 if [[ "$FILTER_RUN" == 1 ]]; then BUILDLOG_MAC=passed_filter; else BUILDLOG_MAC=passed_full; fi
                 printf 'verify.sh: FAIL: the tests passed on the Mac, but --fetch %s brought nothing back (%s).\n' "$MAC_FETCH" "$result_fetch" >&2
-                exec 9>&-
+                close_mac_log
                 rm -f "$MAC_LOG_FILE"
                 MAC_LOG_FILE=""
                 note_event failed "$SECONDS" 0 "" 0 2
@@ -3470,7 +3485,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             fi
             MAC_PASSED=1
             if [[ "$MAC_FINISH_CALL" == 0 ]]; then
-                exec 9>&-
+                close_mac_log
                 rm -f "$MAC_LOG_FILE"
                 MAC_LOG_FILE=""
                 if [[ "$selected_target" == hana-gpu && "${HANA_GPU_LOCAL_LINT:-0}" == 0 ]]; then
@@ -4697,7 +4712,7 @@ cache_record() {
 # seconds, what a reuse saves.
 record_mac_pass() {
     local log=$1 mac_seconds=${2%%.*}
-    exec 9>&-
+    close_mac_log
     if [[ -z "${CACHE_DIR}" ]] || ! mkdir -p "${CACHE_DIR}"; then
         rm -f "$log" "${RUN_LOG}"
         RUN_LOG=""
