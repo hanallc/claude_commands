@@ -1847,6 +1847,16 @@ class ReadyListTests(ProducerFixture):
     def live(self, merged: str, step: str = "restart") -> tuple[int, str, str]:
         return run("live", "--repo", str(self.repo), "--production", "top", "--merged", merged, "--step", step)
 
+    def test_a_finished_merge_is_not_scanned_again(self) -> None:
+        merged = self.merge_change("Change-Review: Ready change | Read | Ready")
+        self.promote()
+        first = change_review.list_ready_rows(self.repo, self.doc, "integration")
+        self.assertEqual(len(first), 1)
+        scanned = change_review._ScannedMerges(self.repo.resolve(), "integration")  # pyright: ignore[reportPrivateUsage]
+        self.assertIn(merged, scanned)
+        with mock.patch.object(change_review, "merge_commits", side_effect=AssertionError("the merge was read again")):
+            self.assertEqual(change_review.list_ready_rows(self.repo, self.doc, "integration"), [])
+
     def test_add_list_ready_and_live_fill_optional_cells_in_the_pending_table(self) -> None:
         _ = self.listing.write_text("""## To review
 
