@@ -822,6 +822,25 @@ class PlacementStatusTests(unittest.TestCase):
             assert isinstance(granted, wire.LocalPlacementGranted), granted
             self.assertEqual(granted.assignment.destination, local.destination)
 
+    def test_a_natedev_only_run_never_waits_for_an_older_guest_run(self) -> None:
+        """nate, 2026-12-08 (List 563): "why would something waiting for natedev only wait at all for the mac"."""
+        from scripts.build_queue.placement_test_support import (
+            PlacementFixture, local_candidate, mac_linux_candidate, mac_linux_fixture, placement_request,
+        )
+
+        with PlacementFixture() as fixture:
+            _ = mac_linux_fixture(fixture)
+            fixture.free(12 * GIB)
+            older = placement_request(fixture, since=fixture.clock.now() - 10)
+            older = replace(older, constraints=replace(older.constraints, candidates=(mac_linux_candidate(),)))
+            waiting, = fixture.connect(older).replies()
+            assert isinstance(waiting, wire.PlacementWait), waiting
+            younger = placement_request(fixture, session=OwningSession("younger-session"), since=fixture.clock.now() - 1)
+            younger = replace(younger, constraints=replace(younger.constraints, candidates=(local_candidate(fixture),)))
+            granted, = fixture.connect(younger).replies()
+            assert isinstance(granted, wire.LocalPlacementGranted), granted
+            self.assertNotIn(older.episode, fixture.server.current_assignments)
+
     def test_guest_wait_preserves_the_local_return_of_a_younger_continuation_claim(self) -> None:
         from scripts.build_queue.placement_test_support import (
             ManualEvidenceWorker, PlacementFixture, local_candidate, mac_linux_candidate, mac_linux_fixture,
