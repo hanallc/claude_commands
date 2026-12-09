@@ -1218,7 +1218,7 @@ owner.verify=verify
         tip = self.git("rev-parse", "refs/heads/main", cwd=self.origin)
         self.assertNotEqual(tip, self.initial)
         self.assertEqual(self.git("show", "-s", "--format=%B", tip, cwd=self.origin),
-                         "fast-track(alpha): List 1: repair the sample\n\nFast-Track: alpha")
+                         "fast-track(alpha): List 1: repair the sample\n\nFast-Track: alpha\nChange-Review-Item: L1")
         self.assertEqual(self.git("show", f"{tip}:scripts/sample/item.py", cwd=self.origin),
                          MODULE.replace('VALUE = "before"', 'VALUE = "after"').strip())
         self.assertEqual((self.unit / "scripts/sample/item.py").read_text(), MODULE)
