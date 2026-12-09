@@ -73,7 +73,7 @@ The first run of that member that names only these machines takes the permission
 An unused permission ends after `named_machine_permission.unused_minutes` in `build_admission.conf`.
 The service log names the producer each time a run takes a permission.
 The configured default needs no proof. `--mac` and `--local` are not named machines.
-`mac_queue_run.py` sends each Mac command as the Mac queue route (`--mac-queue`), also from a timer. The route pins the command to the Mac target. List 845 lets it pass with no producer only when the caller's cgroup is `claude-nightly.service` and the service finds the installed `mac_queue_run.py` on the caller's process chain. A session process is never in that cgroup, so a unit's Mac queue run still needs a producer. The flag alone proves nothing, and a `verify.sh --target mac` pin is still a named machine.
+`mac_queue_run.py` sends each Mac command with `--needs macos`, also from a timer. The queue places it on the configured macOS target, so the command names no machine and List 845 does not apply. A `verify.sh --target mac` pin is still a named machine.
 Checkpoint gates and batch probes pass no target names; `copies.py gate-step` selects the configured default.
 A gate that does not request placement uses natedev.
 The gate uses `ANY_ELIGIBLE_TARGET` with the candidates in its requested list.

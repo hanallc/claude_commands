@@ -97,17 +97,8 @@ class PinnedTarget:
     target: str
 
 
-# The Mac target. The Mac queue route pins each Mac command to it.
+# The Mac target, when the registry names no macOS target.
 MAC_TARGET = "mac"
-
-
-@dataclass(frozen=True)
-class MacQueueRoute(PinnedTarget):
-    """mac_queue_run.py --mac-queue: the Mac queue route of a Mac command.
-
-    It places as a pin to the Mac target. List 845 lets it pass with no showrunner only when the
-    nightly service (claude-nightly.service) runs the installed mac_queue_run.py on the caller's chain.
-    """
 
 
 class StepFact(StrEnum):
@@ -140,12 +131,11 @@ def gpu_targets(registry: conf.ConfigRead) -> tuple[str, ...]:
 
 
 # Where a step can run, as the caller asked. The placement request carries it to the queue's waiter record.
-StepRoute = AnyEligibleTarget | LocalRequired | MacOnly | PinnedTarget | MacQueueRoute
+StepRoute = AnyEligibleTarget | LocalRequired | MacOnly | PinnedTarget
 MAC_ONLY = MacOnly()
 
 
-def step_route(*, local: bool, mac_only: bool, target: str, writes_tree: bool, local_reason: str = "",
-               mac_queue: bool = False) -> StepRoute:
+def step_route(*, local: bool, mac_only: bool, target: str, writes_tree: bool, local_reason: str = "") -> StepRoute:
     """Apply the placement client's order: tree writes and --local stay on natedev, then --mac-only, then a pin."""
     if local_reason:
         return LocalRequired(local_reason)
@@ -155,8 +145,6 @@ def step_route(*, local: bool, mac_only: bool, target: str, writes_tree: bool, l
         return LOCAL_CALLER
     if mac_only:
         return MAC_ONLY
-    if mac_queue:
-        return MacQueueRoute(MAC_TARGET)
     if target:
         return PinnedTarget(target)
     return ANY_ELIGIBLE_TARGET

@@ -14,7 +14,6 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-import os
 
 from scripts.agents import detached_run_record, worker_lifecycle
 from scripts.build_queue import admission_wire as wire
@@ -28,12 +27,8 @@ from scripts.production.nightly_schedule import NIGHTLY_UNIT
 CODEX_PROCESS_PREFIX = "codex"
 # detached_runs sets this in the command environment of each detached run.
 DETACHED_RECORD_ENVIRONMENT = "UNIT_DETACHED_RECORD"
-# The Mac queue route passes List 845 only from this tree's mac_queue_run.py. The live service runs from the installed tree.
-MAC_QUEUE_RUN = Path(__file__).resolve().parents[1] / "mac_test" / "mac_queue_run.py"
-# Only the nightly timer runs the Mac queue route with no producer. A session process is never in its cgroup.
+# The nightly timer's service. A session process is never in its cgroup.
 NIGHTLY_SERVICE = f"{NIGHTLY_UNIT}.service"
-# Python options that take the next word as their value.
-_PYTHON_VALUE_OPTIONS = frozenset("WX")
 
 
 @dataclass(frozen=True)
@@ -71,7 +66,6 @@ def requested_machines(request: wire.Request) -> tuple[str, ...]:
         targets = request.identity.gate_targets
         if targets is not None:
             return targets.names if targets.caller_supplied else ()
-    # A Mac queue route names the Mac too; the service lets it pass only when runs_mac_queue_run proves its source.
     if isinstance(request, wire.PlacementRequest) and isinstance(request.route, target_config.PinnedTarget):
         return (request.route.target,)
     return ()
@@ -141,56 +135,6 @@ def _detached_role(proc: Path, chain: dict[int, str], owner: MemberReader) -> Ca
     return _role(owner(record["staff_id"]), "a detached run with no staff row")
 
 
-def _python_script(proc: Path, pid: int) -> Path | None:
-    """The script file that a Python command line runs, or None for -c, -m, stdin or an unreadable process."""
-    try:
-        words = [word.decode() for word in (proc / str(pid) / "cmdline").read_bytes().split(b"\0") if word]
-    except (OSError, UnicodeDecodeError):
-        return None
-    index = 1
-    while index < len(words) and words[index].startswith("-") and words[index] != "-":
-        word = words[index]
-        index += 1
-        if word == "--":
-            break
-        if word.startswith("--"):
-            index += word == "--check-hash-based-pycs"
-            continue
-        for position, letter in enumerate(word[1:], 1):
-            if letter in "cm":
-                return None
-            if letter in _PYTHON_VALUE_OPTIONS:
-                index += position == len(word) - 1
-                break
-    if index >= len(words) or words[index] == "-":
-        return None
-    script = Path(words[index])
-    if not script.is_absolute():
-        try:
-            script = Path(os.readlink(proc / str(pid) / "cwd")) / script
-        except OSError:
-            return None
-    return script.resolve()
-
-
-def runs_mac_queue_run(pid: int, *, proc: Path, script: Path = MAC_QUEUE_RUN) -> bool:
-    """True when the peer process or a parent on its chain runs this tree's mac_queue_run.py.
-
-    The client flag alone proves nothing: a caller can set it. The parent chain is the proof, as for the caller role.
-    """
-    current = pid
-    seen: set[int] = set()
-    while current > 1 and current not in seen:
-        seen.add(current)
-        process = _process_stat(proc, current)
-        if process is None:
-            return False
-        if _python_script(proc, current) == script:
-            return True
-        current = process.parent
-    return False
-
-
 def in_service(pid: int, *, proc: Path, service: str = NIGHTLY_SERVICE) -> bool:
     """True when the process's cgroup is this systemd service; a look-alike name or a scope below it is not."""
     try:
@@ -198,11 +142,6 @@ def in_service(pid: int, *, proc: Path, service: str = NIGHTLY_SERVICE) -> bool:
     except (OSError, UnicodeDecodeError):
         return False
     return any(line.startswith("0::") and line.rpartition("/")[2] == service for line in lines)
-
-
-def nightly_mac_queue_run(pid: int, *, proc: Path) -> bool:
-    """True when the nightly service runs this tree's mac_queue_run.py on the peer's chain."""
-    return in_service(pid, proc=proc) and runs_mac_queue_run(pid, proc=proc)
 
 
 def caller_role(pid: int, *, proc: Path, sessions: Path, member: MemberReader, owner: MemberReader) -> CallerRole:

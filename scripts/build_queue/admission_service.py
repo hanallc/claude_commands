@@ -3198,7 +3198,6 @@ class AdmissionServer:
                  job_start_reader: Callable[[wire.Owner], records.CiJobStart] | None = None,
                  scaler_reader: ScalerReader | None = None,
                  caller_role: Callable[[int], named_machines.CallerRole] | None = None,
-                 mac_queue_caller: Callable[[int], bool] | None = None,
                  member_row: Callable[[str], staff.StaffRow | None] | None = None) -> None:
         from scripts.mac_test import offload
 
@@ -3219,9 +3218,6 @@ class AdmissionServer:
         # List 2602: the staff row that a producer names to hold a machine permission.
         self.member_row: Callable[[str], staff.StaffRow | None] = (member_row if member_row is not None
             else lambda reference: staff.local_snapshot().by_member_reference(reference))
-        # A Mac queue route passes List 845 only from the nightly service with this tree's mac_queue_run.py on the chain.
-        self.mac_queue_caller: Callable[[int], bool] = (mac_queue_caller if mac_queue_caller is not None
-            else lambda pid: named_machines.nightly_mac_queue_run(pid, proc=proc.path))
         self.socket_path: Path = socket_path if socket_path is not None else wire.admission_socket_path()
         self.waiters: dict[str, WaitingAdmission] = {}
         self.verify_run_slots: dict[str, VerifyRunSlot] = {}
@@ -9898,9 +9894,6 @@ done
         if isinstance(connection, NoConnection) or not (machines := named_machines.requested_machines(request)):
             return ""
         pid, _, _ = struct.unpack("3i", connection.socket.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
-        if (isinstance(request, wire.PlacementRequest) and isinstance(request.route, target_config.MacQueueRoute)
-                and self.mac_queue_caller(pid)):
-            return ""
         role = self.caller_role(pid)
         if not isinstance(role, named_machines.NotProducer) or self._use_machine_permission(request, machines, role):
             return ""

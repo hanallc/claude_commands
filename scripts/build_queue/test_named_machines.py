@@ -16,7 +16,6 @@ import uuid
 
 from scripts.build_queue import admission_service as service
 from scripts.build_queue import admission_protocol as wire
-from scripts.build_queue import admission_wire
 from scripts.build_queue import named_machines, placement
 from scripts.build_queue.admission_test_support import AdmissionFixture
 from scripts.build_queue.placement_test_support import placement_request
@@ -139,51 +138,24 @@ class CallerRoleTests(unittest.TestCase):
                 chain.detached(owner, supervisor=supervisor, supervisor_started=started)
                 self.assertEqual(chain.role(TOOL_PID), role)
 
-    def test_only_this_trees_mac_queue_run_on_the_chain_proves_the_mac_queue_route(self) -> None:
-        script = named_machines.MAC_QUEUE_RUN
-        other = Path(self.enterContext(tempfile.TemporaryDirectory())) / "scripts" / "mac_test" / "mac_queue_run.py"
-        cases: dict[str, tuple[tuple[str, ...], Path | None, bool]] = {
-            "the installed script": (("-P", str(script), "--kind", "run"), None, True),
-            "a relative path from its folder": (("-I", "mac_queue_run.py"), script.parent, True),
-            "an option with its value": (("-X", "importtime", "--", str(script)), None, True),
-            "another tree's copy": ((str(other),), None, False),
-            "the path as an argument of -c": (("-c", "pass", str(script)), None, False),
-            "the path as an argument of -m": (("-m", "scripts.mac_test.mac_queue_run", str(script)), None, False),
-            "the path after another script": (("/bin/tool.py", str(script)), None, False),
-        }
-        for label, (words, cwd, proved) in cases.items():
-            with self.subTest(label):
-                chain = self.chain()
-                chain.python(SHELL_PID, 1, *words, cwd=cwd)
-                write_process(chain.proc, TOOL_PID, parent=SHELL_PID, name="python3")
-                self.assertEqual(named_machines.runs_mac_queue_run(TOOL_PID, proc=chain.proc), proved)
-        with self.subTest("no script on the chain"):
-            chain = self.chain()
-            write_process(chain.proc, TOOL_PID, parent=1, name="python3")
-            self.assertFalse(named_machines.runs_mac_queue_run(TOOL_PID, proc=chain.proc))
-
-    def test_only_the_nightly_service_with_this_trees_mac_queue_run_proves_the_mac_queue_route(self) -> None:
+    def test_only_the_nightly_service_cgroup_is_in_the_service(self) -> None:
         unit = "/user.slice/user-1000.slice/user@1000.service/app.slice"
         cases = {
-            "the nightly timer": (f"{unit}/claude-nightly.service", True, True),
-            "a unit session that starts the installed program": (
-                f"{unit}/app-agents.slice/run-p1-i2.scope", True, False),
-            "a look-alike service name": (f"{unit}/evil-claude-nightly.service", True, False),
-            "a scope below the nightly service": (f"{unit}/claude-nightly.service/run-p1-i2.scope", True, False),
-            "the nightly service with no mac_queue_run.py": (f"{unit}/claude-nightly.service", False, False),
+            "the nightly timer": (f"{unit}/claude-nightly.service", True),
+            "a unit session": (f"{unit}/app-agents.slice/run-p1-i2.scope", False),
+            "a look-alike service name": (f"{unit}/evil-claude-nightly.service", False),
+            "a scope below the nightly service": (f"{unit}/claude-nightly.service/run-p1-i2.scope", False),
         }
-        for label, (cgroup, script, proved) in cases.items():
+        for label, (cgroup, inside) in cases.items():
             with self.subTest(label):
                 chain = self.chain()
-                words = (str(named_machines.MAC_QUEUE_RUN),) if script else ("/bin/tool.py",)
-                chain.python(SHELL_PID, 1, *words)
-                write_process(chain.proc, TOOL_PID, parent=SHELL_PID, name="python3")
+                write_process(chain.proc, TOOL_PID, parent=1, name="python3")
                 _ = (chain.proc / str(TOOL_PID) / "cgroup").write_text(f"0::{cgroup}\n")
-                self.assertEqual(named_machines.nightly_mac_queue_run(TOOL_PID, proc=chain.proc), proved)
+                self.assertEqual(named_machines.in_service(TOOL_PID, proc=chain.proc), inside)
         with self.subTest("an unreadable cgroup"):
             chain = self.chain()
-            chain.python(TOOL_PID, 1, str(named_machines.MAC_QUEUE_RUN))
-            self.assertFalse(named_machines.nightly_mac_queue_run(TOOL_PID, proc=chain.proc))
+            write_process(chain.proc, TOOL_PID, parent=1, name="python3")
+            self.assertFalse(named_machines.in_service(TOOL_PID, proc=chain.proc))
 
     def test_no_proof_is_refused(self) -> None:
         cases = {
@@ -208,7 +180,6 @@ class ServiceCase:
 
     fixture: AdmissionFixture
     peers: list[int] = field(default_factory=list)
-    mac_queue_peers: list[int] = field(default_factory=list)
 
     def role_for(self, role: named_machines.CallerRole) -> None:
         def read(pid: int) -> named_machines.CallerRole:
@@ -216,13 +187,6 @@ class ServiceCase:
             return role
 
         self.fixture.caller_role = read
-
-    def mac_queue_caller(self, proved: bool) -> None:
-        def read(pid: int) -> bool:
-            self.mac_queue_peers.append(pid)
-            return proved
-
-        self.fixture.mac_queue_caller = read
 
     def request(self, *, caller_supplied: bool = False,
                 route: target_config.StepRoute = target_config.ANY_ELIGIBLE_TARGET,
@@ -261,35 +225,20 @@ class NamedMachineServiceTests(unittest.TestCase):
             REFUSAL_HEAD
             + "This run names mac-linux, and the caller is a Codex worker.")])
 
-    def test_the_mac_queue_route_passes_only_from_mac_queue_run(self) -> None:
-        mac_queue = target_config.step_route(local=False, mac_only=False, target="mac", writes_tree=False, mac_queue=True)
-        self.assertIsInstance(mac_queue, target_config.MacQueueRoute)
-        verify_pin = target_config.step_route(local=False, mac_only=False, target="mac", writes_tree=False)
-        refused = [wire.Refused(
-            REFUSAL_HEAD
-            + "This run names mac, and the caller is the unit verify.")]
-        with self.subTest("the nightly Mac sweep: mac_queue_run.py on the chain, no Claude session"):
+    def test_a_step_that_needs_macos_names_no_machine_and_a_mac_pin_does(self) -> None:
+        # mac_queue_run.py sends --needs macos: the queue picks the macOS target, so no caller names a machine.
+        needs_macos = target_config.step_route(local=False, mac_only=True, target="", writes_tree=False)
+        self.assertEqual(needs_macos, target_config.MAC_ONLY)
+        with self.subTest("the nightly Mac sweep with no Claude session"):
             case = self.service()
             case.role_for(named_machines.NotProducer("no Claude session on its process chain"))
-            case.mac_queue_caller(True)
-            request = case.request(names=None, route=mac_queue)
-            # The wire keeps the mark, so the service reads the same route.
-            self.assertEqual(admission_wire.parse_request(admission_wire.encode_request(request)), request)
-            self.assertEqual(named_refusals(case.replies(request)), [])
-            self.assertEqual(case.mac_queue_peers, [os.getpid()])
-            self.assertEqual(case.peers, [])
-        with self.subTest("a unit that sets --mac-queue by hand"):
-            case = self.service()
-            case.role_for(named_machines.NotProducer("the unit verify"))
-            case.mac_queue_caller(False)
-            self.assertEqual(case.replies(case.request(names=None, route=mac_queue)), refused)
-            self.assertEqual(case.peers, [os.getpid()])
+            self.assertEqual(named_refusals(case.replies(case.request(names=None, route=needs_macos))), [])
         with self.subTest("verify.sh --target mac from a unit"):
             case = self.service()
             case.role_for(named_machines.NotProducer("the unit verify"))
-            case.mac_queue_caller(True)
-            self.assertEqual(case.replies(case.request(names=None, route=verify_pin)), refused)
-            self.assertEqual(case.mac_queue_peers, [])
+            verify_pin = target_config.step_route(local=False, mac_only=False, target="mac", writes_tree=False)
+            self.assertEqual(case.replies(case.request(names=None, route=verify_pin)), [wire.Refused(
+                REFUSAL_HEAD + "This run names mac, and the caller is the unit verify.")])
 
     def test_the_configured_default_and_a_producer_pass(self) -> None:
         cases = {

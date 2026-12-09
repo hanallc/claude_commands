@@ -2420,7 +2420,6 @@ class ClientArguments(argparse.Namespace):
     local_only: bool = False
     local_reason: str = ""
     mac_only: bool = False
-    mac_queue: bool = False
     needs: list[target_config.StepFact] = []
     pinned_refusals: bool = False
     once: bool = False
@@ -2544,8 +2543,7 @@ def _place_step(args: ClientArguments, output: WaitOutput) -> int:
         if registry is not None and target_config.StepFact.GPU in needs and not gpu_test_targets:
             gpu_test_targets = target_config.gpu_targets(registry)
         # A Mac-only step is pinned to the configured macOS target, so the routing rule lets a build leave natedev.
-        selection = (step_selection.Pinned(target_config.MAC_TARGET) if args.mac_queue else
-                     step_selection.Pinned(args.target) if args.target else
+        selection = (step_selection.Pinned(args.target) if args.target else
                      step_selection.Pinned(target_config.macos_target(registry)) if registry is not None and mac_only
                      else step_selection.ROUTED)
         routing = (target_config.LocalRequired(local_reason) if local_reason else
@@ -2575,7 +2573,7 @@ def _place_step(args: ClientArguments, output: WaitOutput) -> int:
                         token_prerequisite(args.token) if args.token in TOKEN_REQUIRED_CHOICES else
                         placement.TokenHeld() if args.token == "held" else placement.TokenNotRequired())
         asked_route = target_config.step_route(local=args.local_only, mac_only=mac_only, target=args.target,
-            writes_tree=args.writes_tree, local_reason=local_reason, mac_queue=args.mac_queue)
+            writes_tree=args.writes_tree, local_reason=local_reason)
         request = wire.PlacementRequest(episode, owner, args.since, local.profile, constraints,
             identity=identity, run=local.run, plan=local.plan if not args.parent_episode else records.NoStepPlan(),
             local=wire.LocalAdmissionContext(local.argv, local.cwd, local.sidecar, local.call,
@@ -2730,7 +2728,6 @@ def main(argv: list[str] | None = None) -> int:
     _ = placement_parser.add_argument("--needs", action="append", type=target_config.StepFact,
                                       choices=tuple(target_config.StepFact), default=[])
     # mac_queue_run.py: the Mac queue route, pinned to the Mac target (List 845).
-    _ = placement_parser.add_argument("--mac-queue", action="store_true")
     _ = placement_parser.add_argument("--once", action="store_true")
     _ = placement_parser.add_argument("--wait-events", action="store_true")
     _ = placement_parser.add_argument("--pinned-refusals", action="store_true")
