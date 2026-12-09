@@ -924,7 +924,7 @@ def render(pages: tuple[ConsolePage, ...], rebuilds: AvailablePage | Unavailable
     content = content.replace("<!-- CLOSE -->", icon_svg("panel-left-close"))
     content = content.replace("<!-- OPEN -->", icon_svg("panel-left-open"))
     content = content.replace("<!-- MENU -->", icon_svg("menu") + '<span class="new-mark" id="menu-new" hidden>' + new_mark + '</span>')
-    content = content.replace('<script>', '<script>'+record_table.PLACE_SCRIPT+REVIEW_PLACE_SCRIPT, 1)
+    content = content.replace('<script>', '<script>'+page_frame.DETAIL_END_SCRIPT+record_table.PLACE_SCRIPT+REVIEW_PLACE_SCRIPT, 1)
     content = content.replace("__STUDIO_CARD_PATH__", json.dumps(new_item_dialog.STUDIO_CARD_PATH))
     unavailable = tuple(page.identity for page in pages if isinstance(page.destination, UnavailablePage))
     if isinstance(rebuilds, UnavailablePage):
@@ -1293,6 +1293,7 @@ aria-controls="console-nav" aria-expanded="false" aria-label="Open navigation"><
     frame = document.createElement('iframe');
     frame.dataset.consolePage = entry.dataset.page;
     frame.hidden = true;
+    frame.consoleLinkHandler = openFrameLink;
     const savedPlace = () => placeOf(entry, new URL(location.href).searchParams.get(placeKey(entry.dataset.page)));
     const target = savedPlace();
     const restored = history.state?.reviewPlace;
@@ -1514,7 +1515,7 @@ aria-controls="console-nav" aria-expanded="false" aria-label="Open navigation"><
     try {
       const response = await fetch(rebuildLink.dataset.url, {cache: 'no-store'});
       if (!response.ok) return;
-      const parsed = new DOMParser().parseFromString(await response.text(), 'text/html').querySelector('[data-rebuilds]');
+      const parsed = new DOMParser().parseFromString(await readCompleteDetail(response), 'text/html').querySelector('[data-rebuilds]');
       if (!parsed) return;
       const count = Number(parsed.dataset.count);
       rebuildLink.hidden = count === 0;

@@ -1914,7 +1914,7 @@ window.fetch=(url,options)=>options?.method==='POST'
   button.click();document.body.dispatchEvent(new PointerEvent('pointerdown',{bubbles:true}));
   check(panel.hidden,'an outside click closes the panel');
   // A refresh that starts while the panel is open must not bring the alert back after the clear.
-  const old='<!doctype html>'+document.documentElement.outerHTML;
+  const old='<!doctype html>'+document.documentElement.outerHTML+studioDetailEnd;
   button.click();holdRefresh=true;document.dispatchEvent(new Event('visibilitychange'));
   // The fetch stub runs during dispatch. Click Clear before Firefox can resize the frame and close the panel.
   check(heldRefresh,'a refresh is in flight while the panel is open');
@@ -6953,7 +6953,7 @@ window.fetch=async()=>{calls++;return {ok:true,text:async()=>FRESH_PAGE};};
   check(pending.length===2,'two refreshes overlap');
   const response=(board,seconds,finished)=>({ok:true,text:async()=>
    `<div data-accounts>${board}</div><p data-page-status data-page-facts data-render-seconds="${seconds}" `+
-   `data-read-at="${finished}" data-render-median="1.10" data-render-count="2"></p>`});
+   `data-read-at="${finished}" data-render-median="1.10" data-render-count="2"></p>`+studioDetailEnd});
   pending[1](response('newer board',1.2,210));await flush();
   const latest=()=>state()==='Live' && line().textContent.includes('4 s ago') && line().textContent.includes('render 1.20 s');
   check(document.querySelector('[data-accounts]').textContent==='newer board','the newer response updates the board');
