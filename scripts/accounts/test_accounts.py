@@ -8519,7 +8519,7 @@ with path.with_name(path.name + ".lock").open("a") as lock:
         self.live_reads.assert_not_called()
 
     @patch.object(accounts, "is_test_login", new=provider_fixture_login)
-    def test_missing_login_token_has_an_actionable_cause_in_table_and_json_on_both_machines(self) -> None:
+    def test_missing_login_token_status_with_and_without_a_failed_probe_on_both_machines(self) -> None:
         self.login_directory("claude2", "idle@example.invalid")
         at = datetime(2026, 10, 22, 15, 11, tzinfo=timezone.utc)
         usage_store.save([agent_accounts.Report("Claude", email="idle@example.invalid",
@@ -8530,14 +8530,14 @@ with path.with_name(path.name + ".lock").open("a") as lock:
                 path.parent.mkdir(parents=True, exist_ok=True)
                 _ = path.write_text(json.dumps({"claude2": {"at": at.isoformat(), "outcome": "failed",
                     "detail": "probe exited with status 7"}} if failed else {}))
-                cause = "no login token" + ("; a probe session at 08:11 failed" if failed else "")
-                step = "Run claude2 login in a terminal." if failed else "start a session on it"
-                expected = f"claude2: usage unavailable; {cause}; {step}"
+                detail = ("a probe session at 08:11 failed; login state unknown" if failed
+                          else "no login token; start a session on it")
                 for flags in ((), ("--json",)):
                     with self.subTest(platform=platform, failed=failed, flags=flags), patch.object(sys, "platform", platform):
                         code, output, error = self.run_cli("status", "--stored", *flags)
                         self.assertEqual((code, error), (0, ""))
-                        self.assertIn(expected, output)
+                        self.assertIn(f"claude2: usage unavailable; {detail}", output)
+                        self.assertNotIn("Run claude2 login in a terminal.", output)
                         self.assertNotIn("next try", output)
                         self.assertNotIn("next notes pass", output)
         self.live_reads.assert_not_called()
