@@ -700,30 +700,35 @@ gate.run_gate_suites = terminate_nightly
         for case, signum, status, cleanup_time in cases:
             with self.subTest(case=case, signum=signum):
                 ready = self.state / f"nightly-child-{case}"
+                forwarded = self.state / f"nightly-forwarded-{case}"
                 ended = self.state / f"nightly-ended-{case}"
                 write_nightly_child_program(self.checkout, dedent(f"""\
                     from contextlib import nullcontext
                     import os
                     import signal
                     import time
+                    from scripts.direct.wait_for_test_state import wait_for_file
+                    from scripts.lib import cancellation
                     from scripts.production import nightly_run
 
                     gate.nightly_owner = lambda args: "fixture"
                     gate.gate_suite_target = lambda *args: nullcontext("natedev")
                     gate._sweep_nightly_build_folders = lambda: None
                     nightly_run.tell_not_run = lambda *args: None
-                    signal.signal(signal.SIGINT, signal.SIG_DFL)
 
                     def stop_the_launcher(*args, **kwargs):
                         Path({str(ready)!r}).write_text(str(os.getpid()))
                         try:
-                            os.kill(os.getppid(), {int(signum)})
-                            signal.pause()
+                            # Keep the stop request until the launcher records the forward.
+                            with cancellation.deferred_stops():
+                                os.kill(os.getppid(), {int(signum)})
+                                wait_for_file(Path({str(forwarded)!r}))
                         except (KeyboardInterrupt, SystemExit) as error:
                             time.sleep({cleanup_time})
                             observed = signal.SIGINT if isinstance(error, KeyboardInterrupt) else signal.SIGTERM
                             Path({str(ended)!r}).write_text(observed.name)
                             raise
+                        raise AssertionError("The nightly child did not receive the forwarded stop")
 
                     gate.run_gate_suites = stop_the_launcher
                     raise SystemExit(gate.main())
@@ -733,8 +738,14 @@ gate.run_gate_suites = terminate_nightly
                 preamble = dedent(f"""\
                     from contextlib import contextmanager, suppress
 
-                    signal.signal(signal.SIGINT, signal.SIG_DFL)
                     standing = gate.copies.standing
+                    send_process_group = gate.process_group.send_process_group
+
+                    def record_forwarded_stop(pid, signum):
+                        send_process_group(pid, signum)
+                        child = Path({str(ready)!r})
+                        if child.is_file() and child.read_text() == str(pid):
+                            Path({str(forwarded)!r}).touch()
 
                     @contextmanager
                     def watch_child_reap(*args, **kwargs):
@@ -758,6 +769,7 @@ gate.run_gate_suites = terminate_nightly
                                         os.waitpid(pid, 0)
 
                     gate.copies.standing = watch_child_reap
+                    gate.process_group.send_process_group = record_forwarded_stop
                     gate._sweep_nightly_build_folders = lambda: None
                     """)
                 if case == "cleanup":

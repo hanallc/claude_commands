@@ -40,6 +40,7 @@ import shlex
 import stat
 import subprocess
 import sys
+from bisect import bisect_right
 from collections import Counter, deque
 from collections.abc import Callable, Collection, Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
@@ -81,6 +82,7 @@ if TYPE_CHECKING:
     from scripts.notify import review
 
 TRAILER = "Change-Review"
+RECORD_CELL = "from delivery record"  # List 2607: marks a text-only entry that a delivery record made
 COVERS = f"{TRAILER}-Covers"
 WORK_ITEM_TRAILER = f"{TRAILER}-Item"
 HELD_NEXT_STEP = (f"Make a plain commit with {TRAILER} lines that describe the change. "
@@ -219,6 +221,7 @@ class Visible:
     work_item: WorkListItem | NoWorkListItem = NoWorkListItem.UNNAMED
     fallback_items: tuple[WorkListItem | ConflictingCheckpoints, ...] = ()
     reason_items: FastTrackReferences = ()
+    from_record: bool = False  # List 2607: a text-only entry made from a delivery record; it has no picture
 
     def how(self) -> str:
         """The row's How to check cell: how to try the change, then what the user sees."""
@@ -264,6 +267,9 @@ def parse(value: str) -> Entry:
     if (none := _NONE.match(text)) is not None:
         return Invisible(none.group("why").strip())
     parts = [part.strip() for part in text.split(SEPARATOR)]
+    from_record = len(parts) > 3 and parts[-1] == RECORD_CELL
+    if from_record:
+        _ = parts.pop()
     image = ""
     if len(parts) > 3 and parts[-1].startswith("image "):
         image = parts.pop().removeprefix("image ").strip()
@@ -276,10 +282,10 @@ def parse(value: str) -> Entry:
             return Malformed(text)
         work_item = WorkListItem(identity)
     if len(parts) == 3 and all(parts):
-        return Visible(parts[0], parts[1], parts[2], image=image, work_item=work_item)
+        return Visible(parts[0], parts[1], parts[2], image=image, work_item=work_item, from_record=from_record)
     if (len(parts) == 4 and all(parts) and parts[3].startswith("after ")
             and (step := parts[3].removeprefix("after ").strip())):
-        return Visible(parts[0], parts[1], parts[2], AfterStep(step), image, work_item)
+        return Visible(parts[0], parts[1], parts[2], AfterStep(step), image, work_item, from_record=from_record)
     return Malformed(text)
 
 
@@ -420,6 +426,8 @@ def problem(subject: str, message: str, files: tuple[str, ...], *, timestamp: in
                 + "and ` | item L123`, and required ` | image <12-hex id>`: "
                 + f"`{TRAILER}: {FORM}`, or `{TRAILER}: none — <why nothing visible changes>`")
     for line, item in zip(_LINE.finditer(message), found):
+        if isinstance(item, Visible) and item.from_record:
+            return f"{TRAILER} line {line.group(0)!r} ends with | {RECORD_CELL}; only a delivery record writes that cell"
         if timestamp >= IMAGES_CHECKED_FROM and isinstance(item, Visible) and not item.image:
             return (f"{TRAILER} line {line.group(0)!r} has no image: register one with change_review.py image --image <png> "
                     + "(or --output <text file> for terminal output), then end the line with | image <id>")
@@ -1715,7 +1723,8 @@ def append_rows(path: Path, changes: Sequence[Visible | PublicationChange], day:
         return []
     items = [change.item if isinstance(change, PublicationChange) else change for change in changes]
     for index, item in enumerate(items):
-        _require_row_image(item.image, f"change {index + 1} ({item.change})")
+        if not item.from_record:
+            _require_row_image(item.image, f"change {index + 1} ({item.change})")
     row_owners = [change.source.production if isinstance(change, PublicationChange) and isinstance(change.source, UnitSource)
                   else owners[index] if owners else production for index, change in enumerate(changes)]
     row_producers = [change.producer if isinstance(change, PublicationChange)
@@ -1772,7 +1781,8 @@ def append_rows(path: Path, changes: Sequence[Visible | PublicationChange], day:
         row_images: dict[int, str] = {}
         for index in selected:
             try:
-                row_images[index] = _row_image(items[index].image, f"C{number + len(row_images)}")
+                row_images[index] = ("" if items[index].from_record
+                                     else _row_image(items[index].image, f"C{number + len(row_images)}"))
             except ChangeReviewError as error:
                 change = changes[index]
                 if not isinstance(change, PublicationChange):
@@ -2942,13 +2952,9 @@ def record_commits(merge: str, commits: Sequence[Commit]) -> list[Commit]:
             continue
         hidden = saved.no_visible_change
         change = (f"{delivery_store.NO_VISIBLE_CHANGE}: {hidden.reason}" if hidden is not None else saved.words())
-        try:
-            image = delivery_store.record_image(saved)
-        except (OSError, ValueError, subprocess.SubprocessError) as error:
-            print(f"{merge[:SHORT]}: {saved.item}: the record picture was not made: {error}", file=sys.stderr)
-            continue
         check, see = delivery_store.entry_words(saved)
-        line = SEPARATOR.join((_record_cell(change), check, see, f"item {saved.item}", f"image {image}"))
+        # The entry is text only: no code path of the merge or the publisher makes a picture for it.
+        line = SEPARATOR.join((_record_cell(change), check, see, f"item {saved.item}", RECORD_CELL))
         found.append(replace(carrier, message=f"{carrier.message.rstrip()}\n{TRAILER}: {line}\n"))
     return found
 
@@ -5484,25 +5490,44 @@ class CompletedStep:
 _READINESS_SCAN = ReadinessScan()
 
 
-def _publication_exclusions(repo: Path, merge: str, refs: Iterable[str]) -> list[str]:
-    """Exclude foreign history before each branch imports this merge."""
-    merge = _git(repo, "rev-parse", merge).strip()
-    excluded: set[str] = set()
-    for ref in refs:
-        path = [line.split() for line in _git(
-            repo, "rev-list", "--ancestry-path", "--parents", f"{merge}..{ref}").splitlines()]
-        if not path:
-            if _git(repo, "rev-parse", ref).strip() != merge:
-                excluded.add(ref)
-            continue
-        ancestry = {commit[0]: commit[1:] for commit in path}
-        current = path[0][0]
-        while current in ancestry:
-            parent = ancestry[current][0]
-            if parent != merge and parent not in ancestry:
-                excluded.add(parent)
-            current = parent
-    return sorted(excluded)
+class _Exclusions:
+    """The foreign history to exclude for each merge: the commits each outside branch had before it imported the merge.
+
+    One commit graph answers every merge of a scan. A rev-list for each merge and each outside branch took about
+    50 s at 2500 merges, and with load the publication passed its 120-second deadline.
+    The merges are one first-parent chain, oldest first, so a commit that has a merge also has each older merge.
+    """
+
+    def __init__(self, repo: Path, merges: Sequence[str], refs: Iterable[str]) -> None:
+        self.index: dict[str, int] = {merge: index for index, merge in enumerate(merges)}
+        # For each outside branch: its tip, its first-parent chain and the newest merge that each chain commit has.
+        self.chains: dict[str, tuple[str, list[str], list[int]]] = {}
+        tips = {ref: _git(repo, "rev-parse", ref).strip() for ref in sorted(set(refs))}
+        if not merges or not tips:
+            return
+        base = [f"^{parent}" for parent in _git(repo, "rev-list", "--parents", "-n", "1", merges[0], "--").split()[1:2]]
+        graph = _git(repo, "rev-list", "--topo-order", "--reverse", "--parents", *tips.values(), merges[-1], *base, "--")
+        newest: dict[str, int] = {}
+        for line in graph.splitlines():
+            sha, *parents = line.split()
+            newest[sha] = max(self.index.get(sha, -1), *(newest.get(parent, -1) for parent in parents))
+        for ref, tip in tips.items():
+            chain = _git(repo, "rev-list", "--first-parent", tip, "--").split()
+            # The values do not grow along the chain; store them negated for bisect.
+            self.chains[ref] = (tip, chain, [-newest.get(sha, -1) for sha in chain])
+
+    def __call__(self, merge: str) -> list[str]:
+        """Each outside branch that never imported merge, and each parent where a branch imported it."""
+        position = self.index[merge]
+        excluded: set[str] = set()
+        for ref, (tip, chain, negated) in self.chains.items():
+            count = bisect_right(negated, -position)
+            if not count:
+                if tip != merge:
+                    excluded.add(ref)
+            elif chain[count - 1] != merge and count < len(chain):
+                excluded.add(chain[count])
+        return sorted(excluded)
 
 
 def _staff_descendant(row: staff.StaffRow, ancestor: staff.StaffRow, record: staff.StaffSnapshot) -> bool:
@@ -5634,6 +5659,7 @@ def _scan_ready_rows(repo: Path, production: Path, merge_branch: str, review_lis
     foreign = _foreign_merges(repo, outside, production, merge_branch, record)
     rows: list[WrittenReviewRow] = []
     matched_step = False
+    exclusions = _Exclusions(repo, [entry.split("\t", 1)[0] for entry in merges], outside_refs)
     checkpoints = _recorded_checkpoints(record)
     recorded = {sha: (checkpoint.producer, checkpoint.unit) for sha, checkpoint in checkpoints.items()}
     for entry in merges:
@@ -5642,7 +5668,7 @@ def _scan_ready_rows(repo: Path, production: Path, merge_branch: str, review_lis
             continue
         if merge in foreign or not on_main(repo, merge):
             continue
-        commits = merge_commits(repo, merge, excluded_refs=_publication_exclusions(repo, merge, outside_refs))
+        commits = merge_commits(repo, merge, excluded_refs=exclusions(merge))
         short = _git(repo, "rev-parse", f"--short={SHORT}", merge).strip()
         write_commits = [replace(commit, timestamp=max(commit.timestamp, IMAGES_CHECKED_FROM)) for commit in commits]
         for commit, reason in _uncovered_problems(write_commits):

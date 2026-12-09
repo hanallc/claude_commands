@@ -896,6 +896,19 @@ class ProducerWriterTests(ProducerFixture):
                     self.assertEqual(bool(image_store.change_image(root, identity)), linked)
                     self.assertEqual((root / image_store.CHANGE_FOLDER / identity).exists(), linked)
 
+    def test_a_delivery_record_entry_is_text_only(self) -> None:
+        record_entry = change_review.parse(f"Record work | Read the commits | The change | item L12 | {change_review.RECORD_CELL}")
+        assert isinstance(record_entry, Visible)
+        self.assertTrue(record_entry.from_record)
+        written, = change_review.append_rows(self.listing, [record_entry], date(2026, 12, 9), "", self.doc,
+                                             producers=[self.unit.id], record=staff.snapshot())
+        self.assertIn("Record work", written)
+        with self.assertRaises(change_review.ChangeReviewError):
+            _ = change_review.append_rows(self.listing, [Visible("Unit work", "Read", "Proof")], date(2026, 12, 9), "",
+                                          self.doc, producers=[self.unit.id], record=staff.snapshot())
+        message = f"work\n\n{change_review.TRAILER}: Unit work | Read | Proof | {change_review.RECORD_CELL}\n"
+        self.assertIn("only a delivery record", change_review.problem("work", message, ("a.py",)))
+
     def test_verdict_reports_failed_image_cleanup_after_the_write(self) -> None:
         shot = self.root / "shot.png"
         _ = shot.write_bytes(b"fixture image")
@@ -1767,6 +1780,40 @@ def origin_commits(root: Path) -> tuple[Path, str, str]:
     _ = git("remote", "add", "origin", str(origin))
     _ = git("push", "-q", "origin", "main")
     return repo, first, second
+
+
+class ExclusionsTests(unittest.TestCase):
+    def test_one_graph_gives_the_history_that_each_outside_branch_had_before_it_imported_a_merge(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+
+        def git(*args: str) -> str:
+            return subprocess.run(["git", "-C", str(root), *args], check=True, capture_output=True, text=True,
+                                  env={**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
+                                       "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"}).stdout.strip()
+
+        def merge(name: str) -> str:
+            _ = git("switch", "-q", "-c", name, "main")
+            _ = git("commit", "-q", "--allow-empty", "-m", name)
+            _ = git("switch", "-q", "main")
+            _ = git("merge", "-q", "--no-ff", "-m", f"merge {name}", name)
+            return git("rev-parse", "HEAD")
+
+        _ = git("init", "-q", "-b", "main")
+        _ = git("commit", "-q", "--allow-empty", "-m", "base")
+        first = merge("one")
+        _ = git("switch", "-q", "-c", "other")
+        _ = git("commit", "-q", "--allow-empty", "-m", "own work")
+        own = git("rev-parse", "HEAD")
+        _ = git("switch", "-q", "main")
+        second = merge("two")
+        _ = git("switch", "-q", "other")
+        _ = git("merge", "-q", "--no-ff", "-m", "import main", "main")
+        _ = git("switch", "-q", "main")
+        third = merge("three")
+        exclusions = change_review._Exclusions(root, [first, second, third], ["other"])  # pyright: ignore[reportPrivateUsage]
+        self.assertEqual(exclusions(first), [])
+        self.assertEqual(exclusions(second), [own])
+        self.assertEqual(exclusions(third), ["other"])
 
 
 class ReadyListTests(ProducerFixture):
