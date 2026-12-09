@@ -6119,11 +6119,12 @@ window.accountsMoveAdapter={
             self.assertNotIn("mac", without_peer.rows[1].role_counts_by_machine)
             self.assertIn("mac unavailable: counts are natedev only", without_peer.problems)
 
-        def render(counts: accounts.MachineRoleCounts, *, capacity: bool) -> str:
+        def render(counts: accounts.MachineRoleCounts, *, capacity: bool,
+                   document_jobs: accounts.LocalRoleSessions = observed) -> str:
             reading = accounts.StatusReading(counts.rows, counts.problems, (), timezone.utc, AT)
             with (patch.object(accounts, "read_status", return_value=reading),
                   patch.object(quota_state, "no_worker_mode", return_value=not capacity)):
-                return accounts_page.page(document_jobs=observed).decode()
+                return accounts_page.page(document_jobs=document_jobs).decode()
 
         available = render(with_peer, capacity=True)
         unavailable = render(without_peer, capacity=True)
@@ -6188,6 +6189,11 @@ window.accountsMoveAdapter={
         live, move_form = pages
         self.assertNotIn('<section class="card role-profiles"', live)
         self.assertIn('<section class="card role-profiles"', move_form)
+        expected_move_form = render(without_peer, capacity=True, document_jobs=replace(
+            observed, document_workers={**observed.document_workers,
+                finished.current_session: accounts.DocumentJobSession("designer", finished.name),
+                unbound.current_session: accounts.DocumentJobSession("reviewer", unbound.name),
+            }))
 
         for heading in ("Roles", "Models"):
             table = re.compile(rf'<table\b[^>]* aria-label="{heading}">.*?</table>', re.S)
@@ -6197,7 +6203,7 @@ window.accountsMoveAdapter={
             live_table, = cast(list[str], table.findall(live))
             self.assertNotIn(">designer<", live_table)
             self.assertNotIn(">reviewer<", live_table)
-            self.assertEqual([visible], cast(list[str], table.findall(move_form)))
+            self.assertEqual(cast(list[str], table.findall(expected_move_form)), cast(list[str], table.findall(move_form)))
 
         live_models = re.search(r'<table aria-label="Models">.*?</table>', live, re.S)
         assert live_models is not None

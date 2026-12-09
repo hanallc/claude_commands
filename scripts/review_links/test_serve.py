@@ -100,7 +100,7 @@ from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
 from scripts.lib.test_models_registry import write_registry
 from scripts.maintenance.schedule import IntervalHistory, locked_history
 from scripts.statusline import assignment, rebuild_row
-from scripts.whoami import agent_accounts, github_unlock, usage_store
+from scripts.whoami import agent_accounts, github_unlock, run_out, usage_store
 
 
 ROLE_COLOR_CONFIG = (
@@ -435,6 +435,7 @@ class ReviewLinksServerTests(unittest.TestCase):
                 "XDG_CONFIG_HOME": str(temporary / "home" / ".config"),
             })))
             if worker_move:
+                _ = self.enterContext(patch.object(run_out, "READINGS_LOG", temporary / "readings.jsonl"))
                 self.accounts_form_config(configuration)
                 with (configuration / "accounts.conf").open("a", encoding="utf-8") as settings:
                     _ = settings.write("# whole: 1..\nremote_group_registration_expiry_seconds=600\n"
@@ -19717,7 +19718,6 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         from scripts.lib.conf_fixture import APPROVED_MODEL_PROFILES
         from scripts.lib.test_models_registry import write_registry
         from scripts.review_links.test_accounts_page import status_row
-        from scripts.whoami import run_out
 
         self.accounts_form_config(Path(os.environ["CONF_DIR"]))
         self.enterContext(patch.dict(os.environ, {"HOME": str(self.root),

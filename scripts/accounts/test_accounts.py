@@ -9827,11 +9827,23 @@ def write_pane_move_staff_settings(config: Path, *, system_root: Path | None = N
     return {"CONF_DIR": str(config), "MODELS_CONFIG_FILE": ""}
 
 
+PANE_WORKER_MOVE_CONFIG = FixtureConfiguration((
+    ("accounts.conf", b"# whole: 1..\nrole_map_timeout_seconds=20\n"
+                      + b"# whole: 1..\nremote_group_registration_expiry_seconds=600\n"
+                      + b"# range: 0..\nrole_map_busy_retry_seconds=0\n"
+                      + b"# whole: 1..\ntranscript_chunk_bytes=65536\n"
+                      + b"# whole: 1..\ngroup_stop_drain_seconds=60\n"
+                      + b"# whole: 1..\nusage_stale_minutes=10\n"
+                      + b"codex_credit_accounts=none\n"),
+    ("statusline.conf", b""),
+))
+
+
 @final
 class PaneWorkerMoveTests(unittest.TestCase):
     """Move native workers with isolated staff, accounts, processes, and panes."""
 
-    def __init__(self, methodName: str = "runTest", *, configuration: FixtureConfiguration | None = None) -> None:
+    def __init__(self, methodName: str = "runTest", *, configuration: FixtureConfiguration = PANE_WORKER_MOVE_CONFIG) -> None:
         from scripts.agents import restart
 
         super().__init__(methodName)
@@ -9862,8 +9874,7 @@ class PaneWorkerMoveTests(unittest.TestCase):
     def setUp(self) -> None:
         from scripts.production import staff_test_support
 
-        if self.configuration is not None:
-            _ = self.enterContext(patch.object(staff_test_support, "config_environment", write_pane_move_staff_settings))
+        _ = self.enterContext(patch.object(staff_test_support, "config_environment", write_pane_move_staff_settings))
         self.fixture = set_up_fixture(self.addCleanup, StaffTestCase())
         self.root = self.fixture.root
         from scripts.agents import restart
@@ -9880,22 +9891,15 @@ class PaneWorkerMoveTests(unittest.TestCase):
                                       json.dumps({unit_runs.OWNER_FIELD: self.owner_id}))
         self.world.add(self.owner, "w1:p0")
         config = self.root / "conf"
-        if self.configuration is None:
-            config.mkdir()
-            _ = copy_config_file_fixture(Path(__file__).resolve().parents[2] / "config/accounts.conf",
-                                         config / "accounts.conf")
-            for name in ("detached_runs.conf", "postmaster.conf", "staff.conf"):
-                _ = write_config_fixture(config / name)
-        else:
-            self.configuration.copy_to(config)
-            system_root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="move-", dir="/tmp")))
-            _ = write_pane_move_staff_settings(config, system_root=system_root)
-            _ = (config / "detached_runs.conf").write_text("# whole: 1..\nprocess_check_seconds=5\n", encoding="utf-8")
-            _ = (config / "postmaster.conf").write_text(
-                "# range: 0..\nwait_seconds=3\n"
-                + "# range: 0..\nclaim_grace_seconds=15\n"
-                + "# range: 0..\nheartbeat_max_age_seconds=2\n"
-                + "# range: 0.001..\npoll_seconds=0.05\n", encoding="utf-8")
+        self.configuration.copy_to(config)
+        system_root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="move-", dir="/tmp")))
+        _ = write_pane_move_staff_settings(config, system_root=system_root)
+        _ = (config / "detached_runs.conf").write_text("# whole: 1..\nprocess_check_seconds=5\n", encoding="utf-8")
+        _ = (config / "postmaster.conf").write_text(
+            "# range: 0..\nwait_seconds=3\n"
+            + "# range: 0..\nclaim_grace_seconds=15\n"
+            + "# range: 0..\nheartbeat_max_age_seconds=2\n"
+            + "# range: 0.001..\npoll_seconds=0.05\n", encoding="utf-8")
         write_session_retries_fixture(config)
         _ = (config / "direct.conf").write_text("# range: 0.1..0.9\nworker_split_ratio=0.667\n"
                                                + "# whole: 1..\nunit_compact_above_tokens=43000\n"
@@ -9906,7 +9910,8 @@ class PaneWorkerMoveTests(unittest.TestCase):
             "# whole: 1..300\nstop_grace_seconds=2\n"
             + "# whole: 1..300\nkill_grace_seconds=5\n"
             + "# whole: 1..300\nmove_stop_margin_seconds=10\n"
-            + "# range: 0..300\nstart_seconds=20\n", encoding="utf-8")
+            + "# range: 0..300\nstart_seconds=20\n"
+            + "# range: 0..300\nstay_seconds=10\n", encoding="utf-8")
         _ = write_registry(config / "models.conf")
         _ = cast(object, self.enterContext(patch.dict(os.environ, {
             "CONF_DIR": str(config), "MODELS_CONFIG_PUBLISH": "0",
@@ -10525,8 +10530,6 @@ class PaneWorkerMoveTests(unittest.TestCase):
 
         row = self.worker("w74", live=False)
         self.dispatch(row)
-        _ = copy_config_file_fixture(Path(__file__).resolve().parents[2] / "config/shutdown.conf",
-                                     self.root / "conf/shutdown.conf")
         pane_record.write(self.world.session, pane_record.launch("w1:p1", str(row.current_session), str(self.root),
             {"CLAUDE_CONFIG_DIR": str(self.root / ".claude1")}, ["claude", "-n", row.name]))
         result_path = self.run_dir / f"detached_runs/{row.name}.json"
@@ -10749,16 +10752,9 @@ class PaneWorkerMoveTests(unittest.TestCase):
 
 class PaneWorkerMoveLaunchTests(unittest.TestCase):
     def test_group_account_move_keeps_saved_document_job_settings(self) -> None:
-        configuration = FixtureConfiguration((
-            ("accounts.conf", b"# whole: 1..\nrole_map_timeout_seconds=20\n"
-                              + b"# whole: 1..\nremote_group_registration_expiry_seconds=600\n"
-                              + b"# range: 0..\nrole_map_busy_retry_seconds=0\n"
-                              + b"# whole: 1..\ntranscript_chunk_bytes=65536\n"),
-            ("statusline.conf", b""),
-        ))
         for role in ("designer", "reviewer"):
             with self.subTest(role=role), ExitStack() as scope:
-                fixture = set_up_fixture(scope.callback, PaneWorkerMoveTests(configuration=configuration))
+                fixture = set_up_fixture(scope.callback, PaneWorkerMoveTests())
                 name = f"i1716-00e4a339-6-{role}-move"
                 identity = staff.native_id(fixture_runtime_id(name))
                 claim = staff.DesignWorkerClaim(identity, role)

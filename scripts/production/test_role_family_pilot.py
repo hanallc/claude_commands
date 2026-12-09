@@ -119,7 +119,8 @@ status.accounts.age_limit_seconds=45
     def write_staff(self, unit: staff.StaffRow, *workers: staff.StaffRow) -> None:
         _ = self.staff_file.write_text(staff.StaffSnapshot((self.parent, unit, *workers)).encode(), encoding="utf-8")
 
-    def accounts_page(self, *members: tuple[staff.StaffRow, str, accounts.ObservedSessionModel]) -> str:
+    def accounts_page(self, *members: tuple[staff.StaffRow, str, accounts.ObservedSessionModel],
+                      move_form: bool = False) -> str:
         counts: dict[tuple[Path, str], dict[str, session_state.SessionState]] = {}
         models: dict[tuple[Path, str], accounts.ObservedSessionModel] = {}
         names: dict[tuple[Path, str], str] = {}
@@ -130,19 +131,7 @@ status.accounts.age_limit_seconds=45
             models[folder, identity] = model
             names[folder, identity] = member.name
         rows = tuple(accounts_row(label, self.root / f".{label}") for label in ("claude1", "codex2"))
-        document_workers: dict[str, accounts.DocumentJobSession] = {}
-        for member, measured_role, _ in members:
-            if measured_role != "workers" or not isinstance(member.role, staff.KnownWorkerRole):
-                continue
-            match member.role.value:
-                case "astra-designer":
-                    document_workers[member.current_session] = accounts.DocumentJobSession("designer", member.name)
-                case "astra-reviewer":
-                    document_workers[member.current_session] = accounts.DocumentJobSession("reviewer", member.name)
-                case _:
-                    pass
-        observed = accounts.LocalRoleSessions(counts, {}, (), (), (), False, frozenset(), models, names,
-                                             document_workers=document_workers)
+        observed = accounts.LocalRoleSessions(counts, {}, (), (), (), False, frozenset(), models, names)
         counted, _ = accounts._count_role_sessions(rows, observed)  # pyright: ignore[reportPrivateUsage]
         reading = accounts.StatusReading(counted, (), (), timezone.utc, datetime.now(timezone.utc),
                                          local_sessions=observed)
@@ -152,6 +141,8 @@ status.accounts.age_limit_seconds=45
               patch.object(accounts_page, "github_unlock_board", return_value=""),
               patch.object(accounts_page, "logins_board", return_value=""),
               patch.object(accounts_page, "active_faults", return_value="")):
+            if move_form:
+                return accounts_page.page(document_jobs=staff.local_snapshot(), serve_move_form=True).decode()
             return accounts_page.page().decode()
 
     def assert_model(self, page: str, member: staff.StaffRow, model: str, effort: str, role: str) -> None:
@@ -197,6 +188,7 @@ status.accounts.age_limit_seconds=45
             (designer, "workers", accounts.ObservedSessionModel(design.settings.model, design.settings.effort)),
             (reviewer, "workers", accounts.ObservedSessionModel("claude-sonnet-fixture", review.settings.effort)),
             (ordinary, "workers", accounts.ObservedSessionModel("gpt-6.2-sol", "high")),
+            move_form=True,
         )
         self.assert_model(page, designer, design.settings.model, design.settings.effort, "designer")
         self.assert_model(page, reviewer, "claude-sonnet-fixture", review.settings.effort, "reviewer")
@@ -206,6 +198,7 @@ status.accounts.age_limit_seconds=45
         after = self.accounts_page(
             (reviewer, "workers", accounts.ObservedSessionModel("claude-sonnet-fixture", review.settings.effort)),
             (ordinary, "workers", accounts.ObservedSessionModel("gpt-6.2-sol", "high")),
+            move_form=True,
         )
         self.assertNotIn('data-model-sort="designer"', after)
         self.assert_model(after, reviewer, "claude-sonnet-fixture", review.settings.effort, "reviewer")
@@ -238,6 +231,9 @@ status.accounts.age_limit_seconds=45
 
         def start(launch: restart.ProfileSwitchLaunch, pane: str, _client: herdr.Herdr, *,
                   started_at: datetime) -> restart.ProvedSwitchDestination:
+            self.assertIsInstance(launch.start, restart.NewProfileDestination)
+            assert isinstance(launch.start, restart.NewProfileDestination)
+            self.assertEqual(launch.start.pane, restart.ProfileSwitchPane("pilot", pane, "pilot-terminal"))
             self.assertEqual(launch.home.path, account.home)
             self.assertIn("gpt-6.2-astra", launch.arguments)
             self.assertIn('model_reasoning_effort="xhigh"', launch.arguments)
@@ -245,6 +241,8 @@ status.accounts.age_limit_seconds=45
             proof = staff.NativeOwnerStart("codex", "natedev", started_at)
             return restart.ProvedSwitchDestination(destination, pane, proof)
 
+        terminal = Mock(return_value="pilot-terminal")
+        client = Mock(spec=herdr.Herdr, session="pilot", command_terminal=terminal, prompt=prompt)
         with (patch.object(accounts, "check_profile_switch_account", return_value=account),
               patch.object(stop_resume, "preflight_profile_switch"),
               patch.object(stop_resume, "export_profile_switch"),
@@ -252,7 +250,7 @@ status.accounts.age_limit_seconds=45
               patch.object(stop_resume, "stop", return_value=stop_resume.Stopped(self.unit.current_session, 1)) as stop,
               patch.object(herdr, "read_conversation", return_value=herdr.StoppedConversation()),
               patch.object(herdr, "shared_session", return_value="pilot"),
-              patch.object(herdr, "Herdr", return_value=Mock(spec=herdr.Herdr, prompt=prompt)),
+              patch.object(herdr, "Herdr", return_value=client),
               patch.object(pane_launch, "staff_admitted"),
               patch.object(restart, "profile_switch_pane", return_value="pilot-pane"),
               patch.object(restart, "start_profile_destination", side_effect=start) as native_start,
@@ -266,6 +264,7 @@ status.accounts.age_limit_seconds=45
             self.assertEqual(accounts.apply_move(preview["preview_id"], request, scope=scope, target=target), result)
         stop.assert_called_once_with(self.unit.current_session, "claude")
         native_start.assert_called_once()
+        terminal.assert_called_with("pilot-pane")
         self.assertEqual(len(prompts), 1)
         owner = staff.resolve_owner(staff.local_snapshot(), self.unit.id)
         assert isinstance(owner, staff.StaffOwner), owner

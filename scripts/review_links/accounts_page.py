@@ -1427,14 +1427,18 @@ def _move_form_document_jobs(reading: accounts.StatusReading, record: staff.Staf
         for session in row.sessions:
             identity = session["session"]
             member = record.by_current_session(identity)
-            if member is None or member.kind != "worker" or development_roles.is_test_role(member.name):
+            if member is None or member.kind != "worker":
                 continue
-            worker_states[identity] = session["state"]
-            names[folder, identity] = member.name
-            _ = models.pop((folder, identity), None)
-            for model, model_sessions in row.model_names_by_role.get("workers", {}).items():
-                if isinstance(model, accounts.ObservedSessionModel) and member.name in model_sessions.names:
-                    models[folder, identity] = model
+            if development_roles.is_test_role(member.name):
+                if identity not in worker_states or identity in jobs:
+                    continue
+            else:
+                worker_states[identity] = session["state"]
+                names[folder, identity] = member.name
+                _ = models.pop((folder, identity), None)
+                for model, model_sessions in row.model_names_by_role.get("workers", {}).items():
+                    if isinstance(model, accounts.ObservedSessionModel) and member.name in model_sessions.names:
+                        models[folder, identity] = model
             if isinstance(member.role, staff.KnownWorkerRole):
                 role = member.role.value.removeprefix("astra-")
                 if role == "designer" or role == "reviewer":
