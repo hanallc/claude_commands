@@ -41,7 +41,7 @@ from scripts.build_queue.admission_test_support import (
     AdmissionFixture, FixedSystemReader, GIB, only_admitted,
 )
 from scripts.buildlog import store
-from scripts.build_targets import mac_linux, target_config
+from scripts.build_targets import build_targets, mac_linux, target_config
 from scripts.mac_test.claim_state import RepositoryScope, WholeMacScope
 from scripts.mac_test import claim_state, eligibility, mac_test, offload
 from scripts.agents import worker_lifecycle
@@ -5414,6 +5414,8 @@ with mock.patch.object(subprocess, "run", side_effect=private_transport), \
             f"targets=fixture,healthy\nkind.fixture=ssh\nplatform.fixture={platform}\nsettings.fixture=target.conf\n"
             + "enabled.fixture=on\nlanes.fixture.hana=1\nenabled.healthy=on\nlanes.healthy.hana=1\n"
             + "kind.healthy=ssh\nplatform.healthy=linux\nsettings.healthy=mac_test.conf\n" + UNREACHABLE_WAIT_FIXTURE)
+        # The live policy refuses a Linux SSH step at the ask; these tests read host evidence for a hand-built candidate.
+        _ = self.enterContext(mock.patch.object(build_targets, "current_fixed_eligibility", return_value={}))
         settings = fixture.root / "target.conf"
         _ = write_config_fixture(settings, "host=fixture\nexecution_transport=ssh\n"
                                  + "probe_timeout_s=10\nkinds=check\n", template="mac_test")
@@ -5860,7 +5862,9 @@ with mock.patch.object(subprocess, "run", side_effect=private_transport), \
                     self.assertEqual(evidence.eligibility, placement.FixedExclusion("command"))
                     reply, = fixture.server.handle_request(request)
                     assert isinstance(reply, wire.DispatchStatus)
-                    self.assertEqual(reply.retry, placement.DoNotRetry("command"))
+                    # List 2602: each pass reads the target's kinds again, so the configured refusal comes first.
+                    self.assertEqual(reply.retry, placement.DoNotRetry(
+                        "command" if isinstance(sent, placement.CommandKindNotSent) else "target does not permit this command"))
 
     def test_each_command_kind_reads_its_own_host_evidence(self) -> None:
         with PlacementFixture() as fixture:

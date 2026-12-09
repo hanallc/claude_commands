@@ -7815,6 +7815,9 @@ done
     def _current_fixed_eligibility(request: wire.PlacementRequest
                                    ) -> dict[str, placement.AllowedHost | placement.FixedExclusion]:
         """Read each target's fixed eligibility from the live configuration once per pass (List 2602)."""
+        if request.identity.gate_targets is not None:
+            # A gate builds each candidate pinned and reads its own switches each pass (with_current_gate_targets).
+            return {}
         cache = _provider_configuration().fixed_eligibility
         if (current := cache.get(request.episode)) is None:
             from scripts.build_targets.build_targets import current_fixed_eligibility
