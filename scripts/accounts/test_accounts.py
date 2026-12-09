@@ -4294,30 +4294,31 @@ class AccountsTests(unittest.TestCase):
         self.assertIn("units: waits for the quota check to end.", error)
         self.assertIn("units: moved from claude1 to claude3.", output)
 
-    def test_role_swap_clears_the_quota_wait_from_the_moves_card_before_discovery(self) -> None:
-        from scripts.review_links import accounts_page
-
+    def test_role_swap_clears_the_quota_wait_before_discovery(self) -> None:
         _ = self.swap_accounts()
         begin = moves.HandMoveWait.begin
-        wait_text = "Waits for the quota check to end."
 
-        def card() -> str:
-            return accounts_page.moves_board(moves.read_move_progress(), datetime.now(timezone.utc), timezone.utc,
-                                            wait_seconds=60, shown_after_end=timedelta(minutes=10))
+        def showrunner_progress() -> moves.MoveProgress:
+            progress, = (move for move in moves.read_move_progress() if move.group == "showrunners")
+            self.assertEqual(progress.target, moves.move_destination("claude1"))
+            self.assertTrue(progress.active)
+            return progress
 
         with ExitStack() as quota:
             _ = quota.enter_context(accounts.claim_group_selection("showrunners", moves.GroupLockHolder.QUOTA_CHECK))
 
             def wait(startup: moves.HandMoveWait, holder: str) -> None:
                 begin(startup, holder)
-                self.assertIn(wait_text, card())
+                row, = showrunner_progress().members
+                self.assertIsInstance(row.state, moves.MemberWaiting)
+                assert isinstance(row.state, moves.MemberWaiting)
+                self.assertEqual(row.state.holder, moves.GroupLockHolder.QUOTA_CHECK.value)
                 quota.close()
 
             def members(group: accounts.ClaudeGroup) -> accounts.GroupMoveMembers:
                 if group == "showrunners":
-                    board = card()
-                    self.assertNotIn(wait_text, board)
-                    self.assertIn("showrunners → claude1", board)
+                    row, = showrunner_progress().members
+                    self.assertIsInstance(row.state, moves.MoveQueued)
                 return accounts.GroupMoveMembers((), (), False, frozenset())
 
             with (patch.object(moves.HandMoveWait, "begin", new=wait),
