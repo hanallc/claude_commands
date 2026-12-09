@@ -82,6 +82,11 @@ class DeliveryRecord:
         subjects = "; ".join(subject for _, subject in self.commits) or "no commits"
         return f"{subjects} (merge {self.merge[:10]})"
 
+    def summary(self) -> str:
+        """The Change cell of a row that the merge adds: plain words and the change summaries, no hash."""
+        subjects = "; ".join(subject for _, subject in self.commits) or "no commits"
+        return f"{ENTRY_CHANGE}: {subjects}"
+
 
 def folder() -> Path:
     return unit_runs.history_root() / FOLDER
@@ -155,8 +160,13 @@ def records_for_hash(short: str) -> list[DeliveryRecord]:
     return [record for record in records() if short and record.merge.startswith(short)]
 
 
-ENTRY_CHECK = "Read the merged commits; the merge gave no check steps"
-ENTRY_SEE = "The change that the commit subjects describe"
+# List 2607: nate's plain words for a row that a merge adds when its commits give no check steps.
+ENTRY_CHANGE = "A change to this item came with no check steps"
+ENTRY_CHECK = "Ask the item's team for check steps"
+ENTRY_SEE = "The change in the summary above"
+# A row added before Dec 10 carries these check words, and it stays a row that a merge added.
+EARLIER_ENTRY_CHECK = "Read the merged commits; the merge gave no check steps"
+ENTRY_CHECKS = (ENTRY_CHECK, EARLIER_ENTRY_CHECK)
 HIDDEN_CHECK = "Nothing to check"
 HIDDEN_SEE = "No change on any page or output"
 

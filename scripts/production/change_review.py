@@ -2295,7 +2295,7 @@ def record_entry(check: str, *, hidden: bool = True) -> bool:
     """Whether a CHECK cell is the text of a record entry; the cell goes on with the You see words."""
     from scripts.production import delivery_store
 
-    words = (delivery_store.ENTRY_CHECK, delivery_store.HIDDEN_CHECK) if hidden else (delivery_store.ENTRY_CHECK,)
+    words = (*delivery_store.ENTRY_CHECKS, delivery_store.HIDDEN_CHECK) if hidden else delivery_store.ENTRY_CHECKS
     return _plain(check).startswith(words)
 
 
@@ -3179,7 +3179,7 @@ def record_commits(merge: str, commits: Sequence[Commit], covered: Collection[st
         if carrier is None:
             continue
         hidden = saved.no_visible_change
-        change = (f"{delivery_store.NO_VISIBLE_CHANGE}: {hidden.reason}" if hidden is not None else saved.words())
+        change = (f"{delivery_store.NO_VISIBLE_CHANGE}: {hidden.reason}" if hidden is not None else saved.summary())
         check, see = delivery_store.entry_words(saved)
         # The entry is text only: no code path of the merge or the publisher makes a picture for it.
         line = SEPARATOR.join((_record_cell(change), check, see, f"item {saved.item}", RECORD_CELL))

@@ -267,8 +267,16 @@ class MergeRecordTests(unittest.TestCase):
         carrier = change_review.Commit(source, "work for List 12", "work for List 12\n", ("2.txt",), 0)
         found, = change_review.record_commits(merge, [carrier])
         line = found.message.splitlines()[-1]
-        self.assertEqual(line, f"Change-Review: work for List 12 (merge {merge[:10]}) | {delivery_store.ENTRY_CHECK} | "
-                               + f"{delivery_store.ENTRY_SEE} | item L12 | {change_review.RECORD_CELL}")
+        self.assertEqual(line, "Change-Review: A change to this item came with no check steps: work for List 12 | "
+                               + "Ask the item's team for check steps | The change in the summary above | item L12 | "
+                               + change_review.RECORD_CELL)
+
+    def test_a_row_with_the_earlier_check_words_stays_a_row_that_a_merge_added(self) -> None:
+        """List 2607: the rows added before Dec 10 keep their words and still count as added by the merge."""
+        self.assertTrue(change_review.record_entry("Read the merged commits; the merge gave no check steps. You see: x",
+                                                   hidden=False))
+        self.assertTrue(change_review.record_entry("Ask the item's team for check steps. You see: x", hidden=False))
+        self.assertFalse(change_review.record_entry("Nothing to check. You see: x", hidden=False))
 
     def test_a_confirmed_hidden_entry_closes_as_reviewed(self) -> None:
         source, merge = self.unit_merge("runner work\n\nChange-Review: none — test runner only", phase="l14")
