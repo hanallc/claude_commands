@@ -552,7 +552,8 @@ The route saves the interruption count and the next choice in the claim state be
 Resume restores both values under the same claim.
 A resume can use an unused retry after the ledger confirms the end of the previous box.
 Both parts of a split share the retry limits of one gate.
-A resumed part keeps its retry counts after a replacement fails to launch.
+The worker records a replacement send before it calls AWS.
+The send uses a retry even if the reply times out.
 A retry starts after the ledger confirms the end of the box it replaces.
 A new AWS assignment gets its own retry budget.
 Each retry gets a new attempt ID and passes the existing spend and attempt checks.

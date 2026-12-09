@@ -32,7 +32,7 @@ from tempfile import TemporaryDirectory, TemporaryFile
 import threading
 import time
 from types import SimpleNamespace
-from typing import BinaryIO, TextIO, cast, override
+from typing import BinaryIO, Literal, TextIO, cast, override
 import unittest
 from unittest import mock
 from urllib.parse import parse_qs, urlsplit
@@ -6570,7 +6570,8 @@ print('200', end='')
         return fixture
 
     def run_gate_with_slow_history(self, seconds: float, *, red_part: int = 0, missing_history: bool = False,
-                                  interrupted_boxes: Sequence[int] = (), resume_after_fallback: bool = False,
+                                  interrupted_boxes: Sequence[int] = (),
+                                  timed_out_replacement: Literal['terminated', 'absent'] | None = None,
                                   ) -> tuple[cloud_gate.CloudDeclined | cloud_gate.CloudCompleted, list[list[str]], str]:
         size = 'c7a.4xlarge'
         override_fixture_settings(self.root / 'cloud_gate.conf',
@@ -6593,7 +6594,7 @@ print('200', end='')
         paths = sorted((self.repo / 'scripts/fixture').glob('test_*.py'))
         medians = {f'fixture/{path.name}': 10 for path in paths}
         medians['fixture/test_01.py'] = 900
-        pending_replacements: list[Path] = []
+        pending_replacements: list[tuple[Path, FakeGateAws]] = []
 
         def service(command: Sequence[str]) -> int:
             folder = Path(command[command.index('--worker') + 1])
@@ -6605,7 +6606,8 @@ print('200', end='')
                                      for module in modules), float(number), 1)
             fake = FakeGateAws()
             fake.launch_reply = {'Instances': [{'InstanceId': f'i-fixture-{number}'}]}
-            lose_launch_reply = resume_after_fallback and bool(request.get('retry_launch')) and not pending_replacements
+            lose_launch_reply = (timed_out_replacement is not None and bool(request.get('retry_launch'))
+                                 and not pending_replacements)
             if lose_launch_reply:
                 fake.launch_timeouts = 1
             if number in interrupted_boxes:
@@ -6618,14 +6620,23 @@ print('200', end='')
                                record=gate_box.completion_record(run, folder.name, ledger.text(request, 'commit'),
                                    ledger.text(request, 'tree'), 'fixture-guest', now + number, now + 2 * number, 'gate'))
             sidecar = Path(command[command.index('--sidecar') + 1])
-            worker = cloud_gate.GateWorker(AwsCli('fixture-scaler', region, 1, execute=fake), book,
+
+            def transport(arguments: Sequence[str], **options: object) -> subprocess.CompletedProcess[str]:
+                if lose_launch_reply and 'run-instances' in arguments:
+                    launch = cloud_gate.read(folder / 'launch.json')
+                    self.assertIn('ClientToken', ledger.mapping(launch['arguments']))
+                    self.assertNotIn('instance', launch)
+                return fake(arguments, **options)
+
+            worker = cloud_gate.GateWorker(AwsCli('fixture-scaler', region, 1, execute=transport), book,
                 self.settings, sidecar, clock=lambda: now, pause=lambda _: None)
             with mock.patch.object(worker, 'charges'):
                 outcome = worker.execute(folder, request, deployment)
             cloud_gate.save(folder / 'outcome.json', outcome)
             if lose_launch_reply:
                 self.assertEqual(outcome['status'], 'fallback')
-                pending_replacements.append(folder)
+                self.assertEqual(len(fake.launches), 1)
+                pending_replacements.append((folder, fake))
             elif fake.launches:
                 self.assertTrue(fake.terminated)
                 boxes.append([Path(module).name for module in modules])
@@ -6648,16 +6659,27 @@ print('200', end='')
               mock.patch.object(cloud_gate, 'gate_startup_seconds', return_value=cloud_gate.GateStartupUnmeasured()),
               redirect_stdout(StringIO()) as output):
             outcome = self._run_gate_for_resume(service)
-            if resume_after_fallback:
+            if timed_out_replacement is not None:
                 self.assertIsInstance(outcome, cloud_gate.CloudMachineFailure)
-                pending_replacement, = pending_replacements
+                (pending_replacement, fake), = pending_replacements
                 self.assertEqual(len(boxes), 1)
                 blocked = mock.Mock(side_effect=AssertionError('The previous launch has no confirmed end'))
                 self.assertEqual(self._run_gate_for_resume(blocked), cloud_gate.CloudMachineFailure(
                     'AWS gate part 1 did not complete. The earlier AWS gate part box has not ended'))
                 blocked.assert_not_called()
-                book.resolve_gate(pending_replacement.name, ledger.GateTerminated(int(now), 'i-fixture-unconfirmed'))
-                outcome = self._run_gate_for_resume(service)
+                fake.has_instance = timed_out_replacement == 'terminated'
+                pending = next(row for row in book.read_snapshot().gate_reservations
+                               if row.attempt == pending_replacement.name)
+                self.assertIsInstance(pending.state, ledger.GateLaunchPending)
+                worker = cloud_gate.GateWorker(AwsCli('fixture-scaler', region, 1, execute=fake), book,
+                    self.settings, pending_replacement / 'reservation.cgroup',
+                    clock=lambda: float(pending.expires), pause=lambda _: None)
+                self.assertTrue(cloud_gate.cleanup_folder(pending_replacement, worker))
+                self.assertEqual(fake.terminated, fake.has_instance)
+                spent = mock.Mock(side_effect=AssertionError('The replacement send used the last retry'))
+                outcome = self._run_gate_for_resume(spent)
+                self.assertEqual(self._run_gate_for_resume(spent), outcome)
+                spent.assert_not_called()
         if isinstance(outcome, cloud_gate.CloudCompleted):
             stored, = store.host_file(store.CLOUD_GATE_PLACE, now).read_text().splitlines()
             record = ledger.mapping(cast(object, json.loads(stored)))
@@ -6709,11 +6731,17 @@ print('200', end='')
 
     def test_split_resume_after_fallback_keeps_the_spent_retry(self) -> None:
         outcome, boxes, _ = self.run_gate_with_slow_history(
-            900, interrupted_boxes=(1, 2), resume_after_fallback=True)
+            900, interrupted_boxes=(1,), timed_out_replacement='terminated')
         self.assertEqual(outcome, cloud_gate.CloudMachineFailure(
             'AWS gate part 1 did not complete. The Spot interruption retry limit is reached', 'aws_closed'))
-        first, replacement = boxes
-        self.assertEqual(first, replacement)
+        self.assertEqual([len(box) for box in boxes], [12])
+
+    def test_split_resume_counts_a_timeout_when_cleanup_finds_no_instance(self) -> None:
+        outcome, boxes, _ = self.run_gate_with_slow_history(
+            900, interrupted_boxes=(1,), timed_out_replacement='absent')
+        self.assertEqual(outcome, cloud_gate.CloudMachineFailure(
+            'AWS gate part 1 did not complete. The Spot interruption retry limit is reached', 'aws_closed'))
+        self.assertEqual([len(box) for box in boxes], [12])
 
     def run_spot_route(self, interruptions: int, *, box_failures: int = 0, log_error: str = '',
                        status: int = 0, one_choice: bool = False, limit_after_first: bool = False,

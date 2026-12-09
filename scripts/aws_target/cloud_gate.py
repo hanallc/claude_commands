@@ -1849,9 +1849,12 @@ class GateWorker:
                             if retry == 0 and fresh_assignment:
                                 if reason := self._check_launch_booking(attempt):
                                     return CloudDeclined(reason)
-                            if retry == 0:
-                                save(path, launch)
                             self.book.require_gate_launchable(attempt)
+                            if retry == 0:
+                                if self.clock() > latest_launch:
+                                    break
+                                # Save the send before calling AWS. The reply can be lost.
+                                save(path, launch)
                             sent_at = self.clock()
                             if sent_at > latest_launch:
                                 if earlier_call_may_have_launched:
@@ -3180,8 +3183,16 @@ def run_cloud_request(repo: Path, root: Path, current: Path, identity: dict[str,
     ended = same_request and saved_result.get('status') != 'complete' and book.path.exists() and any(
         row.attempt == folder.name and not ledger.gate_is_open(row)
         for row in book.read_snapshot().gate_reservations)
+    launch_path = folder / 'launch.json'
+    track_send = (same_request and saved_result.get('status') != 'complete'
+                  and (deadline_part or bool(previous.get('retry_launch'))))
+    launch = read(launch_path) if track_send and launch_path.is_file() else {}
+    sent = 'arguments' in launch or 'instance' in launch
+    no_verdict = saved_result.get('status') in (None, 'pending', 'fallback', gate_dispatch.AWS_CLOSED)
+    lost_send = folder if sent and ended and no_verdict else None
     saved_request: dict[str, object] = {}
-    if same_request and (not assigned or saved_result.get('status') == 'complete') and (folder / 'request.json').exists():
+    if (same_request and lost_send is None and (not assigned or saved_result.get('status') == 'complete')
+            and (folder / 'request.json').exists()):
         try:
             saved_request = read_saved_request(repo, folder / 'request.json', head, tree, selected)
         except IncompatibleSavedGateRequest:
@@ -3226,14 +3237,14 @@ def run_cloud_request(repo: Path, root: Path, current: Path, identity: dict[str,
     regional = ledger.rows(deployment, 'regions')[0]
     if not regional.get('image') or not regional.get('template'):
         return CloudDeclined('image or stack is absent', 'aws_closed')
-    retrying = same_request and saved_result.get('status') not in (
+    retrying = lost_send is not None or (same_request and saved_result.get('status') not in (
         'complete', 'fallback', gate_dispatch.AWS_CLOSED, gate_dispatch.RUN_WORD_REFUSED) and (
-        bool(previous.get('retry_launch')) or retryable_cloud_failure(saved_result) is not RetryableCloudFailure.NONE)
+        bool(previous.get('retry_launch')) or retryable_cloud_failure(saved_result) is not RetryableCloudFailure.NONE))
     if not retrying and (ended or result_path.exists() and saved_result.get('status') != 'pending'):
-        if deadline_part and same_request and not ended and (folder / 'launch.json').exists():
-            launch = read(folder / 'launch.json')
-            if 'arguments' in launch or 'instance' in launch:
-                return CloudMachineFailure('The earlier AWS gate part box has not ended')
+        if same_request and sent and not ended:
+            reason = ('The earlier AWS gate part box has not ended' if deadline_part
+                      else 'The earlier AWS gate box has not ended')
+            return CloudMachineFailure(reason)
         folder = root / uuid4().hex
         saved_request = {}
     elif same_request:
@@ -3270,7 +3281,11 @@ def run_cloud_request(repo: Path, root: Path, current: Path, identity: dict[str,
             result_path = folder / 'outcome.json'
             result = read(result_path) if result_path.exists() else {}
             failure = retryable_cloud_failure(result)
-            if failure is not RetryableCloudFailure.NONE:
+            if folder == lost_send:
+                # Reconciliation ended this send without a verdict. A new send needs another retry.
+                failure = RetryableCloudFailure.LOST
+                outcome = CloudMachineFailure('The AWS launch ended without a trusted verdict')
+            elif failure is not RetryableCloudFailure.NONE:
                 outcome = CloudMachineFailure(ledger.text(result, 'reason'))
             else:
                 if not (folder / 'launch.json').exists():
@@ -3344,7 +3359,7 @@ def run_cloud_request(repo: Path, root: Path, current: Path, identity: dict[str,
                         not launch_path.exists() or not read(launch_path).get('instance')):
                     return CloudMachineFailure(outcome.reason, outcome.decline_kind)
                 return outcome
-            if not booking_terminated(folder, book):
+            if folder != lost_send and not booking_terminated(folder, book):
                 return CloudMachineFailure(outcome.reason)
             if not launch_path.is_file():
                 return CloudMachineFailure(outcome.reason, 'aws_closed')
