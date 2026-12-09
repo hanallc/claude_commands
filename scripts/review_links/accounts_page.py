@@ -2525,7 +2525,8 @@ background:var(--bg);color:var(--ink);cursor:pointer}
 background:transparent;color:var(--ink-2);cursor:pointer}
 .next-button:focus-visible{background:var(--hover)}
 .next-button svg,.next-minus svg{width:14px;height:14px;vertical-align:middle}
-.move-dialog{position:fixed;inset:auto;margin:0;width:fit-content;min-width:min(330px,calc(100vw - 16px));max-width:calc(100vw - 16px);
+.move-dialog{--move-next-width:min(330px,calc(100vw - 16px));position:fixed;inset:auto;margin:0;
+width:fit-content;min-width:var(--move-next-width);max-width:calc(100vw - 16px);
 max-height:calc(100vh - 16px);overflow:auto;padding:14px 16px;box-sizing:border-box;
 border:1px solid var(--line);border-radius:10px;background:var(--card);color:var(--ink);box-shadow:0 4px 20px var(--edge);
 font-size:.86rem;font-variant-numeric:tabular-nums}
@@ -2573,29 +2574,36 @@ font:inherit;font-weight:600;cursor:pointer}
 .move-dialog :focus-visible{outline:2px solid var(--accent);outline-offset:2px}
 .move-choice[hidden],.move-measure[hidden]{display:none}
 .move-dialog form>[data-move-preview]:not([hidden]){display:flex;flex-direction:column;min-height:0}
-.move-dialog[data-profile-mode]{inset:8px;margin:auto;width:min(660px,calc(100vw - 16px))}
+.move-dialog[data-profile-mode]{inset:8px;margin:auto;width:var(--move-next-width)}
 .move-dialog[data-profile-mode] [data-move-submit]{border-color:var(--ink-2)}
 .move-dialog[data-profile-mode] .move-current{margin-bottom:14px}
 .move-dialog[data-profile-mode] .move-preview-rows{max-height:188px}
 .move-dialog[data-profile-mode] [data-move-accounts]{max-height:26dvh;min-height:0;overflow:auto}
+.move-dialog[data-profile-mode] .move-hint{text-wrap:balance}
+@media(max-width:345px){.move-dialog[data-profile-mode] .move-choice:has([data-move-reset]){white-space:normal}}
 .move-dialog[data-profile-mode] .move-actions{position:sticky;bottom:-14px;background:var(--card);padding-block:6px}
 .role-profile-table [data-profile-member] th{padding-inline-start:14px}
 .move-dialog[data-profile-mode] [data-move-accounts] .move-choice{margin-inline:0;padding-inline:0}
 .move-dialog[data-profile-mode]:not([data-profile-fable]) .move-fable{display:none}
-.move-profile-fields{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,2fr) minmax(0,1fr);
-align-items:start;gap:12px;margin:0 0 14px}
+.move-profile-fields{display:grid;grid-template-columns:minmax(0,1fr) fit-content(50%) minmax(0,1fr);
+align-items:start;gap:8px;margin:0 0 14px}
 .move-profile-fields[hidden]{display:none}
 .move-profile-fields label{display:grid;gap:4px;min-width:0}
 .move-profile-fields :is(select,input){box-sizing:border-box;width:100%;min-width:0;padding:5px 6px;font:inherit;
 color:var(--ink);background:var(--card);border:1px solid var(--ink-2);border-radius:4px;color-scheme:inherit}
-@media(max-width:520px){.move-profile-fields{grid-template-columns:1fr 1fr;gap:8px}
-.move-profile-fields .move-model-field{grid-column:1/-1;grid-row:2}}
 .move-model-field{position:relative;min-width:0}
+.move-model-input,.move-model-width{display:grid;min-width:0}
+.move-model-input{position:relative}
+.move-model-input>*,.move-model-width>*{grid-area:1/1}
+.move-model-width{visibility:hidden;overflow:hidden;white-space:nowrap;padding-inline:25px 8px}
+.move-model-input input{width:0;min-width:100%;padding-inline-start:24px}
+.move-model-input svg{width:13px;height:13px;align-self:center;margin-inline-start:7px;color:var(--ink-2);pointer-events:none}
 .move-model-options{position:absolute;inset:100% 0 auto;z-index:2;max-height:min(165px,32dvh);overflow:auto;
 list-style:none;margin:4px 0 0;padding:3px;background:var(--card);border:1px solid var(--line);
 border-radius:5px;box-shadow:0 3px 12px var(--edge)}
-.move-model-options li{padding:6px 8px;overflow-wrap:anywhere;cursor:pointer}
+.move-model-options li{padding:6px 4px;overflow-wrap:anywhere;cursor:pointer}
 .move-model-options li[aria-selected=true],.move-model-options li:hover{background:var(--hover)}
+.move-model-options mark{background:transparent;color:var(--accent)}
 .role-profiles:has(.role-profile-table){box-sizing:border-box;width:592px;padding:18px 12px 10px 18px}
 .role-profiles h2{margin:0}
 .role-profiles [data-pilot-profiles]{margin-top:8px}
@@ -2666,8 +2674,12 @@ maxlength="7" spellcheck="false" autocomplete="off" required>
 MOVE_PROFILE_FIELDS = """<fieldset class="move-group move-profile-fields" data-pilot-fields hidden disabled>
 <legend class="sr-only">Role profile</legend>
 <label>Family<select data-pilot-family></select></label>
-<div class="move-model-field"><label>Model<input type="text" role="combobox" data-pilot-model
-aria-autocomplete="list" aria-controls="move-model-options" aria-expanded="false" autocomplete="off" spellcheck="false"></label>
+<div class="move-model-field"><label>Model<span class="move-model-input">
+<span class="move-model-width" data-model-width aria-hidden="true"></span>
+<input type="text" role="combobox" data-pilot-model
+aria-autocomplete="list" aria-controls="move-model-options" aria-expanded="false" autocomplete="off" spellcheck="false">
+<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+<circle cx="6.5" cy="6.5" r="4"/><path d="m9.5 9.5 4 4"/></svg></span></label>
 <ul class="move-model-options" id="move-model-options" role="listbox" aria-label="Models" hidden></ul></div>
 <label>Effort<select data-pilot-effort></select></label>
 </fieldset>"""
@@ -3535,13 +3547,21 @@ function configurePilotMove(button,accountRole){
  movePercent.value=view.querySelector('[data-move-targets]').dataset.movePercent;
  moveForm.elements.namedItem('measure').value='all-models';
 }
+function modelMatch(name,search){
+ const letters=[...name.toLowerCase().matchAll(/[a-z0-9]/g)];
+ const value=letters.map(letter=>letter[0]).join(''), start=value.indexOf(search);
+ if(start>=0) return {score:start===0 ? 0 : 1,marks:letters.slice(start,start+search.length).map(letter=>letter.index)};
+ const marks=[];
+ for(const letter of letters) if(letter[0]===search[marks.length]) marks.push(letter.index);
+ return {score:marks.length===search.length ? 2 : Infinity,marks};
+}
 function pilotModels(query=''){
  const models=new Map();
  for(const value of moveEndpoint.profiles){
   const [family,wire,effort]=value.split(':');
   if(family!==pilotFamily.value) continue;
   const label=moveEndpoint.model_labels[family+':'+wire] ?? wire;
-  if(!models.has(label)) models.set(label,{label,words:new Map(),score:0});
+  if(!models.has(label)) models.set(label,{label,words:new Map()});
   const model=models.get(label);
   if(!model.words.has(wire)) model.words.set(wire,[]);
   model.words.get(wire).push(effort);
@@ -3549,29 +3569,25 @@ function pilotModels(query=''){
  const search=query.toLowerCase().replace(/[^a-z0-9]/g,'');
  const results=[];
  for(const model of models.values()){
-  let score=Infinity;
-  for(const name of [model.label,...model.words.keys()]){
-   const value=name.toLowerCase().replace(/[^a-z0-9]/g,'');
-   if(value.startsWith(search)) score=0;
-   else if(value.includes(search)) score=Math.min(score,1);
-   else{
-    let next=0;
-    for(const letter of value) if(letter===search[next]) next++;
-    if(next===search.length) score=Math.min(score,2);
-   }
-  }
-  if(Number.isFinite(score)) results.push({...model,score});
+  const match=modelMatch(model.label,search);
+  const score=Math.min(match.score,...[...model.words.keys()].map(wire=>modelMatch(wire,search).score));
+  if(Number.isFinite(score)) results.push({...model,score,marks:Number.isFinite(match.score) ? match.marks : []});
  }
  return results.sort((a,b)=>a.score-b.score || a.label.localeCompare(b.label));
 }
 function closeModelOptions(){
  modelOptions.hidden=true;pilotModel.setAttribute('aria-expanded','false');
  pilotModel.removeAttribute('aria-activedescendant');
+ pilotModel.value=pilotModel.defaultValue;
 }
 function selectPilotModel(wire,effort=pilotEffort.value){
- const model=pilotModels().find(model=>model.words.has(wire) || model.label===wire);
+ const models=pilotModels();
+ const model=models.find(model=>model.words.has(wire) || model.label===wire);
+ pilotFields.querySelector('[data-model-width]').replaceChildren(...models.map(({label})=>{
+  const name=document.createElement('span');name.textContent=label;return name;
+ }));
  pilotModelKey=model ? model.words.has(wire) ? wire : model.words.keys().next().value : '';
- pilotModel.value=model?.label ?? '';
+ pilotModel.defaultValue=model?.label ?? '';
  const efforts=model?.words.get(pilotModelKey) ?? [];
  pilotEffort.replaceChildren(...efforts.map(effort=>moveOption(effort,effort)));
  if(efforts.includes(effort)) pilotEffort.value=effort;
@@ -3579,17 +3595,34 @@ function selectPilotModel(wire,effort=pilotEffort.value){
  closeModelOptions();
 }
 function showModelOptions(query){
- modelMatches=pilotModels(query);modelIndex=-1;
- modelOptions.replaceChildren(...modelMatches.map(({label},index)=>{
+ modelMatches=pilotModels(query);
+ modelOptions.replaceChildren(...modelMatches.map(({label,marks},index)=>{
   const item=document.createElement('li');
   item.id='move-model-option-'+index;item.dataset.index=index;
   item.setAttribute('role','option');item.setAttribute('aria-selected','false');
-  item.textContent=label;
+  let start=0;
+  for(let i=0;i<marks.length;i++){
+   const first=marks[i];
+   while(marks[i+1]===marks[i]+1) i++;
+   const end=marks[i]+1, mark=document.createElement('mark');
+   mark.textContent=label.slice(first,end);
+   item.append(label.slice(start,first),mark);start=end;
+  }
+  item.append(label.slice(start));
   return item;
  }));
  modelOptions.hidden=!modelMatches.length;
  pilotModel.setAttribute('aria-expanded',String(!modelOptions.hidden));
  pilotModel.removeAttribute('aria-activedescendant');
+ modelIndex=-1;
+ if(query && modelMatches.length) setActiveModelOption(0);
+}
+function setActiveModelOption(index){
+ modelIndex=index;
+ for(const row of modelOptions.children) row.setAttribute('aria-selected',String(Number(row.dataset.index)===modelIndex));
+ const active=modelOptions.children[modelIndex];
+ pilotModel.setAttribute('aria-activedescendant',active.id);
+ active.scrollIntoView({block:'nearest'});
 }
 function chooseModelOption(index){
  const model=modelMatches[index];
@@ -4278,30 +4311,27 @@ moveChoices.addEventListener('change',()=>{
 });
 pilotFamily?.addEventListener('change',()=>{pilotEntry.retry=null;selectPilotModel('');refreshPilotMove();});
 pilotEffort?.addEventListener('change',()=>{pilotEntry.retry=null;refreshPilotMove();});
-pilotModel?.addEventListener('click',()=>showModelOptions(pilotModelKey ? '' : pilotModel.value));
+pilotModel?.addEventListener('click',()=>showModelOptions(pilotModel.value===pilotModel.defaultValue ? '' : pilotModel.value));
 pilotModel?.addEventListener('blur',closeModelOptions);
-pilotModel?.addEventListener('input',()=>{
- pilotEntry.retry=null;
- pilotModelKey='';pilotEffort.replaceChildren();pilotEffort.disabled=true;
- showModelOptions(pilotModel.value);refreshPilotMove();
-});
+pilotModel?.addEventListener('input',()=>showModelOptions(pilotModel.value));
 pilotModel?.addEventListener('keydown',event=>{
- if(event.key==='Escape' && !modelOptions.hidden){
+ const editing=pilotModel.value!==pilotModel.defaultValue;
+ if(event.key==='Escape' && (!modelOptions.hidden || editing)){
   event.preventDefault();event.stopPropagation();closeModelOptions();return;
  }
- if(event.key==='Enter' && !modelOptions.hidden){
-  event.preventDefault();chooseModelOption(Math.max(0,modelIndex));return;
+ if(event.key==='Enter' && (!modelOptions.hidden || editing)){
+  event.preventDefault();
+  if(!modelOptions.hidden) chooseModelOption(Math.max(0,modelIndex));
+  return;
  }
  if(!['ArrowDown','ArrowUp'].includes(event.key)) return;
  event.preventDefault();
- if(modelOptions.hidden) showModelOptions(pilotModelKey ? '' : pilotModel.value);
+ if(modelOptions.hidden) showModelOptions(pilotModel.value===pilotModel.defaultValue ? '' : pilotModel.value);
  if(!modelMatches.length) return;
  const step=event.key==='ArrowDown' ? 1 : -1;
- modelIndex=modelIndex===-1 && step<0 ? modelMatches.length-1 :
+ const index=modelIndex===-1 && step<0 ? modelMatches.length-1 :
   (modelIndex+step+modelMatches.length)%modelMatches.length;
- for(const row of modelOptions.children) row.setAttribute('aria-selected',String(Number(row.dataset.index)===modelIndex));
- const active=modelOptions.children[modelIndex];
- pilotModel.setAttribute('aria-activedescendant',active.id);active.scrollIntoView({block:'nearest'});
+ setActiveModelOption(index);
 });
 modelOptions?.addEventListener('mousedown',event=>event.preventDefault());
 modelOptions?.addEventListener('click',event=>{

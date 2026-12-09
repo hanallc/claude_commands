@@ -5668,6 +5668,59 @@ window.fetch=async(path,options)=>{
         self.assertEqual(firefox_probe_results(page.replace("RESET", reset).encode()), [[]])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
+    def test_pilot_model_search_fits_the_next_dialog(self) -> None:
+        probe = r"""<script>
+(async()=>{
+ const failures=[],check=(ok,words)=>{if(!ok) failures.push(words);};
+ const flush=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+ const dialog=document.querySelector('[data-move-dialog]'),field=selector=>dialog.querySelector(selector);
+ const next=group=>document.querySelector('[data-next-button][data-move-group='+group+']');
+ const family=field('[data-pilot-family]'),model=field('[data-pilot-model]'),effort=field('[data-pilot-effort]');
+ const list=field('#move-model-options'),active=()=>list.querySelector('[aria-selected=true]');
+ const key=key=>model.dispatchEvent(new KeyboardEvent('keydown',{key,bubbles:true,cancelable:true}));
+ const search=query=>{model.value=query;model.dispatchEvent(new Event('input',{bubbles:true}));};
+ try{
+  frameElement.style.width='800px';frameElement.style.height='700px';
+  await flush();
+  next('showrunners').click();
+  const nextWidth=dialog.getBoundingClientRect().width;
+  check(dialog.open && Math.abs(nextWidth-330)<1,'The account Next dialog width is '+nextWidth+' px.');
+  field('[data-move-cancel]').click();
+  next('units').click();await flush();
+  family.value='codex';family.dispatchEvent(new Event('change',{bubbles:true}));
+  const [familyBox,modelBox,effortBox]=[family,model,effort].map(input=>input.getBoundingClientRect());
+  check(dialog.open && dialog.getBoundingClientRect().width===nextWidth &&
+   dialog.scrollWidth===dialog.clientWidth,'The pilot dialog fits the account Next width.');
+  check(familyBox.top===modelBox.top && modelBox.top===effortBox.top &&
+   familyBox.right<modelBox.left && modelBox.right<effortBox.left,'The profile fields share one row.');
+  const text=new Range();
+  const nameWidth=Math.max(...[...field('[data-model-width]').children].map(name=>{
+   text.selectNodeContents(name);return text.getBoundingClientRect().width;
+  }));
+  check(modelBox.width>=nameWidth+30 && modelBox.width<=nameWidth+35,
+   'The Model field width is '+modelBox.width+' px for a '+nameWidth+' px name.');
+  model.focus();search('g62sl');
+  check(!list.hidden && list.children.length===1 && active()?.textContent==='gpt-6.2-sol' &&
+   [...active().querySelectorAll('mark')].map(mark=>mark.textContent).join('')==='g62sl' &&
+   model.getAttribute('aria-activedescendant')===active().id,'The list marks a fuzzy match.');
+  search('gpt');
+  check(list.children.length===2 && active()?.textContent==='gpt-6.2-astra','The first match is active.');
+  key('ArrowDown');check(active()?.textContent==='gpt-6.2-sol','Arrow Down marks the next model.');
+  key('ArrowUp');check(active()?.textContent==='gpt-6.2-astra','Arrow Up marks the previous model.');
+  key('ArrowDown');key('Enter');
+  check(list.hidden && model.value==='gpt-6.2-sol' && effort.value==='high','Enter selects the marked model.');
+  search('astra');key('Escape');
+  check(dialog.open && list.hidden && model.value==='gpt-6.2-sol' && effort.value==='high' &&
+   model.getAttribute('aria-expanded')==='false' && !model.hasAttribute('aria-activedescendant'),
+   'Escape closes the list and restores the selected model.');
+ }catch(error){failures.push(String(error));}
+ await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>"""
+        page = self.pilot_form_fixture()
+        self.assertEqual(firefox_probe_results(page.replace("</body>", probe + "</body>").encode()), [[]])
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
     def test_changed_profile_submits_each_when_choice(self) -> None:
         probe = r"""<script>
 (async()=>{
