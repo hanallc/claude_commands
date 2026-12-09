@@ -3293,7 +3293,7 @@ class ClaimWatchTests(NotificationGuardedTestCase):
     def test_complete_idle_config_is_read_once_by_mac_test(self) -> None:
         selected = Path(os.environ["MAC_TEST_CONFIG"])
         _ = write_config_fixture(selected)
-        with mock.patch.object(Path, "read_text", autospec=True, side_effect=Path.read_text) as opened:
+        with mock.patch.object(Path, "open", autospec=True, side_effect=Path.open) as opened:
             _ = mac_test.read_config()
         self.assertEqual([call.args[0] for call in opened.call_args_list], [selected])
 
