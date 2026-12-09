@@ -651,9 +651,8 @@ done
                                   result.process.stdout)
                 else:
                     self.assertEqual(result.process.returncode, 0, result.process.stderr + result.process.stdout)
-                    test_line = ("test: ok — as-built has no package tests" if missing_main else
-                                 "test: skipped — docs-only")
-                    self.assertIn(test_line, result.process.stdout)
+                    # The main change is docs/main.md, so every changed path is a document.
+                    self.assertIn("test: skipped — docs-only", result.process.stdout)
                     tree = self.git("ls-tree", "-r", "--name-only", "HEAD")
                     self.assertIn("docs/as-built/alpha.md", tree)
                     self.assertNotIn("docs/plans/alpha.md", tree)
