@@ -49,7 +49,7 @@ from scripts.build_targets.gate_targets import (
     SSH_CONNECT_TIMEOUT_SECONDS as SSH_CONNECT_TIMEOUT_SECONDS, SSH_OPTIONS as SSH_OPTIONS,
 )
 from scripts.buildlog import machine_facts, sample as machine_sample, store
-from scripts.lib import atomic_file, build_copies, build_folders, cancellation, conf, git_exclude, process_group, process_start
+from scripts.lib import atomic_file, build_copies, build_folders, cancellation, conf, conf_reads, git_exclude, process_group, process_start
 from scripts.lib.process_stat import PROC_ROOT
 from scripts.mac_test import claim_state, eligibility
 from scripts.mac_test.claim_state import (
@@ -4195,6 +4195,9 @@ def run_sandboxed_gate(tmp: Path, jobs: int, request_path: Path, copy: Path, env
         host_root = build_folders.HostGateRoot(root, (info.st_dev, info.st_ino))
         guest_environment = {**environment, "MAC_LINUX_GUEST_GATE_IDENTITY": f"{identity.st_dev}:{identity.st_ino}",
                              "MAC_LINUX_GUEST_GATE_ROOT": host_root.text()}
+        # The sandbox cannot use the caller's config read logs.
+        for name in (conf_reads.CONF_INPUT_SCOPE, conf_reads.CONF_READ_LOG, conf_reads.CONF_SHIFT_READ_LOG):
+            _ = guest_environment.pop(name, None)
         read_fd, write_fd = os.pipe()
         with os.fdopen(read_fd, 'rb') as incoming, os.fdopen(write_fd, 'wb') as outgoing:
             command = gate_entry_command(jobs, Path(__file__).resolve(), request_path, write_fd)
