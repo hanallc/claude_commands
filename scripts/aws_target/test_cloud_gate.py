@@ -964,6 +964,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
     def test_live_launch_uses_a_zone_refusal_added_during_the_journal_read(self) -> None:
         self.reserve_gate_for_ranking()
         override_fixture_settings(self.root / 'cloud_gate.conf', 'machines=m7a.8xlarge cpu 32')
+        refused_at = self.now
         path = self.book.launch_history_path
         store.append_line(path, {'time': self.now - 1, 'result': 'refused'})
         journal = path.stat()
@@ -975,7 +976,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
             status = fstat(fd)
             if not appended and (status.st_dev, status.st_ino) == (journal.st_dev, journal.st_ino):
                 appended = True
-                store.append_line(path, {'time': self.now, 'result': 'refused',
+                store.append_line(path, {'time': refused_at, 'result': 'refused',
                     'region': 'fixture-region', 'instance_type': 'm7a.8xlarge', 'availability_zone': 'a',
                     'error_code': 'InsufficientInstanceCapacity'})
                 return fstat(fd)
@@ -991,6 +992,11 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
             'Groups': ['fixture-group'], 'AssociatePublicIpAddress': True}])
         saved = cloud_gate.read(self.folder / 'launch.json')
         self.assertEqual([variant['zone'] for variant in ledger.rows(saved, 'variants')], ['b', 'a'])
+        launched, = (row for row in self.book.launches() if row.get('result') == 'launched')
+        seconds = cloud_gate.settings().whole('capacity_pause_first_seconds')
+        self.assertEqual((launched['cheapest_zone'], launched['availability_zone']), ('a', 'b'))
+        self.assertEqual(launched['skipped_capacity_pauses'], [{'region': 'fixture-region', 'instance_type': 'm7a.8xlarge',
+            'availability_zone': 'a', 'pause_seconds': seconds, 'pause_ends_at': refused_at + seconds}])
 
     def test_gate_ranking_refuses_a_replaced_or_shorter_journal(self) -> None:
         path = self.book.launch_history_path
@@ -1805,12 +1811,23 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         with self.assertRaises(subprocess.TimeoutExpired):
             _ = worker.launch(self.folder, self.request, self.deployment)
         saved = cloud_gate.read(self.folder / 'launch.json')
+        size = ledger.text(ledger.mapping(saved['arguments']), 'InstanceType')
+        pair = ledger.text(saved, 'region'), size, ledger.text(saved, 'zone')
+        cloud_gate.append_launch(self.state, {'attempt': 'other', 'time': self.now - 1, 'result': 'refused',
+            'region': pair[0], 'instance_type': pair[1], 'availability_zone': pair[2],
+            'error_code': 'InsufficientInstanceCapacity'}, gate_job=GATE_JOB_NOT_RECORDED)
         with mock.patch.object(worker, 'live_spot_prices', side_effect=AssertionError('The resume must not read prices')):
             self.assertEqual(worker.launch(self.folder, self.request, self.deployment), 'i-fixture')
         current = cloud_gate.read(self.folder / 'launch.json')
         self.assertEqual(current['variants'], saved['variants'])
         self.assertEqual(current['spot_price_reads'], saved['spot_price_reads'])
-        self.assertEqual(self.book.launches()[0]['spot_price_reads'], saved['spot_price_reads'])
+        launched, = (row for row in self.book.launches() if row.get('result') == 'launched')
+        for key in ('spot_price_reads', 'cheapest_zone', 'skipped_capacity_pauses'):
+            self.assertEqual(launched[key], saved[key])
+        self.assertEqual(launched['launched_at'], current['launched_at'])
+        history = run_cost.read_placement_run_history(
+            self.state, self.now, cloud_gate.settings(), conf.read(self.settings), worker.api.region)
+        self.assertIn(pair, history.capacity_pauses)
 
     def test_region_maps_refuse_a_negative_number(self) -> None:
         path = self.root / 'cloud_gate.conf'
@@ -1917,6 +1934,9 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         launch, = self.fake.launches
         interface, = ledger.rows(launch, 'NetworkInterfaces')
         self.assertEqual((launch['InstanceType'], interface['SubnetId']), (variant.instance_type, variant.subnet_id))
+        launched, = (row for row in self.book.launches() if row.get('result') == 'launched')
+        self.assertEqual((launched['cheapest_zone'], launched['availability_zone']), (variant.zone, variant.zone))
+        self.assertEqual(launched['skipped_capacity_pauses'], [])
 
     def test_live_gate_offers_skip_a_spot_interruption_zone_until_the_cooldown_ends(self) -> None:
         worker, variants = self.steering_fixture()

@@ -1,7 +1,7 @@
 """Measure finished cloud gate runs and their billed cost by machine type and kind."""
 from __future__ import annotations
 
-from collections import Counter, defaultdict, deque
+from collections import Counter, defaultdict
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, field
@@ -82,8 +82,6 @@ def scopes() -> tuple[RunScope, ...]:
             RunScope('test-affected', 'Targeted runs', 'targeted test', ('test-affected',)),
             RunScope('both', 'Both', 'run', KINDS))
 
-# AWS had no Spot box for this type and zone at this price.
-ZONE_REFUSALS = frozenset({'InsufficientInstanceCapacity', 'InsufficientSpotCapacity', 'SpotMaxPriceTooLow'})
 # The region has no Spot quota room.
 QUOTA_REFUSALS = frozenset({'MaxSpotInstanceCountExceeded', 'VcpuLimitExceeded'})
 
@@ -517,9 +515,15 @@ def current_zone_prices(directory: Path, now: float, max_age: int) -> dict[tuple
 
 
 @dataclass(frozen=True)
+class CapacityPause:
+    seconds: int
+    ends_at: float
+
+
+@dataclass(frozen=True)
 class PlacementRunHistory:
     """Zone cooldowns and run evidence for placement."""
-    cooling_zones: frozenset[tuple[str, str, str]]
+    capacity_pauses: Mapping[ledger.GateCapacityPair, CapacityPause]
     interrupted_zones: frozenset[tuple[str, str]]
     run_history: GateRunHistory
 
@@ -551,39 +555,18 @@ def finished_runs_by_type(history: GateRunHistory, mode: str) -> Counter[str]:
     return Counter(run.instance_type for run in history.report.runs if run.mode == mode)
 
 
-def _placement_cooldowns(journal: ledger.GateLaunchHistory, now: float, first: int, maximum: int
-                         ) -> tuple[frozenset[tuple[str, str, str]], frozenset[tuple[str, str]]]:
-    """Find paused pairs and zones with a recent Spot interruption."""
+def _capacity_pauses(journal: ledger.GateLaunchHistory, now: float, first: int, maximum: int
+                     ) -> dict[ledger.GateCapacityPair, CapacityPause]:
+    """Find active pauses without scanning older refusals."""
     first = min(first, maximum)
-    refusal_limit = 1 + ((maximum - 1) // first).bit_length()
-    history_seconds = maximum * (refusal_limit - 1)
-    refusals: dict[tuple[str, str, str], deque[float]] = {}
-    interrupted: set[tuple[str, str]] = set()
-    for at, row in journal.time_window(now - maximum - history_seconds, now):
-        result = row.get('result')
-        region = str(row.get('region', ''))
-        zone = str(row.get('availability_zone', ''))
-        if result == SPOT_INTERRUPTED_RESULT and at >= now - maximum:
-            interrupted.add((region, zone))
-        key = (region, str(row.get('instance_type', '')), zone)
-        if not all(key):
-            continue
-        if result == 'launched':
-            _ = refusals.pop(key, None)
-        elif result == 'refused' and row.get('error_code') in ZONE_REFUSALS:
-            if key not in refusals:
-                refusals[key] = deque(maxlen=refusal_limit)
-            refusals[key].append(at)
-
-    paused: set[tuple[str, str, str]] = set()
-    for key, times in refusals.items():
-        latest = times[-1]
-        # Use the latest refusal time so the pause cannot shrink while it is active.
-        count = sum(at >= latest - history_seconds for at in times)
-        seconds = min(maximum, first << (count - 1))
-        if now < latest + seconds:
-            paused.add(key)
-    return frozenset(paused), frozenset(interrupted)
+    max_doublings = ((maximum - 1) // first).bit_length()
+    pauses: dict[ledger.GateCapacityPair, CapacityPause] = {}
+    for pair, latest, count in journal.capacity_refusal_streaks(now - maximum, now):
+        seconds = min(maximum, first << min(count - 1, max_doublings))
+        ends_at = latest + seconds
+        if now < ends_at:
+            pauses[pair] = CapacityPause(seconds, ends_at)
+    return pauses
 
 
 def read_placement_run_history(source: Path | ledger.GateLaunchHistory, now: float, values: conf.ConfigRead,
@@ -600,9 +583,12 @@ def read_placement_run_history(source: Path | ledger.GateLaunchHistory, now: flo
         rows = journal.window(start.timestamp(), end.timestamp())
         history = _gate_history(rows, journal.launches, start, end, home)
         _run_history_cache.last = _RunHistoryRead(journal, span, home, history)
-    zones, interrupted = _placement_cooldowns(journal, now, values.whole('capacity_pause_first_seconds'),
-                                              values.whole('capacity_cooldown_seconds'))
-    return PlacementRunHistory(zones, interrupted, history)
+    maximum = values.whole('capacity_cooldown_seconds')
+    pauses = _capacity_pauses(journal, now, values.whole('capacity_pause_first_seconds'), maximum)
+    interrupted = frozenset((str(row.get('region', '')), str(row.get('availability_zone', '')))
+                            for _, row in journal.time_window(now - maximum, now)
+                            if row.get('result') == SPOT_INTERRUPTED_RESULT)
+    return PlacementRunHistory(pauses, interrupted, history)
 
 
 def deployed_gate_prices(
@@ -776,7 +762,7 @@ def _gate_history(rows: Iterable[tuple[float, Mapping[str, object]]],
                 by_region[outcome_key].append(box)
                 by_type[str(size), mode].append(box)
                 by_mode[mode].append(box)
-        elif result == 'refused' and row.get('error_code') in ZONE_REFUSALS | QUOTA_REFUSALS:
+        elif result == 'refused' and row.get('error_code') in ledger.GATE_ZONE_REFUSALS | QUOTA_REFUSALS:
             refused[key] += 1
     waits: list[Decimal] = []
     for events in attempts.values():

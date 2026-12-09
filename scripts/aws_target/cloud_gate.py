@@ -348,7 +348,7 @@ def availability(mode: gate.SuiteMode = gate.SuiteMode.GATE, daily_limit: DailyL
                  and not fit.full and not fit.recently_refused]
         if not ready:
             return Unavailable('No gate variant has current Spot quota room')
-        if all((variant.region, variant.instance_type, variant.zone) in history.cooling_zones
+        if all((variant.region, variant.instance_type, variant.zone) in history.capacity_pauses
                or (variant.region, variant.zone) in history.interrupted_zones for variant in ready):
             return Unavailable('All gate variants with Spot quota room are in a zone cooldown')
         proposed = replace(ledger.gate_booking(values, 'placement-preview', now, now + values.whole('lifetime_minutes') * 60),
@@ -1414,7 +1414,8 @@ class GateWorker:
 
     def record_launch(self, request: dict[str, object], size: str, zone: str,
                       result: Literal['launched', 'refused', 'finished', 'expired'],
-                      reason: str = '', *, gate_s: float = 0) -> None:
+                      reason: str = '', *, gate_s: float = 0, launch: dict[str, object] | None = None,
+                      launched_at: float | None = None) -> None:
         error_code = launch_error_code(reason)
         now = self.clock()
         row: dict[str, object] = {'time': now, 'attempt': request['attempt'], 'instance_type': size,
@@ -1427,6 +1428,10 @@ class GateWorker:
             row['gate_s'] = gate_s
         else:
             row.update({'availability_zone': zone, 'error_code': error_code, 'reason': reason})
+        if launch is not None:
+            row.update({key: launch[key] for key in ('cheapest_zone', 'skipped_capacity_pauses') if key in launch})
+        if launched_at is not None:
+            row['launched_at'] = launched_at
         self.append_launch_event(request, row)
         if result == 'refused':
             if error_code in run_cost.QUOTA_REFUSALS and not self.cpu_trial_type:
@@ -1487,7 +1492,8 @@ class GateWorker:
                       outside_daily_limit: bool = False,
                       request_expiry: int | None = None,
                       live_policy: SpotPolicy | None = None,
-                      deferred_cooldowns: list[GateLaunchVariant] | None = None) -> list[GateLaunchVariant]:
+                      deferred_cooldowns: list[GateLaunchVariant] | None = None,
+                      launch_placements: dict[GateLaunchVariant, dict[str, object]] | None = None) -> list[GateLaunchVariant]:
         """Prefer available capacity, then a type with few runs, then the lowest Spot USD per hour, then the type order.
 
         A type with fewer than min_runs_per_instance_type finished runs of this kind in run_cost_days comes first, so
@@ -1506,7 +1512,7 @@ class GateWorker:
                       reader.read_ranking_launch_history(request_expiry, self.clock))
         now = self.clock()
         history = run_cost.read_placement_run_history(source, now, values, policy, self.api.region)
-        zones = history.cooling_zones
+        pauses = history.capacity_pauses
         cap = values.whole('max_gate_minutes')
         evidence = history.run_history.evidence
         eligibility = run_cost.gate_variant_eligibility(variants, evidence, mode, max_gate_minutes=cap)
@@ -1529,16 +1535,26 @@ class GateWorker:
                                      max_age=max_age, cooldown=cooldown)
         if live_policy is not None:
             live = {(row.region, row.instance_type, row.zone): row.usd_per_hour for row in live_prices}
-            prices = run_cost.deployed_gate_prices(eligible, live)
-            offers = (variant for variant in prices if not quotas.fit(variant, values).full)
-            ranked = machines.ranked_offers(offers, live_policy.types, live_policy.cap,
+            prices = run_cost.deployed_gate_prices(variants, live)
+            ranked = machines.ranked_offers(prices, live_policy.types, live_policy.cap,
                 instance_type=lambda variant: variant.instance_type, price=prices.__getitem__)
+            allowed = set(eligible)
             ready: list[GateLaunchVariant] = []
             paused: list[GateLaunchVariant] = []
+            skipped: dict[ledger.GateCapacityPair, dict[str, object]] = {}
             for variant in ranked:
-                if (variant.region, variant.instance_type, variant.zone) in zones:
+                if variant not in allowed or quotas.fit(variant, values).full:
+                    continue
+                pair = variant.region, variant.instance_type, variant.zone
+                pause = pauses.get(pair)
+                if launch_placements is not None:
+                    launch_placements[variant] = {'cheapest_zone': ranked[0].zone,
+                        'skipped_capacity_pauses': [] if pause else list(skipped.values())}
+                if pause is not None:
                     print(f'Cloud gate tries {variant.instance_type} in {variant.zone} last during the capacity pause.',
                           flush=True)
+                    skipped[pair] = {'region': variant.region, 'instance_type': variant.instance_type,
+                        'availability_zone': variant.zone, 'pause_seconds': pause.seconds, 'pause_ends_at': pause.ends_at}
                     paused.append(variant)
                 else:
                     ready.append(variant)
@@ -1548,7 +1564,7 @@ class GateWorker:
         def capacity_order(variant: GateLaunchVariant) -> tuple[bool, bool, bool, bool]:
             key = (variant.region, variant.instance_type, variant.zone)
             fit = quotas.fit(variant)
-            return fit.recently_refused, fit.full, key in zones, type_runs[variant.instance_type] >= min_runs
+            return fit.recently_refused, fit.full, key in pauses, type_runs[variant.instance_type] >= min_runs
         zone_prices = run_cost.current_zone_prices(self.book.directory, now, max_age)
         zone_prices.update({(row.region, row.instance_type, row.zone): row.usd_per_hour for row in live_prices})
         prices = run_cost.deployed_gate_prices(eligible, zone_prices)
@@ -1604,8 +1620,8 @@ class GateWorker:
         instance = ledger.text(instances[0], 'InstanceId')
         self.size_vcpus = ledger.gate_vcpus(size)
         self.price_read_evidence = ledger.rows(launch, 'spot_price_reads') if 'spot_price_reads' in launch else ()
-        self.record_launch(request, size, self.box_zone, 'launched')
         launch_time = instances[0].get('LaunchTime')
+        self.record_launch(request, size, self.box_zone, 'launched', launch=launch, launched_at=launch_epoch(launch_time))
         save_launched_instance(path, launch, instance, launch_time)
         self.book.resolve_gate(attempt, ledger.GateRunning(instance), instance_type=size)
         if observation := runtime_observation(instances[0], int(self.clock())):
@@ -1672,8 +1688,9 @@ class GateWorker:
         live_prices = [price for reading in readings if reading.used for price in reading.prices]
         history_mode = CPU_TRIAL_MODE if self.cpu_trial_type else mode
         deferred_cooldowns: list[GateLaunchVariant] = []
+        launch_placements: dict[GateLaunchVariant, dict[str, object]] = {}
         eligible = self.rank_variants(candidates, history_mode, live_prices, request_expiry=expires,
-                                      live_policy=offer_policy, deferred_cooldowns=deferred_cooldowns)
+            live_policy=offer_policy, deferred_cooldowns=deferred_cooldowns, launch_placements=launch_placements)
         if not eligible:
             self.book.resolve_gate(attempt, ledger.GateAbsent(int(self.clock())))
             if self.clock() >= expires:
@@ -1805,7 +1822,8 @@ class GateWorker:
                 arguments['ImageId'] = ledger.text(regional, 'image')
             launch = {**saved_order, 'variant': offset, 'region': self.box_region, 'zone': zone, 'gate_time_limit_s': seconds,
                       'gate_time_limit_factor': factor, 'source_commit': links['commit'], 'source_tree': links['tree'],
-                      'arguments': {'ClientToken': arguments['ClientToken'], 'InstanceType': size}}
+                      'arguments': {'ClientToken': arguments['ClientToken'], 'InstanceType': size},
+                      **launch_placements[variant]}
             if self.cpu_trial_type and (price := offer_prices.get((variant.region, size, zone))) is not None:
                 launch[CPU_TRIAL_OFFER_RATE] = str(price)
             api = self.regional_api(self.box_region)
@@ -1873,7 +1891,7 @@ class GateWorker:
                                 raise subprocess.TimeoutExpired('ec2 run-instances', error.timeout) from None
                             except subprocess.CalledProcessError as error:
                                 raise subprocess.CalledProcessError(error.returncode, 'ec2 run-instances') from None
-                            self.record_launch(request, size, zone, 'launched')
+                            self.record_launch(request, size, zone, 'launched', launch=launch)
                             instances = ledger.rows(reply, 'Instances')
                             if len(instances) != 1:
                                 raise AwsUnavailable('The launch reply has no unique instance')

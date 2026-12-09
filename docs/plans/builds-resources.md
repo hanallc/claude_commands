@@ -2850,7 +2850,7 @@ Held by builds 2026-11-18 01:2x EST: about 1% of the wait. Tonight 16 Hana nexte
 #### As-built
 
 - A Spot quota refusal applies to one quota class in a region.
-- List 2623 sets a capacity pause for each machine type and zone. The pause doubles with each refusal in the recent streak.
+- List 2623 sets a capacity pause for each machine type and zone. The pause doubles with each refusal since the last launch.
 - The pause starts at `capacity_pause_first_seconds` and stops growing at `capacity_cooldown_seconds`. A successful launch resets the streak.
 - `cloud_gate.rank_variants` counts a region as full when our live gate vCPUs plus the variant exceed the quota snapshot for the variant's class. `ledger.spot_quota_class` takes the class from the instance family: Standard, G and VT, or P.
 - A quota refusal saves `GateQuotaRefusal` with our live vCPU count and the time. `GateQuotaRefusal.is_active` is the one rule: the region ranks last until our count drops or the cooldown ends. A saved mark without a time reads as expired.

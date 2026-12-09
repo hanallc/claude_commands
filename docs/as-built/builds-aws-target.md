@@ -1294,12 +1294,16 @@ Missing or stale prices follow fresh prices.
 The launch worker ranks fresh offers by price and skips offers that this launch already tried.
 `InsufficientInstanceCapacity`, `InsufficientSpotCapacity`, and `SpotMaxPriceTooLow` affect one region, type, and zone.
 `capacity_pause_first_seconds=60` sets the first pause for that pair.
-Each refusal in the recent streak doubles the pause, up to `capacity_cooldown_seconds=1800`.
+Each refusal since the last launch doubles the pause, up to `capacity_cooldown_seconds=1800`.
 A successful launch in the same pair clears the pause and resets the streak.
 Paused offers keep their price order at the end of the list.
 An offer returns to its usual price order when its pause ends.
-Placement reads journal rows in time order to find pauses.
-The read window is the maximum pause times the number of refusals needed to reach it.
+The launch index counts refusals after the last launch without reading older journal rows during ranking.
+The index ignores repeated launch records for an attempt. A recovery uses the EC2 launch time when available.
+Each start in this launch worker saves `cheapest_zone` from the live offers within the price cap.
+The journal saves the selected zone in `availability_zone`.
+`skipped_capacity_pauses` lists the pairs that ranked ahead by price and were skipped due to a pause.
+Each entry includes `pause_seconds` and `pause_ends_at` as Unix seconds for the end time.
 
 The worker records one cooldown per attempt when EC2 reports a Spot stop code.
 During polling, the worker uses the first Spot stop code that EC2 reports.

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from bisect import bisect_left, bisect_right
+from collections import defaultdict
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import CancelledError
 from contextlib import closing, contextmanager, suppress
@@ -50,6 +51,10 @@ ChargeKind = Literal["instance", "fixed", "explorer", "reconciliation", "transfe
 
 LEDGER_VERSION = 2
 LAUNCH_JOURNAL_LOCK = "cloud-gate-launches.lock"
+GATE_ZONE_REFUSALS = frozenset({'InsufficientInstanceCapacity', 'InsufficientSpotCapacity', 'SpotMaxPriceTooLow'})
+
+type GateCapacityPair = tuple[str, str, str]
+type _GateCapacityEvent = tuple[GateCapacityPair, Literal['launched', 'refused']]
 
 
 @dataclass(frozen=True)
@@ -4777,6 +4782,7 @@ class GateLaunchHistory:
     records: tuple[Mapping[str, object], ...]
     launches: Mapping[str, Mapping[str, object]]
     _by_time: tuple[tuple[float, int], ...]
+    _capacity_times: Mapping[_GateCapacityEvent, tuple[tuple[float, int], ...]]
 
     def window(self, since: float, through: float) -> list[tuple[float, Mapping[str, object]]]:
         """Return the closed time window in journal order."""
@@ -4797,12 +4803,29 @@ class GateLaunchHistory:
         """Return the time index bounds of the rows timed in [since, before). Equal bounds mean the same rows."""
         return bisect_left(self._by_time, (since, -1)), bisect_left(self._by_time, (before, -1))
 
+    def capacity_refusal_streaks(self, since: float, through: float) -> Iterator[tuple[GateCapacityPair, float, int]]:
+        """Count refusals since the last launch for pairs with a recent refusal."""
+        end = through, len(self.records)
+        for (pair, result), refusals in self._capacity_times.items():
+            if result != 'refused':
+                continue
+            last = bisect_right(refusals, end)
+            if not last or refusals[last - 1][0] < since:
+                continue
+            launches = self._capacity_times.get((pair, 'launched'), ())
+            launch = bisect_right(launches, end)
+            first = bisect_right(refusals, launches[launch - 1], hi=last) if launch else 0
+            if last > first:
+                yield pair, refusals[last - 1][0], last - first
+
     def with_appended_rows(self, rows: tuple[dict[str, object], ...]) -> GateLaunchHistory:
         """Index the new rows and keep the original snapshot available."""
         indexed = _launch_index(rows, self.index)
         launches = dict(self.launches)
         records: list[Mapping[str, object]] = []
         by_time: list[tuple[float, int]] = []
+        capacity_times = dict(self._capacity_times)
+        new_capacity_times: defaultdict[_GateCapacityEvent, list[tuple[float, int]]] = defaultdict(list)
         for position, row in enumerate(rows, len(self.records)):
             view = _LaunchRowView.from_row(row)
             records.append(view)
@@ -4810,15 +4833,30 @@ class GateLaunchHistory:
                 at = float(str(row['time']))
             except (ValueError, KeyError):
                 continue
-            if row.get('result') == 'launched':
-                launches[str(row.get('attempt', ''))] = view
+            result = row.get('result')
+            attempt = str(row.get('attempt', ''))
+            duplicate_launch = bool(attempt) and attempt in launches
+            if result == 'launched':
+                launches[attempt] = view
             if not isnan(at):
                 by_time.append((at, position))
+            pair = str(row.get('region', '')), str(row.get('instance_type', '')), str(row.get('availability_zone', ''))
+            if not isfinite(at) or not all(pair):
+                continue
+            if result == 'launched' and not duplicate_launch:
+                launched_at = row.get('launched_at')
+                if isinstance(launched_at, (int, float)) and isfinite(launched_at):
+                    at = launched_at
+                new_capacity_times[pair, 'launched'].append((at, position))
+            elif result == 'refused' and isinstance(code := row.get('error_code'), str) and code in GATE_ZONE_REFUSALS:
+                new_capacity_times[pair, 'refused'].append((at, position))
+        for event, times in new_capacity_times.items():
+            capacity_times[event] = tuple(sorted((*capacity_times.get(event, ()), *times)))
         return GateLaunchHistory(indexed, (*self.records, *records), MappingProxyType(launches),
-                                 tuple(sorted((*self._by_time, *by_time))))
+                                 tuple(sorted((*self._by_time, *by_time))), MappingProxyType(capacity_times))
 
 
-_EMPTY_GATE_HISTORY = GateLaunchHistory(_EMPTY_LAUNCH_INDEX, (), MappingProxyType({}), ())
+_EMPTY_GATE_HISTORY = GateLaunchHistory(_EMPTY_LAUNCH_INDEX, (), MappingProxyType({}), (), MappingProxyType({}))
 
 
 @dataclass(frozen=True)
