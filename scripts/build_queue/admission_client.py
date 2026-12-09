@@ -2397,6 +2397,7 @@ class ClientArguments(argparse.Namespace):
     local_reason: str = ""
     mac_only: bool = False
     mac_queue: bool = False
+    needs: list[target_config.StepFact] = []
     pinned_refusals: bool = False
     once: bool = False
     reason: str = ""
@@ -2510,11 +2511,20 @@ def _place_step(args: ClientArguments, output: WaitOutput) -> int:
         # Read the caller's own text before a placement replaces the assignment file.
         identity = replace(local.identity, what=assignment_what(args.assignment_file))
         session = OwningSession(args.session_id) if args.session_id else NoOwningSession()
-        # A Mac-only step is pinned to the Mac, so the routing rule lets a build leave natedev.
+        needs = frozenset(args.needs)
+        mac_only = args.mac_only or target_config.StepFact.MACOS in needs
+        local_reason = args.local_reason or target_config.step_fact_local_reason(needs)
+        gpu_test_targets = tuple(args.gpu_test_targets.split())
+        registry = (conf.read("build_targets") if mac_only or target_config.StepFact.GPU in needs and not gpu_test_targets
+                    else None)
+        if registry is not None and target_config.StepFact.GPU in needs and not gpu_test_targets:
+            gpu_test_targets = target_config.gpu_targets(registry)
+        # A Mac-only step is pinned to the configured macOS target, so the routing rule lets a build leave natedev.
         selection = (step_selection.Pinned(target_config.MAC_TARGET) if args.mac_queue else
                      step_selection.Pinned(args.target) if args.target else
-                     step_selection.Pinned("mac") if args.mac_only else step_selection.ROUTED)
-        routing = (target_config.LocalRequired(args.local_reason) if args.local_reason else
+                     step_selection.Pinned(target_config.macos_target(registry)) if registry is not None and mac_only
+                     else step_selection.ROUTED)
+        routing = (target_config.LocalRequired(local_reason) if local_reason else
                    target_config.LOCAL_CALLER if args.local_only else target_config.ANY_ELIGIBLE_TARGET)
         kind = args.kind or local.profile.step
         if kind == "nextest":
@@ -2526,15 +2536,15 @@ def _place_step(args: ClientArguments, output: WaitOutput) -> int:
             cast(placement.CommandKind, kind), placement_argv, session,
             execution_identity.SourceKeyKnown(args.source_key) if args.source_key else execution_identity.SourceKeyUnavailable("source key is unavailable"),
             routing, selection,
-            writes_tree=args.writes_tree, gpu_test_targets=tuple(args.gpu_test_targets.split()))
-        if args.gpu_test_targets and not constraints.candidates:
+            writes_tree=args.writes_tree, gpu_test_targets=gpu_test_targets)
+        if gpu_test_targets and not constraints.candidates:
             raise ValueError("No configured candidate matches gpu_test_targets")
         constraints = replace(constraints, cargo_folder=cargo_folder)
         if args.target == "hana-gpu" and args.region:
             from scripts.aws_target.gate_pin import gate_pin
 
             constraints = replace(constraints, hana_gpu_region=gate_pin("", args.region).region)
-        if args.mac_only and not args.writes_tree:
+        if mac_only and not args.writes_tree:
             constraints = replace(constraints, selection=placement.MacOnlyHost())
         prerequisite = (placement.TokenRequired(placement.TokenReadinessUnchecked())
                         if args.token in TOKEN_REQUIRED_CHOICES and args.once and not already_queued else
@@ -2548,8 +2558,8 @@ def _place_step(args: ClientArguments, output: WaitOutput) -> int:
             purpose=placement.SpeculativeCopy(args.parent_episode, args.call_started)
                 if args.parent_episode else placement.NormalStep(),
             route=constrained_step_route(target_config.step_route(
-                local=args.local_only, mac_only=args.mac_only, target=args.target,
-                writes_tree=args.writes_tree, local_reason=args.local_reason, mac_queue=args.mac_queue), constraints))
+                local=args.local_only, mac_only=mac_only, target=args.target,
+                writes_tree=args.writes_tree, local_reason=local_reason, mac_queue=args.mac_queue), constraints))
         if _PLACEMENT_STARTUP_LOCK is not None:
             # Load the dependencies of cancellation, socket lookup, and estimate refresh.
             for module in ("scripts.build_queue.admission_protocol", "scripts.build_hold.override_guard",
@@ -2624,7 +2634,7 @@ def _place_step(args: ClientArguments, output: WaitOutput) -> int:
             if args.pinned_refusals:
                 pinned_refusal_reported = True
                 return _print_placement_refusal(reason)
-            if args.mac_only:
+            if args.mac_only or target_config.StepFact.MACOS in args.needs:
                 print("refused\t" + reason)
             else:
                 print(wire.encode_reply(answer), end="")
@@ -2691,6 +2701,9 @@ def main(argv: list[str] | None = None) -> int:
     _ = placement_parser.add_argument("--local-only", action="store_true")
     _ = placement_parser.add_argument("--local-reason", default=os.environ.get("BUILD_QUEUE_LOCAL_REASON", ""))
     _ = placement_parser.add_argument("--mac-only", action="store_true")
+    # A step fact names what the step needs, not a machine; the queue derives the place (List 2602).
+    _ = placement_parser.add_argument("--needs", action="append", type=target_config.StepFact,
+                                      choices=tuple(target_config.StepFact), default=[])
     # mac_queue_run.py: the Mac queue route, pinned to the Mac target (List 845).
     _ = placement_parser.add_argument("--mac-queue", action="store_true")
     _ = placement_parser.add_argument("--once", action="store_true")

@@ -104,6 +104,8 @@ class ProviderConfiguration:
     files: dict[Path, conf.ConfigurationBytes | OSError] = field(default_factory=dict)
     targets: dict[str, target_config.Target | records.UnregisteredTarget | conf.Unusable] = field(default_factory=dict)
     generations: dict[tuple[str, placement.ProviderSettings], str] = field(default_factory=dict)
+    # The live fixed eligibility of each waiting request, read once per pass (List 2602).
+    fixed_eligibility: dict[str, dict[str, placement.AllowedHost | placement.FixedExclusion]] = field(default_factory=dict)
 
     def registered_target(self, name: str) -> target_config.Target | records.UnregisteredTarget:
         if name not in self.targets:
@@ -3209,7 +3211,7 @@ class AdmissionServer:
         self.job_start_reader: Callable[[wire.Owner], records.CiJobStart] = (job_start_reader if job_start_reader is not None
             else lambda owner: ci_job_start.read_queue_job_start(owner.pid, owner.start_time, proc.path))
         self.fault: Callable[[str], None] = fault
-        # List 845: a request that names machines needs a showrunner session on the peer's process chain.
+        # List 845: a request that names machines needs a producer session on the peer's process chain.
         self.caller_role: Callable[[int], named_machines.CallerRole] = (caller_role if caller_role is not None
             else lambda pid: named_machines.local_caller_role(pid, proc.path))
         # A Mac queue route passes List 845 only from the nightly service with this tree's mac_queue_run.py on the chain.
@@ -7720,14 +7722,19 @@ done
         result: list[placement.CandidateEligibility] = []
         local_holder: placement.ResourceHolder = placement.ResourceHolderUnknown()
         provider_holders: dict[placement.PlacementDestination, placement.ResourceHolder] = {}
+        current = self._current_fixed_eligibility(request)
         for candidate in request.constraints.candidates:
             destination = candidate.destination
             permitted: placement.HostEligibility = candidate.eligibility
+            # A waiting step keeps the set of places; their fixed eligibility comes from the live configuration.
+            if (destination.provider != "scaler" and isinstance(candidate.settings, placement.ConfiguredProviderSettings)
+                    and (live := current.get(destination.target)) is not None):
+                permitted = live
             selection = request.constraints.selection
             retry = self._target_retry(request, destination, keys)
             if isinstance(selection, placement.PinnedHost) and selection.target != destination.target:
                 permitted = placement.FixedExclusion("another target is pinned")
-            elif isinstance(selection, placement.MacOnlyHost) and destination.target != "mac":
+            elif isinstance(selection, placement.MacOnlyHost) and destination.provider != "mac":
                 permitted = placement.FixedExclusion("only the Mac is selected")
             elif isinstance(retry, placement.EvidenceNeeded):
                 permitted = retry
@@ -7803,6 +7810,17 @@ done
                     _ = self.mac_linux_read_deadlines.pop(pair, None)
             result.append(placement.CandidateEligibility(destination, permitted))
         return self._aws_first(request, tuple(result)), local_holder, provider_holders
+
+    @staticmethod
+    def _current_fixed_eligibility(request: wire.PlacementRequest
+                                   ) -> dict[str, placement.AllowedHost | placement.FixedExclusion]:
+        """Read each target's fixed eligibility from the live configuration once per pass (List 2602)."""
+        cache = _provider_configuration().fixed_eligibility
+        if (current := cache.get(request.episode)) is None:
+            from scripts.build_targets.build_targets import current_fixed_eligibility
+
+            current = cache[request.episode] = current_fixed_eligibility(request.constraints, request.route)
+        return current
 
     @staticmethod
     def _current_gate_targets(request: wire.PlacementRequest) -> wire.PlacementRequest:
@@ -9862,7 +9880,7 @@ done
         return [self._placement_status(assignment, check_lifetime=False)]
 
     def _named_machine_refusal(self, request: wire.Request, connection: Connection | NoConnection) -> str:
-        """Refuse named machines unless the peer's process chain proves a showrunner session."""
+        """Refuse named machines unless the peer's process chain proves a producer session."""
         if isinstance(connection, NoConnection) or not (machines := named_machines.requested_machines(request)):
             return ""
         pid, _, _ = struct.unpack("3i", connection.socket.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
@@ -9870,7 +9888,7 @@ done
                 and self.mac_queue_caller(pid)):
             return ""
         role = self.caller_role(pid)
-        return named_machines.refusal(machines, role) if isinstance(role, named_machines.NotShowrunner) else ""
+        return named_machines.refusal(machines, role) if isinstance(role, named_machines.NotProducer) else ""
 
     def _authorize(self, request: wire.Request, uid: int) -> str:
         if isinstance(request, (status_wire.PlacementStatusRequest, status_wire.ParentGateTargets)):

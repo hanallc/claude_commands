@@ -1,4 +1,4 @@
-"""List 845: only a showrunner session can ask the queue for a run on named machines."""
+"""List 845, List 2602: only a producer session can ask the queue for a run on named machines."""
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
@@ -21,7 +21,7 @@ from scripts.build_queue.queue_fixture import write_process
 from scripts.build_targets import target_config
 from scripts.production import staff
 
-SHOWRUNNER_SESSION = str(uuid.UUID(int=1))
+PRODUCER_SESSION = str(uuid.UUID(int=1))
 UNIT_SESSION = str(uuid.UUID(int=2))
 UNKNOWN_SESSION = str(uuid.UUID(int=3))
 # Fixture pids sit far above a live pid range, so no real relay or process matches them.
@@ -37,7 +37,9 @@ def staff_row(kind: staff.Kind, name: str, session: str) -> staff.StaffRow:
                           current_session=staff.StaffId(session))
 
 
-ROWS = {SHOWRUNNER_SESSION: staff_row("showrunner", "builds", SHOWRUNNER_SESSION),
+SHOWRUNNER_SESSION = str(uuid.UUID(int=4))
+ROWS = {PRODUCER_SESSION: staff_row("producer", "bob", PRODUCER_SESSION),
+        SHOWRUNNER_SESSION: staff_row("showrunner", "builds", SHOWRUNNER_SESSION),
         UNIT_SESSION: staff_row("unit", "verify", UNIT_SESSION)}
 OWNERS = {str(row.id): row for row in ROWS.values()}
 
@@ -86,37 +88,43 @@ class CallerRoleTests(unittest.TestCase):
         (folder / "sessions").mkdir()
         return ProcessChain(folder / "proc", folder / "sessions")
 
-    def test_a_showrunner_session_on_the_chain_is_proved(self) -> None:
+    def test_a_producer_session_on_the_chain_is_proved(self) -> None:
         chain = self.chain()
-        chain.claude(SHOWRUNNER_SESSION)
+        chain.claude(PRODUCER_SESSION)
         write_process(chain.proc, SHELL_PID, parent=CLAUDE_PID, name="zsh")
         write_process(chain.proc, TOOL_PID, parent=SHELL_PID, name="python3")
-        self.assertEqual(chain.role(TOOL_PID), named_machines.ShowrunnerCaller("builds"))
+        self.assertEqual(chain.role(TOOL_PID), named_machines.ProducerCaller("bob"))
 
     def test_a_unit_session_is_named_by_kind_and_name(self) -> None:
         chain = self.chain()
         chain.claude(UNIT_SESSION)
         write_process(chain.proc, TOOL_PID, parent=CLAUDE_PID, name="python3")
-        self.assertEqual(chain.role(TOOL_PID), named_machines.NotShowrunner("the unit verify"))
+        self.assertEqual(chain.role(TOOL_PID), named_machines.NotProducer("the unit verify"))
 
-    def test_a_codex_worker_below_a_showrunner_is_refused(self) -> None:
+    def test_a_showrunner_session_is_not_a_producer(self) -> None:
         chain = self.chain()
         chain.claude(SHOWRUNNER_SESSION)
+        write_process(chain.proc, TOOL_PID, parent=CLAUDE_PID, name="python3")
+        self.assertEqual(chain.role(TOOL_PID), named_machines.NotProducer("the showrunner builds"))
+
+    def test_a_codex_worker_below_a_producer_is_refused(self) -> None:
+        chain = self.chain()
+        chain.claude(PRODUCER_SESSION)
         write_process(chain.proc, CODEX_PID, parent=CLAUDE_PID, name="codex-code-mode")
         write_process(chain.proc, TOOL_PID, parent=CODEX_PID, name="python3")
-        self.assertEqual(chain.role(TOOL_PID), named_machines.NotShowrunner("a Codex worker"))
+        self.assertEqual(chain.role(TOOL_PID), named_machines.NotProducer("a Codex worker"))
 
     def test_a_detached_run_is_proved_by_its_run_record(self) -> None:
-        builds = str(ROWS[SHOWRUNNER_SESSION].id)
+        bob = str(ROWS[PRODUCER_SESSION].id)
         verify = str(ROWS[UNIT_SESSION].id)
         cases: dict[str, tuple[str, int, str, named_machines.CallerRole]] = {
-            "a showrunner run": (builds, SUPERVISOR_PID, "700", named_machines.ShowrunnerCaller("builds")),
-            "a unit run": (verify, SUPERVISOR_PID, "700", named_machines.NotShowrunner("the unit verify")),
+            "a producer run": (bob, SUPERVISOR_PID, "700", named_machines.ProducerCaller("bob")),
+            "a unit run": (verify, SUPERVISOR_PID, "700", named_machines.NotProducer("the unit verify")),
             "no staff row": (str(uuid.UUID(int=9)), SUPERVISOR_PID, "700",
-                             named_machines.NotShowrunner("a detached run with no staff row")),
-            "a record of another supervisor": (builds, SUPERVISOR_PID + 1, "700", named_machines.NotShowrunner(
+                             named_machines.NotProducer("a detached run with no staff row")),
+            "a record of another supervisor": (bob, SUPERVISOR_PID + 1, "700", named_machines.NotProducer(
                 "a detached run whose supervisor is not on its process chain")),
-            "a reused supervisor pid": (builds, SUPERVISOR_PID, "999", named_machines.NotShowrunner(
+            "a reused supervisor pid": (bob, SUPERVISOR_PID, "999", named_machines.NotProducer(
                 "a detached run whose supervisor is not on its process chain")),
         }
         chain = self.chain()
@@ -174,18 +182,18 @@ class CallerRoleTests(unittest.TestCase):
     def test_no_proof_is_refused(self) -> None:
         cases = {
             "no staff row": (UNKNOWN_SESSION, "500", "cli", "a session with no staff row"),
-            "a reused pid": (SHOWRUNNER_SESSION, "999", "cli", "no Claude session on its process chain"),
-            "a headless run": (SHOWRUNNER_SESSION, "500", "sdk-cli", "no Claude session on its process chain"),
+            "a reused pid": (PRODUCER_SESSION, "999", "cli", "no Claude session on its process chain"),
+            "a headless run": (PRODUCER_SESSION, "500", "sdk-cli", "no Claude session on its process chain"),
         }
         chain = self.chain()
         for label, (session, record_start, entrypoint, reason) in cases.items():
             with self.subTest(label):
                 chain.claude(session, record_start=record_start, entrypoint=entrypoint)
                 write_process(chain.proc, TOOL_PID, parent=CLAUDE_PID, name="python3")
-                self.assertEqual(chain.role(TOOL_PID), named_machines.NotShowrunner(reason))
+                self.assertEqual(chain.role(TOOL_PID), named_machines.NotProducer(reason))
         with self.subTest("a gone process"):
             self.assertEqual(chain.role(TOOL_PID + 1),
-                             named_machines.NotShowrunner("a process that is gone or unreadable"))
+                             named_machines.NotProducer("a process that is gone or unreadable"))
 
 
 @dataclass
@@ -224,7 +232,7 @@ class ServiceCase:
 
 
 def named_refusals(replies: list[wire.Reply]) -> list[str]:
-    return [reply.reason for reply in replies if isinstance(reply, wire.Refused) and "needs a showrunner" in reply.reason]
+    return [reply.reason for reply in replies if isinstance(reply, wire.Refused) and "needs a producer" in reply.reason]
 
 
 class NamedMachineServiceTests(unittest.TestCase):
@@ -233,33 +241,33 @@ class NamedMachineServiceTests(unittest.TestCase):
 
     def test_a_unit_that_names_machines_is_refused_with_one_line(self) -> None:
         case = self.service()
-        case.role_for(named_machines.NotShowrunner("the unit verify"))
+        case.role_for(named_machines.NotProducer("the unit verify"))
         self.assertEqual(case.replies(case.request(caller_supplied=True)), [wire.Refused(
-            "List 845: a named machine needs a showrunner. This run names natedev, mac-linux, "
+            "List 845: a named machine needs a producer. This run names natedev, mac-linux, "
             + "and the caller is the unit verify. Drop the machine names to use the configured machines, "
-            + "or ask your showrunner for this run.")])
+            + "or ask your producer for this run.")])
         self.assertEqual(case.peers, [os.getpid()])
 
     def test_a_verify_target_pin_is_a_named_machine(self) -> None:
         case = self.service()
-        case.role_for(named_machines.NotShowrunner("a Codex worker"))
+        case.role_for(named_machines.NotProducer("a Codex worker"))
         request = case.request(names=None, route=target_config.PinnedTarget("mac-linux"))
         self.assertEqual(case.replies(request), [wire.Refused(
-            "List 845: a named machine needs a showrunner. This run names mac-linux, "
+            "List 845: a named machine needs a producer. This run names mac-linux, "
             + "and the caller is a Codex worker. Drop the machine names to use the configured machines, "
-            + "or ask your showrunner for this run.")])
+            + "or ask your producer for this run.")])
 
     def test_the_mac_queue_route_passes_only_from_mac_queue_run(self) -> None:
         mac_queue = target_config.step_route(local=False, mac_only=False, target="mac", writes_tree=False, mac_queue=True)
         self.assertIsInstance(mac_queue, target_config.MacQueueRoute)
         verify_pin = target_config.step_route(local=False, mac_only=False, target="mac", writes_tree=False)
         refused = [wire.Refused(
-            "List 845: a named machine needs a showrunner. This run names mac, "
+            "List 845: a named machine needs a producer. This run names mac, "
             + "and the caller is the unit verify. Drop the machine names to use the configured machines, "
-            + "or ask your showrunner for this run.")]
+            + "or ask your producer for this run.")]
         with self.subTest("the nightly Mac sweep: mac_queue_run.py on the chain, no Claude session"):
             case = self.service()
-            case.role_for(named_machines.NotShowrunner("no Claude session on its process chain"))
+            case.role_for(named_machines.NotProducer("no Claude session on its process chain"))
             case.mac_queue_caller(True)
             request = case.request(names=None, route=mac_queue)
             # The wire keeps the mark, so the service reads the same route.
@@ -269,21 +277,21 @@ class NamedMachineServiceTests(unittest.TestCase):
             self.assertEqual(case.peers, [])
         with self.subTest("a unit that sets --mac-queue by hand"):
             case = self.service()
-            case.role_for(named_machines.NotShowrunner("the unit verify"))
+            case.role_for(named_machines.NotProducer("the unit verify"))
             case.mac_queue_caller(False)
             self.assertEqual(case.replies(case.request(names=None, route=mac_queue)), refused)
             self.assertEqual(case.peers, [os.getpid()])
         with self.subTest("verify.sh --target mac from a unit"):
             case = self.service()
-            case.role_for(named_machines.NotShowrunner("the unit verify"))
+            case.role_for(named_machines.NotProducer("the unit verify"))
             case.mac_queue_caller(True)
             self.assertEqual(case.replies(case.request(names=None, route=verify_pin)), refused)
             self.assertEqual(case.mac_queue_peers, [])
 
-    def test_the_configured_default_and_a_showrunner_pass(self) -> None:
+    def test_the_configured_default_and_a_producer_pass(self) -> None:
         cases = {
-            "configured default": (named_machines.NotShowrunner("the unit verify"), False),
-            "showrunner": (named_machines.ShowrunnerCaller("builds"), True),
+            "configured default": (named_machines.NotProducer("the unit verify"), False),
+            "producer": (named_machines.ProducerCaller("bob"), True),
         }
         for label, (role, caller_supplied) in cases.items():
             with self.subTest(label):
@@ -297,7 +305,7 @@ class NamedMachineServiceTests(unittest.TestCase):
         chain = ProcessChain(directory / "proc", directory / "sessions")
         chain.proc.mkdir()
         chain.sessions.mkdir()
-        chain.claude(SHOWRUNNER_SESSION)
+        chain.claude(PRODUCER_SESSION)
         write_process(chain.proc, TOOL_PID, parent=CLAUDE_PID, name="python3")
         config = directory / "config"
         config.mkdir()
@@ -322,7 +330,7 @@ class NamedMachineServiceTests(unittest.TestCase):
         self.assertEqual(named_refusals(case.replies(request)), [])
 
         case = self.service()
-        case.role_for(named_machines.NotShowrunner("the unit verify"))
+        case.role_for(named_machines.NotProducer("the unit verify"))
         self.assertEqual(named_refusals(case.fixture.server.handle_request(case.request(caller_supplied=True))), [])
         self.assertEqual(case.peers, [])
 
