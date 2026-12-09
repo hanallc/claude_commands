@@ -67,7 +67,7 @@ LOGIN_CARD_SETTINGS = (
 DOCUMENT_JOB_PROFILES = (
     ("design_roles.codex.{role}", "[assignments]\ndesign_roles=codex\n"
      + "[design_roles.codex]\ndesigner=astra:{effort}\nreviewer=astra:xhigh\n"),
-    ("roles.{role}.model", "[roles]\ndesigner.model=codex:astra:{effort}\nreviewer.model=codex:astra:xhigh\n"),
+    ("roles.{role}", "[roles]\ndesigner=codex:astra:{effort}\ndesign_reviewer=codex:astra:xhigh\n"),
 )
 
 
@@ -2550,7 +2550,7 @@ window.fetch=(url,options)=>{
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
     def test_max_context_rounds_labels_and_keeps_the_last_saved_value(self) -> None:
         registry = Path(os.environ["CONF_DIR"]) / "models.conf"
-        _ = registry.write_text("[roles]\nproducer.compact_window=300000\nunit.compact_window=283800\n", encoding="utf-8")
+        _ = registry.write_text("[compact_windows]\nproducer=300000\nunit=283800\n", encoding="utf-8")
         with (patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry)}),
               patch.object(accounts, "read_status", return_value=sort_reading())):
             markup = accounts_page.page()
@@ -2605,7 +2605,7 @@ window.fetch=(url,options)=>{
 
     def test_max_context_keeps_the_last_render_when_the_registry_is_unreadable(self) -> None:
         registry = Path(os.environ["CONF_DIR"]) / "models.conf"
-        _ = registry.write_text("[roles]\nunit.compact_window=283800\n", encoding="utf-8")
+        _ = registry.write_text("[compact_windows]\nunit=283800\n", encoding="utf-8")
         cache = serve.AccountsPageCache()
 
         def render() -> accounts_page.AccountsRender:
@@ -2620,14 +2620,14 @@ window.fetch=(url,options)=>{
             unavailable = cache.get()
             self.assertIn(b'data-context-value="283800"', unavailable)
             self.assertIn(b'data-read-error="The Accounts render failed."', unavailable)
-            _ = registry.write_text("[roles]\nunit.compact_window=308000\n", encoding="utf-8")
+            _ = registry.write_text("[compact_windows]\nunit=308000\n", encoding="utf-8")
             recovered = cache.get()
             self.assertIn(b'data-context-value="308000"', recovered)
             self.assertNotIn(b"data-read-error=", recovered)
 
     def test_max_context_keeps_the_last_windows_when_a_section_header_is_malformed(self) -> None:
         registry = Path(os.environ["MODELS_CONFIG_FILE"])
-        _ = registry.write_text("[roles]\nunit.compact_window=283800\n", encoding="utf-8")
+        _ = registry.write_text("[compact_windows]\nunit=283800\n", encoding="utf-8")
         cache = serve.AccountsPageCache()
 
         def render() -> accounts_page.AccountsRender:
@@ -2648,8 +2648,8 @@ window.fetch=(url,options)=>{
         _ = (home / ".claude.json").write_text("{}", encoding="utf-8")
         configuration = Path(os.environ["CONF_DIR"])
         write_machine_config(configuration)
-        first = "[roles]\nunit.compact_window=283800\n[claude.families]\nopus=claude-opus-5-5\n"
-        newer = "[roles]\nunit.compact_window=308000\n[claude.families]\nsonnet=claude-sonnet-4-6\n"
+        first = "[compact_windows]\nunit=283800\n[claude.families]\nopus=claude-opus-5-5\n"
+        newer = "[compact_windows]\nunit=308000\n[claude.families]\nsonnet=claude-sonnet-4-6\n"
         registry = configuration / "models.conf"
         physical_reads = iter((first, newer))
         read_paths: list[Path] = []
@@ -2684,7 +2684,7 @@ window.fetch=(url,options)=>{
 
     def test_max_context_tooltips_distinguish_the_saved_window_from_the_next_save(self) -> None:
         registry = Path(os.environ["MODELS_CONFIG_FILE"])
-        _ = registry.write_text("[roles]\nunit.compact_window=283800\n", encoding="utf-8")
+        _ = registry.write_text("[compact_windows]\nunit=283800\n", encoding="utf-8")
         with patch.object(accounts, "read_status", return_value=sort_reading()):
             page = accounts_page.page()
         self.assertIn(b'id="context-value-units-tip" hidden>Saves 283,800 so the session compacts at 250,800</span>', page)
@@ -2695,9 +2695,9 @@ window.fetch=(url,options)=>{
         installed = "[compact_windows]\nunit=283800\nproducer=300000\n"
         for source, expected in (
             (installed, {"compact_windows": {"unit": "284000", "producer": "300000"}}),
-            (installed + "[roles]\nunit.model=claude:opus:high\n", {
-                "compact_windows": {"producer": "300000"},
-                "roles": {"unit.compact_window": "284000", "unit.model": "claude:opus:high"},
+            (installed + "[roles]\nunit=claude:opus:high\n", {
+                "compact_windows": {"unit": "284000", "producer": "300000"},
+                "roles": {"unit": "claude:opus:high"},
             }),
         ):
             with self.subTest(source=source), patch.dict(os.environ, {"MODELS_CONFIG_PUBLISH": "0"}):
@@ -5704,7 +5704,8 @@ window.accountsMoveAdapter={
         self.assertNotIn("held", markup.casefold())
         self.assertIn(f"1 paused ({reviewer.name})", available)
         for role in ("designer", "reviewer"):
-            setting = source.format(role=role)
+            address = "design_reviewer" if source.startswith("roles.") and role == "reviewer" else role
+            setting = source.format(role=address)
             self.assertIn(f'<li data-job-profile="{role}"><strong>{role}</strong> '
                           + f'<span data-job-setting title="{setting}">codex:astra:xhigh</span>', available)
         roles = no_capacity.split('aria-label="Roles"', 1)[1].split("</table>", 1)[0]

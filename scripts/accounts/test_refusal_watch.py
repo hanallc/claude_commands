@@ -3025,10 +3025,10 @@ class RefusalWatchTests(unittest.TestCase):
         self.write_models()
         with conf.path("models").open("a") as registry:
             _ = registry.write("\n".join((
-                "", "[roles]", "unit.model=codex:gpt-test:high",
-                "unit.i1716-00e4a339-9-east.model=claude:sonnet:high", "unit.i1716-00e4a339-9-west.model=claude:fable:high",
-                "showrunner.model=claude:haiku:medium", "showrunner.i1716-00e4a339-9-ops.model=codex:gpt-test:medium",
-                "producer.i1716-00e4a339-9-brain.model=codex:gpt-test:high", "",
+                "", "[roles]", "unit=codex:gpt-test:high",
+                "unit.i1716-00e4a339-9-east=claude:sonnet:high", "unit.i1716-00e4a339-9-west=claude:fable:high",
+                "showrunner=claude:haiku:medium", "showrunner.i1716-00e4a339-9-ops=codex:gpt-test:medium",
+                "producer=claude:fable:high", "producer.i1716-00e4a339-9-brain=codex:gpt-test:high", "",
             )))
         cases: tuple[tuple[accounts.ClaudeGroup, tuple[str, ...]], ...] = (
             ("units", ("sonnet", "fable")),

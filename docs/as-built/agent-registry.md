@@ -84,7 +84,8 @@ A function names a consumer; a task has exactly two segments, `<function>.<subta
 A function normally has complete task sets for both families.
 A single-family function stays pinned to that family.
 A global family change keeps pinned functions and prints their names.
-A direct change to an unsupported family refuses without writing.
+In the approved form, a family change without a model keeps each role or CLI tool that lacks a target model.
+The writer reports each role or tool that it keeps.
 
 | Function | Sub-tasks |
 | --- | --- |

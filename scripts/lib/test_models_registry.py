@@ -27,7 +27,7 @@ from uuid import uuid4
 from scripts.lib import land_main, live_settings, main_push_lock, models_registry, names, registry_rows, waiting_rows
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.checkout_test_support import write_python_tool
-from scripts.lib.conf_fixture import APPROVED_CLI_CHOICES, APPROVED_MODEL_PROFILES
+from scripts.lib.conf_fixture import APPROVED_CLI_CHOICES
 from scripts.lib.rerun_test_support import ScriptRepositoryTestCase
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.production import staff
@@ -181,6 +181,25 @@ class RegistryPublicationTests(ScriptRepositoryTestCase):
         _ = self.write(self.root / "notes" / f"{label}.md", f"---\nlogin: {login}\n---\n")
         self.environment["AGENT_NOTES_DIR"] = str(self.root / "notes")
         return directory
+
+    def test_role_migration_rejects_a_missing_named_window_before_publication_edits(self) -> None:
+        _ = write_registry(self.repo / "config/models.conf", {
+            "producer_defaults": {"model": "claude:opus:high"},
+            "compact_windows": {"unit.east/duplicate": "320000"},
+        })
+        self.seed()
+        with (patch.dict(os.environ, self.environment, clear=True),
+              patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot(())),
+              patch.object(models_registry, "_migration_worker_hold_account", return_value="fixture-account")):
+            preview = models_registry.preview_role_migration(self.repo)
+            self.assertEqual(preview.selections["unit.east/duplicate"].compact_window, "320000")
+            edit = registry_rows.RowChange("compact_windows", "unit.east/duplicate", "")
+            changed = preview.after._replace(models=registry_rows.replay(preview.after.models, [edit], False))
+            with (patch.object(models_registry, "_role_migration_candidate", return_value=changed),
+                  patch.object(models_registry, "_migration_publication_edits") as approved,
+                  self.assertRaisesRegex(ValueError, r"changed: unit\.east/duplicate\.compact_window")):
+                _ = models_registry.preview_role_migration(self.repo, publication=True)
+            approved.assert_not_called()
 
     def test_role_migration_preserves_installed_director_and_both_cli_hosts(self) -> None:
         registry = write_registry(self.repo / "config/models.conf", {
@@ -694,7 +713,7 @@ mac.hosts=mac-fixture.local
         _ = self.enterContext(patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot(())))
         _ = self.enterContext(patch.object(models_registry, "_migration_worker_hold_account", return_value="fixture-account"))
         with patch.dict(os.environ, self.environment, clear=True):
-            preview = models_registry.preview_role_migration(self.repo)
+            preview = models_registry.preview_role_migration(self.repo, publication=True)
         models_hash, cli_hash = preview.after.hashes
         proof = self.write(self.root / "proof.json", json.dumps([{
             "host": "natedev", "reader_revision": preview.parent, "models_hash": models_hash, "cli_hash": cli_hash,
@@ -857,8 +876,7 @@ mac.hosts=mac-fixture.local
             with (patch.object(models_registry, "_role_migration_candidate", return_value=after),
                   self.assertRaisesRegex(ValueError, "effective migration settings changed:") as refusal):
                 _ = models_registry.preview_role_migration(self.repo)
-            for name in ("implement", "test", "fix", "review"):
-                self.assertIn(f"worker.{worker_id}.{name}", str(refusal.exception))
+            self.assertIn(f"worker.{worker_id}.service_tier", str(refusal.exception))
 
     def test_role_migration_preserves_dormant_named_worker_tiers_with_claude_passes(self) -> None:
         worker = staff.StaffId("i1716-dormant-worker")
@@ -885,8 +903,7 @@ mac.hosts=mac-fixture.local
                     with (patch.object(models_registry, "_role_migration_candidate", return_value=after),
                           self.assertRaisesRegex(ValueError, "effective migration settings changed:") as refusal):
                         _ = models_registry.preview_role_migration(self.repo)
-                    for name in ("implement", "test", "fix", "review"):
-                        self.assertIn(f"worker.{worker}.{name}", str(refusal.exception))
+                    self.assertIn(f"worker.{worker}.service_tier", str(refusal.exception))
 
     def test_role_migration_refuses_a_named_reviewer_tier_without_a_named_model(self) -> None:
         _ = write_registry(self.repo / "config/models.conf", {"producer_defaults": {"model": "claude:opus:high"}})
@@ -1551,10 +1568,15 @@ class RegistryRowReplayTests(unittest.TestCase):
         self.assertNotIn("direct.claude", sections)
         self.assertIn("interactive.family=codex", after.cli)
         self.assertEqual(models_registry._role_migration_candidate(after), after)  # pyright: ignore[reportPrivateUsage]
+        published = models_registry._migration_publication_edits(after)  # pyright: ignore[reportPrivateUsage]
+        published_roles = registry_rows.parse_registry(published.models)["roles"]
+        self.assertEqual(published_roles["producer"], "claude:fable:medium, codex:astra:medium")
+        self.assertEqual(published_roles["showrunner"], "claude:opus:high, codex:sol:high")
+        self.assertEqual(published_roles["worker.review"], "codex:sol:high, claude:opus:")
 
     def test_role_row_requires_a_value_separator(self) -> None:
-        with self.assertRaisesRegex(ValueError, "missing value separator for role key 'unit.model'"):
-            _ = registry_rows.configuration_rows("[roles]\nunit.model # example=claude:opus:high\n")
+        with self.assertRaisesRegex(ValueError, "missing value separator for role key 'unit'"):
+            _ = registry_rows.configuration_rows("[roles]\nunit # example=claude:opus:high\n")
 
     def test_replay_places_new_rows_and_edits_existing_rows_in_place(self) -> None:
         edit = registry_rows.RowChange("producers", "bob", "bob=claude:fable:high")
@@ -1619,6 +1641,53 @@ class LaunchSettingsTests(unittest.TestCase):
             return models_registry.producer_launch_settings()
         return models_registry.launch_settings(section, key)
 
+    def test_named_tier_applies_when_a_forced_family_uses_the_worker_kind_model(self) -> None:
+        _ = write_registry(self.path, {"roles": {
+            "worker": "claude:opus:high", "worker.test": "codex:gpt-test:high",
+            "worker.staff-one": "claude:opus:low",
+        }, "service_tiers": {"worker.staff-one": "fast", "worker.test": "flex"},
+            "codex.agents": {"gpt-test": "high"}}, base_text="[test_fixture]\n")
+        launch = models_registry.resolve_profile("worker", "", "", "staff-one", "test",
+            models_registry.launch_snapshot(), requested_family="codex")
+        self.assertEqual((launch.settings.model, launch.settings.service_tier), ("gpt-test", "fast"))
+
+    def test_approved_window_uses_the_qualified_address_and_accepts_design_roles(self) -> None:
+        _ = write_registry(self.path, {"roles": {"unit": "claude:opus:high"},
+            "compact_windows": {"unit": "280000", "unit.east/duplicate": "310000",
+                                "designer": "320000", "design_reviewer": "330000"}}, base_text="[test_fixture]\n")
+        configuration = models_registry.launch_snapshot()
+        owner = models_registry.ProspectiveUnitOwner("unit.duplicate.model", "duplicate", "east",
+                                                      "", True, "", (), ())
+        self.assertEqual(models_registry.compact_window_arguments("unit", configuration=configuration,
+                         profile_owner=owner), ["--autocompact", "310000"])
+        windows: dict[registry_rows.RoleKind, str] = {"designer": "320000", "reviewer": "330000"}
+        for role, value in windows.items():
+            with self.subTest(role=role):
+                self.assertEqual(models_registry.compact_window_arguments(role, configuration=configuration),
+                                 ["--autocompact", value])
+
+    def test_legacy_named_window_reports_an_unknown_key_and_blocks_a_write(self) -> None:
+        text = "[assignments]\ndirect=claude\n\n[compact_windows]\nunit.named=320000\n"
+        _ = self.path.write_text(text)
+        with redirect_stderr(io.StringIO()) as errors:
+            self.assertEqual(models_registry.compact_window_arguments("unit", instance="named"), [])
+        self.assertIn("compact_windows.unit.named: no role has this name", errors.getvalue())
+        with self.assertRaisesRegex(ValueError, "invalid role 'unit.named'"):
+            _ = models_registry.save_compact_window("unit", 310000)
+        self.assertEqual(self.path.read_text(), text)
+
+    def test_launch_snapshot_rejects_dec8_addresses(self) -> None:
+        for text in ("[roles]\nworker.test.model=claude:opus:high\n",
+                     "[role_service_tiers]\nworker.test=fast\n"):
+            with self.subTest(text=text), self.assertRaisesRegex(ValueError, "require migration"):
+                _ = self.path.write_text(text)
+                _ = models_registry.launch_snapshot()
+
+    def test_invalid_unrelated_profile_does_not_block_a_worker(self) -> None:
+        _ = write_registry(self.path, {"roles": {"worker": "claude:opus:high", "designer": "invalid"},
+            "claude.agents": {"opus": "high"}}, base_text="[test_fixture]\n")
+        self.assertEqual(self.settings("direct", "test").model, "opus")
+
     def test_each_producer_launch_requires_the_one_valid_profile(self) -> None:
         for value, valid in (("claude:sonnet:high", True), ("codex:gpt-test:high", True),
                              (None, False), ("codex:unknown:invalid", False), ("sonnet:high", False)):
@@ -1669,12 +1738,9 @@ class LaunchSettingsTests(unittest.TestCase):
             "direct.codex": {"impl": "sol", "test": "sol:high", "fix": "sol:high", "review": "sol:high"},
         })
         legacy = models_registry.preview_snapshot()
-        _ = write_registry(self.path, {
-            "assignments": ExactRows({}), "producer_defaults": ExactRows({}),
-            "production.claude": ExactRows({}), "design_roles.codex": ExactRows({}), "direct.codex": ExactRows({}),
-        })
-        _ = self.path.write_text(self.path.read_text() + APPROVED_MODEL_PROFILES.replace(
-            "worker.implement.model=codex:sol:high", "worker.implement.model=codex:sol:"))
+        converted = models_registry._role_migration_candidate(  # pyright: ignore[reportPrivateUsage]
+            models_registry.ConfigurationPair(legacy.text, ""))
+        _ = self.path.write_text(converted.models)
         approved = models_registry.preview_snapshot()
         for role in ("producer", "showrunner", "unit", "impl", "test", "fix", "review", "designer", "reviewer"):
             with self.subTest(role=role):
@@ -1740,8 +1806,7 @@ class LaunchSettingsTests(unittest.TestCase):
                 parsed = registry_rows.parse_role_key(key)
                 self.assertEqual((parsed.role, parsed.components, parsed.setting), (role, components, setting))
                 self.assertEqual(parsed.encoded(), key)
-        for key in ("unit", "unit.east", "unit.east/color.unknown", "producer.east/west.model",
-                    "designer.compact_window", "reviewer.compact_window"):
+        for key in ("unit", "unit.east", "unit.east/color.unknown", "producer.east/west.model"):
             with self.subTest(key=key), self.assertRaisesRegex(ValueError, f"invalid role key {re.escape(repr(key))}"):
                 _ = registry_rows.parse_role_key(key)
         for component in ("%63opy", "caf%c3%a9"):

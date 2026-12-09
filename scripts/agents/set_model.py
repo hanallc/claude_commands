@@ -597,9 +597,7 @@ def _default_edit(role: Role, model: str, target: models_registry.LaunchSettings
     role_first = models_registry.roles_configured(configuration)
     if role_first and role.kind in ("unit", "showrunner") and target.kind == "codex":
         if registry_rows.approved_role_form(configuration.text):
-            setting = models_registry.role_setting(configuration, role.kind, "", "model")
-            allowed = (role.kind == "showrunner" and isinstance(setting, models_registry.RoleSettingValue)
-                       and any(entry.family == "codex" for entry in models_registry.parse_role_profiles(setting.value)))
+            allowed = role.kind == "showrunner"
         else:
             allowed = any(row.section == "production.claude" for row in configuration.rows)
         if not allowed:

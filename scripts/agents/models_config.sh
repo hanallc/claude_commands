@@ -270,7 +270,8 @@ PYTHON
 _agents_migrated_production() {
     [[ "$1" == production ]] && _models_config_roles_configured || return 1
     if [[ "${_models_approved_role_form:-0}" == 1 ]]; then
-        [[ "${2:-}" != showrunner ]] || ! _models_registry_has_key production.codex showrunner
+        [[ "${2:-}" != showrunner ]] ||
+            { [[ -z "${3:-}" ]] && ! _models_registry_has_key production.codex showrunner; }
     else
         ! _models_config_has_section production.claude
     fi
@@ -300,7 +301,7 @@ _agents_role_profile_edits() {
         [[ -z "$only" || "$fn" == "$only" ]] || continue
         key="${_models_role_keys[index]}"
         _models_registry_command role-profile --task "$task" --registry "$MODELS_REGISTRY_PATH" || return 1
-        if _agents_migrated_production "$fn" "${task#*.}"; then
+        if _agents_migrated_production "$fn" "${task#*.}" "${only:+$agent}"; then
             if [[ -n "$only" && -n "$agent" && "$family" == codex ]]; then
                 _agents_pinned_error "$fn" claude
                 return 1
@@ -1239,6 +1240,10 @@ _agents_set_assignment() {
         echo "ERROR: assignment function must be one segment; got '$function'." >&2
         return 1
     fi
+    if [[ "$function" == cli && "${3:-}" == --include-roles && "${_models_approved_role_form:-0}" == 1 ]]; then
+        _models_cli_edit cli-save set "/default_models cli $family" tool-families "$family"
+        return $?
+    fi
     pinned="$(_agents_pinned_family "$function")"
     if [[ "${3:-}" == --include-roles ]] && _models_config_has_section "$family.agents"; then
         _agents_role_profile_edits "$family" "$function" "" role_edits || return 1
@@ -1277,10 +1282,8 @@ _agents_set_assignment() {
     done < <(_models_config_section_values "$section")
 
     if [[ "$function" == cli && "${3:-}" == --include-roles ]] && _models_config_roles_configured; then
-        local selection=family
-        [[ "${_models_approved_role_form:-0}" == 0 ]] || selection=tool-families
-        _models_cli_edit cli-check set "/default_models cli $family" "$selection" "$family" || return $?
-        _models_cli_edit cli-save set "/default_models cli $family" "$selection" "$family"
+        _models_cli_edit cli-check set "/default_models cli $family" family "$family" || return $?
+        _models_cli_edit cli-save set "/default_models cli $family" family "$family"
         return $?
     fi
 

@@ -17,6 +17,8 @@ class RoleAddressTests(unittest.TestCase):
             ("roles", "design_reviewer", "model", ()),
             ("service_tiers", "worker.review", "service_tier", ("review",)),
             ("compact_windows", "unit.east/duplicate", "compact_window", ("east", "duplicate")),
+            ("compact_windows", "designer", "compact_window", ()),
+            ("compact_windows", "design_reviewer", "compact_window", ()),
         )
         for section, key, setting, components in cases:
             with self.subTest(section=section, key=key):

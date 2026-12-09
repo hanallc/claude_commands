@@ -616,9 +616,9 @@ class WorkerPaneTests(StaffTestCase):
         registry = self.root / "conf/models.conf"
         for approved in (False, True):
             with self.subTest(approved=approved):
-                source = ('[roles]\nworker.implement.model=codex:gpt-fixture:high\nworker.test.model=codex:gpt-fixture:high\n'
-                          + 'worker.review.model=claude:opus:high\nworker.fix.model=codex:gpt-fixture:\n'
-                          + 'worker.service_tier=flex\nworker.implement.service_tier=fast\n'
+                source = ('[roles]\nworker.implement=codex:gpt-fixture:high\nworker.test=codex:gpt-fixture:high\n'
+                          + 'worker.review=claude:opus:high\nworker.fix=codex:gpt-fixture:\n'
+                          + '[service_tiers]\nworker=flex\nworker.implement=fast\n'
                           if approved else '[assignments]\ndirect=codex\ndirect.review=claude\n'
                           + '[direct.codex]\nimpl=gpt-fixture:high\ntest=gpt-fixture:high\nfix=gpt-fixture:high\n'
                           + '[direct.claude]\nreview=opus:high\n'
@@ -631,7 +631,7 @@ class WorkerPaneTests(StaffTestCase):
                     self.assertIn(f'service_tier="{tier}"', launch(worker_panes.launch_policy(role), "", self.root))
                 claude = launch(worker_panes.launch_policy("review"), "", self.root)
                 self.assertTrue(all("service_tier" not in argument for argument in claude))
-                fallback = "worker.service_tier=flex\n" if approved else "codex_service_tier=flex\n"
+                fallback = "worker=flex\n" if approved else "codex_service_tier=flex\n"
                 _ = registry.write_text(source.replace(fallback, "") + catalog)
                 native = launch(worker_panes.launch_policy("fix"), "", self.root)
                 self.assertTrue(all("service_tier" not in argument for argument in native))
@@ -1935,6 +1935,28 @@ class WorkerPaneTests(StaffTestCase):
                 self.assertEqual((policy.sandbox, policy.permission), ("read-only", "acceptEdits"))
                 expected_window = ("--autocompact", "200k") if family == "claude" else ()
                 self.assertEqual(policy.compact_window, expected_window)
+
+    def test_parked_claude_launch_uses_the_staff_window(self) -> None:
+        row = self.worker("parked-claude", family="claude")
+        registry = self.root / "conf/models.conf"
+        _ = registry.write_text(f"""\
+[roles]
+worker=claude:opus:high
+
+[compact_windows]
+worker=200000
+worker.{row.id}=320000
+""")
+        passed: dict[str, object] = {
+            "status": "active",
+            "parked_completion_id": "fixture-pass",
+            "delivery": {"completion_id": "fixture-pass"},
+            "parked_launch": {"thread": row.current_session, "family": "claude", "model": "saved-model",
+                              "effort": "medium", "sandbox": "read-only", "permission": "acceptEdits"},
+        }
+        policy = worker_panes.parked_launch_policy(row, passed)
+        assert isinstance(policy, worker_panes.LaunchPolicy)
+        self.assertEqual(policy.compact_window, ("--autocompact", "320000"))
 
     def test_claude_launch_ignores_the_codex_compaction_limit(self) -> None:
         _ = write_registry(self.root / "conf/models.conf", {"assignments": {"direct": "claude"}})

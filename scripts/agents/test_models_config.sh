@@ -1002,7 +1002,7 @@ test_installed_default_models_output() (
     local failure_bin="$TEST_DIR/failed-mktemp" scenario command_path config_file
     local expected_status command_args baseline_status current_status
     local process_probe="$TEST_DIR/registry-process-probe" checkout command unit_key
-    local -a args=()
+    local -a args=() baseline_paths=(scripts)
     CONF_DIR="$TEST_DIR/installed-format"
     unset MODELS_LAUNCH_CONFIGURATION MODELS_REGISTRY_EDIT_BASE
     unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR
@@ -1010,8 +1010,12 @@ test_installed_default_models_output() (
     git -C "$CONF_DIR" init -q --template=
     baseline_revision="$(git -C "$SCRIPT_DIR/../.." rev-parse --verify "$baseline_ref")" \
         || fail "could not resolve $baseline_ref for the installed-format comparison"
-    git -C "$SCRIPT_DIR/../.." archive "$baseline_revision" scripts config | tar -x -C "$baseline" \
-        || fail "could not extract the scripts and config from $baseline_ref"
+    while IFS= read -r config_file; do
+        case "$config_file" in models.conf|cli.conf) continue ;; esac
+        baseline_paths+=("config/$config_file")
+    done < <(git -C "$SCRIPT_DIR/../.." ls-tree --name-only "$baseline_revision:config")
+    git -C "$SCRIPT_DIR/../.." archive "$baseline_revision" "${baseline_paths[@]}" | tar -x -C "$baseline" \
+        || fail "could not extract the baseline scripts and support files from $baseline_ref"
     cp "$TEST_DIR/production.conf" "$baseline/models.conf"
     write_test_registry "$baseline/models.conf" --update \
         --replace-section direct.codex --replace-section direct.claude \
@@ -1259,16 +1263,18 @@ test_canonical_profiles() (
     cat >> "$CONF_DIR/models.conf" <<'EOF'
 
 [roles]
-unit.model=claude:opus:high
-unit.ops%231/na%2Eme%20%3D%20caf%C3%A9%25.model=codex:gpt-test:medium
-unit.na%2Eme%20%3D%20caf%C3%A9%25.model=claude:sonnet:max
-unit.single.model=claude:sonnet:high
-showrunner.ops%231.model=claude:opus:high
-showrunner.ops%25231.model=claude:sonnet:max
-worker.implement.model=codex:gpt-test:
-worker.test.model=codex:gpt-test:high
-worker.service_tier=flex
-worker.implement.service_tier=fast
+unit=claude:opus:high
+unit.ops%231/na%2Eme%20%3D%20caf%C3%A9%25=codex:gpt-test:medium
+unit.na%2Eme%20%3D%20caf%C3%A9%25=claude:sonnet:max
+unit.single=claude:sonnet:high
+showrunner.ops%231=claude:opus:high
+showrunner.ops%25231=claude:sonnet:max
+worker.implement=codex:gpt-test:
+worker.test=codex:gpt-test:high
+
+[service_tiers]
+worker=flex
+worker.implement=fast
 EOF
     cat > "$CONF_DIR/cli.conf" <<'EOF'
 family=claude
@@ -1562,15 +1568,19 @@ PYTHON
         || fail "the mixed registry missed the role-first model row"
     [[ "$(_models_registry_get direct.claude test)" == opus:high ]] || fail "the mixed edit changed the legacy model row"
 
+    cp "$fixture_dir/models.conf" "$fixture_dir/before-role-only.conf"
     write_test_registry "$fixture_dir/models.conf" --update --replace-section assignments \
-        roles/worker.test.model=codex:gpt-old:medium
+        --replace-section roles --replace-section role_service_tiers \
+        roles/worker.test=codex:gpt-old:medium service_tiers/worker=flex
     output="$(admin direct)" || fail "could not display the role-only function"
     [[ "$output" == $'task=direct.test family=codex agent=gpt-old effort=medium active=yes tier=flex\n# current family: codex\n'* ]] \
         || fail "the role-only function omitted its active row or current family: $output"
     [[ "$(admin skills)" == direct ]] || fail "the skills list omitted the role-only function"
 
-    write_test_registry "$fixture_dir/models.conf" --update \
-        assignments/direct.impl=claude direct.claude/impl=opus:medium
+    cp "$fixture_dir/before-role-only.conf" "$fixture_dir/models.conf"
+    write_test_registry "$fixture_dir/models.conf" --update --replace-section roles --replace-section assignments \
+        assignments/direct.impl=claude direct.claude/impl=opus:medium \
+        roles/worker.test.model=codex:gpt-old:medium roles/worker.service_tier=flex
     agents_resolve direct.impl
     [[ "$AGENT_FAMILY:$AGENT_MODEL:$AGENT_EFFORT" == claude:opus:medium ]] \
         || fail "the launch resolver missed the exact legacy assignment"
@@ -1582,8 +1592,8 @@ PYTHON
 
     write_test_registry "$fixture_dir/models.conf" --update --replace-section assignments \
         --replace-section roles --replace-section direct.codex --replace-section direct.claude \
-        --replace-section direct.options \
-        roles/worker.model=claude:opus:high \
+        --replace-section direct.options --replace-section role_service_tiers --replace-section service_tiers \
+        roles/worker=claude:opus:high \
         codex.families/astra=gpt-6-astra codex.agents/gpt-6-astra=low,medium,high
     output="$(admin direct)" || fail "could not display the inherited worker profile"
     for task in impl test fix review; do
@@ -1601,10 +1611,9 @@ PYTHON
         check_write '# switched direct to astra (codex), efforts kept' direct.impl codex:gpt-6-astra:high '' direct astra
     )
     diff -u <(
-        {
-            registry_records < "$fixture_dir/before-inherited-sweep.conf"
-            printf '[roles] worker.%s.model=codex:astra:high\n' implement test fix review
-        } | LC_ALL=C sort
+        registry_records < "$fixture_dir/before-inherited-sweep.conf" |
+            sed 's/^\[roles\] worker=claude:opus:high$/[roles] worker=codex:astra:high, claude:opus:high/' |
+            LC_ALL=C sort
     ) <(registry_records < "$fixture_dir/models.conf") || fail "the inherited model sweep changed another row"
 )
 role_fixture_dir="$TEST_DIR/i1716-00e4a339-9-role-writes"
@@ -1632,6 +1641,7 @@ test_approved_role_writes() (
     cat > "$CONF_DIR/models.conf" <<'EOF'
 [roles]
 unit=claude:opus:high
+showrunner=claude:opus:high
 worker=codex:gpt-test:high, claude:opus:high
 designer=codex:gpt-test:medium
 design_reviewer=codex:gpt-test:medium
@@ -1656,6 +1666,9 @@ EOF
         fail "the unit default changed during the Codex pilot"
     fi
     grep -Fxq 'unit=claude:opus:high' "$CONF_DIR/models.conf" || fail "the unit default changed"
+    admin production.showrunner gpt-test:high > "$CONF_DIR/status"
+    grep -Fxq 'showrunner=codex:gpt-test:high, claude:opus:high' "$CONF_DIR/models.conf" \
+        || fail "the named model move did not add the showrunner's Codex entry"
     admin direct.test flex > "$CONF_DIR/status"
     grep -Fx '[service_tiers] worker.test=flex' < <(registry_records < "$CONF_DIR/models.conf") \
         || fail "the tier edit did not write the approved section"
@@ -1676,9 +1689,6 @@ merge_branch.family=codex
 # agent: codex
 merge_branch.codex.model=gpt-test:medium
 
-# agent: claude
-merge_branch.claude.model=sonnet:medium
-
 # one of: claude, codex
 hand_made.family=claude
 
@@ -1692,7 +1702,9 @@ EOF
     cp "$CONF_DIR/models.conf" "$checkout/models-before-cli.conf"
     admin cli claude > "$checkout/status"
     grep -Fxq 'interactive.family=claude' "$CONF_DIR/cli.conf" || fail "the interactive tool kept Codex"
-    grep -Fxq 'merge_branch.family=claude' "$CONF_DIR/cli.conf" || fail "the merge tool kept Codex"
+    grep -Fxq 'merge_branch.family=codex' "$CONF_DIR/cli.conf" || fail "the merge tool lost its configured family"
+    grep -Fxq '# kept cli.merge_branch on codex: no claude pair for cli.merge_branch' "$checkout/status" \
+        || fail "the family switch did not report the tool that kept Codex"
     cmp "$checkout/models-before-cli.conf" "$CONF_DIR/models.conf" || fail "the CLI edit changed the registry"
 )
 test_approved_role_writes

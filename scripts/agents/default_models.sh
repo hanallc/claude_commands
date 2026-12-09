@@ -293,7 +293,7 @@ elif [[ "$#" -eq 2 ]]; then
                 printf 'ERROR: unknown or ambiguous model %s.\n' "${pair%%:*}" >&2
                 return 1
             fi
-            if [[ "$family" == codex ]] && _agents_migrated_production "$fn" "${1#*.}"; then
+            if [[ "$family" == codex ]] && _agents_migrated_production "$fn" "${1#*.}" "${pair%%:*}"; then
                 _agents_pinned_error "$fn" claude
                 return 1
             fi

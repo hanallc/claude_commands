@@ -443,7 +443,7 @@ def _edit_cli_family(family: str, reason: str, *, apply: bool, scope: str) -> bo
                 (scope != "tool-families" and key == "family")
                 or (scope != "family" and re.fullmatch(r"[a-z][a-z0-9_]*\.family", key)
                     and (scope != "tool-families" or key != "hand_made.family"))]
-        if not keys:
+        if not keys and scope != "tool-families":
             raise ValueError(f"{path}: family: exact stored key is missing")
         if pending is None:
             return False
@@ -452,6 +452,11 @@ def _edit_cli_family(family: str, reason: str, *, apply: bool, scope: str) -> bo
             setting = settings[key]
             if setting.value == family:
                 continue
+            if scope == "tool-families":
+                tool = key.removesuffix(".family")
+                if f"{tool}.{family}.model" not in settings:
+                    print(f"# kept cli.{tool} on {setting.value}: no {family} pair for cli.{tool}")
+                    continue
             message = f"tune(cli): {key} {setting.value} -> {family}\n\n{reason}"
             change = WaitingChange("cli", key, family, message)
             _ = _record_save(pending, change, ExistingSetting(setting.line, setting.value))

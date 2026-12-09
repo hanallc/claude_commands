@@ -36,8 +36,6 @@ class RoleKey(NamedTuple):
 
 
 def _supports_setting(role: RoleKind, _components: tuple[str, ...], setting: RoleSettingName) -> bool:
-    if setting == "compact_window":
-        return role in COMPACT_ROLES
     if setting == "code_mode":
         return role in ("showrunner", "unit")
     return True
@@ -139,19 +137,43 @@ def role_row_key(row: RegistryRow, *, approved: bool | None = None) -> RoleKey |
     if row.section == "role_service_tiers":
         return parse_role_key(f"{row.key}.service_tier")
     for setting, section in ROLE_SECTIONS.items():
-        if row.section == section and (setting != "compact_window" or row.key.partition(".")[0] in COMPACT_ROLES):
+        if row.section == section:
             return parse_role_address(row.key, setting)
     return None
 
 
 def configuration_rows(text: str) -> tuple[RegistryRow, ...]:
-    """Read the installed and current settings at their current addresses."""
+    """Read the approved settings or the installed assignment settings."""
+    sections = parse_registry(text)
+    approved = approved_role_form(text)
+    if "assignments" not in sections and (
+            "role_service_tiers" in sections or any(
+                key.count(".") > 1 or (not approved and key.partition(".")[2] in ROLE_SETTINGS)
+                for key in sections.get("roles", {}))):
+        raise ValueError("the Dec 8 role settings require migration")
+    return _configuration_rows(text, approved=approved)
+
+
+def migration_rows(text: str) -> tuple[RegistryRow, ...]:
+    """Read both source forms for migration."""
+    return _configuration_rows(text, approved=approved_role_form(text), migration=True)
+
+
+def _configuration_rows(text: str, *, approved: bool, migration: bool = False) -> tuple[RegistryRow, ...]:
     other: list[RegistryRow] = []
     role_rows: dict[str, RegistryRow] = {}
     current: set[str] = set()
-    approved = approved_role_form(text)
     for row in records(text):
-        key = role_row_key(row, approved=approved) if row.key else None
+        if row.section == "compact_windows" and row.key and row.key not in COMPACT_ROLES:
+            if approved or migration:
+                try:
+                    key = parse_role_address(row.key, "compact_window")
+                except ValueError:
+                    key = None
+            else:
+                key = None
+        else:
+            key = role_row_key(row, approved=approved) if row.key else None
         if key is None:
             other.append(row)
         else:

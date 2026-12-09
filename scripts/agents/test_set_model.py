@@ -670,23 +670,32 @@ unit.director=flex
         fixture = Path(__file__).resolve().parents[1] / "lib/fixtures/role_migration/dec8/models.conf.fixture"
         return fixture.read_text(encoding="utf-8")
 
-    def test_dec8_set_model_refuses_codex_director_defaults(self) -> None:
+    def test_set_model_refuses_the_dec8_registry(self) -> None:
         migrated = self.dec8_registry_fixture()
         for role in ("units", "showrunners"):
             with self.subTest(role=role):
                 _ = self.registry.write_text(migrated)
                 code, out, err = self.invoke(role, "sol", "high")
                 self.assertEqual((code, out), (2, ""))
-                self.assertIn("units and showrunners start only on Claude until the pilot ends", err)
+                self.assertIn("the Dec 8 role settings require migration", err)
                 self.assertEqual(self.registry.read_text(), migrated)
 
-    def test_dec8_launch_ignores_old_codex_director_defaults(self) -> None:
-        migrated = self.dec8_registry_fixture()
+    def test_approved_set_model_adds_the_first_codex_showrunner_profile(self) -> None:
+        _, approved = self.migration_registry_fixture()
+        _ = self.registry.write_text(approved)
+        previous = registry_rows.parse_registry(approved)["roles"]["showrunner"]
+        self.assert_panes(self.invoke("showrunners", "sol", "high"), 0, "100 percent\n")
+        roles = registry_rows.parse_registry(self.registry.read_text())["roles"]
+        self.assertEqual(roles["showrunner"], f"codex:sol:high, {previous}")
+
+    def test_approved_launch_ignores_old_codex_director_defaults(self) -> None:
+        migrated = models_registry._role_migration_candidate(  # pyright: ignore[reportPrivateUsage]
+            models_registry.ConfigurationPair(self.dec8_registry_fixture(), "")).models
         _ = self.registry.write_text(migrated + "\n[production.codex]\ndirector=sol:high\nshowrunner=sol:high\n")
         for role in ("director", "showrunner"):
             with self.subTest(role=role):
                 self.assertEqual(models_registry.launch_settings("production", role).kind, "claude")
-                with self.assertRaisesRegex(ValueError, "units and showrunners start only on Claude until the pilot ends"):
+                with self.assertRaisesRegex(ValueError, "no configured codex model"):
                     _ = models_registry.launch_settings("production", role, "codex")
 
     def test_migrated_set_model_workers_updates_held_design_defaults(self) -> None:

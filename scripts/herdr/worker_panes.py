@@ -35,7 +35,7 @@ from typing import TYPE_CHECKING, NamedTuple, Protocol, Literal, cast, final
 from scripts.accounts import moves, role_map, session_state
 from scripts.herdr import herdr, pane_launch
 from scripts.herdr import herdr_types
-from scripts.lib import conf, file_lock, models_registry, nix_env, unit_runs
+from scripts.lib import conf, file_lock, models_registry, nix_env, registry_rows, unit_runs
 from scripts.lib.python_startup.sitecustomize import startup_pythonpath
 from scripts.lib.transcripts import uncompressed_path
 from scripts.whoami import note_file, quota_state
@@ -1581,20 +1581,26 @@ def role_launch_settings(role: WorkerRole, family: Literal["claude", "codex", "a
 
 
 def launch_policy(role: WorkerRole, family: Literal["claude", "codex", "assigned"] = "assigned", *,
-                  configuration: models_registry.LaunchModelConfiguration | None = None) -> LaunchPolicy:
+                  configuration: models_registry.LaunchModelConfiguration | None = None,
+                  member: staff.StaffRow | None = None) -> LaunchPolicy:
     """Read the launch policy for the selected worker role and family."""
     from scripts.astra import design_roles
     configuration = models_registry.launch_snapshot() if configuration is None else configuration
-    settings = role_launch_settings(role, family, configuration)
+    if member is not None and registry_rows.approved_role_form(configuration.text) and not role.startswith("astra-"):
+        settings = models_registry.resolve_profile(
+            "worker", member.name, "", member.id, role, configuration, requested_family=family).settings
+    else:
+        settings = role_launch_settings(role, family, configuration)
     sandbox = READ_ONLY_SANDBOX if role in REVIEW_ROLES else WORKER_SANDBOX
     if role == "astra-designer":
         sandbox = design_roles.DESIGNER_SANDBOX
-    return _launch_policy(settings, sandbox, configuration)
+    return _launch_policy(settings, sandbox, configuration, member=member, role=role)
 
 
 def checked_role_policy(role: WorkerRole | WorkerRoleUnavailable,
                         family: Literal["claude", "codex", "assigned"] = "assigned", *,
-                        configuration: models_registry.LaunchModelConfiguration | None = None
+                        configuration: models_registry.LaunchModelConfiguration | None = None,
+                        member: staff.StaffRow | None = None,
                         ) -> CheckedRolePolicy | StartRefused:
     """Read the role policy or give the reason it cannot start a worker."""
     if isinstance(role, WorkerRoleUnavailable):
@@ -1602,7 +1608,7 @@ def checked_role_policy(role: WorkerRole | WorkerRoleUnavailable,
     if role not in staff.WORKER_ROLES:
         return StartRefused(StartRefusal.UNKNOWN_ROLE, str(role))
     try:
-        return CheckedRolePolicy(role, launch_policy(role, family, configuration=configuration))
+        return CheckedRolePolicy(role, launch_policy(role, family, configuration=configuration, member=member))
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         return StartRefused(StartRefusal.INVALID_ROLE_CONFIGURATION, f"{role}: {error}")
 
@@ -1613,7 +1619,7 @@ def checked_worker_policy(role: WorkerRole | WorkerRoleUnavailable, existing: st
     """Use the saved launch policy if it still applies to this worker role."""
     saved = _checked_resume_policies.get({}).get(existing.current_session) if existing is not None else None
     return (saved if saved is not None and saved.role == role
-            else checked_role_policy(role, configuration=configuration))
+            else checked_role_policy(role, configuration=configuration, member=existing))
 
 
 def resume_launch_kind(role: WorkerRole | WorkerRoleUnavailable, existing: staff.StaffRow | None, *,
@@ -1648,7 +1654,10 @@ def bind_worker_launch(record: staff.StaffSnapshot, owner: staff.StaffRow, name:
             raise ValueError("the worker launch family changed")
         if isinstance(policy, UseRolePolicy):
             sandbox = READ_ONLY_SANDBOX if role in REVIEW_ROLES else WORKER_SANDBOX
-            policy = _launch_policy(settings, sandbox, configuration)
+            policy = _launch_policy(settings, sandbox, configuration, member=row, role=role)
+        elif registry_rows.approved_role_form(configuration.text):
+            resolved = _launch_policy(settings, policy.sandbox, configuration, member=row, role=role)
+            policy = replace(policy, compact_window=resolved.compact_window)
         policy = replace(policy, settings=settings, configuration=configuration)
         slot = worker_admission.ExistingWorkerSlot(row) if row is not None else worker_admission.NewWorkerSlot()
         bound = WorkerLaunchBinding(owner.id, name, role, slot, policy, configuration, configured)
@@ -1704,7 +1713,7 @@ def parked_launch_policy(row: staff.StaffRow, passed: dict[str, object]
             or saved.thread != row.current_session):
         return progress_history.ParkedLaunchUnavailable.MISSING
     settings = models_registry.LaunchSettings(saved.family, saved.model, saved.effort, saved.service_tier)
-    return replace(_launch_policy(settings, saved.sandbox), permission=saved.permission)
+    return replace(_launch_policy(settings, saved.sandbox, member=row), permission=saved.permission)
 
 
 def astra_review_policy(model: str, effort: str) -> LaunchPolicy:
@@ -1719,12 +1728,14 @@ def worker_policy(settings: models_registry.LaunchSettings) -> LaunchPolicy:
 
 
 def _launch_policy(settings: models_registry.LaunchSettings, sandbox: str,
-                   configuration: models_registry.LaunchModelConfiguration | None = None) -> LaunchPolicy:
+                   configuration: models_registry.LaunchModelConfiguration | None = None, *,
+                   member: staff.StaffRow | None = None, role: str = "") -> LaunchPolicy:
     permission = "plan" if sandbox == READ_ONLY_SANDBOX else "bypassPermissions"
     if settings.kind == "codex":
         return LaunchPolicy(settings, sandbox, permission, ())
     configuration = models_registry.optional_launch_snapshot() if configuration is None else configuration
-    window = models_registry.compact_window_arguments("worker", configuration=configuration)
+    window = models_registry.compact_window_arguments(
+        "worker", configuration=configuration, member=member, worker_kind=role)
     return LaunchPolicy(settings, sandbox, permission, tuple(window), configuration)
 
 

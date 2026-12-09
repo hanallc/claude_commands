@@ -579,10 +579,12 @@ merge_branch.codex.service_tier=fast
                 _ = unrelated.write_text("working draft\n")
                 with (mock.patch.dict(os.environ, environment, clear=True),
                       mock.patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot(()))):
-                    preview = models_registry.preview_role_migration(checkout)
+                    preview = models_registry.preview_role_migration(checkout, publication=True)
                 self.assertIn("+[roles]", preview.diffs[models_registry.REGISTRY_PATH])
                 candidate = registry_rows.parse_registry(preview.after.models)
                 self.assertEqual(candidate["service_tiers"]["worker.implement"], "fast")
+                self.assertEqual(candidate["roles"]["producer"], "claude:fable:high, codex:astra:medium")
+                self.assertEqual(candidate["roles"]["showrunner"], "claude:opus:high, codex:sol:high")
                 self.assertIn("+interactive.family=claude", preview.diffs[models_registry.CLI_PATH])
                 self.assertEqual(preview.selections["worker.implement"].tier, "fast")
                 self.assertEqual(preview.selections["worker.test"].tier, "flex")
