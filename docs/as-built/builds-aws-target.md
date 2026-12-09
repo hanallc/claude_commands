@@ -1293,8 +1293,8 @@ Missing or stale prices follow fresh prices.
 
 The launch worker ranks fresh offers by price and skips offers that this launch already tried.
 `InsufficientInstanceCapacity`, `InsufficientSpotCapacity`, and `SpotMaxPriceTooLow` affect one region, type, and zone.
-`capacity_pause_first_seconds=60` sets the first pause for that pair.
-Each refusal since the last launch doubles the pause, up to `capacity_cooldown_seconds=1800`.
+`capacity_pause.initial_seconds=30` sets the first pause for that region, type, and zone.
+Each refusal since the last launch doubles the pause, up to `capacity_pause.maximum_seconds=1800`.
 A successful launch in the same pair clears the pause and resets the streak.
 Paused offers keep their price order at the end of the list.
 An offer returns to its usual price order when its pause ends.
@@ -1308,15 +1308,15 @@ The journal saves the selected zone in `availability_zone`.
 `skipped_capacity_pauses` lists the pairs that ranked ahead by price and were skipped due to a pause.
 Each entry includes `pause_seconds` and `pause_ends_at` as Unix seconds for the end time.
 
-The worker records one cooldown per attempt when EC2 reports a Spot stop code.
+The worker records one Spot interruption per attempt when EC2 reports a Spot stop code.
 During polling, the worker uses the first Spot stop code that EC2 reports.
 Resumed batch cleanup also uses the Spot stop code in the saved booking.
-The worker logs a cooldown write failure and continues to check the result file.
+The worker logs a write failure and continues to check the result file.
 A notice in the box log can start a retry before EC2 reports the stop.
-New launches skip all machine types in that zone during the cooldown.
-Each retry checks the current cooldown for unused variants in the saved list.
-Placement reports AWS unavailable while every deployed variant with current Spot quota room is in a zone cooldown.
-The Spot interruption cooldown starts at the recorded interruption time and lasts for `capacity_cooldown_seconds`.
+New launches skip all machine types in that zone during the Spot pause.
+Each retry checks whether the unused variants in the saved list have an active Spot pause.
+Placement reports AWS unavailable while every deployed variant with current Spot quota room has an active pause.
+The Spot pause starts at the recorded interruption time and lasts for `capacity_pause.maximum_seconds`.
 Placement reads this evidence from `cloud-gate-launches.jsonl`.
 `MaxSpotInstanceCountExceeded` and `VcpuLimitExceeded` affect all variants in one region and Spot quota class.
 The launch walk skips the remaining variants in that pool after a quota refusal.
@@ -1326,7 +1326,7 @@ A zone refusal advances to the next variant.
 The ledger keeps the latest refusal time for each pool when writes arrive out of order.
 The ledger clears the refusal early only when a valid launch reply confirms a request sent in a later second.
 The request must use the same pool. The ledger stores refusal times in whole seconds.
-The existing cooldown still applies after token recovery, a retry after an uncertain send, or box termination.
+The quota pause still applies after token recovery, a retry after an uncertain send, or box termination.
 The worker logs launch evidence before it reads the instance ID.
 Launch ranking and cap pricing read and publish the index of `cloud-gate-launches.jsonl`.
 They read the latest committed version of `cloud-gate-launches.index.sqlite` through SQLite WAL without taking the update lock.

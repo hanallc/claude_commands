@@ -745,13 +745,13 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         assert isinstance(result, cloud_gate.Unavailable)
         return result.reason
 
-    def test_availability_waits_for_zone_cooldowns(self) -> None:
+    def test_availability_waits_for_spot_pauses(self) -> None:
         directory = self.state
         region = 'us-east-2'
         self.advance(0.25)
         config = self.root / 'cloud_gate.conf'
         override_fixture_settings(config, 'machines=m7a.4xlarge cpu 16')
-        numeric_settings(config, {'capacity_cooldown_seconds': '30'})
+        numeric_settings(config, {'capacity_pause.maximum_seconds': '30'})
         regional = {**ledger.rows(self.deployment, 'regions')[0], 'region': region, 'image': 'fixture-image'}
         cloud_gate.save(directory / 'gate-deployment.json', {**self.deployment, 'regions': [regional]})
         cloud_gate.save(directory / 'spot-prices.json', {'regions': [
@@ -828,12 +828,12 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
             numeric_settings(self.settings, {'daily_limit_usd': '0.01'})
             self.assertIn('daily_limit', self.unavailable_reason())
 
-    def test_availability_applies_the_mode_time_limit_before_zone_cooldowns(self) -> None:
+    def test_availability_applies_the_mode_time_limit_before_spot_pauses(self) -> None:
         directory = self.state
         region = 'us-east-2'
         fast, slow = 'm7a.4xlarge', 'm7a.8xlarge'
         config = self.root / 'cloud_gate.conf'
-        numeric_settings(config, {'capacity_cooldown_seconds': '30'})
+        numeric_settings(config, {'capacity_pause.maximum_seconds': '30'})
         cap = conf.read(config).whole('max_gate_minutes') * 60
         regional = {**ledger.rows(self.deployment, 'regions')[0], 'region': region, 'image': 'fixture-image'}
         cloud_gate.save(directory / 'gate-deployment.json', {**self.deployment, 'regions': [regional]})
@@ -993,7 +993,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         saved = cloud_gate.read(self.folder / 'launch.json')
         self.assertEqual([variant['zone'] for variant in ledger.rows(saved, 'variants')], ['b', 'a'])
         launched, = (row for row in self.book.launches() if row.get('result') == 'launched')
-        seconds = cloud_gate.settings().whole('capacity_pause_first_seconds')
+        seconds = cloud_gate.settings().whole('capacity_pause.initial_seconds')
         self.assertEqual((launched['cheapest_zone'], launched['availability_zone']), ('a', 'b'))
         self.assertEqual(launched['skipped_capacity_pauses'], [{'region': 'fixture-region', 'instance_type': 'm7a.8xlarge',
             'availability_zone': 'a', 'pause_seconds': seconds, 'pause_ends_at': refused_at + seconds}])
@@ -1924,7 +1924,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
             f'Cloud gate tries {variant.instance_type} in {variant.zone} last during the capacity pause.'
             for variant in (cheapest, next_cheapest)])
 
-        self.advance(cloud_gate.settings().whole('capacity_pause_first_seconds'))
+        self.advance(cloud_gate.settings().whole('capacity_pause.initial_seconds'))
         self.assertEqual(worker.rank_variants(variants, 'gate', prices, live_policy=policy),
                          [cheapest, next_cheapest, cheaper, dearer])
 
@@ -1957,13 +1957,13 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.fake.refusals = ['An error occurred (InvalidParameterValue) when calling the RunInstances operation: fixture']
         self.assertIsInstance(worker.launch(self.folder, self.request, self.deployment), cloud_gate.CloudDeclined)
         _, refusal = self.book.launches()
-        seconds = cloud_gate.settings().whole('capacity_pause_first_seconds')
+        seconds = cloud_gate.settings().whole('capacity_pause.initial_seconds')
         self.assertEqual((refusal['cheapest_zone'], refusal['availability_zone']), (cheapest.zone, selected.zone))
         self.assertEqual(refusal['skipped_capacity_pauses'], [
             {'region': cheapest.region, 'instance_type': cheapest.instance_type, 'availability_zone': cheapest.zone,
              'pause_seconds': seconds, 'pause_ends_at': refused_at + seconds}])
 
-    def test_live_gate_offers_skip_a_spot_interruption_zone_until_the_cooldown_ends(self) -> None:
+    def test_live_gate_offers_skip_a_spot_interruption_zone_until_the_pause_ends(self) -> None:
         worker, variants = self.steering_fixture()
         cheaper, dearer, other_type = variants[:3]
         prices = tuple(ledger.RegionalSpotPrice(row.region, row.zone, row.instance_type, Decimal(price), int(self.now))
@@ -1975,14 +1975,14 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
             'error_code': 'Server.SpotInstanceTermination'}, gate_job=GATE_JOB_NOT_RECORDED)
 
         self.assertEqual(worker.rank_variants(variants, 'gate', prices, live_policy=policy), [dearer])
-        self.advance(cloud_gate.settings().whole('capacity_cooldown_seconds'))
+        self.advance(cloud_gate.settings().whole('capacity_pause.maximum_seconds'))
         self.assertEqual(worker.rank_variants(variants, 'gate', prices, live_policy=policy), [dearer])
         self.advance(1)
         self.assertEqual(worker.rank_variants(variants, 'gate', prices, live_policy=policy), [cheaper, other_type, dearer])
 
     def test_retry_can_launch_in_a_previously_cooled_zone(self) -> None:
         text_setting(self.root / 'cloud_gate.conf', 'machines', machine_entries(('m7a.8xlarge',)))
-        numeric_settings(self.root / 'cloud_gate.conf', {'capacity_cooldown_seconds': '30'})
+        numeric_settings(self.root / 'cloud_gate.conf', {'capacity_pause.maximum_seconds': '30'})
         cloud_gate.append_launch(self.state, {'attempt': 'earlier', 'time': self.now,
             'result': run_cost.SPOT_INTERRUPTED_RESULT, 'region': 'fixture-region', 'availability_zone': 'a',
             'instance_type': 'm7a.8xlarge', 'error_code': 'Server.SpotInstanceTermination'},
@@ -2159,15 +2159,16 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         worker, variants = self.steering_fixture()
         self.variant_prices(variants, {('us-west-2', 'm7a.8xlarge', 'us-west-2b'): '.1',
                                       ('us-west-2', 'm7a.8xlarge', 'us-west-2a'): '.2'})
+        seconds = cloud_gate.settings().whole('capacity_pause.initial_seconds')
         for code in ('InsufficientInstanceCapacity', 'InsufficientSpotCapacity', 'SpotMaxPriceTooLow'):
             with self.subTest(code=code):
                 _ = (self.state / 'cloud-gate-launches.jsonl').write_text(json.dumps(dict(
-                    time=self.now - 30, result='refused', region='us-west-2', instance_type='m7a.8xlarge',
+                    time=self.now - seconds + 1, result='refused', region='us-west-2', instance_type='m7a.8xlarge',
                     availability_zone='us-west-2b', error_code=code)) + '\n')
                 ranked = worker.rank_variants(variants, 'gate')
                 self.assertEqual(ranked[0], variants[6])
                 self.assertEqual(ranked[-1], variants[7])
-        self.advance(30)
+        self.advance(1)
         self.assertEqual(worker.rank_variants(variants, 'gate')[0], variants[7])
 
     def test_quota_refusal_does_not_cool_a_region_after_a_box_ends(self) -> None:
@@ -2226,7 +2227,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
 
     def test_launch_quota_refusal_holds_until_a_later_launch_in_its_pool(self) -> None:
         worker, variants = self.steering_fixture()
-        numeric_settings(self.root / 'cloud_gate.conf', {'capacity_cooldown_seconds': '30'})
+        numeric_settings(self.root / 'cloud_gate.conf', {'capacity_pause.maximum_seconds': '30'})
         west = variants[7]
         self.record_running_gate('other', west.instance_type, west.region)
         self.variant_prices(variants, {(west.region, west.instance_type, west.zone): '.1'})
@@ -2296,9 +2297,9 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.record_running_gate('replacement', west.instance_type, west.region)
         self.assertEqual(worker.rank_variants(variants, 'gate')[0], west)
 
-    def test_quota_refusal_at_zero_live_vcpus_expires_at_the_cooldown(self) -> None:
+    def test_quota_refusal_at_zero_live_vcpus_expires_when_the_pause_ends(self) -> None:
         worker, variants = self.steering_fixture()
-        numeric_settings(self.root / 'cloud_gate.conf', {'capacity_cooldown_seconds': '30'})
+        numeric_settings(self.root / 'cloud_gate.conf', {'capacity_pause.maximum_seconds': '30'})
         east, west = variants[0], variants[7]
         variants = [east, west]
         self.variant_prices(variants, {(west.region, west.instance_type, west.zone): '.1'})
@@ -4818,7 +4819,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.assertEqual(self.execute(), {
             'status': 'interrupted', 'interruption_code': code,
             'reason': f'The instance stopped without a final result ({code}: {message})'})
-        self.assert_spot_cooldown_recorded(code)
+        self.assert_spot_pause_recorded(code)
         descriptions = [command for command in self.fake.commands if 'describe-instances' in command]
         self.assertEqual(len(descriptions), 3)
         self.assertTrue(self.fake.terminated)
@@ -4844,9 +4845,9 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
             'status': 'interrupted', 'interruption_code': code,
             'reason': f'The instance stopped without a final result ({code})'})
         self.assertEqual(descriptions, 3)
-        self.assert_spot_cooldown_recorded(code)
+        self.assert_spot_pause_recorded(code)
 
-    def test_resumed_worker_keeps_the_first_spot_cooldown_time(self) -> None:
+    def test_resumed_worker_keeps_the_first_spot_pause_time(self) -> None:
         self.fake.has_result = False
         self.fake.state = 'shutting-down'
         code = 'Server.SpotInstanceTermination'
@@ -4854,16 +4855,16 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         with (mock.patch.object(cloud_gate.GateWorker, 'terminate', side_effect=SystemExit),
               self.assertRaises(SystemExit)):
             _ = self.execute()
-        self.assert_spot_cooldown_recorded(code)
+        self.assert_spot_pause_recorded(code)
         stopped_at = self.now
         self.advance(10)
 
         self.assertEqual(self.execute()['status'], 'interrupted')
-        self.assert_spot_cooldown_recorded(code)
+        self.assert_spot_pause_recorded(code)
         self.assertEqual([row['time'] for row in self.book.launches()
                           if row['result'] == run_cost.SPOT_INTERRUPTED_RESULT], [stopped_at])
 
-    def test_duplicate_spot_cooldown_keeps_timings_for_the_finished_row(self) -> None:
+    def test_duplicate_spot_pause_keeps_timings_for_the_finished_row(self) -> None:
         self.fake.has_result = False
         self.fake.state = 'shutting-down'
         code = 'Server.SpotInstanceTermination'
@@ -4871,7 +4872,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         with (mock.patch.object(cloud_gate.GateWorker, 'terminate', side_effect=SystemExit),
               self.assertRaises(SystemExit)):
             _ = self.execute()
-        self.assert_spot_cooldown_recorded(code)
+        self.assert_spot_pause_recorded(code)
         self.advance(10)
         self.fake.has_result = True
 
@@ -4882,7 +4883,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.assertEqual([call.operation for call in finished.calls].count('describe-instances'), 2)
         self.assertIn('gate_owner', [step.name for step in finished.local_steps])
 
-    def test_confirmed_spot_stop_records_cooldown_before_a_mismatched_result(self) -> None:
+    def test_confirmed_spot_stop_records_the_pause_before_a_mismatched_result(self) -> None:
         self.fake.state = 'terminated'
         code = 'Server.SpotInstanceTermination'
         self.fake.state_reason = {'Code': code}
@@ -4890,7 +4891,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
 
         self.assertEqual(self.execute(), {'status': 'interrupted', 'interruption_code': code,
                                         'reason': 'The result differs from the current attempt'})
-        self.assert_spot_cooldown_recorded(code)
+        self.assert_spot_pause_recorded(code)
 
     def test_cleanup_keeps_the_spot_reason_when_the_instance_disappears(self) -> None:
         self.fake.has_result = False
@@ -4926,7 +4927,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
             self.book, self.settings, self.folder / 'sidecar', clock=lambda: self.now, pause=self.advance)
         outcome = worker.execute(self.folder, self.request, self.deployment)
         self.assertEqual(outcome['status'], 'interrupted')
-        self.assert_spot_cooldown_recorded(code)
+        self.assert_spot_pause_recorded(code)
 
     def test_batch_cleanup_records_a_spot_stop_in_the_saved_zone(self) -> None:
         attempt = ledger.text(self.request, 'attempt')
@@ -4942,7 +4943,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         worker = cloud_gate.GateWorker(AwsCli('fixture', 'other-region', 1, execute=self.fake),
             self.book, self.settings, self.folder / 'sidecar', clock=lambda: self.now, pause=self.advance)
         self.assertTrue(cloud_gate.cleanup_folder(self.folder, worker))
-        self.assert_spot_cooldown_recorded(code)
+        self.assert_spot_pause_recorded(code)
 
     def test_resumed_batch_cleanup_records_the_saved_spot_stop_for_an_absent_box(self) -> None:
         attempt = ledger.text(self.request, 'attempt')
@@ -4968,18 +4969,18 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
             self.book, self.settings, self.folder / 'sidecar', clock=lambda: self.now, pause=self.advance)
         self.assertTrue(cloud_gate.cleanup_folder(self.folder, worker))
         self.assertTrue(cloud_gate.cleanup_folder(self.folder, worker))
-        self.assert_spot_cooldown_recorded(code)
+        self.assert_spot_pause_recorded(code)
         booking, = self.book.read_snapshot().gate_reservations
         self.assertIsInstance(booking.state, ledger.GateTerminated)
 
-    def test_cooldown_write_failure_preserves_a_valid_result(self) -> None:
+    def test_spot_pause_write_failure_preserves_a_valid_result(self) -> None:
         self.fake.state = 'terminated'
         self.fake.state_reason = {'Code': 'Server.SpotInstanceTermination'}
         write_launch_row = cloud_gate.write_launch_row
 
         def append_event(directory: Path, row: dict[str, object], *, gate_job: StepJob | GateJobNotRecorded) -> bool:
             if row.get('result') == run_cost.SPOT_INTERRUPTED_RESULT:
-                raise OSError('fixture cooldown write failed')
+                raise OSError('fixture Spot pause write failed')
             return write_launch_row(directory, row, gate_job=gate_job)
 
         with (mock.patch.object(cloud_gate, 'write_launch_row', side_effect=append_event),
@@ -4988,7 +4989,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.assertEqual(outcome['status'], 'complete')
         self.assertTrue(gate_box.decode_run(cloud_gate.outcome_result(self.folder, outcome)['gate']).passed)
         self.assertEqual([row['result'] for row in self.book.launches()], ['launched', 'finished'])
-        self.assertIn('fixture cooldown write failed', errors.getvalue())
+        self.assertIn('fixture Spot pause write failed', errors.getvalue())
 
     def test_a_spot_notice_in_the_box_log_can_start_a_retry_without_cooling_the_zone(self) -> None:
         self.fake.has_result = False
@@ -5001,7 +5002,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.assertEqual(cloud_gate.spot_notice_code('Spot notice: {"action": "stop"}\n'), 'Server.SpotInstanceShutdown')
         self.assertEqual(cloud_gate.spot_notice_code('Spot notice: not json\nfixture/test_a.py exit=0 seconds=1.00\n'), '')
 
-    def assert_spot_cooldown_recorded(self, code: str) -> None:
+    def assert_spot_pause_recorded(self, code: str) -> None:
         launch = cloud_gate.read(self.folder / 'launch.json')
         event, = (row for row in self.book.launches() if row['result'] == run_cost.SPOT_INTERRUPTED_RESULT)
         self.assertEqual((event['attempt'], event['region'], event['availability_zone'], event['error_code']),
@@ -5056,7 +5057,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         outcome = self.execute()
         self.assertEqual(outcome['status'], 'complete')
         self.assertFalse(gate_box.decode_run(cloud_gate.outcome_result(self.folder, outcome)['gate']).passed)
-        self.assert_spot_cooldown_recorded('Server.SpotInstanceTermination')
+        self.assert_spot_pause_recorded('Server.SpotInstanceTermination')
 
     def test_expired_instance_without_result_uses_the_machine_loss_retry(self) -> None:
         self.fake.has_result = False

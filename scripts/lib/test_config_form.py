@@ -922,19 +922,21 @@ class ConfigFormTests(unittest.TestCase):
         self.assert_config_form(root, files)
         self.assertEqual(list(_code_problems(root, code_files)), [])
 
-    def test_capacity_pause_first_seconds_requires_a_positive_whole_value(self) -> None:
+    def test_capacity_pause_settings_require_positive_whole_values(self) -> None:
         root = Path(__file__).resolve().parents[2]
         path = root / "config/cloud_gate.conf"
-        key = "capacity_pause_first_seconds"
-        self.assertEqual(conf.read(path).whole(key), 60)
         source = path.read_text(encoding="utf-8")
+        settings = conf.read(path)
         with tempfile.TemporaryDirectory() as folder:
             candidate = Path(folder) / path.name
-            for invalid in ("0", "1.5", "86401"):
-                with self.subTest(value=invalid):
-                    _ = candidate.write_text(source.replace(f"{key}=60", f"{key}={invalid}"), encoding="utf-8")
-                    with self.assertRaisesRegex(conf.Unusable, key):
-                        _ = conf.read(candidate).value(key, conf.positive_whole, recover_invalid=False)
+            for key, expected in (("capacity_pause.initial_seconds", 30), ("capacity_pause.maximum_seconds", 1800)):
+                self.assertEqual(settings.value(key, conf.positive_whole, recover_invalid=False), expected)
+                for invalid in ("0", "1.5", "86401"):
+                    with self.subTest(key=key, value=invalid):
+                        changed = source.replace(f"{key}={expected}", f"{key}={invalid}")
+                        _ = candidate.write_text(changed, encoding="utf-8")
+                        with self.assertRaisesRegex(conf.Unusable, re.escape(key)):
+                            _ = conf.read(candidate).value(key, conf.positive_whole, recover_invalid=False)
 
     def test_migration_candidate_form(self) -> None:
         legacy = Path(__file__).with_name("fixtures") / "role_migration" / "legacy"

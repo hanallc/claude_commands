@@ -522,7 +522,7 @@ class CapacityPause:
 
 @dataclass(frozen=True)
 class PlacementRunHistory:
-    """Zone cooldowns and run evidence for placement."""
+    """Active pauses and run evidence for placement."""
     capacity_pauses: Mapping[ledger.GateCapacityPair, CapacityPause]
     interrupted_zones: frozenset[tuple[str, str]]
     run_history: GateRunHistory
@@ -583,8 +583,8 @@ def read_placement_run_history(source: Path | ledger.GateLaunchHistory, now: flo
         rows = journal.window(start.timestamp(), end.timestamp())
         history = _gate_history(rows, journal.launches, start, end, home)
         _run_history_cache.last = _RunHistoryRead(journal, span, home, history)
-    maximum = values.whole('capacity_cooldown_seconds')
-    pauses = _capacity_pauses(journal, now, values.whole('capacity_pause_first_seconds'), maximum)
+    maximum = values.whole('capacity_pause.maximum_seconds')
+    pauses = _capacity_pauses(journal, now, values.whole('capacity_pause.initial_seconds'), maximum)
     interrupted = frozenset((str(row.get('region', '')), str(row.get('availability_zone', '')))
                             for _, row in journal.time_window(now - maximum, now)
                             if row.get('result') == SPOT_INTERRUPTED_RESULT)

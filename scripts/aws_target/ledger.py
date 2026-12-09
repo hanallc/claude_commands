@@ -744,8 +744,8 @@ class GateQuotaRefusal:
     live_vcpus_at_refusal: int
     at: int
 
-    def within_cooldown(self, now: float, cooldown: float) -> bool:
-        return now < self.at + cooldown
+    def within_pause(self, now: float, pause_seconds: float) -> bool:
+        return now < self.at + pause_seconds
 
 
 @dataclass(frozen=True)
@@ -1287,8 +1287,8 @@ class LedgerEvidence:
             counts[pool] = counts.get(pool, 0) + gate_vcpus(row.instance_type, values)
         return counts
 
-    def clear_expired_quota_refusals(self, now: float, cooldown: float) -> None:
-        self.gate_quota_refusals = [row for row in self.gate_quota_refusals if row.within_cooldown(now, cooldown)]
+    def clear_expired_quota_refusals(self, now: float, pause_seconds: float) -> None:
+        self.gate_quota_refusals = [row for row in self.gate_quota_refusals if row.within_pause(now, pause_seconds)]
 
 
 class ObservationRejected(ValueError):
@@ -4177,12 +4177,12 @@ class CostLedger:
                     termination_observed_at = next(at for at in (
                         instance_last_seen_at, running_started_at, booking.at) if at is not None)
         now = int(time.time()) if isinstance(outcome, GateRunning) else outcome.at
-        cooldown = inf
+        quota_pause_seconds = inf
         if state.gate_quota_refusals:
             try:
-                cooldown = conf.read_or_repository('cloud_gate').whole('capacity_cooldown_seconds')
+                quota_pause_seconds = conf.read_or_repository('cloud_gate').whole('capacity_pause.maximum_seconds')
             except conf.Unusable:
-                # Keep refusal marks when the cooldown is unavailable.
+                # Keep refusal marks when the pause duration is unavailable.
                 pass
         state.gate_reservations = [replace(row, state=outcome, instance_type=instance_type or row.instance_type,
                                            running_started_at=running_started_at,
@@ -4198,7 +4198,7 @@ class CostLedger:
             # An integer refusal time cannot establish order within the same second.
             state.gate_quota_refusals = [row for row in state.gate_quota_refusals
                                         if row.pool != pool or launch_sent_at < row.at + 1]
-        state.clear_expired_quota_refusals(now, cooldown)
+        state.clear_expired_quota_refusals(now, quota_pause_seconds)
         self.price_gates(state, self.read_bills(), now)
         return True
 

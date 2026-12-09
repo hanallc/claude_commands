@@ -229,10 +229,10 @@ class GateRunPricingTests(ledger_test_support.CostFixture):
             self.state, now, values, conf.read(self.settings), 'us-east-2').capacity_pauses)
 
     def test_capacity_pause_stays_at_the_limit_until_a_launch(self) -> None:
-        self.configure_gate('capacity_pause_first_seconds=60\ncapacity_cooldown_seconds=1800\n')
+        self.configure_gate('capacity_pause.initial_seconds=30\ncapacity_pause.maximum_seconds=1800\n')
         at = 100
         pair = ('us-east-2', 'c7a.4xlarge', 'us-east-2a')
-        for refusal, seconds in enumerate((60, 120, 240, 480, 960, *(1800,) * 9), start=1):
+        for refusal, seconds in enumerate((30, 60, 120, 240, 480, 960, *(1800,) * 8), start=1):
             with self.subTest(refusal=refusal):
                 self.capacity_event(at)
                 self.assertEqual(self.paused_pairs(at + seconds - 1), {pair})
@@ -240,11 +240,11 @@ class GateRunPricingTests(ledger_test_support.CostFixture):
                 at += seconds + 1
         self.capacity_event(at, result='launched')
         self.capacity_event(at + 1)
-        self.assertEqual(self.paused_pairs(at + 60), {pair})
-        self.assertEqual(self.paused_pairs(at + 61), set())
+        self.assertEqual(self.paused_pairs(at + 30), {pair})
+        self.assertEqual(self.paused_pairs(at + 31), set())
 
     def test_capacity_launch_resets_only_its_zone_and_type(self) -> None:
-        self.configure_gate('capacity_pause_first_seconds=60\ncapacity_cooldown_seconds=1800\n')
+        self.configure_gate('capacity_pause.initial_seconds=60\ncapacity_pause.maximum_seconds=1800\n')
         pair = ('us-east-2', 'c7a.4xlarge', 'us-east-2a')
         other_type = ('us-east-2', 'c7a.8xlarge', 'us-east-2a')
         other_zone = ('us-east-2', 'c7a.4xlarge', 'us-east-2b')
@@ -260,18 +260,18 @@ class GateRunPricingTests(ledger_test_support.CostFixture):
         self.assertEqual(self.paused_pairs(190), set())
 
     def test_capacity_pause_uses_older_refusals_when_the_cap_increases(self) -> None:
-        self.configure_gate('capacity_pause_first_seconds=1\ncapacity_cooldown_seconds=4\n')
+        self.configure_gate('capacity_pause.initial_seconds=1\ncapacity_pause.maximum_seconds=4\n')
         pair = ('us-east-2', 'c7a.4xlarge', 'us-east-2a')
         for at in range(100, 110):
             self.capacity_event(at)
         self.assertEqual(self.paused_pairs(113), set())
 
-        self.configure_gate('capacity_pause_first_seconds=1\ncapacity_cooldown_seconds=512\n')
+        self.configure_gate('capacity_pause.initial_seconds=1\ncapacity_pause.maximum_seconds=512\n')
         self.assertEqual(self.paused_pairs(620), {pair})
         self.assertEqual(self.paused_pairs(621), set())
 
     def test_capacity_events_use_time_order_when_a_launch_row_arrives_late(self) -> None:
-        self.configure_gate('capacity_pause_first_seconds=60\ncapacity_cooldown_seconds=1800\n')
+        self.configure_gate('capacity_pause.initial_seconds=60\ncapacity_pause.maximum_seconds=1800\n')
         self.capacity_event(100)
         self.capacity_event(200)
         self.capacity_event(150, result='launched')
@@ -279,7 +279,7 @@ class GateRunPricingTests(ledger_test_support.CostFixture):
         self.assertEqual(self.paused_pairs(260), set())
 
     def test_capacity_pause_counts_old_refusals_until_a_launch(self) -> None:
-        self.configure_gate('capacity_pause_first_seconds=60\ncapacity_cooldown_seconds=1800\n')
+        self.configure_gate('capacity_pause.initial_seconds=60\ncapacity_pause.maximum_seconds=1800\n')
         pair = ('us-east-2', 'c7a.4xlarge', 'us-east-2a')
         self.capacity_event(99)
         self.capacity_event(100)
@@ -288,7 +288,7 @@ class GateRunPricingTests(ledger_test_support.CostFixture):
         self.assertEqual(self.paused_pairs(9340), set())
 
     def test_duplicate_launch_rows_do_not_clear_later_refusals(self) -> None:
-        self.configure_gate('capacity_pause_first_seconds=60\ncapacity_cooldown_seconds=1800\n')
+        self.configure_gate('capacity_pause.initial_seconds=60\ncapacity_pause.maximum_seconds=1800\n')
         self.capacity_event(100, result='launched', attempt='recovered')
         self.capacity_event(110)
         self.capacity_event(120)
