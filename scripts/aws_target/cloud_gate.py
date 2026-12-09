@@ -1699,10 +1699,13 @@ class GateWorker:
 
         skipped_for_time = False
         fallback_logged = False
+        launch_refusal: CloudDeclined | None = None
         ranked_variants = ((choice, False) for choice in range(index, len(variants)))
         for offset, use_history_only in chain(ranked_variants, fallback_variants):
             if use_history_only and split is not None:
                 break
+            if launch_refusal is not None and not use_history_only:
+                continue
             earlier_call_may_have_launched = False
             variant = variants[offset]
             pool = ledger.SpotQuotaPool(variant.region, ledger.spot_quota_class(variant.instance_type))
@@ -1895,31 +1898,36 @@ class GateWorker:
                 # A later refusal cannot settle an earlier uncertain call.
                 if earlier_call_may_have_launched:
                     raise
-                if capacity_error(str(error)):
-                    if launch_error_code(str(error)) in run_cost.QUOTA_REFUSALS:
+                reason = str(error)
+                code = launch_error_code(reason)
+                if capacity_error(reason):
+                    if code in run_cost.QUOTA_REFUSALS:
                         refused_pools.add(pool)
                     launch = {**saved_order, 'variant': offset + 1}
                     save(path, launch)
                     continue
-                if not_sent(str(error)) and any(row.region != self.box_region for row in variants[offset + 1:]):
+                remaining = variants[offset + 1:] if not use_history_only else ()
+                deferred = (variants[choice] for choice, _ in fallback_variants
+                            if split is None and (not use_history_only or choice > offset))
+                if not_sent(reason) and any(row.region != self.box_region for row in chain(remaining, deferred)):
                     # No box exists, so the next region can launch; this region's other variants would fail the same way.
-                    print(f'Cloud gate skips {self.box_region}: {launch_error_code(str(error)) or str(error)}', flush=True)
+                    print(f'Cloud gate skips {self.box_region}: {code or reason}', flush=True)
                     unreachable.add(self.box_region)
                     launch = {**saved_order, 'variant': offset + 1}
                     save(path, launch)
                     continue
-                if launch_error_code(str(error)) == 'UnauthorizedOperation' and any(
-                        row.instance_type not in (size, *unauthorized) for row in variants[offset + 1:]):
+                if code == 'UnauthorizedOperation':
                     # The stack policy names its types, so another type can still launch.
                     unauthorized.append(size)
                     saved_order['unauthorized_types'] = unauthorized
-                    launch = {**saved_order, 'variant': offset + 1}
-                    save(path, launch)
-                    continue
-                if not definite_refusal(str(error)):
+                    if any(row.instance_type not in unauthorized for row in remaining):
+                        launch = {**saved_order, 'variant': offset + 1}
+                        save(path, launch)
+                        continue
+                if not definite_refusal(reason):
                     raise
-                self.book.resolve_gate(ledger.text(request, 'attempt'), ledger.GateAbsent(int(self.clock())))
-                return CloudDeclined(f'{size} in {zone}: {launch_error_code(str(error))}', 'aws_closed')
+                launch_refusal = CloudDeclined(f'{size} in {zone}: {code}', 'aws_closed')
+                save(path, {**saved_order, 'variant': offset + 1})
             else:
                 # The time check stopped the send. Clear the launch marker before the next variant.
                 skipped_for_time = True
@@ -1927,6 +1935,8 @@ class GateWorker:
                                      use_history_only=use_history_only, has_slow_estimate=bool(slow))
                 save(path, {**saved_order, 'variant': offset + 1})
         self.book.resolve_gate(ledger.text(request, 'attempt'), ledger.GateAbsent(int(self.clock())))
+        if launch_refusal is not None and split is None:
+            return launch_refusal
         if skipped_for_time:
             record_lifetime_stop(request, 'launch refused')
             if split is not None:
@@ -3153,6 +3163,7 @@ def run_cloud_request(repo: Path, root: Path, current: Path, identity: dict[str,
     head, tree = (ledger.text(identity, key) for key in ('commit', 'tree'))
     previous = read(current) if current.exists() else {}
     same_request = all(previous.get(key) == value for key, value in identity.items())
+    resumed_part = previous if deadline_part and same_request else {}
     book = ledger.CostLedger(directory)
     folder = root / ledger.text(previous, 'attempt') if same_request else root / uuid4().hex
     result_path = folder / 'outcome.json'
@@ -3231,14 +3242,15 @@ def run_cloud_request(repo: Path, root: Path, current: Path, identity: dict[str,
     folder.mkdir(parents=True, exist_ok=True)
     retry_launch = ledger.mapping(previous.get('retry_launch', {})) if retrying else {}
     first_part = read(previous_part) if previous_part is not None else {}
-    retry_counts = previous if retrying else first_part
+    retry_state = previous if retrying else resumed_part
+    retry_counts = retry_state or first_part
     attempt.interruptions = int(str(retry_counts.get('spot_interruptions', 0)))
-    counted_interruption = str(previous.get('counted_interruption', '')) if retrying else ''
+    counted_interruption = str(retry_state.get('counted_interruption', ''))
     box_failures = int(str(retry_counts.get('box_failures', 0)))
-    counted_box_failure = str(previous.get('counted_box_failure', '')) if retrying else ''
-    last_box_failure = str(previous.get('last_box_failure', '')) if retrying else ''
-    lost_boxes = (verified_lost_boxes(repo, root, ledger.rows(previous, LOST_BOXES), head, tree)
-                  if retrying and LOST_BOXES in previous else [])
+    counted_box_failure = str(retry_state.get('counted_box_failure', ''))
+    last_box_failure = str(retry_state.get('last_box_failure', ''))
+    lost_boxes = (verified_lost_boxes(repo, root, ledger.rows(retry_state, LOST_BOXES), head, tree)
+                  if LOST_BOXES in retry_state else [])
     first_part_losses = ledger.rows(first_part, LOST_BOXES) if LOST_BOXES in first_part else ()
     attempt.lost_verdict = any(box.get('missing_verdict') is True for box in (*first_part_losses, *lost_boxes))
     values = settings()

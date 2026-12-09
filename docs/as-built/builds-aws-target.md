@@ -552,6 +552,7 @@ The route saves the interruption count and the next choice in the claim state be
 Resume restores both values under the same claim.
 A resume can use an unused retry after the ledger confirms the end of the previous box.
 Both parts of a split share the retry limits of one gate.
+A resumed part keeps its retry counts after a replacement fails to launch.
 A retry starts after the ledger confirms the end of the box it replaces.
 A new AWS assignment gets its own retry budget.
 Each retry gets a new attempt ID and passes the existing spend and attempt checks.
@@ -1253,6 +1254,7 @@ It checks both parts against a fresh launch budget and saves the lists before ei
 It runs each part on a separate box in order under the same assignment.
 Each part has its own request lifetime and checks its own launch budget.
 If the slow estimate cannot fit a request or split, the worker logs the fallback and uses the previous admission check.
+A confirmed refusal from a later variant still permits the worker to try a deferred variant.
 The caller joins both results and reports each box and test time.
 One red part makes the joined result red.
 The joined record keeps all module times and omits the vCPU count for single-box timing.
