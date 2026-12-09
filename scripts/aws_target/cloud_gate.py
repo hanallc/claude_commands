@@ -2247,7 +2247,7 @@ class GateWorker:
                 while True:
                     # Read the artifacts once at expiry in case the last poll missed the result.
                     expired = self.clock() >= expires
-                    now = time.monotonic()
+                    poll_started_at = now = time.monotonic()
                     result_deadline_reached = now >= result_deadline
                     checked_instance = False
                     stop_reason = ''
@@ -2262,6 +2262,8 @@ class GateWorker:
                         result_listed = False
                         try:
                             etags = self.artifact_etags(bucket, prefix)
+                            transfer_error = None
+                            terminal_s3_error = None
                             result_listed = result_key in etags
                             if not checked_instance and (not result_listed or boot_error_key in etags):
                                 ec2_error = check_instance()
@@ -2272,7 +2274,7 @@ class GateWorker:
                                 last_answer = now
                                 silent_s = 0.0
                             elif watch_silence:
-                                silent_s = time.monotonic() - last_answer
+                                silent_s = poll_started_at - last_answer
                             if (not expired and boot_error_key in etags
                                     and self.download(bucket, boot_error_key, folder / 'boot-error.json')):
                                 reason = ledger.text(read(folder / 'boot-error.json'), 'error')

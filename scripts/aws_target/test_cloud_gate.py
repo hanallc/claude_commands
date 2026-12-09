@@ -2972,6 +2972,37 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.assertEqual(len(self.fake.launches), 1)
         self.assertTrue(self.fake.terminated)
 
+    def test_a_successful_second_s3_list_with_a_fresh_log_clears_the_first_error(self) -> None:
+        self.fake.has_result = False
+        started = self.now
+        started_next_poll = started + cloud_gate.settings().whole('instance_check_s')
+        fresh_log = False
+
+        def transport(arguments: Sequence[str], **options: object) -> subprocess.CompletedProcess[str]:
+            nonlocal fresh_log
+            if self.now >= started_next_poll:
+                if 'describe-instances' in arguments and not fresh_log:
+                    self.fake.log += 'fixture progress\n'
+                    fresh_log = True
+                elif 'list-objects-v2' in arguments and not fresh_log:
+                    return subprocess.CompletedProcess(list(arguments), 255, '', 'An error occurred (AccessDenied)')
+            return self.fake(arguments, **options)
+
+        def pause(seconds: float) -> None:
+            if self.now == started:
+                self.now = started_next_poll
+                return
+            self.assertIn('fixture progress', (self.folder / 'gate.log').read_text())
+            self.fake.has_result = True
+            self.advance(seconds)
+
+        worker = cloud_gate.GateWorker(AwsCli('fixture', 'fixture-region', 1, execute=transport),
+            self.book, self.settings, self.folder / 'reservation.cgroup', clock=lambda: self.now, pause=pause)
+        with mock.patch.object(time, 'monotonic', side_effect=lambda: self.now):
+            outcome = worker.execute(self.folder, self.request, self.deployment)
+        self.assertEqual(outcome['status'], 'complete')
+        self.assertEqual(cloud_gate.outcome_result(self.folder, outcome)['verdict'], 'pass')
+
     def outage_worker(self, outage: Callable[[list[str]], bool]) -> cloud_gate.GateWorker:
         """A worker whose AWS calls fail with a connect error while outage(arguments) is true."""
         def transport(arguments: Sequence[str], **options: object) -> subprocess.CompletedProcess[str]:
@@ -4890,6 +4921,31 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.assertEqual(outcome['status'], 'complete')
         self.assertEqual(self.now - started, 32)
         self.assertTrue(self.fake.terminated)
+
+    def test_a_slow_poll_that_starts_before_the_silence_limit_keeps_the_box(self) -> None:
+        _ = write_config_fixture(self.root / 'build_targets.conf', f'{target_config.UNREACHABLE_WAIT_KEY}=600\n')
+        numeric_settings(self.root / 'cloud_gate.conf', {'result_poll_s': '2'})
+        self.fake.has_result = False
+        started = self.now
+
+        def transport(arguments: Sequence[str], **options: object) -> subprocess.CompletedProcess[str]:
+            elapsed = self.now - started
+            if 'list-objects-v2' in arguments:
+                self.fake.has_result = elapsed >= 602
+            reply = self.fake(arguments, **options)
+            if 'list-objects-v2' in arguments and elapsed == 599.25:
+                self.advance(1.7)
+            return reply
+
+        def pause(seconds: float) -> None:
+            self.advance(599.25 if self.now == started else seconds)
+
+        worker = cloud_gate.GateWorker(AwsCli('fixture', 'fixture-region', 1, execute=transport),
+            self.book, self.settings, self.folder / 'reservation.cgroup', clock=lambda: self.now, pause=pause)
+        with mock.patch.object(time, 'monotonic', side_effect=lambda: self.now):
+            outcome = worker.execute(self.folder, self.request, self.deployment)
+        self.assertEqual(outcome['status'], 'complete')
+        self.assertEqual(cloud_gate.outcome_result(self.folder, outcome)['verdict'], 'pass')
 
     def test_a_box_that_keeps_sending_its_log_is_not_unreachable(self) -> None:
         _ = write_config_fixture(self.root / 'build_targets.conf', f'{target_config.UNREACHABLE_WAIT_KEY}=30\n')
