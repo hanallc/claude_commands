@@ -1231,6 +1231,23 @@ _agents_list_function_from_table() {
 
 agents_set_assignment() { models_registry_edit _agents_set_assignment "$@"; }
 
+_agents_set_worker_default_family() {
+    local family="$1" candidate _role_profile_family _role_profile_pair _role_profile_active_family
+    local _role_profile_task _role_profile_key _role_profile_tier
+    _models_registry_command role-profile --registry "$MODELS_REGISTRY_PATH" --task direct.impl \
+        --role-key worker.model --role-default-key worker.implement.model --family "$family" || return 1
+    if [[ -z "$_role_profile_family" ]]; then
+        printf '# kept [roles] worker on %s: no %s pair for direct.impl\n' "$_role_profile_active_family" "$family"
+        return 0
+    fi
+    _agents_validate_pair direct.impl "$family" "${_role_profile_pair%:}" || return 1
+    [[ "$_role_profile_pair" == *:* ]] || _role_profile_pair+=:
+    candidate="$(mktemp "${MODELS_REGISTRY_PATH}.XXXXXX")" || return 1
+    models_registry_text > "$candidate"
+    _models_apply_role_edits "$candidate" "worker.model=$family:$_role_profile_pair" || return $?
+    models_registry_store "$candidate" "set direct assignment to $family"
+}
+
 _agents_set_assignment() {
     local function="$1" family="$2" section line subtask pair tmp_file allowed_families pinned
     local role_edits="" role_only shadowed=" "
@@ -1242,6 +1259,11 @@ _agents_set_assignment() {
     fi
     if [[ "$function" == cli && "${3:-}" == --include-roles && "${_models_approved_role_form:-0}" == 1 ]]; then
         _models_cli_edit cli-save set "/default_models cli $family" tool-families "$family"
+        return $?
+    fi
+    if [[ "$function" == direct && "${4:-}" == --worker-default && "${_models_approved_role_form:-0}" == 1 ]] \
+        && _models_registry_has_key roles worker.model; then
+        _agents_set_worker_default_family "$family"
         return $?
     fi
     pinned="$(_agents_pinned_family "$function")"

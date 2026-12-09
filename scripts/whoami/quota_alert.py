@@ -961,13 +961,24 @@ def close_recovered(state: State, notes: list[AgentNote], threshold: float,
     return closed
 
 
-def registry_assignments() -> dict[str, str]:
+def registry_assignments(text: str | None = None) -> dict[str, str]:
     """Read the family for each assignment and canonical role profile."""
-    rows = registry_rows.configuration_rows(models_registry.registry_text())
+    if text is None:
+        text = models_registry.registry_text()
+    rows = registry_rows.configuration_rows(text)
+    approved = registry_rows.approved_role_form(text)
     assignments = {row.key: row.value for row in rows if row.section == "assignments" and row.key}
     for row in rows:
-        if row.section == "roles" and row.key.endswith(".model"):
-            assignments[row.key.removesuffix(".model")] = row.value.partition(":")[0]
+        if row.section != "roles" or not row.key:
+            continue
+        role = registry_rows.parse_role_key(row.key)
+        if role.setting != "model":
+            continue
+        if approved:
+            _, name = registry_rows.role_write_address(role, role_first=True, approved=True)
+            assignments[name] = models_registry.parse_role_profiles(row.value)[0].family
+        else:
+            assignments[role.encoded().removesuffix(".model")] = row.value.partition(":")[0]
     return assignments
 
 
@@ -1428,7 +1439,13 @@ type WorkersMoveTarget = next_moves.CodexWorkersTarget | next_moves.ClaudeWorker
 
 
 def _worker_family() -> str:
-    assignments = registry_assignments()
+    path = models_registry.registry_path()
+    text = models_registry.registry_text(path)
+    if registry_rows.approved_role_form(text):
+        snapshot = models_registry.ConfigurationSources(path, text, registry_rows.configuration_rows(text))
+        setting = models_registry.role_setting(snapshot, "worker", "", "model")
+        return models_registry.parse_role_profiles(setting.value)[0].family if isinstance(setting, models_registry.RoleSettingValue) else ""
+    assignments = registry_assignments(text)
     return assignments.get("direct", assignments.get("worker.implement", ""))
 
 
@@ -1437,7 +1454,7 @@ def _set_worker_family(family: Literal["codex", "claude"]) -> None:
         return
     from scripts.accounts import accounts
 
-    if error := edit_registry("agents_set_assignment", "direct", family, "--include-roles"):
+    if error := edit_registry("agents_set_assignment", "direct", family, "--include-roles", "--worker-default"):
         raise accounts.AccountsError(error)
 
 

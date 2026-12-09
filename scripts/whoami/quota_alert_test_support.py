@@ -795,7 +795,7 @@ class CodexRerunFixture(CodexZeroEpisodeFixture):
             checked_homes.append(replace(checked, report=replace(checked.report, quotas=quotas)))
         return replace(readings, checked_homes=tuple(checked_homes))
 
-    def read_assignments(self) -> dict[str, str]:
+    def read_assignments(self, _text: str | None = None) -> dict[str, str]:
         return cast(dict[str, str], json.loads((self.root / "rerun-assignments.json").read_text()))
 
     def edit_assignments(self, editor: str, *arguments: str) -> str | None:
