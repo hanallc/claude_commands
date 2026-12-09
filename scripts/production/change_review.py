@@ -3193,6 +3193,14 @@ def entry_added(keys: Collection[tuple[str, str]], item: str, merge: str) -> boo
     return bool(item) and (item, merge[:SHORT]) in keys
 
 
+def recorded_merges(repo: Path, tip: str) -> list[str]:
+    """The merges in origin/main..tip that have a delivery record, newest first. It reads the local origin/main."""
+    from scripts.production import delivery_store
+
+    return [sha for sha in _git(repo, "rev-list", "--first-parent", tip, "^origin/main", "--").split()
+            if delivery_store.records_for_merge(sha)]
+
+
 def unadded_merges(repo: Path, tip: str) -> list[str]:
     """List 2607: the recorded merges in origin/main..tip with an item that has no entry yet, newest first.
 
@@ -3200,12 +3208,8 @@ def unadded_merges(repo: Path, tip: str) -> list[str]:
     """
     from scripts.production import delivery_store
 
-    def recorded_merges() -> list[str]:
-        return [sha for sha in _git(repo, "rev-list", "--first-parent", tip, "^origin/main", "--").split()
-                if delivery_store.records_for_merge(sha)]
-
     # A stale origin/main only adds merges to the range, so an empty range needs no fetch.
-    if not recorded_merges():
+    if not recorded_merges(repo, tip):
         return []
     # Opus read point 5: a stale origin/main would add entries for merges that main already has.
     fetched = subprocess.run(["git", "-C", str(repo), "fetch", "-q", "origin", "main"],
@@ -3215,7 +3219,7 @@ def unadded_merges(repo: Path, tip: str) -> list[str]:
         raise ChangeReviewError(f"git fetch origin main failed: {detail}; main did not move")
     have = entry_keys()
     # A merge whose items all have a row already (a rerun, or the unit's lines) adds nothing.
-    return [sha for sha in recorded_merges()
+    return [sha for sha in recorded_merges(repo, tip)
             if any(not entry_added(have, saved.item, sha) for saved in delivery_store.records_for_merge(sha))]
 
 
@@ -3228,7 +3232,7 @@ def add_changes(repo: Path, production: Path, merge_branch: str, tip: str,
     """
     from scripts.production import delivery_store
 
-    if list_path(production, record=record) is None:
+    if not recorded_merges(repo, tip) or list_path(production, record=record) is None:
         # A production with no Change review line has no list for the change; the merge goes on as before.
         return []
     pending = unadded_merges(repo, tip)

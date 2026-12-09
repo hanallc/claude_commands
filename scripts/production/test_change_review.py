@@ -2004,6 +2004,9 @@ class ReadyListTests(ProducerFixture):
         record, = delivery_store.records_for_merge(merged)
         delivery_store.save(replace(record, repo=str(self.repo.parent / "moved-away")))
         short = merged[:change_review.SHORT]
+        # The host checkout list is cached for the process; an earlier test can leave another answer in it.
+        change_review._host_main_checkouts.cache_clear()  # pyright: ignore[reportPrivateUsage]
+        self.addCleanup(change_review._host_main_checkouts.cache_clear)  # pyright: ignore[reportPrivateUsage]
         with mock.patch.object(build_folders, "verified_main_checkouts", return_value={"repo": self.repo}):
             self.assertTrue(change_review.merged_on_main(short), "a host main checkout holds the merge")
 
