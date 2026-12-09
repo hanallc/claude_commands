@@ -7,28 +7,27 @@ import json
 import os
 from collections import Counter
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 from pathlib import Path
-from typing import Literal, NotRequired, TypedDict, cast
+from typing import BinaryIO, Literal, TypedDict, cast
 
 from scripts.accounts import accounts, moves, role_map
+from scripts.herdr.herdr import complete_transcript_lines_from_end, complete_transcript_offset
 from scripts.lib import atomic_file, conf
-from scripts.whoami import agent_accounts, run_out
-from scripts.whoami.note_file import NumberedAccountLabel, canonical_label, parse_account_label
-
-WINDOW = agent_accounts.WEEKLY_HISTORY_WINDOW
+from scripts.whoami import run_out
+from scripts.whoami.note_file import NumberedAccountLabel, parse_account_label
 
 
 class _WeeklyValue(TypedDict):
+    at: str
     left: float
     reset: str | None
 
 
 class _AccountState(TypedDict):
     hour: str
-    roles: list[str]
-    observations: dict[str, _WeeklyValue]
+    weekly: _WeeklyValue | None
 
 
 class _ForecastRecord(TypedDict):
@@ -64,9 +63,12 @@ class _ResetRecord(TypedDict):
 class _StateRecord(TypedDict):
     kind: Literal["state"]
     at: str
+    trimmed_on: str
+    retention_days: int
     accounts: dict[str, _AccountState]
     role_entries: dict[str, str]
-    explicit_roles: NotRequired[dict[str, str]]
+    explicit_roles: dict[str, str]
+    role_versions: list[list[int] | None]
 
 
 _LogRecord = _ForecastRecord | _RolesRecord | _EmptyRecord | _ResetRecord | _StateRecord
@@ -108,74 +110,39 @@ def _percent(value: object) -> float | None:
     return None
 
 
-def _stored_observations(value: object) -> dict[str, _WeeklyValue]:
-    observations: dict[str, _WeeklyValue] = {}
-    if isinstance(value, dict):
-        for key, item in cast(dict[str, object], value).items():
-            if (at := _time(key)) is None or not isinstance(item, dict):
-                continue
-            fields = cast(dict[str, object], item)
-            if (left := _percent(fields.get("left"))) is not None:
-                observations[_utc(at)] = _WeeklyValue(left=left, reset=_stamp(_time(fields.get("reset"))))
-    return observations
+def _last_state(log: BinaryIO) -> tuple[_StateRecord | None, int]:
+    end = complete_transcript_offset(log)
+    for line in complete_transcript_lines_from_end(log):
+        record = cast(_LogRecord, json.loads(line))
+        if record["kind"] == "state":
+            return record, end
+        end -= len(line) + 1
+    return None, 0
 
 
-def _states(value: object, cutoff: datetime) -> dict[str, _AccountState]:
-    states: dict[str, _AccountState] = {}
-    if not isinstance(value, dict):
-        return states
-    for label, item in cast(dict[object, object], value).items():
-        if not isinstance(label, str) or not isinstance(item, dict):
-            continue
-        fields = cast(dict[str, object], item)
-        hour, roles = fields.get("hour"), fields.get("roles")
-        if not isinstance(hour, str) or not isinstance(roles, list):
-            continue
-        if (stamp := _time(hour)) is None or stamp < cutoff:
-            continue
-        observations = _stored_observations(fields.get("observations"))
-        if "observations" not in fields:
-            read_at = _time(fields.get("read_at"))
-            left = _percent(fields.get("left"))
-            if read_at is not None and left is not None:
-                observations[_utc(read_at)] = _WeeklyValue(left=left, reset=_stamp(_time(fields.get("resets_at"))))
-        states[label] = _AccountState(hour=hour, observations=observations,
-                                     roles=[role for role in cast(list[object], roles) if isinstance(role, str)])
-    return states
+def _retained_rows(log: BinaryIO, end: int, cutoff: datetime) -> list[bytes]:
+    kept: list[bytes] = []
+    _ = log.seek(0)
+    for line in log.read(end).splitlines(keepends=True):
+        record = cast(_LogRecord, json.loads(line))
+        if record["kind"] != "state" and datetime.fromisoformat(record["at"]) >= cutoff:
+            kept.append(line)
+    return kept
 
 
-def _read_log(text: str, now: datetime) -> tuple[list[str], dict[str, _AccountState], dict[str, str] | None,
-                                               dict[str, str] | None, datetime | None]:
-    cutoff = now - WINDOW
-    kept: list[str] = []
-    states: dict[str, _AccountState] = {}
-    role_entries: dict[str, str] | None = None
-    explicit_roles: dict[str, str] | None = None
-    saved_at = None
-    for line in text.splitlines():
+def _role_versions() -> list[list[int] | None]:
+    journal = accounts.roles_history_file()
+    paths = (journal, journal.with_name(f".{journal.name}.workers"),
+             *(moves._group_stop_path(group) for group in role_map.CLAUDE_GROUPS))  # pyright: ignore[reportPrivateUsage]
+    versions: list[list[int] | None] = []
+    for path in paths:
         try:
-            document = cast(object, json.loads(line))
-        except ValueError:
-            continue
-        if not isinstance(document, dict):
-            continue
-        fields = cast(dict[str, object], document)
-        at = _time(fields.get("at"))
-        if at is None or at < cutoff:
-            continue
-        if fields.get("kind") == "state":
-            saved_at = at
-            states = _states(fields.get("accounts"), cutoff)
-            entries = fields.get("role_entries")
-            role_entries = ({key: _utc(stamp) for key, value in cast(dict[str, object], entries).items()
-                             if (stamp := _time(value)) is not None and stamp >= cutoff}
-                            if isinstance(entries, dict) else None)
-            explicit = fields.get("explicit_roles")
-            explicit_roles = ({key: label for key, label in cast(dict[str, object], explicit).items()
-                               if isinstance(label, str)} if isinstance(explicit, dict) else None)
+            info = path.stat()
+        except FileNotFoundError:
+            versions.append(None)
         else:
-            kept.append(line + "\n")
-    return kept, states, role_entries, explicit_roles, saved_at
+            versions.append([info.st_ino, info.st_size, info.st_mtime_ns])
+    return versions
 
 
 def _role_changes(known: dict[str, str]) -> list[_RoleChange]:
@@ -207,21 +174,16 @@ def _effective_roles(selected: dict[str, str]) -> dict[str, str]:
     return assignments
 
 
-def _role_events(known: dict[str, str], saved: dict[str, str], saved_at: datetime | None,
-                 now: datetime, *, legacy_entries: bool, legacy_assignments: bool) -> list[_RolesRecord]:
+def _role_events(changes: list[_RoleChange], known: dict[str, str], saved: dict[str, str],
+                 saved_at: datetime | None, now: datetime, cutoff: datetime) -> list[_RolesRecord]:
     selected: dict[str, str] = {}
     events: list[_RolesRecord] = []
-    cutoff = now - WINDOW
     snapshot_pending = saved_at is not None
-    for change in _role_changes(known):
+    for change in changes:
         if change.at > now:
             break
         if snapshot_pending and saved_at is not None and saved_at < change.at:
-            inherited = (legacy_assignments and "producers" not in selected
-                         and saved.get("producers") == saved.get("showrunners"))
             selected = saved.copy()
-            if inherited:
-                _ = selected.pop("producers", None)
             snapshot_pending = False
         entry = change.selection
         role = entry.role
@@ -245,8 +207,6 @@ def _role_events(known: dict[str, str], saved: dict[str, str], saved_at: datetim
             continue
         at = _utc(change.at)
         known[change.key] = at
-        if legacy_entries and saved_at is not None and change.at <= saved_at:
-            continue
         after = _effective_roles(selected)
         changed = [role for role in sorted(before.keys() | after.keys()) if before.get(role) != after.get(role)]
         affected = dict.fromkeys(label for roles in (before, after) for role in changed
@@ -257,70 +217,32 @@ def _role_events(known: dict[str, str], saved: dict[str, str], saved_at: datetim
     return events
 
 
-def _weekly_events(label: str, observations: dict[str, _WeeklyValue], cutoff: datetime) -> list[_EmptyRecord | _ResetRecord]:
-    ordered = sorted(observations.items())
-    next_reset: dict[str, datetime] = {}
-    boundary = None
-    for stamp, reading in reversed(ordered):
-        boundary = _time(reading["reset"]) or boundary
-        if boundary is not None:
-            next_reset[stamp] = boundary
-    old_left = None
-    old_reset = None
+def _weekly_events(label: str, old: _WeeklyValue | None, current: _WeeklyValue,
+                   cutoff: datetime) -> list[_EmptyRecord | _ResetRecord]:
+    at = datetime.fromisoformat(current["at"])
+    left = current["left"]
+    old_reset = _time(old["reset"]) if old is not None else None
+    reset = _time(current["reset"])
+    reset_moved = old_reset is not None and reset is not None and reset > old_reset
     events: list[_EmptyRecord | _ResetRecord] = []
-    for stamp, reading in ordered:
-        at = datetime.fromisoformat(stamp)
-        left = reading["left"]
-        reset = _time(reading["reset"])
-        if reset is None and old_reset is not None and old_reset <= at:
-            reset = next_reset.get(stamp)
-        reset_moved = reset is not None and old_reset is not None and reset > old_reset
-        if reset_moved or (old_left is not None and left - old_left >= 1):
-            event_at = old_reset if reset_moved and old_reset is not None and old_reset <= at else at
-            if event_at >= cutoff:
-                events.append(_ResetRecord(kind="reset", at=_utc(event_at), account=label))
-        if at >= cutoff and left == 0 and (old_left != 0 or reset_moved):
-            events.append(_EmptyRecord(kind="empty", at=stamp, account=label))
-        old_left = left
-        old_reset = reset or old_reset
+    if reset_moved or (old is not None and left - old["left"] >= 1):
+        event_at = old_reset if reset_moved and old_reset is not None and old_reset <= at else at
+        if event_at >= cutoff:
+            events.append(_ResetRecord(kind="reset", at=_utc(event_at), account=label))
+    if left == 0 and (old is None or old["left"] != 0 or reset_moved):
+        events.append(_EmptyRecord(kind="empty", at=current["at"], account=label))
     return events
 
 
-def _weekly_observations(row: accounts.StatusRow, previous: dict[str, _WeeklyValue], history: list[run_out.Reading],
-                         now: datetime) -> dict[str, _WeeklyValue]:
-    cutoff = now - WINDOW
-    observations = previous.copy()
-    for item in history:
-        if 0 <= item.used_percent <= 100 and cutoff <= item.at <= now:
-            _ = observations.setdefault(_utc(item.at), _WeeklyValue(left=100 - item.used_percent, reset=None))
-    saved = row.weekly_observation
-    retained = agent_accounts.read_weekly_history(row.tool.title(), row.login) if row.login else ()
-    if saved is not None:
-        reset = saved.reset if isinstance(saved.reset, datetime) else None
-        retained = (*retained, agent_accounts.WeeklyUsageObservation(saved.reading.at, 100 - saved.reading.used_percent, reset))
-    exact: dict[tuple[str, float], set[str | None]] = {}
-    for item in retained:
-        if not cutoff <= item.at <= now or not 0 <= item.left <= 100:
-            continue
-        stamp = _utc(item.at)
-        rounded = _utc(item.at.replace(microsecond=0))
-        reset = _stamp(item.reset)
-        if stamp != rounded:
-            exact.setdefault((rounded, item.left), set()).add(reset)
-        observations[stamp] = _WeeklyValue(left=item.left, reset=reset)
-    for (stamp, left), resets in exact.items():
-        item = observations.get(stamp)
-        if item is not None and item["left"] == left and (item["reset"] is None or item["reset"] in resets):
-            del observations[stamp]
-    # Keep the reading before the cutoff to identify transitions at the boundary.
-    cutoff_stamp = _utc(cutoff)
-    older = sorted(stamp for stamp in observations if stamp < cutoff_stamp)
-    if older:
-        boundary = next((observations[stamp]["reset"] for stamp in reversed(older) if observations[stamp]["reset"]), None)
-        for stamp in older[:-1]:
-            del observations[stamp]
-        observations[older[-1]] = _WeeklyValue(left=observations[older[-1]]["left"], reset=boundary)
-    return observations
+def _weekly_value(row: accounts.StatusRow, cutoff: datetime, now: datetime) -> _WeeklyValue | None:
+    weekly = row.weekly_observation
+    if weekly is None or not cutoff <= weekly.reading.at <= now:
+        return None
+    left = _percent(100 - weekly.reading.used_percent)
+    if left is None:
+        return None
+    return _WeeklyValue(at=_utc(weekly.reading.at), left=left,
+                        reset=_stamp(weekly.reset if isinstance(weekly.reset, datetime) else None))
 
 
 def _forecasts(rows: list[accounts.StatusRow], now: datetime,
@@ -339,53 +261,84 @@ def _forecasts(rows: list[accounts.StatusRow], now: datetime,
     return lines
 
 
-def _update(text: str, reading: accounts.StatusReading) -> str:
-    now = reading.checked_at.astimezone(timezone.utc)
-    kept, states, known_roles, saved_roles, saved_at = _read_log(text, now)
-    if saved_at is not None and now < saved_at:
-        return text
-    previous = states.copy()
-    role_entries = known_roles if known_roles is not None else {}
-    legacy_assignments = saved_roles is None
-    if saved_roles is None:
-        saved_roles = {role: label for label, state in states.items() for role in state["roles"]}
-    roles = _role_events(role_entries, saved_roles, saved_at, now, legacy_entries=known_roles is None,
-                         legacy_assignments=legacy_assignments)
+def _update(saved: _StateRecord | None, reading: accounts.StatusReading, now: datetime,
+            retention_days: int, settings: conf.ConfigRead) -> tuple[list[_LogRecord], _StateRecord]:
+    cutoff = now - timedelta(days=retention_days)
+    cutoff_stamp = _utc(cutoff)
+    previous = saved["accounts"] if saved is not None else {}
+    states = {label: state for label, state in previous.items() if state["hour"] >= cutoff_stamp}
+    role_entries = ({key: at for key, at in saved["role_entries"].items() if at >= cutoff_stamp}
+                    if saved is not None else {})
+    saved_roles = saved["explicit_roles"] if saved is not None else {}
+    explicit = reading.explicit_role_assignments if reading.explicit_role_assignments is not None else saved_roles
+    lines: list[_LogRecord] = []
+    versions = _role_versions()
+    if saved is None or versions != saved["role_versions"]:
+        changes = _role_changes(role_entries)
+        saved_at = datetime.fromisoformat(saved["at"]) if saved is not None else None
+        lines.extend(_role_events(changes, role_entries, saved_roles, saved_at, now, cutoff))
+        if changes and changes[-1].at > now:
+            versions = []
     hour = now.replace(minute=0, second=0, microsecond=0).isoformat()
     due = [row for row in reading.rows if row.label not in states or states[row.label]["hour"] < hour]
-    lines: list[_LogRecord] = []
     if due:
-        settings = accounts.read_account_settings()
         arrivals = accounts.read_role_arrivals(moves.read_move_progress(recover=False), now)
         inputs = accounts.read_account_usage_rate_inputs(due, now, account_config=settings, role_arrivals=arrivals)
-        history = inputs.history
         lines.extend(_forecasts(due, now, inputs, settings))
-    else:
-        history = run_out.read_account_history(run_out.READINGS_LOG)
-    lines.extend(roles)
-    replaced: set[str] = set()
-    weekly_events: dict[str, _EmptyRecord | _ResetRecord] = {}
-    cutoff = now - WINDOW
     for row in reading.rows:
-        last = states.get(row.label)
-        previous_observations = last["observations"] if last is not None else {}
-        observations = _weekly_observations(row, previous_observations, history.weekly.get(canonical_label(row.label), []), now)
-        states[row.label] = _AccountState(hour=hour, roles=sorted(row.selected_roles), observations=observations)
-        if observations == previous_observations:
-            continue
-        replaced.update(json.dumps(event, sort_keys=True) + "\n"
-                        for event in _weekly_events(row.label, previous_observations, cutoff))
-        for event in _weekly_events(row.label, observations, cutoff):
-            weekly_events[json.dumps(event, sort_keys=True) + "\n"] = event
-    kept = [line for line in kept if line not in replaced]
-    existing = set(kept)
-    lines.extend(event for line, event in weekly_events.items() if line not in existing)
-    explicit = reading.explicit_role_assignments if reading.explicit_role_assignments is not None else saved_roles
-    if states or role_entries or explicit:
-        at = now if saved_at is None or states != previous or roles or explicit != saved_roles else saved_at
-        lines.append(_StateRecord(kind="state", at=_utc(at), accounts=states,
-                                  role_entries=role_entries, explicit_roles=explicit))
-    return "".join(kept) + "".join(json.dumps(line, sort_keys=True) + "\n" for line in lines)
+        last = previous.get(row.label)
+        old = last["weekly"] if last is not None else None
+        current = _weekly_value(row, cutoff, now)
+        if current is not None and (old is None or current["at"] > old["at"]):
+            lines.extend(_weekly_events(row.label, old, current, cutoff))
+        else:
+            current = old
+        states[row.label] = _AccountState(hour=hour, weekly=current)
+    state = _StateRecord(kind="state", at=saved["at"] if saved is not None else _utc(now),
+                         trimmed_on=now.date().isoformat(), retention_days=retention_days,
+                         accounts=states, role_entries=role_entries, explicit_roles=explicit, role_versions=versions)
+    if lines or state != saved:
+        state["at"] = _utc(now)
+    return lines, state
+
+
+def _encode(records: list[_LogRecord]) -> bytes:
+    return "".join(json.dumps(record, sort_keys=True) + "\n" for record in records).encode("utf-8")
+
+
+def _sample(path: Path, reading: accounts.StatusReading, settings: conf.ConfigRead) -> None:
+    now = reading.checked_at.astimezone(timezone.utc)
+    retention_days = settings.whole("forecast_log.retention_days")
+    try:
+        log = path.open("r+b", buffering=0)
+    except FileNotFoundError:
+        lines, state = _update(None, reading, now, retention_days, settings)
+        atomic_file.write_locked_atomic(path, _encode([*lines, state]), mode=0o600)
+        return
+    with log:
+        saved, end = _last_state(log)
+        if saved is not None and now < datetime.fromisoformat(saved["at"]):
+            return
+        lines, state = _update(saved, reading, now, retention_days, settings)
+        if (saved is None or saved["trimmed_on"] != state["trimmed_on"]
+                or saved["retention_days"] != retention_days):
+            kept = _retained_rows(log, end, now - timedelta(days=retention_days))
+            content = b"".join([*kept, _encode([*lines, state])])
+            atomic_file.write_locked_atomic(path, content, mode=0o600)
+            return
+        # The state row marks the end of a complete append.
+        if log.seek(0, os.SEEK_END) != end:
+            _ = log.truncate(end)
+            _ = log.seek(end)
+        if lines or state != saved:
+            payload = _encode([*lines, state])
+            try:
+                if log.write(payload) != len(payload):
+                    raise OSError("Incomplete forecast log write.")
+                os.fsync(log.fileno())
+            except OSError:
+                _ = log.truncate(end)
+                raise
 
 
 def sample(reading: accounts.StatusReading) -> None:
@@ -398,12 +351,6 @@ def sample(reading: accounts.StatusReading) -> None:
     descriptor = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
     try:
         fcntl.flock(descriptor, fcntl.LOCK_EX)
-        try:
-            text = path.read_text(encoding="utf-8")
-        except FileNotFoundError:
-            text = ""
-        updated = _update(text, reading)
-        if updated != text:
-            atomic_file.write_text_atomic(path, updated)
+        _sample(path, reading, accounts.read_account_settings())
     finally:
         os.close(descriptor)

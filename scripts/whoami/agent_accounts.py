@@ -32,7 +32,7 @@ import sys
 import time
 import unicodedata
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from decimal import Decimal, DecimalException
 from enum import Enum, StrEnum
 from functools import lru_cache
@@ -43,7 +43,7 @@ from threading import Lock
 from typing import TYPE_CHECKING, Literal, Protocol, TypedDict, cast
 from zoneinfo import ZoneInfo
 
-from scripts.lib import atomic_file, conf, file_lock
+from scripts.lib import conf
 from scripts.lib.agent_program import resolve_program
 from scripts.maintenance.schedule import IntervalHistory
 
@@ -416,9 +416,6 @@ class UsageReadStore(Protocol):
 
     def claim_read(self, login: str, now: datetime) -> UsageReadClaim | UsageReadHeld: ...
     def finish_read(self, login: str, claim: UsageReadClaim, report: Report) -> None: ...
-    def save(self, reports: list[Report], checked_at: datetime, logins: dict[str, str] | None = None) -> None: ...
-    def key(self, tool: str, login: str) -> str: ...
-    def store_file(self) -> Path: ...
 
 
 @dataclass(frozen=True)
@@ -526,98 +523,6 @@ class Report:
             if quota.label == "Weekly":
                 return quota.remaining_percent
         return None
-
-    def usage_observed_at(self, checked_at: datetime) -> datetime:
-        """Use the read claim time when the report has a claim."""
-        return self.usage_read_claim.at if isinstance(self.usage_read_claim, UsageReadClaim) else checked_at
-
-
-WEEKLY_HISTORY_WINDOW = timedelta(days=35)
-
-
-@dataclass(frozen=True)
-class WeeklyUsageObservation:
-    at: datetime
-    left: float
-    reset: datetime | None
-
-
-def _usage_read_store() -> UsageReadStore:
-    return cast(UsageReadStore, cast(object, import_module("scripts.whoami.usage_store")))
-
-
-def _weekly_history_path(store: UsageReadStore, tool: str, login: str) -> Path:
-    key = hashlib.sha256(store.key(tool, login).encode()).hexdigest()
-    return store.store_file().parent / "weekly-history" / f"{key}.json"
-
-
-def _read_weekly_history(path: Path) -> dict[datetime, WeeklyUsageObservation]:
-    try:
-        document = cast(object, json.loads(path.read_text(encoding="utf-8")))
-    except (FileNotFoundError, ValueError):
-        return {}
-    if not isinstance(document, list):
-        return {}
-    observations: dict[datetime, WeeklyUsageObservation] = {}
-    for item in cast(list[object], document):
-        if not isinstance(item, list):
-            continue
-        fields = cast(list[object], item)
-        if len(fields) != 3:
-            continue
-        stamp, left, boundary = fields
-        if (not isinstance(stamp, str) or not isinstance(left, (float, int)) or isinstance(left, bool)
-                or not 0 <= left <= 100 or not (boundary is None or isinstance(boundary, str))):
-            continue
-        try:
-            at = datetime.fromisoformat(stamp)
-            reset = datetime.fromisoformat(boundary) if isinstance(boundary, str) else None
-        except ValueError:
-            continue
-        if at.tzinfo is None or (reset is not None and reset.tzinfo is None):
-            continue
-        observations[at] = WeeklyUsageObservation(at, left, reset)
-    return observations
-
-
-def read_weekly_history(tool: str, login: str) -> tuple[WeeklyUsageObservation, ...]:
-    """Read saved weekly observations for the login in a status row."""
-    return tuple(_read_weekly_history(_weekly_history_path(_usage_read_store(), tool, login)).values())
-
-
-def _retain_weekly_usage(store: UsageReadStore, reports: list[Report], checked_at: datetime) -> None:
-    """Save each observation before the usage store can replace a reading."""
-    cutoff = checked_at - WEEKLY_HISTORY_WINDOW
-    for report in reports:
-        if (report.tool not in ("Claude", "Codex") or not report.email
-                or report.usage_read_outcome in (UsageReadOutcome.HELD, UsageReadOutcome.CREDENTIALS_UNAVAILABLE)
-                or (left := report.weekly_remaining) is None or not 0 <= left <= 100):
-            continue
-        observed_at = report.usage_observed_at(checked_at).astimezone(timezone.utc)
-        observation = WeeklyUsageObservation(observed_at, left, report.weekly_reset)
-        path = _weekly_history_path(store, report.tool, report.email)
-        try:
-            path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            with file_lock.exclusive(path.with_suffix(".lock")):
-                history = _read_weekly_history(path)
-                if history.get(observed_at) == observation:
-                    continue
-                history[observed_at] = observation
-                rows = [(item.at.isoformat(), item.left, item.reset.isoformat() if item.reset is not None else None)
-                        for item in history.values() if item.at >= cutoff]
-                atomic_file.write_locked_atomic(path, json.dumps(rows, separators=(",", ":")) + "\n", mode=0o600)
-        except OSError as error:
-            print(f"weekly usage history: {error}", file=sys.stderr)
-
-
-def save_usage(reports: list[Report], checked_at: datetime, logins: dict[str, str] | None = None) -> None:
-    """Keep the observations before saving the latest usage."""
-    store = _usage_read_store()
-    _retain_weekly_usage(store, reports, checked_at)
-    if logins is None:
-        store.save(reports, checked_at)
-    else:
-        store.save(reports, checked_at, logins)
 
 
 # --- JSON records -------------------------------------------------------------
@@ -1209,7 +1114,7 @@ def claude_live(config_dir: Path | NumberedAccount | None = None, *, use_disk_id
     """Read usage. Check a supplied numbered account before claiming a read."""
     import urllib.error
     import urllib.request
-    store = _usage_read_store()
+    store = cast(UsageReadStore, cast(object, import_module("scripts.whoami.usage_store")))
 
     selection = config_dir
     if isinstance(config_dir, NumberedAccount):
@@ -1320,7 +1225,6 @@ def claude_live(config_dir: Path | NumberedAccount | None = None, *, use_disk_id
     finally:
         if report.email and isinstance(claim, UsageReadClaim):
             try:
-                _retain_weekly_usage(store, [report], claim.at)
                 store.finish_read(report.email, claim, report)
             except (OSError, ValueError) as error:
                 report.store_warnings += (UsageSaveFailed(str(error)),)

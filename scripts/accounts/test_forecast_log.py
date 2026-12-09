@@ -41,7 +41,8 @@ class ForecastLogTests(unittest.TestCase):
         home = Path(self.enterContext(tempfile.TemporaryDirectory()))
         _ = cast(object, self.enterContext(patch.dict(os.environ, {"HOME": str(home)})))
         config = self.enterContext(scratch_accounts_config())
-        _ = write_config_fixture(config / "accounts.conf", "rate.lookback_minutes=60\nrate.last_rise_reach_minutes=180\n")
+        _ = write_config_fixture(config / "accounts.conf",
+                                 "rate.lookback_minutes=60\nrate.last_rise_reach_minutes=180\nforecast_log.retention_days=2\n")
         self.history = home / "readings.jsonl"
         _ = self.enterContext(patch.object(run_out, "READINGS_LOG", self.history))
 
@@ -70,12 +71,14 @@ class ForecastLogTests(unittest.TestCase):
         _ = self.history.write_text("".join(json.dumps(line) + "\n" for line in usage), encoding="utf-8")
         offset = timezone(timedelta(hours=5, minutes=30))
         with (patch.object(moves, "read_move_progress", wraps=moves.read_move_progress) as read_moves,
-              patch.object(run_out, "read_account_history", wraps=run_out.read_account_history) as read_usage):
+              patch.object(run_out, "read_account_history", wraps=run_out.read_account_history) as read_usage,
+              patch.object(accounts, "read_role_selections", wraps=accounts.read_role_selections) as read_roles):
             for minutes in (0, 29, 30, 45):
                 at = (NOW + timedelta(minutes=minutes)).astimezone(offset)
                 self.sample(at, _row("claude1", 40, read_at=NOW.astimezone(offset), reset=RESET.astimezone(offset)),
                             _row("codex1", None))
-        self.assertEqual(read_usage.call_count, 4)
+        self.assertEqual(read_usage.call_count, 2)
+        self.assertEqual(read_roles.call_count, 3)
         self.assertEqual(read_moves.call_count, 2)
         read_moves.assert_called_with(recover=False)
         first, unknown, later, later_unknown = self.lines("forecast")
@@ -84,8 +87,9 @@ class ForecastLogTests(unittest.TestCase):
             "empty_at": (NOW + timedelta(hours=6, minutes=40)).isoformat()})
         self.assertEqual((unknown["account"], unknown["left"], unknown["empty_at"]), ("codex1", None, None))
         self.assertEqual((later["at"], later_unknown["at"]), ((NOW + timedelta(minutes=30)).isoformat(),) * 2)
-        state, = self.lines("state")
-        self.assertEqual(set(state), {"kind", "at", "accounts", "role_entries", "explicit_roles"})
+        state = cast(dict[str, object], self.lines("state")[-1]["accounts"])
+        self.assertEqual(state["claude1"], {"hour": "2026-11-23T00:00:00+00:00",
+                         "weekly": {"at": NOW.isoformat(), "left": 40.0, "reset": RESET.isoformat()}})
         path = forecast_log.log_path()
         self.assertEqual(list(path.parent.iterdir()), [path])
         self.assertNotIn(LOGIN, path.read_text(encoding="utf-8"))
@@ -186,45 +190,19 @@ class ForecastLogTests(unittest.TestCase):
             ("claude2", [], restored.isoformat()), ("claude1", ["units"], restored.isoformat()),
         ])
 
-    def test_saved_empty_reading_before_a_refill_survives_a_missed_pass(self) -> None:
-        self.sample(NOW, _row("claude1", 4, reset=NOW + timedelta(minutes=3)))
+    def test_reads_older_than_the_last_sample_do_not_change_events(self) -> None:
+        self.sample(NOW, _row("codex1", 4))
         empty = NOW + timedelta(minutes=2)
-        reset = empty + timedelta(minutes=1)
-        refill = reset + timedelta(minutes=1)
-        reads = [{"account": "claude1", "at": at.isoformat(), "remaining": left}
-                 for at, left in ((refill, 100), (empty, 0))]
-        _ = self.history.write_text("".join(json.dumps(line) + "\n" for line in reads), encoding="utf-8")
-        latest = _row("claude1", 100, read_at=refill + timedelta(seconds=2), reset=RESET)
-        self.sample(refill + timedelta(minutes=1), latest)
-        self.sample(refill + timedelta(minutes=2), latest)
-        self.assertEqual([line["at"] for line in self.lines("empty")], [empty.isoformat()])
-        self.assertEqual([line["at"] for line in self.lines("reset")], [reset.isoformat()])
-
-    def test_late_empty_reading_reconciles_events_after_a_refill(self) -> None:
-        empty = NOW + timedelta(minutes=2, microseconds=123456)
         refill = NOW + timedelta(minutes=3)
-        self.sample(NOW, _row("codex1", 0))
-        next_reset = RESET + timedelta(days=7)
-        latest = _row("codex1", 100, read_at=refill, reset=next_reset)
+        latest = _row("codex1", 100, read_at=refill)
         self.sample(refill, latest)
+        self.sample(refill + timedelta(minutes=1), _row("codex1", 0, read_at=empty))
+        self.sample(refill + timedelta(minutes=2), latest)
+        self.assertEqual(self.lines("empty"), [])
         self.assertEqual([line["at"] for line in self.lines("reset")], [refill.isoformat()])
-        late = agent_accounts.Report("Codex", email=LOGIN, quotas=[agent_accounts.Quota("Weekly", 100, next_reset)])
-        agent_accounts.save_usage([late], empty)
-        for minutes in (4, 5):
-            self.sample(NOW + timedelta(minutes=minutes), latest)
-        self.assertEqual([line["at"] for line in self.lines("empty")], [NOW.isoformat(), empty.isoformat()])
-        self.assertEqual([line["at"] for line in self.lines("reset")], [empty.isoformat(), refill.isoformat()])
-
-    def test_late_reading_removes_a_reset_without_a_full_point_refill(self) -> None:
-        self.sample(NOW, _row("codex1", 0))
-        later = NOW + timedelta(minutes=2)
-        latest = _row("codex1", 1.5, read_at=later)
-        self.sample(later, latest)
-        self.assertEqual([line["at"] for line in self.lines("reset")], [later.isoformat()])
-        late = agent_accounts.Report("Codex", email=LOGIN, quotas=[agent_accounts.Quota("Weekly", 99.25, RESET)])
-        agent_accounts.save_usage([late], NOW + timedelta(minutes=1))
-        self.sample(later + timedelta(minutes=1), latest)
-        self.assertEqual(self.lines("reset"), [])
+        state = cast(dict[str, object], self.lines("state")[-1]["accounts"])
+        self.assertEqual(state["codex1"], {"hour": "2026-11-22T23:00:00+00:00",
+                         "weekly": {"at": refill.isoformat(), "left": 100.0, "reset": RESET.isoformat()}})
 
     def test_weekly_events_use_the_weekly_window_time(self) -> None:
         weekly_at = NOW + timedelta(seconds=10, microseconds=123456)
@@ -233,9 +211,9 @@ class ForecastLogTests(unittest.TestCase):
         _ = self.history.write_text(json.dumps(recent) + "\n", encoding="utf-8")
         self.sample(NOW + timedelta(minutes=1), replace(stored, read_at=NOW - timedelta(hours=1)))
         self.assertEqual([line["at"] for line in self.lines("empty")], [weekly_at.isoformat()])
-        self.assertEqual([line["read_at"] for line in self.lines("forecast")], [weekly_at.isoformat()])
+        self.assertEqual([line["read_at"] for line in self.lines("forecast")], [(NOW - timedelta(hours=1)).isoformat()])
 
-    def test_forecast_uses_the_weekly_window_from_the_status_snapshot(self) -> None:
+    def test_forecast_uses_the_accounts_page_reading_time(self) -> None:
         weekly_at = NOW - timedelta(minutes=1)
         five_hour_at = NOW - timedelta(minutes=20)
         usage = usage_store.StoredUsage(weekly={"left": 40, "at": weekly_at.isoformat(), "resets": RESET.isoformat()},
@@ -249,13 +227,13 @@ class ForecastLogTests(unittest.TestCase):
         with patch.object(usage_store, "load", side_effect=AssertionError("The status already has the reading.")):
             self.sample(NOW, row)
         forecast, = self.lines("forecast")
-        self.assertEqual(forecast["read_at"], weekly_at.isoformat())
+        self.assertEqual(forecast["read_at"], five_hour_at.isoformat())
         self.assertEqual(forecast["left"], 40)
-        self.assertEqual(forecast["used_per_hour"], 6)
-        self.assertEqual(forecast["empty_at"], (NOW + timedelta(hours=6, minutes=40)).isoformat())
+        self.assertIsNone(forecast["used_per_hour"])
+        self.assertIsNone(forecast["empty_at"])
 
     def test_trim_keeps_the_boundary_and_removes_older_lines_without_a_forecast(self) -> None:
-        boundary = NOW - timedelta(days=35)
+        boundary = NOW - timedelta(days=2)
         old = boundary - timedelta(hours=1)
         self.sample(old, _row("claude1", 0, read_at=old))
         self.sample(boundary, _row("claude1", 12, read_at=boundary))
@@ -263,6 +241,17 @@ class ForecastLogTests(unittest.TestCase):
         self.assertEqual([line["at"] for line in self.lines("forecast")], [boundary.isoformat()])
         self.assertEqual(self.lines("empty"), [])
         self.assertEqual([line["at"] for line in self.lines("reset")], [boundary.isoformat()])
+
+    def test_a_torn_append_keeps_the_last_complete_state(self) -> None:
+        self.sample(NOW, _row("claude1", 4))
+        empty = NOW + timedelta(minutes=2)
+        path = forecast_log.log_path()
+        with path.open("a", encoding="utf-8") as output:
+            _ = output.write(json.dumps({"kind": "empty", "at": empty.isoformat(), "account": "claude1"}) + "\n")
+            _ = output.write('{"kind":"state",')
+        self.sample(empty, _row("claude1", 0, read_at=empty))
+        self.assertEqual(self.lines("empty"), [{"kind": "empty", "at": empty.isoformat(), "account": "claude1"}])
+        self.assertEqual(self.lines("state")[-1]["at"], empty.isoformat())
 
     def test_concurrent_samples_publish_one_forecast_and_one_event(self) -> None:
         with ThreadPoolExecutor(max_workers=2) as pool:

@@ -189,17 +189,22 @@ class JobTests(unittest.TestCase):
 
         reading = accounts.StatusReading((), ("* fixture fault",), (), timezone.utc, datetime.now(timezone.utc),
                                          hand_steps=("* fixture login",))
-        with (patch.object(agent_notes, "update", return_value=[]),
-              patch.object(accounts, "read_status", return_value=reading),
-              patch.object(role_activity, "sample"),
-              patch.object(forecast_log, "sample", side_effect=OSError("log\nfull")) as forecast,
-              patch.object(remote, "this_machine", return_value="natedev"),
-              patch.object(account_faults, "run", side_effect=ValueError("fixture\nList")) as faults,
-              redirect_stdout(io.StringIO()) as output):
-            self.assertEqual(job._perform(Part.NOTES), 0)  # pyright: ignore[reportPrivateUsage]
-        faults.assert_called_once_with(("* fixture fault",), ("* fixture login",), ANY, timezone.utc)
-        forecast.assert_called_once_with(reading)
-        self.assertEqual(output.getvalue(), "forecast log: log full\naccount faults: fixture List\n")
+        failures = (OSError("log\nfull"), KeyError("accounts"), TypeError("invalid state"),
+                    UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid byte"))
+        for failure in failures:
+            with (self.subTest(failure=failure), patch.object(agent_notes, "update", return_value=[]),
+                  patch.object(accounts, "read_status", return_value=reading),
+                  patch.object(role_activity, "sample") as activity,
+                  patch.object(forecast_log, "sample", side_effect=failure) as forecast,
+                  patch.object(remote, "this_machine", return_value="natedev"),
+                  patch.object(account_faults, "run", side_effect=ValueError("fixture\nList")) as faults,
+                  redirect_stdout(io.StringIO()) as output):
+                self.assertEqual(job._perform(Part.NOTES), 0)  # pyright: ignore[reportPrivateUsage]
+                activity.assert_called_once_with(reading, ANY)
+                faults.assert_called_once_with(("* fixture fault",), ("* fixture login",), ANY, timezone.utc)
+                forecast.assert_called_once_with(reading)
+                detail = " ".join(str(failure).split())
+                self.assertEqual(output.getvalue(), f"forecast log: {detail}\naccount faults: fixture List\n")
 
     def test_notes_part_on_the_mac_files_no_fault_bug(self) -> None:
         from scripts.accounts import account_faults, accounts, forecast_log, role_activity

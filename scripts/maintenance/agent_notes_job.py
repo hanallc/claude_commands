@@ -160,7 +160,7 @@ def _perform(part: Part) -> int:
                 reading = accounts.read_status(source=accounts.StoredUsageOnly())
                 try:
                     forecast_log.sample(reading)
-                except (OSError, ValueError) as error:
+                except Exception as error:
                     print(f"forecast log: {' '.join(str(error).split())}")
                 role_activity.sample(reading, now)
             except (OSError, ValueError) as error:

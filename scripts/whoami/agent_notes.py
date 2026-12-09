@@ -55,8 +55,7 @@ from scripts.whoami.agent_accounts import (ClaudeAccountsInUse, ClaudeCreditUsag
                             CodexHomeSource, EASTERN, Quota, Report, UsageReadOutcome,
                             ScheduledUsageReads, UnscheduledUsageReads, UNSCHEDULED_USAGE_READS,
                             claude_on_disk, codex_email_on_disk, codex_home_display, codex_homes,
-                            codex_report_in_use, live_reports, observe_workers_home as resolve_workers_home,
-                            NoWorkersHome, save_usage)
+                            codex_report_in_use, live_reports, observe_workers_home as resolve_workers_home, NoWorkersHome)
 from scripts.whoami.quota_alert import (AgentNote, alert, blocked, current_session, refresh, CodexAlertPassReadings,
                          codex_alert_pass, quota_test_role, RefusedAt, RefusalTimeUnknown,
                          StoppedWorker, StoppedWorkerUnknown)
@@ -300,7 +299,6 @@ def apply(
     reset = account.weekly_reset
     fresh = reset if reset is not None and reset > checked_at else None
     remaining = account.weekly_remaining if fresh is not None else None
-    weekly_at = account.usage_observed_at(checked_at).astimezone(timezone.utc)
     fable = account.weekly_fable
     matched = False
     readings: list[StoredReading] = []
@@ -328,7 +326,7 @@ def apply(
             if fresh is not None:
                 updates["resets"] = local_reset(fresh)
             if remaining is not None:
-                updates["weekly_usage_checked_at"] = weekly_at.isoformat(timespec="seconds")
+                updates["weekly_usage_checked_at"] = checked_at.isoformat(timespec="seconds")
         elif note.get("weekly_remaining_usage") is None or not still_ahead(note.get("resets")):
             updates["weekly_remaining_usage"] = "null"
         if note.get("weekly_usage_checked_at") is None and "weekly_usage_checked_at" not in updates:
@@ -341,7 +339,6 @@ def apply(
         if matching:
             reading = StoredReading(account=note.label, at=checked_at.astimezone(timezone.utc).isoformat(timespec="seconds"))
             if changed and remaining is not None:
-                reading["at"] = weekly_at.isoformat()
                 reading["remaining"] = remaining
                 if note.tool == "codex" and (balance := account.credit_balance) is not None:
                     try:
@@ -354,7 +351,6 @@ def apply(
             if (note.tool == "claude" and isinstance(fable, Quota)
                     and (fable.resets_at is None or fable.resets_at > checked_at)
                     and (fable_remaining := fable.remaining_percent) is not None):
-                reading["at"] = weekly_at.isoformat()
                 reading["fable_remaining"] = fable_remaining
                 if fable.resets_at is not None:
                     reading["fable_reset"] = fable.resets_at.isoformat()
@@ -420,7 +416,7 @@ def refresh_usage(selection: ClaudeAccountsInUse, workers_home: Path | NoWorkers
     messages: list[str] = []
     if reports or isinstance(schedule, UnscheduledUsageReads):
         try:
-            save_usage(reports, observed_at, logins)
+            usage_store.save(reports, observed_at, logins)
         except (OSError, ValueError) as error:
             messages.append(f"usage store: {error}")
     unavailable = sum(report.usage_read_outcome == UsageReadOutcome.CREDENTIALS_UNAVAILABLE
@@ -795,7 +791,7 @@ def main() -> None:
                         # Refusal placement needs current usage, without another roster probe or note pass.
                         try:
                             reports = asyncio.run(live_reports(selection, workers_home))
-                            save_usage(reports, datetime.now(timezone.utc), claude_note_logins(notes))
+                            usage_store.save(reports, datetime.now(timezone.utc), claude_note_logins(notes))
                         except Exception as error:
                             # Keep placement and the watchdog running with stored readings.
                             reason = str(error).splitlines()[0] if str(error) else type(error).__name__

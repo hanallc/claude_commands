@@ -1779,7 +1779,7 @@ def renew_login(label: str, *, account_config: conf.ConfigRead | ReadCurrentAcco
         return LoginRenewalFailed(f"probe exited with status {probe.returncode}")
     try:
         report = agent_accounts.claude_live(directory)
-        agent_accounts.save_usage([report], datetime.now(timezone.utc))
+        usage_store.save([report], datetime.now(timezone.utc))
     except (OSError, ValueError, RuntimeError):
         return LoginRenewalFailed("usage could not be read")
     if (report.usage_read_outcome in (agent_accounts.UsageReadOutcome.STALE_TOKEN,
@@ -5826,7 +5826,7 @@ def _stored_usage(
                                     (agent_accounts.usage_store_warning_line(warning),))
         represented_stderr.update(agent_accounts.usage_store_warning_line(warning) for _, warning in pending_warnings)
         try:
-            agent_accounts.save_usage(reports, now)
+            usage_store.save(reports, now)
         except (OSError, ValueError) as error:
             # Retain the failure before recovery work, which can also fail.
             failed_saves = [
@@ -6270,8 +6270,6 @@ def read_role_arrivals(history: Sequence[moves.MoveProgress], now: datetime) -> 
 
 
 def weekly_rate_reading(row: StatusRow) -> tuple[run_out.Reading | run_out.WeeklyReadingUnavailable, datetime | note_file.NoResetKnown]:
-    if isinstance(row.weekly_left_percent, (int, float)) and row.weekly_observation is not None:
-        return row.weekly_observation.reading, row.weekly_observation.reset
     reset = row.resets_at if isinstance(row.resets_at, datetime) else note_file.NoResetKnown()
     current = (run_out.Reading(row.read_at, 100 - row.weekly_left_percent)
                if isinstance(row.read_at, datetime) and isinstance(row.weekly_left_percent, (int, float))
