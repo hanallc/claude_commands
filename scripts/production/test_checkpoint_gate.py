@@ -630,6 +630,28 @@ class CheckpointPackageTests(unittest.TestCase):
                 "example alpha/alpha", ["bash", fixture.verify, "example", "alpha", "--name", "alpha"], package),
         ])
 
+    def test_changed_shared_helper_selects_all_package_examples(self) -> None:
+        fixture = PackageStepFixture(self)
+        package = fixture.production.checkout / "crates/alpha"
+        helper = package / "examples/common/helper.rs"
+        helper.parent.mkdir(parents=True)
+        helper.touch()
+        for name in ("alpha", "beta"):
+            (package / f"examples/{name}.rs").touch()
+
+        for paths in (("crates/alpha/examples/common/helper.rs",),
+                      ("crates/alpha/examples/common/helper.rs", "crates/alpha/examples/alpha.rs")):
+            with self.subTest(paths=paths):
+                steps = self._select_example_steps(fixture, package, *paths,
+                                                   targets=(("alpha", "example", "examples/alpha.rs"),
+                                                            ("beta", "example", "examples/beta.rs")))
+                self.assertEqual(steps, [
+                    *fixture.steps,
+                    *(checkpoint_gate.CheckpointTestStep(
+                        f"example alpha/{name}", ["bash", fixture.verify, "example", "alpha", "--name", name], package,
+                    ) for name in ("alpha", "beta")),
+                ])
+
     def test_auto_discovered_example_keeps_the_package_test(self) -> None:
         fixture = PackageStepFixture(self)
         package = fixture.production.checkout / "crates/alpha"

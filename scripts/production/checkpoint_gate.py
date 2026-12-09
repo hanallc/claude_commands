@@ -214,7 +214,7 @@ def test_steps(production: ProductionDocument, paths: tuple[str, ...],
                 package = manifests[manifest] = read_cargo_package(parent)
             parts = path.relative_to(parent).parts
             if isinstance(package, CargoPackage) and (package.has_declared_examples or parts[:1] == ("examples",)):
-                example_paths.setdefault(package, set()).add(path.resolve())
+                example_paths.setdefault(package, set()).add(path)
             break
     verify = tool("verify.sh", Path.home() / ".claude/scripts/direct/verify.sh", "MERGE_CHECKPOINT_VERIFY")
     verify_command = [verify] if os.access(verify, os.X_OK) else ["bash", verify]
@@ -226,10 +226,17 @@ def test_steps(production: ProductionDocument, paths: tuple[str, ...],
         if manifest not in targets:
             targets.update(_cargo_example_targets(package.folder))
             _ = targets.setdefault(manifest, ())
-        selected = {name for name, source in targets[manifest]
-                    if source in changed or (source.name == "main.rs"
-                        and source.parent.parent == manifest.parent / "examples"
-                        and any(path.is_relative_to(source.parent) for path in changed))}
+        selected: set[str] = set()
+        for path in changed:
+            resolved = path.resolve()
+            matches = {name for name, source in targets[manifest]
+                       if resolved == source or (source.name == "main.rs"
+                           and source.parent.parent == manifest.parent / "examples"
+                           and resolved.is_relative_to(source.parent))}
+            if not matches and path.is_relative_to(package.folder / "examples"):
+                selected = {name for name, _ in targets[manifest]}
+                break
+            selected.update(matches)
         for name in sorted(selected):
             steps.append(CheckpointTestStep(f"example {package.name}/{name}",
                                             [*verify_command, "example", package.name, "--name", name], package.folder))
