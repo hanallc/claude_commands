@@ -22170,12 +22170,12 @@ class ServerStartupTests(unittest.TestCase):
             self.assertTrue(finish_studio.wait(TEST_HANG_GUARD_SECS))
             return b"Private Studio"
 
-        def observe_send(hold_id: str) -> None:
+        def observe_send(hold_id: str) -> bool:
             if action == "replay":
                 replay_started.set()
                 self.assertTrue(studio_started.wait(TEST_HANG_GUARD_SECS))
             expiry_checked.set()
-            send(hold_id)
+            return send(hold_id)
 
         def expire(hold_id: str) -> None:
             # Run the timer callback as if it already started when Undo canceled the timer.
