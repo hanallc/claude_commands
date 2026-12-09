@@ -319,7 +319,7 @@ class LedgerTests(CostFixture):
         self.inventory(self.start)
         self.observe(self.start, 'terminated')
         self.text_setting('accounting_zone', 'UTC')
-        self.costs({'daily_limit_usd': '100', 'monthly_limit_usd': '100'})
+        self.costs({'daily_limit_usd': '100', 'monthly_limit_usd': '1000'})
         booking = ledger.GateReservation('next', now, now + 600, Decimal(1), Decimal(0),
                                          instance_type='m7a.4xlarge', region='us-east-2')
         closed = replace(booking, attempt='old', at=self.start, expires=self.start + 3600,
