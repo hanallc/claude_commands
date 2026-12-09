@@ -1440,8 +1440,10 @@ class GateWorker:
         policy = conf.read(self.settings_path)
         max_age = policy.whole('price_max_age_seconds')
         cooldown = values.whole('capacity_cooldown_seconds')
-        source = (self.book.directory if request_expiry is None else
-                  ledger.GateSpendingReader(self.book.directory).read_ranking_launch_history(request_expiry, self.clock))
+        with self._cli_timing.step('read_launch_history'):
+            reader = ledger.GateSpendingReader(self.book.directory)
+            source = (reader.read_launch_history() if request_expiry is None else
+                      reader.read_ranking_launch_history(request_expiry, self.clock))
         now = self.clock()
         history = run_cost.read_placement_run_history(source, now, values, policy, self.api.region)
         zones = history.cooling_zones
@@ -1613,7 +1615,7 @@ class GateWorker:
         unreachable: set[str] = set()
         refused_pools = {
             ledger.SpotQuotaPool(ledger.text(row, 'region'), ledger.spot_quota_class(ledger.text(row, 'instance_type')))
-            for row in (self.book.launches() if resuming else ())
+            for row in (ledger.GateSpendingReader(self.book.directory).read_launch_history().records if resuming else ())
             if row.get('attempt') == attempt and row.get('result') == 'refused'
             and row.get('error_code') in run_cost.QUOTA_REFUSALS
         }

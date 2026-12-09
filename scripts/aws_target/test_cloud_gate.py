@@ -1034,9 +1034,8 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
 
         def append_before_stat(fd: int) -> os.stat_result:
             status = fstat(fd)
-            if ((status.st_dev, status.st_ino) == (journal.st_dev, journal.st_ino)
+            if (self.now < expires and (status.st_dev, status.st_ino) == (journal.st_dev, journal.st_ino)
                     and (fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE) == os.O_RDONLY):
-                self.assertLess(self.now, expires)
                 read_times.append(self.now)
                 self.now = expires - 1 if len(read_times) == 1 else expires
                 store.append_line(path, {'time': self.now, 'result': 'refused'})
@@ -4337,6 +4336,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.assertEqual(names[:2], ['reconcile', 'read_snapshot'])
         self.assertIn('reserve_gate', names)
         self.assertIn('launch_access', names)
+        self.assertIn('read_launch_history', names)
         launch_step, = (step for step in steps if step.name == 'prepare_gate_launch')
         calls = [call for batch in reversed(tuple(ledger.offline_gate_aws_cli_calls(self.state))) for call in batch.calls]
         credentials, = (call for call in calls if call.operation == 'export-credentials')

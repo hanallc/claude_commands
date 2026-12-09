@@ -1290,7 +1290,7 @@ The window includes the recorded refusal time through that time plus `capacity_c
 Placement reads this evidence from `cloud-gate-launches.jsonl`.
 `MaxSpotInstanceCountExceeded` and `VcpuLimitExceeded` affect all variants in one region and Spot quota class.
 The launch walk skips the remaining variants in that pool after a quota refusal.
-A resumed walk reads the full launch history because workers can append older rows late.
+A resumed walk uses the launch history index because workers can append older rows late.
 It rebuilds its skipped pools from quota refusals for the same attempt.
 A zone refusal advances to the next variant.
 The ledger keeps the latest refusal time for each pool when writes arrive out of order.
@@ -1298,14 +1298,15 @@ The ledger clears the refusal early only when a valid launch reply confirms a re
 The request must use the same pool. The ledger stores refusal times in whole seconds.
 The existing cooldown still applies after token recovery, a retry after an uncertain send, or box termination.
 The worker logs launch evidence before it reads the instance ID.
-Ranking and the AWS page use the spending reader's index of `cloud-gate-launches.jsonl`.
-The single journal cache replaces `cloud-gate-launches.append`.
+Ranking, cap pricing, and the AWS page use the spending reader's index of `cloud-gate-launches.jsonl`.
+Workers share the index in `cloud-gate-launches.index.sqlite`.
+One reader refreshes the index at a time under `cloud-gate-launches.index.lock`.
 The index selects recent rows by time and matches outcomes to launches by attempt ID.
-An unchanged journal needs no row decoding.
-The reader keeps up to 4 KiB from the end of the journal in memory.
-When the same file grows, the reader checks that the old tail ends at a newline and still matches.
-If it matches, the reader decodes only the new rows.
-The reader decodes the full journal if the file did not grow, the file identity changed, or the tail check failed.
+The index stores the journal identity, byte offset, and up to 4 KiB from each end of the indexed data.
+When the same file grows, the reader checks that both saved sections match and that the old data ends at a newline.
+If they match, the reader decodes only the new journal rows.
+The reader rebuilds from the journal after a replacement, truncation, failed match, or index damage.
+The launch row records the time for the ranking history read as `read_launch_history` in `local_steps`.
 `launch.json` saves the ranked region, type, subnet, and zone list before the first launch step.
 Resumed launches keep that list and their offset-based ClientToken values.
 Older files with only `variant` retain configured order.

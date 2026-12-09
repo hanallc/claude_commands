@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, MutableMapping, Sequence
-from contextlib import redirect_stderr
+from contextlib import closing, redirect_stderr
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import UTC, date, datetime
@@ -12,8 +12,9 @@ import io
 import json
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
-from threading import Event
+from threading import Barrier, Event
 import time
 from types import SimpleNamespace
 from typing import cast, override
@@ -30,6 +31,7 @@ from scripts.aws_target.ledger_test_support import (
 from scripts.buildlog import aws_costs, store
 from scripts.lib import conf, process_stop
 from scripts.lib.atomic_file import AtomicDurabilityUnconfirmed, write_text_atomic
+from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
 
 class FixtureEnvironmentTests(unittest.TestCase):
@@ -3350,6 +3352,61 @@ class SpotPriceEvidenceTests(CostFixture):
         with mock.patch.object(json, 'loads', wraps=json.loads) as decode:
             self.assertEqual(reader.read_launch_history().records, (first, second))
             self.assertEqual(decode.call_count, 2)
+
+    def test_concurrent_cold_readers_refresh_only_the_appended_journal_rows(self) -> None:
+        path = ledger.CostLedger(self.state).launch_history_path
+        first = {'time': 40, 'attempt': 'first', 'result': 'launched', 'instance_type': 'c7a.4xlarge',
+                 ledger.GATE_CLI_CALLS_FIELD: [{'operation': 'run-instances'}]}
+        appended = {**first, 'time': 20, 'attempt': 'second'}
+        store.append_line(path, first)
+        before = ledger.GateSpendingReader(self.state).read_launch_history()
+        store.append_line(path, appended)
+        expected = tuple(reversed(ledger.all_gate_launches(self.state)))
+        ready = Barrier(3, timeout=TEST_HANG_GUARD_SECS)
+
+        def read_history() -> ledger.GateLaunchHistory:
+            _ = ready.wait()
+            return ledger.GateSpendingReader(self.state).read_launch_history()
+
+        with (mock.patch.object(json, 'loads', wraps=json.loads) as decode,
+              ThreadPoolExecutor(max_workers=3) as pool):
+            pending = [pool.submit(read_history) for _ in range(3)]
+            snapshots = tuple(future.result() for future in pending)
+        for snapshot in snapshots:
+            self.assertEqual(snapshot.records, expected)
+            self.assertEqual(snapshot.window(0, 30), [(20, expected[1])])
+            self.assertEqual(set(snapshot.index.rows), {'first', 'second'})
+        decoded = [cast(object, call.args[0]) for call in decode.call_args_list]
+        source_reads = [line for line in decoded if isinstance(line, str) and ledger.GATE_CLI_CALLS_FIELD in line]
+        self.assertEqual(source_reads, [json.dumps(appended, separators=(',', ':'))])
+        self.assertEqual(len(before.records), 1)
+
+    def test_shared_launch_index_rebuilds_after_replacement_cut_and_damage(self) -> None:
+        book = ledger.CostLedger(self.state)
+        path = book.launch_history_path
+        index = path.with_suffix('.index.sqlite')
+        old = {'time': 10, 'attempt': 'old', 'result': 'launched', 'instance_type': 'm7a.4xlarge'}
+        new = dict(old, time=20, attempt='new', instance_type='c7a.4xlarge')
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            for change in ('replace', 'cut', 'database', 'segment'):
+                with self.subTest(change=change):
+                    write_text_atomic(path, json.dumps(old) + '\n' + json.dumps(new) + '\n')
+                    previous = ledger.GateSpendingReader(self.state).read_launch_history()
+                    if change == 'replace':
+                        write_text_atomic(path, json.dumps(new) + '\n')
+                    elif change == 'cut':
+                        _ = path.write_text(json.dumps(new) + '\n')
+                    elif change == 'database':
+                        _ = index.write_bytes(b'damaged launch index')
+                    else:
+                        with closing(sqlite3.connect(index)) as connection, connection:
+                            connection.execute('UPDATE segments SET rows = ?', (b'{"time": 15}\n',)).close()
+                    expected = tuple(reversed(ledger.all_gate_launches(self.state)))
+                    snapshot = pool.submit(ledger.GateSpendingReader(self.state).read_launch_history).result()
+                    self.assertEqual(snapshot.records, expected)
+                    self.assertEqual(set(snapshot.launches), {row['attempt'] for row in expected})
+                    self.assertEqual(previous.records, (old, new))
+                    self.assertEqual(index.read_bytes()[:16], b'SQLite format 3\0')
 
     def test_pricing_cache_detects_a_launch_time_rewritten_as_a_boolean(self) -> None:
         book = ledger.CostLedger(self.state)

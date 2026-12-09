@@ -4,7 +4,7 @@ from __future__ import annotations
 from bisect import bisect_left, bisect_right
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import CancelledError
-from contextlib import contextmanager, suppress
+from contextlib import closing, contextmanager, suppress
 from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field, replace
@@ -18,20 +18,21 @@ import json
 from math import ceil, inf, isfinite, isnan
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 from threading import Event, local, Lock
 import time
 from types import MappingProxyType
 from uuid import uuid4
-from typing import Literal, Protocol, cast, override
+from typing import BinaryIO, Literal, Protocol, cast, override
 from zoneinfo import ZoneInfo
 
 from scripts.aws_target.daily_limit import (COUNTED_IN_DAILY_LIMIT, OUTSIDE_DAILY_LIMIT, CountedInDailyLimit, DailyLimitScope,
                                              OutsideDailyLimit, daily_limit_scope)
 from scripts.lib.atomic_file import sync_folder, write_text_atomic
 from scripts.lib import conf, machines, process_start, user_zone
-from scripts.lib.file_lock import LockAvailability, probe_existing_exclusive
+from scripts.lib.file_lock import LockAvailability, exclusive, probe_existing_exclusive
 from scripts.alerts import active, switch
 from scripts.aws_target import machines as aws_machines, remote
 from scripts.message import send_result, session_send
@@ -1387,7 +1388,7 @@ def mapping(value: object) -> dict[str, object]:
     return cast(dict[str, object], value)
 
 
-def text(row: dict[str, object], key: str) -> str:
+def text(row: Mapping[str, object], key: str) -> str:
     value = row.get(key)
     if not isinstance(value, str) or not value:
         raise LedgerUnavailable(f"{key}: expected nonempty text")
@@ -3484,7 +3485,7 @@ class CostLedger:
 
     def price_gates(self, state: LedgerEvidence, readings: Sequence[ChargeRead], now: int,
                     *, launch_index: _LaunchIndex | None = None, memory: _GatePricing | None = None) -> None:
-        index = _launch_index(self.launches()) if launch_index is None else launch_index
+        index = GateSpendingReader(self.directory).read_launch_history().index if launch_index is None else launch_index
         launches, gate_counts = index.rows, index.counts
         needs_root = (any(isinstance(row.state, GateTerminated) for row in state.gate_reservations)
                       and any(row.usage_type.endswith('EBS:VolumeUsage.gp3') and row.quantity > 0
@@ -4775,18 +4776,90 @@ class GateLaunchHistory:
 
 
 _EMPTY_GATE_HISTORY = GateLaunchHistory(_EMPTY_LAUNCH_INDEX, (), MappingProxyType({}), ())
-_GATE_JOURNAL_TAIL_BYTES = 4096
+_GATE_JOURNAL_MARK_BYTES = 4096
+
+
+def _gate_journal_marks(stream: BinaryIO, size: int) -> tuple[bytes, bytes]:
+    _ = stream.seek(0)
+    head = stream.read(min(size, _GATE_JOURNAL_MARK_BYTES))
+    _ = stream.seek(max(0, size - _GATE_JOURNAL_MARK_BYTES))
+    return head, stream.read(min(size, _GATE_JOURNAL_MARK_BYTES))
+
+
+@dataclass(frozen=True)
+class _GateJournalMark:
+    version: _SpendingFileVersion
+    head: bytes
+    tail: bytes
+
+    def append_matches(self, stream: BinaryIO, version: _SpendingFileVersion) -> bool:
+        return (version.grew_from(self.version) and self.tail.endswith(b'\n')
+                and _gate_journal_marks(stream, self.version.size) == (self.head, self.tail))
+
+    def digest(self) -> bytes:
+        digest = sha256(repr(self.version).encode())
+        digest.update(self.head)
+        digest.update(self.tail)
+        return digest.digest()
 
 
 @dataclass(frozen=True)
 class _CachedGateJournal:
     history: _SpendingFileRead[GateLaunchHistory]
-    tail: bytes
+    mark: _GateJournalMark
 
-    def append_tail(self, version: _SpendingFileVersion) -> bytes:
-        if version.grew_from(self.history.version) and self.tail.endswith(b'\n'):
-            return self.tail
-        return b''
+
+class _GateJournalIndex:
+    """Share stripped journal rows and their source offsets in SQLite."""
+
+    def __init__(self, connection: sqlite3.Connection) -> None:
+        self.connection: sqlite3.Connection = connection
+        _ = connection.execute('CREATE TABLE IF NOT EXISTS source (id INTEGER PRIMARY KEY CHECK (id = 1), '
+            + 'device INTEGER, inode INTEGER, size INTEGER, mtime INTEGER, ctime INTEGER, '
+            + 'head BLOB, tail BLOB, digest BLOB) STRICT')
+        _ = connection.execute('CREATE TABLE IF NOT EXISTS segments (start INTEGER PRIMARY KEY, end INTEGER, '
+            + 'rows BLOB, digest BLOB) STRICT')
+
+    def mark(self) -> _GateJournalMark | None:
+        row = cast(tuple[int, int, int, int, int, bytes, bytes, bytes] | None, self.connection.execute(
+            'SELECT device, inode, size, mtime, ctime, head, tail, digest FROM source').fetchone())
+        if row is None:
+            return None
+        device, inode, size, mtime, ctime, head, tail, digest = row
+        mark = _GateJournalMark(_SpendingFileVersion(device, inode, size, mtime, ctime), head, tail)
+        if mark.digest() != digest:
+            raise ValueError('Invalid launch index source mark')
+        return mark
+
+    def history(self, mark: _GateJournalMark, saved: _CachedGateJournal | None) -> GateLaunchHistory:
+        if saved is not None and saved.mark == mark:
+            return saved.history.value
+        rows: list[dict[str, object]] = []
+        position = saved.mark.version.size if saved is not None else 0
+        segments = cast(Iterable[tuple[int, int, bytes, bytes]], self.connection.execute(
+            'SELECT start, end, rows, digest FROM segments WHERE start >= ? ORDER BY start', (position,)))
+        for start, end, content, digest in segments:
+            if start != position or end <= start or end > mark.version.size or sha256(content).digest() != digest:
+                raise ValueError('Invalid launch index segment')
+            rows.extend(_ordinary_launch_rows(content.decode()))
+            position = end
+        if position != mark.version.size:
+            raise ValueError('Incomplete launch index')
+        prior = saved.history.value if saved is not None else _EMPTY_GATE_HISTORY
+        return prior.with_appended_rows(tuple(rows))
+
+    def save(self, mark: _GateJournalMark, start: int, rows: tuple[dict[str, object], ...]) -> None:
+        version = mark.version
+        with self.connection:
+            if not start:
+                _ = self.connection.execute('DELETE FROM segments')
+            if start < version.size:
+                content = ''.join(json.dumps(row) + '\n' for row in rows).encode()
+                _ = self.connection.execute('INSERT INTO segments VALUES (?, ?, ?, ?)',
+                    (start, version.size, content, sha256(content).digest()))
+            _ = self.connection.execute('INSERT OR REPLACE INTO source VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?)',
+                (version.device, version.inode, version.size, version.modified_ns, version.changed_ns,
+                 mark.head, mark.tail, mark.digest()))
 
 
 class _GateLaunchCache(local):
@@ -4893,36 +4966,96 @@ class GateSpendingReader:
         saved = versions.get(path)
         if saved is not None and saved.history.version == version:
             return saved.history
-        prior, start, tail = _EMPTY_GATE_HISTORY, 0, b''
-        with path.open('rb') as stream:
-            if saved is not None and (old_tail := saved.append_tail(version)):
-                old_size = saved.history.version.size
-                _ = stream.seek(old_size - len(old_tail))
-                if stream.read(len(old_tail)) == old_tail:
-                    prior, start, tail = saved.history.value, old_size, old_tail
+        index_path = path.with_suffix('.index.sqlite')
+        try:
+            with exclusive(path.with_suffix('.index.lock')):
+                for rebuild in (True, False):
+                    try:
+                        with closing(sqlite3.connect(index_path)) as connection:
+                            current = self._refresh_launch_history(path, saved, _GateJournalIndex(connection),
+                                keep_snapshot_on_append=keep_snapshot_on_append, for_ranking=for_ranking)
+                        break
+                    except sqlite3.DatabaseError as error:
+                        if not rebuild or error.sqlite_errorcode not in (
+                                sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB, sqlite3.SQLITE_ERROR):
+                            raise
+                        index_path.unlink(missing_ok=True)
                 else:
-                    _ = stream.seek(0)
-            content = stream.read()
-            after = _SpendingFileVersion.from_stat(os.fstat(stream.fileno()))
-            changed = f'{path.name} changed during the spending check'
-            if for_ranking:
-                current_path = _spending_file_version(path)
-                if current_path != after:
-                    if isinstance(current_path, _SpendingFileMissing) or not current_path.grew_from(after):
-                        raise SpendingInputsChanged(changed)
-                    after = current_path
-            if len(content) != version.size - start or after != version:
-                if after.grew_from(version):
-                    if keep_snapshot_on_append and saved is not None and start > 0:
-                        return saved.history
-                    if for_ranking:
-                        raise _GateLaunchJournalGrew(changed)
-                raise SpendingInputsChanged(changed)
-        current = _SpendingFileRead(version, prior.with_appended_rows(tuple(_ordinary_launch_rows(content.decode()))))
+                    raise AssertionError('The launch index refresh has no result')
+        except (PermissionError, sqlite3.DatabaseError):
+            current = self._refresh_launch_history(path, saved, None,
+                keep_snapshot_on_append=keep_snapshot_on_append, for_ranking=for_ranking)
+        if isinstance(current, _SpendingFileMissing):
+            _ = versions.pop(path, None)
+            return current
         if saved is None and len(versions) == 4:
             del versions[next(iter(versions))]
-        versions[path] = _CachedGateJournal(current, (tail + content[-_GATE_JOURNAL_TAIL_BYTES:])[-_GATE_JOURNAL_TAIL_BYTES:])
-        return current
+        versions[path] = current
+        return current.history
+
+    @staticmethod
+    def _refresh_launch_history(path: Path, saved: _CachedGateJournal | None, index: _GateJournalIndex | None, *,
+                                keep_snapshot_on_append: bool, for_ranking: bool
+                                ) -> _CachedGateJournal | _SpendingFileMissing:
+        version = _spending_file_version(path)
+        if isinstance(version, _SpendingFileMissing):
+            return version
+        prior, start = _EMPTY_GATE_HISTORY, 0
+        changed = f'{path.name} changed during the spending check'
+        with path.open('rb') as stream:
+            if index is not None:
+                try:
+                    mark = index.mark()
+                    if mark is not None and (mark.version == version or mark.append_matches(stream, version)):
+                        reusable = (saved if saved is not None and (saved.mark == mark
+                            or saved.mark.append_matches(stream, mark.version)) else None)
+                        history = index.history(mark, reusable)
+                        saved = _CachedGateJournal(_SpendingFileRead(mark.version, history), mark)
+                except (ValueError, TypeError, KeyError, ArithmeticError):
+                    # A damaged index is derived data. Rebuild it from the journal.
+                    saved = None
+                    mark = None
+            else:
+                mark = saved.mark if saved is not None else None
+            if saved is not None and mark == saved.mark:
+                if saved.mark.version == version:
+                    current_path = _spending_file_version(path)
+                    if current_path == version:
+                        return saved
+                    if isinstance(current_path, _SpendingFileVersion) and current_path.grew_from(version):
+                        if for_ranking:
+                            raise _GateLaunchJournalGrew(changed)
+                        return saved
+                    raise SpendingInputsChanged(changed)
+                if saved.mark.append_matches(stream, version):
+                    prior, start = saved.history.value, saved.mark.version.size
+            _ = stream.seek(start)
+            content = stream.read(version.size - start)
+            head, tail = _gate_journal_marks(stream, version.size)
+            after = _SpendingFileVersion.from_stat(os.fstat(stream.fileno()))
+            current_path = _spending_file_version(path)
+            if current_path != after:
+                if isinstance(current_path, _SpendingFileMissing) or not current_path.grew_from(after):
+                    raise SpendingInputsChanged(changed)
+                after = current_path
+            if after != version:
+                if after.grew_from(version):
+                    if keep_snapshot_on_append and saved is not None and start > 0:
+                        return saved
+                    if for_ranking:
+                        raise _GateLaunchJournalGrew(changed)
+                    if not tail.endswith(b'\n'):
+                        raise SpendingInputsChanged(changed)
+                else:
+                    raise SpendingInputsChanged(changed)
+            if len(content) != version.size - start:
+                raise SpendingInputsChanged(changed)
+        rows = tuple(_ordinary_launch_rows(content.decode()))
+        current = _SpendingFileRead(version, prior.with_appended_rows(rows))
+        mark = _GateJournalMark(version, head, tail)
+        if index is not None:
+            index.save(mark, start, rows)
+        return _CachedGateJournal(current, mark)
 
     def _read_bills(self) -> tuple[tuple[ChargeRead, ...], tuple[tuple[str, _ChargeReadHistory], ...]]:
         files: dict[Path, _SpendingFileRead[_ChargeFileRead]] = {}
