@@ -2204,7 +2204,7 @@ class GateWorker:
                             ec2_error = check_instance()
                             # A result can arrive while EC2 confirms the stop.
                             if (checked_instance and result_key not in etags and boot_error_key not in etags
-                                    and (stop_reason or ec2_error is not None or time.monotonic() >= test_deadline
+                                    and (stop_reason or ec2_error is not None or time.monotonic() >= result_deadline
                                          or self.clock() >= expires)):
                                 etags = self.artifact_etags(bucket, prefix)
                         log_etag = etags.get(log_key, '')

@@ -1484,8 +1484,9 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                     fake.result['history_limit_stopped'] = arrival == 'box-time-limit'
                     ledger.mapping(fake.result['gate'])['time_limit_report'] = (
                         f'time limit: limit {limit:g} s; elapsed 2.000 s; running modules: fixture/test_ok.py')
-                poll_s = 12 if arrival == 'ec2-outage-limit' else 3
-                numeric_settings(self.root / 'cloud_gate.conf', {'result_poll_s': str(poll_s), 'observe_outage_s': '10'})
+                poll_s = 12 if arrival in ('ec2-outage-limit', 'at-deadline') else 3
+                numeric_settings(self.root / 'cloud_gate.conf', {
+                    'result_poll_s': str(poll_s), 'observe_outage_s': '10', 'result_margin_s': '10'})
                 if arrival == 'ec2-outage-limit':
                     fake.describe_errors = [AwsUnavailable('Could not connect to the endpoint')]
                 pauses: list[float] = []
