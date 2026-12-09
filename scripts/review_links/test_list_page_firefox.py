@@ -2232,6 +2232,9 @@ frame.addEventListener('load',async()=>{
   check(consolePlace()===win.location.href,'the console recorded '+consolePlace()+' instead of '+win.location.href);
   if(number==='99' || scenario==='closed'){
    const message=number==='29' ? 'Item #29 is closed' : 'Item #99 is not on the List';
+   // A closed target shows its notice only after the Closed rows read fails, which can come late under load.
+   const shown=()=>{const n=missing();return n && !n.hidden && n.textContent===message && inView(n);};
+   for(const end=performance.now()+10000;!shown() && performance.now()<end;) await frames(win);
    const notice=missing();
    check((!target || target.hidden) && pageNotice.hidden && notice===sourceNotice() && !notice.hidden &&
     notice.textContent===message && inView(notice),'The expanded row shows the target notice.');
