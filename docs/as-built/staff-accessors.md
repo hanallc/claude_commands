@@ -20,11 +20,14 @@ The fixed `id` identifies a member across session changes.
 `set_run` stores the open run path.
 `clear_run` clears pointers that match the supplied run path.
 
-`StaffRow.duties` stores a set of duties as a tuple of `Duty` values.
-The JSON row stores the duty names in `duties`. The writer omits the key for an empty set.
-The reader refuses an unknown duty name.
-The staff writer permits one current row per duty. `staff.duty_holder` finds that row or returns `NoDutyHolder`.
+`StaffRow.duties` stores the known duties as a tuple of `Duty` values.
+`StaffRow.unknown_duties` stores the unknown names.
+The writer saves both in the JSON `duties` list: the known names first, then the unknown names.
+The writer omits the key when the row has no duties.
+The staff writer permits one current row per known duty. `staff.duty_holder` finds that row or returns `NoDutyHolder`.
 `agents duty list` uses this lookup for each `Duty` value.
+It lists each unknown duty and its holder after the known duties.
+Retirement of a row with unknown duties requires a copy that recognizes those duties.
 An exit keeps the duties on their current row. An exited row cannot receive duties.
 
 Alert settings name duties. An unknown name causes a refusal that names the key and value.
