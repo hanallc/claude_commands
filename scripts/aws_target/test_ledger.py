@@ -22,7 +22,7 @@ from unittest import mock
 import unittest
 from zoneinfo import ZoneInfo
 
-from scripts.aws_target import aws_trial, config, ledger, spend
+from scripts.aws_target import aws_trial, config, ledger, run_cost, spend
 from scripts.aws_target.controller_lock import control_lock
 from scripts.aws_target.daily_limit import COUNTED_IN_DAILY_LIMIT, DailyLimitScope, OutsideDailyLimit
 from scripts.aws_target.ledger_test_support import (
@@ -198,6 +198,106 @@ class LedgerTests(CostFixture):
         self.book.resolve_gate(booking.attempt, ledger.GateTerminated(now, 'i-ending'))
         self.assertNotEqual(path.read_bytes(), before)
         self.assertIsInstance(self.book.reserve_gate(self.settings, booking), ledger.GateAttemptEnded)
+
+    def test_split_cleanup_keeps_the_launch_day(self) -> None:
+        midnight = self.start + 86400
+        now = midnight + 120
+        self.inventory(self.start)
+        self.observe(self.start, 'terminated')
+        self.text_setting('accounting_zone', 'UTC')
+        self.costs({'daily_limit_usd': '.25', 'monthly_limit_usd': '20'})
+        booking = ledger.GateReservation('cleanup', midnight - 1800, now + 600, Decimal(2), Decimal(0),
+                                         instance_type='m7a.4xlarge', region='us-east-2')
+        with self.book.transaction() as state:
+            state.gate_reservations.append(booking)
+        legacy = ledger.CostLedger(self.root / 'legacy')
+        legacy.directory.mkdir()
+        _ = legacy.path.write_bytes(self.book.path.read_bytes())
+        settings = config.read_settings(self.settings)
+        self.assertTrue(self.book.migrate_history(settings, now))
+
+        for book in (legacy, self.book):
+            store.append_line(book.launch_history_path, {'attempt': booking.attempt, 'time': midnight + 5,
+                'result': 'launched', 'instance_type': booking.instance_type})
+            book.resolve_gate(booking.attempt, ledger.GateTerminated(now, 'i-cleanup'))
+            self.assertEqual(book.read_snapshot().gate_reservations[0].at, midnight + 5)
+
+        request = replace(booking, attempt='next', at=now, expires=now + 360)
+        for book in (legacy, self.book):
+            book.launch_history_path.unlink()
+            self.assertEqual(book.reserve_gate(self.settings, request), ledger.GateCapReached('daily_limit'))
+
+    def test_split_save_validates_rows_and_archived_identities(self) -> None:
+        now = self.start + 120
+        self.inventory(self.start)
+        closed = ledger.GateReservation('closed', self.start, now, Decimal(1), Decimal(0),
+                                        state=ledger.GateAbsent(now), region='us-east-2')
+        with self.book.transaction() as state:
+            state.gate_reservations.append(closed)
+        self.assertTrue(self.book.migrate_history(config.read_settings(self.settings), now))
+        before = self.book.path.read_bytes()
+
+        with self.assertRaisesRegex(ledger.LedgerUnavailable, 'compute reconciliation precedes its request'):
+            with self.book.transaction() as state:
+                state.compute_requests.append(ledger.ComputeRequest(now, 'fixture', 'us-east-2', Decimal(1),
+                    'compute', ledger.ComputeResourcesAbsent(now - 1)))
+        self.assertEqual(self.book.path.read_bytes(), before)
+
+        with self.assertRaisesRegex(ledger.LedgerUnavailable, 'duplicate gate attempt'):
+            with self.book.transaction() as state:
+                state.gate_reservations.append(replace(closed, at=now))
+        self.assertEqual(self.book.path.read_bytes(), before)
+
+    def test_month_cap_uses_saved_total_without_pricing_old_gates(self) -> None:
+        now = self.start + 86400 + 120
+        self.inventory(self.start)
+        self.observe(self.start, 'terminated')
+        self.text_setting('accounting_zone', 'UTC')
+        self.costs({'daily_limit_usd': '100', 'monthly_limit_usd': '2'})
+        booking = ledger.GateReservation('next', now, now + 600, Decimal(1), Decimal(0),
+                                         instance_type='m7a.4xlarge', region='us-east-2')
+        closed = replace(booking, attempt='old', at=self.start, expires=self.start + 18000,
+                         state=ledger.GateTerminated(self.start + 18000, 'i-old'))
+        with self.book.transaction() as state:
+            state.gate_reservations.append(closed)
+        self.assertTrue(self.book.migrate_history(config.read_settings(self.settings), now))
+        with mock.patch.object(self.book, 'price_gates', wraps=self.book.price_gates) as price:
+            self.assertEqual(self.book.reserve_gate(self.settings, booking), ledger.GateCapReached('monthly_limit'))
+            price.assert_called_once()
+            priced = cast(ledger.LedgerEvidence, price.call_args.args[0])
+            self.assertEqual([row.attempt for row in priced.gate_reservations], [booking.attempt])
+        _ = (self.state / ledger.LEDGER_MONTH_PATTERN).write_text('{}')
+        self.assertEqual(self.book.reserve_gate(self.settings, booking), ledger.GateCapReached('monthly_limit'))
+
+    def test_history_refresh_keeps_two_archives_and_skips_unchanged_records(self) -> None:
+        now = self.start + 120
+        self.inventory(self.start)
+        settings = config.read_settings(self.settings)
+        self.assertTrue(self.book.migrate_history(settings, now))
+
+        def current() -> Path:
+            document = ledger.mapping(cast(object, json.loads(self.book.path.read_bytes())))
+            asset = ledger.ledger_history_asset(document)
+            assert asset is not None
+            return self.state / asset[0]
+
+        previous = current()
+        for number in range(3):
+            with self.book.transaction() as state:
+                state.gate_reservations.append(ledger.GateReservation(str(number), self.start, now, Decimal(1),
+                    Decimal(0), state=ledger.GateAbsent(now), region='us-east-2'))
+            with mock.patch.object(ledger, 'ENABLE_LIVE_LEDGER_HISTORY', True):
+                _ = self.book.refresh_charges(self.settings, now, lambda _first, _last: ())
+                active = current()
+                self.assertNotEqual(active, previous)
+                self.assertEqual(set(self.state.glob(ledger.LEDGER_HISTORY_PATTERN)), {active, previous})
+                versions = {path: path.stat().st_ino for path in (active, previous)}
+                _ = self.book.refresh_charges(self.settings, now, lambda _first, _last: ())
+                self.assertEqual(current(), active)
+                self.assertEqual({path: path.stat().st_ino for path in self.state.glob(ledger.LEDGER_HISTORY_PATTERN)},
+                                 versions)
+                previous = active
+        self.assertEqual(len(self.book.read_snapshot().gate_reservations), 3)
 
     def test_account_refresh_keeps_live_migration_disabled(self) -> None:
         self.inventory(self.start)
@@ -3509,8 +3609,24 @@ class SpotPriceEvidenceTests(CostFixture):
             report = reader.read_launch_history()
             self.assertEqual(report.records, (row,))
             self.assertFalse(index.exists())
-        self.assertIs(reader.read_launch_history(), report)
+        self.assertIs(reader.read_pricing_launch_history(), report)
         self.assertTrue(index.is_file())
+
+    def test_cold_page_and_run_report_leave_launch_history_read_only(self) -> None:
+        book = ledger.CostLedger(self.state)
+        now = instant('2026-01-15T12:00:00Z')
+        row = {'time': now - 120, 'attempt': 'fixture', 'result': 'launched', 'region': 'us-east-2',
+               'instance_type': 'm7a.4xlarge'}
+        store.append_line(book.launch_history_path, row)
+        before = set(self.state.rglob('*'))
+        policy = conf.read(self.settings)
+        values = conf.read(self.root / 'cloud_gate.conf')
+        inputs = run_cost.read_gate_pricing_inputs(self.state, now, values, policy)
+        self.assertEqual(inputs.launch_records, (row,))
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            _ = pool.submit(run_cost.read_gate_run_history, book, datetime.fromtimestamp(now - 3600, UTC),
+                            datetime.fromtimestamp(now, UTC), 'us-east-2').result()
+        self.assertEqual(set(self.state.rglob('*')), before)
 
     def test_journal_tail_reuses_appended_rows_and_detects_a_rewrite(self) -> None:
         book = ledger.CostLedger(self.state)

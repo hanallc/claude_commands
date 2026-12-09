@@ -1428,7 +1428,8 @@ class _LedgerRows:
     reservations: dict[str, tuple[str, GateReservation]] = field(default_factory=dict)
 
 
-def _decode(row: dict[str, object], *, reuse: _LedgerRows | None = None) -> LedgerEvidence:
+def _decode(row: dict[str, object], *, reuse: _LedgerRows | None = None,
+            archived: LedgerEvidence | None = None) -> LedgerEvidence:
     if row.get("version") not in (1, LEDGER_VERSION):
         raise LedgerUnavailable("unsupported ledger version")
     observations: list[InstanceObservation] = []
@@ -1492,13 +1493,9 @@ def _decode(row: dict[str, object], *, reuse: _LedgerRows | None = None) -> Ledg
             instant(record, 'at'), money(text(record, 'usd_per_month')), _hana_exposure_state(record)))
     for record in rows(row, 'hana_attempts') if 'hana_attempts' in row else ():
         evidence.hana_attempts.append(decode_attempt_charge(record))
-    if len({r.key for r in evidence.hana_attempts}) != len(evidence.hana_attempts):
-        raise LedgerUnavailable('Duplicate Hana attempt charge')
     if 'hana_lifecycle_fence' in row:
         fence = mapping(row['hana_lifecycle_fence'])
         evidence.hana_lifecycle_fence = HanaLifecycleFence(instant(fence, 'at'), instant(fence, 'generation'))
-        if evidence.hana_lifecycle_fence.generation != max((r.generation for r in evidence.hana_compute), default=0):
-            raise LedgerUnavailable('The Hana lifecycle fence has a different generation')
     for exposure in (*evidence.hana_compute, *evidence.hana_storage):
         if isinstance(exposure.state, HanaExposureClosed) and exposure.state.at < exposure.at:
             raise LedgerUnavailable('Hana exposure ends before it starts')
@@ -1508,8 +1505,6 @@ def _decode(row: dict[str, object], *, reuse: _LedgerRows | None = None) -> Ledg
         raise LedgerUnavailable('Multiple Hana compute exposures are open')
     if sum(isinstance(r.state, HanaExposureOpen) for r in evidence.hana_storage) > 1:
         raise LedgerUnavailable('Multiple Hana storage exposures are open')
-    if len({r.request_id for r in evidence.compute_requests}) != len(evidence.compute_requests):
-        raise LedgerUnavailable('duplicate compute request identity')
     if sum(isinstance(r.resolution, ComputeUnconfirmed) for r in evidence.compute_requests) > 1:
         raise LedgerUnavailable('multiple unconfirmed compute requests')
     reservations: dict[str, tuple[str, GateReservation]] = {}
@@ -1576,8 +1571,6 @@ def _decode(row: dict[str, object], *, reuse: _LedgerRows | None = None) -> Ledg
         evidence.gate_reservations.append(reservation)
         if reuse is not None:
             reservations[attempt] = (signature, reservation)
-    if len({r.attempt for r in evidence.gate_reservations}) != len(evidence.gate_reservations):
-        raise LedgerUnavailable('duplicate gate attempt')
     if 'gate_quota_refusals' in row:
         evidence.gate_quota_refusals = [
             GateQuotaRefusal(SpotQuotaPool(text(item, 'region'), SpotQuotaClass(text(item, 'quota_class'))),
@@ -1608,9 +1601,6 @@ def _decode(row: dict[str, object], *, reuse: _LedgerRows | None = None) -> Ledg
                           or any(part.at < reserved_at or part.size_bytes <= 0 for part in parts)):
                 raise LedgerUnavailable('The GPU closure copy has invalid part transfers')
             evidence.gpu_closure_copies.append(copy)
-        copies = evidence.gpu_closure_copies
-        if len({r.copy_id for r in copies}) != len(copies):
-            raise LedgerUnavailable('duplicate GPU closure copy')
     if 'charge_read_failures' in row:
         evidence.charge_read_failures = [ChargeReadFailure(instant(item, 'at'), text(item, 'reason'), money(text(item, 'query_usd')))
                                          for item in rows(row, 'charge_read_failures')]
@@ -1638,10 +1628,32 @@ def _decode(row: dict[str, object], *, reuse: _LedgerRows | None = None) -> Ledg
     if any(reading.period_end <= reading.period_start or reading.period_end > reading.at
            for reading in evidence.reconciliations):
         raise LedgerUnavailable("invalid Cost Explorer period")
+    _validate_ledger_identities(evidence, archived)
     if reuse is not None:
         reuse.observations = tuple(observations)
         reuse.reservations = reservations
     return evidence
+
+
+def _validate_ledger_identities(evidence: LedgerEvidence, archived: LedgerEvidence | None) -> None:
+    history = archived if archived is not None else LedgerEvidence()
+
+    def require_unique[Key](active: Sequence[Key], past: Sequence[Key], message: str) -> None:
+        if len(set(active)) != len(active) or set(active).intersection(past):
+            raise LedgerUnavailable(message)
+
+    require_unique([r.attempt for r in evidence.gate_reservations], [r.attempt for r in history.gate_reservations],
+                   'duplicate gate attempt')
+    require_unique([r.request_id for r in evidence.compute_requests], [r.request_id for r in history.compute_requests],
+                   'duplicate compute request identity')
+    require_unique([r.key for r in evidence.hana_attempts], [r.key for r in history.hana_attempts],
+                   'Duplicate Hana attempt charge')
+    require_unique([r.copy_id for r in evidence.gpu_closure_copies], [r.copy_id for r in history.gpu_closure_copies],
+                   'duplicate GPU closure copy')
+    fence = evidence.hana_lifecycle_fence
+    if isinstance(fence, HanaLifecycleFence) and fence.generation != max(
+            (r.generation for r in (*evidence.hana_compute, *history.hana_compute)), default=0):
+        raise LedgerUnavailable('The Hana lifecycle fence has a different generation')
 
 
 def _hana_exposure_state(record: dict[str, object]) -> HanaExposureOpen | HanaExposureClosed:
@@ -3464,6 +3476,9 @@ class _LedgerSplit:
         omitted: dict[str, list[int]] = {}
 
         def select[Row](key: str, current: Sequence[Row], old: Sequence[Row]) -> list[Row]:
+            if len(current) >= len(old) and all(left == right for left, right in zip(current, old)):
+                positions[key] = list(range(len(old), len(current)))
+                return list(current[len(old):])
             active: list[Row] = []
             active_positions: list[int] = []
             kept: set[int] = set()
@@ -3501,6 +3516,7 @@ class _LedgerHistoryReference:
     digest: str
     active_positions: dict[str, object]
     omitted: dict[str, object] = field(default_factory=dict)
+    previous: str | None = None
 
     @classmethod
     def from_document(cls, document: dict[str, object]) -> _LedgerHistoryReference | None:
@@ -3516,7 +3532,10 @@ class _LedgerHistoryReference:
         omitted = mapping(record['omitted']) if 'omitted' in record else {}
         if set(omitted) - set(_CLOSED_LEDGER_FIELDS):
             raise LedgerUnavailable('Invalid omitted ledger history rows')
-        return cls(digest, positions, omitted)
+        previous = text(record, 'previous_sha256') if 'previous_sha256' in record else None
+        if previous is not None and (len(previous) != 64 or any(char not in '0123456789abcdef' for char in previous)):
+            raise LedgerUnavailable('Invalid previous ledger history digest')
+        return cls(digest, positions, omitted, previous)
 
     def path(self, directory: Path) -> Path:
         return directory / f'cost-ledger-history-{self.digest}.json'
@@ -3557,6 +3576,7 @@ class _LedgerArchive:
     digest: str
     state: LedgerEvidence
     closed_attempts: frozenset[str]
+    previous: str | None = None
 
 
 @dataclass(frozen=True)
@@ -3565,77 +3585,98 @@ class _ClosedMonth:
     month: str
     before: date
     usd: Decimal
-    intervals: tuple[ChargedInterval, ...]
+    has_usage: bool
 
     @classmethod
     def read(cls, directory: Path) -> _ClosedMonth | None:
         try:
             product = mapping(cast(object, json.loads((directory / LEDGER_MONTH_PATTERN).read_bytes())))
             document = mapping(product['data'])
-            if document.get('version') != 1 or sha256(json.dumps(document, sort_keys=True).encode()).hexdigest() != product.get('sha256'):
+            if document.get('version') != 2 or sha256(json.dumps(document, sort_keys=True).encode()).hexdigest() != product.get('sha256'):
                 return None
-            intervals: list[ChargedInterval] = []
-            for row in rows(document, 'intervals'):
-                kind = text(row, 'kind')
-                if kind not in ('instance', 'fixed', 'explorer', 'reconciliation', 'transfer'):
-                    return None
-                intervals.append(ChargedInterval(instant(row, 'start'), instant(row, 'end'),
-                    conf.decimal(text(row, 'usd')), text(row, 'source'), kind))
             return cls(text(document, 'key'), text(document, 'month'), date.fromisoformat(text(document, 'before')),
-                       conf.decimal(text(document, 'usd')), tuple(intervals))
+                       conf.decimal(text(document, 'usd')), document['has_usage'] is True)
         except (OSError, ValueError, KeyError, TypeError, ArithmeticError):
             return None
 
     def document(self) -> str:
-        document: dict[str, object] = {'version': 1, 'key': self.key, 'month': self.month, 'before': self.before.isoformat(),
-            'usd': str(self.usd), 'intervals': [{'start': row.start, 'end': row.end, 'usd': str(row.usd),
-                'source': row.source, 'kind': row.kind} for row in self.intervals]}
+        document: dict[str, object] = {'version': 2, 'key': self.key, 'month': self.month, 'before': self.before.isoformat(),
+                                       'usd': str(self.usd), 'has_usage': self.has_usage}
         digest = sha256(json.dumps(document, sort_keys=True).encode()).hexdigest()
         return json.dumps({'sha256': digest, 'data': document}, sort_keys=True) + '\n'
 
 
-def _closed_month_key(state: LedgerEvidence, settings: SpendingSettings, readings: Sequence[ChargeRead],
-                      complete: Sequence[CompleteDayAmount], now: int, cutoff: int) -> str:
-    prefix = replace(state, events=[], decision={}, gate_quota_refusals=[], cost_explorer_reads=[], hana_attempts=[],
-        price_refresh_at=0, gate_reservations=[row for row in state.gate_reservations
-            if not isinstance(row.state, GateAbsent) and (not gate_is_open(row) or row.at < cutoff)])
-    # A lifetime that crosses the cutoff can change its prior charges as time advances.
-    observations = prefix.builder_observations()
-    fixed = ((not observations or observations[-1].state == 'terminated' and observations[-1].at <= cutoff)
-        and all(not isinstance(row.resolution, ComputeUnconfirmed) and row.resolution.at <= cutoff
-                for row in prefix.compute_requests)
-        and not any(row.period_start < cutoff < row.period_end for row in prefix.reconciliations)
-        and all(isinstance(row.state, GateTerminated) and row.state.at <= cutoff or row.at >= cutoff
-                for row in prefix.gate_reservations)
-        and all(isinstance(row.state, HanaExposureClosed) and row.state.at <= cutoff or row.at >= cutoff
-                for row in (*prefix.hana_compute, *prefix.hana_storage))
-        and all(isinstance(row.state, GpuClosureCopyCompleted) and row.state.at <= cutoff or row.reserved_at >= cutoff
-                for row in prefix.gpu_closure_copies))
-    eligible = tuple(row for row in readings if row.period_end <= now)
-    identity = (settings, eligible, tuple(complete), sorted(state.unstarted_hana_generations), cutoff if fixed else now)
-    digest = sha256(json.dumps(_encode(prefix), sort_keys=True).encode())
-    digest.update(repr(identity).encode())
-    return digest.hexdigest()
+@dataclass(frozen=True)
+class _ClosedMonthInputs:
+    key: str
+    month: str
+    before: date
+    recent_gates: list[GateReservation]
+
+
+def _closed_month_inputs(state: LedgerEvidence, settings: SpendingSettings, readings: Sequence[ChargeRead],
+                         complete: Sequence[CompleteDayAmount], now: int, journal: _LaunchIndex,
+                         price_version: object) -> _ClosedMonthInputs:
+    archive = state.closed_archive
+    assert archive is not None
+    local = datetime.fromtimestamp(now, settings.accounting_zone).date()
+    day_start, _ = period_bounds(local, settings.accounting_zone)
+    cutoff = day_start - day_start % 86400
+    before = datetime.fromtimestamp(cutoff, UTC).date()
+
+    def start(row: GateReservation) -> int:
+        launch = journal.rows.get(row.attempt)
+        return row.at if launch is None else launch.at
+
+    active, _, omitted = _LedgerSplit.with_archive(
+        replace(state, hana_attempts=[], gate_reservations=[row for row in state.gate_reservations
+                                                          if not isinstance(row.state, GateAbsent)]),
+        replace(archive.state, hana_attempts=[], gate_reservations=[row for row in archive.state.gate_reservations
+                                                                  if not isinstance(row.state, GateAbsent)]))
+    prior_gates = tuple(row for row in active.gate_reservations if start(row) < cutoff)
+    recent_gates: list[GateReservation] = []
+    stable_gates = True
+    for row in state.gate_reservations:
+        if isinstance(row.state, GateAbsent):
+            continue
+        at = start(row)
+        if (isinstance(row.state, GateTerminated) and row.state.at < cutoff and at < cutoff):
+            continue
+        recent_gates.append(row)
+        stable_gates = stable_gates and at >= cutoff
+
+    # Use the decision time when a lifetime can still change the cost before the cutoff.
+    observations = state.builder_observations()
+    stable_builder = (not any(row.at < cutoff for row in state.inventories)
+                      or bool(observations and observations[-1].state == 'terminated' and observations[-1].at <= cutoff))
+    stable = (stable_gates and stable_builder
+        and all(row.at >= cutoff or not isinstance(row.resolution, ComputeUnconfirmed) and row.resolution.at <= cutoff
+                for row in state.compute_requests)
+        and not any(row.period_start < cutoff < row.period_end for row in state.reconciliations)
+        and all(row.at >= cutoff or isinstance(row.state, HanaExposureClosed) and row.state.at <= cutoff
+                for row in (*state.hana_compute, *state.hana_storage))
+        and all(row.reserved_at >= cutoff or isinstance(row.state, GpuClosureCopyCompleted) and row.state.at <= cutoff
+                for row in state.gpu_closure_copies))
+    # The archive digest identifies unchanged history. Use the open records for changes to that history.
+    identity = (archive.digest, omitted, prior_gates, active.compute_requests, active.hana_compute, active.hana_storage,
+                active.gpu_closure_copies, state.observations, state.prices, state.inventories, state.reconciliations,
+                state.charge_refresh_at, state.charge_read_failures, sorted(state.unstarted_hana_generations),
+                settings, tuple(row for row in readings if row.period_end <= now), tuple(complete),
+                price_version, local, cutoff, cutoff if stable else now)
+    key = sha256(repr(identity).encode()).hexdigest()
+    return _ClosedMonthInputs(key, local.isoformat()[:7], before, recent_gates)
 
 
 def _closed_month(state: LedgerEvidence, settings: SpendingSettings, readings: Sequence[ChargeRead],
-                  complete: Sequence[CompleteDayAmount], now: int) -> _ClosedMonth:
-    before = datetime.fromtimestamp(now, UTC).date()
-    cutoff = now - now % 86400
-    key = _closed_month_key(state, settings, readings, complete, now, cutoff)
-    saved = state.closed_month
-    if saved is not None and saved.key == key:
-        return saved
-    local = datetime.fromtimestamp(now, settings.accounting_zone).date()
-    start, end = _month_bounds(local, settings.accounting_zone)
-    first = datetime.fromtimestamp(start, UTC).date()
-    days = _gate_spend_days(state, settings, readings, now, reserve=True, first_day=first, before_day=before)
+                  complete: Sequence[CompleteDayAmount], now: int, inputs: _ClosedMonthInputs) -> _ClosedMonth:
+    start, end = _month_bounds(datetime.fromtimestamp(now, settings.accounting_zone).date(), settings.accounting_zone)
+    cutoff = period_bounds(inputs.before, ZoneInfo('UTC'))[0]
+    days = _gate_spend_days(state, settings, readings, now, reserve=True, before_day=inputs.before)
     intervals = tuple(charge for day in days for charge in day.intervals)
-    # A complete UTC bill replaces usage only when the accounting month covers the whole bill.
     _, amounts = spending_periods(intervals, settings.accounting_zone)
-    month = local.isoformat()[:7]
     adjustment = complete_day_adjustment(complete, intervals, state.gate_reservations, start, min(end, cutoff))
-    return _ClosedMonth(key, month, before, amounts.get(month, Decimal(0)) + adjustment, intervals)
+    return _ClosedMonth(inputs.key, inputs.month, inputs.before, amounts.get(inputs.month, Decimal(0)) + adjustment,
+                        inputs.month in amounts)
 
 
 def ledger_history_asset(document: dict[str, object]) -> tuple[str, str] | None:
@@ -3656,7 +3697,7 @@ def _decode_ledger_document(directory: Path, document: dict[str, object], *,
     archived = _decode(closed)
     state = _decode(reference.combine(document, closed), reuse=reuse)
     state.closed_archive = _LedgerArchive(reference.digest, archived,
-        frozenset(row.attempt for row in state.gate_reservations if not gate_is_open(row)))
+        frozenset(row.attempt for row in state.gate_reservations if not gate_is_open(row)), reference.previous)
     state.closed_month = _ClosedMonth.read(directory)
     return state
 
@@ -3670,11 +3711,20 @@ class CostLedger:
     def _read(self) -> LedgerEvidence:
         """Read atomically published evidence without creating files or acquiring locks."""
         try:
-            state = _decode_ledger_document(self.directory, mapping(cast(object, json.loads(self.path.read_text()))))
+            state = self._read_manifest()
             _read_hana_exclusions(state, self.directory)
             return state
         except (OSError, ValueError, KeyError, TypeError, ArithmeticError) as error:
             raise LedgerUnavailable(f"ledger evidence is unavailable: {error}") from error
+
+    def _read_manifest(self) -> LedgerEvidence:
+        while True:
+            document = self.path.read_bytes()
+            try:
+                return _decode_ledger_document(self.directory, mapping(cast(object, json.loads(document))))
+            except FileNotFoundError:
+                if self.path.read_bytes() == document:
+                    raise
 
     def read_snapshot(self) -> LedgerEvidence:
         """Read the published evidence without creating coordination files."""
@@ -3682,7 +3732,7 @@ class CostLedger:
 
     def gate_claim_reservations(self, claim_id: str) -> tuple[GateReservation, ...]:
         """Read the reservations for a placement claim without the account lock."""
-        state = _decode_ledger_document(self.directory, mapping(cast(object, json.loads(self.path.read_text()))))
+        state = self._read_manifest()
         return tuple(row for row in state.gate_reservations if row.placement_claim == claim_id or row.attempt == claim_id)
 
     @contextmanager
@@ -3748,7 +3798,10 @@ class CostLedger:
         if archive is not None:
             saved = self._without_closed_prices(state)
             active, positions, omitted = _LedgerSplit.with_archive(saved, archive.state)
-            self._publish_ledger(_encode(active), archive.digest, positions, dict(omitted))
+            active_document = _encode(active)
+            _ = _decode(active_document, archived=self._retained_history(archive.state, omitted))
+            self._publish_ledger(active_document, _LedgerHistoryReference(
+                archive.digest, positions, dict(omitted), archive.previous))
             state.closed_archive = replace(archive, closed_attempts=frozenset(
                 row.attempt for row in state.gate_reservations if not gate_is_open(row)))
             if closed_at is not None:
@@ -3761,32 +3814,59 @@ class CostLedger:
         write_text_atomic(self.path, json.dumps(document, sort_keys=True) + "\n")
 
     @staticmethod
+    def _retained_history(history: LedgerEvidence, omitted: dict[str, list[int]]) -> LedgerEvidence:
+        def keep[Row](key: str, existing: list[Row]) -> list[Row]:
+            if key not in omitted:
+                return existing
+            excluded = set(omitted[key])
+            return [row for index, row in enumerate(existing) if index not in excluded]
+
+        return replace(history,
+            gate_reservations=keep('gate_reservations', history.gate_reservations),
+            compute_requests=keep('compute_requests', history.compute_requests),
+            hana_compute=keep('hana_compute', history.hana_compute),
+            hana_storage=keep('hana_storage', history.hana_storage),
+            hana_attempts=keep('hana_attempts', history.hana_attempts),
+            gpu_closure_copies=keep('gpu_closure_copies', history.gpu_closure_copies))
+
+    @staticmethod
     def _without_closed_prices(state: LedgerEvidence) -> LedgerEvidence:
         prices = state.closed_gate_prices
-        return replace(state, gate_reservations=[prices[row.attempt][0]
+        return replace(state, gate_reservations=[replace(prices[row.attempt][0], at=row.at)
             if row.attempt in prices and prices[row.attempt][1] is row else row for row in state.gate_reservations])
 
-    def _publish_ledger(self, active: dict[str, object], digest: str, positions: dict[str, object],
-                        omitted: dict[str, object]) -> None:
-        active[_CLOSED_LEDGER_REFERENCE] = {'sha256': digest, 'active_positions': positions, 'omitted': omitted}
+    def _publish_ledger(self, active: dict[str, object], reference: _LedgerHistoryReference) -> None:
+        manifest: dict[str, object] = {'sha256': reference.digest, 'active_positions': reference.active_positions,
+                                      'omitted': reference.omitted}
+        if reference.previous is not None:
+            manifest['previous_sha256'] = reference.previous
+        active[_CLOSED_LEDGER_REFERENCE] = manifest
         write_text_atomic(self.path, json.dumps(active, sort_keys=True) + '\n')
+
+    def _prune_history(self, archive: _LedgerArchive) -> None:
+        keep = {f'cost-ledger-history-{digest}.json' for digest in (archive.digest, archive.previous)}
+        for path in self.directory.glob(LEDGER_HISTORY_PATTERN):
+            if path.name not in keep:
+                path.unlink(missing_ok=True)
 
     def _save_split(self, state: LedgerEvidence, split: _LedgerSplit) -> None:
         previous = state.closed_archive
         active = _encode(split.active)
         positions: dict[str, object] = dict(split.active_positions)
-        if previous is not None and previous.state == split.closed:
-            reference = _LedgerHistoryReference(previous.digest, positions)
-        else:
-            closed = _encode(split.closed)
-            content = json.dumps(closed, sort_keys=True) + '\n'
-            reference = _LedgerHistoryReference(sha256(content.encode()).hexdigest(), positions)
-            if _encode(_decode(reference.combine(active, closed))) != _encode(state):
-                raise LedgerUnavailable('The ledger split changed the evidence')
-            write_text_atomic(reference.path(self.directory), content, new_file_mode=self.path.stat().st_mode & 0o777)
-        self._publish_ledger(active, reference.digest, positions, {})
-        state.closed_archive = _LedgerArchive(reference.digest, split.closed,
-                                              frozenset(row.attempt for row in split.closed.gate_reservations))
+        closed = _encode(split.closed)
+        content = json.dumps(closed, sort_keys=True) + '\n'
+        reference = _LedgerHistoryReference(sha256(content.encode()).hexdigest(), positions,
+                                            previous=previous.digest if previous is not None else None)
+        if _encode(_decode(reference.combine(active, closed))) != _encode(state):
+            raise LedgerUnavailable('The ledger split changed the evidence')
+        path = reference.path(self.directory)
+        if not path.exists() or path.read_bytes() != content.encode():
+            write_text_atomic(path, content, new_file_mode=self.path.stat().st_mode & 0o777)
+        self._publish_ledger(active, reference)
+        archive = _LedgerArchive(reference.digest, split.closed,
+                                 frozenset(row.attempt for row in split.closed.gate_reservations), reference.previous)
+        state.closed_archive = archive
+        self._prune_history(archive)
 
     def migrate_history(self, settings: SpendingSettings, now: int) -> bool:
         """Publish a verified closed history and open ledger under the account lock."""
@@ -3819,15 +3899,20 @@ class CostLedger:
             split = _LedgerSplit.from_evidence(saved)
             assert state.closed_archive is not None
             if state.closed_archive.state != split.closed:
-                self._save_split(state, split)
+                self._save_split(saved, split)
+                state.closed_archive = saved.closed_archive
+            else:
+                self._prune_history(state.closed_archive)
 
     def _refresh_closed_month(self, state: LedgerEvidence, settings: SpendingSettings, now: int) -> None:
         if state.closed_archive is not None and any(row.at <= now for row in state.inventories):
             priced = replace(state)
             readings = self.read_bills()
-            self.price_gates(priced, readings, now)
-            self._publish_closed_month(state, _closed_month(priced, settings, readings,
-                self.read_complete_day_amounts(settings, now), now))
+            complete = self.read_complete_day_amounts(settings, now)
+            journal, inputs = self._month_pricing(state, settings, readings, complete, now)
+            if inputs is not None and (state.closed_month is None or state.closed_month.key != inputs.key):
+                self.price_gates(priced, readings, now, launch_index=journal)
+                self._publish_closed_month(state, _closed_month(priced, settings, readings, complete, now, inputs))
 
     def _publish_closed_month(self, state: LedgerEvidence, cache: _ClosedMonth | None) -> None:
         if cache is not None and cache is not state.closed_month:
@@ -4284,7 +4369,7 @@ class CostLedger:
         costs = _charges(state, settings, request.at, current_window=True, require_fresh=False)
         state.gate_reservations.append(request)
         breach = self.reservation_breach(state, settings, request.at, costs, daily_limit=request.daily_limit,
-                                         save_month=save_month)
+                                         save_month=save_month, publish_index=publish_index)
         if isinstance(breach, LimitBreach):
             _ = state.gate_reservations.pop()
         return breach
@@ -4414,16 +4499,44 @@ class CostLedger:
                            daily_limit: DailyLimitScope = COUNTED_IN_DAILY_LIMIT,
                            save_month: bool = False, publish_index: bool = False) -> LimitBreach | WithinLimits:
         readings = self.read_bills()
-        self.price_gates(state, readings, now, publish_index=publish_index)
-        complete_days = self.read_complete_day_amounts(settings, now)
-        previous = state.closed_month
-        breach = self.priced_reservation_breach(state, settings, now, _fixed_reserve(state, settings, costs, readings, now),
-                                                readings, complete_days, daily_limit=daily_limit)
-        if save_month:
-            computed = state.closed_month
-            state.closed_month = previous
-            self._publish_closed_month(state, computed)
-        return breach
+        complete = self.read_complete_day_amounts(settings, now)
+        fixed = _fixed_reserve(state, settings, costs, readings, now)
+        if state.closed_archive is None:
+            self.price_gates(state, readings, now, publish_index=publish_index)
+            return self.priced_reservation_breach(state, settings, now, fixed, readings, complete, daily_limit=daily_limit)
+
+        journal, inputs = self._month_pricing(state, settings, readings, complete, now, publish_index=publish_index)
+        saved = state.closed_month
+        if inputs is not None and saved is not None and saved.key == inputs.key:
+            cutoff = period_bounds(inputs.before, ZoneInfo('UTC'))[0]
+            priced = replace(state, gate_reservations=inputs.recent_gates,
+                hana_compute=[row for row in state.hana_compute
+                              if not isinstance(row.state, HanaExposureClosed) or row.state.at >= cutoff],
+                hana_storage=[row for row in state.hana_storage
+                              if not isinstance(row.state, HanaExposureClosed) or row.state.at >= cutoff])
+            self.price_gates(priced, readings, now, launch_index=journal)
+            updated = {row.attempt: row for row in priced.gate_reservations}
+            state.gate_reservations = [updated.get(row.attempt, row) for row in state.gate_reservations]
+            state.closed_gate_prices = priced.closed_gate_prices
+            return self.priced_reservation_breach(priced, settings, now, fixed, readings, complete,
+                                                  daily_limit=daily_limit, closed_month=saved)
+
+        self.price_gates(state, readings, now, launch_index=journal)
+        if save_month and inputs is not None:
+            self._publish_closed_month(state, _closed_month(state, settings, readings, complete, now, inputs))
+        return self.priced_reservation_breach(state, settings, now, fixed, readings, complete, daily_limit=daily_limit)
+
+    def _month_pricing(self, state: LedgerEvidence, settings: SpendingSettings, readings: Sequence[ChargeRead],
+                       complete: Sequence[CompleteDayAmount], now: int, *, publish_index: bool = False
+                       ) -> tuple[_LaunchIndex, _ClosedMonthInputs | None]:
+        version = _spending_file_version(self.launch_history_path)
+        reader = GateSpendingReader(self.directory)
+        history = reader.read_pricing_launch_history() if publish_index else reader.read_launch_history()
+        if version != _spending_file_version(self.launch_history_path):
+            return history.index, None
+        configuration = conf.read_or_repository('cloud_gate')
+        price_version = (version, _spending_file_version(self.directory / 'spot-prices.json'), configuration.settings)
+        return history.index, _closed_month_inputs(state, settings, readings, complete, now, history.index, price_version)
 
     @staticmethod
     def priced_reservation_cap(state: LedgerEvidence, settings: SpendingSettings, now: int,
@@ -4437,21 +4550,21 @@ class CostLedger:
     def priced_reservation_breach(state: LedgerEvidence, settings: SpendingSettings, now: int,
                                   fixed: tuple[Decimal, Decimal], readings: Sequence[ChargeRead],
                                   complete_days: Sequence[CompleteDayAmount], memory: _GatePricing | None = None, *,
-                                  daily_limit: DailyLimitScope = COUNTED_IN_DAILY_LIMIT) -> LimitBreach | WithinLimits:
+                                  daily_limit: DailyLimitScope = COUNTED_IN_DAILY_LIMIT,
+                                  closed_month: _ClosedMonth | None = None) -> LimitBreach | WithinLimits:
         """Apply the account bill cap to the priced resource reservations.
 
         daily_limit is the scope of the booking under check: a booking outside the daily limit meets only the
         monthly limit. The daily count of every booking leaves out the runs outside the daily limit.
         """
-        cache = (None if state.closed_archive is None or memory is not None
-                 else _closed_month(state, settings, readings, complete_days, now))
-        if cache is not None:
-            state.closed_month = cache
         days = _gate_spend_days(state, settings, readings, now, reserve=True, memory=memory,
-                                first_day=cache.before if cache is not None else None)
+                                first_day=closed_month.before if closed_month is not None else None)
         fixed_daily, fixed_monthly = fixed
         today = datetime.fromtimestamp(now, settings.accounting_zone).date().isoformat()
-        intervals = (cache.intervals if cache is not None else ()) + tuple(charge for day in days for charge in day.intervals)
+        intervals = tuple(charge for day in days for charge in day.intervals)
+        if closed_month is not None:
+            cutoff = period_bounds(closed_month.before, ZoneInfo('UTC'))[0]
+            complete_days = tuple(day for day in complete_days if day.start >= cutoff)
         zone = settings.accounting_zone
         daily, monthly = spending_periods(intervals, zone)
         outside = outside_daily_limit_sources(state.gate_reservations)
@@ -4465,10 +4578,14 @@ class CostLedger:
                 count = _limit_amount(amount, adjustment, fixed_daily).limit_count
                 if count >= settings.daily_limit_usd:
                     return LimitBreach('daily', day, count, settings.daily_limit_usd)
-        for month, amount in monthly.items():
+        if closed_month is not None and closed_month.has_usage:
+            _ = monthly.setdefault(closed_month.month, Decimal(0))
+        for month, amount in sorted(monthly.items()):
             if month >= today[:7]:
                 adjustment = complete_day_adjustment(complete_days, intervals, state.gate_reservations,
                                                      *_month_bounds(date.fromisoformat(month + '-01'), zone))
+                if closed_month is not None and month == closed_month.month:
+                    adjustment += closed_month.usd
                 count = _limit_amount(amount, adjustment, fixed_monthly).limit_count
                 if count >= settings.monthly_limit_usd:
                     return LimitBreach('monthly', month, count, settings.monthly_limit_usd)
@@ -5430,7 +5547,12 @@ class GateSpendingReader:
             saved = self._snapshot
             if saved is None or saved.version != version:
                 document = mapping(cast(object, json.loads(_read_spending_bytes(path, version))))
-                state = _decode_ledger_document(path.parent, document, reuse=self._ledger_rows)
+                try:
+                    state = _decode_ledger_document(path.parent, document, reuse=self._ledger_rows)
+                except FileNotFoundError as error:
+                    if _spending_file_version(path) != version:
+                        raise SpendingInputsChanged('Cost files changed during the spending check') from error
+                    raise
                 attempts = {row.attempt for row in state.gate_reservations}
                 for attempt in self._pricing.closed.keys() - attempts:
                     del self._pricing.closed[attempt]
