@@ -1891,12 +1891,16 @@ class GateWorker:
                                 raise subprocess.TimeoutExpired('ec2 run-instances', error.timeout) from None
                             except subprocess.CalledProcessError as error:
                                 raise subprocess.CalledProcessError(error.returncode, 'ec2 run-instances') from None
-                            self.record_launch(request, size, zone, 'launched', launch=launch)
-                            instances = ledger.rows(reply, 'Instances')
+                            instances: tuple[dict[str, object], ...] = ()
+                            try:
+                                instances = ledger.rows(reply, 'Instances')
+                            finally:
+                                launch_time = instances[0].get('LaunchTime') if len(instances) == 1 else None
+                                self.record_launch(request, size, zone, 'launched', launch=launch,
+                                                   launched_at=launch_epoch(launch_time))
                             if len(instances) != 1:
                                 raise AwsUnavailable('The launch reply has no unique instance')
                             instance = ledger.text(instances[0], 'InstanceId')
-                            launch_time = instances[0].get('LaunchTime')
                             save_launched_instance(path, launch, instance, launch_time)
                             # A retry of an uncertain call can return the earlier launch.
                             self.book.resolve_gate(attempt, ledger.GateRunning(instance), instance_type=size,
@@ -1910,12 +1914,12 @@ class GateWorker:
                         reason = safe_launch_reason(str(error), links)
                         if not (not_sent(reason) or definite_refusal(reason) or capacity_error(reason)):
                             earlier_call_may_have_launched = True
-                        self.record_launch(request, size, zone, 'refused', reason)
+                        self.record_launch(request, size, zone, 'refused', reason, launch=launch)
                         if not aws_down(reason) or retry + 1 == settings().whole('launch_reply_tries'):
                             raise AwsUnavailable(reason) from None
                     except subprocess.SubprocessError as error:
                         reason = safe_launch_reason(str(error), links)
-                        self.record_launch(request, size, zone, 'refused', type(error).__name__ + ': ' + reason)
+                        self.record_launch(request, size, zone, 'refused', type(error).__name__ + ': ' + reason, launch=launch)
                         if reason != str(error):
                             raise subprocess.SubprocessError(reason) from None
                         raise

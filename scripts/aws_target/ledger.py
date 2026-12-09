@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 from bisect import bisect_left, bisect_right
-from collections import defaultdict
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import CancelledError
 from contextlib import closing, contextmanager, suppress
@@ -54,7 +53,10 @@ LAUNCH_JOURNAL_LOCK = "cloud-gate-launches.lock"
 GATE_ZONE_REFUSALS = frozenset({'InsufficientInstanceCapacity', 'InsufficientSpotCapacity', 'SpotMaxPriceTooLow'})
 
 type GateCapacityPair = tuple[str, str, str]
-type _GateCapacityEvent = tuple[GateCapacityPair, Literal['launched', 'refused']]
+type _CapacityStamp = tuple[float, int]
+
+# The config allows a first pause of one second and a cap of 86400 seconds.
+_CAPACITY_REFUSAL_LIMIT = 18
 
 
 @dataclass(frozen=True)
@@ -4775,6 +4777,50 @@ class _LaunchRowView(Mapping[str, object]):
 
 
 @dataclass(frozen=True, slots=True)
+class _GateCapacityStreak:
+    last_launch: _CapacityStamp | None = None
+    refusals: tuple[_CapacityStamp, ...] = ()
+
+    def launched(self, stamp: _CapacityStamp) -> _GateCapacityStreak:
+        if self.last_launch is not None and self.last_launch >= stamp:
+            return self
+        return _GateCapacityStreak(stamp, self.refusals[bisect_right(self.refusals, stamp):])
+
+    def refused(self, stamp: _CapacityStamp) -> _GateCapacityStreak:
+        if self.last_launch is not None and stamp <= self.last_launch:
+            return self
+        # Keep enough refusals to reach any configured cap. A late launch can clear part of this suffix.
+        return replace(self, refusals=tuple(sorted((*self.refusals, stamp))[-_CAPACITY_REFUSAL_LIMIT:]))
+
+    def through(self, at: float) -> bool:
+        return ((self.last_launch is None or self.last_launch[0] <= at)
+                and (not self.refusals or self.refusals[-1][0] <= at))
+
+
+def _apply_capacity_row(streaks: dict[GateCapacityPair, _GateCapacityStreak], row: Mapping[str, object],
+                        stamp: _CapacityStamp, duplicate_launch: bool, through: float = inf) -> None:
+    result = row.get('result')
+    launched = result == 'launched' and not duplicate_launch
+    refused = result == 'refused' and isinstance(code := row.get('error_code'), str) and code in GATE_ZONE_REFUSALS
+    if not (launched or refused):
+        return
+    pair = str(row.get('region', '')), str(row.get('instance_type', '')), str(row.get('availability_zone', ''))
+    at, position = stamp
+    if launched and isinstance(launched_at := row.get('launched_at'), (int, float)) and isfinite(launched_at):
+        at = launched_at
+    if all(pair) and isfinite(at) and at <= through:
+        recent = streaks.get(pair, _GateCapacityStreak())
+        streaks[pair] = recent.launched((at, position)) if launched else recent.refused((at, position))
+
+
+def _recent_capacity_refusals(streaks: Mapping[GateCapacityPair, _GateCapacityStreak], since: float
+                              ) -> Iterator[tuple[GateCapacityPair, float, int]]:
+    for pair, streak in streaks.items():
+        if streak.refusals and (last := streak.refusals[-1][0]) >= since:
+            yield pair, last, len(streak.refusals)
+
+
+@dataclass(frozen=True, slots=True)
 class GateLaunchHistory:
     """One journal version for spending and outcome-time reports."""
 
@@ -4782,7 +4828,7 @@ class GateLaunchHistory:
     records: tuple[Mapping[str, object], ...]
     launches: Mapping[str, Mapping[str, object]]
     _by_time: tuple[tuple[float, int], ...]
-    _capacity_times: Mapping[_GateCapacityEvent, tuple[tuple[float, int], ...]]
+    capacity: Mapping[GateCapacityPair, _GateCapacityStreak]
 
     def window(self, since: float, through: float) -> list[tuple[float, Mapping[str, object]]]:
         """Return the closed time window in journal order."""
@@ -4804,28 +4850,32 @@ class GateLaunchHistory:
         return bisect_left(self._by_time, (since, -1)), bisect_left(self._by_time, (before, -1))
 
     def capacity_refusal_streaks(self, since: float, through: float) -> Iterator[tuple[GateCapacityPair, float, int]]:
-        """Count refusals since the last launch for pairs with a recent refusal."""
-        end = through, len(self.records)
-        for (pair, result), refusals in self._capacity_times.items():
-            if result != 'refused':
+        """Return active refusal counts, up to the highest configured pause limit."""
+        if all(streak.through(through) for streak in self.capacity.values()):
+            yield from _recent_capacity_refusals(self.capacity, since)
+            return
+        # Reconstruct earlier state if the query predates a saved event.
+        streaks: dict[GateCapacityPair, _GateCapacityStreak] = {}
+        attempts: set[str] = set()
+        for position, row in enumerate(self.records):
+            try:
+                at = float(str(row['time']))
+            except (ValueError, KeyError):
                 continue
-            last = bisect_right(refusals, end)
-            if not last or refusals[last - 1][0] < since:
-                continue
-            launches = self._capacity_times.get((pair, 'launched'), ())
-            launch = bisect_right(launches, end)
-            first = bisect_right(refusals, launches[launch - 1], hi=last) if launch else 0
-            if last > first:
-                yield pair, refusals[last - 1][0], last - first
+            attempt = str(row.get('attempt', ''))
+            _apply_capacity_row(streaks, row, (at, position), attempt in attempts, through)
+            if attempt and row.get('result') == 'launched':
+                attempts.add(attempt)
+        yield from _recent_capacity_refusals(streaks, since)
 
-    def with_appended_rows(self, rows: tuple[dict[str, object], ...]) -> GateLaunchHistory:
+    def with_appended_rows(self, rows: tuple[dict[str, object], ...], *,
+                           capacity: Mapping[GateCapacityPair, _GateCapacityStreak] | None = None) -> GateLaunchHistory:
         """Index the new rows and keep the original snapshot available."""
         indexed = _launch_index(rows, self.index)
         launches = dict(self.launches)
         records: list[Mapping[str, object]] = []
         by_time: list[tuple[float, int]] = []
-        capacity_times = dict(self._capacity_times)
-        new_capacity_times: defaultdict[_GateCapacityEvent, list[tuple[float, int]]] = defaultdict(list)
+        streaks = dict(self.capacity) if capacity is None else None
         for position, row in enumerate(rows, len(self.records)):
             view = _LaunchRowView.from_row(row)
             records.append(view)
@@ -4835,25 +4885,17 @@ class GateLaunchHistory:
                 continue
             result = row.get('result')
             attempt = str(row.get('attempt', ''))
-            duplicate_launch = bool(attempt) and attempt in launches
+            if streaks is not None:
+                _apply_capacity_row(streaks, row, (at, position), bool(attempt) and attempt in launches)
             if result == 'launched':
                 launches[attempt] = view
             if not isnan(at):
                 by_time.append((at, position))
-            pair = str(row.get('region', '')), str(row.get('instance_type', '')), str(row.get('availability_zone', ''))
-            if not isfinite(at) or not all(pair):
-                continue
-            if result == 'launched' and not duplicate_launch:
-                launched_at = row.get('launched_at')
-                if isinstance(launched_at, (int, float)) and isfinite(launched_at):
-                    at = launched_at
-                new_capacity_times[pair, 'launched'].append((at, position))
-            elif result == 'refused' and isinstance(code := row.get('error_code'), str) and code in GATE_ZONE_REFUSALS:
-                new_capacity_times[pair, 'refused'].append((at, position))
-        for event, times in new_capacity_times.items():
-            capacity_times[event] = tuple(sorted((*capacity_times.get(event, ()), *times)))
+        if streaks is not None:
+            capacity = MappingProxyType(streaks)
+        assert capacity is not None
         return GateLaunchHistory(indexed, (*self.records, *records), MappingProxyType(launches),
-                                 tuple(sorted((*self._by_time, *by_time))), MappingProxyType(capacity_times))
+                                 tuple(sorted((*self._by_time, *by_time))), capacity)
 
 
 _EMPTY_GATE_HISTORY = GateLaunchHistory(_EMPTY_LAUNCH_INDEX, (), MappingProxyType({}), (), MappingProxyType({}))
@@ -4902,6 +4944,9 @@ class _GateJournalIndex:
             + 'last_row_offset INTEGER, last_row_digest BLOB, digest BLOB) STRICT')
         _ = self.connection.execute('CREATE TABLE segments (start INTEGER PRIMARY KEY, end INTEGER, '
             + 'rows BLOB, digest BLOB) STRICT')
+        _ = self.connection.execute('CREATE TABLE capacity (id INTEGER PRIMARY KEY CHECK (id = 1), '
+            + 'source BLOB, streaks BLOB, digest BLOB) STRICT')
+        _ = self.connection.execute('CREATE TABLE launched_attempts (attempt TEXT PRIMARY KEY) STRICT')
 
     def mark(self) -> _GateJournalMark | None:
         row = cast(tuple[int, int, int, int, int, int, bytes, bytes] | None, self.connection.execute(
@@ -4914,7 +4959,21 @@ class _GateJournalIndex:
             raise ValueError('Invalid launch index source mark')
         return mark
 
+    def capacity(self, mark: _GateJournalMark) -> Mapping[GateCapacityPair, _GateCapacityStreak]:
+        """Read the capacity checkpoint for this version without reading journal segments."""
+        row = cast(tuple[bytes, bytes, bytes] | None, self.connection.execute(
+            'SELECT source, streaks, digest FROM capacity WHERE id = 1').fetchone())
+        if row is None or row[0] != mark.digest() or sha256(row[1]).digest() != row[2]:
+            raise ValueError('Invalid capacity checkpoint')
+        if not row[1]:
+            return MappingProxyType({})
+        streaks = cast(list[tuple[GateCapacityPair, _CapacityStamp | None, list[_CapacityStamp]]], json.loads(row[1]))
+        return MappingProxyType({(region, size, zone): _GateCapacityStreak(
+            (launch[0], launch[1]) if launch is not None else None, tuple((at, position) for at, position in refusals))
+            for (region, size, zone), launch, refusals in streaks})
+
     def history(self, mark: _GateJournalMark) -> GateLaunchHistory:
+        capacity = self.capacity(mark)
         rows: list[dict[str, object]] = []
         position = 0
         segments = cast(Iterable[tuple[int, int, bytes, bytes]], self.connection.execute(
@@ -4926,18 +4985,45 @@ class _GateJournalIndex:
             position = end
         if position != mark.version.size:
             raise ValueError('Incomplete launch index')
-        return _EMPTY_GATE_HISTORY.with_appended_rows(tuple(rows))
+        return _EMPTY_GATE_HISTORY.with_appended_rows(tuple(rows), capacity=capacity)
 
-    def save(self, mark: _GateJournalMark, start: int, rows: Iterable[Mapping[str, object]]) -> None:
+    def capacity_with_tail(self, mark: _GateJournalMark, content: bytes) -> Mapping[GateCapacityPair, _GateCapacityStreak]:
+        streaks = dict(self.capacity(mark))
+        attempts: set[str] = set()
+        # Byte offsets in the tail follow all row positions in the checkpoint.
+        for position, row in enumerate(_ordinary_launch_rows(content.decode()), start=mark.version.size):
+            try:
+                at = float(str(row['time']))
+            except (ValueError, KeyError):
+                continue
+            attempt = str(row.get('attempt', ''))
+            duplicate = False
+            if attempt and row.get('result') == 'launched':
+                duplicate = attempt in attempts or self.connection.execute(
+                    'SELECT 1 FROM launched_attempts WHERE attempt = ?', (attempt,)).fetchone() is not None
+                attempts.add(attempt)
+            _apply_capacity_row(streaks, row, (at, position), duplicate)
+        return streaks
+
+    def save(self, mark: _GateJournalMark, start: int, rows: Sequence[Mapping[str, object]],
+             capacity: Mapping[GateCapacityPair, _GateCapacityStreak]) -> None:
         version = mark.version
         with self.connection:
             if start < version.size:
                 content = ''.join(json.dumps(dict(row)) + '\n' for row in rows).encode()
                 _ = self.connection.execute('INSERT INTO segments VALUES (?, ?, ?, ?)',
                     (start, version.size, content, sha256(content).digest()))
+                _ = self.connection.executemany('INSERT OR IGNORE INTO launched_attempts VALUES (?)',
+                    ((attempt,) for row in rows if row.get('result') == 'launched'
+                     and isinstance(attempt := row.get('attempt'), str) and attempt))
+            digest = mark.digest()
             _ = self.connection.execute('INSERT OR REPLACE INTO source VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?)',
                 (version.device, version.inode, version.size, version.modified_ns, version.changed_ns,
-                 mark.last_row_offset, mark.last_row_digest, mark.digest()))
+                 mark.last_row_offset, mark.last_row_digest, digest))
+            streaks = json.dumps([(pair, streak.last_launch, streak.refusals)
+                                  for pair, streak in capacity.items()]).encode() if capacity else b''
+            _ = self.connection.execute('INSERT OR REPLACE INTO capacity VALUES (1, ?, ?, ?)',
+                (digest, streaks, sha256(streaks).digest()))
 
 
 def _gate_index_needs_rebuild(error: sqlite3.DatabaseError) -> bool:
@@ -4959,7 +5045,7 @@ def _rebuild_gate_journal(index_path: Path, current: _CachedGateJournal) -> None
                 raise OSError('Cannot enable WAL for the launch index')
             index = _GateJournalIndex(connection)
             index.create()
-            index.save(current.mark, 0, current.history.value.records)
+            index.save(current.mark, 0, current.history.value.records, current.history.value.capacity)
         # Each database has its own WAL files. Switch the link only after the rebuild commits.
         link = generation / 'next'
         link.symlink_to(database.relative_to(parent))
@@ -4988,7 +5074,7 @@ def _publish_gate_journal(path: Path, index_path: Path, current: _CachedGateJour
                     with closing(sqlite3.connect(index_path.resolve(), timeout=0)) as connection:
                         index = _GateJournalIndex(connection)
                         if index.mark() == base:
-                            index.save(current.mark, base.version.size, rows)
+                            index.save(current.mark, base.version.size, rows, current.history.value.capacity)
                             return True
                     return False
                 except sqlite3.DatabaseError as error:
@@ -5068,6 +5154,37 @@ class GateSpendingReader:
         saved = self._read_launch_history()
         return saved.value if isinstance(saved, _SpendingFileRead) else _EMPTY_GATE_HISTORY
 
+    def read_capacity_refusal_streaks(self, since: float, through: float) -> tuple[tuple[GateCapacityPair, float, int], ...]:
+        """Read the compact checkpoint and any rows added after it."""
+        path = self._book.launch_history_path.absolute()
+        version = _spending_file_version(path)
+        if isinstance(version, _SpendingFileMissing):
+            return ()
+        saved = _gate_launch_cache.versions.get(path)
+        if saved is not None and saved.history.version == version:
+            return tuple(saved.history.value.capacity_refusal_streaks(since, through))
+        database = path.with_suffix('.index.sqlite').resolve()
+        database_version = _spending_file_version(database)
+        try:
+            with (path.open('rb') as stream,
+                  closing(sqlite3.connect(database.as_uri() + '?mode=ro&immutable=1', uri=True, timeout=0)) as connection):
+                _ = connection.execute('BEGIN')
+                index = _GateJournalIndex(connection)
+                mark = index.mark()
+                if mark is not None and (mark.version == version or mark.append_matches(stream, version)):
+                    _ = stream.seek(mark.version.size)
+                    size = version.size - mark.version.size
+                    tail = stream.read(size)
+                    streaks = index.capacity_with_tail(mark, tail)
+                    if (len(tail) == size and _spending_file_version(path) == version
+                            and _spending_file_version(database) == database_version
+                            and all(streak.through(through) for streak in streaks.values())):
+                        return tuple(_recent_capacity_refusals(streaks, since))
+        except (OSError, sqlite3.DatabaseError, ValueError, TypeError, KeyError, ArithmeticError):
+            # Read the source journal if the checkpoint is missing or damaged.
+            pass
+        return tuple(self.read_launch_history().capacity_refusal_streaks(since, through))
+
     def read_pricing_launch_history(self) -> GateLaunchHistory:
         """Read the journal and prepare an index update for launch pricing."""
         saved = self._read_launch_history(publish_index=True)
@@ -5138,8 +5255,12 @@ class GateSpendingReader:
                     index = _GateJournalIndex(connection)
                     mark = index.mark()
                     if mark is not None and (mark.version == version or mark.append_matches(stream, version)):
-                        history = (saved.history.value if saved is not None and saved.mark == mark
-                                   else index.history(mark))
+                        if saved is not None and saved.mark == mark:
+                            if saved.needs_publication:
+                                _ = index.capacity(mark)
+                            history = saved.history.value
+                        else:
+                            history = index.history(mark)
                         # Immutable reads use the checkpoint without creating WAL files. Discard a concurrent checkpoint.
                         if index_version is None or index_version == _spending_file_version(database):
                             saved = _CachedGateJournal(_SpendingFileRead(mark.version, history), mark)

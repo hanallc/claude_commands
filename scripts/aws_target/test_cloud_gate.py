@@ -1669,6 +1669,15 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.assertEqual(worker.launch(self.folder, self.request, self.deployment), 'i-fixture')
         saved = cloud_gate.read(self.folder / 'launch.json')
         self.assertEqual((saved['instance'], saved['launched_at']), ('i-fixture', 1768435260))
+        launch, = self.book.launches()
+        self.assertEqual(launch['launched_at'], saved['launched_at'])
+        pair = ledger.text(launch, 'region'), ledger.text(launch, 'instance_type'), ledger.text(launch, 'availability_zone')
+        cloud_gate.append_launch(self.state, {'attempt': 'other', 'time': self.now - 1, 'result': 'refused',
+            'region': pair[0], 'instance_type': pair[1], 'availability_zone': pair[2],
+            'error_code': 'InsufficientInstanceCapacity'}, gate_job=GATE_JOB_NOT_RECORDED)
+        history = run_cost.read_placement_run_history(
+            self.state, self.now, cloud_gate.settings(), conf.read(self.settings), worker.api.region)
+        self.assertIn(pair, history.capacity_pauses)
         booking, = self.book.read_snapshot().gate_reservations
         self.assertIsNone(booking.running_started_at)
         self.assertFalse(any('describe-instances' in args for args in self.fake.commands))
@@ -1937,6 +1946,22 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         launched, = (row for row in self.book.launches() if row.get('result') == 'launched')
         self.assertEqual((launched['cheapest_zone'], launched['availability_zone']), (variant.zone, variant.zone))
         self.assertEqual(launched['skipped_capacity_pauses'], [])
+
+    def test_refused_launch_records_the_pauses_that_affected_placement(self) -> None:
+        worker, variants = self.steering_fixture()
+        cheapest, selected = variants[:2]
+        refused_at = self.now - 1
+        cloud_gate.append_launch(self.state, {'attempt': 'earlier', 'time': refused_at, 'result': 'refused',
+            'region': cheapest.region, 'instance_type': cheapest.instance_type, 'availability_zone': cheapest.zone,
+            'error_code': 'InsufficientInstanceCapacity'}, gate_job=GATE_JOB_NOT_RECORDED)
+        self.fake.refusals = ['An error occurred (InvalidParameterValue) when calling the RunInstances operation: fixture']
+        self.assertIsInstance(worker.launch(self.folder, self.request, self.deployment), cloud_gate.CloudDeclined)
+        _, refusal = self.book.launches()
+        seconds = cloud_gate.settings().whole('capacity_pause_first_seconds')
+        self.assertEqual((refusal['cheapest_zone'], refusal['availability_zone']), (cheapest.zone, selected.zone))
+        self.assertEqual(refusal['skipped_capacity_pauses'], [
+            {'region': cheapest.region, 'instance_type': cheapest.instance_type, 'availability_zone': cheapest.zone,
+             'pause_seconds': seconds, 'pause_ends_at': refused_at + seconds}])
 
     def test_live_gate_offers_skip_a_spot_interruption_zone_until_the_cooldown_ends(self) -> None:
         worker, variants = self.steering_fixture()
@@ -4216,7 +4241,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.assertEqual(rows, ({'time': self.now, 'attempt': 'attempt', 'instance_type': 'm7a.8xlarge',
             'vcpus': 32, 'availability_zone': 'a', 'result': 'refused', 'mode': 'gate', 'error_code': 'InvalidParameterValue',
             'reason': reason, 'region': 'fixture-region', 'spot_price_reads': evidence,
-            'gate_job': {'kind': 'GateJobNotRecorded'}},))
+            'cheapest_zone': 'a', 'skipped_capacity_pauses': [], 'gate_job': {'kind': 'GateJobNotRecorded'}},))
         self.assertEqual(output.getvalue(), 'Cloud gate refused: m7a.8xlarge in a: InvalidParameterValue\n')
         for private in ('123456789012', 'subnet-fixture', 'i-private', 'RED'):
             self.assertNotIn(private, output.getvalue() + str(outcome))
@@ -4554,6 +4579,9 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.assertEqual(len(self.fake.launches), 1)
         self.assertIsInstance(self.book.read_snapshot().gate_reservations[0].state, ledger.GateLaunchPending)
         self.assertFalse(self.fake.terminated)
+        refusal, = self.book.launches()
+        self.assertEqual(refusal['cheapest_zone'], 'a')
+        self.assertEqual(refusal['skipped_capacity_pauses'], [])
 
     def test_uncertain_launch_cli_error_keeps_reservation(self) -> None:
         reasons = [('Read timeout on endpoint URL: "https://fixture"', 1), ('run-instances: invalid reply', 1)]
