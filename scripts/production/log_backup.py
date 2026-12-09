@@ -30,7 +30,7 @@ from scripts.alerts import switch
 from scripts.lib import conf, git_files
 from scripts.lib.atomic_file import create_text_atomic, prepared_replacement, sync_folder, write_text_atomic
 from scripts.lib.process_group import run_process_group
-from scripts.production import showrunners, staff
+from scripts.production import duty_alert, showrunners, staff
 from scripts.production.production_doc import (
     EnrolledPaths, Refusal, production_backup_checkout, production_backup_root, read_production, resolve_production_paths,
     staged_notes_directory,
@@ -391,9 +391,11 @@ def backup_all(root: Path, state: Path, record: staff.StaffSnapshot,
 def failure_alert() -> tuple[str, ...]:
     """The send.py arguments of the failure alert, from production_backup.conf."""
     settings = conf.read("production_backup")
-    return ("--to", settings.text("failure_alert_recipient"), "--from", "production-backup",
+    recipient = duty_alert.configured(settings, "failure_alert_recipient")
+    return ("--to", recipient.address, "--from", "production-backup",
             "--key", "production-backup-failed",
-            "--repeat-minutes", str(settings.whole("failure_alert_repeat_minutes")), "--text", FAILURE_ALERT_TEXT)
+            "--repeat-minutes", str(settings.whole("failure_alert_repeat_minutes")),
+            "--text", recipient.message(FAILURE_ALERT_TEXT))
 
 
 # The Production backup row on the Alerts page (scripts/alerts/registry.py).

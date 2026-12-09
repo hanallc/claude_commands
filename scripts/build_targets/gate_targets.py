@@ -18,8 +18,9 @@ PARENT_RESERVATION = "runs on the machine of its main run"
 # A switched-off scaler stays in a gate request; the queue reads its switch at each pass.
 SWITCH_OFF_REASONS = ("off", placement.CLOUD_GATE_OFF_REASON)
 TARGET_NOT_CONFIGURED = "the target is not configured"
-# List 2521: natedev and Mac Linux take Claude gates only while AWS is off. A short reason keeps the wait note in its cell.
-AWS_FIRST_REASON = "Claude gates go to AWS first"
+# List 2521: natedev and Mac Linux take Claude gates only while AWS is off. nate rejected the short form (Dec 9 15:30),
+# so the wait note keeps the text it had before the per-pass rule.
+AWS_FIRST_REASON = "AWS is on; natedev and Mac Linux take Claude gates only while AWS is off"
 # Dec 9: a gate asked before the queue applied AWS first kept this exclusion and had no natedev or Mac Linux candidate.
 KEPT_AWS_FIRST_REASON = "AWS is on; natedev and Mac Linux take Claude gates only while AWS is off"
 

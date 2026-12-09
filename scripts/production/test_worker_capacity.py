@@ -30,7 +30,6 @@ from scripts.production.codex_hard_stop_test_support import isolated_hard_stop
 from scripts.production.staff_test_support import StaffTestCase, fixture_member, fixture_runtime_id, fixture_session, fixture_worker
 from scripts.whoami import quota_alert, quota_state
 
-FAULTS_TO = "fault-reader"
 HEADING = "Codex workers have no capacity. This is the stop report for your Codex workers."
 FAULT_HEADING = "Codex worker stop is incomplete. A Codex worker that still runs can spend credits."
 DEAD_PANE = worker_panes.CloseEndedPane.STOPPED_AWAITING_DONE
@@ -41,6 +40,7 @@ def setUpModule() -> None:
 
 
 class WorkerCapacityTests(StaffTestCase):
+    faults_to: str = ""
     private_model_config: bool = True
 
     def __init__(self, methodName: str = "runTest") -> None:
@@ -69,6 +69,9 @@ class WorkerCapacityTests(StaffTestCase):
                                  "worker.stop_attempts=2\nworker.stop_parallel=4\n")
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(self.root / "state")})))
         runner = fixture_member("showrunner", name="capacity-runner")
+        holder = fixture_member("producer", name="fault-reader")
+        self.faults_to = f"staff:{holder.id}"
+        _ = staff.move_duty(staff.Duty.SHOWRUNNER_FAULTS, holder.id)
         self.parent = fixture_member(
             "unit", name="capacity-unit", parent=runner.id, worktree=staff.PresentWorktree(remote.local_machine(), self.root))
         self.codex = fixture_worker("implementer", self.parent.id, backend=staff.CodexBackend(self.root / "codex"))
@@ -127,7 +130,7 @@ class WorkerCapacityTests(StaffTestCase):
         _ = self.enterContext(mock.patch.object(herdr, "Herdr"))
         _ = self.enterContext(mock.patch.object(quota_state, "no_worker_mode", return_value=True))
         _ = self.enterContext(mock.patch.object(showrunners, "load_settings", return_value=showrunners.ShowrunnerSettings(
-            threshold_percent=1, stall_minutes=5, faults_to=FAULTS_TO, always=[])))
+            threshold_percent=1, stall_minutes=5, faults_to=staff.Duty.SHOWRUNNER_FAULTS, always=[])))
 
     def stop(self, first: Sequence[worker_panes.WorkerPane], *later: worker_panes.WorkerPane, repeat: bool = False) -> int:
         self.first = list(first)
@@ -214,7 +217,7 @@ class WorkerCapacityTests(StaffTestCase):
         reason = "the stop did not prove that the worker stopped"
         report = (str(self.parent.id), worker_capacity.SENDER, "\n".join([
             HEADING, f"Not proved stopped: implementer: {reason}. Send it no work."]))
-        fault = (FAULTS_TO, worker_capacity.SENDER, "\n".join([
+        fault = (self.faults_to, worker_capacity.SENDER, "\n".join([
             FAULT_HEADING, f"capacity-unit: implementer: not proved stopped: {reason}"]))
         self.assertEqual(self.stop([opened], opened, opened, opened), 1)
         self.assertEqual(self.sent, [report, fault])
@@ -313,7 +316,7 @@ class WorkerCapacityTests(StaffTestCase):
         self.assertEqual(self.sent, [
             (str(self.parent.id), worker_capacity.SENDER, "\n".join([
                 HEADING, canceled, f"Detached run of implementer continues: {run}.", line + "."])),
-            (FAULTS_TO, worker_capacity.SENDER, "\n".join([FAULT_HEADING, f"capacity-unit: {line}"]))])
+            (self.faults_to, worker_capacity.SENDER, "\n".join([FAULT_HEADING, f"capacity-unit: {line}"]))])
 
     def test_account_cleanup_cancels_only_that_accounts_pass_without_signals(self) -> None:
         home = self.root / "codex"
@@ -519,7 +522,7 @@ class WorkerCapacityTests(StaffTestCase):
         self.assertEqual(self.sent, [
             (str(self.parent.id), worker_capacity.SENDER, "\n".join([
                 HEADING, "Not proved stopped: implementer: run state is unreadable. Send it no work."])),
-            (FAULTS_TO, worker_capacity.SENDER, "\n".join([
+            (self.faults_to, worker_capacity.SENDER, "\n".join([
                 FAULT_HEADING, "capacity-unit: implementer: not proved stopped: run state is unreadable"]))])
 
     def test_a_closed_codex_worker_with_an_older_open_pass_gets_its_pass_canceled(self) -> None:
@@ -591,7 +594,7 @@ class WorkerCapacityTests(StaffTestCase):
                 self.assertEqual(self.sent, [
                     (str(self.parent.id), worker_capacity.SENDER, "\n".join([
                         HEADING, f"Not proved stopped: implementer: {reason}. Send it no work."])),
-                    (FAULTS_TO, worker_capacity.SENDER, "\n".join([
+                    (self.faults_to, worker_capacity.SENDER, "\n".join([
                         FAULT_HEADING, f"capacity-unit: implementer: not proved stopped: {reason}"]))])
 
     def test_a_failed_stop_of_one_worker_does_not_end_the_sweep(self) -> None:
@@ -614,7 +617,7 @@ class WorkerCapacityTests(StaffTestCase):
         self.assertEqual([call.args[0] for call in self.stop_row.call_args_list], [other])
         self.assertIn("Stopped: reader.", self.sent[0][2])
         self.assertIn("Not proved stopped: implementer: pane read failed. Send it no work.", self.sent[0][2])
-        self.assertEqual(self.sent[1][0], FAULTS_TO)
+        self.assertEqual(self.sent[1][0], self.faults_to)
 
     def test_an_unreadable_pass_state_is_a_fault_and_a_live_detached_run_is_named(self) -> None:
         opened = self.open_worker()
@@ -627,7 +630,7 @@ class WorkerCapacityTests(StaffTestCase):
                 HEADING, "Stopped: implementer.", "Pass stays open: implementer: unit state is unreadable.",
                 f"Detached run of implementer continues: run-7: result {self.run_dir / detached_runs.DETACHED_RUNS_DIR / 'run-7.json'}; "
                 + "log /logs/run-7.log."])),
-            (FAULTS_TO, worker_capacity.SENDER, "\n".join([
+            (self.faults_to, worker_capacity.SENDER, "\n".join([
                 FAULT_HEADING, "capacity-unit: implementer: pass not canceled: unit state is unreadable"]))])
 
     def test_a_stopped_pane_that_does_not_close_is_in_the_report_and_the_fault_lines(self) -> None:
@@ -658,7 +661,7 @@ class WorkerCapacityTests(StaffTestCase):
                         HEADING, "Stopped: implementer.",
                         "Passes ended as canceled: implementer. Continue that work yourself from the worktree.",
                         *([f"Detached run of implementer continues: {run}."] if held else []), line + "."])),
-                    (FAULTS_TO, worker_capacity.SENDER, "\n".join([FAULT_HEADING, f"capacity-unit: {line}"]))])
+                    (self.faults_to, worker_capacity.SENDER, "\n".join([FAULT_HEADING, f"capacity-unit: {line}"]))])
 
     def test_report_delivery_failure_does_not_keep_account_cleanup_open(self) -> None:
         opened = self.open_worker()
@@ -810,7 +813,7 @@ class WorkerCapacityTests(StaffTestCase):
                     if pane_retry:
                         self.assertEqual(send.call_count, 2)
                         fault_argv = cast(list[str], send.call_args_list[1].args[0])
-                        self.assertEqual(fault_argv[fault_argv.index("--to") + 1], FAULTS_TO)
+                        self.assertEqual(fault_argv[fault_argv.index("--to") + 1], self.faults_to)
                     else:
                         self.assertEqual(send.call_args_list, [send.call_args_list[0]] * len(responses))
                     self.assertIn("--once-per-key", argv)
