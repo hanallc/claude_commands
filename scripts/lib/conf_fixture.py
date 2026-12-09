@@ -358,6 +358,8 @@ TEST_CONFIG_DEFAULTS = {
     "change_review.conf": (
         "review_links_directory=~/.local/share/review-links\n"
         "lists_directory=~/rust/hanadocs/change-review\n"
+        "# whole: 1..\n"
+        "git_step_timeout_seconds=300\n"
     ),
     "cloud_gate.conf": (
         "execution_transport=hana-gpu\n"
