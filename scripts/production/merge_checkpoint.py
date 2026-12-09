@@ -27,7 +27,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Callable, Generator, Iterable, Iterator, Sequence
+from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager, nullcontext, redirect_stdout, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
@@ -35,7 +35,8 @@ from datetime import datetime
 from functools import partial
 from pathlib import Path, PurePath, PurePosixPath
 from types import FrameType
-from typing import IO, NamedTuple, Never, cast, override
+from typing import IO, Literal, NamedTuple, Never, cast, overload, override
+from zoneinfo import ZoneInfo
 
 from scripts.lib import step_report
 
@@ -132,7 +133,7 @@ from scripts.copies import copies
 from scripts.lib import build_folders, cancellation, code_pin, git_files, git_merge_tree, merged_branch
 from scripts.lib.atomic_file import is_staging_file_name, prepared_replacement, sync_folder, write_text_atomic
 from scripts.lib.build_steps import GATE_PRELAUNCH_REFUSED_STATUS
-from scripts.production import behavior_check, change_review, checkpoint_gate, land_runs, production_log, promotion
+from scripts.production import behavior_check, change_review, checkpoint_gate, land_runs, merge_bisect, production_log, promotion
 from scripts.production.development_roles import is_test_role
 from scripts.production.gate_modules import GateRefused
 from scripts.worktree import worktree_records, worktrees
@@ -3009,10 +3010,121 @@ def selected_commands(steps: Iterable[checkpoint_gate.CheckpointTestStep]) -> fr
     return frozenset((tuple(step.command), step.folder) for step in steps)
 
 
+def _group_no_verdict(reason: str, commit: str = "", tree: str = "") -> merge_bisect.GateResult:
+    return merge_bisect.GateResult(commit, tree, (), {}, no_verdict=merge_bisect.NoVerdict(reason))
+
+
+def _test_group_tip(production: ProductionDocument, paths: tuple[str, ...],
+                    merge_tests: tuple[tuple[str, ...], ...], tip: str, base: str,
+                    log: Path) -> merge_bisect.GateResult:
+    checkout = production.checkout
+    tree = ""
+    try:
+        head = good(git(checkout, "rev-parse", "--verify", "HEAD"), "test")
+        if head != tip:
+            return _group_no_verdict(f"The checkout moved from {tip} to {head}", tip)
+        tree = good(git(checkout, "rev-parse", "--verify", f"{tip}^{{tree}}"), "test")
+        log.parent.mkdir(parents=True, exist_ok=True)
+        with log.open("a", encoding="utf-8") as output:
+            _ = output.write(f"Base {base}\nTip {tip}\nTree {tree}\n")
+        checkpoint_gate.restore_test_tree(checkout, tip, log, "Checkout before selection")
+        steps = checkpoint_gate.test_steps(production, paths, merge_tests)
+        by_command: dict[merge_bisect.CommandId, checkpoint_gate.CheckpointTestStep] = {}
+        for step in steps:
+            folder = step.folder.resolve().relative_to(checkout).as_posix()
+            _ = by_command.setdefault(merge_bisect.CommandId(folder, tuple(step.command)), step)
+    except checkpoint_gate.SelectionTreeFault as error:
+        path = Path(os.path.abspath(error.path))
+        if path.is_relative_to(checkout):
+            relative = path.relative_to(checkout).as_posix()
+            try:
+                tracked = git(checkout, "cat-file", "-t", f"{tip}:{relative}")
+                if tracked.returncode == 0 and tracked.stdout.strip() == "blob":
+                    with log.open("a", encoding="utf-8") as output:
+                        _ = output.write(f"Selection failed for {relative}\n{error}\n")
+                    command = merge_bisect.CommandId(".", ("select",))
+                    return merge_bisect.GateResult(tip, tree, (command,),
+                                                   {command: merge_bisect.Failed(frozenset({f"select:{relative}"}))})
+            except OSError as machine_error:
+                return _group_no_verdict(str(machine_error), tip, tree)
+        return _group_no_verdict(str(error), tip, tree)
+    except (checkpoint_gate.Stop, OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as error:
+        return _group_no_verdict(str(error), tip, tree)
+    selected = tuple(by_command)
+    try:
+        runs = checkpoint_gate.run_test_steps(production, tuple(by_command.values()), frozenset(), frozenset(), log,
+                                              retry_failed_steps=False, merge_head=tip, run_to_end=True)
+    except (checkpoint_gate.Stop, OSError, ValueError) as error:
+        if not selected:
+            return _group_no_verdict(str(error), tip, tree)
+        return merge_bisect.GateResult(tip, tree, selected, dict.fromkeys(selected, merge_bisect.NoVerdict(str(error))))
+    by_id = dict(zip(selected, runs, strict=True))
+    retried = frozenset((command, name) for command, run in by_id.items() for name in run.retried)
+    return merge_bisect.GateResult(tip, tree, selected, {command: run.result for command, run in by_id.items()}, retried)
+
+
+def run_tree(run: merge_bisect.Run, scope: frozenset[str], checkout: Path, *,
+             merge_tests: tuple[tuple[str, ...], ...] = (), log: Path | None = None,
+             row_commits: Mapping[str, str] | None = None) -> merge_bisect.GateResult | merge_bisect.MergeConflict:
+    """Build and test a group run in its private checkout."""
+    try:
+        checkout = checkout.resolve()
+        root = good(git(checkout, "rev-parse", "--show-toplevel"), "prepare group")
+        if Path(root) != checkout:
+            return _group_no_verdict(f"{checkout} is not the Git worktree root")
+        if log is None:
+            log = git_record_path(checkout, "merge-group-test.log", "prepare group")
+        require_closed_merge(checkout)
+        dirty = good(git(checkout, "status", "--porcelain", "--untracked-files=no"), "prepare group")
+        if dirty:
+            return _group_no_verdict(f"{checkout} has local changes\n{dirty}")
+        base = good(git(checkout, "rev-parse", "--verify", "--end-of-options", f"{run.base_commit}^{{commit}}"),
+                    "prepare group")
+        commits = tuple(good(git(checkout, "rev-parse", "--verify", "--end-of-options",
+                                 f"{row if row_commits is None else row_commits[row]}^{{commit}}"), "prepare group")
+                        for row in run.rows)
+        log.parent.mkdir(parents=True, exist_ok=True)
+        with log.open("a", encoding="utf-8") as output:
+            _ = output.write(f"Prepare {run.purpose} on {base}\n")
+            _ = good(git(checkout, "switch", "--detach", "--no-overwrite-ignore", base), "prepare group")
+            for row, commit in zip(run.rows, commits, strict=True):
+                checked = git(checkout, "merge-tree", "--write-tree", "--name-only", "HEAD", commit)
+                _ = output.write(f"Merge check {commit} exit={checked.returncode}\n")
+                if checked.returncode == 1:
+                    _ = output.write(f"{failure_detail(checked)}\n")
+                    return merge_bisect.MergeConflict(run.base_commit, commits, row)
+                _ = good(checked, "prepare group")
+                options = ("--no-ff", "-q", "-m", f"Merge group row {commit[:12]}")
+                merged = run_merge_command(checkout, NO_BATCH_GATE_RUN, "prepare group", commit, *options)
+                command = shlex.join(("git", "merge", "--no-overwrite-ignore", *options, commit))
+                _ = output.write(f"{command} exit={merged.returncode}\n")
+                _ = good(merged, "prepare group")
+        tip = good(git(checkout, "rev-parse", "--verify", "HEAD"), "prepare group")
+    except (checkpoint_gate.Stop, OSError, ValueError, KeyError) as error:
+        return _group_no_verdict(str(error))
+    production = ProductionDocument(checkout, checkout.name, "", checkout, log, ZoneInfo("UTC"))
+    return _test_group_tip(production, tuple(sorted(scope)), merge_tests, tip, base, log)
+
+
+@overload
 def run_batch_tests(reference: MergeRequest, paths: tuple[str, ...],
                     requests: Iterable[MergeRequest], paths_for_row: Callable[[MergeRequest], tuple[str, ...]],
-                    log: Path, rollback: BatchGateRun) -> str:
+                    log: Path, rollback: BatchGateRun, *, run_to_end: Literal[False] = False) -> str: ...
+
+
+@overload
+def run_batch_tests(reference: MergeRequest, paths: tuple[str, ...],
+                    requests: Iterable[MergeRequest], paths_for_row: Callable[[MergeRequest], tuple[str, ...]],
+                    log: Path, rollback: BatchGateRun, *, run_to_end: Literal[True]) -> merge_bisect.GateResult: ...
+
+
+def run_batch_tests(reference: MergeRequest, paths: tuple[str, ...],
+                    requests: Iterable[MergeRequest], paths_for_row: Callable[[MergeRequest], tuple[str, ...]],
+                    log: Path, rollback: BatchGateRun, *, run_to_end: bool = False) -> str | merge_bisect.GateResult:
     require_drop_absent(rollback, rollback.expected_tip)
+    if run_to_end:
+        return _test_group_tip(reference.production, paths, reference.merge_tests, rollback.expected_tip,
+                               rollback.start_tip, log)
     steps = checkpoint_gate.test_steps(reference.production, paths, reference.merge_tests)
     row_paths: dict[str, tuple[str, ...]] = {}
     row_commands: list[tuple[MergeRequest, frozenset[CheckpointCommand] | UnknownRowCommands]] = []

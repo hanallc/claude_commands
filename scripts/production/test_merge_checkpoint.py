@@ -152,6 +152,17 @@ class PromotionEditConflictTests(unittest.TestCase):
 
 
 class CheckpointTestFolderTests(unittest.TestCase):
+    def _cargo_example_environment(self, checkout: Path, package: Path) -> dict[str, str]:
+        metadata = json.dumps({"packages": [{"manifest_path": str(package / "Cargo.toml"),
+                                            "targets": [{"name": "demo", "kind": ["example"],
+                                                         "src_path": str(package / "examples/demo.rs")}]}]})
+        cargo = checkout / "cargo"
+        _ = cargo.write_text("#!/bin/sh\n"
+                             + '[ "$*" = "metadata --no-deps --format-version 1" ] || exit 1\n'
+                             + f"printf '%s\\n' {shlex.quote(metadata)}\n")
+        cargo.chmod(0o755)
+        return {"PATH": str(checkout) + os.pathsep + os.environ["PATH"]}
+
     def test_package_step_uses_the_manifest_name_and_package_folder(self) -> None:
         with tempfile.TemporaryDirectory(dir=os.environ["ZONE_STATE"]) as temporary:
             checkout = Path(temporary)
@@ -166,19 +177,24 @@ class CheckpointTestFolderTests(unittest.TestCase):
             self.assertEqual(steps[0].command[-2:], ["test", "aws-routing-proof"])
             self.assertEqual(steps[0].folder, package)
 
-    def test_example_step_uses_the_manifest_name_and_checkout_folder(self) -> None:
+    def test_example_step_uses_the_manifest_name_and_package_folder(self) -> None:
         with tempfile.TemporaryDirectory(dir=os.environ["ZONE_STATE"]) as temporary:
             checkout = Path(temporary)
             package = checkout / "crates/proof_crate"
-            package.mkdir(parents=True)
-            _ = (package / "Cargo.toml").write_text('[package]\nname = "aws-routing-proof"\nversion = "0.1.0"\n')
+            (package / "src").mkdir(parents=True)
+            (package / "src/lib.rs").touch()
+            (package / "examples").mkdir()
+            _ = (package / "examples/demo.rs").write_text("fn main() {}\n")
+            _ = (package / "Cargo.toml").write_text('[package]\nname = "aws-routing-proof"\nversion = "0.1.0"\n'
+                                                    + '[[example]]\nname = "demo"\npath = "examples/demo.rs"\n')
             production = production_doc.ProductionDocument(checkout / "production.md", "fixture", "merge", checkout,
                                                   checkout / "production.log", ZoneInfo("UTC"))
-            steps = checkpoint_gate.test_steps(production, ("crates/proof_crate/examples/demo.rs",), ())
+            with mock.patch.dict(os.environ, self._cargo_example_environment(checkout, package)):
+                steps = checkpoint_gate.test_steps(production, ("crates/proof_crate/examples/demo.rs",), ())
             self.assertEqual(len(steps), 2)
             self.assertEqual(steps[1].label, "example aws-routing-proof/demo")
             self.assertEqual(steps[1].command[-4:], ["example", "aws-routing-proof", "--name", "demo"])
-            self.assertEqual(steps[1].folder, checkout)
+            self.assertEqual(steps[1].folder, package)
 
     def test_package_commands_use_the_workspace_and_retries_use_the_package_folder(self) -> None:
         for workspace in (False, True):
@@ -194,6 +210,8 @@ class CheckpointTestFolderTests(unittest.TestCase):
                     _ = (package / "Cargo.toml").write_text('[package]\nname = "proof_crate"\nversion = "0.1.0"\n')
                     if workspace:
                         _ = (checkout / "Cargo.toml").write_text('[workspace]\nmembers = ["crates/proof_crate"]\n')
+                        (package / "src").mkdir()
+                        (package / "src/lib.rs").touch()
                     verify = checkout / "verify.sh"
                     _ = verify.write_text(
                         f"#!{sys.executable}\nfrom pathlib import Path\nimport sys\n"
@@ -206,7 +224,10 @@ class CheckpointTestFolderTests(unittest.TestCase):
                                                           checkout / "production.log", ZoneInfo("UTC"))
                     log = checkout / "test.log"
                     merge_tests = ((sys.executable, "-c", "from pathlib import Path; print(f'merge={Path.cwd()}')"),)
-                    with mock.patch.dict(os.environ, {"MERGE_CHECKPOINT_VERIFY": str(verify)}):
+                    environment = {"MERGE_CHECKPOINT_VERIFY": str(verify)}
+                    if workspace:
+                        environment.update(self._cargo_example_environment(checkout, package))
+                    with mock.patch.dict(os.environ, environment):
                         _ = checkpoint_gate.run_checkpoint_test_steps(
                             production, (relative,), merge_tests, frozenset({"proof_crate"}), frozenset(), log,
                             merge_head="fixture-merge")
@@ -220,7 +241,7 @@ class CheckpointTestFolderTests(unittest.TestCase):
                     if retry:
                         self.assertIn("package_proof_crate_RERUN_EXIT=0", output)
                     if workspace:
-                        self.assertIn(f"example={checkout}\n", output)
+                        self.assertIn(f"example={package.resolve()}\n", output)
                     self.assertIn(f"merge={checkout}\n", output)
 
 
