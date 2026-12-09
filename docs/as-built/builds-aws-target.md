@@ -1298,11 +1298,12 @@ The ledger clears the refusal early only when a valid launch reply confirms a re
 The request must use the same pool. The ledger stores refusal times in whole seconds.
 The existing cooldown still applies after token recovery, a retry after an uncertain send, or box termination.
 The worker logs launch evidence before it reads the instance ID.
-Ranking, cap pricing, and the AWS page use the spending reader's index of `cloud-gate-launches.jsonl`.
-Workers share the index in `cloud-gate-launches.index.sqlite`.
-Readers use the last committed index without the update lock.
-SQLite WAL lets readers use that version during a commit.
+Launch ranking and cap pricing read and publish the index of `cloud-gate-launches.jsonl`.
+They read the latest committed version of `cloud-gate-launches.index.sqlite` through SQLite WAL without taking the update lock.
 The updater skips a write if `cloud-gate-launches.index.lock` is busy.
+Reports and the AWS page read the checkpointed database when it is present and valid.
+They read newer rows from the journal and scan the journal if they cannot use the checkpoint.
+Reports and the AWS page never write to the state directory when reading launch history.
 The index selects recent rows by time and matches outcomes to launches by attempt ID.
 The index stores the file identity, end offset, and the offset and SHA-256 digest of the last complete indexed row.
 When the same file grows, the reader verifies that row before it decodes the new rows.
