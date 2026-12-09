@@ -1167,23 +1167,33 @@ def main(arguments: list[str] | None = None) -> int:
         sessions = (args.session, session, previous_scope) if isinstance(caller, staff.LegacyOwner) else (args.session,)
         scopes = {identity: draft_scope(address, identity, item_type, words) for identity in sessions}
         scope = scopes[args.session]
+
+        def find_draft(assignee: staff.StaffRow | producer_map.UnknownMember
+                       ) -> tuple[str, Path, PendingListDraft | NoPendingListDraft]:
+            for draft_session, folder in scopes.items():
+                path, draft = _draft_for_reference(folder, reference, assignee)
+                if isinstance(draft, NoPendingListDraft):
+                    path, draft = _legacy_draft(address, draft_session, item_type, words, args.assignee, reference, assignee)
+                if isinstance(draft, PendingListDraft):
+                    return draft_session, path, draft
+            return args.session, scope, NoPendingListDraft()
+
+        title_refusal: the_list.ListError | None = None
+        try:
+            require_submitted_title(words, FILED_KINDS[item_type])
+        except the_list.ListError as error:
+            if isinstance(find_draft(member)[2], NoPendingListDraft):
+                raise
+            title_refusal = error
         scope.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         producer_note = ""
         with ExitStack() as locks:
             for folder in sorted(scopes.values()):
                 _ = locks.enter_context(exclusive(folder.with_suffix(".lock")))
-            draft: PendingListDraft | NoPendingListDraft = NoPendingListDraft()
-            path = scope
-            draft_session = args.session
-            for draft_session, folder in scopes.items():
-                path, draft = _draft_for_reference(folder, reference, member)
-                if isinstance(draft, NoPendingListDraft):
-                    path, draft = _legacy_draft(address, draft_session, item_type, words, args.assignee, reference, member)
-                if isinstance(draft, PendingListDraft):
-                    break
+            draft_session, path, draft = find_draft(member)
             if isinstance(draft, NoPendingListDraft):
-                require_submitted_title(words, FILED_KINDS[item_type])
-                draft_session = args.session
+                if title_refusal is not None:
+                    raise title_refusal
                 if isinstance(member, producer_map.UnknownMember):
                     print(unknown_name(member, members))
                     return Outcome.UNKNOWN_NAME

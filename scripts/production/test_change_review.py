@@ -1014,7 +1014,7 @@ class ProducerWriterTests(ProducerFixture):
         parked.parent.mkdir(parents=True)
         _ = parked.write_text((self.root / "external/.unit.toml").read_text()
             + f'\n[retired]\ndate = "2026-11-05"\nsession = "{retired.current_session}"\nbranch = "external-branch"\n')
-        _ = staff.set_worktree(retired.id, staff.RemovedWorktree("natedev", self.root / "external"),
+        _ = staff.set_worktree(retired.id, staff.RemovedWorktree(remote.local_machine(), self.root / "external"),
                               expected=retired.worktree)
         _ = self.merge("external-branch")
         production = Production(self.doc, "top", "main", self.repo, self.root / "log", ZoneInfo("UTC"),
@@ -2226,11 +2226,12 @@ class ReadyListTests(ProducerFixture):
     def test_list_ready_saves_both_rows_when_the_second_item_fails(self) -> None:
         create = the_list.add_change_item
 
-        def add(title: str, *, owner: staff.StaffId, review_key: str, source: str) -> str:
+        def add(title: str, *, owner: staff.StaffId, review_key: str, source: str,
+                requester: staff.StaffId) -> str:
             self.assertEqual([row["Item"] for row in change_review.pending(self.listing)], ["", ""])
             if review_key == "top/C2":
                 raise OSError("The List write failed.")
-            return create(title, owner=owner, review_key=review_key, source=source)
+            return create(title, owner=owner, review_key=review_key, source=source, requester=requester)
 
         _ = self.merge_change("Change-Review: First | Read | First result\nChange-Review: Second | Read | Second result")
         self.promote()
