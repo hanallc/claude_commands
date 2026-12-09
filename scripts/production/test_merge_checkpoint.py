@@ -1663,6 +1663,26 @@ raise SystemExit(1)
         self.assertFalse(any(".venv" in arg for arg in all_args))
         self.assertIn("test: ok", result.process.stdout)
 
+    def test_a_markdown_path_that_a_test_names_keeps_the_tests(self) -> None:
+        self.production_doc()
+        first = self.run_checkpoint(self.checkpoint("scripts/test_words.py", 'WORDS = "docs/words.md"\n'))
+        self.assertEqual(first.process.returncode, 0, first.process.stdout + first.process.stderr)
+        checkpoint = self.checkpoint("docs/words.md", "# Words\n")
+
+        result = self.run_checkpoint(checkpoint)
+
+        self.assertEqual(result.process.returncode, 0, result.process.stdout + result.process.stderr)
+        self.assertNotIn("test: skipped — docs-only", result.process.stdout)
+
+    def test_markdown_outside_docs_keeps_the_tests(self) -> None:
+        self.production_doc()
+        checkpoint = self.checkpoint("commands/alpha.md", "# Command\n")
+
+        result = self.run_checkpoint(checkpoint)
+
+        self.assertEqual(result.process.returncode, 0, result.process.stdout + result.process.stderr)
+        self.assertNotIn("test: skipped — docs-only", result.process.stdout)
+
     def test_docs_only_checkpoint_pushes_and_promotes_without_tests(self) -> None:
         self.promotions = str(self.promote)
         self.production_doc()
@@ -1675,7 +1695,7 @@ raise SystemExit(1)
 
         output = result.process.stdout
         self.assertEqual(result.process.returncode, 0, output + result.process.stderr)
-        self.assertEqual(output.count("test: skipped — docs-only (3 Markdown paths)"), 1)
+        self.assertEqual(output.count("test: skipped — docs-only (3 Markdown paths no test names)"), 1)
         self.assertEqual(self.events("checkpoint-test"), [])
         self.assertEqual(self.events("verify.sh"), [])
         self.assertIn("tests skipped for docs-only checkpoint", self.log.read_text())

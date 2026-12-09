@@ -1109,7 +1109,10 @@ def changed_paths(request: MergeRequest, base: str = "") -> tuple[str, ...]:
 
 
 def docs_only_paths(checkout: Path, checkpoints: Iterable[tuple[str, str]]) -> frozenset[str]:
-    """Read each checkpoint's own paths from Git before main joins the merge."""
+    """Read each checkpoint's own paths from Git before main joins the merge.
+
+    A path counts when it is a regular Markdown file under docs/ or a README.md, and no test file names it.
+    """
     paths: set[str] = set()
     for checkpoint, parent in checkpoints:
         row_paths: set[str] = set()
@@ -1126,18 +1129,28 @@ def docs_only_paths(checkout: Path, checkpoints: Iterable[tuple[str, str]]) -> f
             _ = good(diff, "test")
             fields = diff.stdout.split("\0")[:-1]
             for modes, path in zip(fields[::2], fields[1::2], strict=True):
-                if (not path.endswith(".md")
+                if (not path.endswith(".md") or not (path.startswith("docs/") or Path(path).name == "README.md")
                         or any(mode not in ("000000", "100644", "100755") for mode in modes[1:].split()[:2])):
                     return frozenset()
                 row_paths.add(path)
-        if not row_paths:
+        if not row_paths or _tests_name_paths(checkout, (checkpoint, parent), row_paths):
             return frozenset()
         paths.update(row_paths)
     return frozenset(paths)
 
 
+def _tests_name_paths(checkout: Path, trees: tuple[str, ...], paths: Iterable[str]) -> bool:
+    """Tell if a test file in either tree names one of the paths; such a file is test input, not a document."""
+    patterns = [argument for path in sorted(paths) for argument in ("-e", path)]
+    result = git(checkout, "grep", "-l", "-F", *patterns, *trees, "--", "*test*.py")
+    if result.returncode == 1:
+        return False
+    _ = good(result, "test")
+    return True
+
+
 def report_docs_tests_skipped(paths: frozenset[str]) -> None:
-    checkpoint_gate.report("test", "skipped", f"docs-only ({len(paths)} Markdown paths)")
+    checkpoint_gate.report("test", "skipped", f"docs-only ({len(paths)} Markdown paths no test names)")
 
 
 def _origin_merge_refs(request: MergeRequest) -> list[str]:
