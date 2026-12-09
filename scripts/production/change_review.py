@@ -46,7 +46,7 @@ from contextlib import AbstractContextManager, ExitStack, contextmanager, nullco
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime
-from enum import Enum
+from enum import Enum, StrEnum
 from functools import cache, cached_property
 from hashlib import sha256
 from importlib import import_module
@@ -79,7 +79,6 @@ from scripts.agents import remote
 
 if TYPE_CHECKING:
     from scripts.notify import review
-    from scripts.production import the_list
 
 TRAILER = "Change-Review"
 COVERS = f"{TRAILER}-Covers"
@@ -1916,9 +1915,9 @@ def _bind_written_items(path: Path, text: str, rows: list[str], production: Path
     try:
         items_api = _list_items_api()
         with record_store.list_destination_lock(), items_api.rollback_published_changes():
-            items = items_api.change_item_records()
+            items = items_api.change_backfill_records().items
             destinations = _ChangeItems({path: text}, include_aliases=False,
-                                        item_links=lambda: {identity: row.item.reviews for identity, row in items.items()})
+                                        item_links=lambda: {identity: row.reviews for identity, row in items.items()})
             router = change_routing.StaffRouting(record, {}, sources=[])
             tables = (_table(path, lines, section) for section in (SECTION, REVIEWED)
                       if any(line.strip() == section for line in lines))
@@ -2924,6 +2923,54 @@ def _named_list_items(text: str) -> Iterable[str]:
             yield f"L{number[0]}"
 
 
+class _PublishedListMove(Protocol):
+    @property
+    def destination_writes(self) -> Mapping[Path, bytes]: ...
+
+    @property
+    def source_removals(self) -> tuple[Path, ...]: ...
+
+    @property
+    def read_times(self) -> tuple[datetime, ...]: ...
+
+
+class _BackfillLinkStamp(Protocol):
+    @property
+    def history(self) -> str: ...
+
+    @property
+    def linked_by(self) -> str: ...
+
+
+class _BackfillListItem(Protocol):
+    @property
+    def destination(self) -> investigation.ListDestination: ...
+
+    @property
+    def keeper(self) -> staff.StaffId: ...
+
+    @property
+    def reviews(self) -> tuple[str, ...]: ...
+
+    @property
+    def created(self) -> str: ...
+
+    def link_stamp(self, key: str) -> _BackfillLinkStamp: ...
+
+    def reverse_text(self, keys: Sequence[str], source: str, *, restore: bool) -> bytes: ...
+
+
+class _BackfillListSnapshot(Protocol):
+    @property
+    def items(self) -> Mapping[str, _BackfillListItem]: ...
+
+    def referenced_numbers(self) -> set[int]: ...
+
+
+class _PrepareBackfillListItem(Protocol):
+    def __call__(self, number: int, title: str, key: str, kind: str, source: str, /) -> _ReservedBackfillItem: ...
+
+
 class _ListItemsAPI(Protocol):
     def rollback_published_changes(self) -> AbstractContextManager[None]: ...
 
@@ -2931,7 +2978,7 @@ class _ListItemsAPI(Protocol):
 
     def link_published_change(self, destination: investigation.ListDestination, key: str) -> None: ...
 
-    def prepare_published_change_move(self, key: str, separate_id: str, work_id: str) -> the_list.PublishedChangeMove: ...
+    def prepare_published_change_move(self, key: str, separate_id: str, work_id: str) -> _PublishedListMove: ...
 
     def closed_item_ids(self) -> frozenset[str]: ...
 
@@ -2940,7 +2987,7 @@ class _ListItemsAPI(Protocol):
     def add_change_item(self, title: str, *, owner: staff.StaffId, review_key: str, source: str,
                         kind: str = ...) -> str: ...
 
-    def likely_type(self, title: str, commit_subjects: Iterable[str] = ()) -> the_list.ItemType: ...
+    def likely_type(self, title: str, commit_subjects: Iterable[str] = ()) -> StrEnum: ...
 
     def file_change_verdict_report(self, saved_identity: str, key: str, words: str, *, title: str
                                    ) -> investigation.ListDestination | investigation.NoListDestination: ...
@@ -2951,10 +2998,7 @@ class _ListItemsAPI(Protocol):
                                original_keys: Mapping[str, str],
                                locks: ExitStack | None) -> dict[Path, bytes]: ...
 
-    @property
-    def ItemType(self) -> type[the_list.ItemType]: ...
-
-    def change_item_records(self) -> dict[str, the_list.ScannedListRow]: ...
+    def change_backfill_records(self) -> _BackfillListSnapshot: ...
 
     def lock_change_backfill(self) -> AbstractContextManager[None]: ...
 
@@ -2966,25 +3010,10 @@ class _ListItemsAPI(Protocol):
 
     def reserve_change_backfill_numbers(self, keeper: staff.StaffId, count: int, occupied: Collection[str]) -> list[int]: ...
 
-    def change_backfill_routes(self, owners: Iterable[staff.StaffId], keeper: staff.StaffId,
-                               members: staff.StaffSnapshot) -> dict[staff.StaffId, the_list.ReportRoute]: ...
-
-    def prepare_change_backfill_item(self, number: int, title: str, owner: staff.StaffId, key: str,
-                                     kind: the_list.ItemType, source: str, route: the_list.ReportRoute
-                                     ) -> the_list.ListItem: ...
-
-    def change_backfill_item_text(self, item: the_list.ListItem) -> str: ...
+    def change_backfill_item_builders(self, owners: Iterable[staff.StaffId], keeper: staff.StaffId,
+                                     members: staff.StaffSnapshot) -> Mapping[staff.StaffId, _PrepareBackfillListItem]: ...
 
     def change_backfill_item_path(self, keeper: staff.StaffId, identity: str) -> Path: ...
-
-    def change_backfill_item_created(self, item: the_list.ListItem) -> str: ...
-
-    def change_backfill_link_stamp(self, item: the_list.ListItem, key: str) -> the_list.ChangeBackfillLinkStamp: ...
-
-    def change_backfill_reverse_text(self, row: the_list.ScannedListRow, keys: Sequence[str], source: str,
-                                     *, restore: bool) -> bytes: ...
-
-    def change_backfill_referenced_numbers(self, records: Iterable[the_list.ScannedListRow]) -> set[int]: ...
 
     def mark_change_backfill_publication(self, keeper: staff.StaffId) -> None: ...
 
@@ -3426,17 +3455,21 @@ def _backfill_tables(paths: Collection[Path]) -> _BackfillTables:
 
 @dataclass(frozen=True)
 class _BackfillListRecords:
-    items: dict[str, the_list.ScannedListRow]
+    snapshot: _BackfillListSnapshot
     reverse: dict[str, set[str]]
+
+    @property
+    def items(self) -> Mapping[str, _BackfillListItem]:
+        return self.snapshot.items
 
     @classmethod
     def read(cls) -> _BackfillListRecords:
-        items = _list_items_api().change_item_records()
+        snapshot = _list_items_api().change_backfill_records()
         reverse: dict[str, set[str]] = {}
-        for identity, row in items.items():
-            for key in row.item.reviews:
+        for identity, row in snapshot.items.items():
+            for key in row.reviews:
                 reverse.setdefault(key, set()).add(identity)
-        return cls(items, reverse)
+        return cls(snapshot, reverse)
 
 
 def _plan_backfill(paths: Sequence[Path], repo: Path, owners: Mapping[str, staff.StaffId],
@@ -3447,7 +3480,7 @@ def _plan_backfill(paths: Sequence[Path], repo: Path, owners: Mapping[str, staff
     tables.require_unique()
     records = _BackfillListRecords.read()
     links = _ChangeItems({path: snapshot.text for path, snapshot in tables.snapshots.items()},
-                         item_links=lambda: {identity: row.item.reviews for identity, row in records.items.items()})
+                         item_links=lambda: {identity: row.reviews for identity, row in records.items.items()})
     repos = _item_repositories(repo, tables.snapshots, record)
     router = change_routing.StaffRouting(record, {}, sources=[])
     rows: list[_ApprovedBackfillRow] = []
@@ -3458,7 +3491,7 @@ def _plan_backfill(paths: Sequence[Path], repo: Path, owners: Mapping[str, staff
         saved = current.item
         named = matches.get(key, "")
         held = key in unsure and not named
-        holders = records.reverse.get(key, set())
+        holders = records.reverse.get(key, set[str]())
         if saved and saved in holders:
             continue
         if saved or named or held:
@@ -3473,9 +3506,8 @@ def _plan_backfill(paths: Sequence[Path], repo: Path, owners: Mapping[str, staff
             item = records.items.get(identity)
             if item is None:
                 raise ChangeReviewError(f"{key}: List item {identity} does not exist")
-            target = {"kind": "existing", "keeper": item.keeper, "created": list_items.change_backfill_item_created(item.item),
-                      "reverse_present": key in item.item.reviews,
-                      "reverse_stamp": list_items.change_backfill_link_stamp(item.item, key).history}
+            target = {"kind": "existing", "keeper": item.keeper, "created": item.created,
+                      "reverse_present": key in item.reviews, "reverse_stamp": item.link_stamp(key).history}
             preview = {"key": key, "action": "link", "item": identity, "type": "", "title": "",
                        "row_identity": current.identity}
         else:
@@ -3646,18 +3678,18 @@ class _BackfillLinkState(Enum):
 def _backfill_reverse_state(pair: _BackfillPair, records: _BackfillListRecords, source: str) -> _BackfillLinkState:
     target = pair.row["target"]
     item = records.items.get(pair.identity)
-    holders = records.reverse.get(pair.key, set())
+    holders = records.reverse.get(pair.key, set[str]())
     if holders - {pair.identity}:
         return _BackfillLinkState.CHANGED
     if item is None:
         return _BackfillLinkState.BEFORE if target["kind"] == "new" else _BackfillLinkState.CHANGED
     list_items = _list_items_api()
-    if (list_items.change_backfill_item_created(item.item) != pair.created
+    if (item.created != pair.created
             or item.keeper != pair.keeper and
             list_items.list_folder_identity(item.keeper) != list_items.list_folder_identity(pair.keeper)):
         return _BackfillLinkState.CHANGED
-    stamp = list_items.change_backfill_link_stamp(item.item, pair.key)
-    linked = pair.key in item.item.reviews
+    stamp = item.link_stamp(pair.key)
+    linked = pair.key in item.reviews
     if target["kind"] == "existing" and target["reverse_present"]:
         return _BackfillLinkState.APPLIED if linked and stamp.history == target["reverse_stamp"] else _BackfillLinkState.CHANGED
     if linked and stamp.linked_by == source:
@@ -3703,7 +3735,7 @@ def _new_backfill_journal(backup: _BackfillBackup, tables: _BackfillTables,
     members = staff.snapshot()
     owners = {staff.StaffId(target["owner"]) for row in new if (target := row["target"])["kind"] == "new"}
     list_items = _list_items_api()
-    routes = list_items.change_backfill_routes(owners, keeper, members)
+    build = list_items.change_backfill_item_builders(owners, keeper, members)
     numbers = list_items.reserve_change_backfill_numbers(keeper, len(new), records.items) if new else []
     new_items: dict[str, _ReservedBackfillItem] = {}
     for row, number in zip(new, numbers, strict=True):
@@ -3711,10 +3743,7 @@ def _new_backfill_journal(backup: _BackfillBackup, tables: _BackfillTables,
         target = row["target"]
         assert target["kind"] == "new"
         owner = staff.StaffId(target["owner"])
-        item = list_items.prepare_change_backfill_item(number, preview["title"], owner, preview["key"],
-                                                      list_items.ItemType(preview["type"]), backup["source"], routes[owner])
-        new_items[preview["key"]] = {"identity": item.id, "created": list_items.change_backfill_item_created(item),
-                                      "text": list_items.change_backfill_item_text(item)}
+        new_items[preview["key"]] = build[owner](number, preview["title"], preview["key"], preview["type"], backup["source"])
     return {"phase": "list", "new_items": new_items, "restore_keys": [], "conflicts": {}, "removed": [], "retained": []}
 
 
@@ -3785,8 +3814,7 @@ def _finish_backfill(backup: _BackfillBackup, journal_path: Path, journal: _Back
     if journal["phase"] == "list":
         for identity, keys in links.items():
             row = records.items[identity]
-            updates[list_items.change_backfill_item_path(row.keeper, identity)] = list_items.change_backfill_reverse_text(
-                row, keys, source, restore=False)
+            updates[list_items.change_backfill_item_path(row.keeper, identity)] = row.reverse_text(keys, source, restore=False)
         if journal["new_items"]:
             list_items.mark_change_backfill_publication(staff.StaffId(backup["keeper"]))
         _publish_backfill_list(updates)
@@ -3849,7 +3877,7 @@ def _restore_backfill_list(backup: _BackfillBackup, journal_path: Path, journal:
     for identity, keys in edits.items():
         row = records.items[identity]
         path = list_items.change_backfill_item_path(row.keeper, identity)
-        updated = list_items.change_backfill_reverse_text(row, keys, backup["source"], restore=True)
+        updated = row.reverse_text(keys, backup["source"], restore=True)
         if saved := backup["files"].get(str(path)):
             original = base64.b64decode(saved["contents"])
             if not original.endswith(b"\n") and updated == original + b"\n":
@@ -3872,7 +3900,7 @@ def _restore_backfill(backup: _BackfillBackup, journal_path: Path, tables: _Back
             pairs = [pair for pair in pairs if pair.key in selected]
         cells = _select_backfill_restore(pairs, tables, records, backup, journal)
         referenced = tables.referenced_items(cells)
-        numbers = _list_items_api().change_backfill_referenced_numbers(records.items.values())
+        numbers = records.snapshot.referenced_numbers()
         referenced.update(f"L{number}" for number in numbers)
         journal["phase"] = "restoring"
         journal["restore_keys"] = list(cells)

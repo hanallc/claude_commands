@@ -33,7 +33,7 @@ from scripts.lib.git_test_support import NO_DETACHED_MAINTENANCE
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.copies.test_remote_copies import expected_remote_lease_columns
 from scripts.accounts import accounts
-from scripts.lib import build_folders, conf, copy_record, git_files, nix_env, process_start, scratch, session_call, session_folder
+from scripts.lib import build_folders, conf, copy_record, git_files, nix_env, process_start, scratch, session_call, session_folder, folder_publication
 from scripts.lib.build_copies_test_support import fixture_live_build_root, private_copy_config
 from scripts.lib.fork_test_support import ForkChild, ForkChildren
 from scripts.lint import folder_audit, tmp_sweep
@@ -786,7 +786,7 @@ class GoneUnitLockTests(unittest.TestCase):
         def mount_id(descriptor: int) -> str:
             return "bound repository" if os.path.samestat(identity, os.fstat(descriptor)) else read_mount(descriptor)
 
-        with (mock.patch.object(build_folders, "_linux_mount_points", return_value={Path("/"), bound}),
+        with (mock.patch.object(folder_publication, "linux_mount_points", return_value={Path("/"), bound}),
               mock.patch.object(removal_guard, "mount_id", side_effect=mount_id)):
             status, _, errors = self.remove(self.showrunner_session)
         self.assertNotEqual(status, 0)
@@ -1604,7 +1604,7 @@ class StandingTests(unittest.TestCase):
     def test_copy_retries_its_own_busy_name_on_a_case_insensitive_volume(self) -> None:
         _ = staff.rename(staff.StaffId(self.owner_id), "MixedCase")
         first = self.gates.parent / "MixedCase" / "1"
-        with (mock.patch.object(build_folders, "publication_case_sensitive", return_value=False),
+        with (mock.patch.object(folder_publication, "publication_case_sensitive", return_value=False),
               build_folders.independent_publications(), build_folders.hold_path_changes((first,)),
               build_folders.independent_publications()):
             with copies.standing(self.owner_id, self.source, copies.CommittedSource(self.head)) as tree:
